@@ -9,6 +9,7 @@ pub mod flatfiles;
 pub mod index;
 pub mod metrics;
 mod shielded;
+pub mod snapshot;
 pub mod spentindex;
 pub mod state;
 pub mod txindex;

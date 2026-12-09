@@ -1,0 +1,881 @@
+//! Engine-independent, streaming, checksummed fast-sync state snapshots (`FLUXSNAP` v1).
+//!
+//! Exports a point-in-time consistent view (`KeyValueStore::snapshot()`) of all consensus state
+//! needed for immediate tip sync without replaying historical blocks:
+//! - Header chain (`HeaderIndex`, `HeightIndex`, `BlockHeader`)
+//! - UTXO set (`Utxo`)
+//! - Shielded anchors & nullifiers (`AnchorSprout`, `AnchorSapling`, `NullifierSprout`, `NullifierSapling`)
+//! - Deterministic FluxNode list (`Fluxnode`, `FluxnodeKey`, `FluxnodeDelegates`)
+//! - Consensus metadata (`sprout_tree`, `sapling_tree`, `utxo_stats_v1`, `value_pools_v1`)
+//!
+//! On import, entries stream into bounded `WriteBatch` commits (constant low RAM even for multi-GB
+//! UTXO sets), and `best_header` / `best_block` are written ONLY AFTER the trailing streaming
+//! SHA-256d checksum verifies cleanly.
+
+use std::fmt;
+use std::io::{BufReader, BufWriter, Read, Write};
+
+use fluxd_consensus::params::Network;
+use fluxd_consensus::Hash256;
+use fluxd_storage::{Column, KeyValueStore, StoreError, WriteBatch};
+use sha2::{Digest, Sha256};
+
+use crate::state::{ChainState, ChainStateError};
+
+pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FLUXSNAP";
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const META_SNAPSHOT_IMPORTED_HEIGHT_KEY: &[u8] = b"snapshot_imported_height";
+
+const META_BEST_HEADER_KEY: &[u8] = b"best_header";
+const META_BEST_BLOCK_KEY: &[u8] = b"best_block";
+
+const MAX_SNAP_KEY_LEN: usize = 4 * 1024;
+const MAX_SNAP_VAL_LEN: usize = 16 * 1024 * 1024;
+const IMPORT_BATCH_RECORDS: usize = 10_000;
+const IO_BUF_CAPACITY: usize = 256 * 1024;
+
+/// Consensus `Column::Meta` keys exported inside section tag 12 (tip keys are written atomically
+/// only after the snapshot checksum passes on import).
+const SNAPSHOT_META_KEYS: [&[u8]; 4] = [
+    b"sprout_tree",
+    b"sapling_tree",
+    b"utxo_stats_v1",
+    b"value_pools_v1",
+];
+
+const SNAPSHOT_COLUMNS: [(u8, Column); 11] = [
+    (1, Column::HeaderIndex),
+    (2, Column::HeightIndex),
+    (3, Column::BlockHeader),
+    (4, Column::Utxo),
+    (5, Column::AnchorSprout),
+    (6, Column::AnchorSapling),
+    (7, Column::NullifierSprout),
+    (8, Column::NullifierSapling),
+    (9, Column::Fluxnode),
+    (10, Column::FluxnodeKey),
+    (11, Column::FluxnodeDelegates),
+];
+
+const META_SECTION_TAG: u8 = 12;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotSummary {
+    pub network: Network,
+    pub height: i32,
+    pub block_hash: Hash256,
+    pub chainwork: [u8; 32],
+    pub total_records: u64,
+    pub utxo_records: u64,
+    pub fluxnode_records: u64,
+    pub header_records: u64,
+    pub checksum: Hash256,
+}
+
+#[derive(Debug)]
+pub enum SnapshotError {
+    Io(std::io::Error),
+    ChainState(ChainStateError),
+    InvalidFormat(String),
+    NetworkMismatch { expected: Network, found: Network },
+    ChecksumMismatch { expected: Hash256, actual: Hash256 },
+    NonEmptyDatabase,
+    NoTipToExport,
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SnapshotError::Io(err) => write!(f, "snapshot I/O error: {err}"),
+            SnapshotError::ChainState(err) => write!(f, "snapshot chainstate error: {err}"),
+            SnapshotError::InvalidFormat(msg) => write!(f, "invalid snapshot format: {msg}"),
+            SnapshotError::NetworkMismatch { expected, found } => {
+                write!(
+                    f,
+                    "snapshot network mismatch: expected {expected:?}, found {found:?}"
+                )
+            }
+            SnapshotError::ChecksumMismatch { .. } => {
+                write!(f, "snapshot checksum mismatch (corrupt or truncated file)")
+            }
+            SnapshotError::NonEmptyDatabase => write!(
+                f,
+                "cannot import snapshot into non-empty database (use a fresh data directory)"
+            ),
+            SnapshotError::NoTipToExport => {
+                write!(f, "cannot export snapshot: database has no synced tip")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+impl From<std::io::Error> for SnapshotError {
+    fn from(err: std::io::Error) -> Self {
+        SnapshotError::Io(err)
+    }
+}
+
+impl From<ChainStateError> for SnapshotError {
+    fn from(err: ChainStateError) -> Self {
+        SnapshotError::ChainState(err)
+    }
+}
+
+impl From<StoreError> for SnapshotError {
+    fn from(err: StoreError) -> Self {
+        SnapshotError::ChainState(ChainStateError::Store(err))
+    }
+}
+
+fn network_to_u8(network: Network) -> u8 {
+    match network {
+        Network::Mainnet => 0,
+        Network::Testnet => 1,
+        Network::Regtest => 2,
+    }
+}
+
+fn network_from_u8(byte: u8) -> Result<Network, SnapshotError> {
+    match byte {
+        0 => Ok(Network::Mainnet),
+        1 => Ok(Network::Testnet),
+        2 => Ok(Network::Regtest),
+        other => Err(SnapshotError::InvalidFormat(format!(
+            "unknown network id {other}"
+        ))),
+    }
+}
+
+fn column_for_tag(tag: u8) -> Result<Column, SnapshotError> {
+    for &(t, col) in &SNAPSHOT_COLUMNS {
+        if t == tag {
+            return Ok(col);
+        }
+    }
+    if tag == META_SECTION_TAG {
+        return Ok(Column::Meta);
+    }
+    Err(SnapshotError::InvalidFormat(format!(
+        "unknown snapshot section tag {tag}"
+    )))
+}
+
+struct HashingWriter<W: Write> {
+    inner: BufWriter<W>,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(IO_BUF_CAPACITY, writer),
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn write_hashed(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
+        self.hasher.update(bytes);
+        self.inner.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn write_u8(&mut self, v: u8) -> Result<(), SnapshotError> {
+        self.write_hashed(&[v])
+    }
+
+    fn write_u32(&mut self, v: u32) -> Result<(), SnapshotError> {
+        self.write_hashed(&v.to_le_bytes())
+    }
+
+    fn write_i32(&mut self, v: i32) -> Result<(), SnapshotError> {
+        self.write_hashed(&v.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, v: u64) -> Result<(), SnapshotError> {
+        self.write_hashed(&v.to_le_bytes())
+    }
+
+    fn finalize_and_write_checksum(mut self) -> Result<Hash256, SnapshotError> {
+        let first = self.hasher.finalize();
+        let second = Sha256::digest(first);
+        let mut checksum = [0u8; 32];
+        checksum.copy_from_slice(&second);
+        self.inner.write_all(&checksum)?;
+        self.inner.flush()?;
+        Ok(checksum)
+    }
+}
+
+struct HashingReader<R: Read> {
+    inner: BufReader<R>,
+    hasher: Sha256,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            inner: BufReader::with_capacity(IO_BUF_CAPACITY, reader),
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn read_hashed(&mut self, buf: &mut [u8]) -> Result<(), SnapshotError> {
+        self.inner.read_exact(buf)?;
+        self.hasher.update(buf);
+        Ok(())
+    }
+
+    fn read_u8(&mut self) -> Result<u8, SnapshotError> {
+        let mut b = [0u8; 1];
+        self.read_hashed(&mut b)?;
+        Ok(b[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32, SnapshotError> {
+        let mut b = [0u8; 4];
+        self.read_hashed(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, SnapshotError> {
+        let mut b = [0u8; 4];
+        self.read_hashed(&mut b)?;
+        Ok(i32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, SnapshotError> {
+        let mut b = [0u8; 8];
+        self.read_hashed(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn verify_trailing_checksum(mut self) -> Result<Hash256, SnapshotError> {
+        let first = self.hasher.finalize();
+        let second = Sha256::digest(first);
+        let mut expected = [0u8; 32];
+        expected.copy_from_slice(&second);
+
+        let mut actual = [0u8; 32];
+        self.inner.read_exact(&mut actual)?;
+        if actual != expected {
+            return Err(SnapshotError::ChecksumMismatch { expected, actual });
+        }
+        // Reject trailing garbage after the checksum.
+        let mut extra = [0u8; 1];
+        if self.inner.read(&mut extra)? != 0 {
+            return Err(SnapshotError::InvalidFormat(
+                "unexpected trailing bytes after snapshot checksum".to_string(),
+            ));
+        }
+        Ok(expected)
+    }
+}
+
+impl<S: KeyValueStore> ChainState<S> {
+    /// Streams a consistent point-in-time consensus snapshot to `writer`.
+    pub fn export_snapshot<W: Write>(
+        &self,
+        network: Network,
+        writer: W,
+    ) -> Result<SnapshotSummary, SnapshotError> {
+        let snap = self.store().snapshot();
+
+        let best_block_bytes = snap
+            .get(Column::Meta, META_BEST_BLOCK_KEY)?
+            .ok_or(SnapshotError::NoTipToExport)?;
+        let tip_hash: Hash256 = best_block_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| SnapshotError::InvalidFormat("corrupt best_block hash".to_string()))?;
+        let header_bytes = snap
+            .get(Column::HeaderIndex, &tip_hash)?
+            .ok_or(SnapshotError::NoTipToExport)?;
+        let tip_entry = crate::index::decode_header_entry(&header_bytes)
+            .map_err(|err| SnapshotError::InvalidFormat(format!("corrupt tip header: {err}")))?;
+
+        let mut hw = HashingWriter::new(writer);
+        hw.write_hashed(&SNAPSHOT_MAGIC)?;
+        hw.write_u32(SNAPSHOT_FORMAT_VERSION)?;
+        hw.write_u8(network_to_u8(network))?;
+        hw.write_i32(tip_entry.height)?;
+        hw.write_hashed(&tip_hash)?;
+        hw.write_hashed(&tip_entry.chainwork)?;
+        let section_count = (SNAPSHOT_COLUMNS.len() + 1) as u32;
+        hw.write_u32(section_count)?;
+
+        let mut total_records: u64 = 0;
+        let mut utxo_records: u64 = 0;
+        let mut fluxnode_records: u64 = 0;
+        let mut header_records: u64 = 0;
+
+        for &(tag, column) in &SNAPSHOT_COLUMNS {
+            hw.write_u8(tag)?;
+            let mut write_err: Option<SnapshotError> = None;
+            let mut section_count_local: u64 = 0;
+            let mut visitor = |k: &[u8], v: &[u8]| -> Result<(), StoreError> {
+                if write_err.is_some() {
+                    return Ok(());
+                }
+                if k.is_empty() || k.len() > MAX_SNAP_KEY_LEN || v.len() > MAX_SNAP_VAL_LEN {
+                    write_err = Some(SnapshotError::InvalidFormat(format!(
+                        "record out of bounds in {:?}: key={} val={}",
+                        column,
+                        k.len(),
+                        v.len()
+                    )));
+                    return Ok(());
+                }
+                let res = (|| -> Result<(), SnapshotError> {
+                    hw.write_u32(k.len() as u32)?;
+                    hw.write_u32(v.len() as u32)?;
+                    hw.write_hashed(k)?;
+                    hw.write_hashed(v)?;
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    write_err = Some(err);
+                    return Ok(());
+                }
+                section_count_local = section_count_local.saturating_add(1);
+                Ok(())
+            };
+            snap.for_each_prefix(column, &[], &mut visitor)?;
+            if let Some(err) = write_err {
+                return Err(err);
+            }
+            // End-of-section sentinel (key_len = 0).
+            hw.write_u32(0)?;
+            total_records = total_records.saturating_add(section_count_local);
+            match column {
+                Column::Utxo => utxo_records = section_count_local,
+                Column::Fluxnode => fluxnode_records = section_count_local,
+                Column::HeaderIndex => header_records = section_count_local,
+                _ => {}
+            }
+        }
+
+        // Section 12: consensus Meta entries (excluding best_header / best_block).
+        hw.write_u8(META_SECTION_TAG)?;
+        for meta_key in SNAPSHOT_META_KEYS {
+            if let Some(val) = snap.get(Column::Meta, meta_key)? {
+                hw.write_u32(meta_key.len() as u32)?;
+                hw.write_u32(val.len() as u32)?;
+                hw.write_hashed(meta_key)?;
+                hw.write_hashed(&val)?;
+                total_records = total_records.saturating_add(1);
+            }
+        }
+        hw.write_u32(0)?;
+
+        hw.write_u64(total_records)?;
+        let checksum = hw.finalize_and_write_checksum()?;
+
+        Ok(SnapshotSummary {
+            network,
+            height: tip_entry.height,
+            block_hash: tip_hash,
+            chainwork: tip_entry.chainwork,
+            total_records,
+            utxo_records,
+            fluxnode_records,
+            header_records,
+            checksum,
+        })
+    }
+
+    /// Streams a consensus snapshot from `reader` into an empty `ChainState`, committing in
+    /// bounded chunks and publishing `best_header` / `best_block` ONLY AFTER the trailing
+    /// SHA-256d checksum verifies.
+    pub fn import_snapshot<R: Read>(
+        &self,
+        expected_network: Network,
+        reader: R,
+    ) -> Result<SnapshotSummary, SnapshotError> {
+        if self.best_block()?.is_some() || self.best_header()?.is_some() {
+            return Err(SnapshotError::NonEmptyDatabase);
+        }
+
+        let mut hr = HashingReader::new(reader);
+
+        let mut magic = [0u8; 8];
+        hr.read_hashed(&mut magic)?;
+        if magic != SNAPSHOT_MAGIC {
+            return Err(SnapshotError::InvalidFormat(
+                "invalid snapshot magic (expected FLUXSNAP)".to_string(),
+            ));
+        }
+
+        let version = hr.read_u32()?;
+        if version != SNAPSHOT_FORMAT_VERSION {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "unsupported snapshot format version {version} (expected {SNAPSHOT_FORMAT_VERSION})"
+            )));
+        }
+
+        let found_network = network_from_u8(hr.read_u8()?)?;
+        if found_network != expected_network {
+            return Err(SnapshotError::NetworkMismatch {
+                expected: expected_network,
+                found: found_network,
+            });
+        }
+
+        let tip_height = hr.read_i32()?;
+        if tip_height < 0 {
+            return Err(SnapshotError::InvalidFormat(
+                "negative snapshot tip height".to_string(),
+            ));
+        }
+        let mut tip_hash = [0u8; 32];
+        hr.read_hashed(&mut tip_hash)?;
+        let mut tip_chainwork = [0u8; 32];
+        hr.read_hashed(&mut tip_chainwork)?;
+
+        let section_count = hr.read_u32()?;
+        if section_count == 0 || section_count > 32 {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "invalid section count {section_count}"
+            )));
+        }
+
+        let mut batch = WriteBatch::new();
+        let mut total_records: u64 = 0;
+        let mut utxo_records: u64 = 0;
+        let mut fluxnode_records: u64 = 0;
+        let mut header_records: u64 = 0;
+        let mut key_buf: Vec<u8> = Vec::new();
+        let mut val_buf: Vec<u8> = Vec::new();
+
+        for _ in 0..section_count {
+            let tag = hr.read_u8()?;
+            let column = column_for_tag(tag)?;
+
+            loop {
+                let key_len = hr.read_u32()? as usize;
+                if key_len == 0 {
+                    break;
+                }
+                if key_len > MAX_SNAP_KEY_LEN {
+                    return Err(SnapshotError::InvalidFormat(format!(
+                        "snapshot key exceeds limit: {key_len}"
+                    )));
+                }
+                let val_len = hr.read_u32()? as usize;
+                if val_len > MAX_SNAP_VAL_LEN {
+                    return Err(SnapshotError::InvalidFormat(format!(
+                        "snapshot value exceeds limit: {val_len}"
+                    )));
+                }
+
+                key_buf.resize(key_len, 0);
+                hr.read_hashed(&mut key_buf)?;
+                val_buf.resize(val_len, 0);
+                hr.read_hashed(&mut val_buf)?;
+
+                // Never allow a snapshot Meta section to pre-publish tip pointers before checksum verification.
+                if column == Column::Meta
+                    && (key_buf.as_slice() == META_BEST_HEADER_KEY
+                        || key_buf.as_slice() == META_BEST_BLOCK_KEY)
+                {
+                    return Err(SnapshotError::InvalidFormat(
+                        "unexpected tip pointer inside Meta section".to_string(),
+                    ));
+                }
+
+                batch.put(column, key_buf.as_slice(), val_buf.as_slice());
+                total_records = total_records.saturating_add(1);
+                match column {
+                    Column::Utxo => utxo_records = utxo_records.saturating_add(1),
+                    Column::Fluxnode => fluxnode_records = fluxnode_records.saturating_add(1),
+                    Column::HeaderIndex => header_records = header_records.saturating_add(1),
+                    _ => {}
+                }
+
+                if batch.len() >= IMPORT_BATCH_RECORDS {
+                    self.commit_batch(batch)?;
+                    batch = WriteBatch::new();
+                }
+            }
+        }
+
+        let declared_records = hr.read_u64()?;
+        if declared_records != total_records {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "record count mismatch: header/trailer declared {declared_records}, read {total_records}"
+            )));
+        }
+
+        // Verify full streaming SHA-256d checksum BEFORE committing the tip pointers!
+        let checksum = hr.verify_trailing_checksum()?;
+
+        // Flush any remaining data records + atomically publish tip pointers & snapshot height marker.
+        batch.put(Column::Meta, META_BEST_HEADER_KEY, tip_hash);
+        batch.put(Column::Meta, META_BEST_BLOCK_KEY, tip_hash);
+        batch.put(
+            Column::Meta,
+            META_SNAPSHOT_IMPORTED_HEIGHT_KEY,
+            tip_height.to_le_bytes().to_vec(),
+        );
+        self.commit_batch(batch)?;
+        self.store().sync()?;
+
+        // Sanity-check that the published tip header actually exists and matches.
+        let loaded_tip = self.best_block()?.ok_or_else(|| {
+            SnapshotError::InvalidFormat("tip header missing from imported snapshot".to_string())
+        })?;
+        if loaded_tip.hash != tip_hash || loaded_tip.height != tip_height {
+            return Err(SnapshotError::InvalidFormat(
+                "imported tip metadata does not match header entry".to_string(),
+            ));
+        }
+
+        Ok(SnapshotSummary {
+            network: expected_network,
+            height: tip_height,
+            block_hash: tip_hash,
+            chainwork: tip_chainwork,
+            total_records,
+            utxo_records,
+            fluxnode_records,
+            header_records,
+            checksum,
+        })
+    }
+
+    /// Reads the header metadata of a snapshot stream without modifying any database state.
+    pub fn inspect_snapshot_header<R: Read>(reader: R) -> Result<(Network, i32, Hash256), SnapshotError> {
+        let mut hr = HashingReader::new(reader);
+        let mut magic = [0u8; 8];
+        hr.read_hashed(&mut magic)?;
+        if magic != SNAPSHOT_MAGIC {
+            return Err(SnapshotError::InvalidFormat(
+                "invalid snapshot magic (expected FLUXSNAP)".to_string(),
+            ));
+        }
+        let version = hr.read_u32()?;
+        if version != SNAPSHOT_FORMAT_VERSION {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "unsupported snapshot format version {version}"
+            )));
+        }
+        let network = network_from_u8(hr.read_u8()?)?;
+        let tip_height = hr.read_i32()?;
+        let mut tip_hash = [0u8; 32];
+        hr.read_hashed(&mut tip_hash)?;
+        Ok((network, tip_height, tip_hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use fluxd_consensus::params::{chain_params, Network};
+    use fluxd_consensus::rewards::block_subsidy;
+    use fluxd_consensus::upgrades::UpgradeIndex;
+    use fluxd_fluxnode::storage::{dedupe_key, FluxnodeRecord, FluxnodeStatus};
+    use fluxd_primitives::block::{Block, BlockHeader};
+    use fluxd_primitives::outpoint::OutPoint;
+    use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
+    use fluxd_storage::memory::MemoryStore;
+    use fluxd_storage::{Column, WriteBatch};
+
+    use super::*;
+    use crate::flatfiles::FlatFileStore;
+    use crate::utxo::OutPointKey;
+    use crate::validation::ValidationFlags;
+
+    fn make_coinbase(height: i32, value: i64, script_pubkey: Vec<u8>) -> Transaction {
+        let mut script_sig = Vec::new();
+        if height == 0 {
+            script_sig.extend_from_slice(&[0x00, 0x00]);
+        } else if (1..=16).contains(&height) {
+            script_sig.push(0x50 + height as u8);
+            script_sig.push(0x00);
+        } else {
+            let bytes = height.to_le_bytes();
+            let len = bytes
+                .iter()
+                .rposition(|&b| b != 0)
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            script_sig.push(len as u8);
+            script_sig.extend_from_slice(&bytes[..len]);
+            script_sig.push(0x00);
+        }
+        Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig,
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value,
+                script_pubkey,
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        }
+    }
+
+    fn setup_chain_with_blocks() -> (
+        ChainState<MemoryStore>,
+        fluxd_consensus::params::ChainParams,
+        Block,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path().join("blocks"), 1024 * 1024).expect("blocks");
+        let undo = FlatFileStore::new(dir.path().join("undo"), 1024 * 1024).expect("undo");
+        let chainstate = ChainState::new(store, blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        // Keep blocks simple pre-Overwinter/pre-PON for unit test.
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 100_000;
+
+        let cb0 = make_coinbase(0, block_subsidy(0, &params.consensus), vec![0x51]);
+        let txid0 = cb0.txid().expect("txid0");
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: txid0,
+                final_sapling_root: [0u8; 32],
+                time: params.consensus.genesis_time as u32,
+                bits: 0x207f_ffff,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb0],
+        };
+        let hash0 = genesis.header.hash();
+        let bytes0 = genesis.consensus_encode().expect("enc0");
+        params.consensus.hash_genesis_block = hash0;
+
+        let mut flags = ValidationFlags::default();
+        flags.check_pow = false;
+
+        let mut b0 = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[genesis.header.clone()], &params.consensus, &mut b0, false)
+            .expect("hdr0");
+        chainstate.commit_batch(b0).expect("commit hdr0");
+        let cb = chainstate
+            .connect_block(&genesis, 0, &params, &flags, false, None, None, Some(&bytes0), None)
+            .expect("connect0");
+        chainstate.commit_batch(cb).expect("commit0");
+
+        // Connect block 1.
+        let cb1 = make_coinbase(1, block_subsidy(1, &params.consensus), vec![0x52]);
+        let txid1 = cb1.txid().expect("txid1");
+        let time1 = genesis.header.time + 150;
+        let bits1 = chainstate
+            .next_work_required_bits(&hash0, 1, time1 as i64, &params.consensus)
+            .expect("bits1");
+        let block1 = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: hash0,
+                merkle_root: txid1,
+                final_sapling_root: [0u8; 32],
+                time: time1,
+                bits: bits1,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb1],
+        };
+        let bytes1 = block1.consensus_encode().expect("enc1");
+        let mut b1 = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[block1.header.clone()], &params.consensus, &mut b1, false)
+            .expect("hdr1");
+        chainstate.commit_batch(b1).expect("commit hdr1");
+        let cb = chainstate
+            .connect_block(&block1, 1, &params, &flags, false, None, None, Some(&bytes1), None)
+            .expect("connect1");
+        chainstate.commit_batch(cb).expect("commit1");
+
+        // Seed a deterministic FluxNode record + key to verify FluxNode snapshot parity.
+        let collateral = OutPoint {
+            hash: [0xaa; 32],
+            index: 1,
+        };
+        let pubkey = vec![0x02; 33];
+        let key_id = dedupe_key(&pubkey);
+        let rec = FluxnodeRecord {
+            collateral: collateral.clone(),
+            status: FluxnodeStatus::Confirmed,
+            tier: 2,
+            start_height: 1,
+            confirmed_height: 1,
+            last_confirmed_height: 1,
+            last_paid_height: 0,
+            collateral_value: 12_500 * 100_000_000,
+            operator_pubkey: key_id,
+            collateral_pubkey: Some(key_id),
+            p2sh_script: None,
+            delegates: None,
+            ip: "203.0.113.10:16125".to_string(),
+        };
+        let mut fn_batch = WriteBatch::new();
+        fn_batch.put(Column::FluxnodeKey, key_id.0, pubkey);
+        fn_batch.put(Column::Fluxnode, OutPointKey::new(&collateral).as_bytes(), rec.encode());
+        chainstate.commit_batch(fn_batch).expect("commit fn");
+
+        (chainstate, params, block1, dir)
+    }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_state_and_allows_connecting_next_block() {
+        let (src, params, block1, _src_dir) = setup_chain_with_blocks();
+        let mut buf = Vec::new();
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut buf)
+            .expect("export snapshot");
+        assert_eq!(exported.height, 1);
+        assert_eq!(exported.block_hash, block1.header.hash());
+        assert_eq!(exported.utxo_records, 2);
+        assert_eq!(exported.fluxnode_records, 1);
+        assert_eq!(exported.header_records, 2);
+
+        // Import into a brand new empty ChainState.
+        let dst_dir = tempfile::tempdir().expect("dst tempdir");
+        let dst_store = Arc::new(MemoryStore::new());
+        let dst_blocks =
+            FlatFileStore::new(dst_dir.path().join("blocks"), 1024 * 1024).expect("dst blocks");
+        let dst_undo =
+            FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).expect("dst undo");
+        let dst = ChainState::new(dst_store, dst_blocks, dst_undo);
+
+        let imported = dst
+            .import_snapshot(Network::Regtest, Cursor::new(&buf))
+            .expect("import snapshot");
+        assert_eq!(imported, exported);
+
+        // Verify tip, UTXO stats, value pools, and FluxNode records match identically.
+        assert_eq!(
+            dst.best_block().expect("tip").unwrap().hash,
+            src.best_block().expect("tip").unwrap().hash
+        );
+        assert_eq!(
+            dst.utxo_stats_or_compute().expect("dst stats"),
+            src.utxo_stats_or_compute().expect("src stats")
+        );
+        assert_eq!(
+            dst.value_pools_or_compute().expect("dst pools"),
+            src.value_pools_or_compute().expect("src pools")
+        );
+        assert_eq!(
+            dst.fluxnode_records().expect("dst fn"),
+            src.fluxnode_records().expect("src fn")
+        );
+
+        // Connect block 2 directly on top of the snapshot-imported ChainState!
+        let hash1 = block1.header.hash();
+        let cb2 = make_coinbase(2, block_subsidy(2, &params.consensus), vec![0x53]);
+        let txid2 = cb2.txid().expect("txid2");
+        let time2 = block1.header.time + 150;
+        let bits2 = dst
+            .next_work_required_bits(&hash1, 2, time2 as i64, &params.consensus)
+            .expect("bits2");
+        let block2 = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: hash1,
+                merkle_root: txid2,
+                final_sapling_root: [0u8; 32],
+                time: time2,
+                bits: bits2,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb2],
+        };
+        let bytes2 = block2.consensus_encode().expect("enc2");
+        let mut flags = ValidationFlags::default();
+        flags.check_pow = false;
+        let mut b2 = WriteBatch::new();
+        dst.insert_headers_batch_with_pow(&[block2.header.clone()], &params.consensus, &mut b2, false)
+            .expect("hdr2");
+        dst.commit_batch(b2).expect("commit hdr2");
+        let conn2 = dst
+            .connect_block(&block2, 2, &params, &flags, false, None, None, Some(&bytes2), None)
+            .expect("connect2 on imported snapshot");
+        dst.commit_batch(conn2).expect("commit2");
+
+        let tip2 = dst.best_block().expect("tip2").unwrap();
+        assert_eq!(tip2.height, 2);
+        assert_eq!(tip2.hash, block2.header.hash());
+    }
+
+    #[test]
+    fn snapshot_import_rejects_corrupted_bytes_and_network_mismatch() {
+        let (src, _params, _block1, _src_dir) = setup_chain_with_blocks();
+        let mut buf = Vec::new();
+        src.export_snapshot(Network::Regtest, &mut buf)
+            .expect("export");
+
+        // 1. Network mismatch rejected before writing anything.
+        let dst_dir = tempfile::tempdir().expect("dst");
+        let dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dst_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let err = dst
+            .import_snapshot(Network::Mainnet, Cursor::new(&buf))
+            .unwrap_err();
+        assert!(matches!(err, SnapshotError::NetworkMismatch { .. }));
+        assert!(dst.best_block().unwrap().is_none());
+
+        // 2. Flip 1 bit in the middle of the snapshot payload -> checksum fails AND tip stays unset.
+        let mut corrupted = buf.clone();
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0x01;
+        let err = dst
+            .import_snapshot(Network::Regtest, Cursor::new(&corrupted))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SnapshotError::ChecksumMismatch { .. } | SnapshotError::InvalidFormat(_)
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(
+            dst.best_block().unwrap().is_none(),
+            "corrupted import must never publish best_block"
+        );
+
+        // 3. Refusing non-empty database.
+        let err = src
+            .import_snapshot(Network::Regtest, Cursor::new(&buf))
+            .unwrap_err();
+        assert!(matches!(err, SnapshotError::NonEmptyDatabase));
+    }
+}
