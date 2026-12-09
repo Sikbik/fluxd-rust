@@ -255,6 +255,7 @@ const RPC_METHODS: &[&str] = &[
     "listzelnodes",
     "viewdeterministicfluxnodelist",
     "viewdeterministiczelnodelist",
+    "getfluxnodesnapshot",
     "fluxnodecurrentwinner",
     "zelnodecurrentwinner",
     "getfluxnodestatus",
@@ -1524,6 +1525,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "viewdeterministicfluxnodelist" | "viewdeterministiczelnodelist" => {
             rpc_viewdeterministicfluxnodelist(chainstate, params, chain_params)
         }
+        "getfluxnodesnapshot" => rpc_getfluxnodesnapshot(chainstate, params, chain_params),
         "fluxnodecurrentwinner" | "zelnodecurrentwinner" => {
             rpc_fluxnodecurrentwinner(chainstate, params, chain_params)
         }
@@ -13992,6 +13994,24 @@ fn rpc_getfluxnodecount<S: fluxd_storage::KeyValueStore>(
         "ipv4": ipv4,
         "ipv6": ipv6,
         "onion": onion,
+    }))
+}
+
+fn rpc_getfluxnodesnapshot<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    ensure_no_params(&params)?;
+    let tip = chainstate
+        .best_block()
+        .map_err(map_internal)?
+        .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "no blocks synced yet"))?;
+    let nodes = rpc_viewdeterministicfluxnodelist(chainstate, Vec::new(), chain_params)?;
+    Ok(json!({
+        "height": tip.height,
+        "blockhash": hash256_to_hex(&tip.hash),
+        "nodes": nodes,
     }))
 }
 
@@ -32200,13 +32220,22 @@ mod hardening_tests {
         )
         .expect("zero hash");
         assert_eq!(zero_hash["error"], json!("Invalid transaction hash"));
-        let overflow_idx = rpc_listfluxnodedelegates(
+        let res = rpc_listfluxnodedelegates(
             &chainstate,
             vec![json!(tx_hex), json!("4294967296")],
             &params,
         )
         .expect("overflow idx");
-        assert!(overflow_idx["error"].as_str().unwrap().contains("4294967295"));
+        assert!(res["error"].as_str().unwrap().contains("4294967295"));
+
+        // Verify getfluxnodesnapshot returns atomic height + blockhash + nodes array.
+        let snap = rpc_getfluxnodesnapshot(&chainstate, Vec::new(), &params).expect("snapshot");
+        assert_eq!(snap["height"], json!(0));
+        assert_eq!(
+            snap["blockhash"],
+            json!(hash256_to_hex(&params.consensus.hash_genesis_block))
+        );
+        assert!(snap["nodes"].is_array());
 
         let _ = fs::remove_dir_all(&dir);
     }
