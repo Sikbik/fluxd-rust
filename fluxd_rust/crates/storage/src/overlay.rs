@@ -13,11 +13,21 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
+use smallvec::SmallVec;
+
 use crate::{
     Column, KeyValueStore, PrefixVisitor, ReadSnapshot, ScanResult, StoreError, WriteBatch, WriteOp,
 };
 
 const COLUMN_COUNT: usize = Column::ALL.len();
+
+/// Inline storage for overlay keys: covers 36-byte UTXO outpoints, 32-byte hashes,
+/// 8-byte height keys, and all metadata keys without heap allocation.
+type OverlayKey = SmallVec<[u8; 40]>;
+
+/// Inline storage for overlay values: covers standard P2PKH (39B) and P2SH (37B)
+/// UTXO entries, tx locations, and metadata records without heap allocation.
+type OverlayValue = SmallVec<[u8; 48]>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OverlayFlushStats {
@@ -39,7 +49,7 @@ pub struct OverlayMetrics {
 }
 
 struct OverlayState {
-    columns: [BTreeMap<Vec<u8>, Option<Vec<u8>>>; COLUMN_COUNT],
+    columns: [BTreeMap<OverlayKey, Option<OverlayValue>>; COLUMN_COUNT],
     dirty_ops: usize,
     dirty_bytes: usize,
     pending_absorbed_ops: u64,
@@ -65,7 +75,7 @@ impl Default for OverlayState {
 }
 
 impl OverlayState {
-    fn apply_put(&mut self, column: Column, key: Vec<u8>, value: Vec<u8>) {
+    fn apply_put(&mut self, column: Column, key: OverlayKey, value: OverlayValue) {
         let key_len = key.len();
         let val_len = value.len();
         let map = &mut self.columns[column.index()];
@@ -80,7 +90,7 @@ impl OverlayState {
                     .saturating_add(val_len);
             }
             Some(prev) => {
-                let prev_val_len = prev.as_ref().map_or(0, Vec::len);
+                let prev_val_len = prev.as_ref().map_or(0, SmallVec::len);
                 self.dirty_bytes = self
                     .dirty_bytes
                     .saturating_sub(prev_val_len)
@@ -89,7 +99,7 @@ impl OverlayState {
         }
     }
 
-    fn apply_delete(&mut self, column: Column, key: Vec<u8>) {
+    fn apply_delete(&mut self, column: Column, key: OverlayKey) {
         let key_len = key.len();
         let map = &mut self.columns[column.index()];
         self.pending_absorbed_ops = self.pending_absorbed_ops.saturating_add(1);
@@ -100,7 +110,7 @@ impl OverlayState {
                 self.dirty_bytes = self.dirty_bytes.saturating_add(key_len);
             }
             Some(prev) => {
-                let prev_val_len = prev.as_ref().map_or(0, Vec::len);
+                let prev_val_len = prev.as_ref().map_or(0, SmallVec::len);
                 self.dirty_bytes = self.dirty_bytes.saturating_sub(prev_val_len);
             }
         }
@@ -145,7 +155,7 @@ impl OverlayState {
     }
 }
 
-fn overlay_touches_prefix(map: &BTreeMap<Vec<u8>, Option<Vec<u8>>>, prefix: &[u8]) -> bool {
+fn overlay_touches_prefix(map: &BTreeMap<OverlayKey, Option<OverlayValue>>, prefix: &[u8]) -> bool {
     if map.is_empty() {
         return false;
     }
@@ -158,7 +168,7 @@ fn overlay_touches_prefix(map: &BTreeMap<Vec<u8>, Option<Vec<u8>>>, prefix: &[u8
 }
 
 fn merge_for_each_prefix<'a, F>(
-    overlay_map: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    overlay_map: &BTreeMap<OverlayKey, Option<OverlayValue>>,
     prefix: &[u8],
     base_scan: F,
     visitor: &mut PrefixVisitor<'a>,
@@ -316,13 +326,13 @@ impl<S: KeyValueStore> WriteOverlayStore<S> {
 
 struct OverlaySnapshot {
     base: Box<dyn ReadSnapshot>,
-    columns: [BTreeMap<Vec<u8>, Option<Vec<u8>>>; COLUMN_COUNT],
+    columns: [BTreeMap<OverlayKey, Option<OverlayValue>>; COLUMN_COUNT],
 }
 
 impl ReadSnapshot for OverlaySnapshot {
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(entry) = self.columns[column.index()].get(key) {
-            return Ok(entry.clone());
+            return Ok(entry.as_ref().map(|v| v.to_vec()));
         }
         self.base.get(column, key)
     }
@@ -362,7 +372,7 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
             .read()
             .map_err(|_| StoreError::Backend("overlay lock poisoned".to_string()))?;
         if let Some(entry) = state.columns[column.index()].get(key) {
-            return Ok(entry.clone());
+            return Ok(entry.as_ref().map(|v| v.to_vec()));
         }
         self.inner.get(column, key)
     }
@@ -378,7 +388,11 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
         if !self.buffering.load(Ordering::Acquire) && state.dirty_ops == 0 {
             return self.inner.put(column, key, value);
         }
-        state.apply_put(column, key.to_vec(), value.to_vec());
+        state.apply_put(
+            column,
+            OverlayKey::from_slice(key),
+            OverlayValue::from_slice(value),
+        );
         self.has_dirty.store(true, Ordering::Release);
         Ok(())
     }
@@ -394,7 +408,7 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
         if !self.buffering.load(Ordering::Acquire) && state.dirty_ops == 0 {
             return self.inner.delete(column, key);
         }
-        state.apply_delete(column, key.to_vec());
+        state.apply_delete(column, OverlayKey::from_slice(key));
         self.has_dirty.store(true, Ordering::Release);
         Ok(())
     }
@@ -503,10 +517,14 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
         for op in batch.iter() {
             match op {
                 WriteOp::Put { column, key, value } => {
-                    state.apply_put(*column, key.as_slice().to_vec(), value.as_slice().to_vec());
+                    state.apply_put(
+                        *column,
+                        OverlayKey::from_slice(key.as_slice()),
+                        OverlayValue::from_slice(value.as_slice()),
+                    );
                 }
                 WriteOp::Delete { column, key } => {
-                    state.apply_delete(*column, key.as_slice().to_vec());
+                    state.apply_delete(*column, OverlayKey::from_slice(key.as_slice()));
                 }
             }
         }
@@ -621,5 +639,13 @@ mod tests {
 
         overlay.sync().unwrap();
         assert!(!overlay.inner().has_prefix(Column::Utxo, b"p:").unwrap());
+    }
+
+    #[test]
+    fn utxo_keys_and_p2pkh_values_stay_inline_without_heap_spill() {
+        let outpoint_key = OverlayKey::from_slice(&[0xab; 36]);
+        let p2pkh_utxo_val = OverlayValue::from_slice(&[0xcd; 39]);
+        assert!(!outpoint_key.spilled());
+        assert!(!p2pkh_utxo_val.spilled());
     }
 }
