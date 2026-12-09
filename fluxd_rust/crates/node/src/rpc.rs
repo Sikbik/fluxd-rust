@@ -13527,7 +13527,7 @@ fn rpc_getmininginfo<S: fluxd_storage::KeyValueStore>(
         "pooledtx": pooledtx,
         "testnet": chain_params.network != Network::Mainnet,
         "chain": network_name(chain_params.network),
-        "ponminter": false,
+        "ponminter": crate::active_fluxnode().is_some_and(|id| id.is_pon_minter_running()),
     }))
 }
 
@@ -15395,6 +15395,7 @@ fn rpc_getfluxnodestatus<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
+    let active_collateral = crate::active_fluxnode().map(|id| id.collateral.clone());
     let conf_entries = read_fluxnode_conf(data_dir)?;
     let (collateral, selected_conf): (OutPoint, Option<&FluxnodeConfEntry>) = match params.first() {
         Some(value) => {
@@ -15418,67 +15419,44 @@ fn rpc_getfluxnodestatus<S: fluxd_storage::KeyValueStore>(
             }
         }
         None => {
-            if conf_entries.is_empty() {
+            if let Some(active) = active_collateral {
+                let selected = conf_entries
+                    .iter()
+                    .find(|entry| entry.collateral == active);
+                (active, selected)
+            } else if conf_entries.is_empty() {
                 return Err(RpcError::new(
                     RPC_INTERNAL_ERROR,
-                    "This is not a Flux Node (no fluxnode.conf entry found)",
+                    "This is not a Flux Node",
                 ));
-            }
-            if conf_entries.len() > 1 {
+            } else if conf_entries.len() > 1 {
                 return Err(RpcError::new(
                     RPC_INVALID_PARAMETER,
                     "Multiple entries in fluxnode.conf; pass an alias or collateral outpoint",
                 ));
+            } else {
+                (conf_entries[0].collateral.clone(), Some(&conf_entries[0]))
             }
-            (conf_entries[0].collateral.clone(), Some(&conf_entries[0]))
         }
     };
 
     let record = chainstate
-        .fluxnode_records()
-        .map_err(map_internal)?
-        .into_iter()
-        .find(|record| record.collateral == collateral);
+        .fluxnode_record(&collateral)
+        .map_err(map_internal)?;
 
     let outpoint_str = format_outpoint(&collateral);
-    if record.is_none() {
+    let Some(record) = record else {
         return Ok(json!({
             "status": "expired",
             "collateral": outpoint_str,
         }));
-    }
-    let record = record.expect("checked");
+    };
 
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
-
-    let status = if record.confirmed_height != 0 {
-        "CONFIRMED"
-    } else if best_height >= record.start_height as i32 {
-        let age = best_height.saturating_sub(record.start_height as i32);
-        if age <= expiration {
-            "STARTED"
-        } else if age <= dos_remove {
-            "DOS"
-        } else {
-            "OFFLINE"
-        }
-    } else {
-        "STARTED"
+    let status = match record.status {
+        FluxnodeStatus::Confirmed => "CONFIRMED",
+        FluxnodeStatus::Started => "STARTED",
+        FluxnodeStatus::DosProtection => "DOS",
     };
 
     let payment_address =
@@ -15564,11 +15542,14 @@ fn rpc_getfluxnodestatus<S: fluxd_storage::KeyValueStore>(
 }
 
 fn ensure_fluxnode_mode(data_dir: &Path) -> Result<(), RpcError> {
+    if crate::active_fluxnode().is_some() {
+        return Ok(());
+    }
     let conf_entries = read_fluxnode_conf(data_dir)?;
     if conf_entries.is_empty() {
         return Err(RpcError::new(
             RPC_INTERNAL_ERROR,
-            "This is not a Flux Node (no fluxnode.conf entry found)",
+            "This is not a Flux Node",
         ));
     }
     Ok(())
@@ -24942,10 +24923,7 @@ mod tests {
         let (_chainstate, params, data_dir) = setup_regtest_chainstate();
         let err = rpc_getbenchmarks(Vec::new(), &data_dir, &params).expect_err("expected error");
         assert_eq!(err.code, RPC_INTERNAL_ERROR);
-        assert_eq!(
-            err.message,
-            "This is not a Flux Node (no fluxnode.conf entry found)"
-        );
+        assert_eq!(err.message, "This is not a Flux Node");
     }
 
     #[test]

@@ -5823,7 +5823,7 @@ impl<S: KeyValueStore> ChainState<S> {
             .map(|bytes| bytes.as_ref().to_vec()))
     }
 
-    fn fluxnode_key_bytes(&self, key: KeyId) -> Result<Option<Arc<[u8]>>, ChainStateError> {
+    pub fn fluxnode_key_bytes(&self, key: KeyId) -> Result<Option<Arc<[u8]>>, ChainStateError> {
         if let Ok(mut cache) = self.fluxnode_key_cache.lock() {
             if let Some(bytes) = cache.get(&key.0) {
                 return Ok(Some(bytes));

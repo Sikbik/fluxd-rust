@@ -39,6 +39,7 @@ macro_rules! log_trace {
     }};
 }
 
+mod active_fluxnode;
 mod cli;
 mod dashboard;
 mod db_info;
@@ -392,12 +393,26 @@ struct Config {
     shielded_workers: usize,
     ibd_batch_mb: u64,
     zmq: zmq::ZmqConfig,
+    active_fluxnode: active_fluxnode::ActiveFluxnodeConfig,
 }
 
 static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::OnceLock::new();
+static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeIdentity>> =
+    std::sync::OnceLock::new();
+static BLOCK_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
 
 pub(crate) fn zmq_publisher() -> Option<&'static Arc<zmq::ZmqPublisher>> {
     ZMQ_PUBLISHER.get()
+}
+
+pub(crate) fn active_fluxnode() -> Option<&'static Arc<active_fluxnode::ActiveFluxnodeIdentity>> {
+    ACTIVE_FLUXNODE.get()
+}
+
+pub(crate) fn notify_new_block() {
+    if let Some(notify) = BLOCK_NOTIFY.get() {
+        notify.notify_waiters();
+    }
 }
 
 enum CliAction {
@@ -2635,6 +2650,51 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             }
         });
     }
+
+    let block_notify = Arc::new(Notify::new());
+    let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
+
+    let active_identity = if config.active_fluxnode.enabled {
+        let identity = Arc::new(active_fluxnode::ActiveFluxnodeIdentity::from_config(
+            &config.active_fluxnode,
+            config.network,
+        )?);
+        let _ = ACTIVE_FLUXNODE.set(Arc::clone(&identity));
+        log_info!(
+            "Active FluxNode enabled for collateral {}:{} (arcane={}, ponminter={})",
+            hash256_to_hex(&identity.collateral.hash),
+            identity.collateral.index,
+            identity.arcane,
+            identity.pon_minter_enabled
+        );
+        let af_identity = Arc::clone(&identity);
+        let af_chainstate = Arc::clone(&chainstate);
+        let af_mempool = Arc::clone(&mempool);
+        let af_policy = Arc::clone(&mempool_policy);
+        let af_params = Arc::clone(&params);
+        let af_flags = flags.clone();
+        let af_tx_announce = tx_announce.clone();
+        let af_block_notify = Arc::clone(&block_notify);
+        let af_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            active_fluxnode::active_fluxnode_loop(
+                af_identity,
+                af_chainstate,
+                af_mempool,
+                af_policy,
+                af_params,
+                af_flags,
+                af_tx_announce,
+                af_block_notify,
+                af_shutdown,
+            )
+            .await;
+        });
+        Some(identity)
+    } else {
+        None
+    };
+    let _ = &active_identity;
 
     sync_chain(
         &mut block_peer,
@@ -9635,6 +9695,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 verified_block.bytes,
             );
             ibd_guard.maybe_flush_threshold()?;
+            notify_new_block();
 
             pending.pop_front();
             continue;
@@ -10051,6 +10112,13 @@ where
     let mut shielded_workers_set = false;
     let mut ibd_batch_mb: u64 = DEFAULT_IBD_BATCH_MB;
     let mut ibd_batch_mb_set = false;
+    let mut active_fluxnode = active_fluxnode::ActiveFluxnodeConfig {
+        pon_minter: true,
+        ..Default::default()
+    };
+    let mut active_fluxnode_enabled_set = false;
+    let mut active_fluxnode_arcane_set = false;
+    let mut active_fluxnode_pon_minter_set = false;
     let mut args = raw_vec.iter().cloned().peekable();
 
     if let Some(first) = args.peek().map(|value| value.as_str()) {
@@ -10762,6 +10830,39 @@ where
                     .map_err(|_| format!("invalid --ibd-batch-mb '{value}'\n{}", usage()))?;
                 ibd_batch_mb_set = true;
             }
+            "--fluxnode" | "-fluxnode" | "--zelnode" | "-zelnode" => {
+                active_fluxnode.enabled = true;
+                active_fluxnode_enabled_set = true;
+            }
+            "--fluxnodeprivkey" | "--zelnodeprivkey" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {arg}\n{}", usage()))?;
+                active_fluxnode.privkey_wif = Some(value);
+            }
+            "--fluxnodeoutpoint" | "--zelnodeoutpoint" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {arg}\n{}", usage()))?;
+                active_fluxnode.outpoint_hash = Some(value);
+            }
+            "--fluxnodeindex" | "--zelnodeindex" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {arg}\n{}", usage()))?;
+                let idx = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid {arg} '{value}'\n{}", usage()))?;
+                active_fluxnode.outpoint_index = Some(idx);
+            }
+            "--arcane" => {
+                active_fluxnode.arcane = true;
+                active_fluxnode_arcane_set = true;
+            }
+            "--no-pon-minter" => {
+                active_fluxnode.pon_minter = false;
+                active_fluxnode_pon_minter_set = true;
+            }
             "--dashboard-addr" => {
                 let value = args
                     .next()
@@ -11214,14 +11315,87 @@ where
             }
         }
 
+        if !active_fluxnode_enabled_set {
+            if let Some(values) = conf.get("fluxnode").or_else(|| conf.get("zelnode")) {
+                if let Some(raw) = values.last() {
+                    if let Some(v) = parse_conf_bool(raw) {
+                        active_fluxnode.enabled = v;
+                    }
+                }
+            }
+        }
+        if active_fluxnode.privkey_wif.is_none() {
+            if let Some(values) = conf
+                .get("fluxnodeprivkey")
+                .or_else(|| conf.get("zelnodeprivkey"))
+            {
+                if let Some(raw) = values.last() {
+                    if !raw.trim().is_empty() {
+                        active_fluxnode.privkey_wif = Some(raw.trim().to_string());
+                    }
+                }
+            }
+        }
+        if active_fluxnode.outpoint_hash.is_none() {
+            if let Some(values) = conf
+                .get("fluxnodeoutpoint")
+                .or_else(|| conf.get("zelnodeoutpoint"))
+            {
+                if let Some(raw) = values.last() {
+                    if !raw.trim().is_empty() {
+                        active_fluxnode.outpoint_hash = Some(raw.trim().to_string());
+                    }
+                }
+            }
+        }
+        if active_fluxnode.outpoint_index.is_none() {
+            if let Some(values) = conf
+                .get("fluxnodeindex")
+                .or_else(|| conf.get("zelnodeindex"))
+            {
+                if let Some(raw) = values.last() {
+                    let parsed = raw.trim().parse::<u32>().map_err(|_| {
+                        format!(
+                            "invalid fluxnodeindex value '{raw}' in {}",
+                            conf_file.display()
+                        )
+                    })?;
+                    active_fluxnode.outpoint_index = Some(parsed);
+                }
+            }
+        }
+        if !active_fluxnode_arcane_set {
+            if let Some(values) = conf.get("arcane") {
+                if let Some(raw) = values.last() {
+                    if let Some(v) = parse_conf_bool(raw) {
+                        active_fluxnode.arcane = v;
+                    }
+                }
+            }
+        }
+        if !active_fluxnode_pon_minter_set {
+            if let Some(values) = conf.get("ponminter") {
+                if let Some(raw) = values.last() {
+                    if let Some(v) = parse_conf_bool(raw) {
+                        active_fluxnode.pon_minter = v;
+                    }
+                }
+            }
+        }
+
         let supported_keys = [
             "addnode",
             "addressindex",
+            "arcane",
             "assumevalid",
             "bind",
             "checkpoints",
             "dbcache",
             "explorer",
+            "fluxnode",
+            "fluxnodeindex",
+            "fluxnodeoutpoint",
+            "fluxnodeprivkey",
             "headerlead",
             "insightexplorer",
             "limitfreerelay",
@@ -11233,6 +11407,7 @@ where
             "maxmempool",
             "mineraddress",
             "minrelaytxfee",
+            "ponminter",
             "profile",
             "rpcallowip",
             "rpcbind",
@@ -11245,6 +11420,10 @@ where
             "timestampindex",
             "txconfirmtarget",
             "txindex",
+            "zelnode",
+            "zelnodeindex",
+            "zelnodeoutpoint",
+            "zelnodeprivkey",
             "zmqpubhashblock",
             "zmqpubhashtx",
             "zmqpubrawblock",
@@ -11562,6 +11741,7 @@ where
         shielded_workers,
         ibd_batch_mb,
         zmq: zmq_config,
+        active_fluxnode,
     }))
 }
 
