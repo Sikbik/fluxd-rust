@@ -117,7 +117,7 @@ const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 8;
 const DEFAULT_GETDATA_BATCH: usize = 128;
 const DEFAULT_BLOCK_PEERS: usize = 4;
 const DEFAULT_HEADER_PEERS: usize = 6;
-const DEFAULT_HEADER_LEAD: i32 = 20000;
+const DEFAULT_HEADER_LEAD: i32 = 0;
 const DEFAULT_INFLIGHT_PER_PEER: usize = 2;
 const DEFAULT_TX_PEERS: usize = 2;
 const DEFAULT_MAX_CONNECTIONS: usize = 125;
@@ -154,8 +154,7 @@ const BLOCK_PEER_BAN_SECS_NOTFOUND: u64 = 300;
 const BLOCK_PEER_BAN_SECS_TIMEOUT: u64 = 120;
 const BLOCK_PEER_BAN_SECS_PROTOCOL: u64 = 900;
 const HEADER_PEER_PROBE_COUNT: usize = 40;
-const HEADER_BATCH_QUEUE: usize = 32;
-const HEADER_LOCATOR_MAX_WALK: usize = 1024;
+const HEADER_BATCH_QUEUE: usize = 64;
 const HEADER_BAD_CHAIN_BAN_SECS: u64 = 900;
 const HEADER_BEHIND_BAN_SECS: u64 = 300;
 const HEADER_BEHIND_BAN_THRESHOLD: i32 = 1000;
@@ -6156,20 +6155,6 @@ fn init_header_cursor<S: KeyValueStore>(
     })
 }
 
-fn header_entry_from_pending_or_db<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    pending: &HashMap<Hash256, HeaderEntry>,
-    hash: &Hash256,
-) -> Result<HeaderEntry, String> {
-    if let Some(entry) = pending.get(hash) {
-        return Ok(entry.clone());
-    }
-    chainstate
-        .header_entry(hash)
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| "missing header entry while building locator".to_string())
-}
-
 fn build_download_locator<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     params: &ChainParams,
@@ -6185,32 +6170,32 @@ fn build_download_locator<S: KeyValueStore>(
         return build_locator(chainstate, &params.consensus.hash_genesis_block);
     }
 
-    let mut locator = Vec::new();
+    let mut locator = Vec::with_capacity(32);
     let mut hash = state.tip_hash;
     let mut height = state.tip_height;
     let mut step: i32 = 1;
-    let mut walked: usize = 0;
 
     loop {
         locator.push(hash);
-        if height == 0 {
+        if height <= 0 {
             break;
         }
-        let mut back = step;
-        while back > 0 && height > 0 {
-            if walked >= HEADER_LOCATOR_MAX_WALK {
-                break;
-            }
-            let entry = header_entry_from_pending_or_db(chainstate, &state.pending, &hash)?;
+        let target_height = height.saturating_sub(step).max(0);
+        // Walk uncommitted in-memory pending headers linearly until we reach the DB-backed chain,
+        // then jump directly in O(log H) using skip pointers.
+        while height > target_height && state.pending.contains_key(&hash) {
+            let entry = &state.pending[&hash];
             hash = entry.prev_hash;
-            height -= 1;
-            back -= 1;
-            walked = walked.saturating_add(1);
+            height = entry.height.saturating_sub(1);
         }
-        if walked >= HEADER_LOCATOR_MAX_WALK {
-            break;
+        if height > target_height {
+            hash = chainstate
+                .header_ancestor_hash(&hash, target_height)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| "missing header entry while building locator".to_string())?;
+            height = target_height;
         }
-        if locator.len() > 10 {
+        if locator.len() >= 10 {
             step = step.saturating_mul(2);
         }
     }
@@ -6246,37 +6231,27 @@ fn cap_header_gap<S: KeyValueStore>(
         return Ok(());
     }
 
-    let target_height = best_block_height.saturating_add(header_lead);
-    let mut hash = best_header.hash;
-    loop {
-        let entry = chainstate
-            .header_entry(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "missing header entry while capping header lead".to_string())?;
-        if entry.height <= target_height {
-            let _guard = write_lock
-                .lock()
-                .map_err(|_| "write lock poisoned".to_string())?;
-            chainstate
-                .set_best_header(&hash)
-                .map_err(|err| err.to_string())?;
-            if let Ok(mut cursor) = cursor.lock() {
-                cursor.tip_hash = Some(hash);
-                cursor.tip_height = Some(entry.height);
-                cursor.generation = cursor.generation.saturating_add(1);
-            }
-            log_info!(
-                "Capped header lead at height {} (gap {})",
-                entry.height,
-                header_lead
-            );
-            break;
-        }
-        if entry.height == 0 {
-            break;
-        }
-        hash = entry.prev_hash;
+    let target_height = best_block_height.saturating_add(header_lead).max(0);
+    let target_hash = chainstate
+        .header_ancestor_hash(&best_header.hash, target_height)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "missing header entry while capping header lead".to_string())?;
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    chainstate
+        .set_best_header(&target_hash)
+        .map_err(|err| err.to_string())?;
+    if let Ok(mut cursor) = cursor.lock() {
+        cursor.tip_hash = Some(target_hash);
+        cursor.tip_height = Some(target_height);
+        cursor.generation = cursor.generation.saturating_add(1);
     }
+    log_info!(
+        "Capped header lead at height {} (gap {})",
+        target_height,
+        header_lead
+    );
 
     Ok(())
 }
@@ -7530,27 +7505,23 @@ fn build_locator<S: KeyValueStore>(
         None => return Ok(vec![*genesis_hash]),
     };
 
-    let mut locator = Vec::new();
+    let mut locator = Vec::with_capacity(32);
     let mut hash = tip.hash;
     let mut height = tip.height;
     let mut step: i32 = 1;
 
     loop {
         locator.push(hash);
-        if height == 0 {
+        if height <= 0 {
             break;
         }
-        let mut back = step;
-        while back > 0 && height > 0 {
-            let entry = chainstate
-                .header_entry(&hash)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| "missing header entry while building locator".to_string())?;
-            hash = entry.prev_hash;
-            height -= 1;
-            back -= 1;
-        }
-        if locator.len() > 10 {
+        let target_height = height.saturating_sub(step).max(0);
+        hash = chainstate
+            .header_ancestor_hash(&hash, target_height)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "missing header entry while building locator".to_string())?;
+        height = target_height;
+        if locator.len() >= 10 {
             step = step.saturating_mul(2);
         }
     }
@@ -11089,7 +11060,7 @@ fn usage() -> String {
         "  --maxconnections  Maintain at most N total peer connections (default: 125)",
         "  --header-peers  Number of peers to probe for header sync (default: 4)",
         "  --header-peer  Header peer HOST[:PORT] to pin for header sync (repeatable)",
-        "  --header-lead  Target header lead over blocks (default: 20000, 0 disables cap)",
+        "  --header-lead  Target header lead over blocks (default: 0 = unlimited headers-first)",
         "  --tx-peers  Number of relay peers for tx inventory/tx relay (0 disables, default: 2)",
         "  --inflight-per-peer  Concurrent getdata requests per peer (default: 1)",
         "  --minrelaytxfee  Minimum relay fee-rate in zatoshis/kB (default: 100)",
@@ -11980,5 +11951,63 @@ mod tests {
             }
             _ => panic!("expected Run"),
         }
+    }
+
+    #[test]
+    fn build_locator_uses_exponential_skip_steps_to_genesis() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-locator-skip-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.join("blocks"), 1024 * 1024).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.join("blocks"), "undo", 1024 * 1024)
+            .expect("undo");
+        let chainstate = ChainState::new(store, blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+
+        let mut headers = Vec::new();
+        let mut hashes = Vec::new();
+        let mut prev = [0u8; 32];
+        for h in 0u32..40 {
+            let hdr = BlockHeader {
+                version: fluxd_primitives::block::CURRENT_VERSION,
+                prev_block: prev,
+                merkle_root: [0x11; 32],
+                final_sapling_root: [0u8; 32],
+                time: 1_700_000_000 + h * 120,
+                bits: GENESIS_REGTEST_BITS,
+                nonce: [h as u8; 32],
+                solution: vec![0xaa; 32],
+                nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            let hash = hdr.hash();
+            if h == 0 {
+                params.consensus.hash_genesis_block = hash;
+                params.consensus.checkpoints.clear();
+            }
+            prev = hash;
+            hashes.push(hash);
+            headers.push(hdr);
+        }
+        let mut batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&headers, &params.consensus, &mut batch, false)
+            .expect("insert headers");
+        chainstate.commit_batch(batch).expect("commit headers");
+
+        let locator = build_locator(&chainstate, &hashes[0]).expect("locator");
+        let locator_heights: Vec<usize> = locator
+            .iter()
+            .map(|h| hashes.iter().position(|x| x == h).expect("known hash"))
+            .collect();
+        // Top 11 step by 1 (39..=29, matching C++ CChain::GetLocator), then 2, 4, 8, 16, genesis (0).
+        assert_eq!(
+            locator_heights,
+            vec![39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 27, 23, 15, 0]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
