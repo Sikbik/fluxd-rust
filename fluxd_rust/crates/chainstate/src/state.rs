@@ -6,8 +6,8 @@ use fluxd_consensus::constants::{
     max_reorg_depth, COINBASE_MATURITY, FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1,
     FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2, FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3,
     FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4, FLUXNODE_DOS_REMOVE_AMOUNT,
-    FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC, MAX_SCRIPT_SIZE,
-    MIN_BLOCK_VERSION, MIN_PON_BLOCK_VERSION,
+    FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC, MAX_BLOCK_SIGOPS,
+    MAX_SCRIPT_SIZE, MIN_BLOCK_VERSION, MIN_PON_BLOCK_VERSION,
 };
 use fluxd_consensus::money::MAX_MONEY;
 use fluxd_consensus::upgrades::{current_epoch_branch_id, network_upgrade_active, UpgradeIndex};
@@ -61,7 +61,9 @@ use crate::validation::{validate_block_with_txids, ValidationError, ValidationFl
 use fluxd_pon::validation as pon_validation;
 use fluxd_pow::difficulty::{block_proof, HeaderInfo};
 use fluxd_pow::validation as pow_validation;
-use fluxd_script::interpreter::{verify_script, BLOCK_SCRIPT_VERIFY_FLAGS};
+use fluxd_script::interpreter::{
+    is_p2sh, p2sh_sigop_count, script_sigop_count, verify_script, BLOCK_SCRIPT_VERIFY_FLAGS,
+};
 use fluxd_script::message::verify_signed_message;
 
 struct ScriptCheck {
@@ -2551,6 +2553,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut fluxnode_tx_time = Duration::ZERO;
         let mut fluxnode_tx_count = 0u64;
         let mut fluxnode_sig_time = Duration::ZERO;
+        let mut block_sigops = 0u32;
         for (index, tx) in block.transactions.iter().enumerate() {
             let is_coinbase = index == 0;
             let txid = txids
@@ -2559,6 +2562,22 @@ impl<S: KeyValueStore> ChainState<S> {
                 .ok_or(ChainStateError::CorruptIndex(
                     "transaction id cache mismatch",
                 ))?;
+            for input in &tx.vin {
+                block_sigops = block_sigops.saturating_add(
+                    u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX),
+                );
+            }
+            for output in &tx.vout {
+                block_sigops = block_sigops.saturating_add(
+                    u32::try_from(script_sigop_count(&output.script_pubkey, false))
+                        .unwrap_or(u32::MAX),
+                );
+            }
+            if block_sigops > MAX_BLOCK_SIGOPS {
+                return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "block sigops limit exceeded",
+                )));
+            }
             if tx.fluxnode.is_some() {
                 let fluxnode_start = Instant::now();
                 self.validate_fluxnode_tx(
@@ -2736,6 +2755,20 @@ impl<S: KeyValueStore> ChainState<S> {
                                     "coinbase spend has transparent outputs",
                                 ),
                             ));
+                        }
+                    }
+                    if is_p2sh(&entry.script_pubkey) {
+                        block_sigops = block_sigops.saturating_add(
+                            u32::try_from(p2sh_sigop_count(
+                                &entry.script_pubkey,
+                                &input.script_sig,
+                            ))
+                            .unwrap_or(u32::MAX),
+                        );
+                        if block_sigops > MAX_BLOCK_SIGOPS {
+                            return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+                                "block sigops limit exceeded",
+                            )));
                         }
                     }
                     if flags.check_script {
@@ -7590,5 +7623,122 @@ mod tests {
             "pon hash does not meet target",
         ));
         assert!(!hdr_err.is_non_poisoning_block_error());
+    }
+
+    #[test]
+    fn connect_block_rejects_p2sh_sigops_over_limit() {
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+
+        // Redeem script containing 500 unprefixed OP_CHECKMULTISIG opcodes => 10,000 P2SH sigops each.
+        let redeem = vec![0xaeu8; 500];
+        let redeem_hash = hash160(&redeem);
+        let mut p2sh_spk = vec![0xa9, 0x14];
+        p2sh_spk.extend_from_slice(&redeem_hash);
+        p2sh_spk.push(0x87);
+
+        let mut script_sig = vec![0x4d]; // OP_PUSHDATA2
+        script_sig.extend_from_slice(&(redeem.len() as u16).to_le_bytes());
+        script_sig.extend_from_slice(&redeem);
+
+        // Seed 3 P2SH UTXOs (3 * 10,000 = 30,000 > MAX_BLOCK_SIGOPS = 20,000), while legacy sigops = 0.
+        let mut seed_batch = WriteBatch::new();
+        let mut inputs = Vec::new();
+        for i in 0..3u32 {
+            let outpoint = OutPoint {
+                hash: [0x33; 32],
+                index: i,
+            };
+            let entry = UtxoEntry {
+                value: 1_000,
+                script_pubkey: p2sh_spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            };
+            chainstate
+                .utxos
+                .put(&mut seed_batch, &outpoint, &entry);
+            inputs.push(TxIn {
+                prevout: outpoint,
+                script_sig: script_sig.clone(),
+                sequence: u32::MAX,
+            });
+        }
+        chainstate.commit_batch(seed_batch).expect("seed utxos");
+
+        let coinbase = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 0,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let spend_tx = make_tx(
+            inputs,
+            vec![TxOut {
+                value: 3_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: current_time_secs() as u32,
+            bits: block_bits_from_params(&params.consensus),
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        params.consensus.hash_genesis_block = header.hash();
+        let mut hbatch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header),
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .expect("insert header");
+        chainstate.commit_batch(hbatch).expect("commit header");
+
+        let block = Block {
+            header,
+            transactions: vec![coinbase, spend_tx],
+        };
+        let err = chainstate
+            .connect_block(
+                &block,
+                0,
+                &params,
+                &ValidationFlags::default(),
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect_err("must reject block exceeding P2SH sigops");
+        assert!(
+            matches!(
+                err,
+                ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "block sigops limit exceeded"
+                ))
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

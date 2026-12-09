@@ -25,6 +25,7 @@ use fluxd_primitives::transaction::{
     Transaction, TransactionEncodeError, FLUXNODE_INTERNAL_NORMAL_TX_VERSION,
     FLUXNODE_INTERNAL_P2SH_TX_VERSION, FLUXNODE_TX_UPGRADEABLE_VERSION, FLUXNODE_TX_VERSION,
 };
+use fluxd_script::interpreter::script_sigop_count;
 use fluxd_shielded::{verify_transaction, ShieldedError, ShieldedParams};
 use rayon::prelude::*;
 
@@ -803,91 +804,20 @@ fn push_data(script: &mut Vec<u8>, data: &[u8]) {
 }
 
 fn block_sigops(block: &Block) -> u32 {
-    block
-        .transactions
-        .iter()
-        .map(|tx| {
-            let input_ops: u32 = tx
-                .vin
-                .iter()
-                .map(|input| legacy_sigops(&input.script_sig))
-                .sum();
-            let output_ops: u32 = tx
-                .vout
-                .iter()
-                .map(|output| legacy_sigops(&output.script_pubkey))
-                .sum();
-            input_ops + output_ops
-        })
-        .sum()
-}
-
-fn legacy_sigops(script: &[u8]) -> u32 {
-    const OP_CHECKSIG: u8 = 0xac;
-    const OP_CHECKSIGVERIFY: u8 = 0xad;
-    const OP_CHECKMULTISIG: u8 = 0xae;
-    const OP_CHECKMULTISIGVERIFY: u8 = 0xaf;
-    const OP_PUSHDATA1: u8 = 0x4c;
-    const OP_PUSHDATA2: u8 = 0x4d;
-    const OP_PUSHDATA4: u8 = 0x4e;
-
-    let mut count = 0u32;
-    let mut cursor = 0usize;
-    while cursor < script.len() {
-        let opcode = script[cursor];
-        cursor += 1;
-        match opcode {
-            OP_CHECKSIG | OP_CHECKSIGVERIFY => count += 1,
-            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => count += 20,
-            0x01..=0x4b => {
-                let len = opcode as usize;
-                if cursor + len > script.len() {
-                    break;
-                }
-                cursor += len;
-            }
-            OP_PUSHDATA1 => {
-                if cursor >= script.len() {
-                    break;
-                }
-                let len = script[cursor] as usize;
-                cursor += 1;
-                if cursor + len > script.len() {
-                    break;
-                }
-                cursor += len;
-            }
-            OP_PUSHDATA2 => {
-                if cursor + 2 > script.len() {
-                    break;
-                }
-                let len = u16::from_le_bytes([script[cursor], script[cursor + 1]]) as usize;
-                cursor += 2;
-                if cursor + len > script.len() {
-                    break;
-                }
-                cursor += len;
-            }
-            OP_PUSHDATA4 => {
-                if cursor + 4 > script.len() {
-                    break;
-                }
-                let len = u32::from_le_bytes([
-                    script[cursor],
-                    script[cursor + 1],
-                    script[cursor + 2],
-                    script[cursor + 3],
-                ]) as usize;
-                cursor += 4;
-                if cursor + len > script.len() {
-                    break;
-                }
-                cursor += len;
-            }
-            _ => {}
+    let mut total = 0u32;
+    for tx in &block.transactions {
+        for input in &tx.vin {
+            total = total.saturating_add(
+                u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX),
+            );
+        }
+        for output in &tx.vout {
+            total = total.saturating_add(
+                u32::try_from(script_sigop_count(&output.script_pubkey, false)).unwrap_or(u32::MAX),
+            );
         }
     }
-    count
+    total
 }
 
 fn fluxnode_start_version(tx: &Transaction) -> Option<i32> {
