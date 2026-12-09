@@ -175,6 +175,7 @@ pub fn short_usage() -> String {
         hdr("ADVANCED & MAINTENANCE"),
         format!("  {}  Call any JSON-RPC method (auto-reads rpc.cookie)", col("rpc <method> [args]")),
         format!("  {}  Rebuild indexes from local blocks / resync from network", col("reindex | resync")),
+        format!("  {}  Export, import, or inspect fast-sync state snapshots", col("snapshot <export|import|inspect> <file>")),
         format!("  {}  Inspect database sizes or check integrity", col("db-info | db-integrity")),
         format!("  {}  Generate shell tab-completion (bash | zsh | fish)", col("completions <shell>")),
         String::new(),
@@ -1501,7 +1502,7 @@ fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), 
 }
 
 fn run_completions(shell: &str) -> Result<(), String> {
-    let cmds = "start lite tui status stop peers balance fluxnodes logs setup doctor rpc reindex resync db-info db-integrity completions help version";
+    let cmds = "start lite tui status stop peers balance fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions help version";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => {
             println!(

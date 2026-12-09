@@ -320,6 +320,12 @@ impl NodeMode {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SnapshotAction {
+    Export(PathBuf),
+    Import(PathBuf),
+}
+
 struct Config {
     backend: Backend,
     data_dir: PathBuf,
@@ -342,6 +348,7 @@ struct Config {
     db_info: bool,
     db_info_keys: bool,
     db_integrity: bool,
+    snapshot_action: Option<SnapshotAction>,
     miner_address: Option<String>,
     tx_confirm_target: u32,
     scan_flatfiles: bool,
@@ -427,6 +434,7 @@ enum CliAction {
     Run(Config),
     TuiAttach { endpoint: String },
     Simple(cli::SimpleCommand),
+    SnapshotInspect(PathBuf),
     PrintHelp,
     PrintAdvancedHelp,
     PrintVersion,
@@ -1496,6 +1504,26 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
         CliAction::Simple(cmd) => {
             return cli::run_simple_command(cmd);
         }
+        CliAction::SnapshotInspect(path) => {
+            let file = fs::File::open(&path)
+                .map_err(|err| format!("failed to open snapshot {}: {err}", path.display()))?;
+            let (network, height, block_hash) =
+                ChainState::<MemoryStore>::inspect_snapshot_header(file)
+                    .map_err(|err| err.to_string())?;
+            let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path": path.display().to_string(),
+                    "network": format!("{network:?}").to_ascii_lowercase(),
+                    "height": height,
+                    "block_hash": hash256_to_hex(&block_hash),
+                    "size_bytes": bytes,
+                }))
+                .map_err(|err| err.to_string())?
+            );
+            return Ok(());
+        }
         CliAction::TuiAttach { endpoint } => {
             tui::run_remote_tui(endpoint)?;
             return Ok(());
@@ -1518,6 +1546,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         && !config.db_info
         && !config.db_info_keys
         && !config.db_integrity
+        && config.snapshot_action.is_none()
         && !config.scan_flatfiles
         && !config.scan_supply
         && !config.scan_fluxnodes
@@ -1734,6 +1763,102 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 recovered.block_files_recovered,
                 recovered.undo_files_recovered
             );
+        }
+    }
+
+    if let Some(action) = &config.snapshot_action {
+        let started = Instant::now();
+        match action {
+            SnapshotAction::Export(out_path) => {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|err| {
+                            format!(
+                                "failed to create snapshot output directory {}: {err}",
+                                parent.display()
+                            )
+                        })?;
+                    }
+                }
+                let tmp_path = out_path.with_extension("fluxsnap.tmp");
+                let file = fs::File::create(&tmp_path).map_err(|err| {
+                    format!(
+                        "failed to create temp snapshot {}: {err}",
+                        tmp_path.display()
+                    )
+                })?;
+                let summary = match chainstate.export_snapshot(network, file) {
+                    Ok(summary) => summary,
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err.to_string());
+                    }
+                };
+                fs::rename(&tmp_path, out_path).map_err(|err| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!(
+                        "failed to move snapshot {} into place at {}: {err}",
+                        tmp_path.display(),
+                        out_path.display()
+                    )
+                })?;
+                let bytes = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                let elapsed = started.elapsed().as_secs_f64();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "action": "export",
+                        "path": out_path.display().to_string(),
+                        "network": format!("{:?}", summary.network).to_ascii_lowercase(),
+                        "height": summary.height,
+                        "block_hash": hash256_to_hex(&summary.block_hash),
+                        "total_records": summary.total_records,
+                        "utxo_records": summary.utxo_records,
+                        "fluxnode_records": summary.fluxnode_records,
+                        "header_records": summary.header_records,
+                        "checksum": hash256_to_hex(&summary.checksum),
+                        "size_bytes": bytes,
+                        "elapsed_secs": elapsed,
+                    }))
+                    .map_err(|err| err.to_string())?
+                );
+                return Ok(());
+            }
+            SnapshotAction::Import(in_path) => {
+                let file = fs::File::open(in_path).map_err(|err| {
+                    format!("failed to open snapshot {}: {err}", in_path.display())
+                })?;
+                let summary = chainstate
+                    .import_snapshot(network, file)
+                    .map_err(|err| err.to_string())?;
+                // Mark blocks dir as pruned so `--reindex` refuses destructive re-index
+                // when historical block flatfiles are not present.
+                let blocks_dir = data_dir.join("blocks");
+                let _ = fs::create_dir_all(&blocks_dir);
+                let _ = fs::write(
+                    blocks_dir.join(".pruned"),
+                    format!("snapshot_height={}\n", summary.height),
+                );
+                let elapsed = started.elapsed().as_secs_f64();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "action": "import",
+                        "path": in_path.display().to_string(),
+                        "network": format!("{:?}", summary.network).to_ascii_lowercase(),
+                        "height": summary.height,
+                        "block_hash": hash256_to_hex(&summary.block_hash),
+                        "total_records": summary.total_records,
+                        "utxo_records": summary.utxo_records,
+                        "fluxnode_records": summary.fluxnode_records,
+                        "header_records": summary.header_records,
+                        "checksum": hash256_to_hex(&summary.checksum),
+                        "elapsed_secs": elapsed,
+                    }))
+                    .map_err(|err| err.to_string())?
+                );
+                return Ok(());
+            }
         }
     }
 
@@ -10242,6 +10367,7 @@ where
     let mut db_info = false;
     let mut db_info_keys = false;
     let mut db_integrity = false;
+    let mut snapshot_action: Option<SnapshotAction> = None;
     let mut scan_flatfiles = false;
     let mut scan_supply = false;
     let mut scan_fluxnodes = false;
@@ -10393,6 +10519,34 @@ where
             "db-integrity" => {
                 db_integrity = true;
                 let _ = args.next();
+            }
+            "snapshot" => {
+                let _ = args.next();
+                let sub = args.next().ok_or_else(|| {
+                    "missing snapshot subcommand (expected: export <file> | import <file> | inspect <file>)"
+                        .to_string()
+                })?;
+                let path_arg = args.next().ok_or_else(|| {
+                    format!("missing file path for `snapshot {sub} <file>`")
+                })?;
+                match sub.as_str() {
+                    "export" => {
+                        snapshot_action = Some(SnapshotAction::Export(PathBuf::from(path_arg)));
+                        tui = false;
+                    }
+                    "import" => {
+                        snapshot_action = Some(SnapshotAction::Import(PathBuf::from(path_arg)));
+                        tui = false;
+                    }
+                    "inspect" => {
+                        return Ok(CliAction::SnapshotInspect(PathBuf::from(path_arg)));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown snapshot subcommand '{other}' (expected export | import | inspect)"
+                        ));
+                    }
+                }
             }
             "scan-flatfiles" => {
                 scan_flatfiles = true;
@@ -11914,6 +12068,7 @@ where
         db_info,
         db_info_keys,
         db_integrity,
+        snapshot_action,
         miner_address,
         tx_confirm_target,
         scan_flatfiles,
@@ -13276,6 +13431,36 @@ mod tests {
                 assert!(!cfg.active_fluxnode.pon_minter);
             }
             _ => panic!("expected Run"),
+        }
+
+        // Fast-sync snapshot subcommands (`export`, `import`, `inspect`).
+        match parse(&["snapshot", "export", "/tmp/snap.fluxsnap", "--testnet"])
+            .expect("snapshot export")
+        {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.network, Network::Testnet);
+                assert!(!cfg.tui);
+                assert_eq!(
+                    cfg.snapshot_action,
+                    Some(SnapshotAction::Export(PathBuf::from("/tmp/snap.fluxsnap")))
+                );
+            }
+            _ => panic!("expected Run"),
+        }
+        match parse(&["snapshot", "import", "/tmp/snap.fluxsnap"]).expect("snapshot import") {
+            CliAction::Run(cfg) => {
+                assert_eq!(
+                    cfg.snapshot_action,
+                    Some(SnapshotAction::Import(PathBuf::from("/tmp/snap.fluxsnap")))
+                );
+            }
+            _ => panic!("expected Run"),
+        }
+        match parse(&["snapshot", "inspect", "/tmp/snap.fluxsnap"]).expect("snapshot inspect") {
+            CliAction::SnapshotInspect(path) => {
+                assert_eq!(path, PathBuf::from("/tmp/snap.fluxsnap"));
+            }
+            _ => panic!("expected SnapshotInspect"),
         }
     }
 
