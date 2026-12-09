@@ -5988,7 +5988,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                         }
                     }
                     let validate_start = Instant::now();
-                    let val_res = match &headers {
+                    let val_res = run_blocking_inline(|| match &headers {
                         HeaderBatch::Full(full) => chainstate
                             .validate_headers_batch_with_cache(
                                 full,
@@ -6008,7 +6008,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                                 )
                                 .map(|_| ())
                         }
-                    };
+                    });
                     if let Err(err) = val_res {
                         log_warn!("header validation failed: {err}");
                         download_state.reset(chainstate.as_ref(), &params)?;
@@ -6616,32 +6616,38 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 }
             }
         }
-        if let Err(err) = queue_or_commit_headers(
-            chainstate.as_ref(),
-            params.as_ref(),
-            &write_lock,
-            &mut pending,
-            MAX_PENDING_HEADER_BATCHES,
-            header_lead,
-            header_verify_workers,
-            &header_metrics,
-            headers,
-        ) {
+        let commit_res = run_blocking_inline(|| {
+            queue_or_commit_headers(
+                chainstate.as_ref(),
+                params.as_ref(),
+                &write_lock,
+                &mut pending,
+                MAX_PENDING_HEADER_BATCHES,
+                header_lead,
+                header_verify_workers,
+                &header_metrics,
+                headers,
+            )
+        });
+        if let Err(err) = commit_res {
             if err.contains("write lock poisoned") {
                 return Err(err);
             }
             log_warn!("header commit rejected peer batch (continuing): {err}");
             continue;
         }
-        if let Err(err) = drain_ready_header_batches(
-            chainstate.as_ref(),
-            params.as_ref(),
-            &write_lock,
-            &mut pending,
-            header_lead,
-            header_verify_workers,
-            &header_metrics,
-        ) {
+        let drain_res = run_blocking_inline(|| {
+            drain_ready_header_batches(
+                chainstate.as_ref(),
+                params.as_ref(),
+                &write_lock,
+                &mut pending,
+                header_lead,
+                header_verify_workers,
+                &header_metrics,
+            )
+        });
+        if let Err(err) = drain_res {
             if err.contains("write lock poisoned") {
                 return Err(err);
             }
@@ -10988,8 +10994,12 @@ where
     }
 
     let host_ram_mb = detect_host_ram_mb();
+    let host_cores = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(4);
     let profile_was_auto = profile.is_none();
     let active_profile = profile.unwrap_or_else(|| RunProfile::select_auto(host_ram_mb, node_mode));
+    let hw_workers = compute_hardware_workers(host_cores, active_profile);
     {
         macro_rules! set_default {
             ($var:ident, $set:ident, $value:expr) => {
@@ -11025,19 +11035,36 @@ where
                 set_default!(db_write_buffer_mb, db_write_buffer_set, 160);
                 set_default!(db_journal_mb, db_journal_set, 320);
                 set_default!(db_memtable_mb, db_memtable_set, 16);
-                set_default!(db_flush_workers, db_flush_workers_set, 1);
-                set_default!(db_compaction_workers, db_compaction_workers_set, 2);
+                set_default!(
+                    db_flush_workers,
+                    db_flush_workers_set,
+                    hw_workers.db_flush_workers
+                );
+                set_default!(
+                    db_compaction_workers,
+                    db_compaction_workers_set,
+                    hw_workers.db_compaction_workers
+                );
                 set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
                 set_default!(utxo_cache_entries, utxo_cache_entries_set, 40_000);
-                set_default!(header_verify_workers, header_verify_workers_set, 1);
+                set_default!(header_verify_workers, header_verify_workers_set, 0);
                 set_default!(verify_workers, verify_workers_set, 0);
                 set_default!(verify_queue, verify_queue_set, 0);
-                set_default!(shielded_workers, shielded_workers_set, 1);
+                set_default!(shielded_workers, shielded_workers_set, 0);
                 set_default!(ibd_batch_mb, ibd_batch_mb_set, 16);
             }
             RunProfile::Default => {
-                // Uses lean balanced DEFAULT_* constants above.
+                set_default!(
+                    db_flush_workers,
+                    db_flush_workers_set,
+                    hw_workers.db_flush_workers
+                );
+                set_default!(
+                    db_compaction_workers,
+                    db_compaction_workers_set,
+                    hw_workers.db_compaction_workers
+                );
             }
             RunProfile::High => {
                 set_default!(getdata_batch, getdata_batch_set, 256);
@@ -11053,8 +11080,16 @@ where
                 set_default!(db_write_buffer_mb, db_write_buffer_set, 640);
                 set_default!(db_journal_mb, db_journal_set, 1280);
                 set_default!(db_memtable_mb, db_memtable_set, 64);
-                set_default!(db_flush_workers, db_flush_workers_set, 2);
-                set_default!(db_compaction_workers, db_compaction_workers_set, 4);
+                set_default!(
+                    db_flush_workers,
+                    db_flush_workers_set,
+                    hw_workers.db_flush_workers
+                );
+                set_default!(
+                    db_compaction_workers,
+                    db_compaction_workers_set,
+                    hw_workers.db_compaction_workers
+                );
                 set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
                 set_default!(utxo_cache_entries, utxo_cache_entries_set, 350_000);
@@ -11065,19 +11100,25 @@ where
         if profile_was_auto {
             match host_ram_mb {
                 Some(ram) => log_info!(
-                    "Resource profile: {} (auto-selected for {} MiB host RAM, mode={})",
+                    "Resource profile: {} (auto-selected for {} MiB host RAM, {} CPU cores, mode={})",
                     active_profile.as_str(),
                     ram,
+                    host_cores,
                     node_mode.as_str()
                 ),
                 None => log_info!(
-                    "Resource profile: {} (auto-selected, mode={})",
+                    "Resource profile: {} (auto-selected for {} CPU cores, mode={})",
                     active_profile.as_str(),
+                    host_cores,
                     node_mode.as_str()
                 ),
             }
         } else {
-            log_info!("Resource profile: {}", active_profile.as_str());
+            log_info!(
+                "Resource profile: {} ({} CPU cores)",
+                active_profile.as_str(),
+                host_cores
+            );
         }
     }
 
@@ -11454,6 +11495,64 @@ fn default_p2p_addr(network: Network) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
 }
 
+/// Runs synchronous CPU/disk work without stalling Tokio's multi-threaded async reactor.
+fn run_blocking_inline<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HardwareWorkerPlan {
+    verify_workers: usize,
+    shielded_workers: usize,
+    header_verify_workers: usize,
+    db_flush_workers: usize,
+    db_compaction_workers: usize,
+}
+
+fn compute_hardware_workers(cores: usize, profile: RunProfile) -> HardwareWorkerPlan {
+    let cores = cores.max(1);
+    // Reserve 1 core for async P2P/RPC I/O and sequential commit when cores >= 3.
+    let compute_cores = if cores >= 3 { cores - 1 } else { cores };
+    // Block decode/verify workers and shielded Groth16 workers are complementary
+    // (shielded threads sleep at 0% CPU during transparent blocks), so size both
+    // from full compute_cores instead of starving verify_workers down to 1 thread.
+    let verify_workers = match profile {
+        RunProfile::Low => compute_cores.clamp(1, 4),
+        RunProfile::Default => compute_cores.clamp(1, 16),
+        RunProfile::High => compute_cores.clamp(1, 32),
+    };
+    let shielded_workers = match profile {
+        RunProfile::Low => (compute_cores / 2).clamp(1, 2),
+        RunProfile::Default => compute_cores.clamp(1, 8),
+        RunProfile::High => compute_cores.clamp(1, 16),
+    };
+    let header_verify_workers = match profile {
+        RunProfile::Low => compute_cores.clamp(1, 4),
+        RunProfile::Default => compute_cores.clamp(1, 16),
+        RunProfile::High => compute_cores.clamp(1, 32),
+    };
+    let (db_flush_workers, db_compaction_workers) = match profile {
+        RunProfile::Low => (1, (cores / 2).clamp(1, 2)),
+        RunProfile::Default => ((cores / 4).clamp(1, 3), (cores / 2).clamp(2, 6)),
+        RunProfile::High => ((cores / 3).clamp(2, 4), ((cores * 2) / 3).clamp(3, 8)),
+    };
+    HardwareWorkerPlan {
+        verify_workers,
+        shielded_workers,
+        header_verify_workers,
+        db_flush_workers,
+        db_compaction_workers,
+    }
+}
+
 fn resolve_verify_settings(
     config: &Config,
     getdata_batch: usize,
@@ -11463,19 +11562,16 @@ fn resolve_verify_settings(
     let cores = std::thread::available_parallelism()
         .map(|value| value.get())
         .unwrap_or(4);
-    let reserved = if cores >= 3 { 1 } else { 0 };
-    let available = cores.saturating_sub(reserved).max(1);
+    let plan = compute_hardware_workers(cores, config.profile);
     let shielded_workers = if config.shielded_workers > 0 {
         config.shielded_workers
     } else {
-        // Shielded proof verification becomes the dominant cost on mainnet, so default to roughly
-        // half of available cores, leaving the remainder for block validation/connect + async IO.
-        ((available + 1) / 2).max(1)
+        plan.shielded_workers
     };
     let verify_workers = if config.verify_workers > 0 {
         config.verify_workers
     } else {
-        available.saturating_sub(shielded_workers).max(1)
+        plan.verify_workers
     };
     let inflight = getdata_batch
         .saturating_mul(inflight_per_peer.max(1))
@@ -11498,13 +11594,10 @@ fn resolve_header_verify_workers(config: &Config) -> usize {
     if config.header_verify_workers > 0 {
         return config.header_verify_workers;
     }
-    // Header POW verification can saturate CPU if allowed to use all cores; reserve a little headroom
-    // for block connect/verification.
-    std::thread::available_parallelism()
+    let cores = std::thread::available_parallelism()
         .map(|value| value.get())
-        .unwrap_or(1)
-        .saturating_sub(2)
-        .max(1)
+        .unwrap_or(4);
+    compute_hardware_workers(cores, config.profile).header_verify_workers
 }
 
 fn usage() -> String {
@@ -12668,5 +12761,27 @@ mod tests {
             .expect_err("non-contiguous batch must not coalesce");
         assert_eq!(rejected.len(), 1);
         assert_eq!(b1.len(), 2);
+    }
+
+    #[test]
+    fn hardware_worker_plan_scales_across_core_counts_without_starving_verify() {
+        let low_2 = compute_hardware_workers(2, RunProfile::Low);
+        assert_eq!(low_2.verify_workers, 2);
+        assert_eq!(low_2.header_verify_workers, 2);
+        assert_eq!(low_2.shielded_workers, 1);
+
+        // 4-core machine must never starve verify_workers down to 1 thread.
+        let def_4 = compute_hardware_workers(4, RunProfile::Default);
+        assert_eq!(def_4.verify_workers, 3);
+        assert_eq!(def_4.shielded_workers, 3);
+        assert_eq!(def_4.header_verify_workers, 3);
+
+        // 16-core High machine utilizes multi-core verification and DB background workers.
+        let high_16 = compute_hardware_workers(16, RunProfile::High);
+        assert_eq!(high_16.verify_workers, 15);
+        assert_eq!(high_16.shielded_workers, 15);
+        assert_eq!(high_16.header_verify_workers, 15);
+        assert_eq!(high_16.db_flush_workers, 4);
+        assert_eq!(high_16.db_compaction_workers, 8);
     }
 }
