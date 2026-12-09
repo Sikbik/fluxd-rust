@@ -425,6 +425,9 @@ struct VerifySettings {
     ibd_batch_bytes: usize,
 }
 
+const HEADER_DOWNLOAD_PENDING_CAP: usize = 8_192;
+const HEADER_DOWNLOAD_PENDING_KEEP_MARGIN: i32 = 512;
+
 struct HeaderDownloadState {
     tip_hash: Hash256,
     tip_height: i32,
@@ -462,6 +465,21 @@ impl HeaderDownloadState {
         self.pending.clear();
         self.cache = HeaderValidationCache::default();
         Ok(())
+    }
+
+    /// Prunes already-committed entries from `pending` so headers-first sync over
+    /// millions of headers uses <1 MiB RAM instead of growing unboundedly.
+    fn prune_committed(&mut self, committed_height: i32) {
+        if self.pending.len() <= HEADER_DOWNLOAD_PENDING_CAP {
+            return;
+        }
+        let cutoff = committed_height.saturating_sub(HEADER_DOWNLOAD_PENDING_KEEP_MARGIN);
+        if cutoff <= 0 {
+            return;
+        }
+        let tip_hash = self.tip_hash;
+        self.pending
+            .retain(|hash, entry| *hash == tip_hash || entry.height >= cutoff);
     }
 }
 
@@ -753,6 +771,17 @@ impl AddrBook {
         }
     }
 
+    fn has_cmpheaders_peer(&self, min_height: i32) -> bool {
+        let now = unix_now_secs();
+        match self.entries.lock() {
+            Ok(book) => book.iter().any(|(addr, entry)| {
+                entry.last_version >= fluxd_consensus::constants::PROTOCOL_VERSION
+                    && addr_is_eligible(addr, entry, now, min_height)
+            }),
+            Err(_) => false,
+        }
+    }
+
     fn snapshot(&self) -> Vec<(SocketAddr, AddrBookEntry)> {
         let now = unix_now_secs();
         match self.entries.lock() {
@@ -845,7 +874,7 @@ fn addr_score(entry: &AddrBookEntry, now: u64, min_height: i32) -> i64 {
         score += 350;
     }
     if entry.last_version >= fluxd_consensus::constants::PROTOCOL_VERSION {
-        score += 150;
+        score += 400;
     }
     if entry.last_rtt_ms > 0 {
         if entry.last_rtt_ms <= 40 {
@@ -5761,6 +5790,10 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
             peer.remote_user_agent()
         );
         let peer_addr = peer.addr();
+        let peer_supports_cmpheaders =
+            peer.remote_version() >= fluxd_consensus::constants::PROTOCOL_VERSION;
+        let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
+        let mut legacy_batches = 0usize;
         let mut last_headers_at = Instant::now();
         let mut timeout_failures = 0usize;
         let mut probing = true;
@@ -5771,7 +5804,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 break;
             }
             let remote_height = peer.remote_height();
+            let mut committed_header_height = 0i32;
             if let Some(best_header) = chainstate.best_header().map_err(|err| err.to_string())? {
+                committed_header_height = best_header.height;
                 if best_header.height > download_state.tip_height {
                     download_state.reset(chainstate.as_ref(), &params)?;
                 }
@@ -5934,9 +5969,29 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     addr_book.record_success(peer_addr, &peer);
                     probing = false;
                     last_headers_at = Instant::now();
+                    let is_full_batch = matches!(&headers, HeaderBatch::Full(_));
                     log_debug!("Received {} headers", headers.len());
                     if header_tx.send(headers).await.is_err() {
                         return Ok(());
+                    }
+                    download_state.prune_committed(committed_header_height);
+                    // If we are still far below the latest checkpoint and stuck on a legacy
+                    // <170021 peer (160 full headers/RTT + Equihash PoW), switch as soon as a
+                    // v9.1.0+ `cmpheaders` peer (2,000 compact headers/RTT, 0 PoW) is known.
+                    if is_full_batch
+                        && !peer_supports_cmpheaders
+                        && download_state.tip_height.saturating_add(2_000) < latest_checkpoint
+                    {
+                        legacy_batches = legacy_batches.saturating_add(1);
+                        if legacy_batches >= 4
+                            && addr_book.has_cmpheaders_peer(download_state.tip_height)
+                        {
+                            log_debug!(
+                                "Switching off legacy header peer {peer_addr} (v{}) to probe cmpheaders v170021+ peer",
+                                peer.remote_version()
+                            );
+                            break;
+                        }
                     }
                 }
                 Ok(Err(err)) => {
@@ -5998,11 +6053,12 @@ async fn connect_to_cached_seed(
     }
     if !preferred_candidates.is_empty() {
         preferred_candidates.shuffle(&mut rand::thread_rng());
+        let preferred_target = target_peers.min(preferred_candidates.len()).clamp(1, 3);
         let peers = connect_to_candidates(
             &preferred_candidates,
             params.message_start,
             start_height,
-            1,
+            preferred_target,
             addr_book,
             peer_ctx,
         )
@@ -6126,7 +6182,24 @@ async fn connect_to_candidates(
     peers
 }
 
-fn pick_best_height_peer(mut peers: Vec<Peer>) -> Option<Peer> {
+/// Ranking key for selecting the best header-sync peer.
+///
+/// Strongly prefers protocol >= 170021 (`cmpheaders`: 2,000 compact headers/RTT, 0 Equihash PoW
+/// vs 160 full headers/RTT) among peers within 16 blocks of the highest observed tip, breaking
+/// ties by highest height and then lowest handshake RTT.
+fn rank_header_peer_key(
+    remote_version: i32,
+    remote_height: i32,
+    rtt_ms: u32,
+    max_height: i32,
+) -> (bool, bool, i32, std::cmp::Reverse<u32>) {
+    let near_tip = max_height <= 0 || remote_height >= max_height.saturating_sub(16);
+    let supports_cmpheaders = remote_version >= fluxd_consensus::constants::PROTOCOL_VERSION;
+    let rtt = if rtt_ms == 0 { u32::MAX } else { rtt_ms };
+    (near_tip, supports_cmpheaders, remote_height, std::cmp::Reverse(rtt))
+}
+
+fn pick_best_height_peer(peers: Vec<Peer>) -> Option<Peer> {
     if peers.is_empty() {
         return None;
     }
@@ -6135,12 +6208,14 @@ fn pick_best_height_peer(mut peers: Vec<Peer>) -> Option<Peer> {
         .map(|peer| peer.remote_height())
         .max()
         .unwrap_or(-1);
-    let mut top_peers: Vec<Peer> = peers
-        .drain(..)
-        .filter(|peer| peer.remote_height() == max_height)
-        .collect();
-    top_peers.shuffle(&mut rand::thread_rng());
-    top_peers.pop()
+    peers.into_iter().max_by_key(|peer| {
+        rank_header_peer_key(
+            peer.remote_version(),
+            peer.remote_height(),
+            peer.handshake_rtt_ms(),
+            max_height,
+        )
+    })
 }
 fn init_header_cursor<S: KeyValueStore>(
     chainstate: &ChainState<S>,
@@ -12369,5 +12444,57 @@ mod tests {
         assert!(acc2 && done2);
         assert!(coord.is_done());
         assert_eq!(coord.received.len(), 4);
+    }
+
+    #[test]
+    fn header_peer_ranking_prefers_cmpheaders_and_low_rtt() {
+        let max_height = 2_300_000;
+        let legacy_tip = rank_header_peer_key(170_020, max_height, 10, max_height);
+        let cmp_slow = rank_header_peer_key(170_021, max_height - 2, 180, max_height);
+        let cmp_fast = rank_header_peer_key(170_021, max_height - 2, 25, max_height);
+        let cmp_stale = rank_header_peer_key(170_021, max_height - 500, 10, max_height);
+
+        // Protocol 170021 near tip beats legacy 170020 even if legacy is 2 blocks ahead.
+        assert!(cmp_slow > legacy_tip);
+        assert!(cmp_fast > cmp_slow);
+        // Stale peer far behind tip loses to near-tip legacy peer.
+        assert!(legacy_tip > cmp_stale);
+    }
+
+    #[test]
+    fn header_download_state_prunes_committed_entries_and_preserves_tip() {
+        let mut pending = HashMap::new();
+        for h in 0..10_000i32 {
+            let mut hash = [0u8; 32];
+            hash[..4].copy_from_slice(&h.to_le_bytes());
+            pending.insert(
+                hash,
+                HeaderEntry {
+                    prev_hash: [0u8; 32],
+                    skip_hash: [0u8; 32],
+                    height: h,
+                    chainwork: [0u8; 32],
+                    time: h as u32,
+                    bits: 0,
+                    status: 0,
+                },
+            );
+        }
+        let mut tip_hash = [0u8; 32];
+        tip_hash[..4].copy_from_slice(&9_999i32.to_le_bytes());
+        let mut state = HeaderDownloadState {
+            tip_hash,
+            tip_height: 9_999,
+            pending,
+            cache: HeaderValidationCache::default(),
+        };
+
+        state.prune_committed(9_000);
+        // Heights >= 9000 - 512 (8488) plus tip_hash remain; older committed entries pruned.
+        assert!(state.pending.contains_key(&tip_hash));
+        assert!(state.pending.len() < 2_000);
+        let mut old_hash = [0u8; 32];
+        old_hash[..4].copy_from_slice(&100i32.to_le_bytes());
+        assert!(!state.pending.contains_key(&old_hash));
     }
 }
