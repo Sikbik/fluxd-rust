@@ -539,29 +539,30 @@ impl Mempool {
     }
 
     pub fn remove_with_descendants(&mut self, txid: &Hash256) -> Vec<MempoolEntry> {
+        // Iterative post-order DFS so arbitrarily deep unconfirmed chains cannot overflow the stack.
         let mut visited: HashSet<Hash256> = HashSet::new();
         let mut order: Vec<Hash256> = Vec::new();
+        let mut stack: Vec<(Hash256, bool)> = vec![(*txid, false)];
 
-        fn visit(
-            mempool: &Mempool,
-            txid: Hash256,
-            visited: &mut HashSet<Hash256>,
-            order: &mut Vec<Hash256>,
-        ) {
-            if !visited.insert(txid) {
-                return;
+        while let Some((current, expanded)) = stack.pop() {
+            if expanded {
+                order.push(current);
+                continue;
             }
-            if let Some(children) = mempool.children.get(&txid) {
+            if !visited.insert(current) {
+                continue;
+            }
+            stack.push((current, true));
+            if let Some(children) = self.children.get(&current) {
                 for child in children {
-                    visit(mempool, *child, visited, order);
+                    if !visited.contains(child) {
+                        stack.push((*child, false));
+                    }
                 }
             }
-            order.push(txid);
         }
 
-        visit(self, *txid, &mut visited, &mut order);
-
-        let mut removed = Vec::new();
+        let mut removed = Vec::with_capacity(order.len());
         for txid in order {
             if let Some(entry) = self.remove(&txid) {
                 removed.push(entry);
@@ -1649,6 +1650,60 @@ mod tests {
             binding_sig: [0u8; 64],
             fluxnode: None,
         }
+    }
+
+    #[test]
+    fn remove_with_descendants_handles_deep_chain_without_stack_overflow() {
+        const CHAIN_LEN: usize = 5_000;
+        let mut mempool = Mempool::new(64 * 1024 * 1024);
+        let mut prev_txid = [0u8; 32];
+        let mut root_txid = [0u8; 32];
+
+        for i in 0..CHAIN_LEN {
+            let mut txid = [0u8; 32];
+            txid[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            if i == 0 {
+                root_txid = txid;
+            }
+            let prevout = OutPoint {
+                hash: prev_txid,
+                index: 0,
+            };
+            let tx = dummy_tx(
+                vec![TxIn {
+                    prevout: prevout.clone(),
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                }],
+                vec![TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            let entry = MempoolEntry {
+                txid,
+                tx,
+                raw: vec![0u8; 64],
+                time: 1,
+                height: 1,
+                fee: 100,
+                value_in: 1_100,
+                modified_size: 64,
+                priority: 0.0,
+                was_clear_at_entry: false,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints: vec![prevout],
+                parents: if i > 0 { vec![prev_txid] } else { Vec::new() },
+            };
+            let _ = mempool.insert(entry);
+            prev_txid = txid;
+        }
+
+        assert_eq!(mempool.entries.len(), CHAIN_LEN);
+        let removed = mempool.remove_with_descendants(&root_txid);
+        assert_eq!(removed.len(), CHAIN_LEN);
+        assert!(mempool.entries.is_empty());
     }
 
     #[test]

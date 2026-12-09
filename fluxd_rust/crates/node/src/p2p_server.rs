@@ -402,6 +402,9 @@ async fn handle_inv(
             if guard.contains(&vector.hash) || guard.has_orphan(&vector.hash) {
                 continue;
             }
+            if requested.len() >= 4_096 {
+                requested.clear();
+            }
             if requested.insert(vector.hash) {
                 to_request.push(vector.hash);
                 if to_request.len() >= MAX_INBOUND_TX_REQUEST {
@@ -473,6 +476,9 @@ async fn handle_tx<S: KeyValueStore>(
                 parent_txids.retain(|hash| *hash != [0u8; 32]);
                 let mut to_request = Vec::new();
                 for parent in parent_txids {
+                    if requested.len() >= 4_096 {
+                        requested.clear();
+                    }
                     if requested.insert(parent) {
                         to_request.push(parent);
                         if to_request.len() >= MAX_INBOUND_TX_REQUEST {

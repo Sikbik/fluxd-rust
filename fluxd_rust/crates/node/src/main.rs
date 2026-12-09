@@ -650,7 +650,8 @@ fn addr_is_eligible(addr: &SocketAddr, entry: &AddrBookEntry, now: u64, min_heig
         return false;
     }
 
-    if min_height > 0 && entry.last_height > 0 && entry.last_height + 100 < min_height {
+    if min_height > 0 && entry.last_height > 0 && entry.last_height.saturating_add(100) < min_height
+    {
         return false;
     }
 

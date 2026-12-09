@@ -17,6 +17,8 @@ use crate::stats::MempoolMetrics;
 
 const TX_GETDATA_BATCH: usize = 128;
 const TX_KNOWN_CAP: usize = 50_000;
+const TX_REQUESTED_CAP: usize = 4_096;
+const MAX_TX_GETDATA_SERVE: usize = 256;
 const TX_RECONNECT_DELAY_SECS: u64 = 3;
 const TX_REJECT_LOG_INTERVAL_SECS: u64 = 60;
 
@@ -213,8 +215,11 @@ async fn handle_peer_message<S: KeyValueStore>(
                     if guard.contains(&txid) || guard.has_orphan(&txid) {
                         continue;
                     }
-                    if requested.insert(txid) {
+                    if touch_requested(requested, txid) {
                         to_request.push(txid);
+                        if to_request.len() >= TX_GETDATA_BATCH {
+                            break;
+                        }
                     }
                 }
             }
@@ -272,8 +277,11 @@ async fn handle_peer_message<S: KeyValueStore>(
 
                         let mut to_request = Vec::new();
                         for parent in parent_txids {
-                            if requested.insert(parent) {
+                            if touch_requested(requested, parent) {
                                 to_request.push(parent);
+                                if to_request.len() >= TX_GETDATA_BATCH {
+                                    break;
+                                }
                             }
                         }
                         if !to_request.is_empty() {
@@ -397,9 +405,25 @@ async fn handle_peer_message<S: KeyValueStore>(
             if txids.is_empty() {
                 return Ok(());
             }
-            let raws = mempool_raws(mempool, &txids)?;
-            for raw in raws {
-                peer.send_message("tx", &raw).await?;
+            let mut seen = HashSet::with_capacity(txids.len().min(MAX_TX_GETDATA_SERVE));
+            let mut served = 0usize;
+            for txid in txids {
+                if !seen.insert(txid) {
+                    continue;
+                }
+                if served >= MAX_TX_GETDATA_SERVE {
+                    break;
+                }
+                let raw = {
+                    let guard = mempool
+                        .lock()
+                        .map_err(|_| "mempool lock poisoned".to_string())?;
+                    guard.get(&txid).map(|entry| entry.raw.clone())
+                };
+                if let Some(raw) = raw {
+                    peer.send_message("tx", &raw).await?;
+                    served += 1;
+                }
             }
         }
         "mempool" => {
@@ -477,20 +501,11 @@ fn should_announce_tx(
     fee_rate_per_kb(entry.fee, entry.size()) >= peer_fee_filter_per_kb
 }
 
-fn mempool_raws(
-    mempool: &Mutex<mempool::Mempool>,
-    txids: &[Hash256],
-) -> Result<Vec<Vec<u8>>, String> {
-    let guard = mempool
-        .lock()
-        .map_err(|_| "mempool lock poisoned".to_string())?;
-    let mut raws = Vec::new();
-    for txid in txids {
-        if let Some(entry) = guard.get(txid) {
-            raws.push(entry.raw.clone());
-        }
+fn touch_requested(requested: &mut HashSet<Hash256>, txid: Hash256) -> bool {
+    if requested.len() >= TX_REQUESTED_CAP {
+        requested.clear();
     }
-    Ok(raws)
+    requested.insert(txid)
 }
 
 fn mempool_txids(
