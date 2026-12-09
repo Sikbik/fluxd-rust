@@ -4724,6 +4724,21 @@ pub(crate) fn harvest_addr_payload(
     addr_book.insert_many(filtered)
 }
 
+pub(crate) fn harvest_addrv2_payload(
+    addr_book: &AddrBook,
+    payload: &[u8],
+    default_port: u16,
+) -> usize {
+    let Ok(addrs) = p2p::parse_addrv2(payload) else {
+        return 0;
+    };
+    let filtered: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| is_routable_peer_addr(*addr, default_port))
+        .collect();
+    addr_book.insert_many(filtered)
+}
+
 async fn addr_discovery_loop(
     params: Arc<ChainParams>,
     seed_addrs: Arc<Vec<SocketAddr>>,
@@ -4817,6 +4832,14 @@ async fn discover_addrs_from_peer(
         match message {
             Ok(Ok((command, payload))) => match command.as_str() {
                 "addr" => match parse_addr(&payload) {
+                    Ok(addrs) => new_addrs.extend(
+                        addrs
+                            .into_iter()
+                            .filter(|addr| is_routable_peer_addr(*addr, default_port)),
+                    ),
+                    Err(err) => return Err(err),
+                },
+                "addrv2" => match p2p::parse_addrv2(&payload) {
                     Ok(addrs) => new_addrs.extend(
                         addrs
                             .into_iter()
@@ -10105,6 +10128,11 @@ async fn handle_aux_message(
         "addr" => {
             if let Some((addr_book, default_port)) = addr_harvest {
                 let _ = harvest_addr_payload(addr_book, payload, default_port);
+            }
+        }
+        "addrv2" => {
+            if let Some((addr_book, default_port)) = addr_harvest {
+                let _ = harvest_addrv2_payload(addr_book, payload, default_port);
             }
         }
         _ => {}

@@ -18,10 +18,10 @@ use tokio::time::{timeout, Duration};
 
 use crate::mempool;
 use crate::p2p::{
-    build_addr_payload, build_blocktxn_payload, build_cmpctblock_payload, build_cmpheaders_payload,
-    build_headers_payload, build_inv_payload, parse_addr, parse_feefilter, parse_getblocktxn,
-    parse_getheaders, parse_inv, parse_reject, parse_sendcmpct, Peer, PeerKind,
-    MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
+    build_addr_payload, build_addrv2_payload, build_blocktxn_payload, build_cmpctblock_payload,
+    build_cmpheaders_payload, build_headers_payload, build_inv_payload, parse_addr, parse_addrv2,
+    parse_feefilter, parse_getblocktxn, parse_getheaders, parse_inv, parse_reject, parse_sendcmpct,
+    Peer, PeerKind, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
 };
 use crate::stats::MempoolMetrics;
 
@@ -381,8 +381,13 @@ async fn handle_inbound_message<S: KeyValueStore>(
                 .duration_since(UNIX_EPOCH)
                 .map(|value| value.as_secs() as u32)
                 .unwrap_or(0);
-            let payload = build_addr_payload(&sample, now);
-            send_message_limited(peer, limiter, "addr", &payload).await?;
+            if peer.wants_addrv2() {
+                let payload = build_addrv2_payload(&sample, now);
+                send_message_limited(peer, limiter, "addrv2", &payload).await?;
+            } else {
+                let payload = build_addr_payload(&sample, now);
+                send_message_limited(peer, limiter, "addr", &payload).await?;
+            }
         }
         "addr" => {
             if let Ok(addrs) = parse_addr(payload) {
@@ -390,6 +395,18 @@ async fn handle_inbound_message<S: KeyValueStore>(
                 if inserted > 0 {
                     log_debug!(
                         "Addr discovery: learned {} addrs from {} (inbound)",
+                        inserted,
+                        remote_addr
+                    );
+                }
+            }
+        }
+        "addrv2" => {
+            if let Ok(addrs) = parse_addrv2(payload) {
+                let inserted = addr_book.insert_many(addrs);
+                if inserted > 0 {
+                    log_debug!(
+                        "Addr discovery: learned {} addrv2 addrs from {} (inbound)",
                         inserted,
                         remote_addr
                     );

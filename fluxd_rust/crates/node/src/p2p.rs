@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -286,6 +286,7 @@ pub struct Peer {
     remote_services: u64,
     remote_user_agent: String,
     handshake_rtt_ms: u32,
+    peer_wants_addrv2: bool,
     kind: PeerKind,
     addr: SocketAddr,
     registry_id: u64,
@@ -317,6 +318,7 @@ impl Peer {
             remote_services: 0,
             remote_user_agent: String::new(),
             handshake_rtt_ms: 0,
+            peer_wants_addrv2: false,
             kind,
             addr,
             registry_id,
@@ -346,6 +348,7 @@ impl Peer {
             remote_services: 0,
             remote_user_agent: String::new(),
             handshake_rtt_ms: 0,
+            peer_wants_addrv2: false,
             kind,
             addr,
             registry_id,
@@ -509,7 +512,12 @@ impl Peer {
                         self.remote_height,
                     );
                     got_version = true;
+                    // BIP 155: advertise `addrv2` support after receiving `version` and before `verack`.
+                    let _ = self.send_message("sendaddrv2", &[]).await;
                     self.send_message("verack", &[]).await?;
+                }
+                "sendaddrv2" => {
+                    self.peer_wants_addrv2 = true;
                 }
                 "verack" => {
                     got_verack = true;
@@ -553,6 +561,10 @@ impl Peer {
 
     pub fn handshake_rtt_ms(&self) -> u32 {
         self.handshake_rtt_ms
+    }
+
+    pub fn wants_addrv2(&self) -> bool {
+        self.peer_wants_addrv2
     }
 
     pub fn remote_user_agent(&self) -> &str {
@@ -834,6 +846,111 @@ pub fn build_addr_payload(addrs: &[SocketAddr], now: u32) -> Vec<u8> {
             IpAddr::V6(ip6) => ip6.octets(),
         };
         encoder.write_bytes(&ip_bytes);
+        encoder.write_bytes(&addr.port().to_be_bytes());
+    }
+    encoder.into_inner()
+}
+
+/// BIP 155 network IDs.
+const BIP155_NET_IPV4: u8 = 0x01;
+const BIP155_NET_IPV6: u8 = 0x02;
+const BIP155_NET_TORV2: u8 = 0x03;
+const BIP155_NET_TORV3: u8 = 0x04;
+const BIP155_NET_I2P: u8 = 0x05;
+const BIP155_NET_CJDNS: u8 = 0x06;
+const BIP155_MAX_ADDR_LEN: usize = 512;
+
+/// Parses a BIP 155 `addrv2` message payload, returning routable IPv4/IPv6 `SocketAddr`s
+/// while validating and skipping non-IP overlay network entries (Tor/I2P/CJDNS) per spec.
+pub fn parse_addrv2(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
+    let mut decoder = Decoder::new(payload);
+    let count = decoder.read_varint().map_err(|err| err.to_string())?;
+    let count = usize::try_from(count).map_err(|_| "addrv2 count too large".to_string())?;
+    if count > MAX_ADDR_RESULTS {
+        return Err("addrv2 count too large".to_string());
+    }
+    let mut addrs = Vec::with_capacity(decoder.bounded_capacity(count, 10));
+    for _ in 0..count {
+        let _time = decoder.read_u32_le().map_err(|err| err.to_string())?;
+        let _services = decoder.read_varint().map_err(|err| err.to_string())?;
+        let net_id = decoder.read_u8().map_err(|err| err.to_string())?;
+        let addr_len = decoder.read_varint().map_err(|err| err.to_string())?;
+        let addr_len =
+            usize::try_from(addr_len).map_err(|_| "addrv2 address length overflow".to_string())?;
+        if addr_len > BIP155_MAX_ADDR_LEN {
+            return Err("addrv2 address length exceeds BIP 155 limit".to_string());
+        }
+        let addr_bytes = decoder.read_bytes(addr_len).map_err(|err| err.to_string())?;
+        let port_bytes = decoder.read_bytes(2).map_err(|err| err.to_string())?;
+        let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
+
+        // Enforce BIP 155 known network byte lengths.
+        let expected_len = match net_id {
+            BIP155_NET_IPV4 => Some(4),
+            BIP155_NET_IPV6 => Some(16),
+            BIP155_NET_TORV2 => Some(10),
+            BIP155_NET_TORV3 => Some(32),
+            BIP155_NET_I2P => Some(32),
+            BIP155_NET_CJDNS => Some(16),
+            _ => None,
+        };
+        if let Some(expected) = expected_len {
+            if addr_len != expected {
+                return Err(format!(
+                    "addrv2 network {net_id} length mismatch: expected {expected}, got {addr_len}"
+                ));
+            }
+        }
+        if port == 0 {
+            continue;
+        }
+        let ip = match net_id {
+            BIP155_NET_IPV4 => {
+                let octets: [u8; 4] = addr_bytes
+                    .try_into()
+                    .map_err(|_| "invalid ipv4 length".to_string())?;
+                IpAddr::V4(Ipv4Addr::from(octets))
+            }
+            BIP155_NET_IPV6 => {
+                let octets: [u8; 16] = addr_bytes
+                    .try_into()
+                    .map_err(|_| "invalid ipv6 length".to_string())?;
+                let ip6 = Ipv6Addr::from(octets);
+                if ip6.to_ipv4_mapped().is_some() {
+                    // BIP 155: IPv4-mapped IPv6 addresses are invalid in addrv2; ignore.
+                    continue;
+                }
+                IpAddr::V6(ip6)
+            }
+            _ => continue,
+        };
+        if ip.is_unspecified() || ip.is_loopback() {
+            continue;
+        }
+        addrs.push(SocketAddr::new(ip, port));
+    }
+    Ok(addrs)
+}
+
+/// Encodes IPv4/IPv6 peer addresses into a BIP 155 `addrv2` payload.
+pub fn build_addrv2_payload(addrs: &[SocketAddr], now: u32) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(9 + addrs.len().saturating_mul(26));
+    encoder.write_varint(addrs.len() as u64);
+    for addr in addrs {
+        encoder.write_u32_le(now);
+        encoder.write_varint(NODE_NETWORK);
+        match addr.ip() {
+            IpAddr::V4(ip4) => {
+                encoder.write_u8(BIP155_NET_IPV4);
+                encoder.write_varint(4);
+                encoder.write_bytes(&ip4.octets());
+            }
+            IpAddr::V6(ip6) => {
+                encoder.write_u8(BIP155_NET_IPV6);
+                encoder.write_varint(16);
+                encoder.write_bytes(&ip6.octets());
+            }
+        }
         encoder.write_bytes(&addr.port().to_be_bytes());
     }
     encoder.into_inner()
@@ -1216,5 +1333,58 @@ mod tests {
         let decoded_resp = parse_blocktxn(&raw_resp).expect("decode blocktxn");
         assert_eq!(decoded_resp.block_hash, resp.block_hash);
         assert_eq!(decoded_resp.txn.len(), 1);
+    }
+
+    #[test]
+    fn addrv2_wire_roundtrip_and_mixed_network_ids() {
+        let v4: SocketAddr = "203.0.113.5:16125".parse().expect("v4");
+        let v6: SocketAddr = "[2001:db8::42]:16125".parse().expect("v6");
+        let encoded = build_addrv2_payload(&[v4, v6], 1_750_000_000);
+        let decoded = parse_addrv2(&encoded).expect("decode addrv2");
+        assert_eq!(decoded, vec![v4, v6]);
+
+        // Mixed payload containing IPv4 + TorV3 (32-byte overlay, skipped cleanly) + IPv6.
+        let mut mixed = Encoder::new();
+        mixed.write_varint(3);
+        // Entry 1: IPv4
+        mixed.write_u32_le(1_750_000_000);
+        mixed.write_varint(NODE_NETWORK);
+        mixed.write_u8(BIP155_NET_IPV4);
+        mixed.write_varint(4);
+        mixed.write_bytes(&[198, 51, 100, 9]);
+        mixed.write_bytes(&16125u16.to_be_bytes());
+        // Entry 2: TorV3 (32 bytes)
+        mixed.write_u32_le(1_750_000_000);
+        mixed.write_varint(NODE_NETWORK);
+        mixed.write_u8(BIP155_NET_TORV3);
+        mixed.write_varint(32);
+        mixed.write_bytes(&[0xab; 32]);
+        mixed.write_bytes(&16125u16.to_be_bytes());
+        // Entry 3: IPv6
+        mixed.write_u32_le(1_750_000_000);
+        mixed.write_varint(NODE_NETWORK);
+        mixed.write_u8(BIP155_NET_IPV6);
+        mixed.write_varint(16);
+        mixed.write_bytes(&Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 7).octets());
+        mixed.write_bytes(&16125u16.to_be_bytes());
+        let parsed = parse_addrv2(&mixed.into_inner()).expect("decode mixed addrv2");
+        assert_eq!(
+            parsed,
+            vec![
+                "198.51.100.9:16125".parse::<SocketAddr>().unwrap(),
+                "[2001:db8::7]:16125".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        // Wrong byte length for known network ID (IPv4 with 5 bytes) must error.
+        let mut bad = Encoder::new();
+        bad.write_varint(1);
+        bad.write_u32_le(1_750_000_000);
+        bad.write_varint(NODE_NETWORK);
+        bad.write_u8(BIP155_NET_IPV4);
+        bad.write_varint(5);
+        bad.write_bytes(&[1, 2, 3, 4, 5]);
+        bad.write_bytes(&16125u16.to_be_bytes());
+        assert!(parse_addrv2(&bad.into_inner()).is_err());
     }
 }

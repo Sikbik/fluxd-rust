@@ -694,6 +694,9 @@ async fn handle_peer_message<S: KeyValueStore>(
         "addr" => {
             let _ = crate::harvest_addr_payload(addr_book, payload, params.default_port);
         }
+        "addrv2" => {
+            let _ = crate::harvest_addrv2_payload(addr_book, payload, params.default_port);
+        }
         "ping" => peer.send_message("pong", payload).await?,
         "version" => peer.send_message("verack", &[]).await?,
         _ => {}
