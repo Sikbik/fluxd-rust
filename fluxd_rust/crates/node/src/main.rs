@@ -53,6 +53,7 @@ mod pon_minter;
 pub mod pq_vault;
 mod rpc;
 pub mod ssp;
+pub mod ssp_relay;
 mod stats;
 mod tui;
 mod tx_relay;
