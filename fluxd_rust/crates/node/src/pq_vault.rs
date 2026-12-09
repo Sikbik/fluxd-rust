@@ -34,12 +34,16 @@ use zeroize::Zeroize;
 
 pub const PQ_VAULT_PREIMAGE_LEN: usize = 32;
 pub const PQ_VAULT_REDEEM_SCRIPT_LEN: usize = 70;
+pub const PQ_MULTISIG_REDEEM_SCRIPT_LEN: usize = 141;
 
+const OP_0: u8 = 0x00;
+const OP_2: u8 = 0x52;
 const OP_EQUALVERIFY: u8 = 0x88;
 const OP_SHA256: u8 = 0xa8;
 const OP_HASH160: u8 = 0xa9;
 const OP_EQUAL: u8 = 0x87;
 const OP_CHECKSIG: u8 = 0xac;
+const OP_CHECKMULTISIG: u8 = 0xae;
 const OP_PUSHDATA1: u8 = 0x4c;
 
 /// A newly generated single-use quantum-resistant P2SH hash-vault.
@@ -221,6 +225,268 @@ pub fn sign_pq_vault_input(
     Ok(())
 }
 
+/// Zero-fork 2-of-2 Quantum-Resistant Multisig Vault specification.
+///
+/// ## Redeem Script (141 bytes — 100% standard on live Flux mainnet & C++ `fluxd` v9.1.0)
+/// ```text
+/// OP_SHA256 <32B commit_1> OP_EQUALVERIFY
+/// OP_SHA256 <32B commit_2> OP_EQUALVERIFY
+/// OP_2 <33B sorted_pk1> <33B sorted_pk2> OP_2 OP_CHECKMULTISIG
+/// ```
+///
+/// Moving funds requires BOTH independent secp256k1 signatures AND BOTH independent
+/// 256-bit SHA-256 secret preimages (one per cosigner). Even a quantum adversary who
+/// compromises ECDSA AND one cosigner device cannot spend without both hash preimages.
+pub struct PqMultisigVaultSpec {
+    pub address: String,
+    pub script_pubkey: Vec<u8>,
+    pub redeem_script: Vec<u8>,
+    pub pubkeys_sorted: [[u8; 33]; 2],
+    pub commits_sorted: [Hash256; 2],
+    pub preimages_sorted: [[u8; PQ_VAULT_PREIMAGE_LEN]; 2],
+}
+
+impl Drop for PqMultisigVaultSpec {
+    fn drop(&mut self) {
+        self.preimages_sorted[0].zeroize();
+        self.preimages_sorted[1].zeroize();
+    }
+}
+
+/// Parsed fields of a canonical 141-byte 2-of-2 PQ multisig redeem script.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParsedPqMultisig {
+    pub commits: [Hash256; 2],
+    pub pubkeys: [[u8; 33]; 2],
+}
+
+/// Builds the canonical 141-byte 2-of-2 Quantum Multisig redeem script.
+/// Keys and their paired commitments are sorted lexicographically by compressed pubkey.
+pub fn build_pq_multisig_redeem_script(
+    pk_a: &[u8; 33],
+    commit_a: &Hash256,
+    pk_b: &[u8; 33],
+    commit_b: &Hash256,
+) -> Result<Vec<u8>, String> {
+    if pk_a == pk_b {
+        return Err("2-of-2 PQ multisig requires two distinct public keys".to_string());
+    }
+    PublicKey::from_slice(pk_a).map_err(|_| "invalid compressed secp256k1 pubkey A".to_string())?;
+    PublicKey::from_slice(pk_b).map_err(|_| "invalid compressed secp256k1 pubkey B".to_string())?;
+
+    let ((pk1, c1), (pk2, c2)) = if pk_a < pk_b {
+        ((pk_a, commit_a), (pk_b, commit_b))
+    } else {
+        ((pk_b, commit_b), (pk_a, commit_a))
+    };
+
+    let mut script = Vec::with_capacity(PQ_MULTISIG_REDEEM_SCRIPT_LEN);
+    script.push(OP_SHA256);
+    script.push(0x20);
+    script.extend_from_slice(c1);
+    script.push(OP_EQUALVERIFY);
+    script.push(OP_SHA256);
+    script.push(0x20);
+    script.extend_from_slice(c2);
+    script.push(OP_EQUALVERIFY);
+    script.push(OP_2);
+    script.push(0x21);
+    script.extend_from_slice(pk1);
+    script.push(0x21);
+    script.extend_from_slice(pk2);
+    script.push(OP_2);
+    script.push(OP_CHECKMULTISIG);
+    debug_assert_eq!(script.len(), PQ_MULTISIG_REDEEM_SCRIPT_LEN);
+    Ok(script)
+}
+
+/// Parses a canonical 141-byte 2-of-2 PQ multisig redeem script.
+pub fn parse_pq_multisig_redeem_script(script: &[u8]) -> Option<ParsedPqMultisig> {
+    if script.len() != PQ_MULTISIG_REDEEM_SCRIPT_LEN {
+        return None;
+    }
+    if script[0] != OP_SHA256
+        || script[1] != 0x20
+        || script[34] != OP_EQUALVERIFY
+        || script[35] != OP_SHA256
+        || script[36] != 0x20
+        || script[69] != OP_EQUALVERIFY
+        || script[70] != OP_2
+        || script[71] != 0x21
+        || script[105] != 0x21
+        || script[139] != OP_2
+        || script[140] != OP_CHECKMULTISIG
+    {
+        return None;
+    }
+    if (script[72] != 0x02 && script[72] != 0x03) || (script[106] != 0x02 && script[106] != 0x03) {
+        return None;
+    }
+    let mut c1 = [0u8; 32];
+    let mut c2 = [0u8; 32];
+    let mut pk1 = [0u8; 33];
+    let mut pk2 = [0u8; 33];
+    c1.copy_from_slice(&script[2..34]);
+    c2.copy_from_slice(&script[37..69]);
+    pk1.copy_from_slice(&script[72..105]);
+    pk2.copy_from_slice(&script[106..139]);
+    Some(ParsedPqMultisig {
+        commits: [c1, c2],
+        pubkeys: [pk1, pk2],
+    })
+}
+
+/// Generates a fresh 2-of-2 Quantum-Resistant Multisig Vault with two CSPRNG 256-bit preimages.
+pub fn generate_pq_multisig_vault(
+    pk_a: &[u8; 33],
+    pk_b: &[u8; 33],
+    network: Network,
+) -> Result<PqMultisigVaultSpec, String> {
+    let mut preimage_a = [0u8; PQ_VAULT_PREIMAGE_LEN];
+    let mut preimage_b = [0u8; PQ_VAULT_PREIMAGE_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut preimage_a);
+    rand::rngs::OsRng.fill_bytes(&mut preimage_b);
+    generate_pq_multisig_vault_with_preimages(pk_a, preimage_a, pk_b, preimage_b, network)
+}
+
+/// Deterministic constructor from explicit 32-byte preimages (supports collaborative setup & tests).
+pub fn generate_pq_multisig_vault_with_preimages(
+    pk_a: &[u8; 33],
+    preimage_a: [u8; PQ_VAULT_PREIMAGE_LEN],
+    pk_b: &[u8; 33],
+    preimage_b: [u8; PQ_VAULT_PREIMAGE_LEN],
+    network: Network,
+) -> Result<PqMultisigVaultSpec, String> {
+    let commit_a = sha256(&preimage_a);
+    let commit_b = sha256(&preimage_b);
+    let redeem_script = build_pq_multisig_redeem_script(pk_a, &commit_a, pk_b, &commit_b)?;
+    let script_pubkey = pq_vault_script_pubkey(&redeem_script);
+    let address = script_pubkey_to_address(&script_pubkey, network)
+        .ok_or_else(|| "failed to encode 2-of-2 PQ multisig P2SH address".to_string())?;
+
+    let (pubkeys_sorted, commits_sorted, preimages_sorted) = if pk_a < pk_b {
+        ([*pk_a, *pk_b], [commit_a, commit_b], [preimage_a, preimage_b])
+    } else {
+        ([*pk_b, *pk_a], [commit_b, commit_a], [preimage_b, preimage_a])
+    };
+
+    Ok(PqMultisigVaultSpec {
+        address,
+        script_pubkey,
+        redeem_script,
+        pubkeys_sorted,
+        commits_sorted,
+        preimages_sorted,
+    })
+}
+
+/// Produces one cosigner's low-S DER ECDSA signature (`DER || SIGHASH_ALL`) for a 2-of-2 PQ multisig input.
+pub fn sign_pq_multisig_partial(
+    tx: &Transaction,
+    input_index: usize,
+    amount: i64,
+    consensus_branch_id: u32,
+    secret_key: &SecretKey,
+    redeem_script: &[u8],
+) -> Result<([u8; 33], Vec<u8>), String> {
+    if input_index >= tx.vin.len() {
+        return Err("input index out of range".to_string());
+    }
+    let parsed = parse_pq_multisig_redeem_script(redeem_script)
+        .ok_or_else(|| "redeem script is not a canonical 2-of-2 PQ multisig vault".to_string())?;
+    let secp = Secp256k1::new();
+    let signer_pk = PublicKey::from_secret_key(&secp, secret_key).serialize();
+    if signer_pk != parsed.pubkeys[0] && signer_pk != parsed.pubkeys[1] {
+        return Err("signing key is not one of the two keys in this 2-of-2 PQ vault".to_string());
+    }
+
+    let sighash = signature_hash(
+        tx,
+        Some(input_index),
+        redeem_script,
+        amount,
+        SighashType(SIGHASH_ALL),
+        consensus_branch_id,
+    )
+    .map_err(|err| format!("failed to compute 2-of-2 PQ multisig sighash: {err}"))?;
+
+    let msg = Message::from_digest(sighash);
+    let mut sig = secp.sign_ecdsa(&msg, secret_key);
+    sig.normalize_s();
+    let mut sig_bytes = sig.serialize_der().to_vec();
+    sig_bytes.push(SIGHASH_ALL as u8);
+    Ok((signer_pk, sig_bytes))
+}
+
+/// Assembles the final push-only `scriptSig` for a 2-of-2 Quantum Multisig Vault input from
+/// both cosigners' signatures and both 32-byte preimages (in any order), and self-verifies
+/// under `STANDARD_SCRIPT_VERIFY_FLAGS`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_pq_multisig_input(
+    tx: &mut Transaction,
+    input_index: usize,
+    amount: i64,
+    consensus_branch_id: u32,
+    sig_a: (&[u8; 33], &[u8]),
+    sig_b: (&[u8; 33], &[u8]),
+    preimage_a: &[u8; PQ_VAULT_PREIMAGE_LEN],
+    preimage_b: &[u8; PQ_VAULT_PREIMAGE_LEN],
+    redeem_script: &[u8],
+) -> Result<(), String> {
+    if input_index >= tx.vin.len() {
+        return Err("input index out of range".to_string());
+    }
+    let parsed = parse_pq_multisig_redeem_script(redeem_script)
+        .ok_or_else(|| "redeem script is not a canonical 2-of-2 PQ multisig vault".to_string())?;
+
+    // Order signatures to match [sorted_pk1, sorted_pk2].
+    let (ordered_sig1, ordered_sig2) = if *sig_a.0 == parsed.pubkeys[0] && *sig_b.0 == parsed.pubkeys[1] {
+        (sig_a.1, sig_b.1)
+    } else if *sig_b.0 == parsed.pubkeys[0] && *sig_a.0 == parsed.pubkeys[1] {
+        (sig_b.1, sig_a.1)
+    } else {
+        return Err("signatures do not cover both public keys in this 2-of-2 PQ vault".to_string());
+    };
+
+    // Match both preimages against [commit_1, commit_2] in either order.
+    let ha = sha256(preimage_a);
+    let hb = sha256(preimage_b);
+    let (ordered_p1, ordered_p2) = if ha == parsed.commits[0] && hb == parsed.commits[1] {
+        (preimage_a, preimage_b)
+    } else if hb == parsed.commits[0] && ha == parsed.commits[1] {
+        (preimage_b, preimage_a)
+    } else {
+        return Err("preimages do not match both SHA-256 commitments in this 2-of-2 PQ vault".to_string());
+    };
+
+    // Stack execution order (bottom -> top):
+    //   OP_0 <sig1> <sig2> <preimage_2> <preimage_1> <redeem_script>
+    let mut script_sig = Vec::with_capacity(
+        1 + ordered_sig1.len() + ordered_sig2.len() + 2 * PQ_VAULT_PREIMAGE_LEN + redeem_script.len() + 12,
+    );
+    script_sig.push(OP_0);
+    push_minimal_data(&mut script_sig, ordered_sig1)?;
+    push_minimal_data(&mut script_sig, ordered_sig2)?;
+    push_minimal_data(&mut script_sig, ordered_p2)?;
+    push_minimal_data(&mut script_sig, ordered_p1)?;
+    push_minimal_data(&mut script_sig, redeem_script)?;
+    tx.vin[input_index].script_sig = script_sig;
+
+    let script_pubkey = pq_vault_script_pubkey(redeem_script);
+    verify_script(
+        &tx.vin[input_index].script_sig,
+        &script_pubkey,
+        tx,
+        input_index,
+        amount,
+        STANDARD_SCRIPT_VERIFY_FLAGS,
+        consensus_branch_id,
+    )
+    .map_err(|err| format!("2-of-2 PQ multisig self-verification failed: {err:?}"))?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +604,100 @@ mod tests {
             &wrong_sk,
             &preimage,
             &vault.redeem_script,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pq_multisig_2of2_roundtrip_passes_full_standard_verification() {
+        let secp = Secp256k1::new();
+        let sk_a = SecretKey::from_slice(&[0x31; 32]).expect("sk_a");
+        let sk_b = SecretKey::from_slice(&[0x77; 32]).expect("sk_b");
+        let pk_a = PublicKey::from_secret_key(&secp, &sk_a).serialize();
+        let pk_b = PublicKey::from_secret_key(&secp, &sk_b).serialize();
+        let pre_a = [0xa1; 32];
+        let pre_b = [0xb2; 32];
+
+        // Deterministic regardless of argument order (pk_a, pk_b) vs (pk_b, pk_a).
+        let v1 = generate_pq_multisig_vault_with_preimages(&pk_a, pre_a, &pk_b, pre_b, Network::Mainnet)
+            .expect("v1");
+        let v2 = generate_pq_multisig_vault_with_preimages(&pk_b, pre_b, &pk_a, pre_a, Network::Mainnet)
+            .expect("v2");
+        assert_eq!(v1.address, v2.address);
+        assert_eq!(v1.redeem_script, v2.redeem_script);
+        assert!(v1.address.starts_with("t3"));
+        assert_eq!(v1.redeem_script.len(), PQ_MULTISIG_REDEEM_SCRIPT_LEN);
+
+        let params = fluxd_consensus::params::chain_params(Network::Mainnet);
+        let test_height =
+            params.consensus.upgrades[UpgradeIndex::Acadia.as_usize()].activation_height + 10;
+        let branch_id = current_epoch_branch_id(test_height, &params.consensus.upgrades);
+
+        let mut tx = sample_sapling_spend_tx(v1.script_pubkey.clone(), 99_990_000);
+        let (pka_out, siga) =
+            sign_pq_multisig_partial(&tx, 0, 100_000_000, branch_id, &sk_a, &v1.redeem_script)
+                .expect("sig A");
+        let (pkb_out, sigb) =
+            sign_pq_multisig_partial(&tx, 0, 100_000_000, branch_id, &sk_b, &v1.redeem_script)
+                .expect("sig B");
+
+        // Deliberately pass signatures & preimages in reversed order to verify automatic sorting.
+        assemble_pq_multisig_input(
+            &mut tx,
+            0,
+            100_000_000,
+            branch_id,
+            (&pkb_out, &sigb),
+            (&pka_out, &siga),
+            &pre_b,
+            &pre_a,
+            &v1.redeem_script,
+        )
+        .expect("assemble and verify 2-of-2 PQ multisig");
+
+        // Compact & 100% standard on live Flux mainnet (<< 1,650 B scriptSig limit).
+        assert!(tx.vin[0].script_sig.len() < 400);
+
+        verify_script(
+            &tx.vin[0].script_sig,
+            &v1.script_pubkey,
+            &tx,
+            0,
+            100_000_000,
+            STANDARD_SCRIPT_VERIFY_FLAGS,
+            branch_id,
+        )
+        .expect("full standard verification");
+
+        // Wrong preimage B must fail even with BOTH valid ECDSA signatures!
+        let mut bad_pre = pre_b;
+        bad_pre[0] ^= 0xff;
+        let mut tx_bad = sample_sapling_spend_tx(v1.script_pubkey.clone(), 99_990_000);
+        assert!(assemble_pq_multisig_input(
+            &mut tx_bad,
+            0,
+            100_000_000,
+            branch_id,
+            (&pka_out, &siga),
+            (&pkb_out, &sigb),
+            &pre_a,
+            &bad_pre,
+            &v1.redeem_script,
+        )
+        .is_err());
+
+        // Single signature duplicated must fail even with BOTH valid preimages!
+        let mut tx_dup = sample_sapling_spend_tx(v1.script_pubkey.clone(), 99_990_000);
+        assert!(assemble_pq_multisig_input(
+            &mut tx_dup,
+            0,
+            100_000_000,
+            branch_id,
+            (&pka_out, &siga),
+            (&pka_out, &siga),
+            &pre_a,
+            &pre_b,
+            &v1.redeem_script,
         )
         .is_err());
     }
