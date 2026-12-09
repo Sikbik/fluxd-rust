@@ -93,6 +93,7 @@ use fluxd_shielded::{
 };
 use fluxd_storage::fjall::{FjallOptions, FjallStore};
 use fluxd_storage::memory::MemoryStore;
+use fluxd_storage::overlay::{OverlayFlushStats, OverlayMetrics, WriteOverlayStore};
 use fluxd_storage::{KeyValueStore, StoreError, WriteBatch};
 use fs2::FileExt;
 use rand::seq::SliceRandom;
@@ -129,6 +130,8 @@ const DEFAULT_DB_JOURNAL_MB: u64 = 2048;
 const DEFAULT_DB_MEMTABLE_MB: u64 = 64;
 const DEFAULT_DB_FLUSH_WORKERS: usize = 2;
 const DEFAULT_DB_COMPACTION_WORKERS: usize = 4;
+const DEFAULT_IBD_BATCH_MB: u64 = 32;
+const IBD_BATCH_MIN_BLOCKS: usize = 8;
 const READ_TIMEOUT_SECS: u64 = 120;
 const READ_TIMEOUT_RETRIES: usize = 3;
 const BLOCK_READ_TIMEOUT_SECS: u64 = 30;
@@ -342,6 +345,7 @@ struct Config {
     verify_workers: usize,
     verify_queue: usize,
     shielded_workers: usize,
+    ibd_batch_mb: u64,
     zmq: zmq::ZmqConfig,
 }
 
@@ -377,6 +381,7 @@ struct VerifySettings {
     verify_workers: usize,
     verify_queue: usize,
     shielded_workers: usize,
+    ibd_batch_bytes: usize,
 }
 
 struct HeaderDownloadState {
@@ -871,6 +876,12 @@ struct VerifyJob {
     height: i32,
     block: Arc<Block>,
     bytes: Arc<Vec<u8>>,
+    pre_flags: Arc<ValidationFlags>,
+    consensus: Arc<fluxd_consensus::params::ConsensusParams>,
+    shielded_enabled: bool,
+    shielded_params: Option<Arc<ShieldedParams>>,
+    validation_metrics: Option<Arc<fluxd_chainstate::validation::ValidationMetrics>>,
+    event_tx: crossbeam_channel::Sender<PipelineEvent>,
 }
 
 struct ReceivedBlock {
@@ -892,6 +903,10 @@ struct ShieldedJob {
     hash: fluxd_consensus::Hash256,
     height: i32,
     block: Arc<Block>,
+    consensus: Arc<fluxd_consensus::params::ConsensusParams>,
+    params: Arc<ShieldedParams>,
+    validation_metrics: Option<Arc<fluxd_chainstate::validation::ValidationMetrics>>,
+    event_tx: crossbeam_channel::Sender<PipelineEvent>,
 }
 
 struct ShieldedResult {
@@ -911,23 +926,206 @@ enum PipelineEvent {
     Shielded(ShieldedResult),
 }
 
+/// Persistent worker pool shared across IBD batches to avoid spawning and joining OS threads
+/// on every block batch.
+struct VerifyPool {
+    verify_tx: Option<crossbeam_channel::Sender<VerifyJob>>,
+    shielded_tx: Option<crossbeam_channel::Sender<ShieldedJob>>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl VerifyPool {
+    fn new(settings: VerifySettings) -> Self {
+        let verify_queue = settings.verify_queue.max(1);
+        let (verify_tx, verify_rx) = bounded::<VerifyJob>(verify_queue);
+        let (shielded_tx, shielded_rx) = unbounded::<ShieldedJob>();
+        let mut handles = Vec::new();
+
+        for idx in 0..settings.verify_workers.max(1) {
+            let verify_rx = verify_rx.clone();
+            let shielded_tx = shielded_tx.clone();
+            let handle = thread::Builder::new()
+                .name(format!("fluxd-verify-{idx}"))
+                .spawn(move || {
+                    while let Ok(job) = verify_rx.recv() {
+                        let block_size = u32::try_from(job.bytes.len()).unwrap_or(u32::MAX);
+                        let (txids, error) = match validate_block_with_txids_and_size(
+                            job.block.as_ref(),
+                            job.height,
+                            &job.consensus,
+                            &job.pre_flags,
+                            Some(block_size),
+                        ) {
+                            Ok(txids) => (txids, None),
+                            Err(err) => {
+                                let msg = err.to_string();
+                                let non_poisoning =
+                                    fluxd_chainstate::state::ChainStateError::from(err)
+                                        .is_non_poisoning_block_error();
+                                (Vec::new(), Some((msg, non_poisoning)))
+                            }
+                        };
+                        let mut needs_shielded = false;
+                        if error.is_none()
+                            && job.shielded_enabled
+                            && block_needs_shielded(job.block.as_ref())
+                        {
+                            if let Some(params) = job.shielded_params {
+                                needs_shielded = true;
+                                let shielded_job = ShieldedJob {
+                                    hash: job.hash,
+                                    height: job.height,
+                                    block: Arc::clone(&job.block),
+                                    consensus: Arc::clone(&job.consensus),
+                                    params,
+                                    validation_metrics: job.validation_metrics,
+                                    event_tx: job.event_tx.clone(),
+                                };
+                                if shielded_tx.send(shielded_job).is_err() {
+                                    let _ = job.event_tx.send(PipelineEvent::Verify(VerifyResult {
+                                        hash: job.hash,
+                                        height: job.height,
+                                        block: job.block,
+                                        bytes: job.bytes,
+                                        txids,
+                                        needs_shielded,
+                                        error: Some(("shielded queue closed".to_string(), true)),
+                                    }));
+                                    continue;
+                                }
+                            }
+                        }
+                        let _ = job.event_tx.send(PipelineEvent::Verify(VerifyResult {
+                            hash: job.hash,
+                            height: job.height,
+                            block: job.block,
+                            bytes: job.bytes,
+                            txids,
+                            needs_shielded,
+                            error,
+                        }));
+                    }
+                })
+                .expect("spawn fluxd verify worker");
+            handles.push(handle);
+        }
+
+        for idx in 0..settings.shielded_workers.max(1) {
+            let shielded_rx = shielded_rx.clone();
+            let handle = thread::Builder::new()
+                .name(format!("fluxd-shielded-{idx}"))
+                .spawn(move || {
+                    while let Ok(job) = shielded_rx.recv() {
+                        let result = verify_shielded_block(
+                            job.block.as_ref(),
+                            job.height,
+                            &job.consensus,
+                            &job.params,
+                            job.validation_metrics.as_deref(),
+                        );
+                        let _ = job.event_tx.send(PipelineEvent::Shielded(ShieldedResult {
+                            hash: job.hash,
+                            error: result.err(),
+                        }));
+                    }
+                })
+                .expect("spawn fluxd shielded worker");
+            handles.push(handle);
+        }
+
+        Self {
+            verify_tx: Some(verify_tx),
+            shielded_tx: Some(shielded_tx),
+            handles,
+        }
+    }
+
+    fn submit(&self, job: VerifyJob) -> Result<(), String> {
+        self.verify_tx
+            .as_ref()
+            .ok_or_else(|| "verify pool closed".to_string())?
+            .send(job)
+            .map_err(|_| "verify queue closed".to_string())
+    }
+}
+
+impl Drop for VerifyPool {
+    fn drop(&mut self) {
+        self.verify_tx.take();
+        self.shielded_tx.take();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+trait IbdBatchControl {
+    fn enable_ibd_buffering(&self) {}
+    fn ibd_dirty_bytes(&self) -> usize {
+        0
+    }
+    fn disable_and_flush_ibd_buffer(&self) -> Result<OverlayFlushStats, StoreError> {
+        Ok(OverlayFlushStats::default())
+    }
+}
+
+impl IbdBatchControl for MemoryStore {}
+
 pub(crate) enum Store {
-    Memory(MemoryStore),
-    Fjall(FjallStore),
+    Memory(WriteOverlayStore<MemoryStore>),
+    Fjall(WriteOverlayStore<FjallStore>),
 }
 
 impl Store {
+    pub fn memory() -> Self {
+        Store::Memory(WriteOverlayStore::new(MemoryStore::new()))
+    }
+
+    pub fn fjall(store: FjallStore) -> Self {
+        Store::Fjall(WriteOverlayStore::new(store))
+    }
+
     pub fn fjall_telemetry_snapshot(&self) -> Option<fluxd_storage::fjall::FjallTelemetrySnapshot> {
         match self {
-            Store::Fjall(store) => Some(store.telemetry_snapshot()),
+            Store::Fjall(store) => Some(store.inner().telemetry_snapshot()),
             Store::Memory(_) => None,
         }
     }
 
     pub fn column_disk_space(&self, column: fluxd_storage::Column) -> Option<u64> {
         match self {
-            Store::Fjall(store) => Some(store.column_disk_space(column)),
+            Store::Fjall(store) => Some(store.inner().column_disk_space(column)),
             Store::Memory(_) => None,
+        }
+    }
+
+    pub fn ibd_overlay_metrics(&self) -> OverlayMetrics {
+        match self {
+            Store::Memory(store) => store.metrics(),
+            Store::Fjall(store) => store.metrics(),
+        }
+    }
+}
+
+impl IbdBatchControl for Store {
+    fn enable_ibd_buffering(&self) {
+        match self {
+            Store::Memory(store) => store.enable_buffering(),
+            Store::Fjall(store) => store.enable_buffering(),
+        }
+    }
+
+    fn ibd_dirty_bytes(&self) -> usize {
+        match self {
+            Store::Memory(store) => store.dirty_bytes(),
+            Store::Fjall(store) => store.dirty_bytes(),
+        }
+    }
+
+    fn disable_and_flush_ibd_buffer(&self) -> Result<OverlayFlushStats, StoreError> {
+        match self {
+            Store::Memory(store) => store.disable_and_flush(),
+            Store::Fjall(store) => store.disable_and_flush(),
         }
     }
 }
@@ -3113,7 +3311,7 @@ fn open_store(
     reset_columns: Vec<fluxd_storage::Column>,
 ) -> Result<Store, String> {
     match backend {
-        Backend::Memory => Ok(Store::Memory(MemoryStore::new())),
+        Backend::Memory => Ok(Store::memory()),
         Backend::Fjall => {
             let options = FjallOptions {
                 cache_bytes: config.db_cache_bytes,
@@ -3146,7 +3344,7 @@ fn open_store(
                     );
                 }
             }
-            Ok(Store::Fjall(
+            Ok(Store::fjall(
                 FjallStore::open_with_options(db_path, options).map_err(|err| {
                     format!(
                         "failed to open fjall database at {}: {err} (if upgrading from schema v1 / older fjall format, run with --reindex for full nodes or --resync for --lite nodes)",
@@ -6258,7 +6456,7 @@ fn refresh_header_cursor<S: KeyValueStore>(
 
 #[allow(unreachable_code)]
 #[allow(clippy::too_many_arguments)]
-async fn sync_chain<S: KeyValueStore + 'static>(
+async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     block_peer: &mut Peer,
     block_peers: &mut Vec<Peer>,
     block_peers_target: usize,
@@ -6281,6 +6479,7 @@ async fn sync_chain<S: KeyValueStore + 'static>(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let idle_sleep = Duration::from_secs(IDLE_SLEEP_SECS);
+    let verify_pool = Arc::new(VerifyPool::new(*verify_settings));
     let mut last_progress_height = chainstate
         .best_block()
         .map_err(|err| err.to_string())?
@@ -6470,6 +6669,7 @@ async fn sync_chain<S: KeyValueStore + 'static>(
                 &missing,
                 flags,
                 verify_settings,
+                Arc::clone(&verify_pool),
                 Arc::clone(&connect_metrics),
                 Arc::clone(&write_lock),
                 Arc::clone(&header_cursor),
@@ -7390,7 +7590,7 @@ async fn request_headers(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_blocks<S: KeyValueStore + 'static>(
+async fn fetch_blocks<S: KeyValueStore + IbdBatchControl + 'static>(
     peer: &mut Peer,
     block_peers: &mut Vec<Peer>,
     peer_book: Option<&HeaderPeerBook>,
@@ -7402,6 +7602,7 @@ async fn fetch_blocks<S: KeyValueStore + 'static>(
     hashes: &[fluxd_consensus::Hash256],
     flags: &ValidationFlags,
     verify_settings: &VerifySettings,
+    verify_pool: Arc<VerifyPool>,
     connect_metrics: Arc<ConnectMetrics>,
     write_lock: Arc<Mutex<()>>,
     header_cursor: Arc<Mutex<HeaderCursor>>,
@@ -7424,6 +7625,7 @@ async fn fetch_blocks<S: KeyValueStore + 'static>(
             hashes,
             flags,
             verify_settings,
+            verify_pool,
             connect_metrics,
             write_lock,
             header_cursor,
@@ -7457,6 +7659,7 @@ async fn fetch_blocks<S: KeyValueStore + 'static>(
         hashes,
         flags,
         verify_settings,
+        verify_pool,
         connect_metrics,
         write_lock,
         header_cursor,
@@ -7467,7 +7670,7 @@ async fn fetch_blocks<S: KeyValueStore + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_blocks_single<S: KeyValueStore + 'static>(
+async fn fetch_blocks_single<S: KeyValueStore + IbdBatchControl + 'static>(
     peer: &mut Peer,
     chainstate: Arc<ChainState<S>>,
     mempool: Arc<Mutex<mempool::Mempool>>,
@@ -7477,6 +7680,7 @@ async fn fetch_blocks_single<S: KeyValueStore + 'static>(
     hashes: &[fluxd_consensus::Hash256],
     flags: &ValidationFlags,
     verify_settings: &VerifySettings,
+    verify_pool: Arc<VerifyPool>,
     connect_metrics: Arc<ConnectMetrics>,
     write_lock: Arc<Mutex<()>>,
     header_cursor: Arc<Mutex<HeaderCursor>>,
@@ -7511,6 +7715,7 @@ async fn fetch_blocks_single<S: KeyValueStore + 'static>(
             &flags,
             metrics.as_ref(),
             &verify_settings,
+            verify_pool.as_ref(),
             connect_metrics.as_ref(),
             write_lock.as_ref(),
             &header_cursor,
@@ -7527,7 +7732,7 @@ async fn fetch_blocks_single<S: KeyValueStore + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_blocks_multi<S: KeyValueStore + 'static>(
+async fn fetch_blocks_multi<S: KeyValueStore + IbdBatchControl + 'static>(
     block_peer: &mut Peer,
     block_peers: &mut Vec<Peer>,
     peer_book: Option<&HeaderPeerBook>,
@@ -7539,6 +7744,7 @@ async fn fetch_blocks_multi<S: KeyValueStore + 'static>(
     hashes: &[fluxd_consensus::Hash256],
     flags: &ValidationFlags,
     verify_settings: &VerifySettings,
+    verify_pool: Arc<VerifyPool>,
     connect_metrics: Arc<ConnectMetrics>,
     write_lock: Arc<Mutex<()>>,
     header_cursor: Arc<Mutex<HeaderCursor>>,
@@ -7681,6 +7887,7 @@ async fn fetch_blocks_multi<S: KeyValueStore + 'static>(
             &flags,
             metrics.as_ref(),
             &verify_settings,
+            verify_pool.as_ref(),
             connect_metrics.as_ref(),
             write_lock.as_ref(),
             &header_cursor,
@@ -7950,8 +8157,175 @@ async fn fetch_blocks_on_peer_inner(
     Ok(received)
 }
 
+struct DeferredZmqBlock {
+    hash: Hash256,
+    height: i32,
+    block: Arc<Block>,
+    txids: Vec<Hash256>,
+    bytes: Arc<Vec<u8>>,
+}
+
+fn emit_zmq_block_committed(
+    zmq: &zmq::ZmqPublisher,
+    hash: &Hash256,
+    height: i32,
+    block: &Block,
+    txids: &[Hash256],
+    bytes: &[u8],
+) {
+    zmq.notify_block_committed(hash, height, Some(bytes));
+    if zmq.has_topic(zmq::ZmqTopic::HashTx) || zmq.has_topic(zmq::ZmqTopic::RawTx) {
+        for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
+            let raw = if zmq.has_topic(zmq::ZmqTopic::RawTx) {
+                tx.consensus_encode().ok()
+            } else {
+                None
+            };
+            zmq.notify_tx(txid, raw.as_deref());
+        }
+    }
+}
+
+/// RAII scope guard that enables write-back IBD overlay batching and defers per-block flatfile
+/// `fdatasync` calls across multi-block IBD batches, guaranteeing a durable flatfile+DB flush
+/// and restoration of per-block durability on every exit path (completion, reorg, or error).
+struct IbdBatchGuard<'a, S: KeyValueStore + IbdBatchControl> {
+    chainstate: &'a ChainState<S>,
+    write_lock: &'a Mutex<()>,
+    active: bool,
+    flush_threshold: usize,
+    deferred_zmq: Vec<DeferredZmqBlock>,
+}
+
+impl<'a, S: KeyValueStore + IbdBatchControl> IbdBatchGuard<'a, S> {
+    fn enter(
+        chainstate: &'a ChainState<S>,
+        write_lock: &'a Mutex<()>,
+        active: bool,
+        flush_threshold: usize,
+    ) -> Self {
+        if active {
+            chainstate.set_flatfile_sync_on_append(false);
+            chainstate.store().enable_ibd_buffering();
+        }
+        Self {
+            chainstate,
+            write_lock,
+            active,
+            flush_threshold,
+            deferred_zmq: Vec::new(),
+        }
+    }
+
+    fn record_committed_block(
+        &mut self,
+        hash: Hash256,
+        height: i32,
+        block: Arc<Block>,
+        txids: Vec<Hash256>,
+        bytes: Arc<Vec<u8>>,
+    ) {
+        let Some(zmq) = zmq_publisher() else {
+            return;
+        };
+        if self.active {
+            self.deferred_zmq.push(DeferredZmqBlock {
+                hash,
+                height,
+                block,
+                txids,
+                bytes,
+            });
+        } else {
+            emit_zmq_block_committed(zmq, &hash, height, block.as_ref(), &txids, &bytes);
+        }
+    }
+
+    fn drain_zmq(&mut self) {
+        if let Some(zmq) = zmq_publisher() {
+            for item in self.deferred_zmq.drain(..) {
+                emit_zmq_block_committed(
+                    zmq,
+                    &item.hash,
+                    item.height,
+                    item.block.as_ref(),
+                    &item.txids,
+                    &item.bytes,
+                );
+            }
+        } else {
+            self.deferred_zmq.clear();
+        }
+    }
+
+    fn maybe_flush_threshold(&mut self) -> Result<(), String> {
+        if !self.active || self.flush_threshold == 0 {
+            return Ok(());
+        }
+        if self.chainstate.store().ibd_dirty_bytes() < self.flush_threshold {
+            return Ok(());
+        }
+        {
+            let _guard = self
+                .write_lock
+                .lock()
+                .map_err(|_| "write lock poisoned".to_string())?;
+            self.chainstate.sync().map_err(|err| err.to_string())?;
+        }
+        self.drain_zmq();
+        Ok(())
+    }
+
+    fn flush_and_disable(&mut self) -> Result<(), String> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        let result = (|| -> Result<(), String> {
+            let _guard = self
+                .write_lock
+                .lock()
+                .map_err(|_| "write lock poisoned".to_string())?;
+            self.chainstate.sync().map_err(|err| err.to_string())?;
+            self.chainstate
+                .store()
+                .disable_and_flush_ibd_buffer()
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        })();
+        self.chainstate.set_flatfile_sync_on_append(true);
+        if result.is_ok() {
+            self.drain_zmq();
+        } else {
+            self.deferred_zmq.clear();
+        }
+        result
+    }
+}
+
+impl<S: KeyValueStore + IbdBatchControl> Drop for IbdBatchGuard<'_, S> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let flushed_ok = if let Ok(_guard) = self.write_lock.lock() {
+                let sync_ok = self.chainstate.sync().is_ok();
+                let disable_ok = self.chainstate.store().disable_and_flush_ibd_buffer().is_ok();
+                sync_ok && disable_ok
+            } else {
+                false
+            };
+            self.chainstate.set_flatfile_sync_on_append(true);
+            if flushed_ok {
+                self.drain_zmq();
+            } else {
+                self.deferred_zmq.clear();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn connect_pending<S: KeyValueStore>(
+fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<mempool::Mempool>,
     fee_estimator: &Mutex<fee_estimator::FeeEstimator>,
@@ -7959,6 +8333,7 @@ fn connect_pending<S: KeyValueStore>(
     flags: &ValidationFlags,
     metrics: &SyncMetrics,
     verify_settings: &VerifySettings,
+    verify_pool: &VerifyPool,
     connect_metrics: &ConnectMetrics,
     write_lock: &Mutex<()>,
     _header_cursor: &Arc<Mutex<HeaderCursor>>,
@@ -7969,9 +8344,6 @@ fn connect_pending<S: KeyValueStore>(
         return Ok(());
     }
 
-    let verify_queue = verify_settings.verify_queue.max(1);
-    let (verify_tx, verify_rx) = bounded::<VerifyJob>(verify_queue);
-    let (shielded_tx, shielded_rx) = unbounded::<ShieldedJob>();
     let (event_tx, event_rx) = unbounded::<PipelineEvent>();
 
     let mut pre_flags = flags.clone();
@@ -7984,94 +8356,6 @@ fn connect_pending<S: KeyValueStore>(
     let shielded_params = flags.shielded_params.clone();
     let validation_metrics = flags.metrics.clone();
     let consensus = Arc::new(params.consensus.clone());
-
-    let mut verify_handles = Vec::new();
-    for _ in 0..verify_settings.verify_workers.max(1) {
-        let verify_rx = verify_rx.clone();
-        let event_tx = event_tx.clone();
-        let shielded_tx = shielded_tx.clone();
-        let pre_flags = Arc::clone(&pre_flags);
-        let consensus = Arc::clone(&consensus);
-        verify_handles.push(thread::spawn(move || {
-            while let Ok(job) = verify_rx.recv() {
-                let block_size = u32::try_from(job.bytes.len()).unwrap_or(u32::MAX);
-                let (txids, error) = match validate_block_with_txids_and_size(
-                    job.block.as_ref(),
-                    job.height,
-                    &consensus,
-                    &pre_flags,
-                    Some(block_size),
-                ) {
-                    Ok(txids) => (txids, None),
-                    Err(err) => {
-                        let msg = err.to_string();
-                        let non_poisoning =
-                            fluxd_chainstate::state::ChainStateError::from(err)
-                                .is_non_poisoning_block_error();
-                        (Vec::new(), Some((msg, non_poisoning)))
-                    }
-                };
-                let mut needs_shielded = false;
-                if error.is_none() && shielded_enabled && block_needs_shielded(job.block.as_ref()) {
-                    needs_shielded = true;
-                    let shielded_job = ShieldedJob {
-                        hash: job.hash,
-                        height: job.height,
-                        block: Arc::clone(&job.block),
-                    };
-                    if shielded_tx.send(shielded_job).is_err() {
-                        let _ = event_tx.send(PipelineEvent::Verify(VerifyResult {
-                            hash: job.hash,
-                            height: job.height,
-                            block: job.block,
-                            bytes: job.bytes,
-                            txids,
-                            needs_shielded,
-                            error: Some(("shielded queue closed".to_string(), true)),
-                        }));
-                        continue;
-                    }
-                }
-                let _ = event_tx.send(PipelineEvent::Verify(VerifyResult {
-                    hash: job.hash,
-                    height: job.height,
-                    block: job.block,
-                    bytes: job.bytes,
-                    txids,
-                    needs_shielded,
-                    error,
-                }));
-            }
-        }));
-    }
-
-    let mut shielded_handles = Vec::new();
-    if shielded_enabled {
-        if let Some(params) = shielded_params {
-            for _ in 0..verify_settings.shielded_workers.max(1) {
-                let shielded_rx = shielded_rx.clone();
-                let event_tx = event_tx.clone();
-                let consensus = Arc::clone(&consensus);
-                let params = Arc::clone(&params);
-                let validation_metrics = validation_metrics.clone();
-                shielded_handles.push(thread::spawn(move || {
-                    while let Ok(job) = shielded_rx.recv() {
-                        let result = verify_shielded_block(
-                            job.block.as_ref(),
-                            job.height,
-                            &consensus,
-                            &params,
-                            validation_metrics.as_deref(),
-                        );
-                        let _ = event_tx.send(PipelineEvent::Shielded(ShieldedResult {
-                            hash: job.hash,
-                            error: result.err(),
-                        }));
-                    }
-                }));
-            }
-        }
-    }
 
     let mut received_heights = HashMap::new();
     for hash in pending.iter().copied() {
@@ -8097,17 +8381,28 @@ fn connect_pending<S: KeyValueStore>(
             height,
             block: Arc::new(received_block.block),
             bytes,
+            pre_flags: Arc::clone(&pre_flags),
+            consensus: Arc::clone(&consensus),
+            shielded_enabled,
+            shielded_params: shielded_params.clone(),
+            validation_metrics: validation_metrics.clone(),
+            event_tx: event_tx.clone(),
         };
-        verify_tx
-            .send(job)
-            .map_err(|_| "verify queue closed".to_string())?;
+        verify_pool.submit(job)?;
         received_heights.insert(hash, height);
     }
     received.clear();
-
-    drop(verify_tx);
-    drop(shielded_tx);
     drop(event_tx);
+
+    let batch_len = received_heights.len();
+    let use_ibd_batching =
+        verify_settings.ibd_batch_bytes > 0 && batch_len >= IBD_BATCH_MIN_BLOCKS;
+    let mut ibd_guard = IbdBatchGuard::enter(
+        chainstate,
+        write_lock,
+        use_ibd_batching,
+        verify_settings.ibd_batch_bytes,
+    );
 
     let mut pending_verify = received_heights.len();
     let mut pending_shielded = 0usize;
@@ -8140,6 +8435,8 @@ fn connect_pending<S: KeyValueStore>(
                 | Err(fluxd_chainstate::state::ChainStateError::InvalidHeader(
                     "block height does not match header index",
                 )) => {
+                    // Flush any buffered IBD blocks cleanly before handling a competing fork.
+                    ibd_guard.flush_and_disable()?;
                     // Buffer pre-validated competing-fork block so reorg_to_best_header only
                     // disconnects once enough competing blocks exist to beat active chainwork.
                     {
@@ -8177,6 +8474,7 @@ fn connect_pending<S: KeyValueStore>(
                     continue;
                 }
                 Err(err) => {
+                    ibd_guard.flush_and_disable()?;
                     let is_local_fatal = matches!(
                         err,
                         fluxd_chainstate::state::ChainStateError::Store(_)
@@ -8234,6 +8532,7 @@ fn connect_pending<S: KeyValueStore>(
                 }
             };
             if should_reorg {
+                ibd_guard.flush_and_disable()?;
                 log_warn!(
                     "block commit tip moved at height {} ({}); attempting reorg",
                     verified_block.height,
@@ -8243,28 +8542,6 @@ fn connect_pending<S: KeyValueStore>(
                 return Ok(());
             }
             metrics.record_commit(1, commit_start.elapsed());
-            if let Some(zmq) = zmq_publisher() {
-                zmq.notify_block_committed(
-                    &hash,
-                    verified_block.height,
-                    Some(verified_block.bytes.as_slice()),
-                );
-                if zmq.has_topic(zmq::ZmqTopic::HashTx) || zmq.has_topic(zmq::ZmqTopic::RawTx) {
-                    for (tx, txid) in verified_block
-                        .block
-                        .transactions
-                        .iter()
-                        .zip(verified_block.txids.iter())
-                    {
-                        let raw = if zmq.has_topic(zmq::ZmqTopic::RawTx) {
-                            tx.consensus_encode().ok()
-                        } else {
-                            None
-                        };
-                        zmq.notify_tx(txid, raw.as_deref());
-                    }
-                }
-            }
             let purge = purge_mempool_for_connected_block(
                 mempool,
                 verified_block.height,
@@ -8284,6 +8561,14 @@ fn connect_pending<S: KeyValueStore>(
                     );
                 }
             }
+            ibd_guard.record_committed_block(
+                hash,
+                verified_block.height,
+                verified_block.block,
+                verified_block.txids,
+                verified_block.bytes,
+            );
+            ibd_guard.maybe_flush_threshold()?;
 
             pending.pop_front();
             continue;
@@ -8300,6 +8585,7 @@ fn connect_pending<S: KeyValueStore>(
         let event = match event_rx.recv_timeout(Duration::from_secs(CONNECT_PIPELINE_IDLE_SECS)) {
             Ok(event) => event,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                ibd_guard.flush_and_disable()?;
                 let height = received_heights.get(&hash).copied().unwrap_or(-1);
                 return Err(format!(
                         "block verify pipeline stalled for {}s (height {} hash {} pending_verify {} pending_shielded {} verified {} waiting_shielded {} shielded_ready {})",
@@ -8319,6 +8605,7 @@ fn connect_pending<S: KeyValueStore>(
             PipelineEvent::Verify(result) => {
                 pending_verify = pending_verify.saturating_sub(1);
                 if let Some((error, non_poisoning)) = result.error {
+                    ibd_guard.flush_and_disable()?;
                     if !non_poisoning {
                         if let Ok(_guard) = write_lock.lock() {
                             let mut fail_batch = WriteBatch::new();
@@ -8363,6 +8650,7 @@ fn connect_pending<S: KeyValueStore>(
             }
             PipelineEvent::Shielded(result) => {
                 if let Some(error) = result.error {
+                    ibd_guard.flush_and_disable()?;
                     if let Ok(_guard) = write_lock.lock() {
                         let mut fail_batch = WriteBatch::new();
                         if chainstate
@@ -8393,13 +8681,7 @@ fn connect_pending<S: KeyValueStore>(
         }
     }
 
-    for handle in verify_handles {
-        let _ = handle.join();
-    }
-    for handle in shielded_handles {
-        let _ = handle.join();
-    }
-
+    ibd_guard.flush_and_disable()?;
     Ok(())
 }
 
@@ -8665,6 +8947,8 @@ where
     let mut verify_queue_set = false;
     let mut shielded_workers: usize = 0;
     let mut shielded_workers_set = false;
+    let mut ibd_batch_mb: u64 = DEFAULT_IBD_BATCH_MB;
+    let mut ibd_batch_mb_set = false;
     let mut args = raw_args.into_iter().peekable();
 
     if let Some(first) = args.peek().map(|value| value.as_str()) {
@@ -9277,6 +9561,15 @@ where
                     .map_err(|_| format!("invalid shielded workers '{value}'\n{}", usage()))?;
                 shielded_workers_set = true;
             }
+            "--ibd-batch-mb" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --ibd-batch-mb\n{}", usage()))?;
+                ibd_batch_mb = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --ibd-batch-mb '{value}'\n{}", usage()))?;
+                ibd_batch_mb_set = true;
+            }
             "--dashboard-addr" => {
                 let value = args
                     .next()
@@ -9377,6 +9670,14 @@ where
             }
         }
 
+        if !ibd_batch_mb_set {
+            if let Some(raw) = conf.get("ibdbatchmb").and_then(|v| v.last()) {
+                ibd_batch_mb = raw.parse::<u64>().map_err(|_| {
+                    format!("invalid ibdbatchmb '{raw}' in {}", conf_file.display())
+                })?;
+                ibd_batch_mb_set = true;
+            }
+        }
         if !rpc_addr_set {
             let mut bind_socket: Option<SocketAddr> = None;
             let mut bind_ip: Option<IpAddr> = None;
@@ -9628,6 +9929,7 @@ where
             "zmqpubrawtx",
             "zmqpubhashblockheight",
             "zmqpubchainreorg",
+            "ibdbatchmb",
         ];
         let mut unsupported: Vec<String> = conf
             .keys()
@@ -9695,6 +9997,7 @@ where
                 set_default!(verify_workers, verify_workers_set, 0);
                 set_default!(verify_queue, verify_queue_set, 0);
                 set_default!(shielded_workers, shielded_workers_set, 1);
+                set_default!(ibd_batch_mb, ibd_batch_mb_set, 16);
             }
             RunProfile::Default => {}
             RunProfile::High => {
@@ -9716,6 +10019,7 @@ where
                 set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
                 set_default!(utxo_cache_entries, utxo_cache_entries_set, 1_000_000);
+                set_default!(ibd_batch_mb, ibd_batch_mb_set, 64);
             }
         }
 
@@ -9873,6 +10177,7 @@ where
         verify_workers,
         verify_queue,
         shielded_workers,
+        ibd_batch_mb,
         zmq: zmq_config,
     }))
 }
@@ -10123,6 +10428,7 @@ fn resolve_verify_settings(
         verify_workers,
         verify_queue,
         shielded_workers,
+        ibd_batch_bytes: (config.ibd_batch_mb as usize).saturating_mul(1024 * 1024),
     }
 }
 
@@ -10448,7 +10754,7 @@ mod tests {
 
     #[test]
     fn db_schema_version_missing_on_empty_db_is_initialized() {
-        let store = Store::Memory(MemoryStore::new());
+        let store = Store::memory();
         let version = ensure_db_schema_version(&store, NodeMode::Full).expect("db schema version");
         assert_eq!(version, DB_SCHEMA_VERSION);
         assert_eq!(
@@ -10459,7 +10765,7 @@ mod tests {
 
     #[test]
     fn db_schema_version_missing_or_v1_on_nonempty_db_requires_rebuild() {
-        let store = Store::Memory(MemoryStore::new());
+        let store = Store::memory();
         store
             .put(fluxd_storage::Column::HeaderIndex, b"header", b"entry")
             .expect("put header");
@@ -10485,7 +10791,7 @@ mod tests {
 
     #[test]
     fn index_schema_version_missing_on_empty_column_is_initialized() {
-        let store = Store::Memory(MemoryStore::new());
+        let store = Store::memory();
         let key = b"test_index_schema_version";
         let expected = 42u32;
         let version = ensure_index_schema_version(
@@ -10503,7 +10809,7 @@ mod tests {
 
     #[test]
     fn index_schema_version_missing_on_nonempty_column_is_initialized_for_v1() {
-        let store = Store::Memory(MemoryStore::new());
+        let store = Store::memory();
         store
             .put(fluxd_storage::Column::TxIndex, b"txid", b"entry")
             .expect("put txindex entry");
@@ -10523,7 +10829,7 @@ mod tests {
 
     #[test]
     fn index_schema_version_missing_on_nonempty_column_errors_for_newer_versions() {
-        let store = Store::Memory(MemoryStore::new());
+        let store = Store::memory();
         store
             .put(fluxd_storage::Column::TxIndex, b"txid", b"entry")
             .expect("put txindex entry");
@@ -10810,5 +11116,135 @@ mod tests {
         let loaded = load_and_remove_anchors_file(&path).expect("load anchors");
         assert_eq!(loaded, vec![a, b]);
         assert!(!path.exists(), "anchors.dat must be removed after loading");
+    }
+
+    #[test]
+    fn connect_pending_batches_ibd_writes_via_overlay_and_restores_sync() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-ibd-batch-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let blocks = FlatFileStore::new(dir.join("blocks"), 1024 * 1024).expect("blocks");
+        let undo = FlatFileStore::new(dir.join("undo"), 1024 * 1024).expect("undo");
+        let store = Arc::new(Store::memory());
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let params = chain_params(Network::Regtest);
+        let mut flags = ValidationFlags::default();
+        flags.check_pow = false;
+        flags.check_pon = false;
+        flags.check_shielded = false;
+        let genesis = build_genesis_block(&params).expect("genesis block");
+        let genesis_bytes = genesis.consensus_encode().expect("encode genesis");
+        let init_batch = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                true,
+                None,
+                None,
+                Some(genesis_bytes.as_slice()),
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(init_batch).expect("commit genesis");
+
+        // Build 12 sequential regtest blocks and pre-insert their headers.
+        let mut prev_hash = chainstate.best_block().unwrap().unwrap().hash;
+        let mut prev_time = genesis.header.time;
+        let bits = genesis.header.bits;
+        let sapling_root = chainstate.sapling_root().expect("sapling root");
+        let mut headers = Vec::new();
+        let mut pending = VecDeque::new();
+        let mut received = HashMap::new();
+
+        for height in 1..=12 {
+            let coinbase = build_coinbase_tx(height, &params, Vec::new());
+            let txid = coinbase.txid().expect("txid");
+            let header = BlockHeader {
+                version: CURRENT_VERSION,
+                prev_block: prev_hash,
+                merkle_root: merkle_root(&[txid]),
+                final_sapling_root: sapling_root,
+                time: prev_time + 1,
+                bits,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            let hash = header.hash();
+            prev_hash = hash;
+            prev_time = header.time;
+            headers.push(header.clone());
+            let block = Block {
+                header,
+                transactions: vec![coinbase],
+            };
+            let bytes = block.consensus_encode().expect("encode");
+            pending.push_back(hash);
+            received.insert(hash, ReceivedBlock { block, bytes });
+        }
+
+        let mut header_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&headers, &params.consensus, &mut header_batch, false)
+            .expect("insert headers");
+        chainstate
+            .commit_batch(header_batch)
+            .expect("commit headers");
+
+        let verify_settings = VerifySettings {
+            verify_workers: 2,
+            verify_queue: 32,
+            shielded_workers: 1,
+            ibd_batch_bytes: 16 * 1024 * 1024,
+        };
+        let verify_pool = VerifyPool::new(verify_settings);
+        let mempool = Mutex::new(mempool::Mempool::new(1024 * 1024));
+        let fee_estimator = Mutex::new(fee_estimator::FeeEstimator::new(1000));
+        let metrics = SyncMetrics::default();
+        let connect_metrics = ConnectMetrics::default();
+        let write_lock = Mutex::new(());
+        let header_cursor = Arc::new(Mutex::new(HeaderCursor::default()));
+
+        connect_pending(
+            &chainstate,
+            &mempool,
+            &fee_estimator,
+            &params,
+            &flags,
+            &metrics,
+            &verify_settings,
+            &verify_pool,
+            &connect_metrics,
+            &write_lock,
+            &header_cursor,
+            &mut pending,
+            &mut received,
+        )
+        .expect("connect_pending");
+
+        assert!(pending.is_empty());
+        assert_eq!(chainstate.best_block().unwrap().unwrap().height, 12);
+        assert!(
+            chainstate.flatfile_sync_on_append(),
+            "flatfile sync must be restored after IBD batch"
+        );
+        let ov = store.ibd_overlay_metrics();
+        assert!(!ov.active, "overlay buffering must be disabled after batch");
+        assert_eq!(ov.dirty_ops, 0, "overlay must be flushed empty");
+        assert!(ov.flush_count >= 1, "expected at least one overlay flush");
+        assert!(
+            ov.total_coalesced_ops > 0,
+            "expected Meta/chain-tip ops to coalesce across 12-block batch"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

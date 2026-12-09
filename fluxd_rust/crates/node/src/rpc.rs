@@ -18433,7 +18433,7 @@ mod tests {
         let blocks = FlatFileStore::new(&blocks_dir, 10_000_000).expect("flatfiles");
         let undo =
             FlatFileStore::new_with_prefix(&blocks_dir, "undo", 10_000_000).expect("flatfiles");
-        let store = Arc::new(Store::Memory(MemoryStore::new()));
+        let store = Arc::new(Store::memory());
         let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
 
         let params = chain_params(Network::Regtest);

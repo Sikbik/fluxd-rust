@@ -849,6 +849,10 @@ impl<S: KeyValueStore> ChainState<S> {
         self.options
     }
 
+    pub fn store(&self) -> &S {
+        self.store.as_ref()
+    }
+
     pub fn header_entry(
         &self,
         hash: &fluxd_consensus::Hash256,
