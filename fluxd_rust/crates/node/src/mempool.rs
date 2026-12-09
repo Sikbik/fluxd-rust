@@ -14,8 +14,9 @@ use fluxd_consensus::Hash256;
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::Transaction;
 use fluxd_script::interpreter::{
-    verify_script, BLOCK_SCRIPT_VERIFY_FLAGS, STANDARD_SCRIPT_VERIFY_FLAGS,
+    verify_script_with_precomputed, BLOCK_SCRIPT_VERIFY_FLAGS, STANDARD_SCRIPT_VERIFY_FLAGS,
 };
+use fluxd_script::sighash::PrecomputedTransactionData;
 use fluxd_script::standard::{classify_script_pubkey, ScriptType};
 use fluxd_shielded::verify_transaction;
 
@@ -826,6 +827,12 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         return Err(MempoolError::missing_inputs(missing_inputs));
     }
 
+    let precomputed = if flags.check_script && tx.f_overwintered {
+        PrecomputedTransactionData::new(&tx).ok()
+    } else {
+        None
+    };
+
     for (input_index, input) in tx.vin.iter().enumerate() {
         let previnfo = previnfos
             .get(&input.prevout)
@@ -862,7 +869,7 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
             } else {
                 BLOCK_SCRIPT_VERIFY_FLAGS
             };
-            verify_script(
+            verify_script_with_precomputed(
                 &input.script_sig,
                 prev_script_pubkey,
                 &tx,
@@ -870,11 +877,12 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
                 prev_value,
                 script_flags,
                 branch_id,
+                precomputed.as_ref(),
             )
             .map_err(|err| MempoolError::new(MempoolErrorKind::InvalidScript, err.to_string()))?;
 
             if require_standard {
-                verify_script(
+                verify_script_with_precomputed(
                     &input.script_sig,
                     prev_script_pubkey,
                     &tx,
@@ -882,6 +890,7 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
                     prev_value,
                     BLOCK_SCRIPT_VERIFY_FLAGS,
                     branch_id,
+                    precomputed.as_ref(),
                 )
                 .map_err(|err| {
                     MempoolError::new(

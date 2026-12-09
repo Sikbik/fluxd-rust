@@ -65,10 +65,11 @@ use fluxd_pon::validation as pon_validation;
 use fluxd_pow::difficulty::{block_proof, HeaderInfo};
 use fluxd_pow::validation as pow_validation;
 use fluxd_script::interpreter::{
-    is_p2sh, is_unspendable, p2sh_sigop_count, script_sigop_count, verify_script,
+    is_p2sh, is_unspendable, p2sh_sigop_count, script_sigop_count, verify_script_with_precomputed,
     BLOCK_SCRIPT_VERIFY_FLAGS,
 };
 use fluxd_script::message::verify_signed_message;
+use fluxd_script::sighash::PrecomputedTransactionData;
 
 struct ScriptCheck {
     tx_index: usize,
@@ -3477,11 +3478,29 @@ impl<S: KeyValueStore> ChainState<S> {
 
         if run_script_checks && !block_script_checks.is_empty() {
             let script_start = Instant::now();
+            // Precompute ZIP 143 / ZIP 243 transaction digests once per overwintered
+            // transaction so multi-input blocks verify in O(N) instead of O(N^2).
+            let mut tx_has_checks = vec![false; block.transactions.len()];
+            for check in &block_script_checks {
+                tx_has_checks[check.tx_index] = true;
+            }
+            let precomputed: Vec<Option<PrecomputedTransactionData>> = block
+                .transactions
+                .par_iter()
+                .enumerate()
+                .map(|(tx_index, tx)| {
+                    if tx_has_checks[tx_index] && tx.f_overwintered {
+                        PrecomputedTransactionData::new(tx).ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let result = block_script_checks.par_iter().try_for_each(|check| {
                 let tx = &block.transactions[check.tx_index];
                 let script_sig = &tx.vin[check.input_index].script_sig;
                 let script_pubkey = &undo.spent[check.spent_index].entry.script_pubkey;
-                verify_script(
+                verify_script_with_precomputed(
                     script_sig,
                     script_pubkey,
                     tx,
@@ -3489,6 +3508,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     check.value,
                     BLOCK_SCRIPT_VERIFY_FLAGS,
                     branch_id,
+                    precomputed[check.tx_index].as_ref(),
                 )
                 .map_err(|err| (check.tx_index, check.input_index, err))
             });

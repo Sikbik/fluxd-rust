@@ -68,6 +68,52 @@ const ZCASH_JOINSPLITS_HASH_PERSONALIZATION: [u8; 16] = *b"ZcashJSplitsHash";
 const ZCASH_SHIELDED_SPENDS_HASH_PERSONALIZATION: [u8; 16] = *b"ZcashSSpendsHash";
 const ZCASH_SHIELDED_OUTPUTS_HASH_PERSONALIZATION: [u8; 16] = *b"ZcashSOutputHash";
 
+/// Cached transaction-wide BLAKE2b digests for Overwinter/Sapling signature hashing
+/// (ZIP 143 / ZIP 243 `PrecomputedTransactionData`).
+///
+/// Computing this once per transaction reduces multi-input script verification
+/// from `O(N^2)` to `O(N)` hashing work.
+#[derive(Clone, Debug, Default)]
+pub struct PrecomputedTransactionData {
+    pub hash_prevouts: Hash256,
+    pub hash_sequence: Hash256,
+    pub hash_outputs: Hash256,
+    pub hash_join_splits: Hash256,
+    pub hash_shielded_spends: Hash256,
+    pub hash_shielded_outputs: Hash256,
+    overwintered: bool,
+}
+
+impl PrecomputedTransactionData {
+    pub fn new(tx: &Transaction) -> Result<Self, SighashError> {
+        if !tx.f_overwintered {
+            return Ok(Self::default());
+        }
+        let sapling = tx.version_group_id == SAPLING_VERSION_GROUP_ID;
+        Ok(Self {
+            hash_prevouts: hash_prevouts(tx),
+            hash_sequence: hash_sequence(tx),
+            hash_outputs: hash_outputs_all(tx),
+            hash_join_splits: if !tx.join_splits.is_empty() {
+                hash_join_splits(tx)?
+            } else {
+                [0u8; 32]
+            },
+            hash_shielded_spends: if sapling && !tx.shielded_spends.is_empty() {
+                hash_shielded_spends(&tx.shielded_spends)
+            } else {
+                [0u8; 32]
+            },
+            hash_shielded_outputs: if sapling && !tx.shielded_outputs.is_empty() {
+                hash_shielded_outputs(&tx.shielded_outputs)
+            } else {
+                [0u8; 32]
+            },
+            overwintered: true,
+        })
+    }
+}
+
 pub fn signature_hash(
     tx: &Transaction,
     input_index: Option<usize>,
@@ -75,6 +121,26 @@ pub fn signature_hash(
     amount: i64,
     sighash_type: SighashType,
     consensus_branch_id: u32,
+) -> Result<Hash256, SighashError> {
+    signature_hash_with_precomputed(
+        tx,
+        input_index,
+        script_code,
+        amount,
+        sighash_type,
+        consensus_branch_id,
+        None,
+    )
+}
+
+pub fn signature_hash_with_precomputed(
+    tx: &Transaction,
+    input_index: Option<usize>,
+    script_code: &[u8],
+    amount: i64,
+    sighash_type: SighashType,
+    consensus_branch_id: u32,
+    precomputed: Option<&PrecomputedTransactionData>,
 ) -> Result<Hash256, SighashError> {
     let sigversion = signature_hash_version(tx)?;
 
@@ -88,6 +154,7 @@ pub fn signature_hash(
             sighash_type,
             consensus_branch_id,
             false,
+            precomputed,
         ),
         SigVersion::Sapling => signature_hash_overwinter(
             tx,
@@ -97,6 +164,7 @@ pub fn signature_hash(
             sighash_type,
             consensus_branch_id,
             true,
+            precomputed,
         ),
     }
 }
@@ -213,6 +281,7 @@ fn signature_hash_sprout(
     Ok(sha256d(&payload))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn signature_hash_overwinter(
     tx: &Transaction,
     input_index: Option<usize>,
@@ -221,6 +290,7 @@ fn signature_hash_overwinter(
     sighash_type: SighashType,
     consensus_branch_id: u32,
     sapling: bool,
+    precomputed: Option<&PrecomputedTransactionData>,
 ) -> Result<Hash256, SighashError> {
     if let Some(index) = input_index {
         if index >= tx.vin.len() {
@@ -228,23 +298,27 @@ fn signature_hash_overwinter(
         }
     }
 
+    let pre = precomputed.filter(|data| data.overwintered);
     let anyone_can_pay = sighash_type.has_anyone_can_pay();
     let base = sighash_type.base_type();
 
     let hash_prevouts = if !anyone_can_pay {
-        hash_prevouts(tx)
+        pre.map(|d| d.hash_prevouts)
+            .unwrap_or_else(|| hash_prevouts(tx))
     } else {
         [0u8; 32]
     };
 
     let hash_sequence = if !anyone_can_pay && base != SIGHASH_SINGLE && base != SIGHASH_NONE {
-        hash_sequence(tx)
+        pre.map(|d| d.hash_sequence)
+            .unwrap_or_else(|| hash_sequence(tx))
     } else {
         [0u8; 32]
     };
 
     let hash_outputs = if base != SIGHASH_SINGLE && base != SIGHASH_NONE {
-        hash_outputs_all(tx)
+        pre.map(|d| d.hash_outputs)
+            .unwrap_or_else(|| hash_outputs_all(tx))
     } else if base == SIGHASH_SINGLE {
         if let Some(index) = input_index {
             if index < tx.vout.len() {
@@ -260,19 +334,24 @@ fn signature_hash_overwinter(
     };
 
     let hash_join_splits = if !tx.join_splits.is_empty() {
-        hash_join_splits(tx)?
+        match pre {
+            Some(d) => d.hash_join_splits,
+            None => hash_join_splits(tx)?,
+        }
     } else {
         [0u8; 32]
     };
 
     let hash_shielded_spends = if sapling && !tx.shielded_spends.is_empty() {
-        hash_shielded_spends(&tx.shielded_spends)
+        pre.map(|d| d.hash_shielded_spends)
+            .unwrap_or_else(|| hash_shielded_spends(&tx.shielded_spends))
     } else {
         [0u8; 32]
     };
 
     let hash_shielded_outputs = if sapling && !tx.shielded_outputs.is_empty() {
-        hash_shielded_outputs(&tx.shielded_outputs)
+        pre.map(|d| d.hash_shielded_outputs)
+            .unwrap_or_else(|| hash_shielded_outputs(&tx.shielded_outputs))
     } else {
         [0u8; 32]
     };
@@ -393,4 +472,81 @@ fn hash_shielded_outputs(outputs: &[OutputDescription]) -> Hash256 {
         ZCASH_SHIELDED_OUTPUTS_HASH_PERSONALIZATION,
         &encoder.into_inner(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxd_primitives::outpoint::OutPoint;
+    use fluxd_primitives::transaction::TxIn;
+
+    #[test]
+    fn precomputed_sighash_matches_unprecomputed_across_all_types() {
+        let tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: SAPLING_VERSION_GROUP_ID,
+            vin: (0..12)
+                .map(|idx| TxIn {
+                    prevout: OutPoint {
+                        hash: [idx as u8; 32],
+                        index: idx,
+                    },
+                    script_sig: vec![0x51],
+                    sequence: 0xffff_fffe - idx,
+                })
+                .collect(),
+            vout: (0..4)
+                .map(|idx| TxOut {
+                    value: 100_000 + idx as i64,
+                    script_pubkey: vec![0x76, 0xa9, 0x14, idx as u8],
+                })
+                .collect(),
+            lock_time: 123_456,
+            expiry_height: 2_000_000,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let precomputed = PrecomputedTransactionData::new(&tx).expect("precompute");
+        let branch_id = 0x76b8_09bb;
+        let script_code = [0x76u8, 0xa9, 0x14, 0xaa, 0x88, 0xac];
+        let hash_types = [
+            SIGHASH_ALL,
+            SIGHASH_NONE,
+            SIGHASH_SINGLE,
+            SIGHASH_ALL | SIGHASH_ANYONECANPAY,
+            SIGHASH_NONE | SIGHASH_ANYONECANPAY,
+            SIGHASH_SINGLE | SIGHASH_ANYONECANPAY,
+        ];
+        for input_idx in 0..tx.vin.len() {
+            for &ht in &hash_types {
+                let direct = signature_hash(
+                    &tx,
+                    Some(input_idx),
+                    &script_code,
+                    50_000,
+                    SighashType(ht),
+                    branch_id,
+                )
+                .expect("direct");
+                let cached = signature_hash_with_precomputed(
+                    &tx,
+                    Some(input_idx),
+                    &script_code,
+                    50_000,
+                    SighashType(ht),
+                    branch_id,
+                    Some(&precomputed),
+                )
+                .expect("cached");
+                assert_eq!(direct, cached, "mismatch for input={input_idx} ht={ht:#x}");
+            }
+        }
+    }
 }

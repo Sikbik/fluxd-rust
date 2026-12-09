@@ -19,7 +19,8 @@ use sha1::Sha1;
 
 use crate::secp::secp256k1_verify;
 use crate::sighash::{
-    signature_hash, SighashType, SIGHASH_ALL, SIGHASH_ANYONECANPAY, SIGHASH_SINGLE,
+    signature_hash_with_precomputed, PrecomputedTransactionData, SighashType, SIGHASH_ALL,
+    SIGHASH_ANYONECANPAY, SIGHASH_SINGLE,
 };
 
 pub type ScriptFlags = u32;
@@ -219,6 +220,29 @@ pub fn verify_script(
     flags: ScriptFlags,
     consensus_branch_id: u32,
 ) -> Result<(), ScriptError> {
+    verify_script_with_precomputed(
+        script_sig,
+        script_pubkey,
+        tx,
+        input_index,
+        amount,
+        flags,
+        consensus_branch_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_script_with_precomputed(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    tx: &Transaction,
+    input_index: usize,
+    amount: i64,
+    flags: ScriptFlags,
+    consensus_branch_id: u32,
+    precomputed: Option<&PrecomputedTransactionData>,
+) -> Result<(), ScriptError> {
     if (flags & SCRIPT_VERIFY_SIGPUSHONLY) != 0 && !is_push_only(script_sig) {
         return Err(ScriptError::SigPushOnly);
     }
@@ -228,6 +252,7 @@ pub fn verify_script(
         input_index,
         amount,
         consensus_branch_id,
+        precomputed,
     };
 
     let mut stack: Vec<Vec<u8>> = Vec::with_capacity(16);
@@ -338,6 +363,7 @@ struct TransactionSignatureChecker<'a> {
     input_index: usize,
     amount: i64,
     consensus_branch_id: u32,
+    precomputed: Option<&'a PrecomputedTransactionData>,
 }
 
 impl<'a> TransactionSignatureChecker<'a> {
@@ -357,13 +383,14 @@ impl<'a> TransactionSignatureChecker<'a> {
             return false;
         }
 
-        let Ok(sighash) = signature_hash(
+        let Ok(sighash) = signature_hash_with_precomputed(
             self.tx,
             Some(self.input_index),
             script_code,
             self.amount,
             SighashType(hash_type),
             self.consensus_branch_id,
+            self.precomputed,
         ) else {
             return false;
         };
