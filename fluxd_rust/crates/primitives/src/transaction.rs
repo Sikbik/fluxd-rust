@@ -265,7 +265,9 @@ impl JoinSplit {
         let proof = if use_groth {
             SproutProof::Groth(decoder.read_fixed::<GROTH_PROOF_SIZE>()?)
         } else {
-            SproutProof::Phgr(decoder.read_fixed::<PHGR_PROOF_SIZE>()?)
+            let proof = decoder.read_fixed::<PHGR_PROOF_SIZE>()?;
+            validate_phgr_proof_prefixes(&proof)?;
+            SproutProof::Phgr(proof)
         };
         let mut ciphertexts: [JoinSplitCiphertext; ZC_NUM_JS_OUTPUTS] =
             [[0u8; ZC_NOTE_CIPHERTEXT_SIZE]; ZC_NUM_JS_OUTPUTS];
@@ -285,6 +287,30 @@ impl JoinSplit {
             ciphertexts,
         })
     }
+}
+
+/// Validates the 8 compressed G1/G2 leading prefix bytes of a 296-byte PHGR proof,
+/// matching C++ `libflux::PHGRProof` (`flux/Proof.hpp:70-185`):
+/// `g_A, g_A_prime` (G1, 33B each), `g_B` (G2, 65B), `g_B_prime, g_C, g_C_prime, g_K, g_H` (G1, 33B each).
+pub fn validate_phgr_proof_prefixes(proof: &PhgrProof) -> Result<(), DecodeError> {
+    const G1_PREFIX_MASK: u8 = 0x02;
+    const G2_PREFIX_MASK: u8 = 0x0a;
+    const G1_OFFSETS: [usize; 7] = [0, 33, 131, 164, 197, 230, 263];
+    const G2_OFFSET: usize = 66;
+
+    for offset in G1_OFFSETS {
+        if (proof[offset] & !1) != G1_PREFIX_MASK {
+            return Err(DecodeError::InvalidData(
+                "lead byte of PHGR G1 point not recognized",
+            ));
+        }
+    }
+    if (proof[G2_OFFSET] & !1) != G2_PREFIX_MASK {
+        return Err(DecodeError::InvalidData(
+            "lead byte of PHGR G2 point not recognized",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1097,5 +1123,32 @@ mod tests {
         raw_del.extend_from_slice(&max_compact);
         let mut dec = Decoder::new(&raw_del);
         assert!(FluxnodeDelegates::consensus_decode(&mut dec).is_err());
+    }
+
+    #[test]
+    fn phgr_proof_prefix_validation_matches_cpp_proof_hpp() {
+        let mut proof = [0u8; PHGR_PROOF_SIZE];
+        for offset in [0, 33, 131, 164, 197, 230, 263] {
+            proof[offset] = 0x02;
+        }
+        proof[66] = 0x0a;
+        assert!(validate_phgr_proof_prefixes(&proof).is_ok());
+
+        // Set low bit (y_lsb / y_gt = true) on every point: still valid.
+        for offset in [0, 33, 131, 164, 197, 230, 263] {
+            proof[offset] = 0x03;
+        }
+        proof[66] = 0x0b;
+        assert!(validate_phgr_proof_prefixes(&proof).is_ok());
+
+        // Invalid G1 prefix byte must fail.
+        let mut bad_g1 = proof;
+        bad_g1[131] = 0x04;
+        assert!(validate_phgr_proof_prefixes(&bad_g1).is_err());
+
+        // Invalid G2 prefix byte must fail.
+        let mut bad_g2 = proof;
+        bad_g2[66] = 0x02;
+        assert!(validate_phgr_proof_prefixes(&bad_g2).is_err());
     }
 }

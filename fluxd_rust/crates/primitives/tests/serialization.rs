@@ -203,7 +203,14 @@ fn roundtrip_join_split_phgr() {
         ephemeral_key: seq_hash(0x50),
         random_seed: seq_hash(0x60),
         macs: [seq_hash(0x70), seq_hash(0x80)],
-        proof: SproutProof::Phgr(seq_array::<PHGR_PROOF_SIZE>(0x90)),
+        proof: {
+            let mut proof = seq_array::<PHGR_PROOF_SIZE>(0x90);
+            for offset in [0, 33, 131, 164, 197, 230, 263] {
+                proof[offset] = 0x02 | (proof[offset] & 1);
+            }
+            proof[66] = 0x0a | (proof[66] & 1);
+            SproutProof::Phgr(proof)
+        },
         ciphertexts: [
             seq_array::<ZC_NOTE_CIPHERTEXT_SIZE>(0xa0),
             seq_array::<ZC_NOTE_CIPHERTEXT_SIZE>(0xb0),

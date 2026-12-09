@@ -83,7 +83,12 @@ fn random_join_split(rng: &mut Lcg, use_groth: bool) -> JoinSplit {
     let proof = if use_groth {
         SproutProof::Groth(fill_bytes::<GROTH_PROOF_SIZE>(rng))
     } else {
-        SproutProof::Phgr(fill_bytes::<PHGR_PROOF_SIZE>(rng))
+        let mut proof = fill_bytes::<PHGR_PROOF_SIZE>(rng);
+        for offset in [0, 33, 131, 164, 197, 230, 263] {
+            proof[offset] = 0x02 | (proof[offset] & 1);
+        }
+        proof[66] = 0x0a | (proof[66] & 1);
+        SproutProof::Phgr(proof)
     };
     JoinSplit {
         vpub_old: rng.next_u32() as i64,
