@@ -47,6 +47,10 @@
 # Markdown policy: ignore all .md by default, whitelist public docs
 *.md
 !README.md
+!SECURITY.md
+!.github/**
+!docs/
+!docs/**
 !fluxd_rust/ROADMAP.md
 !fluxd_rust/docs/
 !fluxd_rust/docs/**

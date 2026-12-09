@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest an improvement, RPC, performance optimization, or UX enhancement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow, parity gap, or performance issue does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior, CLI/TUI interface, or technical approach.
+    validations:
+      required: true

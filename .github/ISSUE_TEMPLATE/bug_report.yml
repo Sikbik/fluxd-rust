@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a consensus, sync, RPC, wallet, TUI, or storage issue in fluxd-rust.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Version / Commit SHA
+      placeholder: "e.g. dc4211a or v0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      options:
+        - Mainnet
+        - Testnet
+        - Regtest
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce & logs
+      description: Include the exact command (`fluxd-rust ...`) and relevant lines from `fluxd.log`.
+    validations:
+      required: true

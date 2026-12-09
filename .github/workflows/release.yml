@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: fluxd-rust-linux-x86_64
+          - os: ubuntu-24.04-arm
+            artifact: fluxd-rust-linux-aarch64
+          - os: macos-latest
+            artifact: fluxd-rust-macos-arm64
+    defaults:
+      run:
+        working-directory: fluxd_rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fluxd_rust
+      - name: Build release binaries
+        run: cargo build -p fluxd --release --locked --bins
+      - name: Package release archive
+        shell: bash
+        run: |
+          STAGE="../dist/${{ matrix.artifact }}"
+          mkdir -p "$STAGE"
+          cp target/release/fluxd-rust "$STAGE/"
+          cp target/release/fluxd "$STAGE/"
+          cp target/release/fluxd-cli "$STAGE/"
+          cp ../README.md ../LICENSE "$STAGE/"
+          tar -C ../dist -czf "../dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+          (cd ../dist && shasum -a 256 "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/${{ matrix.artifact }}.tar.gz
+            dist/${{ matrix.artifact }}.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine SHA256SUMS
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
