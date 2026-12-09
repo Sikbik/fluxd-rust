@@ -69,7 +69,9 @@ use fluxd_script::interpreter::{
     is_p2sh, is_unspendable, p2sh_sigop_count, script_sigop_count, verify_script_with_precomputed,
     BLOCK_SCRIPT_VERIFY_FLAGS,
 };
-use fluxd_script::message::{recover_signed_message_pubkey_bytes, verify_signed_message};
+use fluxd_script::message::{
+    recover_signed_message_pubkey_bytes, verify_signed_message, RecoveredPubkey,
+};
 use fluxd_script::sighash::PrecomputedTransactionData;
 
 struct ScriptCheck {
@@ -89,6 +91,113 @@ struct FluxnodeSigCheck {
     signature: Vec<u8>,
     message: Vec<u8>,
     error: &'static str,
+}
+
+/// Pre-recovered compact secp256k1 pubkeys for FluxNode transactions in a block.
+///
+/// Computed statelessly across parallel block verify workers so serial `connect_block`
+/// replaces per-block ECDSA recovery with O(1) byte comparison against operator/collateral
+/// pubkeys while preserving full cryptographic verification and identical error semantics.
+#[derive(Clone, Debug, Default)]
+pub struct PreverifiedFluxnodeSigs {
+    entries: Vec<(usize, PreverifiedFluxnodeEntry)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PreverifiedFluxnodeEntry {
+    Start(Result<RecoveredPubkey, &'static str>),
+    Confirm {
+        operator: Result<RecoveredPubkey, &'static str>,
+        benchmark_verified: Result<(), &'static str>,
+    },
+}
+
+impl PreverifiedFluxnodeSigs {
+    #[inline]
+    pub fn get(&self, tx_index: usize) -> Option<&PreverifiedFluxnodeEntry> {
+        self.entries
+            .binary_search_by_key(&tx_index, |(idx, _)| *idx)
+            .ok()
+            .map(|pos| &self.entries[pos].1)
+    }
+}
+
+/// Statelessly pre-recovers all FluxNode START and CONFIRM compact signatures in `block`
+/// and verifies CONFIRM benchmark signatures against `benchmarking_public_keys`.
+pub fn preverify_block_fluxnode_sigs(
+    block: &Block,
+    txids: &[Hash256],
+    benchmarking_public_keys: &[fluxd_consensus::TimedPublicKey],
+) -> PreverifiedFluxnodeSigs {
+    if block.transactions.len() != txids.len() {
+        return PreverifiedFluxnodeSigs::default();
+    }
+    let mut entries = Vec::new();
+    for (tx_index, tx) in block.transactions.iter().enumerate() {
+        let Some(fluxnode) = tx.fluxnode.as_ref() else {
+            continue;
+        };
+        match fluxnode {
+            FluxnodeTx::V5(FluxnodeTxV5::Start(start)) => {
+                let hex_msg = hash256_to_hex_bytes(&txids[tx_index]);
+                let recovered = recover_signed_message_pubkey_bytes(&start.sig, &hex_msg)
+                    .map_err(|_| "fluxnode start signature invalid");
+                entries.push((tx_index, PreverifiedFluxnodeEntry::Start(recovered)));
+            }
+            FluxnodeTx::V6(FluxnodeTxV6::Start(start)) => {
+                let sig = match &start.variant {
+                    FluxnodeStartVariantV6::Normal { sig, .. } => sig,
+                    FluxnodeStartVariantV6::P2sh { sig, .. } => sig,
+                };
+                let hex_msg = hash256_to_hex_bytes(&txids[tx_index]);
+                let recovered = recover_signed_message_pubkey_bytes(sig, &hex_msg)
+                    .map_err(|_| "fluxnode start signature invalid");
+                entries.push((tx_index, PreverifiedFluxnodeEntry::Start(recovered)));
+            }
+            FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm))
+            | FluxnodeTx::V6(FluxnodeTxV6::Confirm(confirm)) => {
+                if confirm.sig.is_empty() || confirm.benchmark_sig.is_empty() {
+                    entries.push((
+                        tx_index,
+                        PreverifiedFluxnodeEntry::Confirm {
+                            operator: Err("fluxnode confirm missing signatures"),
+                            benchmark_verified: Err("fluxnode confirm missing signatures"),
+                        },
+                    ));
+                    continue;
+                }
+                let msg = fluxnode_confirm_message(confirm);
+                let operator = recover_signed_message_pubkey_bytes(&confirm.sig, &msg)
+                    .map_err(|_| "fluxnode confirm signature invalid");
+                let benchmark_verified = match select_timed_pubkey(
+                    benchmarking_public_keys,
+                    confirm.benchmark_sig_time,
+                ) {
+                    None => Err("fluxnode benchmark key missing"),
+                    Some(benchmark_key) => match hex_to_bytes_cached(benchmark_key.key) {
+                        None => Err("invalid benchmark pubkey"),
+                        Some(benchmark_pubkey) => {
+                            let benchmark_msg = fluxnode_benchmark_message(confirm);
+                            verify_signed_message(
+                                benchmark_pubkey.as_ref(),
+                                &confirm.benchmark_sig,
+                                &benchmark_msg,
+                            )
+                            .map_err(|_| "fluxnode benchmark signature invalid")
+                        }
+                    },
+                };
+                entries.push((
+                    tx_index,
+                    PreverifiedFluxnodeEntry::Confirm {
+                        operator,
+                        benchmark_verified,
+                    },
+                ));
+            }
+        }
+    }
+    PreverifiedFluxnodeSigs { entries }
 }
 
 impl FluxnodeSigCheck {
@@ -170,6 +279,15 @@ impl ChainStateError {
             ChainStateError::Validation(
                 ValidationError::MerkleMismatch | ValidationError::DuplicateTransaction,
             ) => true,
+            // FluxNode transaction signatures are excluded from txid (SER_GETHASH), matching
+            // C++ `main.cpp:1792-1796` (`state.SetFluxnodeTxSignatureFailure()`), so a peer
+            // sending a bad signature must not permanently blacklist the block hash.
+            ChainStateError::Validation(ValidationError::Fluxnode(msg)) => matches!(
+                *msg,
+                "fluxnode start signature invalid"
+                    | "fluxnode confirm signature invalid"
+                    | "fluxnode benchmark signature invalid"
+            ),
             _ => false,
         }
     }
@@ -2077,6 +2195,7 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn validate_fluxnode_tx<H1: std::hash::BuildHasher, H2: std::hash::BuildHasher>(
         &self,
         tx: &Transaction,
@@ -2087,6 +2206,37 @@ impl<S: KeyValueStore> ChainState<S> {
         spent_outpoints: &HashSet<OutPointKey, H2>,
         operator_pubkeys: &HashMap<OutPoint, Vec<u8>>,
         signature_checks: Option<&mut Vec<FluxnodeSigCheck>>,
+        start_meta: &mut HashMap<OutPoint, FluxnodeStartMeta>,
+    ) -> Result<(), ChainStateError> {
+        let mut ignored_preverified_checks = 0u64;
+        self.validate_fluxnode_tx_inner(
+            tx,
+            txid,
+            height,
+            params,
+            created_utxos,
+            spent_outpoints,
+            operator_pubkeys,
+            signature_checks,
+            None,
+            &mut ignored_preverified_checks,
+            start_meta,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_fluxnode_tx_inner<H1: std::hash::BuildHasher, H2: std::hash::BuildHasher>(
+        &self,
+        tx: &Transaction,
+        txid: &Hash256,
+        height: i32,
+        params: &ChainParams,
+        created_utxos: &HashMap<OutPointKey, CreatedUtxo, H1>,
+        spent_outpoints: &HashSet<OutPointKey, H2>,
+        operator_pubkeys: &HashMap<OutPoint, Vec<u8>>,
+        signature_checks: Option<&mut Vec<FluxnodeSigCheck>>,
+        preverified: Option<&PreverifiedFluxnodeEntry>,
+        preverified_sig_checks: &mut u64,
         start_meta: &mut HashMap<OutPoint, FluxnodeStartMeta>,
     ) -> Result<(), ChainStateError> {
         let Some(fluxnode) = tx.fluxnode.as_ref() else {
@@ -2147,24 +2297,37 @@ impl<S: KeyValueStore> ChainState<S> {
                     },
                 );
 
-                let message = hash256_to_hex(txid).into_bytes();
-                if let Some(signature_checks) = signature_checks {
-                    signature_checks.push(FluxnodeSigCheck {
-                        pubkeys: FluxnodeSigPubkeys::Single(Arc::from(
-                            start.collateral_pubkey.as_slice(),
-                        )),
-                        signature: start.sig.clone(),
-                        message,
-                        error: "fluxnode start signature invalid",
-                    });
+                if let Some(PreverifiedFluxnodeEntry::Start(recovered)) = preverified {
+                    *preverified_sig_checks = preverified_sig_checks.saturating_add(1);
+                    let recovered = recovered.map_err(|msg| {
+                        ChainStateError::Validation(ValidationError::Fluxnode(msg))
+                    })?;
+                    if start.collateral_pubkey.is_empty()
+                        || recovered.as_slice() != start.collateral_pubkey.as_slice()
+                    {
+                        return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                            "fluxnode start signature invalid",
+                        )));
+                    }
                 } else {
-                    verify_signed_message(&start.collateral_pubkey, &start.sig, &message).map_err(
-                        |_| {
-                            ChainStateError::Validation(ValidationError::Fluxnode(
-                                "fluxnode start signature invalid",
-                            ))
-                        },
-                    )?;
+                    let message = hash256_to_hex_bytes(txid);
+                    if let Some(signature_checks) = signature_checks {
+                        signature_checks.push(FluxnodeSigCheck {
+                            pubkeys: FluxnodeSigPubkeys::Single(Arc::from(
+                                start.collateral_pubkey.as_slice(),
+                            )),
+                            signature: start.sig.clone(),
+                            message: message.to_vec(),
+                            error: "fluxnode start signature invalid",
+                        });
+                    } else {
+                        verify_signed_message(&start.collateral_pubkey, &start.sig, &message)
+                            .map_err(|_| {
+                                ChainStateError::Validation(ValidationError::Fluxnode(
+                                    "fluxnode start signature invalid",
+                                ))
+                            })?;
+                    }
                 }
             }
             FluxnodeTx::V6(FluxnodeTxV6::Start(start)) => match &start.variant {
@@ -2236,44 +2399,77 @@ impl<S: KeyValueStore> ChainState<S> {
                         )));
                     }
 
-                    let message = hash256_to_hex(txid).into_bytes();
                     let signing_as_delegate = start.using_delegates
                         && start
                             .delegates
                             .as_ref()
                             .is_some_and(|delegates| delegates.kind == FluxnodeDelegates::SIGNING);
 
-                    if signing_as_delegate {
-                        let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
-                        if let Some(signature_checks) = signature_checks {
-                            signature_checks.push(FluxnodeSigCheck {
-                                pubkeys: FluxnodeSigPubkeys::Any(delegate_pubkeys),
-                                signature: sig.clone(),
-                                message,
-                                error: "fluxnode start signature invalid",
-                            });
-                        } else if !delegate_pubkeys.iter().any(|pubkey| {
-                            verify_signed_message(pubkey.as_ref(), sig, &message).is_ok()
-                        }) {
+                    if let Some(PreverifiedFluxnodeEntry::Start(recovered)) = preverified {
+                        *preverified_sig_checks = preverified_sig_checks.saturating_add(1);
+                        let recovered = recovered.map_err(|msg| {
+                            ChainStateError::Validation(ValidationError::Fluxnode(msg))
+                        })?;
+                        let matched = if signing_as_delegate {
+                            let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
+                            delegate_pubkeys.iter().any(|pubkey| {
+                                !pubkey.is_empty() && pubkey.as_ref() == recovered.as_slice()
+                            })
+                        } else {
+                            !collateral_pubkey.is_empty()
+                                && collateral_pubkey.as_slice() == recovered.as_slice()
+                        };
+                        if !matched {
                             return Err(ChainStateError::Validation(ValidationError::Fluxnode(
                                 "fluxnode start signature invalid",
                             )));
                         }
-                    } else if let Some(signature_checks) = signature_checks {
-                        signature_checks.push(FluxnodeSigCheck {
-                            pubkeys: FluxnodeSigPubkeys::Single(Arc::from(
-                                collateral_pubkey.as_slice(),
-                            )),
-                            signature: sig.clone(),
-                            message,
-                            error: "fluxnode start signature invalid",
-                        });
                     } else {
-                        verify_signed_message(collateral_pubkey, sig, &message).map_err(|_| {
-                            ChainStateError::Validation(ValidationError::Fluxnode(
-                                "fluxnode start signature invalid",
-                            ))
-                        })?;
+                        let message = hash256_to_hex_bytes(txid);
+                        if signing_as_delegate {
+                            let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
+                            if let Some(signature_checks) = signature_checks {
+                                signature_checks.push(FluxnodeSigCheck {
+                                    pubkeys: FluxnodeSigPubkeys::Any(delegate_pubkeys),
+                                    signature: sig.clone(),
+                                    message: message.to_vec(),
+                                    error: "fluxnode start signature invalid",
+                                });
+                            } else {
+                                let recovered = recover_signed_message_pubkey_bytes(sig, &message)
+                                    .map_err(|_| {
+                                        ChainStateError::Validation(ValidationError::Fluxnode(
+                                            "fluxnode start signature invalid",
+                                        ))
+                                    })?;
+                                if !delegate_pubkeys.iter().any(|pubkey| {
+                                    !pubkey.is_empty() && pubkey.as_ref() == recovered.as_slice()
+                                }) {
+                                    return Err(ChainStateError::Validation(
+                                        ValidationError::Fluxnode(
+                                            "fluxnode start signature invalid",
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else if let Some(signature_checks) = signature_checks {
+                            signature_checks.push(FluxnodeSigCheck {
+                                pubkeys: FluxnodeSigPubkeys::Single(Arc::from(
+                                    collateral_pubkey.as_slice(),
+                                )),
+                                signature: sig.clone(),
+                                message: message.to_vec(),
+                                error: "fluxnode start signature invalid",
+                            });
+                        } else {
+                            verify_signed_message(collateral_pubkey, sig, &message).map_err(
+                                |_| {
+                                    ChainStateError::Validation(ValidationError::Fluxnode(
+                                        "fluxnode start signature invalid",
+                                    ))
+                                },
+                            )?;
+                        }
                     }
                 }
                 FluxnodeStartVariantV6::P2sh {
@@ -2356,58 +2552,101 @@ impl<S: KeyValueStore> ChainState<S> {
                         )));
                     }
 
-                    let message = hash256_to_hex(txid).into_bytes();
                     let signing_as_delegate = start.using_delegates
                         && start
                             .delegates
                             .as_ref()
                             .is_some_and(|delegates| delegates.kind == FluxnodeDelegates::SIGNING);
 
-                    if signing_as_delegate {
-                        let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
-                        if let Some(signature_checks) = signature_checks {
-                            signature_checks.push(FluxnodeSigCheck {
-                                pubkeys: FluxnodeSigPubkeys::Any(delegate_pubkeys),
-                                signature: sig.clone(),
-                                message,
-                                error: "fluxnode start signature invalid",
-                            });
-                        } else if !delegate_pubkeys.iter().any(|pubkey| {
-                            verify_signed_message(pubkey.as_ref(), sig, &message).is_ok()
-                        }) {
+                    if let Some(PreverifiedFluxnodeEntry::Start(recovered)) = preverified {
+                        *preverified_sig_checks = preverified_sig_checks.saturating_add(1);
+                        let matched = if signing_as_delegate {
+                            let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
+                            let recovered = recovered.map_err(|msg| {
+                                ChainStateError::Validation(ValidationError::Fluxnode(msg))
+                            })?;
+                            delegate_pubkeys.iter().any(|pubkey| {
+                                !pubkey.is_empty() && pubkey.as_ref() == recovered.as_slice()
+                            })
+                        } else {
+                            let pubkeys = filter_valid_cpubkeys(raw_pubkeys).ok_or_else(|| {
+                                ChainStateError::Validation(ValidationError::Fluxnode(
+                                    "fluxnode redeem script has no valid pubkeys",
+                                ))
+                            })?;
+                            let recovered = recovered.map_err(|msg| {
+                                ChainStateError::Validation(ValidationError::Fluxnode(msg))
+                            })?;
+                            pubkeys.iter().any(|pubkey| {
+                                !pubkey.is_empty() && pubkey.as_slice() == recovered.as_slice()
+                            })
+                        };
+                        if !matched {
                             return Err(ChainStateError::Validation(ValidationError::Fluxnode(
                                 "fluxnode start signature invalid",
                             )));
                         }
                     } else {
-                        let pubkeys = filter_valid_cpubkeys(raw_pubkeys).ok_or_else(|| {
-                            ChainStateError::Validation(ValidationError::Fluxnode(
-                                "fluxnode redeem script has no valid pubkeys",
-                            ))
-                        })?;
-                        if let Some(signature_checks) = signature_checks {
-                            let pubkeys = pubkeys
-                                .into_iter()
-                                .map(|pubkey| Arc::from(pubkey.into_boxed_slice()))
-                                .collect();
-                            signature_checks.push(FluxnodeSigCheck {
-                                pubkeys: FluxnodeSigPubkeys::Any(pubkeys),
-                                signature: sig.clone(),
-                                message,
-                                error: "fluxnode start signature invalid",
-                            });
-                        } else {
-                            let mut ok = false;
-                            for pubkey in pubkeys {
-                                if verify_signed_message(&pubkey, sig, &message).is_ok() {
-                                    ok = true;
-                                    break;
+                        let message = hash256_to_hex_bytes(txid);
+                        if signing_as_delegate {
+                            let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
+                            if let Some(signature_checks) = signature_checks {
+                                signature_checks.push(FluxnodeSigCheck {
+                                    pubkeys: FluxnodeSigPubkeys::Any(delegate_pubkeys),
+                                    signature: sig.clone(),
+                                    message: message.to_vec(),
+                                    error: "fluxnode start signature invalid",
+                                });
+                            } else {
+                                let recovered = recover_signed_message_pubkey_bytes(sig, &message)
+                                    .map_err(|_| {
+                                        ChainStateError::Validation(ValidationError::Fluxnode(
+                                            "fluxnode start signature invalid",
+                                        ))
+                                    })?;
+                                if !delegate_pubkeys.iter().any(|pubkey| {
+                                    !pubkey.is_empty() && pubkey.as_ref() == recovered.as_slice()
+                                }) {
+                                    return Err(ChainStateError::Validation(
+                                        ValidationError::Fluxnode(
+                                            "fluxnode start signature invalid",
+                                        ),
+                                    ));
                                 }
                             }
-                            if !ok {
-                                return Err(ChainStateError::Validation(ValidationError::Fluxnode(
-                                    "fluxnode start signature invalid",
-                                )));
+                        } else {
+                            let pubkeys = filter_valid_cpubkeys(raw_pubkeys).ok_or_else(|| {
+                                ChainStateError::Validation(ValidationError::Fluxnode(
+                                    "fluxnode redeem script has no valid pubkeys",
+                                ))
+                            })?;
+                            if let Some(signature_checks) = signature_checks {
+                                let pubkeys = pubkeys
+                                    .into_iter()
+                                    .map(|pubkey| Arc::from(pubkey.into_boxed_slice()))
+                                    .collect();
+                                signature_checks.push(FluxnodeSigCheck {
+                                    pubkeys: FluxnodeSigPubkeys::Any(pubkeys),
+                                    signature: sig.clone(),
+                                    message: message.to_vec(),
+                                    error: "fluxnode start signature invalid",
+                                });
+                            } else {
+                                let recovered = recover_signed_message_pubkey_bytes(sig, &message)
+                                    .map_err(|_| {
+                                        ChainStateError::Validation(ValidationError::Fluxnode(
+                                            "fluxnode start signature invalid",
+                                        ))
+                                    })?;
+                                if !pubkeys.iter().any(|pubkey| {
+                                    !pubkey.is_empty() && pubkey.as_slice() == recovered.as_slice()
+                                }) {
+                                    return Err(ChainStateError::Validation(
+                                        ValidationError::Fluxnode(
+                                            "fluxnode start signature invalid",
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -2535,56 +2774,75 @@ impl<S: KeyValueStore> ChainState<S> {
                             })?
                     };
 
-                let msg = fluxnode_confirm_message(confirm);
-
-                let benchmark_key = select_timed_pubkey(
-                    params.fluxnode.benchmarking_public_keys,
-                    confirm.benchmark_sig_time,
-                )
-                .ok_or_else(|| {
-                    ChainStateError::Validation(ValidationError::Fluxnode(
-                        "fluxnode benchmark key missing",
-                    ))
-                })?;
-                let benchmark_pubkey = hex_to_bytes_cached(benchmark_key.key).ok_or_else(|| {
-                    ChainStateError::Validation(ValidationError::Fluxnode(
-                        "invalid benchmark pubkey",
-                    ))
-                })?;
-
-                let benchmark_msg = fluxnode_benchmark_message(confirm);
-
-                if let Some(signature_checks) = signature_checks {
-                    signature_checks.push(FluxnodeSigCheck {
-                        pubkeys: FluxnodeSigPubkeys::Single(operator_pubkey),
-                        signature: confirm.sig.clone(),
-                        message: msg,
-                        error: "fluxnode confirm signature invalid",
-                    });
-                    signature_checks.push(FluxnodeSigCheck {
-                        pubkeys: FluxnodeSigPubkeys::Single(benchmark_pubkey),
-                        signature: confirm.benchmark_sig.clone(),
-                        message: benchmark_msg,
-                        error: "fluxnode benchmark signature invalid",
-                    });
+                if let Some(PreverifiedFluxnodeEntry::Confirm {
+                    operator,
+                    benchmark_verified,
+                }) = preverified
+                {
+                    *preverified_sig_checks = preverified_sig_checks.saturating_add(2);
+                    let recovered = operator.map_err(|msg| {
+                        ChainStateError::Validation(ValidationError::Fluxnode(msg))
+                    })?;
+                    if operator_pubkey.is_empty() || recovered.as_slice() != operator_pubkey.as_ref()
+                    {
+                        return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                            "fluxnode confirm signature invalid",
+                        )));
+                    }
+                    benchmark_verified.map_err(|msg| {
+                        ChainStateError::Validation(ValidationError::Fluxnode(msg))
+                    })?;
                 } else {
-                    verify_signed_message(operator_pubkey.as_ref(), &confirm.sig, &msg).map_err(
-                        |_| {
-                            ChainStateError::Validation(ValidationError::Fluxnode(
-                                "fluxnode confirm signature invalid",
-                            ))
-                        },
-                    )?;
-                    verify_signed_message(
-                        benchmark_pubkey.as_ref(),
-                        &confirm.benchmark_sig,
-                        &benchmark_msg,
+                    let msg = fluxnode_confirm_message(confirm);
+
+                    let benchmark_key = select_timed_pubkey(
+                        params.fluxnode.benchmarking_public_keys,
+                        confirm.benchmark_sig_time,
                     )
-                    .map_err(|_| {
+                    .ok_or_else(|| {
                         ChainStateError::Validation(ValidationError::Fluxnode(
-                            "fluxnode benchmark signature invalid",
+                            "fluxnode benchmark key missing",
                         ))
                     })?;
+                    let benchmark_pubkey = hex_to_bytes_cached(benchmark_key.key).ok_or_else(|| {
+                        ChainStateError::Validation(ValidationError::Fluxnode(
+                            "invalid benchmark pubkey",
+                        ))
+                    })?;
+
+                    let benchmark_msg = fluxnode_benchmark_message(confirm);
+
+                    if let Some(signature_checks) = signature_checks {
+                        signature_checks.push(FluxnodeSigCheck {
+                            pubkeys: FluxnodeSigPubkeys::Single(operator_pubkey),
+                            signature: confirm.sig.clone(),
+                            message: msg,
+                            error: "fluxnode confirm signature invalid",
+                        });
+                        signature_checks.push(FluxnodeSigCheck {
+                            pubkeys: FluxnodeSigPubkeys::Single(benchmark_pubkey),
+                            signature: confirm.benchmark_sig.clone(),
+                            message: benchmark_msg,
+                            error: "fluxnode benchmark signature invalid",
+                        });
+                    } else {
+                        verify_signed_message(operator_pubkey.as_ref(), &confirm.sig, &msg)
+                            .map_err(|_| {
+                                ChainStateError::Validation(ValidationError::Fluxnode(
+                                    "fluxnode confirm signature invalid",
+                                ))
+                            })?;
+                        verify_signed_message(
+                            benchmark_pubkey.as_ref(),
+                            &confirm.benchmark_sig,
+                            &benchmark_msg,
+                        )
+                        .map_err(|_| {
+                            ChainStateError::Validation(ValidationError::Fluxnode(
+                                "fluxnode benchmark signature invalid",
+                            ))
+                        })?;
+                    }
                 }
             }
         }
@@ -2957,6 +3215,36 @@ impl<S: KeyValueStore> ChainState<S> {
             flags,
             prevalidated,
             txids,
+            None,
+            connect_metrics,
+            block_bytes,
+            block_location,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_block_with_preverified(
+        &self,
+        block: &Block,
+        height: i32,
+        params: &ChainParams,
+        flags: &ValidationFlags,
+        prevalidated: bool,
+        txids: Option<&[Hash256]>,
+        preverified_fluxnode_sigs: Option<&PreverifiedFluxnodeSigs>,
+        connect_metrics: Option<&ConnectMetrics>,
+        block_bytes: Option<&[u8]>,
+        block_location: Option<FileLocation>,
+    ) -> Result<WriteBatch, ChainStateError> {
+        self.connect_block_inner(
+            block,
+            height,
+            params,
+            flags,
+            prevalidated,
+            txids,
+            preverified_fluxnode_sigs,
             connect_metrics,
             block_bytes,
             block_location,
@@ -2982,6 +3270,7 @@ impl<S: KeyValueStore> ChainState<S> {
             false,
             None,
             None,
+            None,
             block_bytes,
             None,
             true,
@@ -2998,6 +3287,7 @@ impl<S: KeyValueStore> ChainState<S> {
         flags: &ValidationFlags,
         prevalidated: bool,
         txids: Option<&[Hash256]>,
+        preverified_fluxnode_sigs: Option<&PreverifiedFluxnodeSigs>,
         connect_metrics: Option<&ConnectMetrics>,
         block_bytes: Option<&[u8]>,
         block_location: Option<FileLocation>,
@@ -3188,6 +3478,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut fluxnode_tx_time = Duration::ZERO;
         let mut fluxnode_tx_count = 0u64;
         let mut fluxnode_sig_time = Duration::ZERO;
+        let mut preverified_fluxnode_sig_checks = 0u64;
         // BIP 30: reject blocks containing transactions that would overwrite
         // an older transaction that still has unspent outputs (C++ main.cpp:3870-3875).
         // Batch-probe `utxo_cache` under a single lock and parallelize cold store lookups
@@ -3369,7 +3660,8 @@ impl<S: KeyValueStore> ChainState<S> {
             }
             if tx.fluxnode.is_some() {
                 let fluxnode_start = Instant::now();
-                self.validate_fluxnode_tx(
+                let preverified = preverified_fluxnode_sigs.and_then(|cache| cache.get(index));
+                self.validate_fluxnode_tx_inner(
                     tx,
                     &txid,
                     height,
@@ -3378,6 +3670,8 @@ impl<S: KeyValueStore> ChainState<S> {
                     &spent_outpoints,
                     &fluxnode_operator_pubkeys,
                     Some(&mut fluxnode_sig_checks),
+                    preverified,
+                    &mut preverified_fluxnode_sig_checks,
                     &mut fluxnode_start_meta,
                 )?;
                 fluxnode_tx_time += fluxnode_start.elapsed();
@@ -3802,7 +4096,8 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        let fluxnode_sig_checks_count = fluxnode_sig_checks.len() as u64;
+        let fluxnode_sig_checks_count =
+            preverified_fluxnode_sig_checks.saturating_add(fluxnode_sig_checks.len() as u64);
         if !fluxnode_sig_checks.is_empty() {
             let sig_start = Instant::now();
             let result = fluxnode_sig_checks
@@ -6734,14 +7029,20 @@ fn header_entry_with_pending<S: KeyValueStore>(
     state.header_entry(hash)
 }
 
-fn hash256_to_hex(hash: &Hash256) -> String {
-    use std::fmt::Write;
-
-    let mut out = String::with_capacity(64);
-    for byte in hash.iter().rev() {
-        let _ = write!(out, "{:02x}", byte);
+#[inline]
+fn hash256_to_hex_bytes(hash: &Hash256) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &byte) in hash.iter().rev().enumerate() {
+        out[i * 2] = HEX[(byte >> 4) as usize];
+        out[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
     }
     out
+}
+
+fn hash256_to_hex(hash: &Hash256) -> String {
+    let bytes = hash256_to_hex_bytes(hash);
+    std::str::from_utf8(&bytes).expect("ascii hex").to_string()
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -7176,22 +7477,33 @@ fn fluxnode_start_operator_pubkey(tx: &Transaction) -> Option<(OutPoint, Vec<u8>
 }
 
 fn fluxnode_confirm_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
-    let hash_hex = hash256_to_hex(&confirm.collateral.hash);
-    let prefix = &hash_hex[..10];
-    let outpoint = format!("COutPoint({prefix}, {})", confirm.collateral.index);
-    let mut msg = String::new();
-    msg.push_str(&outpoint);
-    msg.push_str(&confirm.collateral.index.to_string());
-    msg.push_str(&confirm.update_type.to_string());
-    msg.push_str(&confirm.sig_time.to_string());
+    use std::fmt::Write;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut prefix = [0u8; 10];
+    // First 10 hex chars of display-order hash = last 5 bytes in reverse order.
+    for (i, &byte) in confirm.collateral.hash[27..32].iter().rev().enumerate() {
+        prefix[i * 2] = HEX[(byte >> 4) as usize];
+        prefix[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    let prefix_str = std::str::from_utf8(&prefix).expect("ascii hex");
+    let mut msg = String::with_capacity(64);
+    let _ = write!(
+        msg,
+        "COutPoint({}, {}){}{}{}",
+        prefix_str,
+        confirm.collateral.index,
+        confirm.collateral.index,
+        confirm.update_type,
+        confirm.sig_time
+    );
     msg.into_bytes()
 }
 
 fn fluxnode_benchmark_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
+    use std::io::Write;
     let mut msg = Vec::with_capacity(confirm.sig.len() + 32 + confirm.ip.len());
     msg.extend_from_slice(&confirm.sig);
-    msg.extend_from_slice(confirm.benchmark_tier.to_string().as_bytes());
-    msg.extend_from_slice(confirm.benchmark_sig_time.to_string().as_bytes());
+    let _ = write!(msg, "{}{}", confirm.benchmark_tier, confirm.benchmark_sig_time);
     msg.extend_from_slice(confirm.ip.as_bytes());
     msg
 }
@@ -11050,5 +11362,153 @@ mod tests {
         chainstate.commit_batch(del2).unwrap();
         assert!(!chainstate.has_unconnected_blocks());
         assert!(chainstate.unconnected_block_bytes(&h2).unwrap().is_none());
+    }
+
+    #[test]
+    fn preverify_block_fluxnode_sigs_recovers_start_and_confirm_and_marks_non_poisoning() {
+        use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+
+        let secp = Secp256k1::signing_only();
+        let sign_compact = |sk: &SecretKey, msg: &[u8]| -> Vec<u8> {
+            let digest = signed_message_hash(msg);
+            let m = Message::from_digest_slice(&digest).unwrap();
+            let sig = secp.sign_ecdsa_recoverable(&m, sk);
+            let (rec_id, bytes) = sig.serialize_compact();
+            let mut out = vec![27u8 + (rec_id.to_i32() as u8) + 4u8];
+            out.extend_from_slice(&bytes);
+            out
+        };
+
+        let sk_col = SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let pk_col = PublicKey::from_secret_key(&secp, &sk_col).serialize().to_vec();
+        let sk_op = SecretKey::from_slice(&[0x22; 32]).unwrap();
+        let pk_op = PublicKey::from_secret_key(&secp, &sk_op).serialize().to_vec();
+        let sk_bench = SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let pk_bench_hex: &'static str =
+            Box::leak(bytes_to_hex(&PublicKey::from_secret_key(&secp, &sk_bench).serialize()).into_boxed_str());
+        let bench_keys: &'static [TimedPublicKey] = Box::leak(Box::new([TimedPublicKey {
+            key: pk_bench_hex,
+            valid_from: 0,
+        }]));
+
+        let collateral = OutPoint {
+            hash: [0xaa; 32],
+            index: 1,
+        };
+        let mut start_tx = Transaction {
+            f_overwintered: false,
+            version: FLUXNODE_TX_VERSION,
+            version_group_id: 0,
+            vin: Vec::new(),
+            vout: Vec::new(),
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: Some(FluxnodeTx::V5(FluxnodeTxV5::Start(FluxnodeStartV5 {
+                collateral: collateral.clone(),
+                collateral_pubkey: pk_col.clone(),
+                pubkey: pk_op.clone(),
+                sig_time: 1_700_000_000,
+                sig: Vec::new(),
+            }))),
+        };
+        let start_txid = start_tx.txid().unwrap();
+        let start_msg = hash256_to_hex_bytes(&start_txid);
+        if let Some(FluxnodeTx::V5(FluxnodeTxV5::Start(ref mut s))) = start_tx.fluxnode {
+            s.sig = sign_compact(&sk_col, &start_msg);
+        }
+
+        let mut confirm = FluxnodeConfirmTx {
+            collateral: collateral.clone(),
+            sig_time: 1_700_000_060,
+            benchmark_tier: 1,
+            benchmark_sig_time: 1_700_000_060,
+            ip: "127.0.0.1:16125".to_string(),
+            update_type: 0,
+            sig: Vec::new(),
+            benchmark_sig: Vec::new(),
+        };
+        let op_msg = fluxnode_confirm_message(&confirm);
+        confirm.sig = sign_compact(&sk_op, &op_msg);
+        let bench_msg = fluxnode_benchmark_message(&confirm);
+        confirm.benchmark_sig = sign_compact(&sk_bench, &bench_msg);
+
+        let confirm_tx = Transaction {
+            fluxnode: Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm.clone()))),
+            ..start_tx.clone()
+        };
+        let confirm_txid = confirm_tx.txid().unwrap();
+
+        let dummy_coinbase = Transaction {
+            version: 1,
+            fluxnode: None,
+            ..start_tx.clone()
+        };
+        let cb_txid = dummy_coinbase.txid().unwrap();
+
+        let block = Block {
+            header: BlockHeader {
+                version: CURRENT_VERSION,
+                prev_block: [0u8; 32],
+                merkle_root: [0u8; 32],
+                final_sapling_root: [0u8; 32],
+                time: 1_700_000_100,
+                bits: 0x207fffff,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![dummy_coinbase, start_tx, confirm_tx],
+        };
+        let txids = vec![cb_txid, start_txid, confirm_txid];
+        let pre = preverify_block_fluxnode_sigs(&block, &txids, bench_keys);
+
+        assert!(pre.get(0).is_none());
+        match pre.get(1) {
+            Some(PreverifiedFluxnodeEntry::Start(Ok(pk))) => assert_eq!(pk.as_slice(), pk_col.as_slice()),
+            other => panic!("expected recovered start pubkey, got {other:?}"),
+        }
+        match pre.get(2) {
+            Some(PreverifiedFluxnodeEntry::Confirm {
+                operator: Ok(op),
+                benchmark_verified: Ok(()),
+            }) => assert_eq!(op.as_slice(), pk_op.as_slice()),
+            other => panic!("expected verified confirm entry, got {other:?}"),
+        }
+
+        // Tampered benchmark signature must surface exact non-poisoning Fluxnode error.
+        let mut bad_block = block.clone();
+        if let Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(ref mut c))) =
+            bad_block.transactions[2].fluxnode
+        {
+            c.benchmark_sig[10] ^= 0xff;
+        }
+        let bad_pre = preverify_block_fluxnode_sigs(&bad_block, &txids, bench_keys);
+        match bad_pre.get(2) {
+            Some(PreverifiedFluxnodeEntry::Confirm {
+                benchmark_verified: Err(msg),
+                ..
+            }) => {
+                assert_eq!(*msg, "fluxnode benchmark signature invalid");
+                assert!(ChainStateError::Validation(ValidationError::Fluxnode(msg))
+                    .is_non_poisoning_block_error());
+            }
+            other => panic!("expected benchmark sig err, got {other:?}"),
+        }
+        assert!(ChainStateError::Validation(ValidationError::Fluxnode(
+            "fluxnode start signature invalid"
+        ))
+        .is_non_poisoning_block_error());
+        assert!(ChainStateError::Validation(ValidationError::Fluxnode(
+            "fluxnode confirm signature invalid"
+        ))
+        .is_non_poisoning_block_error());
     }
 }

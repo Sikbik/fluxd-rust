@@ -1108,6 +1108,7 @@ struct VerifyJob {
     bytes: Arc<Vec<u8>>,
     pre_flags: Arc<ValidationFlags>,
     consensus: Arc<fluxd_consensus::params::ConsensusParams>,
+    benchmarking_public_keys: &'static [fluxd_consensus::TimedPublicKey],
     shielded_enabled: bool,
     shielded_params: Option<Arc<ShieldedParams>>,
     validation_metrics: Option<Arc<fluxd_chainstate::validation::ValidationMetrics>>,
@@ -1125,6 +1126,7 @@ struct VerifyResult {
     block: Option<Arc<Block>>,
     bytes: Arc<Vec<u8>>,
     txids: Vec<fluxd_consensus::Hash256>,
+    preverified_fluxnode_sigs: fluxd_chainstate::state::PreverifiedFluxnodeSigs,
     needs_shielded: bool,
     error: Option<(String, bool)>,
 }
@@ -1149,6 +1151,7 @@ struct VerifiedBlock {
     block: Arc<Block>,
     bytes: Arc<Vec<u8>>,
     txids: Vec<fluxd_consensus::Hash256>,
+    preverified_fluxnode_sigs: fluxd_chainstate::state::PreverifiedFluxnodeSigs,
 }
 
 enum PipelineEvent {
@@ -1187,6 +1190,7 @@ impl VerifyPool {
                                         block: None,
                                         bytes: job.bytes,
                                         txids: Vec::new(),
+                                        preverified_fluxnode_sigs: Default::default(),
                                         needs_shielded: false,
                                         error: Some((
                                             "peer invalid block decode: header hash mismatch"
@@ -1205,6 +1209,7 @@ impl VerifyPool {
                                     block: None,
                                     bytes: job.bytes,
                                     txids: Vec::new(),
+                                    preverified_fluxnode_sigs: Default::default(),
                                     needs_shielded: false,
                                     error: Some((format!("peer invalid block decode: {err}"), true)),
                                 }));
@@ -1227,6 +1232,15 @@ impl VerifyPool {
                                         .is_non_poisoning_block_error();
                                 (Vec::new(), Some((msg, non_poisoning)))
                             }
+                        };
+                        let preverified_fluxnode_sigs = if error.is_none() {
+                            fluxd_chainstate::state::preverify_block_fluxnode_sigs(
+                                block.as_ref(),
+                                &txids,
+                                job.benchmarking_public_keys,
+                            )
+                        } else {
+                            Default::default()
                         };
                         let mut needs_shielded = false;
                         if error.is_none()
@@ -1251,6 +1265,7 @@ impl VerifyPool {
                                         block: Some(block),
                                         bytes: job.bytes,
                                         txids,
+                                        preverified_fluxnode_sigs: Default::default(),
                                         needs_shielded,
                                         error: Some(("shielded queue closed".to_string(), true)),
                                     }));
@@ -1264,6 +1279,7 @@ impl VerifyPool {
                             block: Some(block),
                             bytes: job.bytes,
                             txids,
+                            preverified_fluxnode_sigs,
                             needs_shielded,
                             error,
                         }));
@@ -9779,6 +9795,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             bytes,
             pre_flags: Arc::clone(&pre_flags),
             consensus: Arc::clone(&consensus),
+            benchmarking_public_keys: params.fluxnode.benchmarking_public_keys,
             shielded_enabled: shielded_enabled && !skip_expensive_checks,
             shielded_params: shielded_params.clone(),
             validation_metrics: validation_metrics.clone(),
@@ -9818,13 +9835,14 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     while let Some(hash) = pending.front().copied() {
         if let Some(verified_block) = verified.remove(&hash) {
             let verify_start = Instant::now();
-            let batch = match chainstate.connect_block(
+            let batch = match chainstate.connect_block_with_preverified(
                 verified_block.block.as_ref(),
                 verified_block.height,
                 params,
                 &connect_flags,
                 true,
                 Some(verified_block.txids.as_slice()),
+                Some(&verified_block.preverified_fluxnode_sigs),
                 Some(connect_metrics),
                 Some(verified_block.bytes.as_slice()),
                 None,
@@ -10055,6 +10073,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     block,
                     bytes: result.bytes,
                     txids: result.txids,
+                    preverified_fluxnode_sigs: result.preverified_fluxnode_sigs,
                 };
                 if result.needs_shielded {
                     if shielded_ready.remove(&result.hash) {

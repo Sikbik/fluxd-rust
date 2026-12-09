@@ -1,6 +1,6 @@
 use fluxd_consensus::Hash256;
 use ripemd::{Digest as RipemdDigest, Ripemd160};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 pub fn sha256(data: &[u8]) -> Hash256 {
     let digest = Sha256::digest(data);
