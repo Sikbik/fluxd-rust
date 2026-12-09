@@ -225,18 +225,21 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
         .send_feefilter(mempool_policy.min_relay_fee_per_kb)
         .await;
 
+    let mut read_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
     loop {
         if peer.take_disconnect_request() {
             break;
         }
 
         tokio::select! {
-            msg = timeout(Duration::from_secs(INBOUND_READ_TIMEOUT_SECS), peer.read_message()) => {
-                let (command, payload) = match msg {
-                    Ok(Ok(message)) => message,
-                    Ok(Err(err)) => return Err(err),
-                    Err(_) => return Err("peer read timed out".to_string()),
-                };
+            _ = tokio::time::sleep_until(read_deadline) => {
+                return Err("peer read timed out".to_string());
+            }
+            msg = peer.read_message() => {
+                let (command, payload) = msg?;
+                read_deadline =
+                    tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
                 limiter.note_recv(payload.len().saturating_add(24))?;
 
                 handle_inbound_message(

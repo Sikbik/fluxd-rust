@@ -10,12 +10,14 @@ use fluxd_primitives::encoding::{Decoder, Encoder};
 use fluxd_primitives::hash::sha256d;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 const MAX_PAYLOAD_SIZE: usize = 4 * 1024 * 1024;
 const MAX_HEADERS_RESULTS: usize = 160;
 const MAX_ADDR_RESULTS: usize = 1000;
 const MAX_INV_RESULTS: usize = 50_000;
+const MIN_PEER_PROTO_VERSION: i32 = 170_002;
+const READ_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
 const NODE_NETWORK: u64 = 1;
 pub const MSG_TX: u32 = 1;
 pub const MSG_BLOCK: u32 = 2;
@@ -248,6 +250,7 @@ impl NetTotals {
 
 pub struct Peer {
     stream: TcpStream,
+    read_buf: Vec<u8>,
     magic: [u8; 4],
     remote_height: i32,
     remote_version: i32,
@@ -275,6 +278,7 @@ impl Peer {
         let registry_id = registry.register(addr, kind);
         Ok(Self {
             stream,
+            read_buf: Vec::new(),
             magic,
             remote_height: -1,
             remote_version: 0,
@@ -300,6 +304,7 @@ impl Peer {
         let registry_id = registry.register_inbound(addr, kind);
         Self {
             stream,
+            read_buf: Vec::new(),
             magic,
             remote_height: -1,
             remote_version: 0,
@@ -339,39 +344,67 @@ impl Peer {
         Ok(())
     }
 
+    /// Cancel-safe P2P frame reader backed by `self.read_buf`.
+    /// Dropping the returned future mid-frame (e.g. inside `tokio::select!` or `timeout`)
+    /// preserves any partial bytes already read from the TCP stream.
     pub async fn read_message(&mut self) -> Result<(String, Vec<u8>), String> {
-        let mut header = [0u8; 24];
-        self.stream
-            .read_exact(&mut header)
-            .await
-            .map_err(|err| err.to_string())?;
-        if header[..4] != self.magic {
-            return Err("invalid magic".to_string());
+        loop {
+            if self.read_buf.len() >= 24 {
+                if self.read_buf[..4] != self.magic {
+                    return Err("invalid magic".to_string());
+                }
+                let length = u32::from_le_bytes([
+                    self.read_buf[16],
+                    self.read_buf[17],
+                    self.read_buf[18],
+                    self.read_buf[19],
+                ]) as usize;
+                if length > MAX_PAYLOAD_SIZE {
+                    return Err("payload too large".to_string());
+                }
+                let frame_len = 24usize
+                    .checked_add(length)
+                    .ok_or_else(|| "payload too large".to_string())?;
+                if self.read_buf.len() >= frame_len {
+                    let command = self.read_buf[4..16]
+                        .iter()
+                        .take_while(|byte| **byte != 0)
+                        .map(|byte| *byte as char)
+                        .collect::<String>();
+                    let checksum = [
+                        self.read_buf[20],
+                        self.read_buf[21],
+                        self.read_buf[22],
+                        self.read_buf[23],
+                    ];
+                    let payload = self.read_buf[24..frame_len].to_vec();
+                    self.read_buf.drain(..frame_len);
+                    if self.read_buf.is_empty()
+                        && self.read_buf.capacity() > READ_BUF_SHRINK_THRESHOLD
+                    {
+                        self.read_buf.shrink_to(READ_BUF_SHRINK_THRESHOLD);
+                    }
+                    let calc = sha256d(&payload);
+                    if checksum != calc[..4] {
+                        return Err("invalid payload checksum".to_string());
+                    }
+                    self.net_totals.add_recv(frame_len);
+                    self.registry.note_recv(self.registry_id, frame_len);
+                    return Ok((command, payload));
+                }
+            }
+
+            let mut chunk = [0u8; 8192];
+            let n = self
+                .stream
+                .read(&mut chunk)
+                .await
+                .map_err(|err| err.to_string())?;
+            if n == 0 {
+                return Err("unexpected eof".to_string());
+            }
+            self.read_buf.extend_from_slice(&chunk[..n]);
         }
-        let command_raw = &header[4..16];
-        let command = command_raw
-            .iter()
-            .take_while(|byte| **byte != 0)
-            .map(|byte| *byte as char)
-            .collect::<String>();
-        let length = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as usize;
-        if length > MAX_PAYLOAD_SIZE {
-            return Err("payload too large".to_string());
-        }
-        let checksum = &header[20..24];
-        let mut payload = vec![0u8; length];
-        self.stream
-            .read_exact(&mut payload)
-            .await
-            .map_err(|err| err.to_string())?;
-        let calc = sha256d(&payload);
-        if checksum != &calc[..4] {
-            return Err("invalid payload checksum".to_string());
-        }
-        let bytes = 24 + payload.len();
-        self.net_totals.add_recv(bytes);
-        self.registry.note_recv(self.registry_id, bytes);
-        Ok((command, payload))
     }
 
     pub async fn handshake(&mut self, start_height: i32) -> Result<(), String> {
@@ -379,32 +412,39 @@ impl Peer {
         let payload = build_version_payload(start_height, relay);
         self.send_message("version", &payload).await?;
 
+        let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_READ_TIMEOUT_SECS);
         let mut got_verack = false;
         let mut got_version = false;
         while !(got_verack && got_version) {
-            let (command, payload) = timeout(
-                Duration::from_secs(HANDSHAKE_READ_TIMEOUT_SECS),
-                self.read_message(),
-            )
-            .await
-            .map_err(|_| "peer handshake timed out".to_string())??;
+            let (command, payload) = timeout_at(deadline, self.read_message())
+                .await
+                .map_err(|_| "peer handshake timed out".to_string())??;
             match command.as_str() {
                 "version" => {
+                    if got_version {
+                        return Err("duplicate version message".to_string());
+                    }
+                    let info = parse_version(&payload)
+                        .map_err(|err| format!("invalid version payload: {err}"))?;
+                    if info.version < MIN_PEER_PROTO_VERSION {
+                        return Err(format!(
+                            "peer protocol version {} below minimum {}",
+                            info.version, MIN_PEER_PROTO_VERSION
+                        ));
+                    }
+                    self.remote_height = info.start_height;
+                    self.remote_version = info.version;
+                    self.remote_services = info.services;
+                    self.remote_user_agent = info.user_agent;
+                    self.registry.update_version(
+                        self.registry_id,
+                        self.remote_version,
+                        self.remote_services,
+                        self.remote_user_agent.clone(),
+                        self.remote_height,
+                    );
                     got_version = true;
                     self.send_message("verack", &[]).await?;
-                    if let Ok(info) = parse_version(&payload) {
-                        self.remote_height = info.start_height;
-                        self.remote_version = info.version;
-                        self.remote_services = info.services;
-                        self.remote_user_agent = info.user_agent;
-                        self.registry.update_version(
-                            self.registry_id,
-                            self.remote_version,
-                            self.remote_services,
-                            self.remote_user_agent.clone(),
-                            self.remote_height,
-                        );
-                    }
                 }
                 "verack" => {
                     got_verack = true;
@@ -751,4 +791,88 @@ fn read_net_addr(decoder: &mut Decoder) -> Result<(), String> {
     let _ip = decoder.read_fixed::<16>().map_err(|err| err.to_string())?;
     let _port = decoder.read_bytes(2).map_err(|err| err.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn build_frame(magic: [u8; 4], command: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + payload.len());
+        out.extend_from_slice(&magic);
+        let mut cmd = [0u8; 12];
+        cmd[..command.len()].copy_from_slice(command.as_bytes());
+        out.extend_from_slice(&cmd);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let checksum = sha256d(payload);
+        out.extend_from_slice(&checksum[..4]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn read_message_is_cancel_safe_across_partial_frames() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let registry = Arc::new(PeerRegistry::default());
+        let net_totals = Arc::new(NetTotals::default());
+        let connect_fut = Peer::connect(addr, magic, PeerKind::Relay, registry, net_totals);
+        let (peer_res, accept_res) = tokio::join!(connect_fut, listener.accept());
+        let mut peer = peer_res.expect("peer connect");
+        let (mut writer, _) = accept_res.expect("accept");
+
+        let frame = build_frame(magic, "ping", &[1, 2, 3, 4, 5, 6, 7, 8]);
+        // Send first 10 bytes (less than 24-byte header).
+        writer.write_all(&frame[..10]).await.expect("write part 1");
+
+        // Cancel read_message mid-frame via a short timeout.
+        let timed = timeout(Duration::from_millis(30), peer.read_message()).await;
+        assert!(timed.is_err(), "partial frame should time out cleanly");
+
+        // Send remaining bytes; next read_message must recover the intact frame.
+        writer.write_all(&frame[10..]).await.expect("write part 2");
+        let (cmd, payload) = peer.read_message().await.expect("read complete frame");
+        assert_eq!(cmd, "ping");
+        assert_eq!(payload, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_malformed_and_old_version_without_verack() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        // 1. Malformed version payload
+        let registry = Arc::new(PeerRegistry::default());
+        let net_totals = Arc::new(NetTotals::default());
+        let (peer_res, accept_res) = tokio::join!(
+            Peer::connect(addr, magic, PeerKind::Relay, registry, net_totals),
+            listener.accept()
+        );
+        let mut peer = peer_res.expect("connect");
+        let (mut remote, _) = accept_res.expect("accept");
+        let bad_version = build_frame(magic, "version", &[0x01, 0x02]);
+        remote.write_all(&bad_version).await.expect("write bad version");
+        let err = peer.handshake(0).await.expect_err("must reject malformed version");
+        assert!(err.contains("invalid version payload"), "got: {err}");
+
+        // 2. Old protocol version below MIN_PEER_PROTO_VERSION
+        let registry2 = Arc::new(PeerRegistry::default());
+        let net_totals2 = Arc::new(NetTotals::default());
+        let (peer_res2, accept_res2) = tokio::join!(
+            Peer::connect(addr, magic, PeerKind::Relay, registry2, net_totals2),
+            listener.accept()
+        );
+        let mut peer2 = peer_res2.expect("connect 2");
+        let (mut remote2, _) = accept_res2.expect("accept 2");
+        let mut old_ver_payload = build_version_payload(0, false);
+        old_ver_payload[0..4].copy_from_slice(&100_000i32.to_le_bytes());
+        let old_ver_frame = build_frame(magic, "version", &old_ver_payload);
+        remote2.write_all(&old_ver_frame).await.expect("write old version");
+        let err2 = peer2.handshake(0).await.expect_err("must reject old version");
+        assert!(err2.contains("below minimum"), "got: {err2}");
+    }
 }
