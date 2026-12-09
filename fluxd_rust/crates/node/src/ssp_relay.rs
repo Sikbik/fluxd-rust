@@ -448,6 +448,131 @@ impl SspRelayClient {
     }
 }
 
+/// High-level interpretation of an SSP Relay `/v1/action/<wkIdentity>` response
+/// while waiting for SSP Key phone approval on an outbound `"tx"` action.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SspTxActionOutcome {
+    /// Still waiting for the user to tap Approve/Reject on their phone.
+    Pending,
+    /// Phone approved and already broadcast the transaction (64-char hex txid).
+    ApprovedTxid(String),
+    /// Phone / co-signer returned a fully signed raw transaction hex to broadcast locally.
+    ApprovedRawTx(Vec<u8>),
+    /// User rejected the transaction in SSP Key.
+    Rejected(String),
+}
+
+/// Classifies an SSP Relay action record returned from `GET /v1/action/<wkIdentity>`.
+pub fn classify_tx_action_response(rec: &SspActionRecord) -> SspTxActionOutcome {
+    let action = rec.action.trim().to_ascii_lowercase();
+    let payload = rec.payload.trim();
+    match action.as_str() {
+        "txrejected" => {
+            let reason = if payload.is_empty() {
+                "Rejected on SSP Key phone".to_string()
+            } else {
+                format!("Rejected on SSP Key phone: {payload}")
+            };
+            SspTxActionOutcome::Rejected(reason)
+        }
+        "txid" | "txsigned" | "signedtx" => {
+            let clean = payload.strip_prefix("0x").unwrap_or(payload);
+            if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return SspTxActionOutcome::ApprovedTxid(clean.to_ascii_lowercase());
+            }
+            if clean.len() > 64 {
+                if let Ok(raw) = hex_decode(clean) {
+                    if !raw.is_empty() {
+                        return SspTxActionOutcome::ApprovedRawTx(raw);
+                    }
+                }
+            }
+            // Some clients wrap `{ "txid": "..." }` or `{ "hex": "..." }` in JSON payload.
+            if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                if let Some(hex) = val
+                    .get("hex")
+                    .or_else(|| val.get("rawtx"))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Ok(raw) = hex_decode(hex) {
+                        if raw.len() > 32 {
+                            return SspTxActionOutcome::ApprovedRawTx(raw);
+                        }
+                    }
+                }
+                if let Some(txid) = val.get("txid").and_then(|v| v.as_str()) {
+                    if txid.len() == 64 && txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return SspTxActionOutcome::ApprovedTxid(txid.to_ascii_lowercase());
+                    }
+                }
+            }
+            if !payload.is_empty() {
+                SspTxActionOutcome::ApprovedTxid(payload.to_string())
+            } else {
+                SspTxActionOutcome::Pending
+            }
+        }
+        _ => SspTxActionOutcome::Pending,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SspSyncPollOutcome {
+    pub fetched_records: usize,
+    pub paired_btc_now: bool,
+    pub paired_flux_now: bool,
+    pub requested_flux_one_tap: bool,
+    pub changed: bool,
+}
+
+/// Polls `GET /v1/sync/<walletIdentity>`, applies any newly paired BTC/Flux xpubs,
+/// and optionally triggers a one-tap `chainsyncrequest` on the phone as soon as BTC
+/// identity pairing completes so the user doesn't have to scan a second QR code.
+pub fn poll_and_apply_ssp_sync(
+    vault: &mut SspVaultState,
+    network: Network,
+    auto_request_flux: bool,
+) -> Result<SspSyncPollOutcome, String> {
+    let client = SspRelayClient::new(&vault.relay_url);
+    let records = client.poll_sync(vault)?;
+    let mut out = SspSyncPollOutcome {
+        fetched_records: records.len(),
+        ..Default::default()
+    };
+
+    let had_btc = vault.is_paired_identity();
+    let had_flux = vault.is_paired_flux();
+    let flux_chain = ssp_flux_chain_id(network);
+
+    for rec in &records {
+        if rec.chain.eq_ignore_ascii_case("btc") && !rec.key_xpub.is_empty() {
+            let needs_update = vault.key_btc_xpub.as_deref() != Some(rec.key_xpub.as_str());
+            if needs_update && vault.pair_btc_key_xpub(&rec.key_xpub).is_ok() {
+                out.changed = true;
+            }
+        } else if (rec.chain.eq_ignore_ascii_case(flux_chain)
+            || rec.chain.eq_ignore_ascii_case("flux"))
+            && !rec.key_xpub.is_empty()
+        {
+            let needs_update = vault.key_flux_xpub.as_deref() != Some(rec.key_xpub.as_str());
+            if needs_update && vault.pair_flux_key_xpub(&rec.key_xpub, network).is_ok() {
+                out.changed = true;
+            }
+        }
+    }
+
+    out.paired_btc_now = !had_btc && vault.is_paired_identity();
+    out.paired_flux_now = !had_flux && vault.is_paired_flux();
+
+    if auto_request_flux && out.paired_btc_now && !vault.is_paired_flux() {
+        if client.request_flux_chain_sync(vault, network).is_ok() {
+            out.requested_flux_one_tap = true;
+        }
+    }
+
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Built-In Pure-Rust Self-Hosted SSP Relay Server (Zero Node.js / Zero MongoDB)
 // ---------------------------------------------------------------------------
@@ -1009,7 +1134,7 @@ mod tests {
         // 4. Wallet posts Flux partial TX action, then polls it back via RA-4 wkIdentity auth.
         let tx_action = SspActionRecord {
             chain: "flux".to_string(),
-            path: "0/0".to_string(),
+            path: "0-0".to_string(),
             wk_identity: wk_id.clone(),
             action: "tx".to_string(),
             payload: "0400008085202f89deadbeef".to_string(),
@@ -1022,6 +1147,87 @@ mod tests {
             .expect("action present");
         assert_eq!(fetched.payload, "0400008085202f89deadbeef");
         assert_eq!(fetched.chain, "flux");
+        assert_eq!(classify_tx_action_response(&fetched), SspTxActionOutcome::Pending);
+
+        // 5. Phone approves transaction (`action: "txid"` -> 64-hex txid), then tests rejection (`txrejected`).
+        let txid_hex = "a".repeat(64);
+        let approved = SspActionRecord {
+            chain: "flux".to_string(),
+            path: "0-0".to_string(),
+            wk_identity: wk_id.clone(),
+            action: "txid".to_string(),
+            payload: txid_hex.clone(),
+            utxos: None,
+        };
+        client
+            .post_action(&wallet, &approved)
+            .expect("post approved txid");
+        let polled_ok = client.poll_action(&wallet).unwrap().unwrap();
+        assert_eq!(
+            classify_tx_action_response(&polled_ok),
+            SspTxActionOutcome::ApprovedTxid(txid_hex)
+        );
+
+        let rejected = SspActionRecord {
+            chain: "flux".to_string(),
+            path: "0-0".to_string(),
+            wk_identity: wk_id.clone(),
+            action: "txrejected".to_string(),
+            payload: "user cancelled".to_string(),
+            utxos: None,
+        };
+        client
+            .post_action(&wallet, &rejected)
+            .expect("post txrejected");
+        let polled_rej = client.poll_action(&wallet).unwrap().unwrap();
+        assert!(matches!(
+            classify_tx_action_response(&polled_rej),
+            SspTxActionOutcome::Rejected(_)
+        ));
+
+        // 6. Test one-tap `chainsyncrequest` triggered automatically when BTC sync arrives first.
+        let mut fresh_wallet = SspVaultState::from_seed(&[0x77; 32], Some(&base_url)).unwrap();
+        let fresh_phone = SspVaultState::from_seed(&[0x88; 32], Some(&base_url)).unwrap();
+        let mut tmp_pair = fresh_wallet.clone();
+        let fresh_wk = tmp_pair
+            .pair_btc_key_xpub(&fresh_phone.wallet_btc_xpub)
+            .unwrap();
+        let (f_sk, f_pk) = fresh_phone.identity_signing_key().unwrap();
+        let btc_sync = SspSyncRecord {
+            chain: "btc".to_string(),
+            wallet_identity: fresh_wallet.wallet_identity.clone(),
+            key_xpub: fresh_phone.wallet_btc_xpub.clone(),
+            wk_identity: fresh_wk,
+            generated_address: None,
+            wallet_xpub: Some(fresh_wallet.wallet_btc_xpub.clone()),
+            redeem_script: None,
+            witness_script: tmp_pair.wk_witness_script_hex.clone(),
+            key_xpub_signature: None,
+        };
+        client
+            .post_sync(
+                &btc_sync,
+                &f_sk,
+                &f_pk,
+                tmp_pair.wk_witness_script_hex.as_deref(),
+            )
+            .expect("phone posts btc sync");
+
+        let outcome =
+            poll_and_apply_ssp_sync(&mut fresh_wallet, Network::Mainnet, true).expect("poll sync");
+        assert!(outcome.paired_btc_now);
+        assert!(!outcome.paired_flux_now);
+        assert!(
+            outcome.requested_flux_one_tap,
+            "should auto-send one-tap chainsyncrequest for Flux"
+        );
+        let chain_req = client
+            .poll_action(&fresh_wallet)
+            .expect("poll chainsyncrequest")
+            .expect("chainsyncrequest posted");
+        assert_eq!(chain_req.action, "chainsyncrequest");
+        assert_eq!(chain_req.chain, "btc");
+        assert!(chain_req.payload.contains("\"chain\":\"flux\""));
 
         let _ = shutdown_tx.send(true);
     }
