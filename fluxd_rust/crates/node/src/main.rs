@@ -870,6 +870,13 @@ impl Store {
             Store::Memory(_) => None,
         }
     }
+
+    pub fn column_disk_space(&self, column: fluxd_storage::Column) -> Option<u64> {
+        match self {
+            Store::Fjall(store) => Some(store.column_disk_space(column)),
+            Store::Memory(_) => None,
+        }
+    }
 }
 
 impl KeyValueStore for Store {
@@ -1204,41 +1211,22 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
     }
 
+    let mut reset_columns = Vec::new();
     if matches!(config.backend, Backend::Fjall)
         && (config.reindex_txindex || config.reindex_spentindex || config.reindex_addressindex)
     {
-        let partitions_dir = db_path.join("partitions");
         if config.reindex_txindex {
-            let dir = partitions_dir.join(fluxd_storage::Column::TxIndex.as_str());
-            log_info!("Selective reindex: removing {}", dir.display());
-            if let Err(err) = fs::remove_dir_all(&dir) {
-                if err.kind() != ErrorKind::NotFound {
-                    return Err(format!("failed to remove {}: {err}", dir.display()));
-                }
-            }
+            log_info!("Selective reindex: resetting txindex keyspace");
+            reset_columns.push(fluxd_storage::Column::TxIndex);
         }
         if config.reindex_spentindex {
-            let dir = partitions_dir.join(fluxd_storage::Column::SpentIndex.as_str());
-            log_info!("Selective reindex: removing {}", dir.display());
-            if let Err(err) = fs::remove_dir_all(&dir) {
-                if err.kind() != ErrorKind::NotFound {
-                    return Err(format!("failed to remove {}: {err}", dir.display()));
-                }
-            }
+            log_info!("Selective reindex: resetting spentindex keyspace");
+            reset_columns.push(fluxd_storage::Column::SpentIndex);
         }
         if config.reindex_addressindex {
-            for column in [
-                fluxd_storage::Column::AddressOutpoint,
-                fluxd_storage::Column::AddressDelta,
-            ] {
-                let dir = partitions_dir.join(column.as_str());
-                log_info!("Selective reindex: removing {}", dir.display());
-                if let Err(err) = fs::remove_dir_all(&dir) {
-                    if err.kind() != ErrorKind::NotFound {
-                        return Err(format!("failed to remove {}: {err}", dir.display()));
-                    }
-                }
-            }
+            log_info!("Selective reindex: resetting addressindex keyspaces");
+            reset_columns.push(fluxd_storage::Column::AddressOutpoint);
+            reset_columns.push(fluxd_storage::Column::AddressDelta);
         }
     } else if matches!(config.backend, Backend::Memory)
         && (config.reindex_txindex || config.reindex_spentindex || config.reindex_addressindex)
@@ -1247,7 +1235,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     }
 
     let open_store_start = Instant::now();
-    let store = open_store(config.backend, &db_path, &config)?;
+    let store = open_store(config.backend, &db_path, &config, reset_columns)?;
     log_info!(
         "Startup: opened store in {}ms",
         open_store_start.elapsed().as_millis()
@@ -2946,7 +2934,12 @@ fn format_amount(amount: i128) -> String {
     format!("{sign}{whole}.{frac:08}")
 }
 
-fn open_store(backend: Backend, db_path: &PathBuf, config: &Config) -> Result<Store, String> {
+fn open_store(
+    backend: Backend,
+    db_path: &PathBuf,
+    config: &Config,
+    reset_columns: Vec<fluxd_storage::Column>,
+) -> Result<Store, String> {
     match backend {
         Backend::Memory => Ok(Store::Memory(MemoryStore::new())),
         Backend::Fjall => {
@@ -2958,6 +2951,7 @@ fn open_store(backend: Backend, db_path: &PathBuf, config: &Config) -> Result<St
                 flush_workers: config.db_flush_workers,
                 compaction_workers: config.db_compaction_workers,
                 fsync_ms: config.db_fsync_ms,
+                reset_columns,
             };
             let total_memtable_budget = options.total_memtable_budget_bytes();
             if let Some(write_buffer) = options.write_buffer_bytes {
@@ -9365,15 +9359,20 @@ where
     }
     let memtable_bytes = memtable_bytes as u32;
 
-    let min_write_buffer_mb = partition_count.saturating_mul(db_memtable_mb).max(1);
-    let min_journal_mb = min_write_buffer_mb.saturating_mul(2);
+    let total_memtable_bytes = FjallOptions {
+        memtable_bytes: Some(memtable_bytes),
+        ..Default::default()
+    }
+    .total_memtable_budget_bytes();
+    let min_write_buffer_mb = total_memtable_bytes.div_ceil(1024 * 1024).max(1);
+    let min_journal_mb = min_write_buffer_mb.saturating_mul(2).max(64);
     if db_write_buffer_mb < min_write_buffer_mb {
         if db_write_buffer_set {
             log_warn!(
-                "Warning: --db-write-buffer-mb ({}) is below partitions ({}) × --db-memtable-mb ({}); clamping to {}",
+                "Warning: --db-write-buffer-mb ({}) is below tuned memtable budget ({} MiB across {} keyspaces); clamping to {}",
                 db_write_buffer_mb,
+                min_write_buffer_mb,
                 partition_count,
-                db_memtable_mb,
                 min_write_buffer_mb
             );
         }
@@ -9384,10 +9383,9 @@ where
     if db_journal_mb < min_journal_mb {
         if db_journal_set {
             log_warn!(
-                "Warning: --db-journal-mb ({}) is below 2 × partitions ({}) × --db-memtable-mb ({}); clamping to {}",
+                "Warning: --db-journal-mb ({}) is below 2 × tuned memtable budget ({} MiB); clamping to {}",
                 db_journal_mb,
-                partition_count,
-                db_memtable_mb,
+                min_journal_mb,
                 min_journal_mb
             );
         }

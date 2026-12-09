@@ -111,3 +111,36 @@ fn fjall_per_keyspace_memtable_tuning_reduces_cold_budget() {
     // Total budget across 21 columns is ~518 MiB instead of 21 * 64 = 1344 MiB.
     assert!(opts.total_memtable_budget_bytes() < 600 * 1024 * 1024);
 }
+
+#[test]
+fn fjall_reset_columns_clears_only_requested_keyspaces() {
+    let mut dir = std::env::temp_dir();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    dir.push(format!("fluxd_fjall_reset_{nanos}"));
+
+    {
+        let store = FjallStore::open(&dir).expect("open");
+        store
+            .put(Column::TxIndex, b"tx1", b"loc1")
+            .expect("put txindex");
+        store.put(Column::Utxo, b"utxo1", b"val1").expect("put utxo");
+        store.sync().expect("sync");
+    }
+
+    let opts = fluxd_storage::fjall::FjallOptions {
+        reset_columns: vec![Column::TxIndex],
+        ..Default::default()
+    };
+    let reopened = FjallStore::open_with_options(&dir, opts).expect("reopen");
+    assert_eq!(reopened.get(Column::TxIndex, b"tx1").expect("get tx"), None);
+    assert_eq!(
+        reopened.get(Column::Utxo, b"utxo1").expect("get utxo"),
+        Some(b"val1".to_vec())
+    );
+    drop(reopened);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

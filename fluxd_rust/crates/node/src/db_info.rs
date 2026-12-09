@@ -78,11 +78,9 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
     let blocks_dir_size = dir_size_cached(&blocks_dir, Duration::from_secs(30))?;
 
     let mut partitions = Vec::new();
-    let partitions_dir = db_dir.join("partitions");
     let mut partitions_total_bytes = 0u64;
     for column in Column::ALL {
-        let path = partitions_dir.join(column.as_str());
-        let size_bytes = dir_size_cached(&path, Duration::from_secs(30))?;
+        let size_bytes = store.column_disk_space(column).unwrap_or(0);
         partitions_total_bytes = partitions_total_bytes.saturating_add(size_bytes);
         let mut entry = json!({
             "column": column.as_str(),
@@ -98,7 +96,11 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
         }
         partitions.push(entry);
     }
-    let journals_size_bytes = dir_size_cached(&db_dir.join("journals"), Duration::from_secs(30))?;
+    let fjall_snapshot = store.fjall_telemetry_snapshot();
+    let journals_size_bytes = fjall_snapshot
+        .as_ref()
+        .map(|s| s.journal_disk_space_bytes)
+        .unwrap_or(0);
 
     let utxo_stats = if compute_stats {
         Some(

@@ -119,6 +119,7 @@ pub struct FjallOptions {
     pub flush_workers: Option<usize>,
     pub compaction_workers: Option<usize>,
     pub fsync_ms: Option<u16>,
+    pub reset_columns: Vec<Column>,
 }
 
 impl FjallOptions {
@@ -199,6 +200,12 @@ impl FjallStore {
         let db = builder.open().map_err(map_err)?;
         let mut keyspaces = Vec::with_capacity(Column::ALL.len());
         for column in Column::ALL {
+            if options.reset_columns.contains(&column) && db.keyspace_exists(column.as_str()) {
+                let existing = db
+                    .keyspace(column.as_str(), KeyspaceCreateOptions::default)
+                    .map_err(map_err)?;
+                db.delete_keyspace(existing).map_err(map_err)?;
+            }
             let ks_opts = options.keyspace_options(column);
             let handle = db
                 .keyspace(column.as_str(), move || ks_opts)
@@ -265,6 +272,10 @@ impl FjallStore {
             Ok(ks) => (ks.table_count() as u64, ks.sealed_memtable_count() as u64),
             Err(_) => (0, 0),
         }
+    }
+
+    pub fn column_disk_space(&self, column: Column) -> u64 {
+        self.keyspace(column).map(|ks| ks.disk_space()).unwrap_or(0)
     }
 }
 
