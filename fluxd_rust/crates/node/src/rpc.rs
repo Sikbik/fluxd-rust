@@ -5913,7 +5913,7 @@ fn rpc_getblockchaininfo<S: fluxd_storage::KeyValueStore>(
         "difficulty": difficulty,
         "verificationprogress": verificationprogress,
         "chainwork": chainwork,
-        "pruned": false,
+        "pruned": chainstate.options().prune_blocks,
         "size_on_disk": size_on_disk,
         "commitments": commitments,
         "valuePools": [
@@ -12852,26 +12852,28 @@ fn rpc_getblocktemplate<S: fluxd_storage::KeyValueStore>(
 
     let make_coinbase = |miner_value: i64| -> Result<Transaction, RpcError> {
         let mut outputs = Vec::new();
-        outputs.push(TxOut {
-            value: miner_value,
-            script_pubkey: miner_script_pubkey.clone(),
-        });
-        for (_, _, script_pubkey, amount) in &payouts {
-            outputs.push(TxOut {
-                value: *amount,
-                script_pubkey: script_pubkey.clone(),
-            });
-        }
-
         if pon_active {
+            // Mirror C++ `miner.cpp` + `PONMinter`: vout[0] goes directly to dev_fund_address
+            // with `remainder + total_fees`, avoiding a spurious 0-value miner output.
             let dev_script = address_to_script_pubkey(
                 chain_params.funding.dev_fund_address,
                 chain_params.network,
             )
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "invalid dev fund address"))?;
             outputs.push(TxOut {
-                value: remainder,
+                value: miner_value,
                 script_pubkey: dev_script,
+            });
+        } else {
+            outputs.push(TxOut {
+                value: miner_value,
+                script_pubkey: miner_script_pubkey.clone(),
+            });
+        }
+        for (_, _, script_pubkey, amount) in &payouts {
+            outputs.push(TxOut {
+                value: *amount,
+                script_pubkey: script_pubkey.clone(),
             });
         }
 
@@ -13018,90 +13020,6 @@ fn rpc_getblocktemplate<S: fluxd_storage::KeyValueStore>(
         input_ops.saturating_add(output_ops)
     }
 
-    #[derive(Clone)]
-    struct TemplateTx {
-        fee: i64,
-        modified_fee: i64,
-        size: usize,
-        priority: f64,
-        fee_delta: i64,
-        priority_delta: f64,
-        parents: Vec<Hash256>,
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct PriorityTx {
-        txid: Hash256,
-        priority: f64,
-        fee: i64,
-        size: usize,
-    }
-
-    impl PartialEq for PriorityTx {
-        fn eq(&self, other: &Self) -> bool {
-            self.txid == other.txid
-                && self.priority.to_bits() == other.priority.to_bits()
-                && self.fee == other.fee
-                && self.size == other.size
-        }
-    }
-
-    impl Eq for PriorityTx {}
-
-    impl Ord for PriorityTx {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            match self.priority.total_cmp(&other.priority) {
-                std::cmp::Ordering::Equal => {
-                    let fee_a = i128::from(self.fee);
-                    let fee_b = i128::from(other.fee);
-                    let size_a = i128::try_from(self.size.max(1)).unwrap_or(i128::MAX);
-                    let size_b = i128::try_from(other.size.max(1)).unwrap_or(i128::MAX);
-                    let left = fee_a.saturating_mul(size_b);
-                    let right = fee_b.saturating_mul(size_a);
-                    match left.cmp(&right) {
-                        std::cmp::Ordering::Equal => self.txid.cmp(&other.txid),
-                        other => other,
-                    }
-                }
-                other => other,
-            }
-        }
-    }
-
-    impl PartialOrd for PriorityTx {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct FeeRateTx {
-        txid: Hash256,
-        fee: i64,
-        size: usize,
-    }
-
-    impl Ord for FeeRateTx {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            let fee_a = i128::from(self.fee);
-            let fee_b = i128::from(other.fee);
-            let size_a = i128::try_from(self.size.max(1)).unwrap_or(i128::MAX);
-            let size_b = i128::try_from(other.size.max(1)).unwrap_or(i128::MAX);
-            let left = fee_a.saturating_mul(size_b);
-            let right = fee_b.saturating_mul(size_a);
-            match left.cmp(&right) {
-                std::cmp::Ordering::Equal => self.txid.cmp(&other.txid),
-                other => other,
-            }
-        }
-    }
-
-    impl PartialOrd for FeeRateTx {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
     let coinbase_size = make_coinbase(0)
         .and_then(|tx| tx.consensus_encode().map_err(map_internal))
         .map(|bytes| bytes.len())?;
@@ -13113,196 +13031,60 @@ fn rpc_getblocktemplate<S: fluxd_storage::KeyValueStore>(
     let block_priority_bytes_limit = (usize::try_from(MAX_BLOCK_SIZE).unwrap_or(0) / 2)
         .min(block_bytes_limit)
         .max(1);
-
-    const ALLOW_FREE_THRESHOLD: f64 = (COIN * 144 / 250) as f64;
-    let allow_free = |priority: f64| priority > ALLOW_FREE_THRESHOLD;
+    let max_tx_sigops = fluxd_consensus::constants::MAX_BLOCK_SIGOPS.saturating_sub(100);
 
     let (mempool_revision, selected_fees, transactions_json, sapling_commitments) = {
         let mempool_snapshot = mempool
             .lock()
             .map_err(|_| map_internal("mempool lock poisoned"))?;
-        let mempool_revision = mempool_snapshot.revision();
+        let selection = crate::pon_minter::select_mempool_txs_cpfp(
+            &mempool_snapshot,
+            mempool_policy,
+            height,
+            curtime as i64,
+            block_bytes_limit,
+            max_tx_sigops,
+            block_priority_bytes_limit,
+        )
+        .map_err(map_internal)?;
 
-        let mut templates: HashMap<Hash256, TemplateTx> = HashMap::new();
-        for entry in mempool_snapshot.entries() {
-            let mut modified_fee = entry.modified_fee();
-            if entry.tx.fluxnode.is_some() {
-                modified_fee = modified_fee.max(CENT);
-            }
-            templates.insert(
-                entry.txid,
-                TemplateTx {
-                    fee: entry.fee,
-                    modified_fee,
-                    size: entry.size(),
-                    priority: entry.modified_current_priority(height),
-                    fee_delta: entry.fee_delta,
-                    priority_delta: entry.priority_delta,
-                    parents: entry.parents.clone(),
-                },
-            );
+        let mut tx_index_by_id: HashMap<Hash256, usize> =
+            HashMap::with_capacity(selection.transactions.len());
+        for (idx, item) in selection.transactions.iter().enumerate() {
+            tx_index_by_id.insert(item.txid, idx + 1);
         }
 
-        let mut children: HashMap<Hash256, Vec<Hash256>> = HashMap::new();
-        let mut remaining_parents: HashMap<Hash256, usize> = HashMap::new();
-        for (txid, tx) in &templates {
-            let in_mempool_parents = tx
-                .parents
-                .iter()
-                .filter(|parent| templates.contains_key(*parent))
-                .count();
-            remaining_parents.insert(*txid, in_mempool_parents);
-            for parent in &tx.parents {
-                if templates.contains_key(parent) {
-                    children.entry(*parent).or_default().push(*txid);
-                }
-            }
-        }
-
-        let mut heap: BinaryHeap<FeeRateTx> = BinaryHeap::new();
-        let mut priority_heap: BinaryHeap<PriorityTx> = BinaryHeap::new();
-        for (txid, tx) in &templates {
-            let parent_count = remaining_parents
-                .get(txid)
-                .copied()
-                .unwrap_or(tx.parents.len());
-            if parent_count == 0 {
-                heap.push(FeeRateTx {
-                    txid: *txid,
-                    fee: tx.modified_fee,
-                    size: tx.size,
-                });
-                priority_heap.push(PriorityTx {
-                    txid: *txid,
-                    priority: tx.priority,
-                    fee: tx.modified_fee,
-                    size: tx.size,
-                });
-            }
-        }
-
-        let mut selected: Vec<Hash256> = Vec::new();
-        let mut selected_set: HashSet<Hash256> = HashSet::new();
-        let mut selected_fees: i64 = 0;
-        let mut selected_bytes: usize = 0;
-        let mut sorted_by_fee = block_priority_bytes_limit == 0;
-
-        while !heap.is_empty() || !priority_heap.is_empty() {
-            let candidate_txid = if sorted_by_fee {
-                heap.pop().map(|candidate| candidate.txid)
-            } else {
-                priority_heap
-                    .pop()
-                    .map(|candidate| candidate.txid)
-                    .or_else(|| {
-                        sorted_by_fee = true;
-                        heap.pop().map(|candidate| candidate.txid)
-                    })
-            };
-            let Some(candidate_txid) = candidate_txid else {
-                break;
-            };
-            if selected_set.contains(&candidate_txid) {
-                continue;
-            }
-            let Some(entry) = templates.get(&candidate_txid) else {
-                continue;
-            };
-
-            if selected_bytes.saturating_add(entry.size) > block_bytes_limit {
-                continue;
-            }
-
-            if sorted_by_fee
-                && entry.priority_delta <= 0.0
-                && entry.fee_delta <= 0
-                && entry.modified_fee < mempool_policy.min_relay_fee_for_size(entry.size)
-            {
-                continue;
-            }
-
-            if !sorted_by_fee
-                && (selected_bytes.saturating_add(entry.size) >= block_priority_bytes_limit
-                    || !allow_free(entry.priority))
-            {
-                sorted_by_fee = true;
-            }
-
-            selected_fees = selected_fees
-                .checked_add(entry.fee)
-                .ok_or_else(|| map_internal("mempool fee overflow"))?;
-            selected_bytes = selected_bytes.saturating_add(entry.size);
-            selected_set.insert(candidate_txid);
-            selected.push(candidate_txid);
-
-            if let Some(outgoing) = children.get(&candidate_txid) {
-                for child in outgoing {
-                    let Some(count) = remaining_parents.get_mut(child) else {
-                        continue;
-                    };
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        if let Some(child_tx) = templates.get(child) {
-                            heap.push(FeeRateTx {
-                                txid: *child,
-                                fee: child_tx.modified_fee,
-                                size: child_tx.size,
-                            });
-                            priority_heap.push(PriorityTx {
-                                txid: *child,
-                                priority: child_tx.priority,
-                                fee: child_tx.modified_fee,
-                                size: child_tx.size,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut tx_index_by_id: HashMap<Hash256, usize> = HashMap::new();
-        for (idx, txid) in selected.iter().copied().enumerate() {
-            tx_index_by_id.insert(txid, idx + 1);
-        }
-
-        let mut transactions_json = Vec::with_capacity(selected.len());
+        let mut transactions_json = Vec::with_capacity(selection.transactions.len());
         let mut sapling_commitments = Vec::new();
-        for txid in &selected {
-            let Some(entry) = mempool_snapshot.get(txid) else {
-                continue;
-            };
-            let depends = entry
+        for item in &selection.transactions {
+            let depends = item
                 .parents
                 .iter()
                 .filter_map(|parent| tx_index_by_id.get(parent).copied())
                 .collect::<Vec<_>>();
-            for output in &entry.tx.shielded_outputs {
+            for output in &item.tx.shielded_outputs {
                 sapling_commitments.push(output.cm);
             }
             transactions_json.push(json!({
-                "data": hex_bytes(&entry.raw),
-                "hash": hash256_to_hex(txid),
-                "fee": entry.fee,
+                "data": hex_bytes(&item.raw),
+                "hash": hash256_to_hex(&item.txid),
+                "fee": item.fee,
                 "depends": depends,
-                "sigops": tx_sigops(&entry.tx),
+                "sigops": item.sigops,
             }));
         }
 
         Ok::<_, RpcError>((
-            mempool_revision,
-            selected_fees,
+            selection.mempool_revision,
+            selection.total_fees,
             transactions_json,
             sapling_commitments,
         ))
     }?;
 
-    let miner_value = if pon_active {
-        selected_fees
-    } else {
-        remainder
-            .checked_add(selected_fees)
-            .ok_or_else(|| map_internal("coinbase value out of range"))?
-    };
+    let miner_value = remainder
+        .checked_add(selected_fees)
+        .ok_or_else(|| map_internal("coinbase value out of range"))?;
 
     let coinbase = make_coinbase(miner_value)?;
 
@@ -31221,22 +31003,10 @@ fn u256_to_f64(value: U256) -> f64 {
     acc
 }
 
+/// Returns the C++ `fluxd` v9.1.0-compatible numeric `CLIENT_VERSION` (`9010050`)
+/// so FluxOS and `fluxbenchd` version checks treat `fluxd-rust` as a v9.1.0 drop-in.
 fn node_version() -> i64 {
-    let version = env!("CARGO_PKG_VERSION");
-    let mut parts = version.split('.');
-    let major = parts
-        .next()
-        .and_then(|part| part.parse::<i64>().ok())
-        .unwrap_or(0);
-    let minor = parts
-        .next()
-        .and_then(|part| part.parse::<i64>().ok())
-        .unwrap_or(0);
-    let patch = parts
-        .next()
-        .and_then(|part| part.parse::<i64>().ok())
-        .unwrap_or(0);
-    major * 10000 + minor * 100 + patch
+    9_010_050
 }
 
 fn format_outpoint(outpoint: &fluxd_primitives::outpoint::OutPoint) -> String {

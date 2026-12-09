@@ -905,6 +905,7 @@ dependencies = [
  "fluxd-consensus",
  "fluxd-fluxnode",
  "fluxd-log",
+ "fluxd-pon",
  "fluxd-pow",
  "fluxd-primitives",
  "fluxd-script",

@@ -136,8 +136,6 @@ pub struct CpfpSelection {
     pub mempool_revision: u64,
     pub transactions: Vec<SelectedTemplateTx>,
     pub total_fees: i64,
-    pub total_bytes: usize,
-    pub total_sigops: u32,
 }
 
 #[derive(Clone)]
@@ -146,6 +144,7 @@ struct CandidateNode {
     modified_fee: i64,
     size: usize,
     sigops: u32,
+    priority: f64,
     fee_delta: i64,
     priority_delta: f64,
     in_mempool_parents: Vec<Hash256>,
@@ -154,6 +153,10 @@ struct CandidateNode {
 /// Selects transactions from `mempool` in topological order using **CPFP ancestor-package fee rate**
 /// (each candidate is scored by the aggregate `(fee, size)` of itself plus all of its unselected
 /// in-mempool ancestors). FluxNode transactions retain the C++ `CENT` minimum effective fee bump.
+///
+/// When `priority_bytes_budget > 0` (used by `getblocktemplate`), high-priority coin-age
+/// transactions can claim up to `priority_bytes_budget` before fee-rate selection takes over,
+/// preserving C++ `CreateNewBlock` free-priority & `prioritisetransaction` behavior.
 pub fn select_mempool_txs_cpfp(
     mempool: &Mempool,
     policy: &MempoolPolicy,
@@ -161,7 +164,9 @@ pub fn select_mempool_txs_cpfp(
     block_time: i64,
     max_block_bytes: usize,
     max_block_sigops: u32,
+    priority_bytes_budget: usize,
 ) -> Result<CpfpSelection, String> {
+    const ALLOW_FREE_THRESHOLD: f64 = (fluxd_consensus::money::COIN * 144 / 250) as f64;
     let mempool_revision = mempool.revision();
 
     // Step 1: Collect candidate transactions that are final and unexpired for `next_height`.
@@ -184,6 +189,7 @@ pub fn select_mempool_txs_cpfp(
                 modified_fee,
                 size: entry.size().max(1),
                 sigops,
+                priority: entry.modified_current_priority(next_height),
                 fee_delta: entry.fee_delta,
                 priority_delta: entry.priority_delta,
                 in_mempool_parents: entry.parents.clone(),
@@ -226,8 +232,7 @@ pub fn select_mempool_txs_cpfp(
         ancestors_map.insert(txid, ordered);
     }
 
-    // Step 3: Iteratively pick the unselected candidate with the highest unselected-package fee rate
-    // that fits within the remaining block byte and sigop budgets.
+    // Step 3: Optional priority phase (mirrors C++ `CreateNewBlock` coin-age priority headroom).
     let mut selected_ids: Vec<Hash256> = Vec::new();
     let mut selected_set: HashSet<Hash256> = HashSet::new();
     let mut rejected_set: HashSet<Hash256> = HashSet::new();
@@ -236,6 +241,52 @@ pub fn select_mempool_txs_cpfp(
     let mut total_bytes: usize = 0;
     let mut total_sigops: u32 = 0;
 
+    if priority_bytes_budget > 0 {
+        let mut prio_candidates: Vec<(f64, i64, usize, Hash256)> = remaining_ids
+            .iter()
+            .filter_map(|&txid| {
+                let node = raw_nodes.get(&txid)?;
+                if node.in_mempool_parents.is_empty() && node.priority > 0.0 {
+                    Some((node.priority, node.modified_fee, node.size, txid))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        prio_candidates.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| {
+                    let lhs = i128::from(b.1).saturating_mul(i128::try_from(a.2).unwrap_or(1));
+                    let rhs = i128::from(a.1).saturating_mul(i128::try_from(b.2).unwrap_or(1));
+                    lhs.cmp(&rhs)
+                })
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        for (priority, _fee, _size, txid) in prio_candidates {
+            let Some(node) = raw_nodes.get(&txid) else {
+                continue;
+            };
+            if total_bytes.saturating_add(node.size) > max_block_bytes
+                || total_sigops.saturating_add(node.sigops) > max_block_sigops
+            {
+                continue;
+            }
+            if selected_set.insert(txid) {
+                total_fees = total_fees
+                    .checked_add(node.fee)
+                    .ok_or_else(|| "block template fee overflow".to_string())?;
+                total_bytes = total_bytes.saturating_add(node.size);
+                total_sigops = total_sigops.saturating_add(node.sigops);
+                selected_ids.push(txid);
+            }
+            if total_bytes >= priority_bytes_budget || priority <= ALLOW_FREE_THRESHOLD {
+                break;
+            }
+        }
+    }
+
+    // Step 4: Iteratively pick the unselected candidate with the highest unselected-package fee rate
+    // that fits within the remaining block byte and sigop budgets.
     for _ in 0..MAX_CPFP_ITERATIONS {
         let mut best: Option<(Hash256, i128, i128)> = None; // (txid, pkg_fee, pkg_size)
 
@@ -347,8 +398,6 @@ pub fn select_mempool_txs_cpfp(
         mempool_revision,
         transactions,
         total_fees,
-        total_bytes,
-        total_sigops,
     })
 }
 
@@ -515,6 +564,7 @@ pub fn build_pon_block<S: KeyValueStore>(
             block_time as i64,
             max_tx_bytes,
             max_tx_sigops,
+            0,
         )?
     };
 
@@ -1287,6 +1337,7 @@ mod tests {
             1_700_000_100,
             1_000_000,
             MAX_BLOCK_SIGOPS,
+            0,
         )
         .expect("cpfp selection");
 

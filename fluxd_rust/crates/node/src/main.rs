@@ -10038,6 +10038,176 @@ pub(crate) fn resolve_default_data_dir() -> PathBuf {
     PathBuf::from(DEFAULT_DATA_DIR)
 }
 
+/// Normalizes C++ `fluxd` single-dash (`-datadir=/path`, `-daemon`, `-fluxnode=1`) and
+/// GNU `--key=value` CLI arguments into the canonical flag stream expected by `parse_args_from`.
+fn normalize_cli_args(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for arg in raw {
+        // Keep short single-letter flags like `-d`, `-h`, `-v` untouched.
+        if !arg.starts_with('-') || arg.len() <= 2 {
+            out.push(arg.clone());
+            continue;
+        }
+        let is_double = arg.starts_with("--");
+        let stripped = if is_double { &arg[2..] } else { &arg[1..] };
+        let (raw_key, opt_val) = match stripped.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (stripped, None),
+        };
+        let key_lower = raw_key.to_ascii_lowercase();
+        let bool_val = opt_val.map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+
+        // Map C++ `fluxd` flag names / aliases to canonical `fluxd-rust` flags.
+        match key_lower.as_str() {
+            "datadir" | "data-dir" => {
+                out.push("--data-dir".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "conf" => {
+                out.push("--conf".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "daemon" | "background" => {
+                if bool_val != Some(false) {
+                    out.push("--daemon".to_string());
+                }
+            }
+            "testnet" => {
+                if bool_val != Some(false) {
+                    out.push("--testnet".to_string());
+                }
+            }
+            "regtest" => {
+                if bool_val != Some(false) {
+                    out.push("--regtest".to_string());
+                }
+            }
+            "reindex" => {
+                if bool_val != Some(false) {
+                    out.push("--reindex".to_string());
+                }
+            }
+            "resync" => {
+                if bool_val != Some(false) {
+                    out.push("--resync".to_string());
+                }
+            }
+            "txindex" => {
+                if bool_val != Some(false) {
+                    out.push("--txindex".to_string());
+                }
+            }
+            "spentindex" => {
+                if bool_val != Some(false) {
+                    out.push("--spentindex".to_string());
+                }
+            }
+            "addressindex" => {
+                if bool_val != Some(false) {
+                    out.push("--addressindex".to_string());
+                }
+            }
+            "timestampindex" => {
+                if bool_val != Some(false) {
+                    out.push("--timestampindex".to_string());
+                }
+            }
+            "fluxnode" | "zelnode" => {
+                if bool_val != Some(false) {
+                    out.push("--fluxnode".to_string());
+                }
+            }
+            "fluxnodeprivkey" | "zelnodeprivkey" => {
+                out.push("--fluxnodeprivkey".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "fluxnodeoutpoint" | "zelnodeoutpoint" => {
+                out.push("--fluxnodeoutpoint".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "fluxnodeindex" | "zelnodeindex" => {
+                out.push("--fluxnodeindex".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "arcane" => {
+                if bool_val != Some(false) {
+                    out.push("--arcane".to_string());
+                }
+            }
+            "ponminter" => {
+                if bool_val == Some(false) {
+                    out.push("--no-pon-minter".to_string());
+                }
+            }
+            "rpcuser" | "rpc-user" => {
+                out.push("--rpc-user".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "rpcpassword" | "rpc-pass" => {
+                out.push("--rpc-pass".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "rpcallowip" | "rpc-allow-ip" => {
+                out.push("--rpc-allow-ip".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "maxconnections" | "max-connections" => {
+                out.push("--max-connections".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "listen" => {
+                if bool_val == Some(false) {
+                    out.push("--no-p2p-listen".to_string());
+                }
+            }
+            "zmqpubhashblock"
+            | "zmqpubhashtx"
+            | "zmqpubrawblock"
+            | "zmqpubrawtx"
+            | "zmqpubhashblockheight"
+            | "zmqpubchainreorg" => {
+                out.push(format!("--{key_lower}"));
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
+            "server" | "printtoconsole" | "shrinkdebugfile" => {}
+            _ => {
+                if is_double {
+                    if let Some(v) = opt_val {
+                        out.push(format!("--{raw_key}"));
+                        out.push(v.to_string());
+                    } else {
+                        out.push(arg.clone());
+                    }
+                } else {
+                    out.push(arg.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn parse_args_from<I>(raw_args: I, default_tui: bool) -> Result<CliAction, String>
 where
     I: IntoIterator<Item = String>,
@@ -10173,7 +10343,8 @@ where
     let mut active_fluxnode_enabled_set = false;
     let mut active_fluxnode_arcane_set = false;
     let mut active_fluxnode_pon_minter_set = false;
-    let mut args = raw_vec.iter().cloned().peekable();
+    let normalized_args = normalize_cli_args(&raw_vec);
+    let mut args = normalized_args.into_iter().peekable();
 
     if let Some(first) = args.peek().map(|value| value.as_str()) {
         match first {
@@ -13079,6 +13250,30 @@ mod tests {
                 assert!(!cfg.index_address);
                 assert!(!cfg.index_timestamp);
                 assert!(!cfg.assume_valid_checkpoints);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // C++ `fluxd` single-dash drop-in flags (used by FluxOS / ArcaneOS / systemd).
+        match parse(&[
+            "-datadir=/tmp/flux-dropin-test",
+            "-testnet",
+            "-server",
+            "-txindex=1",
+            "-fluxnode=1",
+            "-arcane=1",
+            "-ponminter=0",
+            "--headless",
+        ])
+        .expect("cpp single-dash flags")
+        {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.data_dir, PathBuf::from("/tmp/flux-dropin-test"));
+                assert_eq!(cfg.network, Network::Testnet);
+                assert!(cfg.index_tx);
+                assert!(cfg.active_fluxnode.enabled);
+                assert!(cfg.active_fluxnode.arcane);
+                assert!(!cfg.active_fluxnode.pon_minter);
             }
             _ => panic!("expected Run"),
         }
