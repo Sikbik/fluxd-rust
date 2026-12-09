@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,7 +22,8 @@ use sapling_crypto::{
 use serde_json::{json, Number, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 use transparent::address::TransparentAddress;
 use zcash_note_encryption::{EphemeralKeyBytes, ShieldedOutput, ENC_CIPHERTEXT_SIZE};
 use zcash_primitives::transaction::builder::{BuildConfig, Builder as ZcashTxBuilder};
@@ -84,7 +85,15 @@ use crate::wallet::{Wallet, WalletError, WALLET_FILE_VERSION};
 use crate::AddrBook;
 use crate::{db_info, Backend, Store};
 
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
+const MAX_RPC_CONCURRENT_CONNECTIONS: usize = 64;
+const RPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const BENCH_CLI_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BENCH_CLI_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_ZCBENCHMARK_SAMPLES: usize = 100;
 const RPC_REALM: &str = "fluxd";
 pub(crate) const RPC_COOKIE_FILE: &str = "rpc.cookie";
 
@@ -753,6 +762,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
 
     let auth = Arc::new(auth);
     let allowlist = Arc::new(allowlist);
+    let conn_limit = Arc::new(Semaphore::new(MAX_RPC_CONCURRENT_CONNECTIONS));
     loop {
         let (mut stream, peer_addr) = listener
             .accept()
@@ -761,10 +771,17 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
         if !allowlist.allows(peer_addr.ip()) {
             let response = build_forbidden();
             tokio::spawn(async move {
-                let _ = stream.write_all(&response).await;
+                let _ = write_http_response(&mut stream, &response).await;
             });
             continue;
         }
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            let response = build_service_unavailable();
+            tokio::spawn(async move {
+                let _ = write_http_response(&mut stream, &response).await;
+            });
+            continue;
+        };
         let auth = Arc::clone(&auth);
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
@@ -789,6 +806,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
         let wallet = Arc::clone(&wallet);
         let shutdown_tx = shutdown_tx.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_connection(
                 stream,
                 auth,
@@ -854,10 +872,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     let is_daemon = request.path.starts_with("/daemon/");
     if !is_daemon && request.method != "POST" {
         let response = build_response("405 Method Not Allowed", "text/plain", "method not allowed");
-        stream
-            .write_all(&response)
-            .await
-            .map_err(|err| err.to_string())?;
+        write_http_response(&mut stream, &response).await?;
         return Ok(());
     }
 
@@ -868,10 +883,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
             .map(|value| value.as_str()),
     ) {
         let response = build_unauthorized();
-        stream
-            .write_all(&response)
-            .await
-            .map_err(|err| err.to_string())?;
+        write_http_response(&mut stream, &response).await?;
         return Ok(());
     }
 
@@ -907,10 +919,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
             .trim_matches('/');
         if method.is_empty() {
             let response = build_response("404 Not Found", "text/plain", "not found");
-            stream
-                .write_all(&response)
-                .await
-                .map_err(|err| err.to_string())?;
+            write_http_response(&mut stream, &response).await?;
             return Ok(());
         }
         let rpc_response = if method == "getblocktemplate" {
@@ -969,10 +978,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         };
         let body = rpc_response.to_string();
         let response = build_response("200 OK", "application/json", &body);
-        stream
-            .write_all(&response)
-            .await
-            .map_err(|err| err.to_string())?;
+        write_http_response(&mut stream, &response).await?;
         return Ok(());
     }
 
@@ -981,10 +987,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     {
         let body = rpc_response.to_string();
         let response = build_response("200 OK", "application/json", &body);
-        stream
-            .write_all(&response)
-            .await
-            .map_err(|err| err.to_string())?;
+        write_http_response(&mut stream, &response).await?;
         return Ok(());
     }
 
@@ -994,10 +997,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     };
     let body = rpc_response.to_string();
     let response = build_response("200 OK", "application/json", &body);
-    stream
-        .write_all(&response)
-        .await
-        .map_err(|err| err.to_string())?;
+    write_http_response(&mut stream, &response).await?;
     Ok(())
 }
 
@@ -16648,11 +16648,41 @@ fn run_bench_cli(chain_params: &ChainParams, args: &[&str]) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = (&mut stdout).take((MAX_BENCH_CLI_OUTPUT_BYTES + 1) as u64);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + BENCH_CLI_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let status = status?;
+    let buf = reader_handle.join().ok()?;
+    if !status.success() || buf.len() > MAX_BENCH_CLI_OUTPUT_BYTES {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Some(String::from_utf8_lossy(&buf).trim().to_string())
 }
 
 fn is_fluxbenchd_running(chain_params: &ChainParams) -> bool {
@@ -16760,6 +16790,12 @@ fn rpc_zcbenchmark(params: Vec<Value>) -> Result<Value, RpcError> {
     }
     let samplecount: usize = usize::try_from(samplecount)
         .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "samplecount too large"))?;
+    if samplecount > MAX_ZCBENCHMARK_SAMPLES {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("samplecount exceeds maximum ({MAX_ZCBENCHMARK_SAMPLES})"),
+        ));
+    }
 
     match benchmark_type {
         "sleep" => {}
@@ -31409,16 +31445,24 @@ fn require_spent_index<S: fluxd_storage::KeyValueStore>(
 }
 
 fn write_cookie(path: &Path, user: &str, pass: &str) -> Result<(), String> {
-    let mut file = File::create(path).map_err(|err| err.to_string())?;
     let contents = format!("{user}:{pass}");
-    file.write_all(contents.as_bytes())
-        .map_err(|err| err.to_string())?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|err| err.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o600);
         fs::set_permissions(path, perms).map_err(|err| err.to_string())?;
     }
+    file.write_all(contents.as_bytes())
+        .map_err(|err| err.to_string())?;
+    file.sync_data().map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -31453,23 +31497,53 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    response: &[u8],
+) -> Result<(), String> {
+    timeout(RPC_WRITE_TIMEOUT, stream.write_all(response))
+        .await
+        .map_err(|_| "rpc write timed out".to_string())?
+        .map_err(|err| err.to_string())
+}
+
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Result<HttpRequest, String> {
+    read_http_request_with_timeout(stream, RPC_READ_TIMEOUT).await
+}
+
+async fn read_http_request_with_timeout(
+    stream: &mut tokio::net::TcpStream,
+    read_timeout: Duration,
+) -> Result<HttpRequest, String> {
+    let deadline = TokioInstant::now() + read_timeout;
     let mut buffer = Vec::new();
     let mut temp = [0u8; 4096];
     let mut header_end = None;
-    while buffer.len() < MAX_REQUEST_BYTES {
-        let read = stream
-            .read(&mut temp)
+    loop {
+        if let Some(pos) = find_header_end(&buffer) {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                return Err("http headers too large".to_string());
+            }
+            header_end = Some(pos);
+            break;
+        }
+        if buffer.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err("http headers too large".to_string());
+        }
+        let read = timeout_at(deadline, stream.read(&mut temp))
             .await
+            .map_err(|_| "rpc read timed out".to_string())?
             .map_err(|err| err.to_string())?;
         if read == 0 {
             break;
         }
-        buffer.extend_from_slice(&temp[..read]);
-        if let Some(pos) = find_header_end(&buffer) {
-            header_end = Some(pos);
-            break;
+        let allowed = MAX_HTTP_HEADER_BYTES
+            .saturating_add(4096)
+            .saturating_sub(buffer.len());
+        if read > allowed {
+            return Err("http headers too large".to_string());
         }
+        buffer.extend_from_slice(&temp[..read]);
     }
 
     let header_end = header_end.ok_or_else(|| "invalid http request".to_string())?;
@@ -31493,26 +31567,33 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Result<HttpReq
         if line.is_empty() {
             continue;
         }
+        if headers.len() >= MAX_HTTP_HEADERS {
+            return Err("too many http headers".to_string());
+        }
         if let Some((key, value)) = line.split_once(':') {
             headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
 
     let mut body = buffer[header_end..].to_vec();
-    let content_length = headers
-        .get("content-length")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(body.len());
+    let content_length = match headers.get("content-length") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| "invalid content-length".to_string())?,
+        None => body.len(),
+    };
     if content_length > MAX_REQUEST_BYTES {
         return Err("request too large".to_string());
     }
     while body.len() < content_length {
-        let read = stream
-            .read(&mut temp)
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(temp.len());
+        let read = timeout_at(deadline, stream.read(&mut temp[..to_read]))
             .await
+            .map_err(|_| "rpc read timed out".to_string())?
             .map_err(|err| err.to_string())?;
         if read == 0 {
-            break;
+            return Err("unexpected eof reading request body".to_string());
         }
         body.extend_from_slice(&temp[..read]);
     }
@@ -31534,6 +31615,14 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
 impl RpcAuth {
     fn check(&self, header: Option<&str>) -> bool {
         let Some(header) = header else {
@@ -31543,14 +31632,14 @@ impl RpcAuth {
         let Some(encoded) = header.strip_prefix("Basic ") else {
             return false;
         };
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded.as_bytes())
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok());
-        let Some(decoded) = decoded else {
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes())
+        else {
             return false;
         };
-        decoded == format!("{}:{}", self.user, self.pass)
+        let expected = format!("{}:{}", self.user, self.pass);
+        let decoded_hash = sha256d(&decoded);
+        let expected_hash = sha256d(expected.as_bytes());
+        ct_eq_32(&decoded_hash, &expected_hash)
     }
 }
 
@@ -31583,4 +31672,145 @@ fn build_unauthorized() -> Vec<u8> {
 
 fn build_forbidden() -> Vec<u8> {
     build_response("403 Forbidden", "text/plain", "forbidden")
+}
+
+fn build_service_unavailable() -> Vec<u8> {
+    build_response(
+        "503 Service Unavailable",
+        "text/plain",
+        "rpc connection limit reached",
+    )
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn rpc_auth_constant_time_check() {
+        let auth = RpcAuth {
+            user: "fluxuser".to_string(),
+            pass: "supersecretpassword123".to_string(),
+        };
+        let valid = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("fluxuser:supersecretpassword123")
+        );
+        let wrong_pass = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("fluxuser:supersecretpassword124")
+        );
+        let prefix_pass = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("fluxuser:supersecret")
+        );
+        assert!(auth.check(Some(&valid)));
+        assert!(!auth.check(Some(&wrong_pass)));
+        assert!(!auth.check(Some(&prefix_pass)));
+        assert!(!auth.check(Some("Bearer token")));
+        assert!(!auth.check(Some("Basic !!!invalid-base64!!!")));
+        assert!(!auth.check(None));
+    }
+
+    #[test]
+    fn zcbenchmark_rejects_excessive_samplecount() {
+        let err = rpc_zcbenchmark(vec![json!("sleep"), json!(1000)])
+            .expect_err("must cap samplecount");
+        assert_eq!(err.code, RPC_INVALID_PARAMETER);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_cookie_sets_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "fluxd-rpc-cookie-test-{}-{nanos}",
+            std::process::id()
+        ));
+        write_cookie(&path, "__cookie__", "secret").expect("write cookie");
+        let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn read_http_request_enforces_header_caps_content_length_and_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        // 1. Oversized headers rejected.
+        let (client_res, server_res) = tokio::join!(
+            tokio::net::TcpStream::connect(addr),
+            listener.accept()
+        );
+        let mut client = client_res.expect("connect");
+        let (mut server, _) = server_res.expect("accept");
+        let huge = format!("POST / HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "A".repeat(20_000));
+        let write_task = tokio::spawn(async move {
+            let _ = client.write_all(huge.as_bytes()).await;
+        });
+        let err = read_http_request(&mut server)
+            .await
+            .err()
+            .expect("must reject oversized headers");
+        assert!(err.contains("headers too large"), "got: {err}");
+        let _ = write_task.await;
+
+        // 2. Too many headers rejected.
+        let (client_res, server_res) = tokio::join!(
+            tokio::net::TcpStream::connect(addr),
+            listener.accept()
+        );
+        let mut client = client_res.expect("connect");
+        let (mut server, _) = server_res.expect("accept");
+        let mut many = String::from("POST / HTTP/1.1\r\n");
+        for i in 0..70 {
+            many.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        many.push_str("\r\n");
+        client.write_all(many.as_bytes()).await.expect("write");
+        let err = read_http_request(&mut server)
+            .await
+            .err()
+            .expect("must reject too many headers");
+        assert!(err.contains("too many http headers"), "got: {err}");
+
+        // 3. Invalid Content-Length rejected.
+        let (client_res, server_res) = tokio::join!(
+            tokio::net::TcpStream::connect(addr),
+            listener.accept()
+        );
+        let mut client = client_res.expect("connect");
+        let (mut server, _) = server_res.expect("accept");
+        client
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n{}")
+            .await
+            .expect("write");
+        let err = read_http_request(&mut server)
+            .await
+            .err()
+            .expect("must reject invalid content-length");
+        assert!(err.contains("invalid content-length"), "got: {err}");
+
+        // 4. Slowloris timeout triggers promptly.
+        let (client_res, server_res) = tokio::join!(
+            tokio::net::TcpStream::connect(addr),
+            listener.accept()
+        );
+        let mut _client = client_res.expect("connect");
+        let (mut server, _) = server_res.expect("accept");
+        _client
+            .write_all(b"POST / HTTP/1.1\r\n")
+            .await
+            .expect("partial write");
+        let err = read_http_request_with_timeout(&mut server, Duration::from_millis(80))
+            .await
+            .err()
+            .expect("must time out on slowloris");
+        assert!(err.contains("timed out"), "got: {err}");
+    }
 }
