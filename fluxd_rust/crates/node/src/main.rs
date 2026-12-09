@@ -162,10 +162,14 @@ const HEADER_BEHIND_BAN_THRESHOLD: i32 = 1000;
 const TX_ANNOUNCE_QUEUE: usize = 4096;
 const ADDR_BOOK_MAX: usize = 5000;
 const ADDR_BOOK_SAMPLE: usize = 128;
+const ADDR_BOOK_BOOTSTRAP_TARGET: usize = 256;
 const ADDR_DISCOVERY_SAMPLE: usize = 64;
 const ADDR_DISCOVERY_PEERS: usize = 4;
+const ADDR_DISCOVERY_BOOTSTRAP_PEERS: usize = 12;
 const ADDR_DISCOVERY_INTERVAL_SECS: u64 = 120;
+const ADDR_DISCOVERY_BOOTSTRAP_INTERVAL_SECS: u64 = 15;
 const ADDR_DISCOVERY_TIMEOUT_SECS: u64 = 6;
+const ADDR_DISCOVERY_MIN_BULK_ADDRS: usize = 20;
 const PEERS_FILE_NAME: &str = "peers.dat";
 const ANCHORS_FILE_NAME: &str = "anchors.dat";
 const MAX_ANCHOR_PEERS: usize = 2;
@@ -4391,6 +4395,31 @@ async fn resolve_seed_addresses(params: &ChainParams) -> Result<Vec<SocketAddr>,
     Ok(addrs)
 }
 
+pub(crate) fn is_routable_peer_addr(addr: SocketAddr, default_port: u16) -> bool {
+    if addr.port() != default_port {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast(),
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast(),
+    }
+}
+
+pub(crate) fn harvest_addr_payload(
+    addr_book: &AddrBook,
+    payload: &[u8],
+    default_port: u16,
+) -> usize {
+    let Ok(addrs) = parse_addr(payload) else {
+        return 0;
+    };
+    let filtered: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| is_routable_peer_addr(*addr, default_port))
+        .collect();
+    addr_book.insert_many(filtered)
+}
+
 async fn addr_discovery_loop(
     params: Arc<ChainParams>,
     seed_addrs: Arc<Vec<SocketAddr>>,
@@ -4398,8 +4427,13 @@ async fn addr_discovery_loop(
     start_height: i32,
     peer_ctx: PeerContext,
 ) -> Result<(), String> {
-    let idle_sleep = Duration::from_secs(ADDR_DISCOVERY_INTERVAL_SECS);
     loop {
+        let bootstrapping = addr_book.len() < ADDR_BOOK_BOOTSTRAP_TARGET;
+        let sleep_dur = if bootstrapping {
+            Duration::from_secs(ADDR_DISCOVERY_BOOTSTRAP_INTERVAL_SECS)
+        } else {
+            Duration::from_secs(ADDR_DISCOVERY_INTERVAL_SECS)
+        };
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
         for addr in seed_addrs.iter() {
@@ -4413,11 +4447,16 @@ async fn addr_discovery_loop(
             }
         }
         if candidates.is_empty() {
-            tokio::time::sleep(idle_sleep).await;
+            tokio::time::sleep(sleep_dur).await;
             continue;
         }
         candidates.shuffle(&mut rand::thread_rng());
-        let probe_count = ADDR_DISCOVERY_PEERS.min(candidates.len());
+        let desired_probes = if bootstrapping {
+            ADDR_DISCOVERY_BOOTSTRAP_PEERS
+        } else {
+            ADDR_DISCOVERY_PEERS
+        };
+        let probe_count = desired_probes.min(candidates.len());
         let magic = params.message_start;
         let mut join_set = JoinSet::new();
         for addr in candidates.into_iter().take(probe_count) {
@@ -4440,7 +4479,7 @@ async fn addr_discovery_loop(
             });
         }
         while join_set.join_next().await.is_some() {}
-        tokio::time::sleep(idle_sleep).await;
+        tokio::time::sleep(sleep_dur).await;
     }
 }
 
@@ -4474,8 +4513,11 @@ async fn discover_addrs_from_peer(
         match message {
             Ok(Ok((command, payload))) => match command.as_str() {
                 "addr" => match parse_addr(&payload) {
-                    Ok(addrs) => new_addrs
-                        .extend(addrs.into_iter().filter(|addr| addr.port() == default_port)),
+                    Ok(addrs) => new_addrs.extend(
+                        addrs
+                            .into_iter()
+                            .filter(|addr| is_routable_peer_addr(*addr, default_port)),
+                    ),
                     Err(err) => return Err(err),
                 },
                 "ping" => {
@@ -4486,7 +4528,9 @@ async fn discover_addrs_from_peer(
             Ok(Err(err)) => return Err(err),
             Err(_) => break,
         }
-        if !new_addrs.is_empty() {
+        // Don't stop on a 1-address post-verack self-announcement; wait for the bulk
+        // `getaddr` reply (typically 100-1000 addrs) or deadline.
+        if new_addrs.len() >= ADDR_DISCOVERY_MIN_BULK_ADDRS {
             break;
         }
     }
@@ -5779,7 +5823,11 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
             let request_start = Instant::now();
             let headers_result = tokio::time::timeout(
                 Duration::from_secs(headers_timeout),
-                request_headers(&mut peer, &locator),
+                request_headers(
+                    &mut peer,
+                    &locator,
+                    Some((addr_book.as_ref(), params.default_port)),
+                ),
             )
             .await;
             match headers_result {
@@ -7879,6 +7927,7 @@ fn connect_stored_unconnected_blocks<S: KeyValueStore>(
 async fn request_headers(
     peer: &mut Peer,
     locator: &[fluxd_consensus::Hash256],
+    addr_harvest: Option<(&AddrBook, u16)>,
 ) -> Result<HeaderBatch, String> {
     peer.send_getheaders(locator).await?;
     loop {
@@ -7886,7 +7935,7 @@ async fn request_headers(
         match command.as_str() {
             "headers" => return parse_headers(&payload).map(HeaderBatch::Full),
             "cmpheaders" => return parse_cmpheaders(&payload).map(HeaderBatch::Compact),
-            _ => handle_aux_message(peer, &command, &payload).await?,
+            _ => handle_aux_message(peer, &command, &payload, addr_harvest).await?,
         }
     }
 }
@@ -8290,7 +8339,7 @@ async fn fetch_blocks_on_peer_queue_inner(
                 };
             }
             _ => {
-                if let Err(err) = handle_aux_message(peer, &command, &payload).await {
+                if let Err(err) = handle_aux_message(peer, &command, &payload, None).await {
                     return BlockPeerFetchOutcome {
                         received,
                         error: Some(err),
@@ -8396,7 +8445,7 @@ async fn fetch_blocks_on_peer_inner(
                 };
                 return Err(message);
             }
-            _ => handle_aux_message(peer, &command, &payload).await?,
+            _ => handle_aux_message(peer, &command, &payload, None).await?,
         }
     }
 
@@ -9029,10 +9078,20 @@ async fn read_message_with_timeout_opts(
     Err("peer read timed out".to_string())
 }
 
-async fn handle_aux_message(peer: &mut Peer, command: &str, payload: &[u8]) -> Result<(), String> {
+async fn handle_aux_message(
+    peer: &mut Peer,
+    command: &str,
+    payload: &[u8],
+    addr_harvest: Option<(&AddrBook, u16)>,
+) -> Result<(), String> {
     match command {
         "ping" => peer.send_message("pong", payload).await?,
         "version" => peer.send_message("verack", &[]).await?,
+        "addr" => {
+            if let Some((addr_book, default_port)) = addr_harvest {
+                let _ = harvest_addr_payload(addr_book, payload, default_port);
+            }
+        }
         _ => {}
     }
     Ok(())

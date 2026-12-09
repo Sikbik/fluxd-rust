@@ -73,6 +73,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                     for peer in peers {
                         let chainstate = Arc::clone(&chainstate);
                         let params = Arc::clone(&params);
+                        let addr_book = Arc::clone(&addr_book);
                         let mempool = Arc::clone(&mempool);
                         let mempool_policy = Arc::clone(&mempool_policy);
                         let mempool_metrics = Arc::clone(&mempool_metrics);
@@ -85,6 +86,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                                 peer,
                                 chainstate,
                                 params,
+                                addr_book,
                                 mempool,
                                 mempool_policy,
                                 mempool_metrics,
@@ -120,10 +122,12 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tx_relay_peer<S: KeyValueStore>(
     mut peer: Peer,
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
+    addr_book: Arc<crate::AddrBook>,
     mempool: Arc<Mutex<mempool::Mempool>>,
     mempool_policy: Arc<mempool::MempoolPolicy>,
     mempool_metrics: Arc<MempoolMetrics>,
@@ -150,6 +154,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
         .await;
 
     let _ = peer.send_mempool().await;
+    let _ = peer.send_getaddr().await;
 
     // Announce any unconfirmed transactions already in our local mempool so newly
     // connected peers (including C++ PON block producers) pick them up immediately
@@ -191,6 +196,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     &payload,
                     chainstate.as_ref(),
                     params.as_ref(),
+                    addr_book.as_ref(),
                     mempool.as_ref(),
                     mempool_policy.as_ref(),
                     mempool_metrics.as_ref(),
@@ -261,12 +267,14 @@ async fn tx_relay_peer<S: KeyValueStore>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_peer_message<S: KeyValueStore>(
     peer: &mut Peer,
     command: &str,
     payload: &[u8],
     chainstate: &ChainState<S>,
     params: &ChainParams,
+    addr_book: &crate::AddrBook,
     mempool: &Mutex<mempool::Mempool>,
     mempool_policy: &mempool::MempoolPolicy,
     mempool_metrics: &MempoolMetrics,
@@ -538,6 +546,9 @@ async fn handle_peer_message<S: KeyValueStore>(
                 reject_stats.note_peer_reject();
                 reject_stats.maybe_log(peer.addr());
             }
+        }
+        "addr" => {
+            let _ = crate::harvest_addr_payload(addr_book, payload, params.default_port);
         }
         "ping" => peer.send_message("pong", payload).await?,
         "version" => peer.send_message("verack", &[]).await?,
