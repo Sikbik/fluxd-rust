@@ -4135,6 +4135,10 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(Some(u32::from_be_bytes(buf)))
     }
 
+    pub fn has_block_undo(&self, hash: &Hash256) -> Result<bool, ChainStateError> {
+        Ok(self.store.get(Column::BlockUndo, hash)?.is_some())
+    }
+
     fn block_undo(&self, hash: &Hash256) -> Result<Option<BlockUndo>, ChainStateError> {
         let bytes = match self.store.get(Column::BlockUndo, hash)? {
             Some(bytes) => bytes,

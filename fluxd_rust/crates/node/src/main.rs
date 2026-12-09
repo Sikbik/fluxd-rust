@@ -5980,7 +5980,16 @@ async fn sync_chain<S: KeyValueStore + 'static>(
             write_lock.as_ref(),
             &header_cursor,
         )?;
-        reorg_to_best_header(chainstate.as_ref(), write_lock.as_ref())?;
+        if reorg_to_best_header(chainstate.as_ref(), write_lock.as_ref(), &params.consensus)? {
+            connect_stored_unconnected_blocks(
+                chainstate.as_ref(),
+                write_lock.as_ref(),
+                mempool.as_ref(),
+                fee_estimator.as_ref(),
+                params.as_ref(),
+                flags,
+            )?;
+        }
         let best_block_height = chainstate
             .best_block()
             .map_err(|err| err.to_string())?
@@ -6070,7 +6079,15 @@ async fn sync_chain<S: KeyValueStore + 'static>(
             getdata_batch,
             inflight_per_peer,
         );
-        let missing = collect_missing_blocks(chainstate.as_ref(), max_fetch)?;
+        let mut missing = collect_missing_blocks(chainstate.as_ref(), max_fetch)?;
+        // Avoid re-downloading competing-fork blocks we have already pre-validated and buffered.
+        missing.retain(|hash| {
+            chainstate
+                .unconnected_block_bytes(hash)
+                .ok()
+                .flatten()
+                .is_none()
+        });
         if !missing.is_empty() {
             if gap > 0 && last_progress_at.elapsed() > Duration::from_secs(BLOCK_STALL_SECS) {
                 log_warn!(
@@ -6741,18 +6758,36 @@ fn find_common_ancestor<S: KeyValueStore>(
 fn reorg_to_best_header<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     write_lock: &Mutex<()>,
-) -> Result<(), String> {
+    params: &fluxd_consensus::params::ConsensusParams,
+) -> Result<bool, String> {
+    let empty = HashSet::new();
+    reorg_to_best_header_with_available(chainstate, write_lock, params, &empty)
+}
+
+fn reorg_to_best_header_with_available<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+    params: &fluxd_consensus::params::ConsensusParams,
+    available: &HashSet<Hash256>,
+) -> Result<bool, String> {
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+
     let best_block = match chainstate.best_block().map_err(|err| err.to_string())? {
         Some(tip) => tip,
-        None => return Ok(()),
+        None => return Ok(false),
     };
     let best_header = match chainstate.best_header().map_err(|err| err.to_string())? {
         Some(tip) => tip,
-        None => return Ok(()),
+        None => return Ok(false),
     };
 
     if best_header.hash == best_block.hash {
-        return Ok(());
+        return Ok(false);
+    }
+    if best_header.chainwork <= best_block.chainwork {
+        return Ok(false);
     }
     if header_descends_from(
         chainstate,
@@ -6760,7 +6795,7 @@ fn reorg_to_best_header<S: KeyValueStore>(
         best_block.hash,
         best_block.height,
     )? {
-        return Ok(());
+        return Ok(false);
     }
 
     let (ancestor_hash, ancestor_height) = find_common_ancestor(
@@ -6770,6 +6805,94 @@ fn reorg_to_best_header<S: KeyValueStore>(
         best_block.hash,
         best_block.height,
     )?;
+
+    let reorg_depth = (best_block.height as i64).saturating_sub(ancestor_height as i64);
+    if reorg_depth >= fluxd_consensus::constants::max_reorg_depth(best_block.height as i64) {
+        log_warn!(
+            "Refusing reorg deeper than max_reorg_depth (depth={} tip={} ancestor={})",
+            reorg_depth,
+            best_block.height,
+            ancestor_height
+        );
+        return Ok(false);
+    }
+
+    // Never unwind past a verified checkpoint on the active chain.
+    for checkpoint in params.checkpoints.iter().rev() {
+        if checkpoint.height <= best_block.height {
+            if let Ok(Some(hash_at_cp)) = chainstate.height_hash(checkpoint.height) {
+                if hash_at_cp == checkpoint.hash {
+                    if ancestor_height < checkpoint.height {
+                        log_warn!(
+                            "Refusing reorg past checkpoint height {} (ancestor={})",
+                            checkpoint.height,
+                            ancestor_height
+                        );
+                        return Ok(false);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Verify undo data is available for every active block that would be disconnected before mutating tip.
+    let mut active_walk = best_block.hash;
+    while active_walk != ancestor_hash {
+        if !chainstate
+            .has_block_undo(&active_walk)
+            .map_err(|err| err.to_string())?
+        {
+            log_warn!(
+                "Refusing reorg: missing undo data for active block {}",
+                hash256_to_hex(&active_walk)
+            );
+            return Ok(false);
+        }
+        let entry = chainstate
+            .header_entry(&active_walk)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "missing header entry while checking undo availability".to_string())?;
+        active_walk = entry.prev_hash;
+    }
+
+    // Walk competing branch from best_header back to ancestor and require block data locally
+    // available (and non-failed) up to the first competing block whose work beats best_block.
+    let mut competing: Vec<(Hash256, fluxd_chainstate::index::HeaderEntry)> = Vec::new();
+    let mut fork_walk = best_header.hash;
+    while fork_walk != ancestor_hash {
+        let entry = chainstate
+            .header_entry(&fork_walk)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "missing header entry on competing branch".to_string())?;
+        if entry.is_failed() {
+            return Ok(false);
+        }
+        let prev = entry.prev_hash;
+        competing.push((fork_walk, entry));
+        fork_walk = prev;
+    }
+    competing.reverse();
+
+    let mut reached_higher_work = false;
+    for (hash, entry) in &competing {
+        let has_data = entry.has_block()
+            || available.contains(hash)
+            || chainstate
+                .unconnected_block_bytes(hash)
+                .map_err(|err| err.to_string())?
+                .is_some();
+        if !has_data {
+            return Ok(false);
+        }
+        if entry.chainwork > best_block.chainwork {
+            reached_higher_work = true;
+            break;
+        }
+    }
+    if !reached_higher_work {
+        return Ok(false);
+    }
 
     let mut disconnected: usize = 0;
     loop {
@@ -6783,9 +6906,6 @@ fn reorg_to_best_header<S: KeyValueStore>(
         let batch = chainstate
             .disconnect_block(&tip.hash)
             .map_err(|err| err.to_string())?;
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
         chainstate
             .commit_batch(batch)
             .map_err(|err| err.to_string())?;
@@ -6799,6 +6919,128 @@ fn reorg_to_best_header<S: KeyValueStore>(
             ancestor_height,
             hash256_to_hex(&ancestor_hash)
         );
+    }
+    Ok(disconnected > 0)
+}
+
+fn connect_stored_unconnected_blocks<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+    mempool: &Mutex<mempool::Mempool>,
+    fee_estimator: &Mutex<fee_estimator::FeeEstimator>,
+    params: &ChainParams,
+    flags: &ValidationFlags,
+) -> Result<(), String> {
+    const MAX_CONNECT_PER_CALL: usize = 256;
+    let missing = collect_missing_blocks(chainstate, MAX_CONNECT_PER_CALL)?;
+    for hash in missing {
+        let Some(bytes) = chainstate
+            .unconnected_block_bytes(&hash)
+            .map_err(|err| err.to_string())?
+        else {
+            break;
+        };
+        let block = match Block::consensus_decode(&bytes) {
+            Ok(block) => block,
+            Err(_) => {
+                if let Ok(_guard) = write_lock.lock() {
+                    let mut del_batch = WriteBatch::new();
+                    chainstate.delete_unconnected_block(&mut del_batch, &hash);
+                    let _ = chainstate.commit_batch(del_batch);
+                }
+                break;
+            }
+        };
+        let Some(entry) = chainstate
+            .header_entry(&hash)
+            .map_err(|err| err.to_string())?
+        else {
+            break;
+        };
+        let txids = match fluxd_chainstate::validation::validate_block_with_txids(
+            &block,
+            entry.height,
+            &params.consensus,
+            flags,
+        ) {
+            Ok(txids) => txids,
+            Err(err) => {
+                let non_poisoning = fluxd_chainstate::state::ChainStateError::from(err)
+                    .is_non_poisoning_block_error();
+                if let Ok(_guard) = write_lock.lock() {
+                    let mut clean_batch = WriteBatch::new();
+                    chainstate.delete_unconnected_block(&mut clean_batch, &hash);
+                    if !non_poisoning {
+                        let _ = chainstate.mark_header_failed(&mut clean_batch, &hash);
+                    }
+                    let _ = chainstate.commit_batch(clean_batch);
+                }
+                break;
+            }
+        };
+        let mut batch = match chainstate.connect_block(
+            &block,
+            entry.height,
+            params,
+            flags,
+            true,
+            Some(txids.as_slice()),
+            None,
+            Some(bytes.as_slice()),
+            None,
+        ) {
+            Ok(batch) => batch,
+            Err(err) => {
+                let non_poisoning = err.is_non_poisoning_block_error();
+                if let Ok(_guard) = write_lock.lock() {
+                    let mut clean_batch = WriteBatch::new();
+                    chainstate.delete_unconnected_block(&mut clean_batch, &hash);
+                    if !non_poisoning
+                        && !matches!(
+                            err,
+                            fluxd_chainstate::state::ChainStateError::InvalidHeader(
+                                "block does not extend best block tip"
+                            ) | fluxd_chainstate::state::ChainStateError::InvalidHeader(
+                                "block height does not match header index"
+                            )
+                        )
+                    {
+                        let _ = chainstate.mark_header_failed(&mut clean_batch, &hash);
+                    }
+                    let _ = chainstate.commit_batch(clean_batch);
+                }
+                break;
+            }
+        };
+        chainstate.delete_unconnected_block(&mut batch, &hash);
+        {
+            let _guard = write_lock
+                .lock()
+                .map_err(|_| "write lock poisoned".to_string())?;
+            let tip = chainstate.best_block().map_err(|err| err.to_string())?;
+            if let Some(tip) = tip {
+                if tip.hash != block.header.prev_block {
+                    break;
+                }
+            }
+            chainstate
+                .commit_batch(batch)
+                .map_err(|err| err.to_string())?;
+        }
+        let purge = purge_mempool_for_connected_block(mempool, entry.height, &block, &txids)?;
+        if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
+            let current_estimate = current_fee_estimate(chainstate);
+            if let Ok(mut estimator) = fee_estimator.lock() {
+                for txid in &purge.removed_txids {
+                    estimator.remove_transaction(txid);
+                }
+                estimator.process_block(
+                    u32::try_from(entry.height.max(0)).unwrap_or(0),
+                    purge.mined_entries.as_slice(),
+                    current_estimate,
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -7568,13 +7810,41 @@ fn connect_pending<S: KeyValueStore>(
                 | Err(fluxd_chainstate::state::ChainStateError::InvalidHeader(
                     "block height does not match header index",
                 )) => {
-                    log_warn!(
-                        "block connect mismatch at height {} ({}); attempting reorg",
-                        verified_block.height,
-                        hash256_to_hex(&hash)
-                    );
-                    reorg_to_best_header(chainstate, write_lock)?;
-                    return Ok(());
+                    // Buffer pre-validated competing-fork block so reorg_to_best_header only
+                    // disconnects once enough competing blocks exist to beat active chainwork.
+                    {
+                        let _guard = write_lock
+                            .lock()
+                            .map_err(|_| "write lock poisoned".to_string())?;
+                        let mut store_batch = WriteBatch::new();
+                        chainstate.store_unconnected_block_bytes(
+                            &mut store_batch,
+                            &hash,
+                            verified_block.bytes.as_slice(),
+                        );
+                        chainstate
+                            .commit_batch(store_batch)
+                            .map_err(|err| err.to_string())?;
+                    }
+                    let available: HashSet<Hash256> = verified.keys().copied().collect();
+                    if reorg_to_best_header_with_available(
+                        chainstate,
+                        write_lock,
+                        &params.consensus,
+                        &available,
+                    )? {
+                        connect_stored_unconnected_blocks(
+                            chainstate,
+                            write_lock,
+                            mempool,
+                            fee_estimator,
+                            params,
+                            flags,
+                        )?;
+                        return Ok(());
+                    }
+                    pending.pop_front();
+                    continue;
                 }
                 Err(err) => {
                     let is_local_fatal = matches!(
@@ -7639,7 +7909,7 @@ fn connect_pending<S: KeyValueStore>(
                     verified_block.height,
                     hash256_to_hex(&hash)
                 );
-                reorg_to_best_header(chainstate, write_lock)?;
+                let _ = reorg_to_best_header(chainstate, write_lock, &params.consensus)?;
                 return Ok(());
             }
             metrics.record_commit(1, commit_start.elapsed());
@@ -9944,5 +10214,93 @@ mod tests {
         assert_eq!(details_after.satoshis, details_before.satoshis);
         assert_eq!(details_after.address_type, details_before.address_type);
         assert_eq!(details_after.address_hash, details_before.address_hash);
+    }
+
+    #[test]
+    fn reorg_refuses_to_disconnect_on_headers_without_competing_blocks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let data_dir =
+            std::env::temp_dir().join(format!("fluxd-reorg-guard-{}-{nanos}", std::process::id()));
+        let blocks_dir = data_dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).expect("create blocks dir");
+        let blocks = FlatFileStore::new(&blocks_dir, 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(&blocks_dir, "undo", 10_000_000).expect("undo");
+        let store = Arc::new(MemoryStore::new());
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let params = chain_params(Network::Regtest);
+        let flags = ValidationFlags::default();
+        let write_lock = Mutex::new(());
+
+        ensure_genesis(&chainstate, &params, &flags, None, &write_lock).expect("genesis");
+        let cb1 = build_coinbase_tx(1, &params, Vec::new());
+        connect_regtest_block(&chainstate, &params, 1, vec![cb1]);
+        let tip_before = chainstate.best_block().expect("best").expect("tip");
+        assert_eq!(tip_before.height, 1);
+
+        // Insert a 2-block header-only competing fork from genesis (higher work, NO block data).
+        let genesis_hash = params.consensus.hash_genesis_block;
+        let genesis_entry = chainstate
+            .header_entry(&genesis_hash)
+            .expect("genesis entry")
+            .expect("present");
+        let fork1 = BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: genesis_hash,
+            merkle_root: [0xaa; 32],
+            final_sapling_root: chainstate.sapling_root().expect("sapling"),
+            time: genesis_entry.time.saturating_add(120),
+            bits: genesis_entry.bits,
+            nonce: [1u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let fork2 = BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: fork1.hash(),
+            merkle_root: [0xbb; 32],
+            final_sapling_root: chainstate.sapling_root().expect("sapling"),
+            time: fork1.time.saturating_add(120),
+            bits: genesis_entry.bits,
+            nonce: [2u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let mut hbatch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[fork1.clone(), fork2.clone()],
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .expect("insert fork headers");
+        chainstate.commit_batch(hbatch).expect("commit fork headers");
+
+        // Must NOT disconnect tip_before because fork block bodies are absent.
+        let did_reorg = reorg_to_best_header(&chainstate, &write_lock, &params.consensus)
+            .expect("reorg check");
+        assert!(!did_reorg);
+        let tip_after = chainstate.best_block().expect("best").expect("tip");
+        assert_eq!(tip_after.hash, tip_before.hash);
+        assert_eq!(tip_after.height, 1);
+
+        // Once competing block bodies exist in UnconnectedBlock, reorg unwinds cleanly.
+        let mut ubatch = WriteBatch::new();
+        chainstate.store_unconnected_block_bytes(&mut ubatch, &fork1.hash(), &[1u8]);
+        chainstate.store_unconnected_block_bytes(&mut ubatch, &fork2.hash(), &[2u8]);
+        chainstate.commit_batch(ubatch).expect("commit unconnected");
+
+        let did_reorg = reorg_to_best_header(&chainstate, &write_lock, &params.consensus)
+            .expect("reorg with data");
+        assert!(did_reorg);
+        let tip_rewound = chainstate.best_block().expect("best").expect("tip");
+        assert_eq!(tip_rewound.hash, genesis_hash);
+        assert_eq!(tip_rewound.height, 0);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

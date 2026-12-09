@@ -13535,7 +13535,8 @@ fn try_activate_best_header_from_unconnected<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     flags: &ValidationFlags,
 ) -> Result<Option<String>, RpcError> {
-    crate::reorg_to_best_header(chainstate, write_lock).map_err(map_internal)?;
+    let _ = crate::reorg_to_best_header(chainstate, write_lock, &chain_params.consensus)
+        .map_err(map_internal)?;
 
     const MAX_CONNECT_PER_CALL: usize = 512;
     loop {
@@ -13593,7 +13594,8 @@ fn try_activate_best_header_from_unconnected<S: fluxd_storage::KeyValueStore>(
                 Err(ChainStateError::InvalidHeader("block does not extend best block tip"))
                 | Err(ChainStateError::InvalidHeader("block height does not match header index")) =>
                 {
-                    crate::reorg_to_best_header(chainstate, write_lock).map_err(map_internal)?;
+                    let _ = crate::reorg_to_best_header(chainstate, write_lock, &chain_params.consensus)
+        .map_err(map_internal)?;
                     return Ok(None);
                 }
                 Err(ChainStateError::InvalidHeader(message)) => {
@@ -13639,7 +13641,8 @@ fn try_activate_best_header_from_unconnected<S: fluxd_storage::KeyValueStore>(
                 }
             };
             if should_reorg {
-                crate::reorg_to_best_header(chainstate, write_lock).map_err(map_internal)?;
+                let _ = crate::reorg_to_best_header(chainstate, write_lock, &chain_params.consensus)
+        .map_err(map_internal)?;
                 return Ok(None);
             }
 
