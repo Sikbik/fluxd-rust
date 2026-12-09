@@ -406,13 +406,28 @@ struct Config {
     ibd_batch_mb: u64,
     zmq: zmq::ZmqConfig,
     active_fluxnode: active_fluxnode::ActiveFluxnodeConfig,
+    ssp_relay_url: String,
+    ssp_relay_server: Option<SocketAddr>,
 }
 
 static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::OnceLock::new();
 static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeIdentity>> =
     std::sync::OnceLock::new();
+static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 static BLOCK_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
 static BLOCK_ANNOUNCE: std::sync::OnceLock<broadcast::Sender<Hash256>> = std::sync::OnceLock::new();
+
+pub(crate) fn configured_ssp_relay_url() -> String {
+    SSP_RELAY_URL
+        .get()
+        .cloned()
+        .unwrap_or_else(|| ssp::DEFAULT_SSP_RELAY_URL.to_string())
+}
+
+pub(crate) fn built_in_ssp_relay_addr() -> Option<SocketAddr> {
+    SSP_RELAY_SERVER_ADDR.get().copied()
+}
 
 pub(crate) fn zmq_publisher() -> Option<&'static Arc<zmq::ZmqPublisher>> {
     ZMQ_PUBLISHER.get()
@@ -2086,6 +2101,21 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
 
     if let Some(publisher) = zmq::ZmqPublisher::start(&config.zmq, shutdown_rx.clone()).await? {
         let _ = ZMQ_PUBLISHER.set(publisher);
+    }
+    if let Some(bind_addr) = config.ssp_relay_server {
+        let bound = ssp_relay::spawn_ssp_relay_server(bind_addr, shutdown_rx.clone()).await?;
+        let _ = SSP_RELAY_SERVER_ADDR.set(bound);
+        let effective_url = if config.ssp_relay_url == ssp::DEFAULT_SSP_RELAY_URL {
+            format!("http://{bound}")
+        } else {
+            config.ssp_relay_url.clone()
+        };
+        let _ = SSP_RELAY_URL.set(effective_url.clone());
+        log_info!(
+            "Built-in SSP Relay listening on http://{bound} (active relay: {effective_url})"
+        );
+    } else {
+        let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
     }
 
     let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
@@ -10394,6 +10424,18 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
                     out.push(v.to_string());
                 }
             }
+            "ssprelay" | "ssp-relay" => {
+                out.push("--ssp-relay".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
+            "ssprelayserver" | "ssp-relay-server" => {
+                out.push("--ssp-relay-server".to_string());
+                if let Some(v) = opt_val {
+                    out.push(v.to_string());
+                }
+            }
             // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
             "server" | "printtoconsole" | "shrinkdebugfile" => {}
             _ => {
@@ -10549,6 +10591,10 @@ where
     let mut active_fluxnode_enabled_set = false;
     let mut active_fluxnode_arcane_set = false;
     let mut active_fluxnode_pon_minter_set = false;
+    let mut ssp_relay_url = ssp::DEFAULT_SSP_RELAY_URL.to_string();
+    let mut ssp_relay_url_set = false;
+    let mut ssp_relay_server: Option<SocketAddr> = None;
+    let mut ssp_relay_server_set = false;
     let normalized_args = normalize_cli_args(&raw_vec);
     let mut args = normalized_args.into_iter().peekable();
 
@@ -10970,6 +11016,23 @@ where
                     .next()
                     .ok_or_else(|| format!("missing value for --zmqpubchainreorg\n{}", usage()))?;
                 zmq_config.set(zmq::ZmqTopic::ChainReorg, value);
+            }
+            "--ssp-relay" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --ssp-relay\n{}", usage()))?;
+                ssp_relay_url = value.trim().trim_end_matches('/').to_string();
+                ssp_relay_url_set = true;
+            }
+            "--ssp-relay-server" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --ssp-relay-server\n{}", usage()))?;
+                let parsed = value.parse::<SocketAddr>().map_err(|_| {
+                    format!("invalid --ssp-relay-server address '{value}' (expected host:port)\n{}", usage())
+                })?;
+                ssp_relay_server = Some(parsed);
+                ssp_relay_server_set = true;
             }
             "--network" => {
                 let value = args
@@ -11440,6 +11503,29 @@ where
             }
         }
 
+        if !ssp_relay_url_set {
+            if let Some(raw) = conf.get("ssprelay").and_then(|v| v.last()) {
+                let trimmed = raw.trim().trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    ssp_relay_url = trimmed.to_string();
+                }
+            }
+        }
+        if !ssp_relay_server_set {
+            if let Some(raw) = conf.get("ssprelayserver").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<SocketAddr>().map_err(|_| {
+                        format!(
+                            "invalid ssprelayserver '{trimmed}' in {} (expected host:port)",
+                            conf_file.display()
+                        )
+                    })?;
+                    ssp_relay_server = Some(parsed);
+                }
+            }
+        }
+
         if !ibd_batch_mb_set {
             if let Some(raw) = conf.get("ibdbatchmb").and_then(|v| v.last()) {
                 ibd_batch_mb = raw.parse::<u64>().map_err(|_| {
@@ -11889,6 +11975,8 @@ where
             "zmqpubrawtx",
             "zmqpubhashblockheight",
             "zmqpubchainreorg",
+            "ssprelay",
+            "ssprelayserver",
             "ibdbatchmb",
         ];
         let mut unsupported: Vec<String> = conf
@@ -12204,6 +12292,8 @@ where
         ibd_batch_mb,
         zmq: zmq_config,
         active_fluxnode,
+        ssp_relay_url,
+        ssp_relay_server,
     }))
 }
 

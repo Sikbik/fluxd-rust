@@ -314,6 +314,14 @@ pub(crate) struct SaplingAddressInfo {
 }
 
 impl Wallet {
+    pub fn data_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    }
+
     pub fn load_or_create(data_dir: &Path, network: Network) -> Result<Self, WalletError> {
         let path = data_dir.join(WALLET_FILE_NAME);
         match fs::read(&path) {
