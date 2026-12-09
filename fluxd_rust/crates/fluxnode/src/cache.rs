@@ -1,6 +1,6 @@
 //! Fluxnode cache and persistence.
 
-use fluxd_primitives::encoding::{Encodable, Encoder};
+use fluxd_primitives::encoding::{Decodable, Decoder, Encodable, Encoder};
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{
     FluxnodeConfirmTx, FluxnodeDelegates, FluxnodeStartVariantV6, FluxnodeTx, FluxnodeTxV5,
@@ -8,7 +8,7 @@ use fluxd_primitives::transaction::{
 };
 use fluxd_storage::{Column, KeyValueStore, StoreError, WriteBatch};
 
-use crate::storage::{dedupe_key, FluxnodeRecord, KeyId};
+use crate::storage::{dedupe_key, FluxnodeRecord, FluxnodeStatus, KeyId};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FluxnodeStartMeta {
@@ -133,10 +133,11 @@ fn store_fluxnode_start(
 
     let record = FluxnodeRecord {
         collateral: collateral.clone(),
+        status: FluxnodeStatus::Started,
         tier: meta.tier,
         start_height: height,
         confirmed_height: 0,
-        last_confirmed_height: height,
+        last_confirmed_height: 0,
         last_paid_height: 0,
         collateral_value: meta.collateral_value,
         operator_pubkey: operator_key,
@@ -156,7 +157,12 @@ fn delegates_key_for_start<S: KeyValueStore>(
     collateral: &OutPoint,
     start: &fluxd_primitives::transaction::FluxnodeStartV6,
 ) -> Result<Option<KeyId>, StoreError> {
-    let current = load_fluxnode_record(store, collateral)?.and_then(|record| record.delegates);
+    let key_bytes = outpoint_key(collateral);
+    let current = if let Some(raw) = store.get(Column::FluxnodeDelegates, &key_bytes)? {
+        Some(dedupe_key(&raw))
+    } else {
+        load_fluxnode_record(store, collateral)?.and_then(|record| record.delegates)
+    };
 
     let Some(delegates) = start.delegates.as_ref() else {
         return Ok(current);
@@ -168,12 +174,41 @@ fn delegates_key_for_start<S: KeyValueStore>(
         return Ok(current);
     }
     if delegates.delegate_starting_keys.is_empty() {
+        batch.delete(Column::FluxnodeDelegates, key_bytes);
         return Ok(None);
     }
 
     let mut encoder = Encoder::new();
     delegates.consensus_encode(&mut encoder);
-    Ok(Some(store_key(batch, &encoder.into_inner())))
+    let encoded = encoder.into_inner();
+    batch.put(Column::FluxnodeDelegates, key_bytes, encoded.as_slice());
+    Ok(Some(store_key(batch, &encoded)))
+}
+
+pub fn load_fluxnode_delegates<S: KeyValueStore>(
+    store: &S,
+    outpoint: &OutPoint,
+) -> Result<Option<FluxnodeDelegates>, StoreError> {
+    let key_bytes = outpoint_key(outpoint);
+    if let Some(bytes) = store.get(Column::FluxnodeDelegates, &key_bytes)? {
+        let mut decoder = Decoder::new(&bytes);
+        let delegates = FluxnodeDelegates::consensus_decode(&mut decoder)
+            .map_err(|err| StoreError::Backend(err.to_string()))?;
+        return Ok(Some(delegates));
+    }
+    let Some(record) = load_fluxnode_record(store, outpoint)? else {
+        return Ok(None);
+    };
+    let Some(key) = record.delegates else {
+        return Ok(None);
+    };
+    let Some(bytes) = load_key(store, key)? else {
+        return Ok(None);
+    };
+    let mut decoder = Decoder::new(&bytes);
+    let delegates = FluxnodeDelegates::consensus_decode(&mut decoder)
+        .map_err(|err| StoreError::Backend(err.to_string()))?;
+    Ok(Some(delegates))
 }
 
 fn update_fluxnode_confirm<S: KeyValueStore>(
@@ -189,15 +224,20 @@ fn update_fluxnode_confirm<S: KeyValueStore>(
     };
     match update_type {
         0 => {
-            if record.confirmed_height == 0 {
-                record.confirmed_height = height;
+            if record.status != FluxnodeStatus::Started {
+                return Err(StoreError::Backend(
+                    "fluxnode initial confirm requires started status".to_string(),
+                ));
             }
+            record.status = FluxnodeStatus::Confirmed;
+            record.confirmed_height = height;
             record.last_confirmed_height = height;
+            record.last_paid_height = 0;
         }
         1 => {
-            if record.confirmed_height == 0 {
+            if record.status != FluxnodeStatus::Confirmed {
                 return Err(StoreError::Backend(
-                    "fluxnode update confirm before initial confirm".to_string(),
+                    "fluxnode update confirm requires confirmed status".to_string(),
                 ));
             }
             record.last_confirmed_height = height;
@@ -304,5 +344,80 @@ mod tests {
             .expect("lookup")
             .expect("operator pubkey");
         assert_eq!(loaded, pubkey);
+    }
+
+    #[test]
+    fn delegates_column_survives_fluxnode_record_deletion() {
+        use fluxd_primitives::transaction::{
+            FluxnodeDelegates, FluxnodeStartV6, FluxnodeStartVariantV6, FluxnodeTxV6,
+            FLUXNODE_TX_FEATURE_DELEGATES_BIT, FLUXNODE_TX_TYPE_NORMAL_BIT,
+            FLUXNODE_TX_UPGRADEABLE_VERSION,
+        };
+        use fluxd_storage::Column;
+
+        let store = MemoryStore::new();
+        let outpoint = OutPoint {
+            hash: [0x22; 32],
+            index: 0,
+        };
+        let delegate_key = vec![0x02; 33];
+        let delegates = FluxnodeDelegates {
+            version: FluxnodeDelegates::INITIAL_VERSION,
+            kind: FluxnodeDelegates::UPDATE,
+            delegate_starting_keys: vec![delegate_key.clone()],
+        };
+        let tx = Transaction {
+            f_overwintered: false,
+            version: FLUXNODE_TX_UPGRADEABLE_VERSION,
+            version_group_id: 0,
+            vin: Vec::new(),
+            vout: Vec::new(),
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: Some(FluxnodeTx::V6(FluxnodeTxV6::Start(FluxnodeStartV6 {
+                flux_tx_version: FLUXNODE_TX_TYPE_NORMAL_BIT | FLUXNODE_TX_FEATURE_DELEGATES_BIT,
+                variant: FluxnodeStartVariantV6::Normal {
+                    collateral: outpoint.clone(),
+                    collateral_pubkey: vec![0x02; 33],
+                    pubkey: vec![0x03; 33],
+                    sig_time: 100,
+                    sig: Vec::new(),
+                },
+                using_delegates: true,
+                delegates: Some(delegates.clone()),
+            }))),
+        };
+
+        let mut batch = WriteBatch::new();
+        apply_fluxnode_tx(
+            &store,
+            &mut batch,
+            &tx,
+            500,
+            Some(super::FluxnodeStartMeta {
+                tier: 1,
+                collateral_value: 1_000_0000_0000,
+            }),
+        )
+        .expect("apply v6 start");
+        store.write_batch(&batch).expect("write");
+
+        // Delete the Fluxnode record as happens on expiration.
+        store
+            .delete(Column::Fluxnode, &super::outpoint_key(&outpoint))
+            .expect("delete node");
+
+        // Delegates must still be present in Column::FluxnodeDelegates!
+        let loaded = super::load_fluxnode_delegates(&store, &outpoint)
+            .expect("load delegates")
+            .expect("delegates survive deletion");
+        assert_eq!(loaded, delegates);
     }
 }

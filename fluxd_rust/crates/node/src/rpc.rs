@@ -49,7 +49,7 @@ use fluxd_consensus::Hash256;
 use fluxd_consensus::{
     block_subsidy, exchange_fund_amount, foundation_fund_amount, swap_pool_amount,
 };
-use fluxd_fluxnode::storage::FluxnodeRecord;
+use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus};
 use fluxd_pow::difficulty::compact_to_u256;
 use fluxd_primitives::block::{Block, CURRENT_VERSION, PON_VERSION};
 use fluxd_primitives::hash::{hash160, sha256d};
@@ -18671,6 +18671,11 @@ mod tests {
 
         let record = FluxnodeRecord {
             collateral: outpoint.clone(),
+            status: if confirmed_height > 0 {
+                FluxnodeStatus::Confirmed
+            } else {
+                FluxnodeStatus::Started
+            },
             tier,
             start_height,
             confirmed_height,

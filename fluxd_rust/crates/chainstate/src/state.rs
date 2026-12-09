@@ -17,7 +17,7 @@ use fluxd_consensus::{
     min_dev_fund_amount, swap_pool_amount, ChainParams, ConsensusParams, Hash256,
 };
 use fluxd_fluxnode::cache::{apply_fluxnode_tx, FluxnodeStartMeta};
-use fluxd_fluxnode::storage::{FluxnodeRecord, KeyId};
+use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus, KeyId};
 use fluxd_primitives::address_to_script_pubkey;
 use fluxd_primitives::block::Block;
 use fluxd_primitives::encoding::{Decodable, DecodeError, Decoder, Encoder};
@@ -5935,6 +5935,11 @@ mod tests {
                     hash: [hash_byte; 32],
                     index,
                 },
+                status: if confirmed_height > 0 {
+                    FluxnodeStatus::Confirmed
+                } else {
+                    FluxnodeStatus::Started
+                },
                 tier: 1,
                 start_height: 1,
                 confirmed_height,
@@ -7200,6 +7205,7 @@ mod tests {
 
         let record = FluxnodeRecord {
             collateral: collateral_outpoint.clone(),
+            status: FluxnodeStatus::Confirmed,
             tier: 1,
             start_height: 0,
             confirmed_height: 1,
@@ -7305,6 +7311,7 @@ mod tests {
 
         let record = FluxnodeRecord {
             collateral: collateral_outpoint.clone(),
+            status: FluxnodeStatus::Confirmed,
             tier: 1,
             start_height: 0,
             confirmed_height: 80,
@@ -7417,6 +7424,7 @@ mod tests {
         let start_height = 2_019_752u32;
         let record = FluxnodeRecord {
             collateral: collateral_outpoint.clone(),
+            status: FluxnodeStatus::DosProtection,
             tier: 1,
             start_height,
             confirmed_height: 0,
@@ -7513,6 +7521,7 @@ mod tests {
 
         let record = FluxnodeRecord {
             collateral: collateral_outpoint.clone(),
+            status: FluxnodeStatus::Started,
             tier: 1,
             start_height: 0,
             confirmed_height: 0,

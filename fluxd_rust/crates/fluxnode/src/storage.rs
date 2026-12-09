@@ -10,9 +10,29 @@ pub fn dedupe_key(bytes: &[u8]) -> KeyId {
     KeyId(sha256d(bytes))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FluxnodeStatus {
+    Started = 1,
+    DosProtection = 2,
+    Confirmed = 3,
+}
+
+impl FluxnodeStatus {
+    pub fn from_u8(byte: u8) -> Result<Self, DecodeError> {
+        match byte {
+            1 => Ok(FluxnodeStatus::Started),
+            2 => Ok(FluxnodeStatus::DosProtection),
+            3 => Ok(FluxnodeStatus::Confirmed),
+            _ => Err(DecodeError::InvalidData("invalid fluxnode status")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FluxnodeRecord {
     pub collateral: OutPoint,
+    pub status: FluxnodeStatus,
     pub tier: u8,
     pub start_height: u32,
     pub confirmed_height: u32,
@@ -41,6 +61,7 @@ impl FluxnodeRecord {
         encoder.write_i64_le(self.collateral_value);
         encoder.write_var_str(&self.ip);
         write_optional_key(&mut encoder, self.delegates);
+        encoder.write_u8(self.status as u8);
         encoder.into_inner()
     }
 
@@ -78,11 +99,21 @@ impl FluxnodeRecord {
         } else {
             read_optional_key(&mut decoder)?
         };
+        let status = if decoder.is_empty() {
+            if confirmed_height > 0 {
+                FluxnodeStatus::Confirmed
+            } else {
+                FluxnodeStatus::Started
+            }
+        } else {
+            FluxnodeStatus::from_u8(decoder.read_u8()?)?
+        };
         if !decoder.is_empty() {
             return Err(DecodeError::TrailingBytes);
         }
         Ok(Self {
             collateral,
+            status,
             tier,
             start_height,
             confirmed_height,
@@ -114,5 +145,41 @@ fn read_optional_key(decoder: &mut Decoder) -> Result<Option<KeyId>, DecodeError
         Ok(None)
     } else {
         Ok(Some(KeyId(decoder.read_fixed::<32>()?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fluxnode_record_round_trips_all_three_statuses() {
+        for status in [
+            FluxnodeStatus::Started,
+            FluxnodeStatus::DosProtection,
+            FluxnodeStatus::Confirmed,
+        ] {
+            let record = FluxnodeRecord {
+                collateral: OutPoint {
+                    hash: [0xaa; 32],
+                    index: 2,
+                },
+                status,
+                tier: 2,
+                start_height: 100,
+                confirmed_height: if status == FluxnodeStatus::Confirmed { 105 } else { 0 },
+                last_confirmed_height: if status == FluxnodeStatus::Confirmed { 200 } else { 0 },
+                last_paid_height: 180,
+                collateral_value: 12_500_0000_0000,
+                operator_pubkey: KeyId([0x11; 32]),
+                collateral_pubkey: Some(KeyId([0x22; 32])),
+                p2sh_script: None,
+                delegates: None,
+                ip: "1.2.3.4:16125".to_string(),
+            };
+            let encoded = record.encode();
+            let decoded = FluxnodeRecord::decode(&encoded).expect("decode");
+            assert_eq!(decoded, record);
+        }
     }
 }

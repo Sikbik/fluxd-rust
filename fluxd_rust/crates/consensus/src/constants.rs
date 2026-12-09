@@ -46,6 +46,11 @@ pub const FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2: i32 = 240;
 /// How long the fluxnode stays in the DoS list, measured from the start transaction height.
 pub const FLUXNODE_DOS_REMOVE_AMOUNT: i32 = 180;
 pub const FLUXNODE_DOS_REMOVE_AMOUNT_V2: i32 = 720;
+/// Minimum blocks between UPDATE_CONFIRM transactions (unless IP changes after Flux upgrade).
+pub const FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V1: i32 = 40;
+pub const FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V2: i32 = 120;
+pub const FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3: i32 = 500;
+pub const FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1: i32 = 5;
 /// How often a confirmed fluxnode must submit an UPDATE_CONFIRM to remain active.
 pub const FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1: i32 = 60;
 pub const FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2: i32 = 80;

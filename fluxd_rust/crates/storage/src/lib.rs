@@ -38,6 +38,7 @@ pub enum Column {
     NullifierSapling,
     Fluxnode,
     FluxnodeKey,
+    FluxnodeDelegates,
     AddressOutpoint,
     AddressDelta,
     TimestampIndex,
@@ -48,7 +49,7 @@ pub enum Column {
 }
 
 impl Column {
-    pub const ALL: [Column; 20] = [
+    pub const ALL: [Column; 21] = [
         Column::BlockIndex,
         Column::HeaderIndex,
         Column::HeightIndex,
@@ -62,6 +63,7 @@ impl Column {
         Column::NullifierSapling,
         Column::Fluxnode,
         Column::FluxnodeKey,
+        Column::FluxnodeDelegates,
         Column::AddressOutpoint,
         Column::AddressDelta,
         Column::TimestampIndex,
@@ -86,13 +88,14 @@ impl Column {
             Column::NullifierSapling => 1 << 10,
             Column::Fluxnode => 1 << 11,
             Column::FluxnodeKey => 1 << 12,
-            Column::AddressOutpoint => 1 << 13,
-            Column::AddressDelta => 1 << 14,
-            Column::TimestampIndex => 1 << 15,
-            Column::BlockTimestamp => 1 << 16,
-            Column::BlockUndo => 1 << 17,
-            Column::Meta => 1 << 18,
-            Column::UnconnectedBlock => 1 << 19,
+            Column::FluxnodeDelegates => 1 << 13,
+            Column::AddressOutpoint => 1 << 14,
+            Column::AddressDelta => 1 << 15,
+            Column::TimestampIndex => 1 << 16,
+            Column::BlockTimestamp => 1 << 17,
+            Column::BlockUndo => 1 << 18,
+            Column::Meta => 1 << 19,
+            Column::UnconnectedBlock => 1 << 20,
         }
     }
 
@@ -115,6 +118,7 @@ impl Column {
             Column::NullifierSapling => "nullifier_sapling",
             Column::Fluxnode => "fluxnode",
             Column::FluxnodeKey => "fluxnode_key",
+            Column::FluxnodeDelegates => "fluxnode_delegates",
             Column::AddressOutpoint => "address_outpoint",
             Column::AddressDelta => "address_delta",
             Column::TimestampIndex => "timestamp_index",
