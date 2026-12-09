@@ -52,6 +52,7 @@ mod tui;
 mod tx_relay;
 mod verify_chain;
 mod wallet;
+mod zmq;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -341,6 +342,13 @@ struct Config {
     verify_workers: usize,
     verify_queue: usize,
     shielded_workers: usize,
+    zmq: zmq::ZmqConfig,
+}
+
+static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::OnceLock::new();
+
+pub(crate) fn zmq_publisher() -> Option<&'static Arc<zmq::ZmqPublisher>> {
+    ZMQ_PUBLISHER.get()
 }
 
 enum CliAction {
@@ -1497,6 +1505,10 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             args.limit,
         )?;
         return Ok(());
+    }
+
+    if let Some(publisher) = zmq::ZmqPublisher::start(&config.zmq, shutdown_rx.clone()).await? {
+        let _ = ZMQ_PUBLISHER.set(publisher);
     }
 
     let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
@@ -7220,6 +7232,16 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
     }
 
     if disconnected > 0 {
+        if let Some(zmq) = zmq_publisher() {
+            zmq.notify_chain_reorg(
+                &best_block.hash,
+                best_block.height,
+                &best_header.hash,
+                best_header.height,
+                &ancestor_hash,
+                ancestor_height,
+            );
+        }
         log_info!(
             "Reorg: disconnected {} block(s) to height {} ({})",
             disconnected,
@@ -8221,6 +8243,28 @@ fn connect_pending<S: KeyValueStore>(
                 return Ok(());
             }
             metrics.record_commit(1, commit_start.elapsed());
+            if let Some(zmq) = zmq_publisher() {
+                zmq.notify_block_committed(
+                    &hash,
+                    verified_block.height,
+                    Some(verified_block.bytes.as_slice()),
+                );
+                if zmq.has_topic(zmq::ZmqTopic::HashTx) || zmq.has_topic(zmq::ZmqTopic::RawTx) {
+                    for (tx, txid) in verified_block
+                        .block
+                        .transactions
+                        .iter()
+                        .zip(verified_block.txids.iter())
+                    {
+                        let raw = if zmq.has_topic(zmq::ZmqTopic::RawTx) {
+                            tx.consensus_encode().ok()
+                        } else {
+                            None
+                        };
+                        zmq.notify_tx(txid, raw.as_deref());
+                    }
+                }
+            }
             let purge = purge_mempool_for_connected_block(
                 mempool,
                 verified_block.height,
@@ -8557,6 +8601,7 @@ where
     let mut rpc_pass: Option<String> = None;
     let mut rpc_pass_set = false;
     let mut rpc_allow_ips: Vec<String> = Vec::new();
+    let mut zmq_config = zmq::ZmqConfig::default();
     let mut network = Network::Mainnet;
     let mut network_set = false;
     let mut getdata_batch: usize = DEFAULT_GETDATA_BATCH;
@@ -8887,6 +8932,42 @@ where
                     .next()
                     .ok_or_else(|| format!("missing value for --rpc-allow-ip\n{}", usage()))?;
                 rpc_allow_ips.push(value);
+            }
+            "--zmqpubhashblock" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --zmqpubhashblock\n{}", usage()))?;
+                zmq_config.set(zmq::ZmqTopic::HashBlock, value);
+            }
+            "--zmqpubhashtx" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --zmqpubhashtx\n{}", usage()))?;
+                zmq_config.set(zmq::ZmqTopic::HashTx, value);
+            }
+            "--zmqpubrawblock" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --zmqpubrawblock\n{}", usage()))?;
+                zmq_config.set(zmq::ZmqTopic::RawBlock, value);
+            }
+            "--zmqpubrawtx" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --zmqpubrawtx\n{}", usage()))?;
+                zmq_config.set(zmq::ZmqTopic::RawTx, value);
+            }
+            "--zmqpubhashblockheight" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --zmqpubhashblockheight\n{}", usage())
+                })?;
+                zmq_config.set(zmq::ZmqTopic::HashBlockHeight, value);
+            }
+            "--zmqpubchainreorg" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --zmqpubchainreorg\n{}", usage()))?;
+                zmq_config.set(zmq::ZmqTopic::ChainReorg, value);
             }
             "--network" => {
                 let value = args
@@ -9281,6 +9362,20 @@ where
         if let Some(values) = conf.get("rpcallowip") {
             rpc_allow_ips.extend(values.iter().cloned());
         }
+        for (key, topic) in [
+            ("zmqpubhashblock", zmq::ZmqTopic::HashBlock),
+            ("zmqpubhashtx", zmq::ZmqTopic::HashTx),
+            ("zmqpubrawblock", zmq::ZmqTopic::RawBlock),
+            ("zmqpubrawtx", zmq::ZmqTopic::RawTx),
+            ("zmqpubhashblockheight", zmq::ZmqTopic::HashBlockHeight),
+            ("zmqpubchainreorg", zmq::ZmqTopic::ChainReorg),
+        ] {
+            if !zmq_config.endpoints.contains_key(&topic) {
+                if let Some(value) = conf.get(key).and_then(|v| v.last()) {
+                    zmq_config.set(topic, value.clone());
+                }
+            }
+        }
 
         if !rpc_addr_set {
             let mut bind_socket: Option<SocketAddr> = None;
@@ -9527,6 +9622,12 @@ where
             "regtest",
             "testnet",
             "txconfirmtarget",
+            "zmqpubhashblock",
+            "zmqpubhashtx",
+            "zmqpubrawblock",
+            "zmqpubrawtx",
+            "zmqpubhashblockheight",
+            "zmqpubchainreorg",
         ];
         let mut unsupported: Vec<String> = conf
             .keys()
@@ -9772,6 +9873,7 @@ where
         verify_workers,
         verify_queue,
         shielded_workers,
+        zmq: zmq_config,
     }))
 }
 

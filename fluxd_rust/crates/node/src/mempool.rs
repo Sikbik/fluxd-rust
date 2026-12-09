@@ -491,6 +491,12 @@ impl Mempool {
             ));
         }
 
+        if let Some(zmq) = crate::zmq_publisher() {
+            if let Some(inserted) = self.entries.get(&inserted_txid) {
+                zmq.notify_tx(&inserted_txid, Some(inserted.raw.as_slice()));
+            }
+        }
+
         Ok(outcome)
     }
 
