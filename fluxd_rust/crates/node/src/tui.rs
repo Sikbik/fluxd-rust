@@ -1523,6 +1523,7 @@ enum UiButtonAction {
     WalletExpandQr,
     SspInitOrNewAddr,
     SspPollRelay,
+    SspOpenSend,
     SspToggleRelay,
     SspCycleQr,
     PqNewSingle,
@@ -1726,6 +1727,10 @@ fn execute_ui_button(
             tui_ssp_poll_relay(state, wallet_ops);
             Ok(false)
         }
+        UiButtonAction::SspOpenSend => {
+            tui_ssp_open_send_modal(state);
+            Ok(false)
+        }
         UiButtonAction::SspToggleRelay => {
             tui_ssp_toggle_relay(state);
             Ok(false)
@@ -1877,9 +1882,245 @@ fn tui_ssp_init_or_new_addr(
     }
 }
 
+fn tui_ssp_open_send_modal(state: &mut TuiState) {
+    if state.is_remote {
+        state.wallet_status = Some("Remote attach mode: SSP send requires local TUI.".to_string());
+        return;
+    }
+    let Some(vault) = state.ssp_vault.as_ref() else {
+        state.wallet_status = Some("Initialize and pair SSP 2-of-2 first (press n).".to_string());
+        return;
+    };
+    if !vault.is_paired_flux() {
+        state.wallet_status =
+            Some("Scan QR in SSP Key phone app to finish pairing before sending.".to_string());
+        return;
+    }
+    if state.ssp_pending_tx.is_some() {
+        state.wallet_status =
+            Some("An SSP transaction is already waiting for your phone approval.".to_string());
+        return;
+    }
+    state.wallet_modal = Some(WalletModal::SspSend);
+    state.wallet_send_form = WalletSendForm::default();
+}
+
+fn spawn_ssp_sync_poll(state: &mut TuiState, silent: bool) {
+    if state.is_remote || state.ssp_poll_inflight {
+        return;
+    }
+    let Some(mut vault) = state.ssp_vault.clone() else {
+        return;
+    };
+    let network = state.network;
+    let tx = state.ssp_tx.clone();
+    state.ssp_poll_inflight = true;
+    state.ssp_last_auto_poll = Some(Instant::now());
+    std::thread::spawn(move || {
+        let evt = match crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, network, true) {
+            Ok(outcome) => SspAsyncEvent::SyncPolled {
+                updated_vault: vault,
+                outcome,
+                silent,
+            },
+            Err(err) => SspAsyncEvent::SyncError { err, silent },
+        };
+        let _ = tx.send(evt);
+    });
+}
+
+fn spawn_ssp_action_poll(state: &mut TuiState) {
+    if state.is_remote || state.ssp_poll_inflight {
+        return;
+    }
+    let Some(vault) = state.ssp_vault.clone() else {
+        return;
+    };
+    let tx = state.ssp_tx.clone();
+    state.ssp_poll_inflight = true;
+    state.ssp_last_auto_poll = Some(Instant::now());
+    std::thread::spawn(move || {
+        let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
+        let evt = match client.poll_action(&vault) {
+            Ok(Some(rec)) => {
+                SspAsyncEvent::ActionPolled(crate::ssp_relay::classify_tx_action_response(&rec))
+            }
+            Ok(None) => SspAsyncEvent::ActionPolled(crate::ssp_relay::SspTxActionOutcome::Pending),
+            Err(err) => SspAsyncEvent::ActionPollError(err),
+        };
+        let _ = tx.send(evt);
+    });
+}
+
+fn spawn_ssp_send_post(state: &mut TuiState, prepared: crate::rpc::SspPreparedSend) {
+    let Some(vault) = state.ssp_vault.clone() else {
+        return;
+    };
+    let tx = state.ssp_tx.clone();
+    state.ssp_poll_inflight = true;
+    state.wallet_status = Some("Posting 2-of-2 tx to SSP relay (notifying phone)...".to_string());
+    std::thread::spawn(move || {
+        let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
+        let evt = match client.post_action(&vault, &prepared.action) {
+            Ok(()) => SspAsyncEvent::ActionPosted {
+                to_address: prepared.to_address,
+                amount_zat: prepared.amount_zat,
+                fee_zat: prepared.fee_zat,
+                offline_qr: prepared.offline_sign_qr,
+            },
+            Err(err) => SspAsyncEvent::ActionPostFailed(err),
+        };
+        let _ = tx.send(evt);
+    });
+}
+
+fn drain_ssp_async_events(
+    state: &mut TuiState,
+    runtime: Option<&TuiInit>,
+    mempool_flags: Option<&ValidationFlags>,
+    chain_params: &ChainParams,
+) -> bool {
+    let mut changed = false;
+    while let Ok(evt) = state.ssp_rx.try_recv() {
+        changed = true;
+        state.ssp_poll_inflight = false;
+        match evt {
+            SspAsyncEvent::SyncPolled {
+                updated_vault,
+                outcome,
+                silent,
+            } => {
+                if outcome.changed {
+                    let _ = updated_vault.save(&state.data_dir);
+                    if let Ok(addrs) = updated_vault.derive_flux_receive_addresses(state.network) {
+                        if let Some(rt) = runtime {
+                            if let Ok(mut guard) = rt.wallet.lock() {
+                                for a in &addrs {
+                                    let _ = guard.import_redeem_script(a.redeem_script.clone());
+                                }
+                            }
+                        }
+                    }
+                    state.ssp_qr_step = if updated_vault.is_paired_flux() {
+                        2
+                    } else if updated_vault.is_paired_identity() {
+                        1
+                    } else {
+                        0
+                    };
+                    let msg = if outcome.paired_flux_now {
+                        "✓ Paired! SSP 2-of-2 Flux addresses are ready."
+                    } else if outcome.requested_flux_one_tap {
+                        "✓ BTC paired! Sent one-tap Flux sync push to your SSP Key phone."
+                    } else if outcome.paired_btc_now {
+                        "✓ BTC identity paired! Scan Step 2 Flux QR in SSP Key."
+                    } else {
+                        "SSP 2-of-2 keys synced from relay."
+                    };
+                    state.ssp_vault = Some(updated_vault);
+                    state.wallet_status = Some(msg.to_string());
+                    state.wallet_force_refresh = true;
+                } else if !silent {
+                    state.wallet_status = Some(if outcome.fetched_records == 0 {
+                        "No sync records yet — scan Step 1 BTC QR in SSP Key mobile app."
+                            .to_string()
+                    } else {
+                        "SSP keys already up to date.".to_string()
+                    });
+                }
+            }
+            SspAsyncEvent::SyncError { err, silent } => {
+                if !silent {
+                    state.wallet_status = Some(format!("Relay poll error: {err}"));
+                }
+            }
+            SspAsyncEvent::ActionPosted {
+                to_address,
+                amount_zat,
+                fee_zat,
+                offline_qr,
+            } => {
+                state.ssp_pending_tx = Some(SspPendingApproval {
+                    to_address: to_address.clone(),
+                    amount_zat,
+                    fee_zat,
+                    started_at: Instant::now(),
+                    offline_qr,
+                });
+                state.ssp_last_auto_poll = Some(Instant::now());
+                state.wallet_status = Some(format!(
+                    "◐ Phone notified! Tap Approve in SSP Key to send {} FLUX → {}",
+                    crate::format_amount(amount_zat as i128),
+                    shorten(&to_address, 18)
+                ));
+            }
+            SspAsyncEvent::ActionPostFailed(err) => {
+                state.wallet_status = Some(format!("Failed to notify SSP relay: {err}"));
+            }
+            SspAsyncEvent::ActionPolled(outcome) => match outcome {
+                crate::ssp_relay::SspTxActionOutcome::Pending => {
+                    if let Some(pending) = state.ssp_pending_tx.as_ref() {
+                        if pending.started_at.elapsed() >= Duration::from_secs(120) {
+                            state.ssp_pending_tx = None;
+                            state.wallet_status = Some(
+                                "Timed out waiting for SSP Key phone approval (120s).".to_string(),
+                            );
+                        }
+                    }
+                }
+                crate::ssp_relay::SspTxActionOutcome::ApprovedTxid(txid) => {
+                    state.ssp_pending_tx = None;
+                    state.wallet_status =
+                        Some(format!("✓ Approved & broadcast by SSP Key! txid: {txid}"));
+                    state.wallet_force_refresh = true;
+                }
+                crate::ssp_relay::SspTxActionOutcome::ApprovedRawTx(raw_tx) => {
+                    state.ssp_pending_tx = None;
+                    if let (Some(rt), Some(flags)) = (runtime, mempool_flags) {
+                        match crate::rpc::broadcast_ssp_signed_tx(
+                            rt.chainstate.as_ref(),
+                            rt.mempool.as_ref(),
+                            rt.mempool_policy.as_ref(),
+                            rt.mempool_metrics.as_ref(),
+                            rt.fee_estimator.as_ref(),
+                            flags,
+                            chain_params,
+                            &rt.tx_announce,
+                            raw_tx,
+                        ) {
+                            Ok(txid) => {
+                                state.wallet_status = Some(format!(
+                                    "✓ Co-signed & broadcast! txid: {txid}"
+                                ));
+                                state.wallet_force_refresh = true;
+                            }
+                            Err(err) => {
+                                state.wallet_status =
+                                    Some(format!("Co-signed tx broadcast failed: {err}"));
+                            }
+                        }
+                    } else {
+                        state.wallet_status = Some(
+                            "Co-signed tx received, but daemon mempool not ready yet.".to_string(),
+                        );
+                    }
+                }
+                crate::ssp_relay::SspTxActionOutcome::Rejected(reason) => {
+                    state.ssp_pending_tx = None;
+                    state.wallet_status = Some(format!("✗ {reason}"));
+                }
+            },
+            SspAsyncEvent::ActionPollError(err) => {
+                state.wallet_status = Some(format!("SSP approval poll error: {err}"));
+            }
+        }
+    }
+    changed
+}
+
 fn tui_ssp_poll_relay(
     state: &mut TuiState,
-    wallet_ops: Option<&InProcessWalletOps<'_>>,
+    _wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) {
     if state.is_remote {
         state.wallet_status = Some("Remote attach mode: SSP relay poll requires local TUI.".to_string());
@@ -1889,61 +2130,8 @@ fn tui_ssp_poll_relay(
         state.wallet_status = Some(format!("SSP init failed: {err}"));
         return;
     }
-    let Some(mut vault) = state.ssp_vault.clone() else {
-        return;
-    };
-    let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
-    match client.poll_sync(&vault) {
-        Ok(records) => {
-            if records.is_empty() {
-                state.wallet_status = Some(format!(
-                    "No sync records yet on {} — scan QR in SSP Key app first.",
-                    vault.relay_url
-                ));
-                return;
-            }
-            let flux_chain = crate::ssp::ssp_flux_chain_id(state.network);
-            let mut paired_any = false;
-            for rec in &records {
-                if rec.chain.eq_ignore_ascii_case("btc") && !rec.key_xpub.is_empty() {
-                    if vault.pair_btc_key_xpub(&rec.key_xpub).is_ok() {
-                        paired_any = true;
-                    }
-                } else if (rec.chain.eq_ignore_ascii_case(flux_chain)
-                    || rec.chain.eq_ignore_ascii_case("flux"))
-                    && !rec.key_xpub.is_empty()
-                {
-                    if vault.pair_flux_key_xpub(&rec.key_xpub, state.network).is_ok() {
-                        paired_any = true;
-                    }
-                }
-            }
-            if paired_any {
-                let _ = vault.save(&state.data_dir);
-                if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
-                    if let Some(ops) = wallet_ops {
-                        if let Ok(mut guard) = ops.wallet.lock() {
-                            for a in &addrs {
-                                let _ = guard.import_redeem_script(a.redeem_script.clone());
-                            }
-                        }
-                    }
-                }
-                state.ssp_qr_step = if vault.is_paired_flux() { 2 } else { 1 };
-                state.ssp_vault = Some(vault);
-                state.wallet_status = Some(format!(
-                    "Synced {} SSP relay record(s) — 2-of-2 keys updated!",
-                    records.len()
-                ));
-                state.wallet_force_refresh = true;
-            } else {
-                state.wallet_status = Some("Relay returned records without new xpubs.".to_string());
-            }
-        }
-        Err(err) => {
-            state.wallet_status = Some(format!("Relay poll error: {err}"));
-        }
-    }
+    state.wallet_status = Some("Polling SSP relay...".to_string());
+    spawn_ssp_sync_poll(state, false);
 }
 
 fn tui_ssp_toggle_relay(state: &mut TuiState) {
@@ -1982,8 +2170,55 @@ fn tui_ssp_cycle_qr(state: &mut TuiState) {
         .ssp_vault
         .as_ref()
         .is_some_and(|v| v.is_paired_flux());
-    let max_steps = if has_flux { 3 } else { 2 };
+    let has_pending = state.ssp_pending_tx.is_some();
+    let max_steps = if has_pending {
+        4
+    } else if has_flux {
+        3
+    } else {
+        2
+    };
     state.ssp_qr_step = (state.ssp_qr_step + 1) % max_steps;
+}
+
+fn parse_flux_zatoshis(raw: &str) -> Result<i64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("amount cannot be empty".to_string());
+    }
+    let (whole_s, frac_s) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    if frac_s.len() > 8 || frac_s.contains('.') {
+        return Err("amount supports at most 8 decimal places".to_string());
+    }
+    let whole: i64 = if whole_s.is_empty() {
+        0
+    } else {
+        whole_s
+            .parse::<i64>()
+            .map_err(|_| "invalid amount".to_string())?
+    };
+    if whole < 0 {
+        return Err("amount must be positive".to_string());
+    }
+    let mut frac_padded = String::with_capacity(8);
+    frac_padded.push_str(frac_s);
+    while frac_padded.len() < 8 {
+        frac_padded.push('0');
+    }
+    let frac: i64 = frac_padded
+        .parse::<i64>()
+        .map_err(|_| "invalid fractional amount".to_string())?;
+    let total = whole
+        .checked_mul(100_000_000)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| "amount overflow".to_string())?;
+    if total <= 0 {
+        return Err("amount must be greater than zero".to_string());
+    }
+    Ok(total)
 }
 
 fn tui_generate_pubkey_for_pq(
@@ -2308,7 +2543,38 @@ struct WalletAddressRow {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WalletModal {
     Send,
+    SspSend,
     ImportWatch,
+}
+
+#[derive(Clone, Debug)]
+struct SspPendingApproval {
+    to_address: String,
+    amount_zat: i64,
+    fee_zat: i64,
+    started_at: Instant,
+    offline_qr: String,
+}
+
+enum SspAsyncEvent {
+    SyncPolled {
+        updated_vault: crate::ssp::SspVaultState,
+        outcome: crate::ssp_relay::SspSyncPollOutcome,
+        silent: bool,
+    },
+    SyncError {
+        err: String,
+        silent: bool,
+    },
+    ActionPosted {
+        to_address: String,
+        amount_zat: i64,
+        fee_zat: i64,
+        offline_qr: String,
+    },
+    ActionPostFailed(String),
+    ActionPolled(crate::ssp_relay::SspTxActionOutcome),
+    ActionPollError(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2931,8 +3197,14 @@ struct TuiState {
     network: Network,
     wallet_mode: WalletMode,
     ssp_vault: Option<crate::ssp::SspVaultState>,
+    ssp_balance_zat: Option<i64>,
     ssp_selected_addr: usize,
     ssp_qr_step: u8,
+    ssp_pending_tx: Option<SspPendingApproval>,
+    ssp_poll_inflight: bool,
+    ssp_last_auto_poll: Option<Instant>,
+    ssp_tx: crossbeam_channel::Sender<SspAsyncEvent>,
+    ssp_rx: crossbeam_channel::Receiver<SspAsyncEvent>,
     pq_selected: usize,
     setup: Option<SetupWizard>,
     bps_history: RateHistory,
@@ -2954,6 +3226,7 @@ struct TuiState {
 
 impl TuiState {
     fn new() -> Self {
+        let (ssp_tx, ssp_rx) = crossbeam_channel::unbounded();
         Self {
             screen: Screen::Monitor,
             help_return: Screen::Monitor,
@@ -3004,8 +3277,14 @@ impl TuiState {
             network: Network::Mainnet,
             wallet_mode: WalletMode::Standard,
             ssp_vault: None,
+            ssp_balance_zat: None,
             ssp_selected_addr: 0,
             ssp_qr_step: 0,
+            ssp_pending_tx: None,
+            ssp_poll_inflight: false,
+            ssp_last_auto_poll: None,
+            ssp_tx,
+            ssp_rx,
             pq_selected: 0,
             setup: None,
             bps_history: RateHistory::new(HISTORY_SAMPLES),
@@ -3051,6 +3330,14 @@ impl TuiState {
                 .get(self.wallet_selected_address)
                 .map(|row| ("Receive Address".to_string(), row.address.clone())),
             WalletMode::SspMultisig => {
+                if self.ssp_qr_step == 3 {
+                    if let Some(pending) = self.ssp_pending_tx.as_ref() {
+                        return Some((
+                            "Offline Sign QR (Scan in SSP Key)".to_string(),
+                            pending.offline_qr.clone(),
+                        ));
+                    }
+                }
                 let vault = self.ssp_vault.as_ref()?;
                 match self.ssp_qr_step {
                     0 => Some((
@@ -3512,6 +3799,38 @@ pub fn run_tui(
         if state.clear_expired_quit_confirm() || state.finish_splash_if_elapsed() {
             needs_redraw = true;
         }
+        if drain_ssp_async_events(
+            &mut state,
+            runtime.as_ref(),
+            mempool_flags.as_ref(),
+            chain_params.as_ref(),
+        ) {
+            needs_redraw = true;
+        }
+        // Background SSP polling: never blocks the TUI event loop.
+        if !state.is_remote && !state.ssp_poll_inflight {
+            let poll_due = |interval: Duration| {
+                state
+                    .ssp_last_auto_poll
+                    .map(|t| t.elapsed() >= interval)
+                    .unwrap_or(true)
+            };
+            if state.ssp_pending_tx.is_some() {
+                if poll_due(Duration::from_secs(2)) {
+                    spawn_ssp_action_poll(&mut state);
+                    needs_redraw = true;
+                }
+            } else if matches!(state.screen, Screen::Wallet)
+                && matches!(state.wallet_mode, WalletMode::SspMultisig)
+                && state
+                    .ssp_vault
+                    .as_ref()
+                    .is_some_and(|v| !v.is_paired_flux())
+                && poll_due(Duration::from_secs(3))
+            {
+                spawn_ssp_sync_poll(&mut state, true);
+            }
+        }
 
         let now = Instant::now();
         if state.splash_active() && now >= next_splash_frame {
@@ -3612,6 +3931,19 @@ pub fn run_tui(
                             state.wallet_recent_txs = details.recent_txs;
                             state.wallet_pending_ops = details.pending_ops;
                             state.wallet_detail_error = None;
+                            state.ssp_balance_zat = state.ssp_vault.as_ref().and_then(|v| {
+                                if v.is_paired_flux() {
+                                    crate::rpc::ssp_spendable_balance(
+                                        runtime.chainstate.as_ref(),
+                                        runtime.mempool.as_ref(),
+                                        v,
+                                        state.network,
+                                    )
+                                    .ok()
+                                } else {
+                                    None
+                                }
+                            });
                         }
                         Err(err) => {
                             state.wallet_transparent = None;
@@ -4917,6 +5249,99 @@ fn handle_key(
                 }
                 _ => return Ok(false),
             },
+            WalletModal::SspSend => match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => {
+                    state.wallet_modal = None;
+                    return Ok(false);
+                }
+                (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                    return ctrl_c_exit(state, shutdown_tx);
+                }
+                (KeyCode::Tab, _)
+                | (KeyCode::BackTab, _)
+                | (KeyCode::Up, _)
+                | (KeyCode::Down, _) => {
+                    state.wallet_send_form.focus = match state.wallet_send_form.focus {
+                        WalletSendField::To => WalletSendField::Amount,
+                        WalletSendField::Amount => WalletSendField::To,
+                    };
+                    return Ok(false);
+                }
+                (KeyCode::Backspace, _) => {
+                    let field = match state.wallet_send_form.focus {
+                        WalletSendField::To => &mut state.wallet_send_form.to,
+                        WalletSendField::Amount => &mut state.wallet_send_form.amount,
+                    };
+                    field.pop();
+                    return Ok(false);
+                }
+                (KeyCode::Enter, _) => {
+                    let Some(ops) = wallet_ops else {
+                        state.wallet_status = Some(wallet_send_unavailable(state.is_remote));
+                        return Ok(false);
+                    };
+                    let Some(vault) = state.ssp_vault.clone() else {
+                        state.wallet_status = Some("SSP vault not initialized.".to_string());
+                        return Ok(false);
+                    };
+                    let to = state.wallet_send_form.to.trim().to_string();
+                    let amt_raw = state.wallet_send_form.amount.trim().to_string();
+                    if to.is_empty() || amt_raw.is_empty() {
+                        state.wallet_status = Some("Missing destination address or amount.".to_string());
+                        return Ok(false);
+                    }
+                    let amount_zat = match parse_flux_zatoshis(&amt_raw) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            state.wallet_status = Some(format!("Invalid amount: {err}"));
+                            return Ok(false);
+                        }
+                    };
+                    match crate::rpc::prepare_ssp_auto_send(
+                        ops.chainstate,
+                        ops.mempool,
+                        &vault,
+                        &to,
+                        amount_zat,
+                        10_000,
+                        Some(state.ssp_selected_addr as u32),
+                        ops.chain_params,
+                    ) {
+                        Ok(prepared) => {
+                            state.wallet_modal = None;
+                            state.wallet_send_form = WalletSendForm::default();
+                            spawn_ssp_send_post(state, prepared);
+                        }
+                        Err(err) => {
+                            state.wallet_status = Some(format!("SSP send failed: {err}"));
+                        }
+                    }
+                    return Ok(false);
+                }
+                (KeyCode::Char(ch), _) => {
+                    let field = match state.wallet_send_form.focus {
+                        WalletSendField::To => &mut state.wallet_send_form.to,
+                        WalletSendField::Amount => &mut state.wallet_send_form.amount,
+                    };
+                    if field.len() >= 128 {
+                        return Ok(false);
+                    }
+                    match state.wallet_send_form.focus {
+                        WalletSendField::To => {
+                            if ch.is_ascii_alphanumeric() {
+                                field.push(ch);
+                            }
+                        }
+                        WalletSendField::Amount => {
+                            if ch.is_ascii_digit() || (ch == '.' && !field.contains('.')) {
+                                field.push(ch);
+                            }
+                        }
+                    }
+                    return Ok(false);
+                }
+                _ => return Ok(false),
+            },
             WalletModal::ImportWatch => match (key.code, key.modifiers) {
                 (KeyCode::Esc, _) => {
                     state.wallet_modal = None;
@@ -5211,7 +5636,9 @@ fn handle_key(
         }
         (KeyCode::Char('x'), _) => {
             if matches!(state.screen, Screen::Wallet) {
-                if state.is_remote {
+                if matches!(state.wallet_mode, WalletMode::SspMultisig) {
+                    tui_ssp_open_send_modal(state);
+                } else if state.is_remote {
                     state.wallet_status =
                         Some("Remote attach mode: wallet send unavailable.".to_string());
                 } else {
@@ -8922,6 +9349,8 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
 
     if state.wallet_modal == Some(WalletModal::Send) {
         draw_wallet_send_modal(frame, state);
+    } else if state.wallet_modal == Some(WalletModal::SspSend) {
+        draw_wallet_ssp_send_modal(frame, state);
     } else if state.wallet_modal == Some(WalletModal::ImportWatch) {
         draw_wallet_import_watch_modal(frame, state);
     }
@@ -9008,9 +9437,10 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
 
     let (badge, badge_color) = match vault_opt.as_ref() {
         None => ("○ NOT INITIALIZED", THEME.muted),
-        Some(v) if v.is_paired_flux() => ("● PAIRED · 2-of-2 FLUX READY", THEME.success),
-        Some(v) if v.is_paired_identity() => ("◐ BTC PAIRED · AWAITING FLUX", THEME.warning),
-        Some(_) => ("◐ AWAITING PHONE QR SCAN", THEME.warning),
+        Some(_) if state.ssp_pending_tx.is_some() => ("◐ AWAITING PHONE APPROVAL", THEME.warning),
+        Some(v) if v.is_paired_flux() => ("● PAIRED · 2-of-2 READY", THEME.success),
+        Some(v) if v.is_paired_identity() => ("◐ BTC PAIRED · ONE-TAP FLUX", THEME.warning),
+        Some(_) => ("◐ AUTO-POLLING PHONE SCAN", THEME.warning),
     };
 
     let summary_block = panel_block_accent("SSP 2-of-2 Mobile Multisig (RunOnFlux/ssp-wallet)", THEME.accent);
@@ -9022,11 +9452,11 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
         let relay_tag = if is_public_relay {
             "Public"
         } else if built_in_relay.is_some() {
-            "Built-in Self-Hosted"
+            "Built-in"
         } else {
-            "Custom Relay"
+            "Custom"
         };
-        lines.push(Line::from(vec![
+        let mut row1 = vec![
             Span::styled("Status  ", style_muted()),
             Span::styled(
                 badge,
@@ -9035,43 +9465,77 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
                     .bg(THEME.panel)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("   Relay: ", style_muted()),
-            Span::styled(
-                format!("{active_relay} ({relay_tag})"),
-                Style::default().fg(THEME.accent).bg(THEME.panel),
-            ),
-        ]));
+        ];
+        if let Some(bal) = state.ssp_balance_zat {
+            row1.push(Span::styled("  Bal: ", style_muted()));
+            row1.push(Span::styled(
+                format!("{} FLUX", crate::format_amount(bal as i128)),
+                Style::default()
+                    .fg(THEME.success)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        row1.push(Span::styled("  Relay: ", style_muted()));
+        row1.push(Span::styled(
+            format!("{active_relay} ({relay_tag})"),
+            Style::default().fg(THEME.accent).bg(THEME.panel),
+        ));
+        lines.push(Line::from(row1));
 
         // Row 2: Clickable action pill strip
         let mut btn_spans: Vec<Span<'static>> = Vec::new();
         let mut cx = summary_inner.x;
         let max_x = summary_inner.x.saturating_add(summary_inner.width);
         let btn_y = summary_inner.y.saturating_add(1);
-        let primary_label = match vault_opt.as_ref() {
-            None => "+ Init SSP (n)",
-            Some(v) if v.is_paired_flux() => "+ 2-of-2 Addr (n)",
-            Some(_) => "Show Pairing QR (n)",
-        };
-        push_pill_button(
-            &mut btn_spans,
-            state,
-            &mut cx,
-            btn_y,
-            max_x,
-            primary_label,
-            UiButtonAction::SspInitOrNewAddr,
-            PillTone::Accent,
-        );
-        push_pill_button(
-            &mut btn_spans,
-            state,
-            &mut cx,
-            btn_y,
-            max_x,
-            "Poll Relay (N)",
-            UiButtonAction::SspPollRelay,
-            PillTone::Active,
-        );
+        let is_paired = vault_opt.as_ref().is_some_and(|v| v.is_paired_flux());
+        if is_paired {
+            push_pill_button(
+                &mut btn_spans,
+                state,
+                &mut cx,
+                btn_y,
+                max_x,
+                "Send SSP (x)",
+                UiButtonAction::SspOpenSend,
+                PillTone::Accent,
+            );
+            push_pill_button(
+                &mut btn_spans,
+                state,
+                &mut cx,
+                btn_y,
+                max_x,
+                "+ Addr (n)",
+                UiButtonAction::SspInitOrNewAddr,
+                PillTone::Active,
+            );
+        } else {
+            let primary_label = match vault_opt.as_ref() {
+                None => "+ Init SSP (n)",
+                Some(_) => "Pairing QR (n)",
+            };
+            push_pill_button(
+                &mut btn_spans,
+                state,
+                &mut cx,
+                btn_y,
+                max_x,
+                primary_label,
+                UiButtonAction::SspInitOrNewAddr,
+                PillTone::Accent,
+            );
+            push_pill_button(
+                &mut btn_spans,
+                state,
+                &mut cx,
+                btn_y,
+                max_x,
+                "Sync Now (N)",
+                UiButtonAction::SspPollRelay,
+                PillTone::Active,
+            );
+        }
         push_pill_button(
             &mut btn_spans,
             state,
@@ -9089,7 +9553,8 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
         let qr_btn = match state.ssp_qr_step {
             0 => "QR: 1·BTC (k)",
             1 => "QR: 2·Flux (k)",
-            _ => "QR: Receive (k)",
+            3 => "QR: Offline (k)",
+            _ => "QR: Recv (k)",
         };
         push_pill_button(
             &mut btn_spans,
@@ -9113,7 +9578,18 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
         );
         lines.push(Line::from(btn_spans));
 
-        if let Some(status) = state.wallet_status.as_ref() {
+        if let Some(pending) = state.ssp_pending_tx.as_ref() {
+            let secs = pending.started_at.elapsed().as_secs();
+            lines.push(Line::from(vec![
+                Span::styled("Phone   ", style_warn()),
+                Span::raw(format!(
+                    "Tap Approve in SSP Key: {} FLUX (fee {}) → {} ({secs}s · k offline QR)",
+                    crate::format_amount(pending.amount_zat as i128),
+                    crate::format_amount(pending.fee_zat as i128),
+                    shorten(&pending.to_address, 14)
+                )),
+            ]));
+        } else if let Some(status) = state.wallet_status.as_ref() {
             lines.push(Line::from(vec![
                 Span::styled("Notice  ", style_warn()),
                 Span::raw(status.clone()),
@@ -9121,9 +9597,11 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
         } else {
             lines.push(Line::from(vec![
                 Span::styled("Guide   ", style_muted()),
-                Span::raw(
-                    "Open SSP Key app on phone → scan Step 1 BTC QR → scan Step 2 Flux QR → Poll Relay (N).",
-                ),
+                Span::raw(if is_paired {
+                    "Press x to send with phone push notification · n for fresh 2-of-2 receive address."
+                } else {
+                    "Scan Step 1 BTC QR in SSP Key — Flux syncs automatically via one-tap push notification!"
+                }),
             ]));
         }
 
@@ -10263,6 +10741,88 @@ fn draw_wallet_send_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
     frame.render_widget(widget, area);
 }
 
+fn draw_wallet_ssp_send_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
+    let area = centered_rect(80, 52, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    let bal_str = state
+        .ssp_balance_zat
+        .map(|b| format!("{} FLUX", crate::format_amount(b as i128)))
+        .unwrap_or_else(|| "0.00000000 FLUX".to_string());
+    let relay = state
+        .ssp_vault
+        .as_ref()
+        .map(|v| v.relay_url.as_str())
+        .unwrap_or(crate::ssp::DEFAULT_SSP_RELAY_URL);
+
+    lines.push(Line::from(vec![
+        Span::styled("SSP 2-of-2 Balance: ", style_muted()),
+        Span::styled(
+            bal_str,
+            Style::default()
+                .fg(THEME.success)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("   Relay: {relay}"), style_muted()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Keys: ", style_muted()),
+        Span::styled("Tab/↑/↓", style_key()),
+        Span::raw(" switch field  "),
+        Span::styled("Enter", style_key()),
+        Span::raw(" notify phone & send  "),
+        Span::styled("Esc", style_key()),
+        Span::raw(" cancel"),
+    ]));
+    lines.push(Line::raw(""));
+
+    let to_focused = state.wallet_send_form.focus == WalletSendField::To;
+    let amount_focused = state.wallet_send_form.focus == WalletSendField::Amount;
+    let to = input_with_cursor(&state.wallet_send_form.to, to_focused);
+    let amount = input_with_cursor(&state.wallet_send_form.amount, amount_focused);
+    let field_style = |focused: bool| {
+        if focused {
+            Style::default()
+                .fg(THEME.accent)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            style_panel()
+        }
+    };
+
+    lines.push(Line::from(vec![
+        Span::styled("To:      ", style_muted()),
+        Span::styled(to, field_style(to_focused)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Amount:  ", style_muted()),
+        Span::styled(amount, field_style(amount_focused)),
+        Span::raw(" FLUX   (fee: 0.0001 FLUX)"),
+    ]));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "Submitting signs half #1 locally and pushes a 2FA approval request to your SSP Key phone.",
+        style_muted(),
+    ));
+
+    if let Some(status) = state.wallet_status.as_ref() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("Status: ", style_warn()),
+            Span::raw(status),
+        ]));
+    }
+
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(panel_block_accent("Send via SSP 2-of-2 (Phone Approval)", THEME.accent))
+        .style(style_panel());
+    frame.render_widget(widget, area);
+}
+
 fn draw_wallet_import_watch_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
     let area = centered_rect(80, 55, frame.area());
     frame.render_widget(Clear, area);
@@ -10969,5 +11529,135 @@ mod tests {
         assert_eq!(state.screen, Screen::Peers);
         state.cycle_screen_reverse();
         assert_eq!(state.screen, Screen::Fluxnode);
+    }
+
+    #[test]
+    fn tui_ssp_auto_pairing_one_tap_sync_and_phone_approval_drain() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-tui-ssp-auto-{}-{}",
+            std::process::id(),
+            unix_seconds()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (relay_stop_tx, relay_stop_rx) = watch::channel(false);
+        let bound = rt
+            .block_on(crate::ssp_relay::spawn_ssp_relay_server(
+                "127.0.0.1:0".parse().unwrap(),
+                relay_stop_rx,
+            ))
+            .expect("spawn built-in ssp relay");
+        let base_url = format!("http://{bound}");
+
+        let mut state = TuiState::new();
+        state.data_dir = dir.clone();
+        state.network = Network::Mainnet;
+        state.screen = Screen::Wallet;
+        state.wallet_mode = WalletMode::SspMultisig;
+        let wallet_vault = crate::ssp::SspVaultState::from_seed(&[0x11; 32], Some(&base_url)).unwrap();
+        wallet_vault.save(&dir).unwrap();
+        state.ssp_vault = Some(wallet_vault.clone());
+
+        let phone = crate::ssp::SspVaultState::from_seed(&[0x22; 32], Some(&base_url)).unwrap();
+        let mut tmp_pair = wallet_vault.clone();
+        let wk_id = tmp_pair.pair_btc_key_xpub(&phone.wallet_btc_xpub).unwrap();
+        let ws_hex = tmp_pair.wk_witness_script_hex.clone();
+        let (p_sk, p_pk) = phone.identity_signing_key().unwrap();
+        let client = crate::ssp_relay::SspRelayClient::new(&base_url);
+
+        // 1. Phone scans Step 1 BTC QR and posts BTC sync record.
+        let btc_sync = crate::ssp_relay::SspSyncRecord {
+            chain: "btc".to_string(),
+            wallet_identity: wallet_vault.wallet_identity.clone(),
+            key_xpub: phone.wallet_btc_xpub.clone(),
+            wk_identity: wk_id.clone(),
+            generated_address: None,
+            wallet_xpub: Some(wallet_vault.wallet_btc_xpub.clone()),
+            redeem_script: None,
+            witness_script: ws_hex.clone(),
+            key_xpub_signature: None,
+        };
+        client
+            .post_sync(&btc_sync, &p_sk, &p_pk, ws_hex.as_deref())
+            .expect("phone posts btc sync");
+
+        // 2. Background TUI auto-poll picks up BTC sync and auto-sends one-tap Flux chainsyncrequest.
+        let params = fluxd_consensus::params::chain_params(Network::Mainnet);
+        spawn_ssp_sync_poll(&mut state, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.ssp_poll_inflight && Instant::now() < deadline {
+            let _ = drain_ssp_async_events(&mut state, None, None, &params);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(state.ssp_vault.as_ref().unwrap().is_paired_identity());
+        assert_eq!(state.ssp_qr_step, 1);
+
+        // 3. Phone approves one-tap Flux sync and posts Flux xpub -> background poll completes pairing.
+        let flux_sync = crate::ssp_relay::SspSyncRecord {
+            chain: "flux".to_string(),
+            wallet_identity: wallet_vault.wallet_identity.clone(),
+            key_xpub: phone.wallet_flux_xpub.clone(),
+            wk_identity: wk_id.clone(),
+            generated_address: None,
+            wallet_xpub: Some(wallet_vault.wallet_flux_xpub.clone()),
+            redeem_script: None,
+            witness_script: ws_hex.clone(),
+            key_xpub_signature: None,
+        };
+        client
+            .post_sync(&flux_sync, &p_sk, &p_pk, ws_hex.as_deref())
+            .expect("phone posts flux sync");
+
+        spawn_ssp_sync_poll(&mut state, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.ssp_poll_inflight && Instant::now() < deadline {
+            let _ = drain_ssp_async_events(&mut state, None, None, &params);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(state.ssp_vault.as_ref().unwrap().is_paired_flux());
+        assert_eq!(state.ssp_qr_step, 2);
+
+        // 4. Simulate pending send waiting on phone, phone posts `action: "txid"`, TUI drains & confirms!
+        state.ssp_pending_tx = Some(SspPendingApproval {
+            to_address: "t1ReceiverExample".to_string(),
+            amount_zat: 100_000_000,
+            fee_zat: 10_000,
+            started_at: Instant::now(),
+            offline_qr: "flux:0-0:deadbeef".to_string(),
+        });
+        let approved_txid = "b".repeat(64);
+        let approved = crate::ssp_relay::SspActionRecord {
+            chain: "flux".to_string(),
+            path: "0-0".to_string(),
+            wk_identity: wk_id,
+            action: "txid".to_string(),
+            payload: approved_txid.clone(),
+            utxos: None,
+        };
+        client
+            .post_action(state.ssp_vault.as_ref().unwrap(), &approved)
+            .expect("phone posts txid");
+
+        spawn_ssp_action_poll(&mut state);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.ssp_poll_inflight && Instant::now() < deadline {
+            let _ = drain_ssp_async_events(&mut state, None, None, &params);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(state.ssp_pending_tx.is_none());
+        assert!(state
+            .wallet_status
+            .as_deref()
+            .unwrap_or("")
+            .contains(&approved_txid));
+
+        assert_eq!(parse_flux_zatoshis("1.25").unwrap(), 125_000_000);
+        assert_eq!(parse_flux_zatoshis("0.0001").unwrap(), 10_000);
+        assert!(parse_flux_zatoshis("0").is_err());
+
+        let _ = relay_stop_tx.send(true);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
