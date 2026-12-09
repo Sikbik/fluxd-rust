@@ -1266,6 +1266,19 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         chainstate_options,
     ));
 
+    if !reindex_from_flatfiles && !config.db_info {
+        let recovered = chainstate
+            .recover_flatfiles_on_startup()
+            .map_err(|err| format!("flatfile startup verification failed: {err}"))?;
+        if recovered.block_files_recovered > 0 || recovered.undo_files_recovered > 0 {
+            log_warn!(
+                "Startup flatfile recovery truncated/removed uncommitted tail data (block_files={}, undo_files={})",
+                recovered.block_files_recovered,
+                recovered.undo_files_recovered
+            );
+        }
+    }
+
     if config.db_info {
         let info = db_info::collect_db_info(
             chainstate.as_ref(),
@@ -2187,6 +2200,13 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
 
     if *shutdown_rx.borrow() {
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    {
+        let _guard = write_lock.lock();
+        if let Err(err) = chainstate.sync() {
+            log_warn!("failed to sync chainstate on shutdown: {err}");
+        }
     }
 
     Ok(())

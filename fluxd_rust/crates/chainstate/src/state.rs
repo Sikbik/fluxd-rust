@@ -734,6 +734,12 @@ impl Default for ChainStateOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FlatFileRecoveryStats {
+    pub block_files_recovered: usize,
+    pub undo_files_recovered: usize,
+}
+
 pub struct ChainState<S> {
     store: Arc<S>,
     utxos: UtxoSet<Arc<S>>,
@@ -4058,6 +4064,87 @@ impl<S: KeyValueStore> ChainState<S> {
         }
     }
 
+    fn meta_u64_le(&self, key: &[u8]) -> Result<Option<u64>, ChainStateError> {
+        match self.store.get(Column::Meta, key)? {
+            Some(bytes) => Ok(bytes.as_slice().try_into().ok().map(u64::from_le_bytes)),
+            None => Ok(None),
+        }
+    }
+
+    /// Persists active block and undo flatfiles and syncs the underlying KV store journal.
+    pub fn sync(&self) -> Result<(), ChainStateError> {
+        self.blocks.sync()?;
+        self.undo.sync()?;
+        self.store.sync()?;
+        Ok(())
+    }
+
+    /// Reconciles on-disk block and undo flatfiles with committed DB metadata on startup.
+    ///
+    /// Truncates uncommitted trailing bytes left by an abrupt crash between flatfile append
+    /// and DB commit, and verifies that the active chain tip's block and undo locations fit
+    /// within the actual files on disk.
+    pub fn recover_flatfiles_on_startup(&self) -> Result<FlatFileRecoveryStats, ChainStateError> {
+        let mut stats = FlatFileRecoveryStats::default();
+
+        if let (Some(last_file), Some(last_len)) = (
+            self.meta_u32_le(META_BLOCK_FILES_LAST_FILE_KEY)?,
+            self.meta_u64_le(META_BLOCK_FILES_LAST_LEN_KEY)?,
+        ) {
+            stats.block_files_recovered = match self.blocks.truncate_after(last_file, last_len) {
+                Ok(n) => n,
+                Err(FlatFileError::LengthMismatch) => {
+                    return Err(ChainStateError::CorruptIndex(
+                        "block flatfile shorter than committed metadata",
+                    ));
+                }
+                Err(err) => return Err(ChainStateError::FlatFile(err)),
+            };
+        }
+
+        if let (Some(last_file), Some(last_len)) = (
+            self.meta_u32_le(META_UNDO_FILES_LAST_FILE_KEY)?,
+            self.meta_u64_le(META_UNDO_FILES_LAST_LEN_KEY)?,
+        ) {
+            stats.undo_files_recovered = match self.undo.truncate_after(last_file, last_len) {
+                Ok(n) => n,
+                Err(FlatFileError::LengthMismatch) => {
+                    return Err(ChainStateError::CorruptIndex(
+                        "undo flatfile shorter than committed metadata",
+                    ));
+                }
+                Err(err) => return Err(ChainStateError::FlatFile(err)),
+            };
+        }
+
+        if let Some(tip) = self.best_block()? {
+            let entry = self
+                .block_index_entry(&tip.hash)?
+                .ok_or(ChainStateError::CorruptIndex(
+                    "missing block index entry for best tip",
+                ))?;
+            if (entry.status & STATUS_HAVE_DATA) != 0 && !self.blocks.location_fits(entry.block)? {
+                return Err(ChainStateError::CorruptIndex(
+                    "best tip block flatfile location out of bounds",
+                ));
+            }
+            if let Some(undo_loc) = entry.undo {
+                if (entry.status & STATUS_HAVE_UNDO) != 0 && !self.undo.location_fits(undo_loc)? {
+                    return Err(ChainStateError::CorruptIndex(
+                        "best tip undo flatfile location out of bounds",
+                    ));
+                }
+            }
+        }
+
+        if let Ok(mut meta_cache) = self.file_meta.lock() {
+            meta_cache.blocks = None;
+            meta_cache.undo = None;
+        }
+
+        Ok(stats)
+    }
+
     fn prune_flatfiles(&self) -> Result<(), ChainStateError> {
         let Some(tip) = self.best_block()? else {
             return Ok(());
@@ -4273,37 +4360,32 @@ impl<S: KeyValueStore> ChainState<S> {
             .blocks
             .checked_add(1)
             .ok_or(ChainStateError::ValueOutOfRange)?;
-        info.size = file_len;
+        info.size = info.size.max(file_len);
 
-        match kind {
-            FlatFileKind::Blocks => {
-                let info_key = block_file_info_key(file_id);
-                batch.put(Column::Meta, info_key, info.encode());
-                batch.put(
-                    Column::Meta,
-                    META_BLOCK_FILES_LAST_FILE_KEY,
-                    file_id.to_le_bytes().to_vec(),
-                );
-                batch.put(
-                    Column::Meta,
-                    META_BLOCK_FILES_LAST_LEN_KEY,
-                    file_len.to_le_bytes().to_vec(),
-                );
-            }
-            FlatFileKind::Undo => {
-                let info_key = undo_file_info_key(file_id);
-                batch.put(Column::Meta, info_key, info.encode());
-                batch.put(
-                    Column::Meta,
-                    META_UNDO_FILES_LAST_FILE_KEY,
-                    file_id.to_le_bytes().to_vec(),
-                );
-                batch.put(
-                    Column::Meta,
-                    META_UNDO_FILES_LAST_LEN_KEY,
-                    file_len.to_le_bytes().to_vec(),
-                );
-            }
+        let (info_key, last_file_key, last_len_key) = match kind {
+            FlatFileKind::Blocks => (
+                block_file_info_key(file_id).to_vec(),
+                META_BLOCK_FILES_LAST_FILE_KEY,
+                META_BLOCK_FILES_LAST_LEN_KEY,
+            ),
+            FlatFileKind::Undo => (
+                undo_file_info_key(file_id).to_vec(),
+                META_UNDO_FILES_LAST_FILE_KEY,
+                META_UNDO_FILES_LAST_LEN_KEY,
+            ),
+        };
+        batch.put(Column::Meta, info_key, info.encode());
+
+        let prev_high = match (
+            self.meta_u32_le(last_file_key)?,
+            self.meta_u64_le(last_len_key)?,
+        ) {
+            (Some(prev_file), Some(prev_len)) => Some((prev_file, prev_len)),
+            _ => None,
+        };
+        if prev_high.is_none_or(|prev| (file_id, file_len) >= prev) {
+            batch.put(Column::Meta, last_file_key, file_id.to_le_bytes().to_vec());
+            batch.put(Column::Meta, last_len_key, file_len.to_le_bytes().to_vec());
         }
 
         Ok(())
@@ -9230,5 +9312,119 @@ mod tests {
             .expect("payee restored")
             .expect("must be next payee");
         assert_eq!(payee, collateral);
+    }
+
+    #[test]
+    fn recover_flatfiles_truncates_uncommitted_tail_and_rejects_truncated_tip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        let flags = ValidationFlags::default();
+
+        let coinbase = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let genesis_hash = header.hash();
+        params.consensus.hash_genesis_block = genesis_hash;
+        let genesis = Block {
+            header: header.clone(),
+            transactions: vec![coinbase],
+        };
+        let mut hbatch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header),
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate
+            .commit_batch(hbatch)
+            .expect("commit genesis header");
+        let batch = chainstate
+            .connect_block(&genesis, 0, &params, &flags, true, None, None, None, None)
+            .expect("connect genesis");
+        chainstate.commit_batch(batch).expect("commit genesis");
+
+        let committed_block_len = chainstate
+            .meta_u64_le(META_BLOCK_FILES_LAST_LEN_KEY)
+            .expect("meta")
+            .expect("committed block len");
+        let committed_undo_len = chainstate
+            .meta_u64_le(META_UNDO_FILES_LAST_LEN_KEY)
+            .expect("meta")
+            .expect("committed undo len");
+
+        // Simulate uncommitted flatfile appends written just before a crash.
+        let _ = chainstate
+            .blocks
+            .append(b"uncommitted_block_tail")
+            .expect("append block tail");
+        let _ = chainstate
+            .undo
+            .append(b"uncommitted_undo_tail")
+            .expect("append undo tail");
+        assert!(
+            chainstate.blocks.file_len(0).expect("len").unwrap() > committed_block_len
+        );
+        assert!(
+            chainstate.undo.file_len(0).expect("len").unwrap() > committed_undo_len
+        );
+
+        let stats = chainstate
+            .recover_flatfiles_on_startup()
+            .expect("recover tails");
+        assert_eq!(stats.block_files_recovered, 1);
+        assert_eq!(stats.undo_files_recovered, 1);
+        assert_eq!(
+            chainstate.blocks.file_len(0).expect("len"),
+            Some(committed_block_len)
+        );
+        assert_eq!(
+            chainstate.undo.file_len(0).expect("len"),
+            Some(committed_undo_len)
+        );
+        let tip_loc = chainstate
+            .block_location(&genesis_hash)
+            .expect("loc")
+            .expect("genesis loc");
+        assert!(chainstate.read_block(tip_loc).is_ok());
+
+        // Now corrupt the block file by truncating below committed tip length: startup must fail.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("data00000.dat"))
+            .expect("open data00000");
+        file.set_len(committed_block_len - 5).expect("truncate");
+        file.sync_data().expect("sync");
+        assert!(matches!(
+            chainstate.recover_flatfiles_on_startup(),
+            Err(ChainStateError::CorruptIndex(_))
+        ));
     }
 }

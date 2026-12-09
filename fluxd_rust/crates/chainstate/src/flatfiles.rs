@@ -48,6 +48,53 @@ mod tests {
         let loc = store.append(b"hello").expect("append");
         assert_eq!(loc.file_id, 2);
         assert_eq!(loc.offset, 20);
+        assert_eq!(store.read(loc).expect("read"), b"hello");
+    }
+
+    #[test]
+    fn truncate_after_removes_uncommitted_tail_and_rollover_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FlatFileStore::new(dir.path(), 32).expect("flatfiles");
+        let loc0 = store.append(b"0123456789").expect("append 0");
+        assert_eq!(loc0.file_id, 0);
+        let committed_len = loc0.offset + 4 + u64::from(loc0.len);
+
+        // Simulate uncommitted appends that spill into file 1 before a crash.
+        let loc1 = store.append(b"uncommitted_a").expect("append 1");
+        assert_eq!(loc1.file_id, 0);
+        let loc2 = store.append(b"uncommitted_rollover").expect("append 2");
+        assert_eq!(loc2.file_id, 1);
+
+        let cleaned = store
+            .truncate_after(0, committed_len)
+            .expect("truncate_after");
+        assert_eq!(cleaned, 2);
+        assert_eq!(store.file_len(0).expect("len 0"), Some(committed_len));
+        assert_eq!(store.file_len(1).expect("len 1"), None);
+        assert!(store.location_fits(loc0).expect("fits 0"));
+        assert!(!store.location_fits(loc1).expect("does not fit 1"));
+
+        // Subsequent append must resume cleanly at committed_len.
+        let loc_next = store.append(b"next").expect("append next");
+        assert_eq!(loc_next.file_id, 0);
+        assert_eq!(loc_next.offset, committed_len);
+        assert_eq!(store.read(loc_next).expect("read next"), b"next");
+    }
+
+    #[test]
+    fn truncate_after_detects_missing_or_short_committed_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FlatFileStore::new(dir.path(), 1_000_000).expect("flatfiles");
+        let loc0 = store.append(b"hello").expect("append");
+        let committed_len = loc0.offset + 4 + u64::from(loc0.len);
+        assert!(matches!(
+            store.truncate_after(0, committed_len + 10),
+            Err(FlatFileError::LengthMismatch)
+        ));
+        assert!(matches!(
+            store.truncate_after(2, 10),
+            Err(FlatFileError::LengthMismatch)
+        ));
     }
 }
 
@@ -80,6 +127,7 @@ pub struct FlatFileStore {
     dir: PathBuf,
     prefix: String,
     max_file_size: u64,
+    sync_on_append: bool,
     state: Mutex<FlatFileState>,
 }
 
@@ -87,6 +135,7 @@ pub struct FlatFileStore {
 struct FlatFileState {
     current_file: u32,
     current_len: u64,
+    active_file: Option<(u32, File)>,
 }
 
 impl FlatFileStore {
@@ -99,6 +148,15 @@ impl FlatFileStore {
         prefix: impl Into<String>,
         max_file_size: u64,
     ) -> Result<Self, FlatFileError> {
+        Self::new_with_prefix_and_sync(dir, prefix, max_file_size, true)
+    }
+
+    pub fn new_with_prefix_and_sync(
+        dir: impl Into<PathBuf>,
+        prefix: impl Into<String>,
+        max_file_size: u64,
+        sync_on_append: bool,
+    ) -> Result<Self, FlatFileError> {
         let dir = dir.into();
         let prefix = prefix.into();
         std::fs::create_dir_all(&dir)?;
@@ -107,33 +165,169 @@ impl FlatFileStore {
             dir,
             prefix,
             max_file_size,
+            sync_on_append,
             state: Mutex::new(FlatFileState {
                 current_file,
                 current_len,
+                active_file: None,
             }),
         })
     }
 
     pub fn append(&self, bytes: &[u8]) -> Result<FileLocation, FlatFileError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| FlatFileError::InvalidLocation)?;
+        let needed = 4u64
+            .checked_add(u64::from(len))
+            .ok_or(FlatFileError::InvalidLocation)?;
         let mut state = self.state.lock().expect("flatfile lock");
-        let needed = 4u64 + bytes.len() as u64;
-        if state.current_len + needed > self.max_file_size {
-            state.current_file += 1;
+        if state.current_len > 0 && state.current_len.saturating_add(needed) > self.max_file_size {
+            if let Some((_, file)) = state.active_file.take() {
+                let _ = file.sync_data();
+            }
+            state.current_file = state
+                .current_file
+                .checked_add(1)
+                .ok_or(FlatFileError::InvalidLocation)?;
             state.current_len = 0;
         }
+        let file_id = state.current_file;
         let offset = state.current_len;
-        let path = self.file_path(state.current_file);
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let len = bytes.len() as u32;
-        file.write_all(&len.to_le_bytes())?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        state.current_len += needed;
+        let need_open = match &state.active_file {
+            Some((open_id, _)) => *open_id != file_id,
+            None => true,
+        };
+        if need_open {
+            let path = self.file_path(file_id);
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            state.active_file = Some((file_id, file));
+        }
+
+        let (_, file) = state
+            .active_file
+            .as_mut()
+            .expect("active file initialized");
+        file.seek(SeekFrom::Start(offset))?;
+        let write_result = (|| -> std::io::Result<()> {
+            file.write_all(&len.to_le_bytes())?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            if self.sync_on_append {
+                file.sync_data()?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = file.set_len(offset);
+            let _ = file.sync_data();
+            return Err(FlatFileError::Io(err));
+        }
+        state.current_len = offset + needed;
         Ok(FileLocation {
-            file_id: state.current_file,
+            file_id,
             offset,
             len,
         })
+    }
+
+    pub fn sync(&self) -> Result<(), FlatFileError> {
+        let state = self.state.lock().expect("flatfile lock");
+        if let Some((_, file)) = &state.active_file {
+            file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    pub fn file_len(&self, file_id: u32) -> Result<Option<u64>, FlatFileError> {
+        let path = self.file_path(file_id);
+        match std::fs::metadata(&path) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(FlatFileError::Io(err)),
+        }
+    }
+
+    pub fn location_fits(&self, location: FileLocation) -> Result<bool, FlatFileError> {
+        if location.len == 0 {
+            return Ok(false);
+        }
+        let Some(end) = location
+            .offset
+            .checked_add(4)
+            .and_then(|v| v.checked_add(u64::from(location.len)))
+        else {
+            return Ok(false);
+        };
+        let Some(file_len) = self.file_len(location.file_id)? else {
+            return Ok(false);
+        };
+        Ok(end <= file_len)
+    }
+
+    /// Truncates or removes flatfile bytes written past `(committed_file, committed_len)`.
+    ///
+    /// Returns the number of files truncated or removed. Fails with
+    /// `FlatFileError::LengthMismatch` if `committed_file` is missing (when `committed_len > 0`)
+    /// or shorter than `committed_len`.
+    pub fn truncate_after(
+        &self,
+        committed_file: u32,
+        committed_len: u64,
+    ) -> Result<usize, FlatFileError> {
+        let mut state = self.state.lock().expect("flatfile lock");
+        state.active_file = None;
+
+        let mut cleaned = 0usize;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !name.starts_with(&self.prefix) || !name.ends_with(".dat") {
+                continue;
+            }
+            let id_part = &name[self.prefix.len()..name.len().saturating_sub(4)];
+            let Ok(file_id) = id_part.parse::<u32>() else {
+                continue;
+            };
+            if file_id > committed_file {
+                std::fs::remove_file(entry.path())?;
+                cleaned = cleaned.saturating_add(1);
+            }
+        }
+
+        let committed_path = self.file_path(committed_file);
+        match std::fs::metadata(&committed_path) {
+            Ok(meta) => {
+                let actual_len = meta.len();
+                if actual_len < committed_len {
+                    return Err(FlatFileError::LengthMismatch);
+                }
+                if actual_len > committed_len {
+                    let file = OpenOptions::new().write(true).open(&committed_path)?;
+                    file.set_len(committed_len)?;
+                    file.sync_data()?;
+                    cleaned = cleaned.saturating_add(1);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if committed_len > 0 {
+                    return Err(FlatFileError::LengthMismatch);
+                }
+            }
+            Err(err) => return Err(FlatFileError::Io(err)),
+        }
+
+        state.current_file = committed_file;
+        state.current_len = committed_len;
+        Ok(cleaned)
     }
 
     pub fn read(&self, location: FileLocation) -> Result<Vec<u8>, FlatFileError> {
@@ -159,6 +353,10 @@ impl FlatFileStore {
     }
 
     pub fn remove_file(&self, file_id: u32) -> Result<(), FlatFileError> {
+        let mut state = self.state.lock().expect("flatfile lock");
+        if matches!(state.active_file, Some((open_id, _)) if open_id == file_id) {
+            state.active_file = None;
+        }
         let path = self.file_path(file_id);
         std::fs::remove_file(&path)?;
         Ok(())
