@@ -5425,11 +5425,38 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
     }
 }
 
+fn estimate_sync_eta(header_gap: i64, blocks_per_sec: Option<f64>) -> String {
+    if header_gap <= 1 {
+        return "Synced".to_string();
+    }
+    let Some(bps) = blocks_per_sec else {
+        return "Estimating...".to_string();
+    };
+    if !bps.is_finite() || bps <= 0.05 {
+        return "Estimating...".to_string();
+    }
+    let secs = (header_gap as f64 / bps).round().max(1.0) as u64;
+    if secs < 60 {
+        format!("ETA {secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("ETA {mins}m")
+        } else {
+            format!("ETA {mins}m {rem}s")
+        }
+    } else {
+        let hours = secs as f64 / 3600.0;
+        format!("ETA {hours:.1}h")
+    }
+}
+
 fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(11),
+            Constraint::Length(13),
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Min(0),
@@ -5440,54 +5467,99 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
     if let Some(snapshot) = state.last_snapshot.as_ref() {
         let hps = state
             .headers_per_sec
-            .map(|value| format!("{value:.2}"))
+            .map(|value| format!("{value:.1}"))
             .unwrap_or_else(|| "-".to_string());
         let bps = state
             .blocks_per_sec
-            .map(|value| format!("{value:.2}"))
+            .map(|value| format!("{value:.1}"))
             .unwrap_or_else(|| "-".to_string());
+        let eta = estimate_sync_eta(snapshot.header_gap, state.blocks_per_sec);
+        let rss_str = snapshot
+            .process_rss_bytes
+            .map(|b| format!("{:.0} MiB", b as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "-".to_string());
+        let utxo_total = snapshot
+            .utxo_cache_hits
+            .saturating_add(snapshot.utxo_cache_misses);
+        let cache_str = if utxo_total > 0 {
+            format!(
+                "{:.1}%",
+                (snapshot.utxo_cache_hits as f64 / utxo_total as f64) * 100.0
+            )
+        } else {
+            "-".to_string()
+        };
 
         summary.push(Line::from(vec![
-            Span::styled("Network:", style_muted()),
-            Span::raw(format!(" {}", snapshot.network)),
+            Span::styled("Network: ", style_muted()),
+            Span::styled(snapshot.network.clone(), Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled("  DB: ", style_muted()),
+            Span::raw(snapshot.backend.clone()),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("Backend:", style_muted()),
-            Span::raw(format!(" {}", snapshot.backend)),
+            Span::styled("Uptime:  ", style_muted()),
+            Span::raw(format_hms(snapshot.uptime_secs)),
+        ]));
+        let sync_style = if snapshot.header_gap <= 1 && snapshot.best_header_height > 0 {
+            Style::default().fg(THEME.success).bg(THEME.panel).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(THEME.warning).bg(THEME.panel).add_modifier(Modifier::BOLD)
+        };
+        summary.push(Line::from(vec![
+            Span::styled("Sync:    ", style_muted()),
+            Span::styled(snapshot.sync_state.clone(), sync_style),
+            Span::styled("  ·  ", style_muted()),
+            Span::raw(eta),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("Uptime:", style_muted()),
-            Span::raw(format!(" {}", format_hms(snapshot.uptime_secs))),
-        ]));
-        summary.push(Line::from(vec![
-            Span::styled("Sync:", style_muted()),
-            Span::raw(format!(" {}", snapshot.sync_state)),
-        ]));
-        summary.push(Line::raw(""));
-        summary.push(Line::from(vec![
-            Span::styled("Tip:", style_muted()),
+            Span::styled("Tip:     ", style_muted()),
             Span::raw(format!(
-                " h{} b{}",
-                snapshot.best_header_height, snapshot.best_block_height
+                "b{} / h{}",
+                snapshot.best_block_height, snapshot.best_header_height
             )),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("Gap:", style_muted()),
-            Span::raw(format!(" {}", snapshot.header_gap)),
+            Span::styled("Gap:     ", style_muted()),
+            Span::raw(format!("{} block(s)", snapshot.header_gap.max(0))),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("H/s:", style_muted()),
-            Span::styled(format!(" {hps}"), Style::default().fg(THEME.accent_alt)),
-            Span::raw("  "),
-            Span::styled("B/s:", style_muted()),
-            Span::styled(format!(" {bps}"), Style::default().fg(THEME.accent)),
+            Span::styled("Speed:   ", style_muted()),
+            Span::styled(format!("{bps} b/s"), Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled("  ·  ", style_muted()),
+            Span::styled(format!("{hps} h/s"), Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+        ]));
+        summary.push(Line::from(vec![
+            Span::styled("Memory:  ", style_muted()),
+            Span::raw(rss_str),
+            Span::styled("  Cache: ", style_muted()),
+            Span::styled(cache_str, Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+        ]));
+        let ov_status = if snapshot.ibd_overlay_active {
+            format!(
+                "active ({:.1} MiB)",
+                snapshot.ibd_overlay_dirty_bytes as f64 / (1024.0 * 1024.0)
+            )
+        } else if snapshot.ibd_overlay_flushes > 0 {
+            format!("{} flushes", snapshot.ibd_overlay_flushes)
+        } else {
+            "standby".to_string()
+        };
+        summary.push(Line::from(vec![
+            Span::styled("IBD Buf: ", style_muted()),
+            Span::raw(ov_status),
         ]));
     } else {
-        summary.push(Line::raw("Waiting for stats..."));
+        summary.push(Line::styled(
+            state
+                .startup_status
+                .as_deref()
+                .unwrap_or("Starting node..."),
+            style_warn(),
+        ));
     }
 
     let summary_widget = Paragraph::new(summary)
-        .block(panel_block("Status"))
+        .block(panel_block("Node Status"))
         .style(style_panel());
     frame.render_widget(summary_widget, chunks[0]);
 
@@ -5499,16 +5571,16 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
         } else {
             0.0
         };
-        let indexing = Gauge::default()
-            .block(panel_block("Indexing"))
+        let sync_gauge = Gauge::default()
+            .block(panel_block("Sync Progress"))
             .ratio(ratio)
             .label(Span::styled(
-                format!("{}%", (ratio * 100.0).round() as u64),
-                Style::default().fg(THEME.text),
+                format!("{:.1}%", ratio * 100.0),
+                Style::default().fg(THEME.text).add_modifier(Modifier::BOLD),
             ))
             .style(style_panel())
-            .gauge_style(Style::default().fg(THEME.bg).bg(THEME.accent));
-        frame.render_widget(indexing, chunks[1]);
+            .gauge_style(Style::default().fg(THEME.accent).bg(Color::Rgb(28, 37, 54)));
+        frame.render_widget(sync_gauge, chunks[1]);
 
         let mempool_ratio = if snapshot.mempool_max_bytes > 0 {
             (snapshot.mempool_bytes as f64 / snapshot.mempool_max_bytes as f64).clamp(0.0, 1.0)
@@ -5525,32 +5597,86 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
                 Style::default().fg(THEME.text),
             ))
             .style(style_panel())
-            .gauge_style(Style::default().fg(THEME.bg).bg(THEME.accent_alt));
+            .gauge_style(Style::default().fg(THEME.accent_alt).bg(Color::Rgb(28, 37, 54)));
         frame.render_widget(mempool, chunks[2]);
     }
 
-    let helper = Paragraph::new(vec![
-        Line::from(vec![
-            Span::styled("Commands:", style_muted()),
-            Span::raw(" /help /monitor /stats /peers /logs"),
-        ]),
-        Line::from(vec![
-            Span::styled("Keys:", style_muted()),
-            Span::raw(" Tab cycle · / command"),
-        ]),
-    ])
-    .block(panel_block("Hints"))
-    .style(style_panel())
-    .wrap(Wrap { trim: false });
-    frame.render_widget(helper, chunks[3]);
+    let quick_block = panel_block("Quick Actions");
+    let quick_inner = quick_block.inner(chunks[3]);
+    frame.render_widget(quick_block, chunks[3]);
+    if quick_inner.width > 4 && quick_inner.height > 0 {
+        let mut quick_lines: Vec<Line<'static>> = Vec::new();
+        let max_x = quick_inner.x.saturating_add(quick_inner.width);
+        let rows: &[&[(&str, UiButtonAction)]] = &[
+            &[
+                ("Monitor", UiButtonAction::Screen(Screen::Monitor)),
+                ("Peers", UiButtonAction::Screen(Screen::Peers)),
+                ("DB", UiButtonAction::Screen(Screen::Db)),
+            ],
+            &[
+                ("Mempool", UiButtonAction::Screen(Screen::Mempool)),
+                ("Wallet", UiButtonAction::Screen(Screen::Wallet)),
+                ("Logs", UiButtonAction::Screen(Screen::Logs)),
+            ],
+            &[
+                ("Stats", UiButtonAction::Screen(Screen::Stats)),
+                ("Setup", UiButtonAction::ToggleSetup),
+                ("Help", UiButtonAction::ToggleHelp),
+            ],
+        ];
+        for (row_idx, row_btns) in rows.iter().enumerate() {
+            let row_y = quick_inner.y.saturating_add(row_idx as u16);
+            if row_y >= quick_inner.y.saturating_add(quick_inner.height) {
+                break;
+            }
+            let mut spans = Vec::new();
+            let mut cursor = quick_inner.x;
+            for &(label, action) in *row_btns {
+                let is_active = match action {
+                    UiButtonAction::Screen(s) => state.screen == s,
+                    UiButtonAction::ToggleSetup => state.screen == Screen::Setup,
+                    UiButtonAction::ToggleHelp => state.screen == Screen::Help,
+                    _ => false,
+                };
+                push_pill_button(
+                    &mut spans,
+                    state,
+                    &mut cursor,
+                    row_y,
+                    max_x,
+                    label,
+                    action,
+                    if is_active {
+                        PillTone::Active
+                    } else {
+                        PillTone::Normal
+                    },
+                );
+            }
+            quick_lines.push(Line::from(spans));
+        }
+        if quick_inner.height > 4 {
+            quick_lines.push(Line::raw(""));
+            quick_lines.push(Line::styled(
+                "Click any tab or button · Press / for commands",
+                style_muted(),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(quick_lines).style(style_panel()),
+            quick_inner,
+        );
+    }
 }
 
 fn draw_help(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let lines = vec![
         Line::raw(""),
         Line::raw("Keys:"),
-        Line::raw("  /           Command mode"),
-        Line::raw("  q / Esc     Quit (requests daemon shutdown)"),
+        Line::raw("  /           Command palette"),
+        Line::raw("  q           Quit (asks confirmation before stopping node)"),
+        Line::raw("  Esc         Return to Monitor (or prompt quit on Monitor)"),
+        Line::raw("  Mouse       Click any tab, sidebar button, or toolbar pill; scroll lists"),
         Line::raw("  Tab         Cycle views"),
         Line::raw("  Shift+Tab   Cycle views backwards"),
         Line::raw("  \u{2190}/\u{2192}       Cycle views"),
@@ -5594,10 +5720,12 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         Line::raw("  x           Send to address"),
         Line::raw("  i           Watch address (watch-only)"),
         Line::raw(""),
-        Line::raw("Notes:"),
-        Line::raw("  - Normal mode is in-process (internal stats, no HTTP)."),
-        Line::raw("  - Remote attach mode polls http://HOST:PORT/{stats,peers,nettotals,mempool}."),
-        Line::raw("  - For a clean display, run with --log-level warn (default under --tui)."),
+        Line::raw("Simple CLI commands:"),
+        Line::raw("  fluxd-rust start        Start node with live TUI (add -d for background)"),
+        Line::raw("  fluxd-rust lite         Start lightweight pruned low-RAM node"),
+        Line::raw("  fluxd-rust status       Check sync progress, peers, and FluxNodes"),
+        Line::raw("  fluxd-rust stop         Gracefully stop a running node"),
+        Line::raw("  fluxd-rust doctor       Run RAM, disk, config, and params check"),
     ];
     let paragraph = Paragraph::new(lines)
         .block(panel_block("Help"))
@@ -6451,7 +6579,7 @@ fn draw_peers(
 fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(10)])
+        .constraints([Constraint::Length(9), Constraint::Min(10)])
         .split(area);
 
     let mut summary = Vec::new();
@@ -6469,22 +6597,50 @@ fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                 .db_time_compacting_us
                 .map(|us| format!("{:.1}s", us as f64 / 1_000_000.0))
                 .unwrap_or_else(|| "-".to_string());
+            let rss = fmt_opt_mib(snapshot.process_rss_bytes);
+            let ov_dirty = format!("{:.1} MiB", snapshot.ibd_overlay_dirty_bytes as f64 / (1024.0 * 1024.0));
+            let saved_pct = if snapshot.ibd_overlay_absorbed_ops > 0 {
+                format!(
+                    "{:.0}% saved",
+                    (snapshot.ibd_overlay_coalesced_ops as f64
+                        / snapshot.ibd_overlay_absorbed_ops as f64)
+                        * 100.0
+                )
+            } else {
+                "-".to_string()
+            };
 
             summary.push(Line::from(vec![
-                Span::styled("Write buffer:", style_muted()),
-                Span::raw(format!(" {writebuf}/{writebuf_max}")),
+                Span::styled("Process RSS:  ", style_muted()),
+                Span::styled(rss, Style::default().fg(THEME.accent).bg(THEME.panel)),
+                Span::raw("   "),
+                Span::styled("Write buffer: ", style_muted()),
+                Span::raw(format!("{writebuf}/{writebuf_max}")),
             ]));
             summary.push(Line::from(vec![
-                Span::styled("Journal:", style_muted()),
-                Span::raw(format!(" {journals}  {journal_bytes}/{journal_max}")),
+                Span::styled("Journal:      ", style_muted()),
+                Span::raw(format!("{journals} file(s)  {journal_bytes}/{journal_max}")),
             ]));
             summary.push(Line::from(vec![
-                Span::styled("Flushes:", style_muted()),
-                Span::raw(format!(" {flushes}")),
-                Span::raw("  "),
-                Span::styled("Compactions:", style_muted()),
+                Span::styled("Flushes:      ", style_muted()),
+                Span::raw(flushes),
+                Span::raw("   "),
+                Span::styled("Compactions: ", style_muted()),
                 Span::raw(format!(
-                    " active {compactions_active}  done {compactions_done}  time {compact_s}"
+                    "active {compactions_active}  done {compactions_done}  time {compact_s}"
+                )),
+            ]));
+            summary.push(Line::from(vec![
+                Span::styled("IBD Overlay:  ", style_muted()),
+                Span::styled(
+                    if snapshot.ibd_overlay_active { "ACTIVE" } else { "standby" },
+                    Style::default()
+                        .fg(if snapshot.ibd_overlay_active { THEME.accent_alt } else { THEME.muted })
+                        .bg(THEME.panel),
+                ),
+                Span::raw(format!(
+                    "  dirty {ov_dirty}  flushes {}  coalesced {} ({saved_pct})",
+                    snapshot.ibd_overlay_flushes, snapshot.ibd_overlay_coalesced_ops
                 )),
             ]));
         }
@@ -7822,7 +7978,7 @@ mod tests {
 
         let conf_path = root.join("data-new").join("flux.conf");
         let contents = fs::read_to_string(&conf_path).expect("read config");
-        assert!(contents.contains("profile=high"));
+        assert!(contents.contains("profile=fast"));
         assert!(contents.contains("rpcuser=rpcuser"));
         assert!(contents.contains("rpcpassword=rpcpass"));
         assert!(contents.contains("headerlead=123"));
@@ -7890,5 +8046,68 @@ mod tests {
 
         let mid = width / 2;
         assert_eq!(buckets[mid], 1.0);
+    }
+
+    #[test]
+    fn estimate_sync_eta_formats_synced_and_durations() {
+        assert_eq!(estimate_sync_eta(0, Some(50.0)), "Synced");
+        assert_eq!(estimate_sync_eta(1, Some(50.0)), "Synced");
+        assert_eq!(estimate_sync_eta(100, None), "Estimating...");
+        assert_eq!(estimate_sync_eta(100, Some(0.0)), "Estimating...");
+        assert_eq!(estimate_sync_eta(45, Some(1.0)), "ETA 45s");
+        assert_eq!(estimate_sync_eta(125, Some(1.0)), "ETA 2m 5s");
+        assert_eq!(estimate_sync_eta(7200, Some(1.0)), "ETA 2.0h");
+    }
+
+    #[test]
+    fn tui_splash_esc_navigation_quit_confirm_and_button_hit_testing() {
+        let mut state = TuiState::new();
+        assert!(state.mouse_capture, "mouse capture should be enabled by default");
+        assert!(state.splash_active(), "startup splash should start active");
+        assert!(state.dismiss_splash());
+        assert!(!state.splash_active());
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Esc on a secondary screen returns to Monitor instead of stopping the daemon.
+        state.screen = Screen::Logs;
+        let quit = handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("esc from logs");
+        assert!(!quit);
+        assert_eq!(state.screen, Screen::Monitor);
+        assert!(!*shutdown_rx.borrow());
+
+        // First 'q' on Monitor triggers confirmation rather than immediate shutdown.
+        let quit = handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("first q");
+        assert!(!quit);
+        assert!(state.quit_confirm_active());
+        assert!(!*shutdown_rx.borrow());
+
+        // Clicking Cancel button dismisses quit confirmation.
+        state.register_button(Rect::new(20, 10, 14, 1), UiButtonAction::CancelQuit);
+        assert_eq!(state.button_at(25, 10), Some(UiButtonAction::CancelQuit));
+        assert!(state.update_hover(25, 10));
+        assert!(!state.update_hover(26, 10), "hover within same button must not redraw");
+        let quit = execute_ui_button(UiButtonAction::CancelQuit, &mut state, &shutdown_tx)
+            .expect("cancel quit");
+        assert!(!quit);
+        assert!(!state.quit_confirm_active());
+
+        // Clicking ConfirmQuit shuts down cleanly.
+        let quit = execute_ui_button(UiButtonAction::ConfirmQuit, &mut state, &shutdown_tx)
+            .expect("confirm quit");
+        assert!(quit);
+        assert!(*shutdown_rx.borrow());
     }
 }
