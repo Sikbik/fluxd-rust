@@ -113,21 +113,167 @@ const HEADER_TABS: &[(Screen, &str)] = &[
     (Screen::Stats, "7:Stats"),
 ];
 
-const FLUX_LOGO_ART: &[&str] = &[
-    "              ▄████████▄              ",
-    "          ▄▄███▀▀    ▀▀███▄▄          ",
-    "       ▄███▀     ▄▄▄▄     ▀███▄       ",
-    "     ▄██▀     ▄████████▄     ▀██▄     ",
-    "    ███     ▄██▀      ▀██▄     ███    ",
-    "    ███    ███   ▄██▄   ███    ███    ",
-    "    ███    ███  ██████  ███    ███    ",
-    "    ███    ███   ▀██▀   ███    ███    ",
-    "    ███     ▀██▄      ▄██▀     ███    ",
-    "     ▀██▄     ▀████████▀     ▄██▀     ",
-    "       ▀███▄     ▀▀▀▀     ▄███▀       ",
-    "          ▀▀███▄▄    ▄▄███▀▀          ",
-    "              ▀████████▀              ",
+/// Official Flux mark vector geometry (`viewBox="0 0 30.71 30.71"`, brand badge `#2b61d1`).
+const FLUX_SVG_VIEWBOX: f64 = 30.71;
+const FLUX_SVG_CENTER: f64 = 15.355;
+
+/// Top chevron roof (`Path_74`).
+const FLUX_POLY_ROOF: &[(f64, f64)] = &[
+    (24.05, 10.53),
+    (24.05, 12.58),
+    (20.33, 10.43),
+    (19.33, 9.85),
+    (18.33, 10.43),
+    (13.59, 13.17),
+    (12.59, 13.75),
+    (12.59, 15.00),
+    (10.74, 13.90),
+    (9.74, 13.32),
+    (8.74, 13.90),
+    (7.00, 14.89),
+    (7.00, 10.53),
+    (15.52, 5.62),
 ];
+
+/// Large right-center hexagon (`Path_75`).
+const FLUX_POLY_BIG_HEX: &[(f64, f64)] = &[
+    (24.05, 14.91),
+    (24.05, 20.38),
+    (19.32, 23.11),
+    (14.59, 20.38),
+    (14.59, 14.91),
+    (19.33, 12.18),
+];
+
+/// Small lower-left hexagon (`Path_76`).
+const FLUX_POLY_SMALL_HEX: &[(f64, f64)] = &[
+    (12.46, 17.22),
+    (12.46, 20.37),
+    (9.73, 21.94),
+    (7.00, 20.37),
+    (7.00, 17.22),
+    (9.72, 15.65),
+];
+
+/// Bottom-center diagonal facet (`Path_73`).
+const FLUX_POLY_BOTTOM: &[(f64, f64)] = &[
+    (17.29, 24.27),
+    (15.53, 25.27),
+    (11.75, 23.09),
+    (13.47, 22.09),
+    (13.54, 22.09),
+];
+
+fn point_in_polygon(x: f64, y: f64, poly: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n.saturating_sub(1);
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn blend_rgb(bg: (f64, f64, f64), fg: (f64, f64, f64), alpha: f64) -> (f64, f64, f64) {
+    let a = alpha.clamp(0.0, 1.0);
+    (
+        bg.0 + (fg.0 - bg.0) * a,
+        bg.1 + (fg.1 - bg.1) * a,
+        bg.2 + (fg.2 - bg.2) * a,
+    )
+}
+
+/// Evaluates one MSAA-antialiased pixel of the official Flux logo at normalized `(nx, ny)` in `[0, 1]`.
+fn sample_official_flux_pixel(px: usize, py: usize, size: usize, progress: f64) -> Color {
+    const BG: (f64, f64, f64) = (11.0, 15.0, 22.0);
+    const MSAA: usize = 4;
+
+    let circle_t = smoothstep(0.00, 0.30, progress);
+    let active_radius = FLUX_SVG_CENTER * (0.20 + 0.80 * circle_t);
+    let active_radius_sq = active_radius * active_radius;
+
+    let roof_a = smoothstep(0.18, 0.44, progress);
+    let small_hex_a = smoothstep(0.32, 0.56, progress);
+    let big_hex_a = smoothstep(0.42, 0.68, progress);
+    let bottom_a = smoothstep(0.52, 0.76, progress);
+    let shimmer_pos = if progress > 0.58 {
+        ((progress - 0.58) / 0.42) * 1.6 - 0.3
+    } else {
+        -10.0
+    };
+
+    let mut acc = (0.0f64, 0.0f64, 0.0f64);
+    let inv_size = FLUX_SVG_VIEWBOX / size as f64;
+    let sub_step = 1.0 / MSAA as f64;
+
+    for sy in 0..MSAA {
+        let vy = (py as f64 + (sy as f64 + 0.5) * sub_step) * inv_size;
+        let dy = vy - FLUX_SVG_CENTER;
+        for sx in 0..MSAA {
+            let vx = (px as f64 + (sx as f64 + 0.5) * sub_step) * inv_size;
+            let dx = vx - FLUX_SVG_CENTER;
+
+            let mut c = BG;
+            if dx * dx + dy * dy <= active_radius_sq {
+                // Official Flux Blue `#2b61d1` (43, 97, 209) with subtle top-left directional depth.
+                let nx = vx / FLUX_SVG_VIEWBOX;
+                let ny = vy / FLUX_SVG_VIEWBOX;
+                let shade = ((nx * 0.45 + ny * 0.55) - 0.5).clamp(-0.5, 0.5);
+                let blue = (
+                    (43.0 - shade * 20.0).clamp(24.0, 68.0),
+                    (97.0 - shade * 30.0).clamp(64.0, 128.0),
+                    (209.0 - shade * 36.0).clamp(164.0, 238.0),
+                );
+                c = blend_rgb(c, blue, circle_t);
+
+                // Official 4 white Flux geometric pieces with staged assembly reveal.
+                let piece_alpha = if roof_a > 0.0 && point_in_polygon(vx, vy, FLUX_POLY_ROOF) {
+                    roof_a
+                } else if big_hex_a > 0.0 && point_in_polygon(vx, vy, FLUX_POLY_BIG_HEX) {
+                    big_hex_a
+                } else if small_hex_a > 0.0 && point_in_polygon(vx, vy, FLUX_POLY_SMALL_HEX) {
+                    small_hex_a
+                } else if bottom_a > 0.0 && point_in_polygon(vx, vy, FLUX_POLY_BOTTOM) {
+                    bottom_a
+                } else {
+                    0.0
+                };
+
+                if piece_alpha > 0.0 {
+                    c = blend_rgb(c, (248.0, 251.0, 255.0), piece_alpha);
+                }
+
+                // Subtle diagonal specular sheen sweeping once the mark assembles.
+                let diag = nx * 0.55 + ny * 0.45;
+                let dist = (diag - shimmer_pos).abs();
+                if dist < 0.14 {
+                    let sheen = (1.0 - dist / 0.14) * (if piece_alpha > 0.0 { 0.35 } else { 0.24 });
+                    c = blend_rgb(c, (215.0, 240.0, 255.0), sheen);
+                }
+            }
+            acc.0 += c.0;
+            acc.1 += c.1;
+            acc.2 += c.2;
+        }
+    }
+
+    let inv_samples = 1.0 / (MSAA * MSAA) as f64;
+    Color::Rgb(
+        (acc.0 * inv_samples).round().clamp(0.0, 255.0) as u8,
+        (acc.1 * inv_samples).round().clamp(0.0, 255.0) as u8,
+        (acc.2 * inv_samples).round().clamp(0.0, 255.0) as u8,
+    )
+}
 
 const THEME: Theme = Theme {
     bg: Color::Rgb(11, 15, 22),
@@ -4911,7 +5057,16 @@ fn draw_startup_splash(frame: &mut ratatui::Frame<'_>, state: &TuiState, progres
         return;
     }
 
-    let logo_h = FLUX_LOGO_ART.len() as u16;
+    // Dynamic square half-block grid sized cleanly to the terminal (2 vertical pixels per row).
+    let logo_px: usize = if area.height >= 28 && area.width >= 44 {
+        36
+    } else if area.height >= 22 && area.width >= 32 {
+        28
+    } else {
+        18
+    };
+    let logo_rows = logo_px / 2;
+    let logo_h = logo_rows as u16;
     let total_h = logo_h + 7;
     let top_pad = area.height.saturating_sub(total_h) / 2;
     let chunks = Layout::default()
@@ -4929,42 +5084,20 @@ fn draw_startup_splash(frame: &mut ratatui::Frame<'_>, state: &TuiState, progres
         ])
         .split(area);
 
-    // Animated diagonal cyan -> sky -> emerald shimmer sweep across the Flux hexagon logo.
-    let sweep_pos = progress * 1.65 - 0.25;
-    let reveal_rows = ((progress * 2.4).clamp(0.0, 1.0) * FLUX_LOGO_ART.len() as f64).ceil() as usize;
-    let mut logo_lines: Vec<Line<'static>> = Vec::with_capacity(FLUX_LOGO_ART.len());
-    for (row_idx, row_str) in FLUX_LOGO_ART.iter().enumerate() {
-        if row_idx >= reveal_rows {
-            logo_lines.push(Line::raw(""));
-            continue;
-        }
-        let row_norm = row_idx as f64 / FLUX_LOGO_ART.len().max(1) as f64;
-        let chars: Vec<char> = row_str.chars().collect();
-        let width = chars.len().max(1) as f64;
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(chars.len());
-        for (col_idx, ch) in chars.into_iter().enumerate() {
-            if ch == ' ' {
-                spans.push(Span::raw(" "));
-                continue;
-            }
-            let diag = (col_idx as f64 / width) * 0.55 + row_norm * 0.45;
-            let dist = (diag - sweep_pos).abs();
-            let color = if dist < 0.08 {
-                Color::Rgb(240, 252, 255) // crisp specular highlight
-            } else if dist < 0.20 {
-                Color::Rgb(96, 224, 255) // electric Flux cyan
+    // Rasterize the official Flux SVG mark using 4x4 MSAA truecolor half-blocks (`▀`).
+    let mut logo_lines: Vec<Line<'static>> = Vec::with_capacity(logo_rows);
+    for row in 0..logo_rows {
+        let py_top = row * 2;
+        let py_bot = py_top + 1;
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(logo_px);
+        for px in 0..logo_px {
+            let top = sample_official_flux_pixel(px, py_top, logo_px, progress);
+            let bot = sample_official_flux_pixel(px, py_bot, logo_px, progress);
+            if top == THEME.bg && bot == THEME.bg {
+                spans.push(Span::styled(" ", Style::default().bg(THEME.bg)));
             } else {
-                // Smooth cyan (56,189,248) -> emerald (52,211,153) base gradient
-                let t = row_norm.clamp(0.0, 1.0);
-                let r = (56.0 + (52.0 - 56.0) * t) as u8;
-                let g = (189.0 + (211.0 - 189.0) * t) as u8;
-                let b = (248.0 + (153.0 - 248.0) * t) as u8;
-                Color::Rgb(r, g, b)
-            };
-            spans.push(Span::styled(
-                ch.to_string(),
-                Style::default().fg(color).bg(THEME.bg),
-            ));
+                spans.push(Span::styled("▀", Style::default().fg(top).bg(bot)));
+            }
         }
         logo_lines.push(Line::from(spans));
     }
@@ -5658,7 +5791,7 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
         if quick_inner.height > 4 {
             quick_lines.push(Line::raw(""));
             quick_lines.push(Line::styled(
-                "Click any tab or button · Press / for commands",
+                "Click tabs/buttons · / for commands",
                 style_muted(),
             ));
         }
