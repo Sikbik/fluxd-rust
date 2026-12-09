@@ -223,174 +223,281 @@ fn get_skip_height(height: i32) -> i32 {
     }
 }
 
-struct HeaderCache {
-    entries: HashMap<Hash256, HeaderEntry>,
-    order: VecDeque<Hash256>,
+#[derive(Clone, Copy)]
+struct FastKeyHasher(u64);
+
+impl std::hash::Hasher for FastKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const MUL: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            h = (h ^ word).wrapping_mul(MUL);
+        }
+        for &byte in chunks.remainder() {
+            h = (h ^ u64::from(byte)).wrapping_mul(MUL);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0 ^ u64::from(value)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FastKeyBuildHasher {
+    seed: u64,
+}
+
+impl Default for FastKeyBuildHasher {
+    fn default() -> Self {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(0x9e37_79b9_7f4a_7c15);
+        Self {
+            seed: hasher.finish(),
+        }
+    }
+}
+
+impl std::hash::BuildHasher for FastKeyBuildHasher {
+    type Hasher = FastKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastKeyHasher(self.seed)
+    }
+}
+
+const LRU_NONE: usize = usize::MAX;
+
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: usize,
+    next: usize,
+}
+
+/// Strictly bounded O(1) LRU cache backed by an intrusive doubly-linked slab.
+///
+/// Unlike stamp-based `VecDeque` queues, removals and accesses never leave
+/// dead tombstones behind, keeping memory usage strictly `O(capacity)` across
+/// millions of IBD insertions, lookups, and spends.
+struct SlabLruCache<K, V> {
+    map: HashMap<K, usize, FastKeyBuildHasher>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free_list: Vec<usize>,
+    head: usize,
+    tail: usize,
     capacity: usize,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V> SlabLruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::with_hasher(FastKeyBuildHasher::default()),
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            capacity,
+        }
+    }
+
+    #[inline]
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_mut().expect("lru node present");
+            let prev = node.prev;
+            let next = node.next;
+            node.prev = LRU_NONE;
+            node.next = LRU_NONE;
+            (prev, next)
+        };
+        if prev != LRU_NONE {
+            if let Some(prev_node) = self.nodes[prev].as_mut() {
+                prev_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            if let Some(next_node) = self.nodes[next].as_mut() {
+                next_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    #[inline]
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let node = self.nodes[idx].as_mut().expect("lru node present");
+            node.prev = LRU_NONE;
+            node.next = old_head;
+        }
+        if old_head != LRU_NONE {
+            if let Some(head_node) = self.nodes[old_head].as_mut() {
+                head_node.prev = idx;
+            }
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    #[inline]
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if self.capacity == 0 {
+            return None;
+        }
+        let &idx = self.map.get(key)?;
+        self.move_to_front(idx);
+        self.nodes[idx].as_ref().map(|node| &node.value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(&idx) = self.map.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.value = value;
+            }
+            self.move_to_front(idx);
+            return;
+        }
+        let idx = if self.map.len() >= self.capacity {
+            let evict_idx = self.tail;
+            debug_assert!(evict_idx != LRU_NONE);
+            self.unlink(evict_idx);
+            if let Some(old) = self.nodes[evict_idx].take() {
+                self.map.remove(&old.key);
+            }
+            self.nodes[evict_idx] = Some(LruNode {
+                key,
+                value,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            });
+            evict_idx
+        } else if let Some(free_idx) = self.free_list.pop() {
+            self.nodes[free_idx] = Some(LruNode {
+                key,
+                value,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            });
+            free_idx
+        } else {
+            let new_idx = self.nodes.len();
+            self.nodes.push(Some(LruNode {
+                key,
+                value,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            }));
+            new_idx
+        };
+        self.push_front(idx);
+        self.map.insert(key, idx);
+    }
+
+    fn remove(&mut self, key: &K) {
+        if let Some(idx) = self.map.remove(key) {
+            self.unlink(idx);
+            self.nodes[idx] = None;
+            self.free_list.push(idx);
+        }
+    }
+}
+
+struct HeaderCache {
+    inner: SlabLruCache<Hash256, HeaderEntry>,
 }
 
 impl HeaderCache {
     fn new(capacity: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            capacity,
+            inner: SlabLruCache::new(capacity),
         }
     }
 
-    fn get(&self, hash: &Hash256) -> Option<HeaderEntry> {
-        self.entries.get(hash).cloned()
+    fn get(&mut self, hash: &Hash256) -> Option<HeaderEntry> {
+        self.inner.get(hash).cloned()
     }
 
     fn insert(&mut self, hash: Hash256, entry: HeaderEntry) {
-        if self.entries.insert(hash, entry).is_some() {
-            return;
-        }
-        self.order.push_back(hash);
-        if self.entries.len() > self.capacity {
-            while let Some(evicted) = self.order.pop_front() {
-                if self.entries.remove(&evicted).is_some() {
-                    break;
-                }
-            }
-        }
+        self.inner.insert(hash, entry);
     }
 }
 
-struct UtxoCacheEntry {
-    bytes: Vec<u8>,
-    stamp: u64,
-}
-
 struct UtxoCache {
-    entries: HashMap<OutPointKey, UtxoCacheEntry>,
-    order: VecDeque<(OutPointKey, u64)>,
-    capacity: usize,
-    clock: u64,
+    inner: SlabLruCache<OutPointKey, Box<[u8]>>,
 }
 
 impl UtxoCache {
     fn new(capacity: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            capacity,
-            clock: 0,
+            inner: SlabLruCache::new(capacity),
         }
     }
 
     fn get(&mut self, key: &OutPointKey) -> Option<&[u8]> {
-        if self.capacity == 0 {
-            return None;
-        }
-        let stamp = self.bump_stamp();
-        let entry = self.entries.get_mut(key)?;
-        entry.stamp = stamp;
-        self.order.push_back((*key, stamp));
-        Some(entry.bytes.as_slice())
+        self.inner.get(key).map(|bytes| bytes.as_ref())
     }
 
-    fn insert(&mut self, key: OutPointKey, bytes: Vec<u8>) {
-        if self.capacity == 0 {
-            return;
-        }
-        let stamp = self.bump_stamp();
-        self.entries.insert(key, UtxoCacheEntry { bytes, stamp });
-        self.order.push_back((key, stamp));
-        self.evict();
+    fn insert(&mut self, key: OutPointKey, bytes: Box<[u8]>) {
+        self.inner.insert(key, bytes);
     }
 
     fn remove(&mut self, key: &OutPointKey) {
-        self.entries.remove(key);
+        self.inner.remove(key);
     }
-
-    fn bump_stamp(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
-    }
-
-    fn evict(&mut self) {
-        while self.entries.len() > self.capacity {
-            let Some((key, stamp)) = self.order.pop_front() else {
-                break;
-            };
-            let Some(entry) = self.entries.get(&key) else {
-                continue;
-            };
-            if entry.stamp != stamp {
-                continue;
-            }
-            self.entries.remove(&key);
-        }
-    }
-}
-
-struct FluxnodeKeyCacheEntry {
-    bytes: Arc<[u8]>,
-    stamp: u64,
 }
 
 struct FluxnodeKeyCache {
-    entries: HashMap<Hash256, FluxnodeKeyCacheEntry>,
-    order: VecDeque<(Hash256, u64)>,
-    capacity: usize,
-    clock: u64,
+    inner: SlabLruCache<Hash256, Arc<[u8]>>,
 }
 
 impl FluxnodeKeyCache {
     fn new(capacity: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            capacity,
-            clock: 0,
+            inner: SlabLruCache::new(capacity),
         }
     }
 
     fn get(&mut self, key: &Hash256) -> Option<Arc<[u8]>> {
-        if self.capacity == 0 {
-            return None;
-        }
-        let stamp = self.bump_stamp();
-        let entry = self.entries.get_mut(key)?;
-        entry.stamp = stamp;
-        self.order.push_back((*key, stamp));
-        Some(Arc::clone(&entry.bytes))
+        self.inner.get(key).map(Arc::clone)
     }
 
     fn insert(&mut self, key: Hash256, bytes: Arc<[u8]>) {
-        if self.capacity == 0 {
-            return;
-        }
-        let stamp = self.bump_stamp();
-        self.entries
-            .insert(key, FluxnodeKeyCacheEntry { bytes, stamp });
-        self.order.push_back((key, stamp));
-        self.evict();
+        self.inner.insert(key, bytes);
     }
 
     fn remove(&mut self, key: &Hash256) {
-        self.entries.remove(key);
-    }
-
-    fn bump_stamp(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
-    }
-
-    fn evict(&mut self) {
-        while self.entries.len() > self.capacity {
-            let Some((key, stamp)) = self.order.pop_front() else {
-                break;
-            };
-            let Some(entry) = self.entries.get(&key) else {
-                continue;
-            };
-            if entry.stamp != stamp {
-                continue;
-            }
-            self.entries.remove(&key);
-        }
+        self.inner.remove(key);
     }
 }
 
@@ -857,7 +964,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         hash: &fluxd_consensus::Hash256,
     ) -> Result<Option<HeaderEntry>, ChainStateError> {
-        if let Ok(cache) = self.header_cache.lock() {
+        if let Ok(mut cache) = self.header_cache.lock() {
             if let Some(entry) = cache.get(hash) {
                 return Ok(Some(entry));
             }
@@ -4236,7 +4343,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         let Some(outpoint_key) = OutPointKey::from_slice(key.as_slice()) else {
                             continue;
                         };
-                        cache.insert(outpoint_key, value.into_vec());
+                        cache.insert(outpoint_key, value.into_vec().into_boxed_slice());
                     }
                     WriteOp::Delete { column, key } => {
                         if column == Column::Fluxnode {
@@ -5032,7 +5139,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let entry =
             UtxoEntry::decode(&bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
         if let Ok(mut cache) = self.utxo_cache.lock() {
-            cache.insert(key, bytes);
+            cache.insert(key, bytes.into_boxed_slice());
         }
         Ok(Some(entry))
     }
@@ -10059,5 +10166,42 @@ mod tests {
                 "cmpheaders sent for non-checkpointed block"
             ))
         ));
+    }
+
+    #[test]
+    fn slab_lru_cache_evicts_lru_and_stays_strictly_bounded_under_churn() {
+        let mut cache = SlabLruCache::<u32, u32>::new(3);
+        cache.insert(1, 10);
+        cache.insert(2, 20);
+        cache.insert(3, 30);
+        // Touch key 1 so key 2 becomes LRU.
+        assert_eq!(cache.get(&1), Some(&10));
+        cache.insert(4, 40);
+        assert_eq!(cache.get(&2), None);
+        assert_eq!(cache.get(&1), Some(&10));
+        assert_eq!(cache.get(&3), Some(&30));
+        assert_eq!(cache.get(&4), Some(&40));
+
+        // Removing and inserting 100k keys must never grow the slab beyond capacity.
+        let mut churn = SlabLruCache::<u64, Box<[u8]>>::new(64);
+        for i in 0u64..100_000 {
+            churn.insert(i, vec![i as u8; 16].into_boxed_slice());
+            if i % 3 == 0 {
+                let _ = churn.get(&i);
+            }
+            if i >= 16 {
+                churn.remove(&(i - 16));
+            }
+        }
+        assert!(churn.nodes.len() <= 64);
+        assert!(churn.free_list.len() <= 64);
+        assert!(churn.map.len() <= 64);
+        assert_eq!(churn.map.len() + churn.free_list.len(), churn.nodes.len());
+
+        // Zero-capacity cache must never store anything.
+        let mut zero = SlabLruCache::<u32, u32>::new(0);
+        zero.insert(1, 1);
+        assert_eq!(zero.get(&1), None);
+        assert!(zero.nodes.is_empty());
     }
 }
