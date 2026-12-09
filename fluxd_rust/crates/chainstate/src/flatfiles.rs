@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,7 +128,7 @@ pub struct FlatFileStore {
     dir: PathBuf,
     prefix: String,
     max_file_size: u64,
-    sync_on_append: bool,
+    sync_on_append: AtomicBool,
     state: Mutex<FlatFileState>,
 }
 
@@ -165,13 +166,21 @@ impl FlatFileStore {
             dir,
             prefix,
             max_file_size,
-            sync_on_append,
+            sync_on_append: AtomicBool::new(sync_on_append),
             state: Mutex::new(FlatFileState {
                 current_file,
                 current_len,
                 active_file: None,
             }),
         })
+    }
+
+    pub fn set_sync_on_append(&self, enabled: bool) {
+        self.sync_on_append.store(enabled, Ordering::Release);
+    }
+
+    pub fn sync_on_append(&self) -> bool {
+        self.sync_on_append.load(Ordering::Acquire)
     }
 
     pub fn append(&self, bytes: &[u8]) -> Result<FileLocation, FlatFileError> {
@@ -216,7 +225,7 @@ impl FlatFileStore {
             file.write_all(&len.to_le_bytes())?;
             file.write_all(bytes)?;
             file.flush()?;
-            if self.sync_on_append {
+            if self.sync_on_append.load(Ordering::Acquire) {
                 file.sync_data()?;
             }
             Ok(())

@@ -760,6 +760,8 @@ pub struct ChainState<S> {
     shielded_cache: Mutex<Option<ShieldedTreesCache>>,
     file_meta: Mutex<FlatFileMetaCache>,
     fluxnode_payments: Mutex<FluxnodePaymentsCache>,
+    utxo_stats_cache: Mutex<Option<Option<UtxoStats>>>,
+    value_pools_cache: Mutex<Option<Option<ValuePools>>>,
     options: ChainStateOptions,
 }
 
@@ -816,8 +818,23 @@ impl<S: KeyValueStore> ChainState<S> {
             shielded_cache: Mutex::new(None),
             file_meta: Mutex::new(FlatFileMetaCache::default()),
             fluxnode_payments: Mutex::new(FluxnodePaymentsCache::new()),
+            utxo_stats_cache: Mutex::new(None),
+            value_pools_cache: Mutex::new(None),
             options,
         }
+    }
+
+    /// Toggles per-append `fdatasync` on block and undo flatfiles.
+    ///
+    /// During high-throughput IBD batches, callers can disable per-append sync and flush
+    /// once per batch via [`ChainState::sync`], then re-enable it when near tip.
+    pub fn set_flatfile_sync_on_append(&self, enabled: bool) {
+        self.blocks.set_sync_on_append(enabled);
+        self.undo.set_sync_on_append(enabled);
+    }
+
+    pub fn flatfile_sync_on_append(&self) -> bool {
+        self.blocks.sync_on_append() && self.undo.sync_on_append()
     }
 
     pub fn best_header(&self) -> Result<Option<ChainTip>, ChainStateError> {
@@ -4094,15 +4111,25 @@ impl<S: KeyValueStore> ChainState<S> {
     pub fn commit_batch(&self, batch: WriteBatch) -> Result<(), ChainStateError> {
         let mut sprout_bytes: Option<Vec<u8>> = None;
         let mut sapling_bytes: Option<Vec<u8>> = None;
+        let mut utxo_stats_update: Option<Option<UtxoStats>> = None;
+        let mut value_pools_update: Option<Option<ValuePools>> = None;
         let mut header_cache_updates: Vec<(Hash256, HeaderEntry)> = Vec::new();
         for op in batch.iter() {
-            if let WriteOp::Put { column, key, value } = op {
-                match *column {
+            match op {
+                WriteOp::Put { column, key, value } => match *column {
                     Column::Meta => {
                         if key.as_slice() == SPROUT_TREE_KEY {
                             sprout_bytes = Some(value.as_slice().to_vec());
                         } else if key.as_slice() == SAPLING_TREE_KEY {
                             sapling_bytes = Some(value.as_slice().to_vec());
+                        } else if key.as_slice() == UTXO_STATS_KEY {
+                            if let Ok(stats) = UtxoStats::decode(value.as_slice()) {
+                                utxo_stats_update = Some(Some(stats));
+                            }
+                        } else if key.as_slice() == VALUE_POOLS_KEY {
+                            if let Ok(pools) = ValuePools::decode(value.as_slice()) {
+                                value_pools_update = Some(Some(pools));
+                            }
                         }
                     }
                     Column::HeaderIndex => {
@@ -4117,10 +4144,28 @@ impl<S: KeyValueStore> ChainState<S> {
                         }
                     }
                     _ => {}
+                },
+                WriteOp::Delete { column, key } if *column == Column::Meta => {
+                    if key.as_slice() == UTXO_STATS_KEY {
+                        utxo_stats_update = Some(None);
+                    } else if key.as_slice() == VALUE_POOLS_KEY {
+                        value_pools_update = Some(None);
+                    }
                 }
+                _ => {}
             }
         }
         self.store.write_batch(&batch)?;
+        if let Some(updated) = utxo_stats_update {
+            if let Ok(mut cache) = self.utxo_stats_cache.lock() {
+                *cache = Some(updated);
+            }
+        }
+        if let Some(updated) = value_pools_update {
+            if let Ok(mut cache) = self.value_pools_cache.lock() {
+                *cache = Some(updated);
+            }
+        }
         if sprout_bytes.is_some() || sapling_bytes.is_some() {
             self.update_shielded_cache(sprout_bytes, sapling_bytes)?;
         }
@@ -4989,13 +5034,22 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn utxo_stats(&self) -> Result<Option<UtxoStats>, ChainStateError> {
-        let bytes = match self.store.get(Column::Meta, UTXO_STATS_KEY)? {
-            Some(bytes) => bytes,
-            None => return Ok(None),
+        if let Ok(cache) = self.utxo_stats_cache.lock() {
+            if let Some(cached) = *cache {
+                return Ok(cached);
+            }
+        }
+        let result = match self.store.get(Column::Meta, UTXO_STATS_KEY)? {
+            Some(bytes) => Some(
+                UtxoStats::decode(&bytes)
+                    .map_err(|_| ChainStateError::CorruptIndex("invalid utxo stats"))?,
+            ),
+            None => None,
         };
-        let stats = UtxoStats::decode(&bytes)
-            .map_err(|_| ChainStateError::CorruptIndex("invalid utxo stats"))?;
-        Ok(Some(stats))
+        if let Ok(mut cache) = self.utxo_stats_cache.lock() {
+            *cache = Some(result);
+        }
+        Ok(result)
     }
 
     pub fn ensure_utxo_stats(&self) -> Result<UtxoStats, ChainStateError> {
@@ -5127,13 +5181,22 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn value_pools(&self) -> Result<Option<ValuePools>, ChainStateError> {
-        let bytes = match self.store.get(Column::Meta, VALUE_POOLS_KEY)? {
-            Some(bytes) => bytes,
-            None => return Ok(None),
+        if let Ok(cache) = self.value_pools_cache.lock() {
+            if let Some(cached) = *cache {
+                return Ok(cached);
+            }
+        }
+        let result = match self.store.get(Column::Meta, VALUE_POOLS_KEY)? {
+            Some(bytes) => Some(
+                ValuePools::decode(&bytes)
+                    .map_err(|_| ChainStateError::CorruptIndex("invalid value pools"))?,
+            ),
+            None => None,
         };
-        let pools = ValuePools::decode(&bytes)
-            .map_err(|_| ChainStateError::CorruptIndex("invalid value pools"))?;
-        Ok(Some(pools))
+        if let Ok(mut cache) = self.value_pools_cache.lock() {
+            *cache = Some(result);
+        }
+        Ok(result)
     }
 
     pub fn ensure_value_pools(&self) -> Result<ValuePools, ChainStateError> {
