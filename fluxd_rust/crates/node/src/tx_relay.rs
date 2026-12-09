@@ -35,6 +35,63 @@ const PEER_LIVENESS_TICK: Duration = Duration::from_secs(15);
 const TX_REBROADCAST_INTERVAL: Duration = Duration::from_secs(60);
 const TX_REBROADCAST_MIN_AGE_SECS: u64 = 60;
 const TX_REBROADCAST_BATCH: usize = 256;
+const TX_RELAY_IBD_MAX_HEADER_GAP: i32 = 100;
+const TX_RELAY_IBD_MAX_TIP_AGE_SECS: i64 = 24 * 60 * 60;
+const TX_RELAY_IBD_POLL_SECS: u64 = 5;
+
+fn should_defer_tx_relay(
+    network: fluxd_consensus::params::Network,
+    best_header_height: i32,
+    best_block_height: i32,
+    best_block_time: i64,
+    now_secs: i64,
+) -> bool {
+    if matches!(network, fluxd_consensus::params::Network::Regtest) {
+        return false;
+    }
+    if best_block_height <= 0 {
+        return true;
+    }
+    if best_header_height.saturating_sub(best_block_height) > TX_RELAY_IBD_MAX_HEADER_GAP {
+        return true;
+    }
+    now_secs.saturating_sub(best_block_time) > TX_RELAY_IBD_MAX_TIP_AGE_SECS
+}
+
+fn chainstate_in_ibd_for_tx_relay<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: &ChainParams,
+) -> bool {
+    let best_header_height = chainstate
+        .best_header()
+        .ok()
+        .flatten()
+        .map(|tip| tip.height)
+        .unwrap_or(0);
+    let (best_block_height, best_block_time) = match chainstate.best_block().ok().flatten() {
+        Some(tip) => {
+            let block_time = chainstate
+                .header_entry(&tip.hash)
+                .ok()
+                .flatten()
+                .map(|entry| i64::from(entry.time))
+                .unwrap_or(0);
+            (tip.height, block_time)
+        }
+        None => (0, 0),
+    };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    should_defer_tx_relay(
+        params.consensus.network,
+        best_header_height,
+        best_block_height,
+        best_block_time,
+        now_secs,
+    )
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
@@ -56,7 +113,24 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
     }
 
     let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
+    let mut logged_ibd_defer = false;
     loop {
+        if join_set.is_empty() && chainstate_in_ibd_for_tx_relay(chainstate.as_ref(), params.as_ref())
+        {
+            if !logged_ibd_defer {
+                log_info!(
+                    "Deferring mempool tx relay until chain sync is within {} blocks of tip",
+                    TX_RELAY_IBD_MAX_HEADER_GAP
+                );
+                logged_ibd_defer = true;
+            }
+            tokio::time::sleep(Duration::from_secs(TX_RELAY_IBD_POLL_SECS)).await;
+            continue;
+        }
+        if logged_ibd_defer {
+            log_info!("Chain near tip; enabling mempool tx relay peers");
+            logged_ibd_defer = false;
+        }
         while join_set.len() < peer_target {
             let start_height = crate::start_height(chainstate.as_ref())?;
             let min_height = chainstate
@@ -1087,5 +1161,39 @@ mod liveness_tests {
         // Rebroadcast cutoff at t=1050 returns only old tx 1 above feefilter.
         let stale = collect_rebroadcast_txids(&pool, 16, 100, Some(1_050)).expect("stale");
         assert_eq!(stale, vec![[1u8; 32]]);
+    }
+
+    #[test]
+    fn tx_relay_defers_during_mainnet_ibd_and_enables_near_tip_or_regtest() {
+        use fluxd_consensus::params::Network;
+
+        let now = 1_796_857_000i64;
+        // Regtest never defers tx relay.
+        assert!(!should_defer_tx_relay(Network::Regtest, 10_000, 0, 0, now));
+        // Mainnet at genesis or large header gap defers.
+        assert!(should_defer_tx_relay(Network::Mainnet, 0, 0, now, now));
+        assert!(should_defer_tx_relay(
+            Network::Mainnet,
+            3_198_600,
+            2_000_000,
+            now,
+            now
+        ));
+        // Mainnet with stale tip timestamp (>24h old) defers even if header_gap == 0.
+        assert!(should_defer_tx_relay(
+            Network::Mainnet,
+            3_198_600,
+            3_198_600,
+            now - 90_000,
+            now
+        ));
+        // Mainnet within 100 blocks and recent tip activates tx relay immediately.
+        assert!(!should_defer_tx_relay(
+            Network::Mainnet,
+            3_198_600,
+            3_198_550,
+            now - 1_500,
+            now
+        ));
     }
 }
