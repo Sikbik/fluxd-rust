@@ -579,6 +579,36 @@ impl Peer {
         self.send_message("getdata", &payload).await
     }
 
+    pub async fn send_getdata_cmpct_blocks(
+        &mut self,
+        hashes: &[fluxd_consensus::Hash256],
+    ) -> Result<(), String> {
+        let payload = build_getdata_payload(hashes, MSG_CMPCT_BLOCK);
+        self.send_message("getdata", &payload).await
+    }
+
+    pub async fn send_getblocktxn(
+        &mut self,
+        req: &BlockTransactionsRequest,
+    ) -> Result<(), String> {
+        let payload = build_getblocktxn_payload(req);
+        self.send_message("getblocktxn", &payload).await
+    }
+
+    pub async fn send_headers(&mut self, headers: &[BlockHeader]) -> Result<(), String> {
+        let encoded: Vec<Vec<u8>> = headers.iter().map(|h| h.consensus_encode()).collect();
+        let payload = build_headers_payload(&encoded);
+        self.send_message("headers", &payload).await
+    }
+
+    pub async fn send_inv_blocks(
+        &mut self,
+        hashes: &[fluxd_consensus::Hash256],
+    ) -> Result<(), String> {
+        let payload = build_inv_payload(hashes, MSG_BLOCK);
+        self.send_message("inv", &payload).await
+    }
+
     pub async fn send_getdata_txs(
         &mut self,
         hashes: &[fluxd_consensus::Hash256],
@@ -668,12 +698,24 @@ pub fn build_cmpctblock_payload(block: &CompactBlock) -> Result<Vec<u8>, String>
     block.consensus_encode().map_err(|err| err.to_string())
 }
 
+pub fn parse_cmpctblock(payload: &[u8]) -> Result<CompactBlock, String> {
+    CompactBlock::consensus_decode(payload).map_err(|err| err.to_string())
+}
+
+pub fn build_getblocktxn_payload(req: &BlockTransactionsRequest) -> Vec<u8> {
+    req.consensus_encode()
+}
+
 pub fn parse_getblocktxn(payload: &[u8]) -> Result<BlockTransactionsRequest, String> {
     BlockTransactionsRequest::consensus_decode(payload).map_err(|err| err.to_string())
 }
 
 pub fn build_blocktxn_payload(resp: &BlockTransactions) -> Result<Vec<u8>, String> {
     resp.consensus_encode().map_err(|err| err.to_string())
+}
+
+pub fn parse_blocktxn(payload: &[u8]) -> Result<BlockTransactions, String> {
+    BlockTransactions::consensus_decode(payload).map_err(|err| err.to_string())
 }
 
 pub fn parse_pong_nonce(payload: &[u8]) -> Option<u64> {
@@ -1107,5 +1149,72 @@ mod tests {
         writer_task.await.expect("writer join");
         assert_eq!(peer.read_pos, 0);
         assert!(peer.read_buf.is_empty());
+    }
+
+    #[test]
+    fn cmpctblock_getblocktxn_and_blocktxn_wire_roundtrip() {
+        let req = BlockTransactionsRequest {
+            block_hash: [0x55; 32],
+            indexes: vec![1, 3, 9],
+        };
+        let req_bytes = build_getblocktxn_payload(&req);
+        assert_eq!(parse_getblocktxn(&req_bytes).expect("parse req"), req);
+
+        let tx = fluxd_primitives::transaction::Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![fluxd_primitives::transaction::TxIn {
+                prevout: fluxd_primitives::outpoint::OutPoint::null(),
+                script_sig: vec![0x01, 0x02],
+                sequence: u32::MAX,
+            }],
+            vout: vec![fluxd_primitives::transaction::TxOut {
+                value: 1000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let block = fluxd_primitives::block::Block {
+            header: BlockHeader {
+                version: fluxd_primitives::block::PON_VERSION,
+                prev_block: [0x11; 32],
+                merkle_root: [0x22; 32],
+                final_sapling_root: [0x33; 32],
+                time: 1_750_000_000,
+                bits: 0x1e0ffff0,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: fluxd_primitives::outpoint::OutPoint {
+                    hash: [0x44; 32],
+                    index: 0,
+                },
+                block_sig: vec![0x30; 64],
+            },
+            transactions: vec![tx.clone()],
+        };
+        let cmpct = CompactBlock::from_block(&block, 42).expect("compact");
+        let raw_cmpct = build_cmpctblock_payload(&cmpct).expect("encode cmpct");
+        let decoded_cmpct = parse_cmpctblock(&raw_cmpct).expect("decode cmpct");
+        assert_eq!(decoded_cmpct.header.hash(), block.header.hash());
+        assert_eq!(decoded_cmpct.nonce, 42);
+
+        let resp = BlockTransactions {
+            block_hash: block.header.hash(),
+            txn: vec![tx],
+        };
+        let raw_resp = build_blocktxn_payload(&resp).expect("encode blocktxn");
+        let decoded_resp = parse_blocktxn(&raw_resp).expect("decode blocktxn");
+        assert_eq!(decoded_resp.block_hash, resp.block_hash);
+        assert_eq!(decoded_resp.txn.len(), 1);
     }
 }
