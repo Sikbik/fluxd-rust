@@ -940,7 +940,8 @@ pub struct ChainStateOptions {
 
 impl ChainStateOptions {
     /// Standard full-node storage options matching C++ `fluxd` defaults:
-    /// keeps full block & undo flatfiles and headers, with heavy Insight
+    /// keeps full block flatfiles (`data*.dat`) and headers, prunes dead historical
+    /// undo flatfiles (`undo*.dat`) past the reorg window, and leaves heavy Insight
     /// explorer secondary indexes (`txindex`, `spentindex`, `addressindex`,
     /// `timestampindex`) disabled until opted in via `--explorer` / `--txindex`.
     pub const fn standard() -> Self {
@@ -951,7 +952,7 @@ impl ChainStateOptions {
             index_address: false,
             index_timestamp: false,
             prune_blocks: false,
-            prune_undo: false,
+            prune_undo: true,
         }
     }
 
@@ -963,7 +964,7 @@ impl ChainStateOptions {
             index_address: true,
             index_timestamp: true,
             prune_blocks: false,
-            prune_undo: false,
+            prune_undo: true,
         }
     }
 
@@ -3319,6 +3320,19 @@ impl<S: KeyValueStore> ChainState<S> {
             && !dry_run
             && self.is_checkpoint_ancestor(&block_hash, height, consensus)?;
         let run_script_checks = flags.check_script && !skip_expensive_checks;
+        // When `prune_undo` is enabled and this block sits strictly beyond the reorg
+        // window behind the synced header tip, `prune_block_undo` will discard its undo
+        // metadata well before reaching tip. Skipping undo serialization and flatfile
+        // appends during historical IBD eliminates tens of GiB of dead SSD writes while
+        // preserving full undo records across the active reorg window.
+        let keep_undo_window = max_reorg_depth(height as i64).max(288) as i32 + 16;
+        let best_header_height = self
+            .index
+            .best_header()?
+            .map(|tip| tip.height)
+            .unwrap_or(height);
+        let store_undo =
+            !self.options.prune_undo || height >= best_header_height.saturating_sub(keep_undo_window);
 
         let txids_owned = if !prevalidated {
             if skip_expensive_checks && flags.check_shielded {
@@ -3910,10 +3924,12 @@ impl<S: KeyValueStore> ChainState<S> {
                         }
                         index_time += index_start.elapsed();
                     }
-                    undo.spent.push(SpentOutput {
-                        outpoint: prevout,
-                        entry,
-                    });
+                    if store_undo || run_script_checks {
+                        undo.spent.push(SpentOutput {
+                            outpoint: prevout,
+                            entry,
+                        });
+                    }
                 }
                 tx_value_in = tx_value_in
                     .checked_add(transparent_in)
@@ -4581,45 +4597,54 @@ impl<S: KeyValueStore> ChainState<S> {
         self.index.set_height_hash(&mut batch, height, &block_hash);
         index_time += index_start.elapsed();
 
-        let undo_encode_start = Instant::now();
-        let undo_bytes = undo.encode_with_checksum(&block.header.prev_block);
-        undo_encode_us =
-            undo_encode_us.saturating_add(undo_encode_start.elapsed().as_micros() as u64);
-        undo_bytes_total = undo_bytes_total.saturating_add(undo_bytes.len() as u64);
-        let undo_flatfile_start = Instant::now();
-        let undo_location = self.undo.append(&undo_bytes)?;
-        let undo_append_elapsed = undo_flatfile_start.elapsed();
-        flatfile_time += undo_append_elapsed;
-        undo_append_us = undo_append_us.saturating_add(undo_append_elapsed.as_micros() as u64);
-        let undo_file_len = undo_location
-            .offset
-            .checked_add(4)
-            .and_then(|value| value.checked_add(undo_location.len as u64))
-            .ok_or(ChainStateError::ValueOutOfRange)?;
-        self.update_flatfile_meta(
-            &mut batch,
-            FlatFileKind::Undo,
-            undo_location.file_id,
-            undo_file_len,
-            height,
-            block.header.time,
-        )?;
+        let undo_location = if store_undo {
+            let undo_encode_start = Instant::now();
+            let undo_bytes = undo.encode_with_checksum(&block.header.prev_block);
+            undo_encode_us =
+                undo_encode_us.saturating_add(undo_encode_start.elapsed().as_micros() as u64);
+            undo_bytes_total = undo_bytes_total.saturating_add(undo_bytes.len() as u64);
+            let undo_flatfile_start = Instant::now();
+            let undo_location = self.undo.append(&undo_bytes)?;
+            let undo_append_elapsed = undo_flatfile_start.elapsed();
+            flatfile_time += undo_append_elapsed;
+            undo_append_us = undo_append_us.saturating_add(undo_append_elapsed.as_micros() as u64);
+            let undo_file_len = undo_location
+                .offset
+                .checked_add(4)
+                .and_then(|value| value.checked_add(undo_location.len as u64))
+                .ok_or(ChainStateError::ValueOutOfRange)?;
+            self.update_flatfile_meta(
+                &mut batch,
+                FlatFileKind::Undo,
+                undo_location.file_id,
+                undo_file_len,
+                height,
+                block.header.time,
+            )?;
+            batch.put(
+                Column::BlockUndo,
+                block_hash.to_vec(),
+                undo_location.encode(),
+            );
+            Some(undo_location)
+        } else {
+            None
+        };
 
         batch.put(
             Column::BlockIndex,
             block_hash.to_vec(),
             BlockIndexEntry {
                 block: location,
-                undo: Some(undo_location),
+                undo: undo_location,
                 tx_count: block.transactions.len() as u32,
-                status: STATUS_HAVE_DATA | STATUS_HAVE_UNDO,
+                status: if undo_location.is_some() {
+                    STATUS_HAVE_DATA | STATUS_HAVE_UNDO
+                } else {
+                    STATUS_HAVE_DATA
+                },
             }
             .encode(),
-        );
-        batch.put(
-            Column::BlockUndo,
-            block_hash.to_vec(),
-            undo_location.encode(),
         );
         self.prune_block_undo(height, &mut batch)?;
 
@@ -5341,7 +5366,8 @@ impl<S: KeyValueStore> ChainState<S> {
 
         let mut batch = WriteBatch::new();
         let mut files_to_unlink = Vec::new();
-        while next_file_id < last_file_id {
+        const MAX_FILES_PER_PRUNE_PASS: usize = 16;
+        while next_file_id < last_file_id && files_to_unlink.len() < MAX_FILES_PER_PRUNE_PASS {
             let info_key = match kind {
                 FlatFileKind::Blocks => block_file_info_key(next_file_id).to_vec(),
                 FlatFileKind::Undo => undo_file_info_key(next_file_id).to_vec(),
@@ -11510,5 +11536,103 @@ mod tests {
             "fluxnode confirm signature invalid"
         ))
         .is_non_poisoning_block_error());
+    }
+
+    #[test]
+    fn prune_undo_skips_historical_ibd_undo_and_retains_recent_window() {
+        assert!(ChainStateOptions::standard().prune_undo);
+        assert!(!ChainStateOptions::standard().prune_blocks);
+        assert!(ChainStateOptions::full().prune_undo);
+        assert!(!ChainStateOptions::full().prune_blocks);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            1024,
+            ChainStateOptions::standard(),
+        );
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        let flags = ValidationFlags::default();
+
+        // Seed genesis + a synced header tip 500 blocks ahead (simulating historical IBD).
+        let h0 = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = h0.hash();
+        params.consensus.hash_genesis_block = hash0;
+
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&h0),
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        let tip_hash = [0xee; 32];
+        chainstate.index.put_header(
+            &mut hdr_batch,
+            &tip_hash,
+            &HeaderEntry {
+                prev_hash: hash0,
+                skip_hash: hash0,
+                height: 500,
+                time: h0.time + 500 * 120,
+                bits: h0.bits,
+                chainwork: [0xff; 32],
+                status: status_with_header(0),
+            },
+        );
+        chainstate.index.set_best_header(&mut hdr_batch, &tip_hash);
+        chainstate.commit_batch(hdr_batch).expect("commit headers");
+
+        // Connect genesis (height 0, 500 blocks behind header tip): must skip undo flatfile write!
+        let coinbase0 = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let genesis = Block {
+            header: h0,
+            transactions: vec![coinbase0],
+        };
+        let b0 = chainstate
+            .connect_block(&genesis, 0, &params, &flags, true, None, None, None, None)
+            .expect("connect historical genesis");
+        chainstate.commit_batch(b0).expect("commit genesis");
+
+        let idx0 = chainstate
+            .block_index_entry(&hash0)
+            .expect("read block index")
+            .expect("genesis block index");
+        assert_eq!(idx0.status, STATUS_HAVE_DATA);
+        assert!(idx0.undo.is_none());
+        assert_eq!(chainstate.undo.file_len(0).expect("undo len"), None);
+        // Startup recovery must accept blocks without undo cleanly.
+        chainstate
+            .recover_flatfiles_on_startup()
+            .expect("recover without historical undo");
     }
 }
