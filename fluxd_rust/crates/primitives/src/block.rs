@@ -76,7 +76,16 @@ impl BlockHeader {
     }
 
     fn encode_with_mode(&self, include_signature: bool) -> Vec<u8> {
-        let mut encoder = Encoder::new();
+        let cap = if self.is_pon() {
+            144 + if include_signature {
+                self.block_sig.len() + 3
+            } else {
+                0
+            }
+        } else {
+            140 + self.solution.len() + 3
+        };
+        let mut encoder = Encoder::with_capacity(cap);
         encoder.write_i32_le(self.version);
         encoder.write_hash_le(&self.prev_block);
         encoder.write_hash_le(&self.merkle_root);
@@ -215,7 +224,12 @@ impl CompactBlockHeader {
     }
 
     pub fn consensus_encode(&self) -> Vec<u8> {
-        let mut encoder = Encoder::new();
+        let cap = if self.header.is_pon() {
+            144 + self.header.block_sig.len() + 3
+        } else {
+            172
+        };
+        let mut encoder = Encoder::with_capacity(cap);
         self.consensus_encode_into(&mut encoder);
         encoder.into_inner()
     }

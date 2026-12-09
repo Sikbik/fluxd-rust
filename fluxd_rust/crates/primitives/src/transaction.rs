@@ -471,7 +471,13 @@ impl Transaction {
         &self,
         include_signatures: bool,
     ) -> Result<Vec<u8>, TransactionEncodeError> {
-        let mut encoder = Encoder::new();
+        let estimated_cap = 32usize
+            .saturating_add(self.vin.len().saturating_mul(150))
+            .saturating_add(self.vout.len().saturating_mul(36))
+            .saturating_add(self.shielded_spends.len().saturating_mul(384))
+            .saturating_add(self.shielded_outputs.len().saturating_mul(948))
+            .saturating_add(self.join_splits.len().saturating_mul(1_802));
+        let mut encoder = Encoder::with_capacity(estimated_cap.min(64 * 1024));
         let mut header = self.version as u32;
         if self.f_overwintered {
             header |= 1 << 31;

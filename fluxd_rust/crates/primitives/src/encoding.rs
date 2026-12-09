@@ -10,6 +10,12 @@ impl Encoder {
         Self::default()
     }
 
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+        }
+    }
+
     pub fn into_inner(self) -> Vec<u8> {
         self.buf
     }
