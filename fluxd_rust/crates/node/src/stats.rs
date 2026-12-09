@@ -121,6 +121,12 @@ pub struct StatsSnapshot {
     pub db_address_delta_flushes_completed: Option<u64>,
     pub db_header_index_segments: Option<u64>,
     pub db_header_index_flushes_completed: Option<u64>,
+    pub process_rss_bytes: Option<u64>,
+    pub ibd_overlay_active: bool,
+    pub ibd_overlay_dirty_bytes: u64,
+    pub ibd_overlay_flushes: u64,
+    pub ibd_overlay_coalesced_ops: u64,
+    pub ibd_overlay_absorbed_ops: u64,
 }
 
 impl StatsSnapshot {
@@ -347,6 +353,18 @@ impl StatsSnapshot {
         push_json_u64_opt(&mut json, self.db_header_index_segments);
         json.push_str(",\"db_header_index_flushes_completed\":");
         push_json_u64_opt(&mut json, self.db_header_index_flushes_completed);
+        json.push_str(",\"process_rss_bytes\":");
+        push_json_u64_opt(&mut json, self.process_rss_bytes);
+        json.push_str(",\"ibd_overlay_active\":");
+        json.push_str(if self.ibd_overlay_active { "true" } else { "false" });
+        json.push_str(",\"ibd_overlay_dirty_bytes\":");
+        json.push_str(&self.ibd_overlay_dirty_bytes.to_string());
+        json.push_str(",\"ibd_overlay_flushes\":");
+        json.push_str(&self.ibd_overlay_flushes.to_string());
+        json.push_str(",\"ibd_overlay_coalesced_ops\":");
+        json.push_str(&self.ibd_overlay_coalesced_ops.to_string());
+        json.push_str(",\"ibd_overlay_absorbed_ops\":");
+        json.push_str(&self.ibd_overlay_absorbed_ops.to_string());
         json.push('}');
         json
     }
@@ -549,6 +567,23 @@ impl StatsSnapshot {
         if let Some(value) = self.db_header_index_flushes_completed {
             gauge!("fluxd_db_header_index_flushes_completed_total", value);
         }
+        if let Some(value) = self.process_rss_bytes {
+            gauge!("fluxd_process_rss_bytes", value);
+        }
+        gauge!(
+            "fluxd_ibd_overlay_active",
+            if self.ibd_overlay_active { 1 } else { 0 }
+        );
+        gauge!("fluxd_ibd_overlay_dirty_bytes", self.ibd_overlay_dirty_bytes);
+        gauge!("fluxd_ibd_overlay_flushes_total", self.ibd_overlay_flushes);
+        gauge!(
+            "fluxd_ibd_overlay_coalesced_ops_total",
+            self.ibd_overlay_coalesced_ops
+        );
+        gauge!(
+            "fluxd_ibd_overlay_absorbed_ops_total",
+            self.ibd_overlay_absorbed_ops
+        );
 
         out
     }
@@ -808,6 +843,8 @@ pub fn snapshot_stats<S: KeyValueStore>(
         .map(ConnectMetrics::snapshot)
         .unwrap_or_default();
     let db = store.and_then(|store| store.fjall_telemetry_snapshot());
+    let overlay = store.map(Store::ibd_overlay_metrics).unwrap_or_default();
+    let process_rss_bytes = process_rss_bytes();
     let (mempool_size, mempool_bytes, mempool_max_bytes) = match mempool {
         Some(mempool) => match mempool.lock() {
             Ok(guard) => (
@@ -958,7 +995,25 @@ pub fn snapshot_stats<S: KeyValueStore>(
             .map(|db| db.address_delta_flushes_completed),
         db_header_index_segments: db.as_ref().map(|db| db.header_index_segments),
         db_header_index_flushes_completed: db.as_ref().map(|db| db.header_index_flushes_completed),
+        process_rss_bytes,
+        ibd_overlay_active: overlay.active,
+        ibd_overlay_dirty_bytes: overlay.dirty_bytes as u64,
+        ibd_overlay_flushes: overlay.flush_count,
+        ibd_overlay_coalesced_ops: overlay.total_coalesced_ops,
+        ibd_overlay_absorbed_ops: overlay.total_absorbed_ops,
     })
+}
+
+/// Returns current process resident set size (RSS) in bytes on Linux via `/proc/self/status`.
+pub fn process_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
 }
 
 pub fn hash256_to_hex(hash: &Hash256) -> String {

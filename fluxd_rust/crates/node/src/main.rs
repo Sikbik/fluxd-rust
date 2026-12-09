@@ -137,6 +137,7 @@ const READ_TIMEOUT_RETRIES: usize = 3;
 const BLOCK_READ_TIMEOUT_SECS: u64 = 30;
 const BLOCK_READ_TIMEOUT_RETRIES: usize = 2;
 const BLOCK_IDLE_SECS: u64 = 45;
+const BLOCK_STRAGGLER_IDLE_SECS: u64 = 12;
 const CONNECT_PIPELINE_IDLE_SECS: u64 = 120;
 const HEADERS_TIMEOUT_SECS_PROBE: u64 = 12;
 const HEADERS_TIMEOUT_SECS_BEHIND: u64 = 20;
@@ -6478,8 +6479,14 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     inflight_per_peer: usize,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    struct InFlightConnect {
+        hashes: HashSet<Hash256>,
+        handle: tokio::task::JoinHandle<Result<(), String>>,
+    }
+
     let idle_sleep = Duration::from_secs(IDLE_SLEEP_SECS);
     let verify_pool = Arc::new(VerifyPool::new(*verify_settings));
+    let mut in_flight_connect: Option<InFlightConnect> = None;
     let mut last_progress_height = chainstate
         .best_block()
         .map_err(|err| err.to_string())?
@@ -6489,24 +6496,46 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     let mut last_peer_refill_at = Instant::now() - Duration::from_secs(BLOCK_PEER_REFILL_SECS);
     loop {
         if *shutdown.borrow() {
+            if let Some(in_flight) = in_flight_connect.take() {
+                let _ = in_flight.handle.await;
+            }
             log_info!("Shutdown requested; stopping sync loop.");
             break;
         }
-        cap_header_gap(
-            chainstate.as_ref(),
-            header_lead,
-            write_lock.as_ref(),
-            &header_cursor,
-        )?;
-        if reorg_to_best_header(chainstate.as_ref(), write_lock.as_ref(), &params.consensus)? {
-            connect_stored_unconnected_blocks(
+        if in_flight_connect
+            .as_ref()
+            .is_some_and(|job| job.handle.is_finished())
+        {
+            if let Some(in_flight) = in_flight_connect.take() {
+                match in_flight.handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if !is_transient_block_error(&err) {
+                            return Err(err);
+                        }
+                        log_debug!("block connect failed (transient): {err}");
+                    }
+                    Err(err) => return Err(format!("block connect task failed: {err}")),
+                }
+            }
+        }
+        if in_flight_connect.is_none() {
+            cap_header_gap(
                 chainstate.as_ref(),
+                header_lead,
                 write_lock.as_ref(),
-                mempool.as_ref(),
-                fee_estimator.as_ref(),
-                params.as_ref(),
-                flags,
+                &header_cursor,
             )?;
+            if reorg_to_best_header(chainstate.as_ref(), write_lock.as_ref(), &params.consensus)? {
+                connect_stored_unconnected_blocks(
+                    chainstate.as_ref(),
+                    write_lock.as_ref(),
+                    mempool.as_ref(),
+                    fee_estimator.as_ref(),
+                    params.as_ref(),
+                    flags,
+                )?;
+            }
         }
         let best_block_height = chainstate
             .best_block()
@@ -6597,15 +6626,27 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             getdata_batch,
             inflight_per_peer,
         );
-        let mut missing = collect_missing_blocks(chainstate.as_ref(), max_fetch)?;
-        // Avoid re-downloading competing-fork blocks we have already pre-validated and buffered.
+        let in_flight_len = in_flight_connect
+            .as_ref()
+            .map_or(0, |job| job.hashes.len());
+        let mut missing = collect_missing_blocks(
+            chainstate.as_ref(),
+            max_fetch.saturating_add(in_flight_len),
+        )?;
+        // Exclude hashes already verifying/connecting in the overlapping background batch,
+        // and avoid re-downloading competing-fork blocks already pre-validated and buffered.
         missing.retain(|hash| {
-            chainstate
-                .unconnected_block_bytes(hash)
-                .ok()
-                .flatten()
-                .is_none()
+            let in_flight_has = in_flight_connect
+                .as_ref()
+                .is_some_and(|job| job.hashes.contains(hash));
+            !in_flight_has
+                && chainstate
+                    .unconnected_block_bytes(hash)
+                    .ok()
+                    .flatten()
+                    .is_none()
         });
+        missing.truncate(max_fetch);
         if !missing.is_empty() {
             if gap > 0 && last_progress_at.elapsed() > Duration::from_secs(BLOCK_STALL_SECS) {
                 log_warn!(
@@ -6657,31 +6698,78 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 }
                 last_progress_at = Instant::now();
             }
-            let fetch_result = fetch_blocks(
+            let download_future = download_blocks(
                 block_peer,
                 block_peers,
                 peer_book,
-                Arc::clone(&chainstate),
-                Arc::clone(&mempool),
-                Arc::clone(&fee_estimator),
                 Arc::clone(&metrics),
-                Arc::clone(&params),
                 &missing,
-                flags,
-                verify_settings,
-                Arc::clone(&verify_pool),
-                Arc::clone(&connect_metrics),
-                Arc::clone(&write_lock),
-                Arc::clone(&header_cursor),
                 getdata_batch,
                 inflight_per_peer,
             );
-            let fetch_result = tokio::select! {
+            let download_result = tokio::select! {
                 _ = shutdown.changed() => {
+                    if let Some(in_flight) = in_flight_connect.take() {
+                        let _ = in_flight.handle.await;
+                    }
                     log_info!("Shutdown requested; aborting block fetch.");
                     break;
                 }
-                result = fetch_result => result,
+                result = download_future => result,
+            };
+
+            // Before committing the newly downloaded batch (or handling download failure),
+            // finish any previous overlapping connect batch so heights commit in strict order.
+            let mut connect_err: Option<String> = None;
+            if let Some(in_flight) = in_flight_connect.take() {
+                match in_flight.handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => connect_err = Some(err),
+                    Err(err) => return Err(format!("block connect task failed: {err}")),
+                }
+            }
+            if let Some(err) = connect_err {
+                if !is_transient_block_error(&err) {
+                    return Err(err);
+                }
+                log_debug!("overlapping block connect failed: {err}");
+            }
+
+            let fetch_result: Result<(), String> = match download_result {
+                Ok(received) => {
+                    let in_flight_hashes: HashSet<Hash256> = missing.iter().copied().collect();
+                    let handle = spawn_connect_batch(
+                        Arc::clone(&chainstate),
+                        Arc::clone(&mempool),
+                        Arc::clone(&fee_estimator),
+                        Arc::clone(&metrics),
+                        Arc::clone(&params),
+                        flags.clone(),
+                        *verify_settings,
+                        Arc::clone(&verify_pool),
+                        Arc::clone(&connect_metrics),
+                        Arc::clone(&write_lock),
+                        Arc::clone(&header_cursor),
+                        missing,
+                        received,
+                    );
+                    if i64::from(gap) > (max_fetch as i64) {
+                        // During IBD, immediately overlap downloading the next batch while this
+                        // batch verifies and connects on background threads.
+                        in_flight_connect = Some(InFlightConnect {
+                            hashes: in_flight_hashes,
+                            handle,
+                        });
+                        Ok(())
+                    } else {
+                        // Near tip, await completion immediately for minimal latency.
+                        match handle.await {
+                            Ok(result) => result,
+                            Err(err) => Err(format!("block connect task failed: {err}")),
+                        }
+                    }
+                }
+                Err(err) => Err(err),
             };
             if let Err(err) = fetch_result {
                 if is_transient_block_error(&err) {
@@ -6737,6 +6825,17 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                     continue;
                 }
                 return Err(err);
+            }
+        } else if let Some(in_flight) = in_flight_connect.take() {
+            match in_flight.handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if !is_transient_block_error(&err) {
+                        return Err(err);
+                    }
+                    log_debug!("in-flight block connect failed: {err}");
+                }
+                Err(err) => return Err(format!("block connect task failed: {err}")),
             }
         } else {
             tokio::select! {
@@ -7590,123 +7689,23 @@ async fn request_headers(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_blocks<S: KeyValueStore + IbdBatchControl + 'static>(
-    peer: &mut Peer,
-    block_peers: &mut Vec<Peer>,
-    peer_book: Option<&HeaderPeerBook>,
+fn spawn_connect_batch<S: KeyValueStore + IbdBatchControl + 'static>(
     chainstate: Arc<ChainState<S>>,
     mempool: Arc<Mutex<mempool::Mempool>>,
     fee_estimator: Arc<Mutex<fee_estimator::FeeEstimator>>,
     metrics: Arc<SyncMetrics>,
     params: Arc<ChainParams>,
-    hashes: &[fluxd_consensus::Hash256],
-    flags: &ValidationFlags,
-    verify_settings: &VerifySettings,
+    flags: ValidationFlags,
+    verify_settings: VerifySettings,
     verify_pool: Arc<VerifyPool>,
     connect_metrics: Arc<ConnectMetrics>,
     write_lock: Arc<Mutex<()>>,
     header_cursor: Arc<Mutex<HeaderCursor>>,
-    getdata_batch: usize,
-    inflight_per_peer: usize,
-) -> Result<(), String> {
-    if hashes.is_empty() {
-        return Ok(());
-    }
-
-    if block_peers.is_empty() {
-        let addr = peer.addr();
-        let result = fetch_blocks_single(
-            peer,
-            chainstate,
-            mempool,
-            fee_estimator,
-            Arc::clone(&metrics),
-            params,
-            hashes,
-            flags,
-            verify_settings,
-            verify_pool,
-            connect_metrics,
-            write_lock,
-            header_cursor,
-            getdata_batch,
-            inflight_per_peer,
-        )
-        .await;
-        if let Some(peer_book) = peer_book {
-            match &result {
-                Ok(()) => peer_book.record_success(addr),
-                Err(err) => {
-                    peer_book.record_failure(addr);
-                    if let Some(secs) = block_peer_ban_secs(err) {
-                        peer_book.ban_for(addr, secs);
-                    }
-                }
-            }
-        }
-        return result;
-    }
-
-    fetch_blocks_multi(
-        peer,
-        block_peers,
-        peer_book,
-        chainstate,
-        mempool,
-        fee_estimator,
-        metrics,
-        params,
-        hashes,
-        flags,
-        verify_settings,
-        verify_pool,
-        connect_metrics,
-        write_lock,
-        header_cursor,
-        getdata_batch,
-        inflight_per_peer,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fetch_blocks_single<S: KeyValueStore + IbdBatchControl + 'static>(
-    peer: &mut Peer,
-    chainstate: Arc<ChainState<S>>,
-    mempool: Arc<Mutex<mempool::Mempool>>,
-    fee_estimator: Arc<Mutex<fee_estimator::FeeEstimator>>,
-    metrics: Arc<SyncMetrics>,
-    params: Arc<ChainParams>,
-    hashes: &[fluxd_consensus::Hash256],
-    flags: &ValidationFlags,
-    verify_settings: &VerifySettings,
-    verify_pool: Arc<VerifyPool>,
-    connect_metrics: Arc<ConnectMetrics>,
-    write_lock: Arc<Mutex<()>>,
-    header_cursor: Arc<Mutex<HeaderCursor>>,
-    getdata_batch: usize,
-    inflight_per_peer: usize,
-) -> Result<(), String> {
-    let mut pending: VecDeque<fluxd_consensus::Hash256> = hashes.iter().copied().collect();
-    let chunks: Vec<Vec<fluxd_consensus::Hash256>> = hashes
-        .chunks(getdata_batch)
-        .map(|chunk| chunk.to_vec())
-        .collect();
-    let download_start = Instant::now();
-    let mut received = fetch_blocks_on_peer_inner(peer, chunks, inflight_per_peer).await?;
-    metrics.record_download(received.len() as u64, download_start.elapsed());
-
-    let chainstate = Arc::clone(&chainstate);
-    let params = Arc::clone(&params);
-    let mempool = Arc::clone(&mempool);
-    let fee_estimator = Arc::clone(&fee_estimator);
-    let metrics = Arc::clone(&metrics);
-    let flags = flags.clone();
-    let verify_settings = *verify_settings;
-    let connect_metrics = Arc::clone(&connect_metrics);
-    let write_lock = Arc::clone(&write_lock);
-    let header_cursor = Arc::clone(&header_cursor);
-    let join = tokio::task::spawn_blocking(move || {
+    hashes: Vec<fluxd_consensus::Hash256>,
+    mut received: HashMap<fluxd_consensus::Hash256, ReceivedBlock>,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    let mut pending: VecDeque<fluxd_consensus::Hash256> = hashes.into();
+    tokio::task::spawn_blocking(move || {
         connect_pending(
             chainstate.as_ref(),
             mempool.as_ref(),
@@ -7722,40 +7721,90 @@ async fn fetch_blocks_single<S: KeyValueStore + IbdBatchControl + 'static>(
             &mut pending,
             &mut received,
         )
-    });
-    match join.await {
-        Ok(result) => result?,
-        Err(err) => return Err(format!("block connect task failed: {err}")),
-    }
-
-    Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_blocks_multi<S: KeyValueStore + IbdBatchControl + 'static>(
+async fn download_blocks(
+    peer: &mut Peer,
+    block_peers: &mut Vec<Peer>,
+    peer_book: Option<&HeaderPeerBook>,
+    metrics: Arc<SyncMetrics>,
+    hashes: &[fluxd_consensus::Hash256],
+    getdata_batch: usize,
+    inflight_per_peer: usize,
+) -> Result<HashMap<fluxd_consensus::Hash256, ReceivedBlock>, String> {
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    if block_peers.is_empty() {
+        let addr = peer.addr();
+        let result = download_blocks_single(
+            peer,
+            Arc::clone(&metrics),
+            hashes,
+            getdata_batch,
+            inflight_per_peer,
+        )
+        .await;
+        if let Some(peer_book) = peer_book {
+            match &result {
+                Ok(_) => peer_book.record_success(addr),
+                Err(err) => {
+                    peer_book.record_failure(addr);
+                    if let Some(secs) = block_peer_ban_secs(err) {
+                        peer_book.ban_for(addr, secs);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    download_blocks_multi(
+        peer,
+        block_peers,
+        peer_book,
+        metrics,
+        hashes,
+        getdata_batch,
+        inflight_per_peer,
+    )
+    .await
+}
+
+async fn download_blocks_single(
+    peer: &mut Peer,
+    metrics: Arc<SyncMetrics>,
+    hashes: &[fluxd_consensus::Hash256],
+    getdata_batch: usize,
+    inflight_per_peer: usize,
+) -> Result<HashMap<fluxd_consensus::Hash256, ReceivedBlock>, String> {
+    let chunks: Vec<Vec<fluxd_consensus::Hash256>> = hashes
+        .chunks(getdata_batch)
+        .map(|chunk| chunk.to_vec())
+        .collect();
+    let download_start = Instant::now();
+    let received = fetch_blocks_on_peer_inner(peer, chunks, inflight_per_peer).await?;
+    metrics.record_download(received.len() as u64, download_start.elapsed());
+    Ok(received)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_blocks_multi(
     block_peer: &mut Peer,
     block_peers: &mut Vec<Peer>,
     peer_book: Option<&HeaderPeerBook>,
-    chainstate: Arc<ChainState<S>>,
-    mempool: Arc<Mutex<mempool::Mempool>>,
-    fee_estimator: Arc<Mutex<fee_estimator::FeeEstimator>>,
     metrics: Arc<SyncMetrics>,
-    params: Arc<ChainParams>,
     hashes: &[fluxd_consensus::Hash256],
-    flags: &ValidationFlags,
-    verify_settings: &VerifySettings,
-    verify_pool: Arc<VerifyPool>,
-    connect_metrics: Arc<ConnectMetrics>,
-    write_lock: Arc<Mutex<()>>,
-    header_cursor: Arc<Mutex<HeaderCursor>>,
     getdata_batch: usize,
     inflight_per_peer: usize,
-) -> Result<(), String> {
+) -> Result<HashMap<fluxd_consensus::Hash256, ReceivedBlock>, String> {
     if hashes.is_empty() {
-        return Ok(());
+        return Ok(HashMap::new());
     }
 
-    let mut pending: VecDeque<fluxd_consensus::Hash256> = hashes.iter().copied().collect();
     let mut received: HashMap<fluxd_consensus::Hash256, ReceivedBlock> = HashMap::new();
 
     let mut peers = std::mem::take(block_peers);
@@ -7778,6 +7827,7 @@ async fn fetch_blocks_multi<S: KeyValueStore + IbdBatchControl + 'static>(
             .map(|chunk| chunk.to_vec())
             .collect();
         let queue = Arc::new(Mutex::new(VecDeque::from(chunks)));
+        let multi_peer = !peers.is_empty();
 
         let before = received.len();
         let download_start = Instant::now();
@@ -7786,15 +7836,24 @@ async fn fetch_blocks_multi<S: KeyValueStore + IbdBatchControl + 'static>(
             let queue = Arc::clone(&queue);
             join_set.spawn(async move {
                 let mut peer = peer;
-                let outcome =
-                    fetch_blocks_on_peer_queue_inner(&mut peer, &queue, inflight_per_peer).await;
+                let outcome = fetch_blocks_on_peer_queue_inner(
+                    &mut peer,
+                    &queue,
+                    inflight_per_peer,
+                    multi_peer,
+                )
+                .await;
                 (peer, outcome)
             });
         }
 
         let queue_for_block_peer = Arc::clone(&queue);
-        let block_peer_task =
-            fetch_blocks_on_peer_queue_inner(block_peer, &queue_for_block_peer, inflight_per_peer);
+        let block_peer_task = fetch_blocks_on_peer_queue_inner(
+            block_peer,
+            &queue_for_block_peer,
+            inflight_per_peer,
+            multi_peer,
+        );
         let peer_tasks = async move {
             let mut out = Vec::new();
             while let Some(result) = join_set.join_next().await {
@@ -7863,44 +7922,12 @@ async fn fetch_blocks_multi<S: KeyValueStore + IbdBatchControl + 'static>(
     if received.is_empty() {
         return Err("no blocks received from any peer".to_string());
     }
-    if let Some(next) = pending.front().copied() {
+    if let Some(next) = hashes.first().copied() {
         if !received.contains_key(&next) {
             return Err("peer download missing next tip block".to_string());
         }
     }
-    let chainstate = Arc::clone(&chainstate);
-    let params = Arc::clone(&params);
-    let mempool = Arc::clone(&mempool);
-    let fee_estimator = Arc::clone(&fee_estimator);
-    let metrics = Arc::clone(&metrics);
-    let flags = flags.clone();
-    let verify_settings = *verify_settings;
-    let connect_metrics = Arc::clone(&connect_metrics);
-    let write_lock = Arc::clone(&write_lock);
-    let header_cursor = Arc::clone(&header_cursor);
-    let join = tokio::task::spawn_blocking(move || {
-        connect_pending(
-            chainstate.as_ref(),
-            mempool.as_ref(),
-            fee_estimator.as_ref(),
-            params.as_ref(),
-            &flags,
-            metrics.as_ref(),
-            &verify_settings,
-            verify_pool.as_ref(),
-            connect_metrics.as_ref(),
-            write_lock.as_ref(),
-            &header_cursor,
-            &mut pending,
-            &mut received,
-        )
-    });
-    match join.await {
-        Ok(result) => result?,
-        Err(err) => return Err(format!("block connect task failed: {err}")),
-    }
-
-    Ok(())
+    Ok(received)
 }
 
 struct BlockPeerFetchOutcome {
@@ -7912,6 +7939,7 @@ async fn fetch_blocks_on_peer_queue_inner(
     peer: &mut Peer,
     queue: &Arc<Mutex<VecDeque<Vec<fluxd_consensus::Hash256>>>>,
     inflight_per_peer: usize,
+    multi_peer: bool,
 ) -> BlockPeerFetchOutcome {
     let mut received: HashMap<fluxd_consensus::Hash256, ReceivedBlock> = HashMap::new();
     let mut inflight: Vec<HashSet<fluxd_consensus::Hash256>> = Vec::new();
@@ -7921,6 +7949,10 @@ async fn fetch_blocks_on_peer_queue_inner(
             return None;
         };
         guard.pop_front()
+    };
+
+    let queue_is_empty = || -> bool {
+        queue.lock().map(|guard| guard.is_empty()).unwrap_or(true)
     };
 
     let inflight_target = inflight_per_peer.max(1);
@@ -7943,19 +7975,30 @@ async fn fetch_blocks_on_peer_queue_inner(
 
     let mut last_block_at = Instant::now();
     while !inflight.is_empty() {
-        if last_block_at.elapsed() > Duration::from_secs(BLOCK_IDLE_SECS) {
+        let tail_straggler = multi_peer && queue_is_empty();
+        let idle_limit = if tail_straggler {
+            BLOCK_STRAGGLER_IDLE_SECS
+        } else {
+            BLOCK_IDLE_SECS
+        };
+        let read_timeout = if tail_straggler {
+            BLOCK_STRAGGLER_IDLE_SECS
+        } else {
+            BLOCK_READ_TIMEOUT_SECS
+        };
+        let read_retries = if tail_straggler {
+            1
+        } else {
+            BLOCK_READ_TIMEOUT_RETRIES
+        };
+        if last_block_at.elapsed() > Duration::from_secs(idle_limit) {
             return BlockPeerFetchOutcome {
                 received,
                 error: Some("block peer stalled (no blocks received)".to_string()),
             };
         }
-        let (command, payload) = match read_message_with_timeout_opts(
-            peer,
-            BLOCK_READ_TIMEOUT_SECS,
-            BLOCK_READ_TIMEOUT_RETRIES,
-        )
-        .await
-        {
+        let (command, payload) =
+            match read_message_with_timeout_opts(peer, read_timeout, read_retries).await {
             Ok(message) => message,
             Err(err) => {
                 return BlockPeerFetchOutcome {
