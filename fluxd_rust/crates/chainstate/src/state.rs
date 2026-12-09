@@ -1212,8 +1212,15 @@ impl<S: KeyValueStore> ChainState<S> {
 
     /// Inserts a contiguous batch of checkpointed `CompactBlockHeader`s into `batch`.
     ///
-    /// Rejects any compact header at or above `latest_checkpoint_height(params)` so
-    /// uncheckpointed headers always require full PoW/PON validation.
+    /// Rejects any PoW compact header at or above `latest_checkpoint_height(params)` so
+    /// uncheckpointed PoW headers always require full Equihash validation.
+    ///
+    /// Note: C++ `fluxd` v9.1.0 (`main.cpp:7609-7631`) initiates a 2,000-header `cmpheaders`
+    /// batch whenever `start_height < latest_checkpoint` without clamping at `latest_checkpoint`,
+    /// causing a batch starting at e.g. 2,028,001 to straddle the 2,029,000 PON checkpoint.
+    /// Because PON `CCompactBlockHeader` carries the complete `BlockHeader` verbatim (no
+    /// omitted Equihash solution), PON headers at or above `latest_checkpoint` are routed
+    /// through full consensus header validation (`insert_header_with_pending_and_hash`).
     pub fn insert_compact_headers_batch(
         &self,
         headers: &[CompactBlockHeader],
@@ -1228,6 +1235,9 @@ impl<S: KeyValueStore> ChainState<S> {
                 primitive_types::U256::from_big_endian(&tip.chainwork),
             )
         });
+        let mut reorg_guard = None;
+        let mut difficulty_window: Option<DifficultyWindow> = None;
+        let mut mtp_window: Option<MtpWindow> = None;
         let mut results = Vec::with_capacity(headers.len());
         for compact in headers {
             let hash = compact.block_hash();
@@ -1240,6 +1250,63 @@ impl<S: KeyValueStore> ChainState<S> {
                 results.push((hash, existing));
                 continue;
             }
+
+            // Check if this header sits at or above `latest_cp`.
+            let next_height = if compact.header.prev_block == [0u8; 32]
+                && hash == params.hash_genesis_block
+            {
+                0
+            } else {
+                let prev_entry = header_entry_with_pending(
+                    self,
+                    Some(&pending),
+                    &compact.header.prev_block,
+                )?
+                .ok_or(ChainStateError::MissingHeader)?;
+                prev_entry.height + 1
+            };
+
+            if next_height >= latest_cp {
+                if !compact.header.is_pon() {
+                    return Err(ChainStateError::InvalidHeader(
+                        "cmpheaders sent for non-checkpointed block",
+                    ));
+                }
+                let guard = match reorg_guard {
+                    Some(g) => g,
+                    None => {
+                        let g = self.reorg_guard_snapshot(params)?;
+                        reorg_guard = Some(g);
+                        g
+                    }
+                };
+                if difficulty_window.is_none() {
+                    difficulty_window = DifficultyWindow::bootstrap(
+                        self,
+                        compact.header.prev_block,
+                        params,
+                        Some(&pending),
+                    );
+                }
+                if mtp_window.is_none() {
+                    mtp_window =
+                        MtpWindow::bootstrap(self, compact.header.prev_block, Some(&pending));
+                }
+                let (full_hash, entry) = self.insert_header_with_pending_and_hash(
+                    &compact.header,
+                    params,
+                    batch,
+                    &mut pending,
+                    &mut best,
+                    true,
+                    guard,
+                    &mut difficulty_window,
+                    &mut mtp_window,
+                )?;
+                results.push((full_hash, entry));
+                continue;
+            }
+
             let entry =
                 self.build_compact_header_entry(compact, params, latest_cp, Some(&pending))?;
             self.index.put_header(batch, &hash, &entry);
@@ -10570,7 +10637,7 @@ mod tests {
         assert_eq!(entries[1].0, hash1);
         assert_eq!(entries[1].1.height, 1);
 
-        // Height 2 == latest_checkpoint (2) must be rejected as compact header.
+        // Height 2 == latest_checkpoint (2) must be rejected as a PoW compact header.
         let mut batch2 = WriteBatch::new();
         let res = chainstate.insert_compact_headers_batch(
             &[CompactBlockHeader::from_header(h2)],
@@ -10583,6 +10650,91 @@ mod tests {
                 "cmpheaders sent for non-checkpointed block"
             ))
         ));
+
+        // PON compact headers carry the full BlockHeader verbatim, so a straddling
+        // C++ v9.1.0 `cmpheaders` batch crossing `latest_checkpoint` into PON blocks
+        // must validate and commit cleanly via full header verification.
+        let mut pon_params = chain_params(Network::Regtest);
+        pon_params.consensus.upgrades[UpgradeIndex::Pon as usize].activation_height = 1;
+        let pon_dir = std::env::temp_dir().join(format!(
+            "fluxd-cmpheaders-pon-straddle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&pon_dir);
+        let pon_store = Arc::new(MemoryStore::new());
+        let pon_blocks = FlatFileStore::new(&pon_dir, 1024 * 1024).unwrap();
+        let pon_undo = FlatFileStore::new_with_prefix(&pon_dir, "undo", 1024 * 1024).unwrap();
+        let pon_cs = ChainState::new(pon_store, pon_blocks, pon_undo);
+        let p0 = BlockHeader {
+            version: 4,
+            prev_block: [0u8; 32],
+            merkle_root: [0x11; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let ph0 = p0.hash();
+        let p1 = BlockHeader {
+            version: fluxd_primitives::block::PON_VERSION,
+            prev_block: ph0,
+            merkle_root: [0x22; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_030,
+            bits: 0x207f_ffff,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint {
+                hash: [0x33; 32],
+                index: 0,
+            },
+            block_sig: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+        };
+        let ph1 = p1.hash();
+        let p2 = BlockHeader {
+            version: fluxd_primitives::block::PON_VERSION,
+            prev_block: ph1,
+            merkle_root: [0x44; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_060,
+            bits: 0x207f_ffff,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint {
+                hash: [0x55; 32],
+                index: 0,
+            },
+            block_sig: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+        };
+        let ph2 = p2.hash();
+        pon_params.consensus.hash_genesis_block = ph0;
+        pon_params.consensus.checkpoints = vec![
+            fluxd_consensus::params::Checkpoint {
+                height: 0,
+                hash: ph0,
+            },
+            fluxd_consensus::params::Checkpoint {
+                height: 1,
+                hash: ph1,
+            },
+        ];
+        let mut pon_batch = WriteBatch::new();
+        let pon_compact = vec![
+            CompactBlockHeader::from_header(p0),
+            CompactBlockHeader::from_header(p1),
+            CompactBlockHeader::from_header(p2),
+        ];
+        let pon_entries = pon_cs
+            .insert_compact_headers_batch(&pon_compact, &pon_params.consensus, &mut pon_batch)
+            .expect("straddling PON cmpheaders batch must validate and commit");
+        pon_cs.commit_batch(pon_batch).expect("commit pon batch");
+        assert_eq!(pon_entries.len(), 3);
+        assert_eq!(pon_entries[2].0, ph2);
+        assert_eq!(pon_entries[2].1.height, 2);
+        let _ = std::fs::remove_dir_all(&pon_dir);
     }
 
     #[test]
