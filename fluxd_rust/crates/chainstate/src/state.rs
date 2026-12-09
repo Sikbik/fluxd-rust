@@ -2527,6 +2527,7 @@ impl<S: KeyValueStore> ChainState<S> {
             spent: Vec::new(),
             fluxnode: Vec::new(),
             fluxnode_extra: Vec::new(),
+            fluxnode_delegates: Vec::new(),
         };
         let mut seen_sprout_nullifiers = HashSet::new();
         let mut seen_sapling_nullifiers = HashSet::new();
