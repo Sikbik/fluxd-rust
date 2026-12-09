@@ -8,7 +8,8 @@ use fluxd_consensus::constants::{
     FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4, FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1,
     FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V1, FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V2,
     FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3, FLUXNODE_DOS_REMOVE_AMOUNT,
-    FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC, MAX_BLOCK_SIGOPS,
+    FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC,
+    FLUXNODE_START_TX_EXPIRATION_HEIGHT, FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2, MAX_BLOCK_SIGOPS,
     MAX_SCRIPT_SIZE, MIN_BLOCK_VERSION, MIN_PON_BLOCK_VERSION,
 };
 use fluxd_consensus::money::MAX_MONEY;
@@ -57,7 +58,7 @@ use crate::shielded::{
 };
 use crate::spentindex::{SpentIndex, SpentIndexDetails, SpentIndexValue};
 use crate::txindex::{TxIndex, TxLocation};
-use crate::undo::{BlockUndo, FluxnodeUndo, SpentOutput};
+use crate::undo::{BlockUndo, FluxnodeDelegateUndo, FluxnodeUndo, SpentOutput};
 use crate::utxo::{outpoint_key_bytes, OutPointKey, UtxoEntry, UtxoSet};
 use crate::validation::{validate_block_with_txids, ValidationError, ValidationFlags};
 use fluxd_pon::validation as pon_validation;
@@ -419,7 +420,7 @@ impl FluxnodePayeeKey {
         if !(1..=3).contains(&record.tier) {
             return None;
         }
-        if record.confirmed_height == 0 {
+        if record.status != FluxnodeStatus::Confirmed || record.confirmed_height == 0 {
             return None;
         }
         let has_last_paid = record.last_paid_height > 0;
@@ -460,6 +461,10 @@ struct FluxnodePaymentsCache {
     by_tier: [BTreeSet<FluxnodePayeeKey>; 3],
     key_by_outpoint: HashMap<OutPointKey, FluxnodePayeeKey>,
     meta_by_outpoint: HashMap<OutPointKey, FluxnodePaymentMeta>,
+    records_by_outpoint: HashMap<OutPointKey, FluxnodeRecord>,
+    started_by_start_height: BTreeSet<(u32, OutPointKey)>,
+    dos_by_start_height: BTreeSet<(u32, OutPointKey)>,
+    confirmed_by_last_confirm: BTreeSet<(u32, OutPointKey)>,
 }
 
 impl FluxnodePaymentsCache {
@@ -469,6 +474,10 @@ impl FluxnodePaymentsCache {
             by_tier: [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()],
             key_by_outpoint: HashMap::new(),
             meta_by_outpoint: HashMap::new(),
+            records_by_outpoint: HashMap::new(),
+            started_by_start_height: BTreeSet::new(),
+            dos_by_start_height: BTreeSet::new(),
+            confirmed_by_last_confirm: BTreeSet::new(),
         }
     }
 
@@ -476,10 +485,30 @@ impl FluxnodePaymentsCache {
         self.by_tier = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
         self.key_by_outpoint.clear();
         self.meta_by_outpoint.clear();
+        self.records_by_outpoint.clear();
+        self.started_by_start_height.clear();
+        self.dos_by_start_height.clear();
+        self.confirmed_by_last_confirm.clear();
         self.initialized = true;
     }
 
     fn remove_outpoint(&mut self, outpoint: &OutPointKey) {
+        if let Some(old_record) = self.records_by_outpoint.remove(outpoint) {
+            match old_record.status {
+                FluxnodeStatus::Started => {
+                    self.started_by_start_height
+                        .remove(&(old_record.start_height, *outpoint));
+                }
+                FluxnodeStatus::DosProtection => {
+                    self.dos_by_start_height
+                        .remove(&(old_record.start_height, *outpoint));
+                }
+                FluxnodeStatus::Confirmed => {
+                    self.confirmed_by_last_confirm
+                        .remove(&(old_record.last_confirmed_height, *outpoint));
+                }
+            }
+        }
         let old_meta = self.meta_by_outpoint.remove(outpoint);
         let old_key = self.key_by_outpoint.remove(outpoint);
         let Some(old_meta) = old_meta else {
@@ -496,8 +525,26 @@ impl FluxnodePaymentsCache {
 
     fn upsert_record(&mut self, record: &FluxnodeRecord) {
         let outpoint = outpoint_key_bytes(&record.collateral);
-        if self.meta_by_outpoint.contains_key(&outpoint) {
+        if self.records_by_outpoint.contains_key(&outpoint)
+            || self.meta_by_outpoint.contains_key(&outpoint)
+        {
             self.remove_outpoint(&outpoint);
+        }
+
+        self.records_by_outpoint.insert(outpoint, record.clone());
+        match record.status {
+            FluxnodeStatus::Started => {
+                self.started_by_start_height
+                    .insert((record.start_height, outpoint));
+            }
+            FluxnodeStatus::DosProtection => {
+                self.dos_by_start_height
+                    .insert((record.start_height, outpoint));
+            }
+            FluxnodeStatus::Confirmed => {
+                self.confirmed_by_last_confirm
+                    .insert((record.last_confirmed_height, outpoint));
+            }
         }
 
         let Some(key) = FluxnodePayeeKey::from_record(record) else {
@@ -1493,7 +1540,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     )));
                 }
                 if operator_pubkeys.contains_key(&start.collateral)
-                    || !self.fluxnode_start_allowed(&start.collateral, height, params)?
+                    || !self.fluxnode_start_allowed(&start.collateral)?
                 {
                     if let Ok(Some(record)) = self.fluxnode_record(&start.collateral) {
                         fluxd_log::log_debug!(
@@ -1573,7 +1620,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         )));
                     }
                     if operator_pubkeys.contains_key(collateral)
-                        || !self.fluxnode_start_allowed(collateral, height, params)?
+                        || !self.fluxnode_start_allowed(collateral)?
                     {
                         if let Ok(Some(record)) = self.fluxnode_record(collateral) {
                             fluxd_log::log_debug!(
@@ -1686,7 +1733,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         )));
                     }
                     if operator_pubkeys.contains_key(collateral)
-                        || !self.fluxnode_start_allowed(collateral, height, params)?
+                        || !self.fluxnode_start_allowed(collateral)?
                     {
                         if let Ok(Some(record)) = self.fluxnode_record(collateral) {
                             fluxd_log::log_debug!(
@@ -2017,43 +2064,12 @@ impl<S: KeyValueStore> ChainState<S> {
             .map_err(|_| ChainStateError::CorruptIndex("invalid fluxnode record"))
     }
 
-    fn fluxnode_start_allowed(
-        &self,
-        outpoint: &OutPoint,
-        height: i32,
-        params: &ChainParams,
-    ) -> Result<bool, ChainStateError> {
-        let Ok(height_u32) = u32::try_from(height) else {
-            return Ok(true);
-        };
-        let Some(record) = self.fluxnode_record(outpoint)? else {
-            return Ok(true);
-        };
-
-        if record.last_confirmed_height == record.start_height {
-            if record.start_height == height_u32 {
-                return Ok(true);
-            }
-            let dos_remove_v1 = u32::try_from(FLUXNODE_DOS_REMOVE_AMOUNT).unwrap_or_default();
-            let dos_remove_v2 = u32::try_from(FLUXNODE_DOS_REMOVE_AMOUNT_V2).unwrap_or_default();
-            let removal_height_v1 = record.start_height.saturating_add(dos_remove_v1);
-            let upgrade_height = i32::try_from(removal_height_v1).unwrap_or(i32::MAX);
-            let pon_active_at_unban = network_upgrade_active(
-                upgrade_height,
-                &params.consensus.upgrades,
-                UpgradeIndex::Pon,
-            );
-            let removal_height = if pon_active_at_unban {
-                record.start_height.saturating_add(dos_remove_v2)
-            } else {
-                removal_height_v1
-            };
-            return Ok(height_u32 > removal_height);
-        }
-
-        let expire_height =
-            fluxnode_confirm_expire_height(record.last_confirmed_height, &params.consensus);
-        Ok(height_u32 > expire_height)
+    fn fluxnode_start_allowed(&self, outpoint: &OutPoint) -> Result<bool, ChainStateError> {
+        // Matches C++ CheckNewStartTx (`fluxnode.cpp:445-477`) + CheckIfConfirmed (`main.cpp:1507`):
+        // a START tx is allowed iff the collateral is not currently in Started, DosProtection,
+        // or Confirmed state. Expired DoS and Confirmed records are deleted from `Column::Fluxnode`
+        // when their expiration block connects.
+        Ok(self.fluxnode_record(outpoint)?.is_none())
     }
 
     fn ensure_fluxnode_payments_cache_loaded(&self) -> Result<(), ChainStateError> {
@@ -2133,10 +2149,7 @@ impl<S: KeyValueStore> ChainState<S> {
         pay_height: i32,
         params: &ChainParams,
     ) -> Result<Option<(OutPoint, Vec<u8>)>, ChainStateError> {
-        if !(1..=3).contains(&tier) {
-            return Ok(None);
-        }
-        if pay_height < 0 {
+        if !(1..=3).contains(&tier) || pay_height < 0 {
             return Ok(None);
         }
         self.ensure_fluxnode_payments_cache_loaded()?;
@@ -2144,84 +2157,42 @@ impl<S: KeyValueStore> ChainState<S> {
         let tier_index = (tier - 1) as usize;
         let pay_height_u32 =
             u32::try_from(pay_height).map_err(|_| ChainStateError::ValueOutOfRange)?;
-        let mut removed = 0usize;
-        let mut last_reason = "none";
+        let mut skip = 0usize;
 
+        // Read-only traversal: `FluxnodePaymentsCache` is mutated ONLY in `commit_batch`
+        // so rejected blocks, competing forks, and dry-run proposals can never evict entries.
         loop {
             let (key, meta) = {
-                let mut cache = self.fluxnode_payments.lock().map_err(|_| {
+                let cache = self.fluxnode_payments.lock().map_err(|_| {
                     ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
                 })?;
-                let Some(key) = cache.by_tier[tier_index].iter().next().copied() else {
-                    if removed > 0 {
-                        fluxd_log::log_debug!(
-                            "no eligible fluxnodes for tier {} at pay height {} after removing {} entries (last={})",
-                            tier, pay_height, removed, last_reason
-                        );
-                    }
+                let Some(key) = cache.by_tier[tier_index].iter().nth(skip).copied() else {
                     return Ok(None);
                 };
                 let Some(meta) = cache.meta_by_outpoint.get(&key.outpoint).copied() else {
-                    cache.by_tier[tier_index].remove(&key);
-                    cache.key_by_outpoint.remove(&key.outpoint);
-                    removed = removed.saturating_add(1);
-                    last_reason = "missing_meta";
+                    skip += 1;
                     continue;
                 };
                 (key, meta)
             };
+            skip += 1;
 
             if meta.tier != tier {
-                let mut cache = self.fluxnode_payments.lock().map_err(|_| {
-                    ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
-                })?;
-                cache.remove_outpoint(&key.outpoint);
-                removed = removed.saturating_add(1);
-                last_reason = "tier_mismatch";
                 continue;
             }
-
-            let expired = fluxnode_confirm_expired_for_pay_height(
+            if fluxnode_confirm_expired_for_pay_height(
                 pay_height_u32,
                 meta.last_confirmed_height,
                 &params.consensus,
-            );
-            if expired {
-                let mut cache = self.fluxnode_payments.lock().map_err(|_| {
-                    ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
-                })?;
-                cache.remove_outpoint(&key.outpoint);
-                removed = removed.saturating_add(1);
-                last_reason = "expired";
+            ) {
                 continue;
             }
 
-            let bytes = key.outpoint.as_bytes();
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&bytes[..32]);
-            let mut index_bytes = [0u8; 4];
-            index_bytes.copy_from_slice(&bytes[32..36]);
-            let outpoint = OutPoint {
-                hash,
-                index: u32::from_le_bytes(index_bytes),
-            };
-
+            let outpoint = key.outpoint.to_outpoint();
             let Some(utxo) = self.utxo_entry(&outpoint)? else {
-                let mut cache = self.fluxnode_payments.lock().map_err(|_| {
-                    ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
-                })?;
-                cache.remove_outpoint(&key.outpoint);
-                removed = removed.saturating_add(1);
-                last_reason = "missing_utxo";
                 continue;
             };
             if !fluxnode_collateral_matches_tier(pay_height, utxo.value, tier, &params.fluxnode) {
-                let mut cache = self.fluxnode_payments.lock().map_err(|_| {
-                    ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
-                })?;
-                cache.remove_outpoint(&key.outpoint);
-                removed = removed.saturating_add(1);
-                last_reason = "collateral_mismatch";
                 continue;
             }
             let script_pubkey = self.fluxnode_payee_script(&utxo, meta, params)?;
@@ -2629,6 +2600,12 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut fluxnode_operator_pubkeys: HashMap<OutPoint, Vec<u8>> = HashMap::new();
         let mut fluxnode_sig_checks: Vec<FluxnodeSigCheck> = Vec::new();
         let mut fluxnode_start_meta: HashMap<OutPoint, FluxnodeStartMeta> = HashMap::new();
+        let mut initial_confirmed_in_block: HashSet<OutPointKey> = HashSet::new();
+        let mut update_confirmed_in_block: HashSet<OutPointKey> = HashSet::new();
+        let mut fluxnode_before: HashMap<OutPointKey, (OutPoint, Option<FluxnodeRecord>)> =
+            HashMap::new();
+        let mut delegate_before: HashMap<OutPointKey, (OutPoint, Option<Vec<u8>>)> = HashMap::new();
+        let mut fluxnode_overlay: HashMap<OutPointKey, Option<FluxnodeRecord>> = HashMap::new();
         let mut fluxnode_tx_time = Duration::ZERO;
         let mut fluxnode_tx_count = 0u64;
         let mut fluxnode_sig_time = Duration::ZERO;
@@ -2920,14 +2897,38 @@ impl<S: KeyValueStore> ChainState<S> {
                     .ok_or(ChainStateError::ValueOutOfRange)?;
             }
 
-            if let Some(entry) = fluxnode_undo_entry(&self.store, tx)? {
-                undo.fluxnode.push(entry);
+            if let Some(collateral) = fluxnode_collateral(tx) {
+                let key = outpoint_key_bytes(collateral);
+                if !fluxnode_before.contains_key(&key) {
+                    let prev = self.fluxnode_record(collateral)?;
+                    fluxnode_before.insert(key, (collateral.clone(), prev));
+                }
+                if fluxnode_updates_delegates(tx) && !delegate_before.contains_key(&key) {
+                    let prev = self.store.get(Column::FluxnodeDelegates, key.as_bytes())?;
+                    delegate_before.insert(key, (collateral.clone(), prev));
+                }
+                if let Some(update_type) = fluxnode_confirm_update_type(tx) {
+                    match update_type {
+                        0 => {
+                            initial_confirmed_in_block.insert(key);
+                        }
+                        1 => {
+                            update_confirmed_in_block.insert(key);
+                        }
+                        _ => {}
+                    }
+                }
             }
             let start_operator = fluxnode_start_operator_pubkey(tx);
             let start_meta_entry = start_operator
                 .as_ref()
                 .and_then(|(collateral, _)| fluxnode_start_meta.get(collateral).copied());
-            apply_fluxnode_tx(&self.store, &mut batch, tx, height as u32, start_meta_entry)?;
+            if let Some(updated_record) =
+                apply_fluxnode_tx(&self.store, &mut batch, tx, height as u32, start_meta_entry)?
+            {
+                let key = outpoint_key_bytes(&updated_record.collateral);
+                fluxnode_overlay.insert(key, Some(updated_record));
+            }
             if let Some((collateral, operator_pubkey)) = start_operator {
                 fluxnode_operator_pubkeys.insert(collateral, operator_pubkey);
             }
@@ -3120,48 +3121,206 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
+        // Block-end FluxNode 3-state transitions matching C++ `main.cpp:4117-4130` & `Flush()`:
+        // 1. Expired Started -> DosProtection (`CheckForExpiredStartTx`)
+        // 2. Expired DosProtection -> Deleted (`GetUndoDataForExpiredFluxnodeDosScores`)
+        // 3. Expired / transition-invalid / spent Confirmed -> Deleted (`GetUndoDataForExpiredConfirmFluxnodes`)
+        // 4. Paid FluxNodes -> update `last_paid_height` ONLY if still Confirmed after step 3.
+        self.ensure_fluxnode_payments_cache_loaded()?;
+        let (started_to_dos, dos_to_delete, confirmed_to_delete) = {
+            let cache = self.fluxnode_payments.lock().map_err(|_| {
+                ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
+            })?;
+            let pon_active =
+                network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon);
+
+            // 1. CheckForExpiredStartTx (`fluxnode.cpp:479-508`)
+            let start_exp = if pon_active {
+                FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
+            } else {
+                FLUXNODE_START_TX_EXPIRATION_HEIGHT
+            };
+            let mut started_to_dos: Vec<FluxnodeRecord> = Vec::new();
+            if height >= start_exp {
+                let removal_height = (height - start_exp) as u32;
+                let min_key = OutPointKey::new(&OutPoint {
+                    hash: [0u8; 32],
+                    index: 0,
+                });
+                let max_key = OutPointKey::new(&OutPoint {
+                    hash: [0xff; 32],
+                    index: u32::MAX,
+                });
+                for &(_, key) in cache
+                    .started_by_start_height
+                    .range((removal_height, min_key)..=(removal_height, max_key))
+                {
+                    if initial_confirmed_in_block.contains(&key) {
+                        continue;
+                    }
+                    if let Some(record) = cache.records_by_outpoint.get(&key) {
+                        started_to_dos.push(record.clone());
+                    }
+                }
+            }
+
+            // 2. GetUndoDataForExpiredFluxnodeDosScores (`fluxnode.cpp:205-229`)
+            let dos_remove = if pon_active {
+                FLUXNODE_DOS_REMOVE_AMOUNT_V2
+            } else {
+                FLUXNODE_DOS_REMOVE_AMOUNT
+            };
+            let mut dos_to_delete: Vec<FluxnodeRecord> = Vec::new();
+            if height >= dos_remove {
+                let undo_height = (height - dos_remove) as u32;
+                let min_key = OutPointKey::new(&OutPoint {
+                    hash: [0u8; 32],
+                    index: 0,
+                });
+                let max_key = OutPointKey::new(&OutPoint {
+                    hash: [0xff; 32],
+                    index: u32::MAX,
+                });
+                let range_start = if pon_active {
+                    (0u32, min_key)
+                } else {
+                    (undo_height, min_key)
+                };
+                for &(_, key) in cache
+                    .dos_by_start_height
+                    .range(range_start..=(undo_height, max_key))
+                {
+                    if let Some(record) = cache.records_by_outpoint.get(&key) {
+                        dos_to_delete.push(record.clone());
+                    }
+                }
+            }
+
+            // 3. GetUndoDataForExpiredConfirmFluxnodes (`fluxnode.cpp:231-291`)
+            let mut expired_keys: HashSet<OutPointKey> = HashSet::new();
+            let mut confirmed_to_delete: Vec<FluxnodeRecord> = Vec::new();
+
+            // 3a. Collateral transition enforcement (`fluxnode.cpp:261-273`)
+            if fluxd_fluxnode::validation::should_enforce_new_collateral(height as i64, params) {
+                let enforced = fluxd_fluxnode::validation::enforced_tiers(height as i64, params);
+                for (&key, record) in &cache.records_by_outpoint {
+                    if record.status != FluxnodeStatus::Confirmed {
+                        continue;
+                    }
+                    let tier_enforced = match record.tier {
+                        1 => enforced.contains(&fluxd_fluxnode::validation::FluxnodeTier::Cumulus),
+                        2 => enforced.contains(&fluxd_fluxnode::validation::FluxnodeTier::Nimbus),
+                        3 => enforced.contains(&fluxd_fluxnode::validation::FluxnodeTier::Stratus),
+                        _ => false,
+                    };
+                    if tier_enforced
+                        && !fluxnode_collateral_matches_tier(
+                            height,
+                            record.collateral_value,
+                            record.tier,
+                            &params.fluxnode,
+                        )
+                        && expired_keys.insert(key)
+                    {
+                        confirmed_to_delete.push(record.clone());
+                    }
+                }
+            }
+
+            // 3b. Confirmation timeout (`fluxnode.cpp:276-282`)
+            let exp_count = fluxnode_confirm_expiration_count(height, consensus) as i32;
+            if height > exp_count {
+                let height_to_expire = (height - exp_count) as u32;
+                let min_key = OutPointKey::new(&OutPoint {
+                    hash: [0u8; 32],
+                    index: 0,
+                });
+                for &(_, key) in cache
+                    .confirmed_by_last_confirm
+                    .range(..(height_to_expire, min_key))
+                {
+                    if update_confirmed_in_block.contains(&key) {
+                        continue;
+                    }
+                    if expired_keys.insert(key) {
+                        if let Some(record) = cache.records_by_outpoint.get(&key) {
+                            confirmed_to_delete.push(record.clone());
+                        }
+                    }
+                }
+            }
+
+            // 3c. Spent collateral outpoints (`fluxnode.cpp:285-290`)
+            for &spent_key in &spent_outpoints {
+                if let Some(record) = cache.records_by_outpoint.get(&spent_key) {
+                    if record.status == FluxnodeStatus::Confirmed && expired_keys.insert(spent_key) {
+                        confirmed_to_delete.push(record.clone());
+                    }
+                }
+            }
+
+            (started_to_dos, dos_to_delete, confirmed_to_delete)
+        };
+
+        for mut record in started_to_dos {
+            let key = outpoint_key_bytes(&record.collateral);
+            fluxnode_before
+                .entry(key)
+                .or_insert_with(|| (record.collateral.clone(), Some(record.clone())));
+            record.status = FluxnodeStatus::DosProtection;
+            batch.put(Column::Fluxnode, key.as_bytes(), record.encode());
+            fluxnode_overlay.insert(key, Some(record));
+        }
+
+        for record in dos_to_delete {
+            let key = outpoint_key_bytes(&record.collateral);
+            fluxnode_before
+                .entry(key)
+                .or_insert_with(|| (record.collateral.clone(), Some(record)));
+            batch.delete(Column::Fluxnode, key.as_bytes());
+            fluxnode_overlay.insert(key, None);
+        }
+
+        for record in confirmed_to_delete {
+            let key = outpoint_key_bytes(&record.collateral);
+            fluxnode_before
+                .entry(key)
+                .or_insert_with(|| (record.collateral.clone(), Some(record)));
+            batch.delete(Column::Fluxnode, key.as_bytes());
+            fluxnode_overlay.insert(key, None);
+        }
+
+        // 4. Update paid nodes ONLY if still present in Confirmed state after step 3 (`fluxnode.cpp:1308-1314`).
         if !paid_fluxnodes.is_empty() {
             for collateral in &paid_fluxnodes {
                 let key = outpoint_key_bytes(collateral);
-                let mut record_in_batch = None;
-                for op in batch.iter() {
-                    match op {
-                        WriteOp::Put {
-                            column,
-                            key: op_key,
-                            value,
-                        } if *column == Column::Fluxnode && op_key.as_slice() == key.as_bytes() => {
-                            record_in_batch = Some(Some(value.as_slice()));
-                        }
-                        WriteOp::Delete {
-                            column,
-                            key: op_key,
-                        } if *column == Column::Fluxnode && op_key.as_slice() == key.as_bytes() => {
-                            record_in_batch = Some(None);
-                        }
-                        _ => {}
-                    }
-                }
-
-                let Some(mut record) = (match record_in_batch {
-                    Some(Some(bytes)) => FluxnodeRecord::decode(bytes).map(Some).map_err(|_| {
-                        ChainStateError::CorruptIndex("invalid fluxnode record bytes in batch")
-                    })?,
-                    Some(None) => None,
+                let current = match fluxnode_overlay.get(&key) {
+                    Some(opt) => opt.clone(),
                     None => self.fluxnode_record(collateral)?,
-                }) else {
-                    return Err(ChainStateError::CorruptIndex(
-                        "missing fluxnode record for deterministic payout",
-                    ));
                 };
-
-                undo.fluxnode_extra.push(FluxnodeUndo {
-                    collateral: collateral.clone(),
-                    prev: Some(record.clone()),
-                });
+                let Some(mut record) = current else {
+                    // Node was expired or had its collateral spent in this same block.
+                    continue;
+                };
+                if record.status != FluxnodeStatus::Confirmed {
+                    continue;
+                }
+                if !fluxnode_before.contains_key(&key) {
+                    let prev = self.fluxnode_record(collateral)?;
+                    fluxnode_before.insert(key, (collateral.clone(), prev));
+                }
                 record.last_paid_height = height as u32;
                 batch.put(Column::Fluxnode, key.as_bytes(), record.encode());
+                fluxnode_overlay.insert(key, Some(record));
             }
+        }
+
+        for (collateral, prev) in fluxnode_before.into_values() {
+            undo.fluxnode_extra.push(FluxnodeUndo { collateral, prev });
+        }
+        for (collateral, prev) in delegate_before.into_values() {
+            undo.fluxnode_delegates
+                .push(FluxnodeDelegateUndo { collateral, prev });
         }
 
         let anchor_finalize_start = Instant::now();
@@ -3513,6 +3672,19 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         undo.fluxnode_extra.clear();
 
+        for entry in undo.fluxnode_delegates.iter().rev() {
+            let key = outpoint_key_bytes(&entry.collateral);
+            match &entry.prev {
+                Some(bytes) => {
+                    batch.put(Column::FluxnodeDelegates, key.as_bytes(), bytes.as_slice());
+                }
+                None => {
+                    batch.delete(Column::FluxnodeDelegates, key.as_bytes());
+                }
+            }
+        }
+        undo.fluxnode_delegates.clear();
+
         for (tx_index, tx) in block.transactions.iter().enumerate().rev() {
             let txid = tx.txid()?;
             for (output_index, output) in tx.vout.iter().enumerate() {
@@ -3590,22 +3762,24 @@ impl<S: KeyValueStore> ChainState<S> {
                 }
             }
 
-            if let Some(collateral) = fluxnode_collateral(tx) {
-                let entry = undo.fluxnode.pop().ok_or(ChainStateError::CorruptIndex(
-                    "block undo fluxnode mismatch",
-                ))?;
-                if &entry.collateral != collateral {
-                    return Err(ChainStateError::CorruptIndex(
-                        "block undo fluxnode collateral mismatch",
-                    ));
-                }
-                let key = outpoint_key_bytes(&entry.collateral);
-                match &entry.prev {
-                    Some(record) => {
-                        batch.put(Column::Fluxnode, key.as_bytes(), record.encode());
+            if !undo.fluxnode.is_empty() {
+                if let Some(collateral) = fluxnode_collateral(tx) {
+                    let entry = undo.fluxnode.pop().ok_or(ChainStateError::CorruptIndex(
+                        "block undo fluxnode mismatch",
+                    ))?;
+                    if &entry.collateral != collateral {
+                        return Err(ChainStateError::CorruptIndex(
+                            "block undo fluxnode collateral mismatch",
+                        ));
                     }
-                    None => {
-                        batch.delete(Column::Fluxnode, key.as_bytes());
+                    let key = outpoint_key_bytes(&entry.collateral);
+                    match &entry.prev {
+                        Some(record) => {
+                            batch.put(Column::Fluxnode, key.as_bytes(), record.encode());
+                        }
+                        None => {
+                            batch.delete(Column::Fluxnode, key.as_bytes());
+                        }
                     }
                 }
             }
@@ -5203,6 +5377,27 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 }
 
+fn fluxnode_confirm_update_type(tx: &Transaction) -> Option<u8> {
+    match tx.fluxnode.as_ref()? {
+        FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm))
+        | FluxnodeTx::V6(FluxnodeTxV6::Confirm(confirm)) => Some(confirm.update_type),
+        _ => None,
+    }
+}
+
+fn fluxnode_updates_delegates(tx: &Transaction) -> bool {
+    match tx.fluxnode.as_ref() {
+        Some(FluxnodeTx::V6(FluxnodeTxV6::Start(start))) => {
+            start.using_delegates
+                && start
+                    .delegates
+                    .as_ref()
+                    .is_some_and(|delegates| delegates.kind == FluxnodeDelegates::UPDATE)
+        }
+        _ => false,
+    }
+}
+
 fn fluxnode_collateral(tx: &Transaction) -> Option<&OutPoint> {
     match tx.fluxnode.as_ref()? {
         FluxnodeTx::V5(FluxnodeTxV5::Start(start)) => Some(&start.collateral),
@@ -5237,27 +5432,6 @@ fn spent_address_info(script_pubkey: &[u8]) -> (u32, [u8; 20]) {
         return (2, hash);
     }
     (0, [0u8; 20])
-}
-
-fn fluxnode_undo_entry<S: KeyValueStore>(
-    store: &S,
-    tx: &Transaction,
-) -> Result<Option<FluxnodeUndo>, ChainStateError> {
-    let Some(collateral) = fluxnode_collateral(tx) else {
-        return Ok(None);
-    };
-    let key = outpoint_key_bytes(collateral);
-    let prev = match store.get(Column::Fluxnode, key.as_bytes())? {
-        Some(bytes) => Some(
-            FluxnodeRecord::decode(&bytes)
-                .map_err(|_| ChainStateError::CorruptIndex("invalid fluxnode record"))?,
-        ),
-        None => None,
-    };
-    Ok(Some(FluxnodeUndo {
-        collateral: collateral.clone(),
-        prev,
-    }))
 }
 
 fn money_range(value: i64) -> bool {
@@ -7367,8 +7541,120 @@ mod tests {
             start.sig = sig_bytes.to_vec();
         }
 
-        let params = chain_params(Network::Regtest);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        params.fluxnode.start_payments_height = i64::MAX;
+
+        // Seed parent header at height 60 and connect blocks 61 (not yet expired: 1 < 61-60 is false)
+        // and 62 (expired: 1 < 62-60 is true).
+        let connect_empty_block_at = |height: i32, prev_hash: Hash256| -> Hash256 {
+            let coinbase = make_tx(
+                vec![TxIn {
+                    prevout: OutPoint::null(),
+                    script_sig: vec![0x01, height as u8],
+                    sequence: u32::MAX,
+                }],
+                vec![TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            let header = BlockHeader {
+                version: CURRENT_VERSION,
+                prev_block: prev_hash,
+                merkle_root: [height as u8; 32],
+                final_sapling_root: [0u8; 32],
+                time: 1_700_000_000 + (height as u32) * 30,
+                bits: 0x207fffff,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            let hash = header.hash();
+            let mut hbatch = WriteBatch::new();
+            chainstate.index.put_header(
+                &mut hbatch,
+                &hash,
+                &HeaderEntry {
+                    prev_hash,
+                    skip_hash: prev_hash,
+                    height,
+                    time: header.time,
+                    bits: header.bits,
+                    chainwork: [0u8; 32],
+                    status: status_with_header(0),
+                },
+            );
+            chainstate.commit_batch(hbatch).expect("commit header");
+            let block = Block {
+                header,
+                transactions: vec![coinbase],
+            };
+            let batch = chainstate
+                .connect_block(
+                    &block,
+                    height,
+                    &params,
+                    &ValidationFlags::default(),
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("connect block");
+            chainstate.commit_batch(batch).expect("commit block");
+            hash
+        };
+
+        let prev60 = [0x90; 32];
+        let mut init_batch = WriteBatch::new();
+        chainstate.index.put_header(
+            &mut init_batch,
+            &prev60,
+            &HeaderEntry {
+                prev_hash: [0u8; 32],
+                skip_hash: [0u8; 32],
+                height: 60,
+                time: 1_700_000_000,
+                bits: 0x207fffff,
+                chainwork: [0u8; 32],
+                status: status_with_block(status_with_header(0)),
+            },
+        );
+        init_batch.put(Column::Meta, VALUE_POOLS_KEY, ValuePools::default().encode());
+        chainstate.index.set_height_hash(&mut init_batch, 60, &prev60);
+        chainstate.index.set_best_block(&mut init_batch, &prev60);
+        chainstate.commit_batch(init_batch).expect("seed tip 60");
+
         let mut start_meta = HashMap::new();
+        // Height 61: 61 - 60 = 1, last_confirmed=1 is NOT < 1 => still Confirmed, restart rejected.
+        let hash61 = connect_empty_block_at(61, prev60);
+        assert!(chainstate
+            .fluxnode_record(&collateral_outpoint)
+            .expect("record")
+            .is_some());
+        assert!(chainstate
+            .validate_fluxnode_tx(
+                &tx,
+                &txid,
+                FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &HashMap::new(),
+                None,
+                &mut start_meta,
+            )
+            .is_err());
+
+        // Height 62: 62 - 60 = 2, last_confirmed=1 < 2 => expired and deleted, restart allowed.
+        let hash62 = connect_empty_block_at(62, hash61);
+        assert!(chainstate
+            .fluxnode_record(&collateral_outpoint)
+            .expect("record")
+            .is_none());
         chainstate
             .validate_fluxnode_tx(
                 &tx,
@@ -7381,7 +7667,19 @@ mod tests {
                 None,
                 &mut start_meta,
             )
-            .expect("start tx valid after expiration");
+            .expect("start tx valid after confirm expiration");
+
+        // Disconnect height 62: confirmed record must be restored cleanly!
+        let undo_batch = chainstate.disconnect_block(&hash62).expect("disconnect 62");
+        chainstate.commit_batch(undo_batch).expect("commit disconnect 62");
+        assert_eq!(
+            chainstate
+                .fluxnode_record(&collateral_outpoint)
+                .expect("restored record")
+                .expect("must exist")
+                .status,
+            FluxnodeStatus::Confirmed
+        );
     }
 
     #[test]
@@ -7531,28 +7829,34 @@ mod tests {
             .expect("store utxo");
 
         let start_height = 2_019_752u32;
+        let op_key_id = fluxd_fluxnode::storage::dedupe_key(&operator_pubkey.serialize());
         let record = FluxnodeRecord {
             collateral: collateral_outpoint.clone(),
-            status: FluxnodeStatus::DosProtection,
+            status: FluxnodeStatus::Started,
             tier: 1,
             start_height,
             confirmed_height: 0,
-            last_confirmed_height: start_height,
+            last_confirmed_height: 0,
             last_paid_height: 0,
             collateral_value: 1_000 * COIN,
-            operator_pubkey: KeyId([0x11; 32]),
+            operator_pubkey: op_key_id,
             collateral_pubkey: None,
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
         };
-        store
-            .put(
-                Column::Fluxnode,
-                outpoint_key_bytes(&collateral_outpoint).as_bytes(),
-                &record.encode(),
-            )
-            .expect("store record");
+        let mut seed = WriteBatch::new();
+        seed.put(
+            Column::FluxnodeKey,
+            op_key_id.0,
+            operator_pubkey.serialize().as_slice(),
+        );
+        seed.put(
+            Column::Fluxnode,
+            outpoint_key_bytes(&collateral_outpoint).as_bytes(),
+            record.encode(),
+        );
+        chainstate.commit_batch(seed).expect("store started record");
 
         let mut tx = Transaction {
             f_overwintered: false,
@@ -7588,8 +7892,160 @@ mod tests {
             start.sig = sig_bytes.to_vec();
         }
 
-        let params = chain_params(Network::Mainnet);
+        let mut params = chain_params(Network::Mainnet);
+        params.consensus.checkpoints.clear();
+        params.fluxnode.start_payments_height = i64::MAX;
+
+        let connect_at = |height: i32, prev_hash: Hash256| -> Hash256 {
+            let coinbase = make_tx(
+                vec![TxIn {
+                    prevout: OutPoint::null(),
+                    script_sig: vec![0x01, (height & 0xff) as u8],
+                    sequence: u32::MAX,
+                }],
+                vec![TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            let header = BlockHeader {
+                version: CURRENT_VERSION,
+                prev_block: prev_hash,
+                merkle_root: [(height & 0xff) as u8; 32],
+                final_sapling_root: sapling_empty_root_hash(),
+                time: 1_700_000_000 + (height as u32),
+                bits: 0x207fffff,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            let hash = header.hash();
+            let mut hbatch = WriteBatch::new();
+            chainstate.index.put_header(
+                &mut hbatch,
+                &hash,
+                &HeaderEntry {
+                    prev_hash,
+                    skip_hash: prev_hash,
+                    height,
+                    time: header.time,
+                    bits: header.bits,
+                    chainwork: [0u8; 32],
+                    status: status_with_header(0),
+                },
+            );
+            chainstate.commit_batch(hbatch).expect("commit header");
+            let block = Block {
+                header,
+                transactions: vec![coinbase],
+            };
+            let batch = chainstate
+                .connect_block(
+                    &block,
+                    height,
+                    &params,
+                    &ValidationFlags::default(),
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("connect");
+            chainstate.commit_batch(batch).expect("commit");
+            hash
+        };
+
+        // Pre-PON: Started expires to DosProtection at start_height + 60 = 2_019_812,
+        // and DosProtection is deleted at start_height + 180 = 2_019_932.
+        let prev = [0x91; 32];
+        let mut tip_batch = WriteBatch::new();
+        chainstate.index.put_header(
+            &mut tip_batch,
+            &prev,
+            &HeaderEntry {
+                prev_hash: [0u8; 32],
+                skip_hash: [0u8; 32],
+                height: 2_019_811,
+                time: 1_700_000_000,
+                bits: 0x207fffff,
+                chainwork: [0u8; 32],
+                status: status_with_block(status_with_header(0)),
+            },
+        );
+        tip_batch.put(Column::Meta, VALUE_POOLS_KEY, ValuePools::default().encode());
+        chainstate.index.set_height_hash(&mut tip_batch, 2_019_811, &prev);
+        chainstate.index.set_best_block(&mut tip_batch, &prev);
+        chainstate.commit_batch(tip_batch).expect("seed tip");
+
+        // PON signer is valid while Started.
+        assert!(chainstate
+            .operator_pubkey_bytes(&collateral_outpoint)
+            .expect("op key")
+            .is_some());
+
+        let hash_dos = connect_at(2_019_812, prev);
+        assert_eq!(
+            chainstate
+                .fluxnode_record(&collateral_outpoint)
+                .expect("dos record")
+                .expect("present")
+                .status,
+            FluxnodeStatus::DosProtection
+        );
+        // PON signer MUST remain valid while in DosProtection (C++ GetFluxnodeData).
+        assert!(chainstate
+            .operator_pubkey_bytes(&collateral_outpoint)
+            .expect("op key in dos")
+            .is_some());
+        // Restart MUST be rejected while in DosProtection.
         let mut start_meta = HashMap::new();
+        assert!(chainstate
+            .validate_fluxnode_tx(
+                &tx,
+                &txid,
+                2_019_850,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &HashMap::new(),
+                None,
+                &mut start_meta,
+            )
+            .is_err());
+
+        // Move tip to 2_019_931 and connect 2_019_932 (start_height + 180, pre-PON) -> deleted!
+        let prev2 = [0x92; 32];
+        let mut tip2 = WriteBatch::new();
+        chainstate.index.put_header(
+            &mut tip2,
+            &prev2,
+            &HeaderEntry {
+                prev_hash: hash_dos,
+                skip_hash: hash_dos,
+                height: 2_019_931,
+                time: 1_700_000_000,
+                bits: 0x207fffff,
+                chainwork: [0u8; 32],
+                status: status_with_block(status_with_header(0)),
+            },
+        );
+        chainstate.index.set_height_hash(&mut tip2, 2_019_931, &prev2);
+        chainstate.index.set_best_block(&mut tip2, &prev2);
+        chainstate.commit_batch(tip2).expect("seed tip2");
+
+        let hash_unban = connect_at(2_019_932, prev2);
+        assert!(chainstate
+            .fluxnode_record(&collateral_outpoint)
+            .expect("deleted record")
+            .is_none());
+        // PON signer must be rejected once expired & deleted.
+        assert!(chainstate
+            .operator_pubkey_bytes(&collateral_outpoint)
+            .expect("op key deleted")
+            .is_none());
+        // Restart is now allowed!
         chainstate
             .validate_fluxnode_tx(
                 &tx,
@@ -7603,6 +8059,22 @@ mod tests {
                 &mut start_meta,
             )
             .expect("start tx valid after pre-PON DoS removal");
+
+        // Disconnect 2_019_932 must restore DosProtection!
+        let undo_unban = chainstate
+            .disconnect_block(&hash_unban)
+            .expect("disconnect unban");
+        chainstate
+            .commit_batch(undo_unban)
+            .expect("commit disconnect unban");
+        assert_eq!(
+            chainstate
+                .fluxnode_record(&collateral_outpoint)
+                .expect("restored dos")
+                .expect("present")
+                .status,
+            FluxnodeStatus::DosProtection
+        );
     }
 
     #[test]
@@ -8512,5 +8984,251 @@ mod tests {
         let parsed40 = parse_multisig_redeem_script(&forty).expect("40-byte push in Solver");
         assert_eq!(parsed40.len(), 1);
         assert!(filter_valid_cpubkeys(parsed40).is_none());
+    }
+
+    #[test]
+    fn next_fluxnode_payee_is_read_only_and_never_evicts_cache() {
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let params = chain_params(Network::Regtest);
+
+        let secp = Secp256k1::signing_only();
+        let pk = secp256k1::PublicKey::from_secret_key(&secp, &make_test_secret_key(3)).serialize();
+        let key_id = fluxd_fluxnode::storage::dedupe_key(&pk);
+        let collateral = OutPoint {
+            hash: [0xaa; 32],
+            index: 0,
+        };
+        let record = FluxnodeRecord {
+            collateral: collateral.clone(),
+            status: FluxnodeStatus::Confirmed,
+            tier: 1,
+            start_height: 10,
+            confirmed_height: 12,
+            last_confirmed_height: 12,
+            last_paid_height: 0,
+            collateral_value: 1_000 * COIN,
+            operator_pubkey: key_id,
+            collateral_pubkey: Some(key_id),
+            p2sh_script: None,
+            delegates: None,
+            ip: "127.0.0.1".to_string(),
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(Column::FluxnodeKey, key_id.0, pk.as_slice());
+        batch.put(
+            Column::Fluxnode,
+            outpoint_key_bytes(&collateral).as_bytes(),
+            record.encode(),
+        );
+        chainstate.utxos.put(
+            &mut batch,
+            &collateral,
+            &UtxoEntry {
+                value: 1_000 * COIN,
+                script_pubkey: p2pkh_script_for_pubkey(&pk),
+                height: 0,
+                is_coinbase: false,
+            },
+        );
+        chainstate.commit_batch(batch).expect("seed");
+
+        // Query at a future height where the node appears expired -> None, must NOT evict cache!
+        assert!(chainstate
+            .next_fluxnode_payee(1, 500, &params)
+            .expect("query future")
+            .is_none());
+
+        // Query again at a valid height -> MUST STILL return the node!
+        let (payee, _) = chainstate
+            .next_fluxnode_payee(1, 20, &params)
+            .expect("query valid")
+            .expect("cache must not have evicted node on read");
+        assert_eq!(payee, collateral);
+    }
+
+    #[test]
+    fn spent_collateral_deletes_confirmed_node_even_when_paid_and_disconnect_restores() {
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        params.fluxnode.start_payments_height = 1;
+        params.funding.exchange_height = i64::MAX;
+        params.funding.foundation_height = i64::MAX;
+        params.swap_pool.start_height = i64::MAX;
+
+        let secp = Secp256k1::signing_only();
+        let pk = secp256k1::PublicKey::from_secret_key(&secp, &make_test_secret_key(4)).serialize();
+        let key_id = fluxd_fluxnode::storage::dedupe_key(&pk);
+        let spk = p2pkh_script_for_pubkey(&pk);
+        let collateral = OutPoint {
+            hash: [0xbb; 32],
+            index: 0,
+        };
+        let record = FluxnodeRecord {
+            collateral: collateral.clone(),
+            status: FluxnodeStatus::Confirmed,
+            tier: 1,
+            start_height: 1,
+            confirmed_height: 2,
+            last_confirmed_height: 2,
+            last_paid_height: 0,
+            collateral_value: 1_000 * COIN,
+            operator_pubkey: key_id,
+            collateral_pubkey: Some(key_id),
+            p2sh_script: None,
+            delegates: None,
+            ip: "127.0.0.1".to_string(),
+        };
+        let prev = [0x95; 32];
+        let mut seed = WriteBatch::new();
+        seed.put(Column::FluxnodeKey, key_id.0, pk.as_slice());
+        seed.put(
+            Column::Fluxnode,
+            outpoint_key_bytes(&collateral).as_bytes(),
+            record.encode(),
+        );
+        chainstate.utxos.put(
+            &mut seed,
+            &collateral,
+            &UtxoEntry {
+                value: 1_000 * COIN,
+                script_pubkey: spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            },
+        );
+        chainstate.index.put_header(
+            &mut seed,
+            &prev,
+            &HeaderEntry {
+                prev_hash: [0u8; 32],
+                skip_hash: [0u8; 32],
+                height: 9,
+                time: 1_700_000_000,
+                bits: 0x207fffff,
+                chainwork: [0u8; 32],
+                status: status_with_block(status_with_header(0)),
+            },
+        );
+        seed.put(Column::Meta, VALUE_POOLS_KEY, ValuePools::default().encode());
+        chainstate.index.set_height_hash(&mut seed, 9, &prev);
+        chainstate.index.set_best_block(&mut seed, &prev);
+        chainstate.commit_batch(seed).expect("seed");
+
+        // Block 10 pays the confirmed Cumulus node AND spends its collateral outpoint!
+        let subsidy = block_subsidy(10, &params.consensus);
+        let fn_amount = fluxnode_subsidy(10, subsidy, 1, &params.consensus);
+        let coinbase = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x01, 10],
+                sequence: u32::MAX,
+            }],
+            vec![
+                TxOut {
+                    value: subsidy - fn_amount,
+                    script_pubkey: vec![0x51],
+                },
+                TxOut {
+                    value: fn_amount,
+                    script_pubkey: spk,
+                },
+            ],
+        );
+        let spend_collateral = make_tx(
+            vec![TxIn {
+                prevout: collateral.clone(),
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000 * COIN,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: prev,
+            merkle_root: [0x10; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_030,
+            bits: 0x207fffff,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash10 = header.hash();
+        let mut hbatch = WriteBatch::new();
+        chainstate.index.put_header(
+            &mut hbatch,
+            &hash10,
+            &HeaderEntry {
+                prev_hash: prev,
+                skip_hash: prev,
+                height: 10,
+                time: header.time,
+                bits: header.bits,
+                chainwork: [0u8; 32],
+                status: status_with_header(0),
+            },
+        );
+        chainstate.commit_batch(hbatch).expect("commit header");
+
+        let block = Block {
+            header,
+            transactions: vec![coinbase, spend_collateral],
+        };
+        let batch = chainstate
+            .connect_block(
+                &block,
+                10,
+                &params,
+                &ValidationFlags::default(),
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("connect block 10");
+        chainstate.commit_batch(batch).expect("commit block 10");
+
+        // Node MUST be deleted (NOT resurrected by paid_fluxnodes update!).
+        assert!(chainstate
+            .fluxnode_record(&collateral)
+            .expect("query")
+            .is_none());
+        assert!(chainstate
+            .next_fluxnode_payee(1, 10, &params)
+            .expect("payee")
+            .is_none());
+
+        // Disconnect block 10: node MUST be restored with original last_paid_height = 0!
+        let undo_batch = chainstate
+            .disconnect_block(&hash10)
+            .expect("disconnect 10");
+        chainstate.commit_batch(undo_batch).expect("commit undo 10");
+        let restored = chainstate
+            .fluxnode_record(&collateral)
+            .expect("restored")
+            .expect("must exist");
+        assert_eq!(restored.status, FluxnodeStatus::Confirmed);
+        assert_eq!(restored.last_paid_height, 0);
+        let (payee, _) = chainstate
+            .next_fluxnode_payee(1, 9, &params)
+            .expect("payee restored")
+            .expect("must be next payee");
+        assert_eq!(payee, collateral);
     }
 }

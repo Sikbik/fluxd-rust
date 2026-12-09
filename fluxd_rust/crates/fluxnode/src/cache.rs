@@ -22,9 +22,9 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
     tx: &Transaction,
     height: u32,
     start_meta: Option<FluxnodeStartMeta>,
-) -> Result<(), StoreError> {
+) -> Result<Option<FluxnodeRecord>, StoreError> {
     let Some(fluxnode) = tx.fluxnode.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
 
     match fluxnode {
@@ -36,7 +36,7 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
                 load_fluxnode_record(store, &start.collateral)?.and_then(|record| record.delegates);
             let operator_pubkey = start.pubkey.as_slice();
             let collateral_pubkey = Some(start.collateral_pubkey.as_slice());
-            store_fluxnode_start(
+            let record = store_fluxnode_start(
                 batch,
                 &start.collateral,
                 operator_pubkey,
@@ -46,6 +46,7 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
                 height,
                 meta,
             )?;
+            Ok(Some(record))
         }
         FluxnodeTx::V6(FluxnodeTxV6::Start(start)) => match &start.variant {
             FluxnodeStartVariantV6::Normal {
@@ -58,7 +59,7 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
                     StoreError::Backend("missing fluxnode start metadata".to_string())
                 })?;
                 let delegates = delegates_key_for_start(store, batch, collateral, start)?;
-                store_fluxnode_start(
+                let record = store_fluxnode_start(
                     batch,
                     collateral,
                     pubkey.as_slice(),
@@ -68,6 +69,7 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
                     height,
                     meta,
                 )?;
+                Ok(Some(record))
             }
             FluxnodeStartVariantV6::P2sh {
                 collateral,
@@ -79,7 +81,7 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
                     StoreError::Backend("missing fluxnode start metadata".to_string())
                 })?;
                 let delegates = delegates_key_for_start(store, batch, collateral, start)?;
-                store_fluxnode_start(
+                let record = store_fluxnode_start(
                     batch,
                     collateral,
                     pubkey.as_slice(),
@@ -89,22 +91,19 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
                     height,
                     meta,
                 )?;
+                Ok(Some(record))
             }
         },
         FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm))
-        | FluxnodeTx::V6(FluxnodeTxV6::Confirm(confirm)) => {
-            update_fluxnode_confirm(
-                store,
-                batch,
-                &confirm.collateral,
-                height,
-                confirm.update_type,
-                confirm,
-            )?;
-        }
+        | FluxnodeTx::V6(FluxnodeTxV6::Confirm(confirm)) => update_fluxnode_confirm(
+            store,
+            batch,
+            &confirm.collateral,
+            height,
+            confirm.update_type,
+            confirm,
+        ),
     }
-
-    Ok(())
 }
 
 pub fn lookup_operator_pubkey<S: KeyValueStore>(
@@ -117,6 +116,7 @@ pub fn lookup_operator_pubkey<S: KeyValueStore>(
     load_key(store, record.operator_pubkey)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn store_fluxnode_start(
     batch: &mut WriteBatch,
     collateral: &OutPoint,
@@ -126,7 +126,7 @@ fn store_fluxnode_start(
     delegates: Option<KeyId>,
     height: u32,
     meta: FluxnodeStartMeta,
-) -> Result<(), StoreError> {
+) -> Result<FluxnodeRecord, StoreError> {
     let operator_key = store_key(batch, operator_pubkey);
     let collateral_key = collateral_pubkey.map(|key| store_key(batch, key));
     let p2sh_key = redeem_script.map(|script| store_key(batch, script));
@@ -148,7 +148,7 @@ fn store_fluxnode_start(
     };
 
     batch.put(Column::Fluxnode, outpoint_key(collateral), record.encode());
-    Ok(())
+    Ok(record)
 }
 
 fn delegates_key_for_start<S: KeyValueStore>(
@@ -218,9 +218,9 @@ fn update_fluxnode_confirm<S: KeyValueStore>(
     height: u32,
     update_type: u8,
     confirm: &FluxnodeConfirmTx,
-) -> Result<(), StoreError> {
+) -> Result<Option<FluxnodeRecord>, StoreError> {
     let Some(mut record) = load_fluxnode_record(store, collateral)? else {
-        return Ok(());
+        return Ok(None);
     };
     match update_type {
         0 => {
@@ -250,7 +250,7 @@ fn update_fluxnode_confirm<S: KeyValueStore>(
     }
     record.ip = confirm.ip.clone();
     batch.put(Column::Fluxnode, outpoint_key(collateral), record.encode());
-    Ok(())
+    Ok(Some(record))
 }
 
 fn load_fluxnode_record<S: KeyValueStore>(

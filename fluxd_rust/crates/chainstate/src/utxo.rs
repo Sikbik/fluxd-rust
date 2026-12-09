@@ -42,7 +42,7 @@ impl UtxoEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct OutPointKey([u8; OUTPOINT_KEY_LEN]);
 
 impl OutPointKey {
@@ -64,6 +64,13 @@ impl OutPointKey {
 
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_slice()
+    }
+
+    pub fn to_outpoint(&self) -> OutPoint {
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&self.0[..32]);
+        let index = u32::from_le_bytes([self.0[32], self.0[33], self.0[34], self.0[35]]);
+        OutPoint { hash, index }
     }
 }
 
