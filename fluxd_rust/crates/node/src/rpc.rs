@@ -167,6 +167,8 @@ const RPC_METHODS: &[&str] = &[
     "verifymessage",
     "createmultisig",
     "addmultisigaddress",
+    "createpqvault",
+    "spendpqvault",
     "getrawtransaction",
     "gettransaction",
     "listtransactions",
@@ -1629,7 +1631,20 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             )
         }
         "verifychain" => rpc_verifychain(chainstate, params),
-        "validateaddress" => rpc_validateaddress(wallet, params, chain_params),
+        "validateaddress" => rpc_validateaddress_with_chainstate(chainstate, wallet, params, chain_params),
+        "createpqvault" => rpc_createpqvault(wallet, params, chain_params),
+        "spendpqvault" => rpc_spendpqvault(
+            chainstate,
+            mempool,
+            mempool_policy,
+            mempool_metrics,
+            fee_estimator,
+            mempool_flags,
+            wallet,
+            params,
+            chain_params,
+            tx_announce,
+        ),
         "zcrawjoinsplit" => rpc_zcrawjoinsplit(chainstate, params, chain_params, params_dir),
         "zcrawreceive" => rpc_zcrawreceive(chainstate, params, chain_params),
         "zcrawkeygen" => rpc_zcrawkeygen(params, chain_params),
@@ -8843,6 +8858,41 @@ fn decode_sprout_joinsplit_address(
     ))
 }
 
+fn rpc_validateaddress_with_chainstate<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    let mut val = rpc_validateaddress(wallet, params.clone(), chain_params)?;
+    if let Some(map) = val.as_object_mut() {
+        if map.get("isvalid").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(addr) = params.first().and_then(|v| v.as_str()) {
+                if let Ok(script_pubkey) = address_to_script_pubkey(addr, chain_params.network) {
+                    if let Ok(reuse) =
+                        crate::wallet::check_address_reuse(chainstate, &script_pubkey)
+                    {
+                        if reuse.has_spent_history {
+                            map.insert("reused".to_string(), Value::Bool(true));
+                            map.insert(
+                                "spend_count".to_string(),
+                                Value::Number((reuse.spend_count as u64).into()),
+                            );
+                            map.insert(
+                                "quantum_warning".to_string(),
+                                Value::String(
+                                    "Address has prior on-chain spends (public key already revealed). Generate a fresh address or PQ vault for single-use quantum safety.".to_string(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(val)
+}
+
 fn rpc_validateaddress(
     wallet: &Mutex<Wallet>,
     params: Vec<Value>,
@@ -8939,6 +8989,17 @@ fn rpc_validateaddress(
                     "sigsrequired".to_string(),
                     Value::Number((required as u64).into()),
                 );
+            } else if let Some((commit_hash, vault_pubkey)) =
+                crate::pq_vault::parse_pq_vault_redeem_script(&redeem_script)
+            {
+                out.insert("script".to_string(), Value::String("pq_hash_vault".to_string()));
+                out.insert("is_pq_vault".to_string(), Value::Bool(true));
+                out.insert("hex".to_string(), Value::String(hex_bytes(&redeem_script)));
+                out.insert(
+                    "pq_commit_hash".to_string(),
+                    Value::String(hex_bytes(&commit_hash)),
+                );
+                out.insert("pubkey".to_string(), Value::String(hex_bytes(&vault_pubkey)));
             } else {
                 if let Value::Object(map) = script_pubkey_json(&redeem_script, chain_params.network)
                 {
@@ -8957,6 +9018,285 @@ fn rpc_validateaddress(
     }
 
     Ok(Value::Object(out))
+}
+
+fn rpc_createpqvault(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "createpqvault expects 0 or 1 parameter ([pubkey_hex])",
+        ));
+    }
+
+    let pubkey_bytes: [u8; 33] = if let Some(val) = params.first() {
+        let hex_str = val
+            .as_str()
+            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "pubkey must be a hex string"))?;
+        let raw = bytes_from_hex(hex_str)
+            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid pubkey hex"))?;
+        raw.try_into().map_err(|_| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "pubkey must be a 33-byte compressed secp256k1 public key",
+            )
+        })?
+    } else {
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        let addr = guard
+            .generate_new_address(true)
+            .map_err(map_wallet_error)?;
+        let spk = address_to_script_pubkey(&addr, chain_params.network)
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to derive wallet script"))?;
+        let raw = guard
+            .pubkey_bytes_for_p2pkh_script_pubkey(&spk)
+            .map_err(map_wallet_error)?
+            .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "wallet key missing pubkey"))?;
+        raw.try_into().map_err(|_| {
+            RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "generated wallet key is not compressed",
+            )
+        })?
+    };
+
+    let vault = crate::pq_vault::generate_pq_vault(&pubkey_bytes, chain_params.network)
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+
+    {
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        let _ = guard.import_redeem_script(vault.redeem_script.clone());
+    }
+
+    Ok(json!({
+        "address": vault.address,
+        "scriptPubKey": hex_bytes(&vault.script_pubkey),
+        "redeemScript": hex_bytes(&vault.redeem_script),
+        "commitHash": hex_bytes(&vault.commit_hash),
+        "pubkey": hex_bytes(&vault.pubkey),
+        "preimage": hex_bytes(&vault.preimage),
+        "scriptSize": vault.redeem_script.len(),
+        "singleUseWarning": "Store preimage and redeemScript offline securely. Never reuse this PQ vault address after spending."
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<Value, RpcError> {
+    if params.len() < 6 || params.len() > 8 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "spendpqvault expects 6 to 8 parameters: txid vout to_address amount preimage_hex redeem_script_hex [fee] [broadcast]",
+        ));
+    }
+    let txid_str = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "txid must be a hex string"))?;
+    let txid = hash256_from_hex(txid_str)
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "invalid txid"))?;
+    let vout = params[1]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vout must be an unsigned integer"))?;
+    let to_addr = params[2]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "to_address must be a string"))?;
+    let to_script = address_to_script_pubkey(to_addr, chain_params.network)
+        .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "invalid destination address"))?;
+    let amount_zat = parse_amount(&params[3])?;
+    let preimage_hex = params[4]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "preimage_hex must be a string"))?;
+    let preimage_vec = bytes_from_hex(preimage_hex)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid preimage hex"))?;
+    let mut preimage: [u8; 32] = preimage_vec.try_into().map_err(|_| {
+        RpcError::new(RPC_INVALID_PARAMETER, "preimage must be exactly 32 bytes")
+    })?;
+    let redeem_hex = params[5].as_str().ok_or_else(|| {
+        RpcError::new(RPC_INVALID_PARAMETER, "redeem_script_hex must be a string")
+    })?;
+    let redeem_script = bytes_from_hex(redeem_hex)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid redeem script hex"))?;
+    let fee_zat = if let Some(fee_val) = params.get(6).filter(|v| !v.is_null()) {
+        parse_amount(fee_val)?
+    } else {
+        10_000
+    };
+    let broadcast = params
+        .get(7)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (_commit_hash, pubkey_bytes) =
+        crate::pq_vault::parse_pq_vault_redeem_script(&redeem_script).ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "redeem script is not a canonical PQ hash-vault",
+            )
+        })?;
+    let pubkey = secp256k1::PublicKey::from_slice(&pubkey_bytes)
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "invalid vault pubkey"))?;
+
+    let outpoint = OutPoint {
+        hash: txid,
+        index: vout,
+    };
+    let utxo = chainstate
+        .utxo_entry(&outpoint)
+        .map_err(map_internal)?
+        .ok_or_else(|| RpcError::new(RPC_TRANSACTION_ERROR, "PQ vault UTXO not found or spent"))?;
+    let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
+    if utxo.script_pubkey != expected_spk {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "UTXO scriptPubKey does not match PQ vault redeemScript",
+        ));
+    }
+
+    let total_out = amount_zat
+        .checked_add(fee_zat)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "amount + fee overflow"))?;
+    if total_out > utxo.value {
+        return Err(RpcError::new(
+            RPC_TRANSACTION_ERROR,
+            "insufficient UTXO value for requested amount + fee",
+        ));
+    }
+
+    let mut outputs = vec![TxOut {
+        value: amount_zat,
+        script_pubkey: to_script,
+    }];
+    let change = utxo.value - total_out;
+    if change >= 546 {
+        let change_addr = {
+            let mut guard = wallet
+                .lock()
+                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+            guard
+                .generate_new_change_address(true)
+                .map_err(map_wallet_error)?
+        };
+        let change_script = address_to_script_pubkey(&change_addr, chain_params.network)
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to derive change script"))?;
+        outputs.push(TxOut {
+            value: change,
+            script_pubkey: change_script,
+        });
+    }
+
+    let tip_height = chainstate
+        .best_block()
+        .map_err(map_internal)?
+        .map(|tip| tip.height)
+        .unwrap_or(0);
+    let next_height = tip_height.saturating_add(1);
+    let branch_id = current_epoch_branch_id(next_height, &chain_params.consensus.upgrades);
+    let expiry_height = if network_upgrade_active(
+        next_height,
+        &chain_params.consensus.upgrades,
+        UpgradeIndex::Acadia,
+    ) {
+        (next_height.saturating_add(40)) as u32
+    } else {
+        0
+    };
+
+    let mut tx = Transaction {
+        f_overwintered: true,
+        version: 4,
+        version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
+        vin: vec![TxIn {
+            prevout: outpoint,
+            script_sig: Vec::new(),
+            sequence: 0xffff_fffe,
+        }],
+        vout: outputs,
+        lock_time: 0,
+        expiry_height,
+        value_balance: 0,
+        shielded_spends: Vec::new(),
+        shielded_outputs: Vec::new(),
+        join_splits: Vec::new(),
+        join_split_pub_key: [0u8; 32],
+        join_split_sig: [0u8; 64],
+        binding_sig: [0u8; 64],
+        fluxnode: None,
+    };
+
+    let secret_key = {
+        let guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard
+            .signing_key_for_pubkey(&pubkey)
+            .map_err(map_wallet_error)?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_WALLET_ERROR,
+                    "wallet does not hold signing key for this PQ vault",
+                )
+            })?
+    };
+
+    let sign_res = crate::pq_vault::sign_pq_vault_input(
+        &mut tx,
+        0,
+        utxo.value,
+        branch_id,
+        &secret_key,
+        &preimage,
+        &redeem_script,
+    );
+    zeroize::Zeroize::zeroize(&mut preimage);
+    sign_res.map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+
+    let raw = tx
+        .consensus_encode()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to encode signed PQ vault tx"))?;
+    let spend_txid = tx
+        .txid()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to hash signed PQ vault tx"))?;
+    let hex = hex_bytes(&raw);
+
+    if broadcast {
+        let _ = submit_raw_transaction(
+            chainstate,
+            mempool,
+            mempool_policy,
+            mempool_metrics,
+            fee_estimator,
+            mempool_flags,
+            chain_params,
+            tx_announce,
+            true,
+            raw,
+        )?;
+    }
+
+    Ok(json!({
+        "txid": hash256_to_hex(&spend_txid),
+        "hex": hex,
+        "broadcast": broadcast,
+        "fee": (utxo.value - amount_zat - if change >= 546 { change } else { 0 }) as f64 / COIN as f64
+    }))
 }
 
 fn rpc_verifymessage(params: Vec<Value>, chain_params: &ChainParams) -> Result<Value, RpcError> {

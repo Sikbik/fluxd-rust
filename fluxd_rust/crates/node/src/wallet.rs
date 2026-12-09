@@ -2951,6 +2951,45 @@ fn scan_sapling_output(
     None
 }
 
+/// On-chain spend history summary for single-use transparent address hygiene.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AddressReuseStatus {
+    pub has_spent_history: bool,
+    pub spend_count: usize,
+    pub receive_count: usize,
+    /// True once a spend has revealed this address's secp256k1 public key on-chain.
+    pub quantum_pubkey_exposed: bool,
+}
+
+/// Checks whether `script_pubkey` already has on-chain spends via the address delta index.
+///
+/// Spending from a transparent address exposes its public key on-chain; reusing that address
+/// forfeits hash-based quantum resistance at rest.
+pub fn check_address_reuse<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    script_pubkey: &[u8],
+) -> Result<AddressReuseStatus, WalletError> {
+    let deltas = chainstate
+        .address_deltas(script_pubkey)
+        .map_err(|err| WalletError::ChainState(err.to_string()))?;
+    let mut spend_count = 0usize;
+    let mut receive_count = 0usize;
+    for entry in deltas {
+        if entry.spending {
+            spend_count = spend_count.saturating_add(1);
+        } else {
+            receive_count = receive_count.saturating_add(1);
+        }
+    }
+    let has_spent_history = spend_count > 0;
+    Ok(AddressReuseStatus {
+        has_spent_history,
+        spend_count,
+        receive_count,
+        quantum_pubkey_exposed: has_spent_history,
+    })
+}
+
 fn read_block_by_hash<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     hash: &Hash256,
