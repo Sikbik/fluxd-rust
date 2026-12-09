@@ -155,6 +155,7 @@ const RPC_METHODS: &[&str] = &[
     "getblockhash",
     "getblockheader",
     "getblock",
+    "getblockfilter",
     "getblockchaininfo",
     "getdifficulty",
     "getchaintips",
@@ -1377,6 +1378,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "getblockhash" => rpc_getblockhash(chainstate, params),
         "getblockheader" => rpc_getblockheader(chainstate, params, chain_params),
         "getblock" => rpc_getblock(chainstate, params, chain_params),
+        "getblockfilter" => rpc_getblockfilter(chainstate, params),
         "getblockchaininfo" => rpc_getblockchaininfo(chainstate, params, chain_params, data_dir),
         "getdifficulty" => rpc_getdifficulty(chainstate, params, chain_params),
         "getchaintips" => rpc_getchaintips(chainstate, params),
@@ -5776,6 +5778,90 @@ fn rpc_getblockheader<S: fluxd_storage::KeyValueStore>(
     }
 
     Ok(result)
+}
+
+fn rpc_getblockfilter<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 2 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "getblockfilter expects 1 or 2 parameters: blockhash [filtertype]",
+        ));
+    }
+    let filter_type = params
+        .get(1)
+        .and_then(|v| v.as_str())
+        .unwrap_or("basic");
+    if !filter_type.eq_ignore_ascii_case("basic") {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "unsupported filtertype (only \"basic\" BIP 158 filter is supported)",
+        ));
+    }
+
+    let (hash, entry) = resolve_block_hash(chainstate, &params[0])?;
+    let location = chainstate
+        .block_location(&hash)
+        .map_err(map_internal)?
+        .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "block not found"))?;
+    let bytes = chainstate
+        .read_block(location)
+        .map_err(map_read_block_error)?;
+    let block = fluxd_primitives::block::Block::consensus_decode(&bytes).map_err(map_internal)?;
+
+    let mut spent_scripts: Vec<Vec<u8>> = Vec::new();
+    if let Ok(Some(undo)) = chainstate.read_block_undo(&hash, &block.header.prev_block) {
+        spent_scripts.reserve(undo.spent.len());
+        for spent in undo.spent {
+            spent_scripts.push(spent.entry.script_pubkey);
+        }
+    } else if block.transactions.len() > 1 {
+        // Undo pruned for historical block: resolve spent prevouts via txindex when present.
+        let mut block_cache: std::collections::HashMap<(u32, u64), fluxd_primitives::block::Block> =
+            std::collections::HashMap::new();
+        for tx in block.transactions.iter().skip(1) {
+            for input in &tx.vin {
+                let Ok(Some(tx_loc)) = chainstate.tx_location(&input.prevout.hash) else {
+                    continue;
+                };
+                let cache_key = (tx_loc.block.file_id, tx_loc.block.offset);
+                if !block_cache.contains_key(&cache_key) {
+                    if let Ok(prev_bytes) = chainstate.read_block(tx_loc.block) {
+                        if let Ok(prev_block) =
+                            fluxd_primitives::block::Block::consensus_decode(&prev_bytes)
+                        {
+                            block_cache.insert(cache_key, prev_block);
+                        }
+                    }
+                }
+                if let Some(prev_block) = block_cache.get(&cache_key) {
+                    if let Some(prev_tx) = prev_block.transactions.get(tx_loc.index as usize) {
+                        if let Some(prev_out) = prev_tx.vout.get(input.prevout.index as usize) {
+                            spent_scripts.push(prev_out.script_pubkey.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let filter = fluxd_chainstate::gcs_filter::BasicBlockFilter::from_block(
+        &hash,
+        &block,
+        &spent_scripts,
+    );
+    let filter_hash = filter.filter_hash();
+
+    Ok(json!({
+        "filter": hex_bytes(&filter.content),
+        "filterhash": hash256_to_hex(&filter_hash),
+        "filtertype": "basic",
+        "n_elements": filter.n_elements,
+        "blockhash": hash256_to_hex(&hash),
+        "height": entry.height,
+    }))
 }
 
 fn rpc_getblock<S: fluxd_storage::KeyValueStore>(

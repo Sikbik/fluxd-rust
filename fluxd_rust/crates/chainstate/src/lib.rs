@@ -6,6 +6,7 @@ pub mod anchors;
 pub mod blockindex;
 pub mod filemeta;
 pub mod flatfiles;
+pub mod gcs_filter;
 pub mod index;
 pub mod metrics;
 mod shielded;

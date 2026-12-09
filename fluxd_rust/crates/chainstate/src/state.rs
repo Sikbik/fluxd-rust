@@ -5353,6 +5353,14 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(!bytes.is_empty())
     }
 
+    pub fn read_block_undo(
+        &self,
+        hash: &Hash256,
+        prev_block_hash: &Hash256,
+    ) -> Result<Option<BlockUndo>, ChainStateError> {
+        self.block_undo(hash, prev_block_hash)
+    }
+
     fn block_undo(
         &self,
         hash: &Hash256,
