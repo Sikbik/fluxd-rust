@@ -167,7 +167,7 @@ const FEE_ESTIMATES_FILE_NAME: &str = "fee_estimates.dat";
 const REINDEX_REQUEST_FILE_NAME: &str = "reindex.flag";
 const DATA_DIR_LOCK_FILE_NAME: &str = ".lock";
 pub(crate) const DB_SCHEMA_VERSION_KEY: &[u8] = b"db_schema_version";
-pub(crate) const DB_SCHEMA_VERSION: u32 = 1;
+pub(crate) const DB_SCHEMA_VERSION: u32 = 2;
 pub(crate) const TXINDEX_VERSION_KEY: &[u8] = b"txindex_version";
 pub(crate) const TXINDEX_VERSION: u32 = 1;
 pub(crate) const SPENTINDEX_VERSION_KEY: &[u8] = b"spentindex_version";
@@ -1249,7 +1249,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let store = Arc::new(store);
 
     let schema_start = Instant::now();
-    let _db_schema_version = ensure_db_schema_version(store.as_ref())?;
+    let _db_schema_version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
     ensure_secondary_index_versions(store.as_ref())?;
     log_info!(
         "Startup: ensured schemas in {}ms",
@@ -3071,13 +3071,22 @@ fn open_store(
                 }
             }
             Ok(Store::Fjall(
-                FjallStore::open_with_options(db_path, options).map_err(|err| err.to_string())?,
+                FjallStore::open_with_options(db_path, options).map_err(|err| {
+                    format!(
+                        "failed to open fjall database at {}: {err} (if upgrading from schema v1 / older fjall format, run with --reindex for full nodes or --resync for --lite nodes)",
+                        db_path.display()
+                    )
+                })?,
             ))
         }
     }
 }
 
-fn ensure_db_schema_version(store: &Store) -> Result<u32, String> {
+fn ensure_db_schema_version(store: &Store, node_mode: NodeMode) -> Result<u32, String> {
+    let rebuild_hint = match node_mode {
+        NodeMode::Full => "run with --reindex to rebuild (or --resync if flatfiles were pruned)",
+        NodeMode::Lite => "run with --resync to rebuild (--reindex is unavailable in --lite mode)",
+    };
     let version = match store
         .get(fluxd_storage::Column::Meta, DB_SCHEMA_VERSION_KEY)
         .map_err(|err| err.to_string())?
@@ -3092,22 +3101,9 @@ fn ensure_db_schema_version(store: &Store) -> Result<u32, String> {
         None => {
             let has_any_data = store_has_any_data(store)?;
             if has_any_data {
-                if DB_SCHEMA_VERSION != 1 {
-                    return Err(format!(
-                        "database schema version missing (expected {DB_SCHEMA_VERSION}); this data dir was created by an older build; run with --reindex to rebuild"
-                    ));
-                }
-                log_warn!(
-                    "Database schema version missing; assuming version 1 for a pre-versioned data dir"
-                );
-                store
-                    .put(
-                        fluxd_storage::Column::Meta,
-                        DB_SCHEMA_VERSION_KEY,
-                        &DB_SCHEMA_VERSION.to_le_bytes(),
-                    )
-                    .map_err(|err| err.to_string())?;
-                return Ok(DB_SCHEMA_VERSION);
+                return Err(format!(
+                    "database schema version missing (expected {DB_SCHEMA_VERSION}); this data dir was created by an older build; {rebuild_hint}"
+                ));
             }
             store
                 .put(
@@ -3122,7 +3118,7 @@ fn ensure_db_schema_version(store: &Store) -> Result<u32, String> {
 
     if version != DB_SCHEMA_VERSION {
         return Err(format!(
-            "database schema version mismatch (found {version}, expected {DB_SCHEMA_VERSION}); run with --reindex to rebuild",
+            "database schema version mismatch (found {version}, expected {DB_SCHEMA_VERSION}); {rebuild_hint}",
         ));
     }
 
@@ -10148,7 +10144,7 @@ mod tests {
     #[test]
     fn db_schema_version_missing_on_empty_db_is_initialized() {
         let store = Store::Memory(MemoryStore::new());
-        let version = ensure_db_schema_version(&store).expect("db schema version");
+        let version = ensure_db_schema_version(&store, NodeMode::Full).expect("db schema version");
         assert_eq!(version, DB_SCHEMA_VERSION);
         assert_eq!(
             meta_u32(&store, DB_SCHEMA_VERSION_KEY).expect("meta"),
@@ -10157,17 +10153,29 @@ mod tests {
     }
 
     #[test]
-    fn db_schema_version_missing_on_nonempty_db_is_initialized() {
+    fn db_schema_version_missing_or_v1_on_nonempty_db_requires_rebuild() {
         let store = Store::Memory(MemoryStore::new());
         store
             .put(fluxd_storage::Column::HeaderIndex, b"header", b"entry")
             .expect("put header");
-        let version = ensure_db_schema_version(&store).expect("db schema version");
-        assert_eq!(version, DB_SCHEMA_VERSION);
-        assert_eq!(
-            meta_u32(&store, DB_SCHEMA_VERSION_KEY).expect("meta"),
-            Some(DB_SCHEMA_VERSION)
-        );
+        let err = ensure_db_schema_version(&store, NodeMode::Full)
+            .expect_err("unversioned db must fail on v2");
+        assert!(err.contains("--reindex"), "got: {err}");
+
+        let lite_err = ensure_db_schema_version(&store, NodeMode::Lite)
+            .expect_err("unversioned lite db must advise --resync");
+        assert!(lite_err.contains("--resync"), "got: {lite_err}");
+
+        store
+            .put(
+                fluxd_storage::Column::Meta,
+                DB_SCHEMA_VERSION_KEY,
+                &1u32.to_le_bytes(),
+            )
+            .expect("put v1");
+        let v1_err = ensure_db_schema_version(&store, NodeMode::Full)
+            .expect_err("schema v1 must fail on v2");
+        assert!(v1_err.contains("mismatch"), "got: {v1_err}");
     }
 
     #[test]

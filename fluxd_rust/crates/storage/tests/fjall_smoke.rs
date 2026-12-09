@@ -144,3 +144,106 @@ fn fjall_reset_columns_clears_only_requested_keyspaces() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fjall_survives_sigkill_without_torn_batches() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    const CHILD_ENV: &str = "FLUXD_FJALL_KILL9_CHILD_DIR";
+    if let Ok(child_dir) = std::env::var(CHILD_ENV) {
+        let store = FjallStore::open(&child_dir).expect("child open");
+        for i in 0u32..100 {
+            let mut batch = WriteBatch::new();
+            let k = i.to_be_bytes();
+            let v = format!("block_{i}").into_bytes();
+            batch.put(Column::Meta, k, v.clone());
+            batch.put(Column::Utxo, k, v.clone());
+            batch.put(Column::Fluxnode, k, v);
+            store.write_batch(&batch).expect("child write_batch");
+            if i == 49 {
+                store.sync().expect("child sync");
+            }
+        }
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "READY").expect("write ready");
+        stdout.flush().expect("flush ready");
+        // Block until parent sends SIGKILL; never drops FjallStore cleanly.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+
+    let mut dir = std::env::temp_dir();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    dir.push(format!("fluxd_fjall_kill9_{}_{nanos}", std::process::id()));
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = Command::new(exe)
+        .arg("--exact")
+        .arg("fjall_survives_sigkill_without_torn_batches")
+        .arg("--nocapture")
+        .env(CHILD_ENV, &dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn child");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut saw_ready = false;
+    while reader.read_line(&mut line).expect("read child line") > 0 {
+        if line.trim() == "READY" {
+            saw_ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_ready, "child did not reach READY state");
+
+    // Abruptly terminate the child process (SIGKILL on Unix) without clean drop.
+    child.kill().expect("kill child");
+    let _ = child.wait();
+
+    // Reopen and verify all 100 multi-column batches survived intact.
+    let reopened = FjallStore::open(&dir).expect("reopen after sigkill");
+    for i in 0u32..100 {
+        let k = i.to_be_bytes();
+        let expected = format!("block_{i}").into_bytes();
+        assert_eq!(
+            reopened.get(Column::Meta, &k).expect("meta"),
+            Some(expected.clone()),
+            "missing Meta key {i}"
+        );
+        assert_eq!(
+            reopened.get(Column::Utxo, &k).expect("utxo"),
+            Some(expected.clone()),
+            "missing Utxo key {i}"
+        );
+        assert_eq!(
+            reopened.get(Column::Fluxnode, &k).expect("fluxnode"),
+            Some(expected),
+            "missing Fluxnode key {i}"
+        );
+    }
+
+    // Verify the recovered store remains healthy for subsequent writes.
+    reopened
+        .put(Column::Meta, b"post_crash", b"healthy")
+        .expect("post-crash write");
+    reopened.sync().expect("post-crash sync");
+    drop(reopened);
+
+    let reopened2 = FjallStore::open(&dir).expect("reopen2");
+    assert_eq!(
+        reopened2.get(Column::Meta, b"post_crash").expect("post_crash"),
+        Some(b"healthy".to_vec())
+    );
+    drop(reopened2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
