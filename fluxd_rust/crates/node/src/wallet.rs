@@ -563,10 +563,12 @@ impl Wallet {
         if !self.is_encrypted() {
             return Err(WalletError::WalletNotEncrypted);
         }
+        self.lock_if_expired();
         let prev = self
             .encrypted_secrets
             .clone()
             .ok_or(WalletError::WalletNotEncrypted)?;
+        let prev_unlocked_key = self.unlocked_key;
         let old_key = derive_wallet_key(old_passphrase, &prev.kdf)?;
         let mut plaintext =
             decrypt_wallet_secrets(self.network, &old_key, &prev.nonce, &prev.ciphertext)?;
@@ -591,7 +593,18 @@ impl Wallet {
 
         if let Err(err) = self.save() {
             self.encrypted_secrets = Some(prev);
+            if let Some(key) = self.unlocked_key.as_mut() {
+                key.zeroize();
+            }
+            self.unlocked_key = prev_unlocked_key;
+            let mut old_key = old_key;
+            old_key.zeroize();
+            let mut new_key = new_key;
+            new_key.zeroize();
             return Err(err);
+        }
+        if let Some(mut prev_key) = prev_unlocked_key {
+            prev_key.zeroize();
         }
         let mut old_key = old_key;
         old_key.zeroize();
@@ -2606,20 +2619,43 @@ impl Wallet {
     }
 
     fn save(&mut self) -> Result<(), WalletError> {
+        self.lock_if_expired();
+
+        let encrypted_flag = self.encrypted_secrets.is_some();
+        let mut pending_encrypted: Option<([u8; WALLET_ENCRYPTION_NONCE_BYTES], Vec<u8>)> = None;
+        let (header_nonce, mut secrets_payload) = if encrypted_flag {
+            if let Some(key) = self.unlocked_key.as_ref() {
+                let mut plaintext = self.encode_secrets_blob()?;
+                let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
+                rand::rngs::OsRng.fill_bytes(&mut nonce);
+                let ciphertext = encrypt_wallet_secrets(self.network, key, &nonce, &plaintext)?;
+                plaintext.zeroize();
+                pending_encrypted = Some((nonce, ciphertext.clone()));
+                (Some(nonce), ciphertext)
+            } else {
+                let enc = self
+                    .encrypted_secrets
+                    .as_ref()
+                    .ok_or(WalletError::WalletNotEncrypted)?;
+                (Some(enc.nonce), enc.ciphertext.clone())
+            }
+        } else {
+            (None, self.encode_secrets_blob()?)
+        };
+
         let mut encoder = Encoder::new();
         encoder.write_u32_le(WALLET_FILE_VERSION);
         encoder.write_u8(encode_network(self.network));
         encoder.write_i64_le(self.pay_tx_fee_per_kb);
 
-        let encrypted_flag = self.encrypted_secrets.is_some();
         encoder.write_u8(if encrypted_flag { 1 } else { 0 });
-        if let Some(enc) = self.encrypted_secrets.as_mut() {
+        if let Some(enc) = self.encrypted_secrets.as_ref() {
             encoder.write_u8(WALLET_ENCRYPTION_VERSION);
             encoder.write_u32_le(enc.kdf.mem_kib);
             encoder.write_u32_le(enc.kdf.iters);
             encoder.write_u32_le(enc.kdf.parallelism);
             encoder.write_bytes(&enc.kdf.salt);
-            encoder.write_bytes(&enc.nonce);
+            encoder.write_bytes(&header_nonce.unwrap_or(enc.nonce));
         }
 
         encoder.write_varint(self.keys.len() as u64);
@@ -2743,31 +2779,19 @@ impl Wallet {
             encoder.write_var_bytes(label.as_bytes());
         }
 
-        let mut secrets_payload = if encrypted_flag {
-            if let Some(key) = self.unlocked_key.as_ref() {
-                let mut plaintext = self.encode_secrets_blob()?;
-                let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
-                rand::rngs::OsRng.fill_bytes(&mut nonce);
-                let ciphertext = encrypt_wallet_secrets(self.network, key, &nonce, &plaintext)?;
-                plaintext.zeroize();
-                if let Some(enc) = self.encrypted_secrets.as_mut() {
-                    enc.nonce = nonce;
-                    enc.ciphertext = ciphertext;
-                }
-            }
-            self.encrypted_secrets
-                .as_ref()
-                .map(|enc| enc.ciphertext.clone())
-                .unwrap_or_default()
-        } else {
-            self.encode_secrets_blob()?
-        };
-
         encoder.write_var_bytes(&secrets_payload);
         secrets_payload.zeroize();
 
-        let bytes = encoder.into_inner();
-        write_file_atomic(&self.path, &bytes)?;
+        let mut bytes = encoder.into_inner();
+        let write_result = write_file_atomic(&self.path, &bytes);
+        bytes.zeroize();
+        write_result?;
+        if let Some((nonce, ciphertext)) = pending_encrypted {
+            if let Some(enc) = self.encrypted_secrets.as_mut() {
+                enc.nonce = nonce;
+                enc.ciphertext = ciphertext;
+            }
+        }
         Ok(())
     }
 }
@@ -3460,5 +3484,62 @@ mod tests {
         let wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet reload");
         assert!(wallet.is_change_script_pubkey(change_script));
         assert!(!wallet.is_change_script_pubkey(receive_script));
+    }
+
+    #[test]
+    fn encrypted_wallet_unlocked_save_and_passphrase_change_reload_and_decrypt() {
+        let data_dir = temp_data_dir("fluxd-wallet-unlocked-save-test");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        wallet
+            .encryptwallet("initial-passphrase")
+            .expect("encryptwallet");
+        wallet
+            .walletpassphrase("initial-passphrase", 60)
+            .expect("unlock");
+
+        // Trigger multiple unlocked saves (import, new address, fee change, passphrase change).
+        let imported_wif = secret_key_to_wif(&[0x2a; 32], Network::Regtest, true);
+        wallet.import_wif(&imported_wif).expect("import while unlocked");
+        let generated_addr = wallet
+            .generate_new_address(true)
+            .expect("generate while unlocked");
+        wallet
+            .set_pay_tx_fee_per_kb(25_000)
+            .expect("set fee while unlocked");
+
+        // Drop without locking first — simulates daemon restart/crash right after unlocked save.
+        drop(wallet);
+
+        let mut reloaded =
+            Wallet::load_or_create(&data_dir, Network::Regtest).expect("reload after unlocked save");
+        assert!(reloaded.is_encrypted());
+        reloaded
+            .walletpassphrase("initial-passphrase", 60)
+            .expect("decrypt after unlocked save");
+        assert!(reloaded
+            .dump_wif_for_address(&generated_addr)
+            .expect("dump generated addr")
+            .is_some());
+
+        // Change passphrase while unlocked, drop immediately, reload and decrypt with new passphrase.
+        reloaded
+            .walletpassphrasechange("initial-passphrase", "rotated-passphrase")
+            .expect("passphrase change while unlocked");
+        drop(reloaded);
+
+        let mut reloaded2 =
+            Wallet::load_or_create(&data_dir, Network::Regtest).expect("reload after rotation");
+        assert!(reloaded2
+            .walletpassphrase("initial-passphrase", 60)
+            .is_err());
+        reloaded2
+            .walletpassphrase("rotated-passphrase", 60)
+            .expect("decrypt with rotated passphrase");
+        assert!(reloaded2
+            .dump_wif_for_address(&generated_addr)
+            .expect("dump after rotation")
+            .is_some());
     }
 }
