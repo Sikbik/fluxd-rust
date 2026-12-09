@@ -19,15 +19,28 @@ fn secp256k1_verify() -> &'static Secp256k1<VerifyOnly> {
     SECP256K1_VERIFY.get_or_init(Secp256k1::verification_only)
 }
 
+pub const MAX_BLOCK_SIG_SIZE: usize = 73;
+pub const MAX_EMERGENCY_BLOCK_SIG_SIZE: usize = 512;
+
 #[derive(Debug)]
 pub enum PonError {
     InvalidHeader(&'static str),
+    /// Non-hash-committed signature error (mirrors C++ `fSignatureFailure`).
+    /// Must never permanently mark a block hash as `STATUS_FAILED`.
+    SignatureFailure(&'static str),
+}
+
+impl PonError {
+    pub fn is_signature_failure(&self) -> bool {
+        matches!(self, PonError::SignatureFailure(_))
+    }
 }
 
 impl std::fmt::Display for PonError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PonError::InvalidHeader(message) => write!(f, "{message}"),
+            PonError::SignatureFailure(message) => write!(f, "{message}"),
         }
     }
 }
@@ -44,15 +57,28 @@ pub fn validate_pon_header(
             "pon header missing collateral outpoint",
         ));
     }
-    if header.block_sig.is_empty() {
-        return Err(PonError::InvalidHeader("pon header missing signature"));
+
+    let emergency = is_emergency_block(header, params);
+    let max_sig_size = if emergency {
+        MAX_EMERGENCY_BLOCK_SIG_SIZE
+    } else {
+        MAX_BLOCK_SIG_SIZE
+    };
+    if header.block_sig.len() > max_sig_size {
+        return Err(PonError::SignatureFailure(
+            "pon block signature exceeds maximum size",
+        ));
     }
 
-    if is_emergency_block(header, params) {
+    if emergency {
         if !is_emergency_allowed(height, params) {
             return Err(PonError::InvalidHeader("emergency block not allowed"));
         }
         return validate_emergency_signatures(header, params);
+    }
+
+    if header.block_sig.is_empty() && !is_testnet_bypass(header, params) {
+        return Err(PonError::SignatureFailure("pon header missing signature"));
     }
 
     let slot = get_slot_number(header.time as i64, params.genesis_time, params);
@@ -65,22 +91,30 @@ pub fn validate_pon_signature(
     params: &ConsensusParams,
     pubkey_bytes: &[u8],
 ) -> Result<(), PonError> {
-    if is_emergency_block(header, params) || is_testnet_bypass(header, params) {
+    if is_pon_signature_bypass(header, params) {
         return Ok(());
     }
     if header.block_sig.is_empty() {
-        return Err(PonError::InvalidHeader("pon header missing signature"));
+        return Err(PonError::SignatureFailure("pon header missing signature"));
+    }
+    if header.block_sig.len() > MAX_BLOCK_SIG_SIZE {
+        return Err(PonError::SignatureFailure(
+            "pon block signature exceeds maximum size",
+        ));
     }
 
     let pubkey = PublicKey::from_slice(pubkey_bytes)
-        .map_err(|_| PonError::InvalidHeader("invalid pubkey"))?;
-    let sig = Signature::from_der(&header.block_sig)
-        .map_err(|_| PonError::InvalidHeader("invalid pon signature"))?;
+        .map_err(|_| PonError::SignatureFailure("invalid pubkey"))?;
+    let mut sig = Signature::from_der(&header.block_sig)
+        .map_err(|_| PonError::SignatureFailure("invalid pon signature"))?;
+    // Mirror C++ CPubKey::Verify (pubkey.cpp:36): libsecp256k1 requires low-S for verify,
+    // while Flux consensus accepts normalized high-S DER block signatures.
+    sig.normalize_s();
     let msg = Message::from_digest_slice(&header.hash())
         .map_err(|_| PonError::InvalidHeader("invalid pon hash"))?;
     secp256k1_verify()
         .verify_ecdsa(&msg, &sig, &pubkey)
-        .map_err(|_| PonError::InvalidHeader("pon signature verification failed"))
+        .map_err(|_| PonError::SignatureFailure("pon signature verification failed"))
 }
 
 fn check_proof_of_node(
@@ -129,13 +163,13 @@ fn check_proof_of_node(
     Ok(())
 }
 
-fn is_emergency_block(header: &BlockHeader, params: &ConsensusParams) -> bool {
+pub fn is_emergency_block(header: &BlockHeader, params: &ConsensusParams) -> bool {
     header.is_pon()
         && header.nodes_collateral.hash == params.emergency.collateral_hash
         && header.nodes_collateral.index == 0
 }
 
-fn is_testnet_bypass(header: &BlockHeader, params: &ConsensusParams) -> bool {
+pub fn is_testnet_bypass(header: &BlockHeader, params: &ConsensusParams) -> bool {
     if params.network != Network::Testnet && params.network != Network::Regtest {
         return false;
     }
@@ -147,6 +181,10 @@ fn is_testnet_bypass(header: &BlockHeader, params: &ConsensusParams) -> bool {
     header.nodes_collateral.hash == bypass_hash && header.nodes_collateral.index == 0
 }
 
+pub fn is_pon_signature_bypass(header: &BlockHeader, params: &ConsensusParams) -> bool {
+    is_emergency_block(header, params) || is_testnet_bypass(header, params)
+}
+
 fn is_emergency_allowed(height: i32, params: &ConsensusParams) -> bool {
     height >= params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height
 }
@@ -155,10 +193,25 @@ fn validate_emergency_signatures(
     header: &BlockHeader,
     params: &ConsensusParams,
 ) -> Result<(), PonError> {
+    if header.block_sig.is_empty() {
+        return Err(PonError::SignatureFailure("pon header missing signature"));
+    }
+    if header.block_sig.len() > MAX_EMERGENCY_BLOCK_SIG_SIZE {
+        return Err(PonError::SignatureFailure(
+            "emergency block signature payload exceeds maximum size",
+        ));
+    }
+
     let signatures = decode_multisig(&header.block_sig)?;
+    let max_sigs = params.emergency.public_keys.len();
+    if signatures.len() > max_sigs {
+        return Err(PonError::SignatureFailure(
+            "emergency block has too many signatures",
+        ));
+    }
     let min_required = params.emergency.min_signatures.max(0) as usize;
     if signatures.len() < min_required {
-        return Err(PonError::InvalidHeader(
+        return Err(PonError::SignatureFailure(
             "emergency block has insufficient signatures",
         ));
     }
@@ -180,11 +233,17 @@ fn validate_emergency_signatures(
     let mut used_keys: HashSet<usize> = HashSet::new();
     let mut valid = 0usize;
 
-    for sig in signatures {
-        let sig = match Signature::from_der(&sig) {
+    for sig_bytes in signatures {
+        if sig_bytes.len() > MAX_BLOCK_SIG_SIZE {
+            return Err(PonError::SignatureFailure(
+                "emergency block contains oversized signature",
+            ));
+        }
+        let mut sig = match Signature::from_der(&sig_bytes) {
             Ok(sig) => sig,
             Err(_) => continue,
         };
+        sig.normalize_s();
         for (index, pubkey) in pubkeys.iter().enumerate() {
             if used_keys.contains(&index) {
                 continue;
@@ -200,7 +259,7 @@ fn validate_emergency_signatures(
         }
     }
 
-    Err(PonError::InvalidHeader(
+    Err(PonError::SignatureFailure(
         "emergency block signature verification failed",
     ))
 }
@@ -220,18 +279,18 @@ fn decode_multisig(bytes: &[u8]) -> Result<Vec<Vec<u8>>, PonError> {
     let mut decoder = Decoder::new(bytes);
     let count = decoder
         .read_varint()
-        .map_err(|_| PonError::InvalidHeader("invalid emergency signature count"))?;
+        .map_err(|_| PonError::SignatureFailure("invalid emergency signature count"))?;
     let count = usize::try_from(count)
-        .map_err(|_| PonError::InvalidHeader("emergency signature count too large"))?;
+        .map_err(|_| PonError::SignatureFailure("emergency signature count too large"))?;
     let mut sigs = Vec::with_capacity(decoder.bounded_capacity(count, 1));
     for _ in 0..count {
         let sig = decoder
             .read_var_bytes()
-            .map_err(|_| PonError::InvalidHeader("invalid emergency signature"))?;
+            .map_err(|_| PonError::SignatureFailure("invalid emergency signature"))?;
         sigs.push(sig);
     }
     if !decoder.is_empty() {
-        return Err(PonError::InvalidHeader(
+        return Err(PonError::SignatureFailure(
             "trailing bytes in emergency signatures",
         ));
     }
@@ -317,6 +376,7 @@ mod tests {
             PonError::InvalidHeader(message) => {
                 assert_eq!(message, "pon hash does not meet target")
             }
+            other => panic!("unexpected error: {other}"),
         }
     }
 
@@ -331,11 +391,61 @@ mod tests {
         let err = check_proof_of_node(&hash, bits, height, &params).expect_err("too easy");
         match err {
             PonError::InvalidHeader(message) => assert_eq!(message, "pon target above limit"),
+            other => panic!("unexpected error: {other}"),
         }
     }
 
+    fn negate_der_signature_s(der: &[u8]) -> Vec<u8> {
+        const ORDER: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C,
+            0xD0, 0x36, 0x41, 0x41,
+        ];
+        assert_eq!(der[0], 0x30);
+        let r_len = der[3] as usize;
+        let r = &der[4..4 + r_len];
+        let s_len = der[5 + r_len] as usize;
+        let s_raw = &der[6 + r_len..6 + r_len + s_len];
+        let mut s_padded = [0u8; 32];
+        let s_trimmed = if s_raw.len() == 33 && s_raw[0] == 0x00 {
+            &s_raw[1..]
+        } else {
+            s_raw
+        };
+        s_padded[32 - s_trimmed.len()..].copy_from_slice(s_trimmed);
+        let mut neg = [0u8; 32];
+        let mut borrow = 0i16;
+        for i in (0..32).rev() {
+            let diff = (ORDER[i] as i16) - (s_padded[i] as i16) - borrow;
+            if diff < 0 {
+                neg[i] = (diff + 256) as u8;
+                borrow = 1;
+            } else {
+                neg[i] = diff as u8;
+                borrow = 0;
+            }
+        }
+        let first_nz = neg.iter().position(|&b| b != 0).unwrap_or(31);
+        let mut s_out = Vec::with_capacity(33);
+        if (neg[first_nz] & 0x80) != 0 {
+            s_out.push(0x00);
+        }
+        s_out.extend_from_slice(&neg[first_nz..]);
+
+        let mut out = Vec::with_capacity(6 + r.len() + s_out.len());
+        out.push(0x30);
+        out.push((4 + r.len() + s_out.len()) as u8);
+        out.push(0x02);
+        out.push(r.len() as u8);
+        out.extend_from_slice(r);
+        out.push(0x02);
+        out.push(s_out.len() as u8);
+        out.extend_from_slice(&s_out);
+        out
+    }
+
     #[test]
-    fn validate_pon_signature_accepts_valid_signature() {
+    fn validate_pon_signature_accepts_valid_and_high_s_signature() {
         let params = consensus_params(Network::Mainnet);
 
         let secret = make_test_secret_key(3);
@@ -360,23 +470,36 @@ mod tests {
 
         let msg = Message::from_digest_slice(&header.hash()).expect("msg");
         let sig = secp.sign_ecdsa(&msg, &secret).serialize_der().to_vec();
-        header.block_sig = sig;
+        header.block_sig = sig.clone();
 
         validate_pon_signature(&header, &params, &pubkey.serialize()).expect("signature ok");
 
+        // High-S DER signature must also verify (matches C++ CPubKey::Verify normalize_s).
+        header.block_sig = negate_der_signature_s(&sig);
+        validate_pon_signature(&header, &params, &pubkey.serialize())
+            .expect("high-S signature ok");
+
+        // Oversized regular PON signature (>73B) must be rejected as SignatureFailure.
+        header.block_sig = vec![0x30; MAX_BLOCK_SIG_SIZE + 1];
+        let err = validate_pon_signature(&header, &params, &pubkey.serialize())
+            .expect_err("oversized sig");
+        assert!(err.is_signature_failure());
+
+        header.block_sig = sig;
         let other_secret = make_test_secret_key(4);
         let other_pubkey = PublicKey::from_secret_key(&secp, &other_secret);
         let err = validate_pon_signature(&header, &params, &other_pubkey.serialize())
             .expect_err("wrong pubkey");
         match err {
-            PonError::InvalidHeader(message) => {
+            PonError::SignatureFailure(message) => {
                 assert_eq!(message, "pon signature verification failed")
             }
+            other => panic!("unexpected error: {other}"),
         }
     }
 
     #[test]
-    fn emergency_block_requires_activation_height_and_valid_multisig() {
+    fn emergency_block_requires_activation_height_bounds_and_valid_multisig() {
         let mut params = consensus_params(Network::Regtest);
         params.network = Network::Mainnet;
         params.emergency = EmergencyParams {
@@ -404,6 +527,15 @@ mod tests {
         )
         .expect("emergency ok");
 
+        // High-S emergency signature must also verify.
+        header.block_sig = encode_multisig(&[negate_der_signature_s(&sig1), sig2.clone()]);
+        validate_pon_header(
+            &header,
+            params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height,
+            &params,
+        )
+        .expect("high-S emergency ok");
+
         let err = validate_pon_header(
             &header,
             params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height - 1,
@@ -412,6 +544,7 @@ mod tests {
         .expect_err("emergency too early");
         match err {
             PonError::InvalidHeader(message) => assert_eq!(message, "emergency block not allowed"),
+            other => panic!("unexpected error: {other}"),
         }
 
         header.block_sig = encode_multisig(&[sig1.clone()]);
@@ -422,10 +555,56 @@ mod tests {
         )
         .expect_err("insufficient signatures");
         match err {
-            PonError::InvalidHeader(message) => {
+            PonError::SignatureFailure(message) => {
                 assert_eq!(message, "emergency block has insufficient signatures")
             }
+            other => panic!("unexpected error: {other}"),
         }
+
+        // More signatures than authorized keys must fail early.
+        header.block_sig = encode_multisig(&[sig1.clone(), sig2.clone(), sig1.clone()]);
+        let err = validate_pon_header(
+            &header,
+            params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height,
+            &params,
+        )
+        .expect_err("too many signatures");
+        match err {
+            PonError::SignatureFailure(message) => {
+                assert_eq!(message, "emergency block has too many signatures")
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // Oversized individual signature (>73B) must fail.
+        header.block_sig = encode_multisig(&[vec![0x30; MAX_BLOCK_SIG_SIZE + 1], sig2]);
+        let err = validate_pon_header(
+            &header,
+            params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height,
+            &params,
+        )
+        .expect_err("oversized individual sig");
+        assert!(err.is_signature_failure());
+
+        // Oversized emergency payload (>512B) must fail before decoding.
+        header.block_sig = vec![0xaa; MAX_EMERGENCY_BLOCK_SIG_SIZE + 1];
+        let err = validate_pon_header(
+            &header,
+            params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height,
+            &params,
+        )
+        .expect_err("oversized emergency payload");
+        assert!(err.is_signature_failure());
+
+        // Huge varint count in decode_multisig must fail without OOM.
+        header.block_sig = vec![0xfe, 0x00, 0x00, 0x00, 0x02];
+        let err = validate_pon_header(
+            &header,
+            params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height,
+            &params,
+        )
+        .expect_err("forged varint count");
+        assert!(err.is_signature_failure());
 
         header.block_sig = encode_multisig(&[sig1.clone(), sig1]);
         let err = validate_pon_header(
@@ -435,9 +614,36 @@ mod tests {
         )
         .expect_err("duplicate key");
         match err {
-            PonError::InvalidHeader(message) => {
+            PonError::SignatureFailure(message) => {
                 assert_eq!(message, "emergency block signature verification failed")
             }
+            other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn testnet_bypass_accepts_empty_block_sig() {
+        let params = consensus_params(Network::Regtest);
+        let bypass_hash =
+            hash256_from_hex("0x544553544e4f4400000000000000000000000000000000000000000000000000")
+                .expect("bypass hash");
+        let header = BlockHeader {
+            version: PON_VERSION,
+            prev_block: [0x11; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: params.genesis_time as u32 + 60,
+            bits: 0x207fffff,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint {
+                hash: bypass_hash,
+                index: 0,
+            },
+            block_sig: Vec::new(),
+        };
+        assert!(is_testnet_bypass(&header, &params));
+        validate_pon_header(&header, 10, &params).expect("bypass header ok");
+        validate_pon_signature(&header, &params, &[]).expect("bypass sig ok");
     }
 }
