@@ -1184,6 +1184,10 @@ impl<S: KeyValueStore> ChainState<S> {
 
     /// Validates a contiguous sequence of checkpointed `CompactBlockHeader`s against
     /// `pending` + persistent headers without Equihash PoW verification.
+    ///
+    /// Rejects PoW compact headers at or above `latest_checkpoint_height(params)`, while
+    /// validating straddling PON compact headers (which carry the complete `BlockHeader`
+    /// verbatim) through full consensus header validation (`validate_header_with_pending`).
     pub fn validate_compact_headers_batch(
         &self,
         headers: &[CompactBlockHeader],
@@ -1191,6 +1195,9 @@ impl<S: KeyValueStore> ChainState<S> {
         pending: &mut HashMap<Hash256, HeaderEntry>,
     ) -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
         let latest_cp = Self::latest_checkpoint_height(params);
+        let mut reorg_guard = None;
+        let mut difficulty_window: Option<DifficultyWindow> = None;
+        let mut mtp_window: Option<MtpWindow> = None;
         let mut results = Vec::with_capacity(headers.len());
         for compact in headers {
             let hash = compact.block_hash();
@@ -1203,6 +1210,48 @@ impl<S: KeyValueStore> ChainState<S> {
                 results.push((hash, existing));
                 continue;
             }
+
+            let next_height = if compact.header.prev_block == [0u8; 32]
+                && hash == params.hash_genesis_block
+            {
+                0
+            } else {
+                let prev_entry = header_entry_with_pending(
+                    self,
+                    Some(pending),
+                    &compact.header.prev_block,
+                )?
+                .ok_or(ChainStateError::MissingHeader)?;
+                prev_entry.height + 1
+            };
+
+            if next_height >= latest_cp {
+                if !compact.header.is_pon() {
+                    return Err(ChainStateError::InvalidHeader(
+                        "cmpheaders sent for non-checkpointed block",
+                    ));
+                }
+                let guard = match reorg_guard {
+                    Some(g) => g,
+                    None => {
+                        let g = self.reorg_guard_snapshot(params)?;
+                        reorg_guard = Some(g);
+                        g
+                    }
+                };
+                let (full_hash, entry) = self.validate_header_with_pending(
+                    &compact.header,
+                    params,
+                    pending,
+                    true,
+                    guard,
+                    &mut difficulty_window,
+                    &mut mtp_window,
+                )?;
+                results.push((full_hash, entry));
+                continue;
+            }
+
             let entry = self.build_compact_header_entry(compact, params, latest_cp, Some(pending))?;
             pending.insert(hash, entry.clone());
             results.push((hash, entry));
@@ -10637,7 +10686,20 @@ mod tests {
         assert_eq!(entries[1].0, hash1);
         assert_eq!(entries[1].1.height, 1);
 
-        // Height 2 == latest_checkpoint (2) must be rejected as a PoW compact header.
+        // Height 2 == latest_checkpoint (2) must be rejected as a PoW compact header
+        // in both validation and insertion paths.
+        let mut pow_pending = HashMap::new();
+        let val_res = chainstate.validate_compact_headers_batch(
+            &[CompactBlockHeader::from_header(h2.clone())],
+            &params.consensus,
+            &mut pow_pending,
+        );
+        assert!(matches!(
+            val_res,
+            Err(ChainStateError::InvalidHeader(
+                "cmpheaders sent for non-checkpointed block"
+            ))
+        ));
         let mut batch2 = WriteBatch::new();
         let res = chainstate.insert_compact_headers_batch(
             &[CompactBlockHeader::from_header(h2)],
@@ -10721,12 +10783,20 @@ mod tests {
                 hash: ph1,
             },
         ];
-        let mut pon_batch = WriteBatch::new();
         let pon_compact = vec![
             CompactBlockHeader::from_header(p0),
             CompactBlockHeader::from_header(p1),
             CompactBlockHeader::from_header(p2),
         ];
+        let mut pon_pending = HashMap::new();
+        let pon_validated = pon_cs
+            .validate_compact_headers_batch(&pon_compact, &pon_params.consensus, &mut pon_pending)
+            .expect("straddling PON cmpheaders batch must pass validate_compact_headers_batch");
+        assert_eq!(pon_validated.len(), 3);
+        assert_eq!(pon_validated[2].0, ph2);
+        assert_eq!(pon_validated[2].1.height, 2);
+        assert_eq!(pon_pending.get(&ph2).map(|e| e.height), Some(2));
+        let mut pon_batch = WriteBatch::new();
         let pon_entries = pon_cs
             .insert_compact_headers_batch(&pon_compact, &pon_params.consensus, &mut pon_batch)
             .expect("straddling PON cmpheaders batch must validate and commit");
