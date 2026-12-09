@@ -114,22 +114,22 @@ const DEFAULT_MAX_FLATFILE_SIZE: u64 = 128 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 8;
 const DEFAULT_GETDATA_BATCH: usize = 128;
-const DEFAULT_BLOCK_PEERS: usize = 3;
-const DEFAULT_HEADER_PEERS: usize = 4;
+const DEFAULT_BLOCK_PEERS: usize = 4;
+const DEFAULT_HEADER_PEERS: usize = 6;
 const DEFAULT_HEADER_LEAD: i32 = 20000;
-const DEFAULT_INFLIGHT_PER_PEER: usize = 1;
+const DEFAULT_INFLIGHT_PER_PEER: usize = 2;
 const DEFAULT_TX_PEERS: usize = 2;
 const DEFAULT_MAX_CONNECTIONS: usize = 125;
-const DEFAULT_MEMPOOL_MAX_MB: u64 = 300;
+const DEFAULT_MEMPOOL_MAX_MB: u64 = 200;
 const DEFAULT_MEMPOOL_PERSIST_INTERVAL_SECS: u64 = 60;
 const DEFAULT_TX_CONFIRM_TARGET: u32 = 2;
-const DEFAULT_UTXO_CACHE_ENTRIES: usize = 200_000;
-const DEFAULT_DB_CACHE_MB: u64 = 256;
-const DEFAULT_DB_WRITE_BUFFER_MB: u64 = 2048;
-const DEFAULT_DB_JOURNAL_MB: u64 = 2048;
-const DEFAULT_DB_MEMTABLE_MB: u64 = 64;
+const DEFAULT_UTXO_CACHE_ENTRIES: usize = 120_000;
+const DEFAULT_DB_CACHE_MB: u64 = 128;
+const DEFAULT_DB_WRITE_BUFFER_MB: u64 = 320;
+const DEFAULT_DB_JOURNAL_MB: u64 = 640;
+const DEFAULT_DB_MEMTABLE_MB: u64 = 32;
 const DEFAULT_DB_FLUSH_WORKERS: usize = 2;
-const DEFAULT_DB_COMPACTION_WORKERS: usize = 4;
+const DEFAULT_DB_COMPACTION_WORKERS: usize = 2;
 const DEFAULT_IBD_BATCH_MB: u64 = 32;
 const IBD_BATCH_MIN_BLOCKS: usize = 8;
 const READ_TIMEOUT_SECS: u64 = 120;
@@ -233,33 +233,56 @@ impl Backend {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RunProfile {
+pub(crate) enum RunProfile {
     Low,
     Default,
     High,
 }
 
 impl RunProfile {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "low" => Some(Self::Low),
-            "default" => Some(Self::Default),
-            "high" => Some(Self::High),
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low" | "low-ram" | "lowram" | "minimal" => Some(Self::Low),
+            "default" | "balanced" | "normal" => Some(Self::Default),
+            "high" | "fast" | "performance" => Some(Self::High),
             _ => None,
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Low => "low",
-            Self::Default => "default",
-            Self::High => "high",
+            Self::Low => "low-ram",
+            Self::Default => "balanced",
+            Self::High => "fast",
+        }
+    }
+
+    pub(crate) fn select_auto(host_ram_mb: Option<u64>, node_mode: NodeMode) -> Self {
+        if node_mode == NodeMode::Lite {
+            return Self::Low;
+        }
+        match host_ram_mb {
+            Some(ram) if ram <= 4_096 => Self::Low,
+            Some(ram) if ram >= 16_384 => Self::High,
+            _ => Self::Default,
         }
     }
 }
 
+/// Detects total system RAM in MiB from `/proc/meminfo` on Linux.
+pub(crate) fn detect_host_ram_mb() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib / 1024);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NodeMode {
+pub(crate) enum NodeMode {
     Full,
     Lite,
 }
@@ -286,6 +309,7 @@ struct Config {
     data_dir: PathBuf,
     conf_path: PathBuf,
     node_mode: NodeMode,
+    profile: RunProfile,
     network: Network,
     params_dir: PathBuf,
     fetch_params: bool,
@@ -9071,12 +9095,22 @@ where
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for --profile\n{}", usage()))?;
-                profile = Some(RunProfile::parse(&value).ok_or_else(|| {
-                    format!(
-                        "invalid profile '{value}' (expected low|default|high)\n{}",
-                        usage()
-                    )
-                })?);
+                if value.eq_ignore_ascii_case("auto") {
+                    profile = None;
+                } else {
+                    profile = Some(RunProfile::parse(&value).ok_or_else(|| {
+                        format!(
+                            "invalid profile '{value}' (expected auto|low-ram|balanced|fast)\n{}",
+                            usage()
+                        )
+                    })?);
+                }
+            }
+            "--low-ram" => {
+                profile = Some(RunProfile::Low);
+            }
+            "--fast" => {
+                profile = Some(RunProfile::High);
             }
             "--fetch-params" => {
                 fetch_params = true;
@@ -9812,9 +9846,11 @@ where
         if profile.is_none() {
             if let Some(values) = conf.get("profile") {
                 if let Some(raw) = values.last() {
-                    profile = Some(RunProfile::parse(raw).ok_or_else(|| {
-                        format!("invalid profile '{raw}' in {}", conf_file.display())
-                    })?);
+                    if !raw.eq_ignore_ascii_case("auto") {
+                        profile = Some(RunProfile::parse(raw).ok_or_else(|| {
+                            format!("invalid profile '{raw}' in {}", conf_file.display())
+                        })?);
+                    }
                 }
             }
         }
@@ -9996,7 +10032,10 @@ where
         );
     }
 
-    if let Some(profile) = profile {
+    let host_ram_mb = detect_host_ram_mb();
+    let profile_was_auto = profile.is_none();
+    let active_profile = profile.unwrap_or_else(|| RunProfile::select_auto(host_ram_mb, node_mode));
+    {
         macro_rules! set_default {
             ($var:ident, $set:ident, $value:expr) => {
                 if !$set {
@@ -10005,16 +10044,16 @@ where
             };
         }
 
-        match profile {
+        match active_profile {
             RunProfile::Low => {
                 set_default!(getdata_batch, getdata_batch_set, 64);
-                set_default!(block_peers, block_peers_set, 1);
-                set_default!(header_peers, header_peers_set, 2);
-                set_default!(tx_peers, tx_peers_set, 0);
+                set_default!(block_peers, block_peers_set, 2);
+                set_default!(header_peers, header_peers_set, 4);
+                set_default!(tx_peers, tx_peers_set, 1);
                 set_default!(inflight_per_peer, inflight_per_peer_set, 1);
                 set_default!(header_lead, header_lead_set, DEFAULT_HEADER_LEAD);
 
-                set_default!(mempool_max_mb, mempool_max_mb_set, 100);
+                set_default!(mempool_max_mb, mempool_max_mb_set, 64);
                 set_default!(
                     mempool_persist_interval_secs,
                     mempool_persist_interval_set,
@@ -10027,47 +10066,63 @@ where
                 );
                 set_default!(status_interval_secs, status_interval_set, 30);
 
-                set_default!(db_cache_mb, db_cache_set, 128);
-                set_default!(db_write_buffer_mb, db_write_buffer_set, 512);
-                set_default!(db_journal_mb, db_journal_set, 1024);
+                set_default!(db_cache_mb, db_cache_set, 48);
+                set_default!(db_write_buffer_mb, db_write_buffer_set, 160);
+                set_default!(db_journal_mb, db_journal_set, 320);
                 set_default!(db_memtable_mb, db_memtable_set, 16);
                 set_default!(db_flush_workers, db_flush_workers_set, 1);
                 set_default!(db_compaction_workers, db_compaction_workers_set, 2);
                 set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
-                set_default!(utxo_cache_entries, utxo_cache_entries_set, 50_000);
+                set_default!(utxo_cache_entries, utxo_cache_entries_set, 40_000);
                 set_default!(header_verify_workers, header_verify_workers_set, 1);
                 set_default!(verify_workers, verify_workers_set, 0);
                 set_default!(verify_queue, verify_queue_set, 0);
                 set_default!(shielded_workers, shielded_workers_set, 1);
                 set_default!(ibd_batch_mb, ibd_batch_mb_set, 16);
             }
-            RunProfile::Default => {}
+            RunProfile::Default => {
+                // Uses lean balanced DEFAULT_* constants above.
+            }
             RunProfile::High => {
                 set_default!(getdata_batch, getdata_batch_set, 256);
                 set_default!(block_peers, block_peers_set, 6);
-                set_default!(header_peers, header_peers_set, 16);
-                set_default!(tx_peers, tx_peers_set, 4);
+                set_default!(header_peers, header_peers_set, 10);
+                set_default!(tx_peers, tx_peers_set, 3);
                 set_default!(inflight_per_peer, inflight_per_peer_set, 2);
                 set_default!(header_lead, header_lead_set, DEFAULT_HEADER_LEAD);
 
-                set_default!(mempool_max_mb, mempool_max_mb_set, 1000);
+                set_default!(mempool_max_mb, mempool_max_mb_set, 300);
 
-                set_default!(db_cache_mb, db_cache_set, DEFAULT_DB_CACHE_MB);
-                set_default!(db_write_buffer_mb, db_write_buffer_set, 4096);
-                set_default!(db_journal_mb, db_journal_set, 16384);
-                set_default!(db_memtable_mb, db_memtable_set, 128);
-                set_default!(db_flush_workers, db_flush_workers_set, 4);
-                set_default!(db_compaction_workers, db_compaction_workers_set, 6);
+                set_default!(db_cache_mb, db_cache_set, 384);
+                set_default!(db_write_buffer_mb, db_write_buffer_set, 640);
+                set_default!(db_journal_mb, db_journal_set, 1280);
+                set_default!(db_memtable_mb, db_memtable_set, 64);
+                set_default!(db_flush_workers, db_flush_workers_set, 2);
+                set_default!(db_compaction_workers, db_compaction_workers_set, 4);
                 set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
-                set_default!(utxo_cache_entries, utxo_cache_entries_set, 1_000_000);
+                set_default!(utxo_cache_entries, utxo_cache_entries_set, 350_000);
                 set_default!(ibd_batch_mb, ibd_batch_mb_set, 64);
             }
         }
 
-        if profile != RunProfile::Default {
-            log_info!("Using profile {}", profile.as_str());
+        if profile_was_auto {
+            match host_ram_mb {
+                Some(ram) => log_info!(
+                    "Resource profile: {} (auto-selected for {} MiB host RAM, mode={})",
+                    active_profile.as_str(),
+                    ram,
+                    node_mode.as_str()
+                ),
+                None => log_info!(
+                    "Resource profile: {} (auto-selected, mode={})",
+                    active_profile.as_str(),
+                    node_mode.as_str()
+                ),
+            }
+        } else {
+            log_info!("Resource profile: {}", active_profile.as_str());
         }
     }
 
@@ -10160,6 +10215,7 @@ where
         data_dir,
         conf_path: conf_file,
         node_mode,
+        profile: active_profile,
         network,
         params_dir: params_dir.unwrap_or_else(default_params_dir),
         fetch_params,
@@ -11289,5 +11345,43 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_profile_aliases_and_auto_selection_thresholds() {
+        assert_eq!(RunProfile::parse("low"), Some(RunProfile::Low));
+        assert_eq!(RunProfile::parse("low-ram"), Some(RunProfile::Low));
+        assert_eq!(RunProfile::parse("balanced"), Some(RunProfile::Default));
+        assert_eq!(RunProfile::parse("default"), Some(RunProfile::Default));
+        assert_eq!(RunProfile::parse("fast"), Some(RunProfile::High));
+        assert_eq!(RunProfile::parse("high"), Some(RunProfile::High));
+        assert_eq!(RunProfile::parse("unknown"), None);
+
+        // Lite mode always picks low-ram regardless of host RAM.
+        assert_eq!(
+            RunProfile::select_auto(Some(65_536), NodeMode::Lite),
+            RunProfile::Low
+        );
+        // Full mode scales cleanly by RAM tier.
+        assert_eq!(
+            RunProfile::select_auto(Some(2_048), NodeMode::Full),
+            RunProfile::Low
+        );
+        assert_eq!(
+            RunProfile::select_auto(Some(4_096), NodeMode::Full),
+            RunProfile::Low
+        );
+        assert_eq!(
+            RunProfile::select_auto(Some(8_192), NodeMode::Full),
+            RunProfile::Default
+        );
+        assert_eq!(
+            RunProfile::select_auto(Some(16_384), NodeMode::Full),
+            RunProfile::High
+        );
+        assert_eq!(
+            RunProfile::select_auto(None, NodeMode::Full),
+            RunProfile::Default
+        );
     }
 }
