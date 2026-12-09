@@ -270,6 +270,7 @@ const RPC_METHODS: &[&str] = &[
     "startfluxnodewithdelegates",
     "startfluxnodeasdelegate",
     "startp2shasdelegate",
+    "listfluxnodedelegates",
     "listfluxnodeconf",
     "listzelnodeconf",
     "getfluxnodeoutputs",
@@ -1590,6 +1591,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             chain_params,
             tx_announce,
         ),
+        "listfluxnodedelegates" => rpc_listfluxnodedelegates(chainstate, params, chain_params),
         "listfluxnodeconf" | "listzelnodeconf" => {
             rpc_listfluxnodeconf(chainstate, params, chain_params, data_dir)
         }
@@ -14399,25 +14401,18 @@ fn mempool_contains_fluxnode_outpoint(mempool: &Mempool, outpoint: &OutPoint) ->
 }
 
 fn fluxnode_start_blocked_reason(
-    best_height: i32,
+    _best_height: i32,
     record: &FluxnodeRecord,
-    expiration: i32,
-    dos_remove: i32,
+    _expiration: i32,
+    _dos_remove: i32,
 ) -> Option<&'static str> {
-    if record.confirmed_height != 0 {
-        return Some("Fluxnode already confirmed and in fluxnode list");
+    match record.status {
+        FluxnodeStatus::Confirmed => Some("Fluxnode already confirmed and in fluxnode list"),
+        FluxnodeStatus::Started => Some("Fluxnode already started, waiting to be confirmed"),
+        FluxnodeStatus::DosProtection => Some(
+            "Fluxnode already started then not confirmed, in DoS tracker. Must wait until out of DoS tracker to start",
+        ),
     }
-    if best_height < record.start_height as i32 {
-        return Some("Fluxnode already started, waiting to be confirmed");
-    }
-    let age = best_height.saturating_sub(record.start_height as i32);
-    if age <= expiration {
-        return Some("Fluxnode already started, waiting to be confirmed");
-    }
-    if age <= dos_remove {
-        return Some("Fluxnode already started then not confirmed, in DoS tracker. Must wait until out of DoS tracker to start");
-    }
-    None
 }
 
 fn extract_p2pkh_hash(script_pubkey: &[u8]) -> Option<[u8; 20]> {
@@ -16104,6 +16099,205 @@ fn rpc_startfluxnodewithdelegates<S: fluxd_storage::KeyValueStore>(
     Ok(result)
 }
 
+fn find_fluxnode_start_keys_in_chain<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    outpoint: &OutPoint,
+    chain_params: &ChainParams,
+) -> Option<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> {
+    if chainstate.options().prune_blocks {
+        return None;
+    }
+    let tip_height = chainstate.best_block().ok()??.height;
+    let min_height = chain_params
+        .consensus
+        .upgrades
+        .get(UpgradeIndex::Kamata as usize)
+        .map(|u| u.activation_height)
+        .unwrap_or(0)
+        .max(0);
+    for height in (min_height..=tip_height).rev() {
+        let Some(hash) = chainstate.height_hash(height).ok().flatten() else {
+            continue;
+        };
+        let Some(loc) = chainstate.block_location(&hash).ok().flatten() else {
+            continue;
+        };
+        let Ok(bytes) = chainstate.read_block(loc) else {
+            continue;
+        };
+        let Ok(block) = Block::consensus_decode(&bytes) else {
+            continue;
+        };
+        for tx in &block.transactions {
+            let Some(flux) = tx.fluxnode.as_ref() else {
+                continue;
+            };
+            match flux {
+                FluxnodeTx::V5(FluxnodeTxV5::Start(start)) if &start.collateral == outpoint => {
+                    if !start.pubkey.is_empty() && !start.collateral_pubkey.is_empty() {
+                        return Some((
+                            start.pubkey.clone(),
+                            Some(start.collateral_pubkey.clone()),
+                            None,
+                        ));
+                    }
+                }
+                FluxnodeTx::V6(FluxnodeTxV6::Start(start)) => match &start.variant {
+                    FluxnodeStartVariantV6::Normal {
+                        collateral,
+                        collateral_pubkey,
+                        pubkey,
+                        ..
+                    } if collateral == outpoint => {
+                        if !pubkey.is_empty() && !collateral_pubkey.is_empty() {
+                            return Some((pubkey.clone(), Some(collateral_pubkey.clone()), None));
+                        }
+                    }
+                    FluxnodeStartVariantV6::P2sh {
+                        collateral,
+                        pubkey,
+                        redeem_script,
+                        ..
+                    } if collateral == outpoint => {
+                        if !pubkey.is_empty() && !redeem_script.is_empty() {
+                            return Some((pubkey.clone(), None, Some(redeem_script.clone())));
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn rpc_listfluxnodedelegates<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    let best_height = best_block_height(chainstate)?;
+    if !network_upgrade_active(
+        best_height,
+        &chain_params.consensus.upgrades,
+        UpgradeIndex::Kamata,
+    ) {
+        return Err(RpcError::new(
+            RPC_MISC_ERROR,
+            "deterministic fluxnodes transactions is not active yet",
+        ));
+    }
+
+    if params.len() != 2 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "listfluxnodedelegates expects 2 parameters (txhash, outputindex)",
+        ));
+    }
+
+    let Some(tx_hash_str) = params[0].as_str() else {
+        return Ok(json!({
+            "error": "Invalid transaction hash (must be 64 hex characters)",
+        }));
+    };
+    if tx_hash_str.len() != 64 || !tx_hash_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(json!({
+            "error": "Invalid transaction hash (must be 64 hex characters)",
+        }));
+    }
+    let Ok(tx_hash) = hash256_from_hex(tx_hash_str) else {
+        return Ok(json!({
+            "error": "Invalid transaction hash (must be 64 hex characters)",
+        }));
+    };
+    if tx_hash == [0u8; 32] {
+        return Ok(json!({
+            "error": "Invalid transaction hash",
+        }));
+    }
+
+    let output_index: u32 = match &params[1] {
+        Value::String(s) => match s.trim().parse::<u64>() {
+            Ok(v) if v <= u64::from(u32::MAX) => v as u32,
+            Ok(_) => {
+                return Ok(json!({
+                    "error": "Output index exceeds maximum (4294967295)",
+                }));
+            }
+            Err(_) => {
+                return Ok(json!({
+                    "error": "Invalid output index",
+                }));
+            }
+        },
+        Value::Number(n) => match n.as_u64() {
+            Some(v) if v <= u64::from(u32::MAX) => v as u32,
+            Some(_) => {
+                return Ok(json!({
+                    "error": "Output index exceeds maximum (4294967295)",
+                }));
+            }
+            None => {
+                return Ok(json!({
+                    "error": "Invalid output index",
+                }));
+            }
+        },
+        _ => {
+            return Ok(json!({
+                "error": "Invalid output index",
+            }));
+        }
+    };
+
+    let outpoint = OutPoint {
+        hash: tx_hash,
+        index: output_index,
+    };
+    let collateral_str = format!("COutPoint({}, {})", hash256_to_hex(&tx_hash), output_index);
+
+    let delegates = chainstate
+        .fluxnode_delegates(&outpoint)
+        .map_err(map_internal)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("collateral".to_string(), Value::String(collateral_str));
+
+    match delegates {
+        Some(delegates) => {
+            obj.insert("has_delegates".to_string(), Value::Bool(true));
+            obj.insert(
+                "delegate_version".to_string(),
+                Value::Number((delegates.version as i64).into()),
+            );
+            obj.insert(
+                "delegate_type".to_string(),
+                Value::Number((delegates.kind as i64).into()),
+            );
+            let type_string = match delegates.kind {
+                FluxnodeDelegates::UPDATE => "UPDATE",
+                FluxnodeDelegates::SIGNING => "SIGNING",
+                _ => "UNKNOWN",
+            };
+            obj.insert(
+                "delegate_type_string".to_string(),
+                Value::String(type_string.to_string()),
+            );
+            let keys: Vec<Value> = delegates
+                .delegate_starting_keys
+                .iter()
+                .map(|key| Value::String(hex_bytes(key)))
+                .collect();
+            obj.insert("delegate_keys".to_string(), Value::Array(keys));
+        }
+        None => {
+            obj.insert("has_delegates".to_string(), Value::Bool(false));
+        }
+    }
+
+    Ok(Value::Object(obj))
+}
+
 fn rpc_startfluxnodeasdelegate<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -16115,10 +16309,10 @@ fn rpc_startfluxnodeasdelegate<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
-    if params.len() != 4 {
+    if params.len() < 3 || params.len() > 5 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "startfluxnodeasdelegate expects 4 parameters",
+            "startfluxnodeasdelegate expects 3 to 5 parameters",
         ));
     }
 
@@ -16207,33 +16401,15 @@ fn rpc_startfluxnodeasdelegate<S: fluxd_storage::KeyValueStore>(
     }
     let delegate_pubkey = secret_key_pubkey_bytes(&delegate_secret, true);
 
-    let vps_pubkey_hex = params[3]
-        .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vpspubkey must be a string"))?;
-    let vps_pubkey = bytes_from_hex(vps_pubkey_hex)
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vpspubkey must be a hex string"))?;
-    PublicKey::from_slice(&vps_pubkey)
-        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Invalid VPS public key"))?;
-
-    let Some(record) = record else {
-        return Ok(json!({
-            "result": "failed",
-            "error": "No delegates are authorized for this collateral. Start once with a delegate UPDATE (e.g. startfluxnodewithdelegates / createp2shstarttx with delegates) first.",
-        }));
-    };
-    let Some(delegates_key) = record.delegates else {
-        return Ok(json!({
-            "result": "failed",
-            "error": "No delegates are authorized for this collateral. Start once with a delegate UPDATE (e.g. startfluxnodewithdelegates / createp2shstarttx with delegates) first.",
-        }));
-    };
-    let delegates_bytes = chainstate
-        .fluxnode_key(delegates_key)
+    let Some(delegates_stored) = chainstate
+        .fluxnode_delegates(&outpoint)
         .map_err(map_internal)?
-        .ok_or_else(|| map_internal("Missing delegate data"))?;
-    let delegates_stored =
-        fluxd_primitives::encoding::decode::<FluxnodeDelegates>(&delegates_bytes)
-            .map_err(|_| map_internal("Invalid delegate data"))?;
+    else {
+        return Ok(json!({
+            "result": "failed",
+            "error": "No delegates are authorized for this collateral. Start once with a delegate UPDATE (e.g. startfluxnodewithdelegates / createp2shstarttx with delegates) first.",
+        }));
+    };
     if delegates_stored.delegate_starting_keys.is_empty() {
         return Ok(json!({
             "result": "failed",
@@ -16251,13 +16427,57 @@ fn rpc_startfluxnodeasdelegate<S: fluxd_storage::KeyValueStore>(
         }));
     }
 
-    let collateral_pubkey_key = record
-        .collateral_pubkey
-        .ok_or_else(|| map_internal("Missing collateral pubkey for fluxnode record"))?;
-    let collateral_pubkey = chainstate
-        .fluxnode_key(collateral_pubkey_key)
-        .map_err(map_internal)?
-        .ok_or_else(|| map_internal("Missing collateral pubkey for fluxnode record"))?;
+    let vps_param = params
+        .get(3)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let collateral_param = params
+        .get(4)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let chain_keys = if vps_param.is_none() || collateral_param.is_none() {
+        find_fluxnode_start_keys_in_chain(chainstate, &outpoint, chain_params)
+    } else {
+        None
+    };
+
+    let vps_pubkey = if let Some(hex) = vps_param {
+        let bytes = bytes_from_hex(hex).ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "vpspubkey must be a hex string")
+        })?;
+        PublicKey::from_slice(&bytes)
+            .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Invalid VPS public key"))?;
+        bytes
+    } else if let Some((vps, _, _)) = &chain_keys {
+        vps.clone()
+    } else {
+        return Ok(json!({
+            "result": "failed",
+            "error": "Could not find VPS public key in blockchain. Please provide it as a parameter.",
+        }));
+    };
+
+    let collateral_pubkey = if let Some(hex) = collateral_param {
+        let bytes = bytes_from_hex(hex).ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "collateralpubkey must be a hex string",
+            )
+        })?;
+        PublicKey::from_slice(&bytes)
+            .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Invalid collateral public key"))?;
+        bytes
+    } else if let Some((_, Some(col), _)) = &chain_keys {
+        col.clone()
+    } else {
+        return Ok(json!({
+            "result": "failed",
+            "error": "Could not find collateral public key in blockchain. Please provide it as a parameter.",
+        }));
+    };
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -16357,20 +16577,14 @@ fn rpc_startp2shasdelegate<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
-    if params.len() != 5 {
+    if params.len() < 3 || params.len() > 5 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "startp2shasdelegate expects 5 parameters",
+            "startp2shasdelegate expects 3 to 5 parameters",
         ));
     }
 
-    let redeem_script_hex = params[0]
-        .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "redeemscript must be a string"))?;
-    let redeem_script = bytes_from_hex(redeem_script_hex)
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "redeemscript must be a hex string"))?;
-
-    let txid = match parse_hash(&params[1]) {
+    let txid = match parse_hash(&params[0]) {
         Ok(txid) => txid,
         Err(_) => {
             return Ok(json!({
@@ -16379,7 +16593,7 @@ fn rpc_startp2shasdelegate<S: fluxd_storage::KeyValueStore>(
             }));
         }
     };
-    let index = match parse_u32(&params[2], "outputindex") {
+    let index = match parse_u32(&params[1], "outputindex") {
         Ok(index) => index,
         Err(_) => {
             return Ok(json!({
@@ -16433,7 +16647,7 @@ fn rpc_startp2shasdelegate<S: fluxd_storage::KeyValueStore>(
         }
     }
 
-    let delegate_wif = params[3]
+    let delegate_wif = params[2]
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "delegatekey must be a string"))?;
     let (delegate_secret, delegate_compressed) =
@@ -16454,33 +16668,15 @@ fn rpc_startp2shasdelegate<S: fluxd_storage::KeyValueStore>(
     }
     let delegate_pubkey = secret_key_pubkey_bytes(&delegate_secret, true);
 
-    let vps_pubkey_hex = params[4]
-        .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vpspubkey must be a string"))?;
-    let vps_pubkey = bytes_from_hex(vps_pubkey_hex)
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vpspubkey must be a hex string"))?;
-    PublicKey::from_slice(&vps_pubkey)
-        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Invalid VPS public key"))?;
-
-    let Some(record) = record else {
-        return Ok(json!({
-            "result": "failed",
-            "error": "No delegates are authorized for this collateral",
-        }));
-    };
-    let Some(delegates_key) = record.delegates else {
-        return Ok(json!({
-            "result": "failed",
-            "error": "No delegates are authorized for this collateral",
-        }));
-    };
-    let delegates_bytes = chainstate
-        .fluxnode_key(delegates_key)
+    let Some(delegates_stored) = chainstate
+        .fluxnode_delegates(&outpoint)
         .map_err(map_internal)?
-        .ok_or_else(|| map_internal("Missing delegate data"))?;
-    let delegates_stored =
-        fluxd_primitives::encoding::decode::<FluxnodeDelegates>(&delegates_bytes)
-            .map_err(|_| map_internal("Invalid delegate data"))?;
+    else {
+        return Ok(json!({
+            "result": "failed",
+            "error": "No delegates are authorized for this collateral",
+        }));
+    };
     if delegates_stored.delegate_starting_keys.is_empty() {
         return Ok(json!({
             "result": "failed",
@@ -16497,6 +16693,52 @@ fn rpc_startp2shasdelegate<S: fluxd_storage::KeyValueStore>(
             "error": "This delegate key is not authorized for this collateral",
         }));
     }
+
+    let vps_param = params
+        .get(3)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let redeem_param = params
+        .get(4)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let chain_keys = if vps_param.is_none() || redeem_param.is_none() {
+        find_fluxnode_start_keys_in_chain(chainstate, &outpoint, chain_params)
+    } else {
+        None
+    };
+
+    let vps_pubkey = if let Some(hex) = vps_param {
+        let bytes = bytes_from_hex(hex).ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "vpspubkey must be a hex string")
+        })?;
+        PublicKey::from_slice(&bytes)
+            .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Invalid VPS public key"))?;
+        bytes
+    } else if let Some((vps, _, _)) = &chain_keys {
+        vps.clone()
+    } else {
+        return Ok(json!({
+            "result": "failed",
+            "error": "Could not find VPS public key in blockchain. Please provide it as a parameter.",
+        }));
+    };
+
+    let redeem_script = if let Some(hex) = redeem_param {
+        bytes_from_hex(hex).ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "redeemscript must be a hex string")
+        })?
+    } else if let Some((_, _, Some(redeem))) = &chain_keys {
+        redeem.clone()
+    } else {
+        return Ok(json!({
+            "result": "failed",
+            "error": "Could not find redeem script in blockchain. Please provide it as a parameter.",
+        }));
+    };
 
     let utxo = chainstate
         .utxo_entry(&outpoint)
@@ -16831,11 +17073,6 @@ fn rpc_getdoslist<S: fluxd_storage::KeyValueStore>(
         &chain_params.consensus.upgrades,
         UpgradeIndex::Pon,
     );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
     let dos_remove = if pon_active {
         FLUXNODE_DOS_REMOVE_AMOUNT_V2
     } else {
@@ -16844,20 +17081,14 @@ fn rpc_getdoslist<S: fluxd_storage::KeyValueStore>(
 
     let mut entries = Vec::new();
     for record in chainstate.fluxnode_records().map_err(map_internal)? {
-        if record.confirmed_height != 0 {
+        if record.status != FluxnodeStatus::DosProtection {
             continue;
         }
         let Ok(start_height) = i32::try_from(record.start_height) else {
             continue;
         };
-        if best_height < start_height {
-            continue;
-        }
-        let age = best_height - start_height;
-        if age <= expiration || age > dos_remove {
-            continue;
-        }
-        let eligible_in = dos_remove - age;
+        let age = best_height.saturating_sub(start_height);
+        let eligible_in = dos_remove.saturating_sub(age).max(0);
         let payment_address =
             fluxnode_payment_address(chainstate, &record, chain_params)?.unwrap_or_default();
         let mut obj = serde_json::Map::new();
@@ -16919,20 +17150,14 @@ fn rpc_getstartlist<S: fluxd_storage::KeyValueStore>(
 
     let mut entries = Vec::new();
     for record in chainstate.fluxnode_records().map_err(map_internal)? {
-        if record.confirmed_height != 0 {
+        if record.status != FluxnodeStatus::Started {
             continue;
         }
         let Ok(start_height) = i32::try_from(record.start_height) else {
             continue;
         };
-        if best_height < start_height {
-            continue;
-        }
-        let age = best_height - start_height;
-        if age > expiration {
-            continue;
-        }
-        let expires_in = expiration - age;
+        let age = best_height.saturating_sub(start_height);
+        let expires_in = expiration.saturating_sub(age).max(0);
         let payment_address =
             fluxnode_payment_address(chainstate, &record, chain_params)?.unwrap_or_default();
         let mut obj = serde_json::Map::new();
@@ -23995,7 +24220,7 @@ mod tests {
             vec![0x03u8; 33],
             100_000,
         );
-        let record_cumulus = add_fluxnode_record_to_batch(
+        let mut record_cumulus = add_fluxnode_record_to_batch(
             &mut batch,
             OutPoint {
                 hash: [0x10u8; 32],
@@ -24008,6 +24233,9 @@ mod tests {
             vec![0x03u8; 33],
             100_000,
         );
+        record_cumulus.status = FluxnodeStatus::DosProtection;
+        let dos_key = fluxd_chainstate::utxo::outpoint_key_bytes(&record_cumulus.collateral);
+        batch.put(Column::Fluxnode, dos_key.as_bytes(), record_cumulus.encode());
         add_fluxnode_record_to_batch(
             &mut batch,
             OutPoint {
@@ -31812,5 +32040,174 @@ mod hardening_tests {
             .err()
             .expect("must time out on slowloris");
         assert!(err.contains("timed out"), "got: {err}");
+    }
+
+    #[test]
+    fn listfluxnodedelegates_matches_cpp_v910_schema_and_validation() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_consensus::params::chain_params;
+        use fluxd_primitives::encoding::Encodable;
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::{Column, KeyValueStore, WriteBatch};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-rpc-delegates-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let blocks = FlatFileStore::new(&dir, 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(&dir, "undo", 10_000_000).expect("undo");
+        let store = Arc::new(MemoryStore::new());
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+
+        // Seed a genesis block so Kamata is active (regtest Kamata activates at height 0).
+        let coinbase = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let header = fluxd_primitives::block::BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        params.consensus.hash_genesis_block = header.hash();
+        let genesis = Block {
+            header: header.clone(),
+            transactions: vec![coinbase],
+        };
+        let mut hbatch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header),
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .expect("insert header");
+        chainstate.commit_batch(hbatch).expect("commit header");
+        let b0 = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &ValidationFlags::default(),
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(b0).expect("commit genesis");
+
+        let tx_hash = [0x42u8; 32];
+        let tx_hex = hash256_to_hex(&tx_hash);
+        let outpoint = OutPoint {
+            hash: tx_hash,
+            index: 1,
+        };
+
+        // Before Kamata activation, RPC returns error matching C++ IsFluxnodeTransactionsActive.
+        let inactive = rpc_listfluxnodedelegates(
+            &chainstate,
+            vec![json!(tx_hex), json!("1")],
+            &params,
+        )
+        .expect_err("must reject before Kamata");
+        assert!(inactive.message.contains("not active yet"));
+
+        params.consensus.upgrades[UpgradeIndex::Kamata as usize].activation_height = 0;
+
+        // 1. Outpoint without delegates returns has_delegates = false.
+        let res = rpc_listfluxnodedelegates(
+            &chainstate,
+            vec![json!(tx_hex), json!("1")],
+            &params,
+        )
+        .expect("rpc missing");
+        assert_eq!(res["has_delegates"], json!(false));
+        assert_eq!(res["collateral"], json!(format!("COutPoint({tx_hex}, 1)")));
+        assert!(res.get("delegate_keys").is_none());
+
+        // 2. Store decoupled delegates and verify full JSON parity.
+        let key_bytes = vec![0x02; 33];
+        let delegates = FluxnodeDelegates {
+            version: FluxnodeDelegates::INITIAL_VERSION,
+            kind: FluxnodeDelegates::UPDATE,
+            delegate_starting_keys: vec![key_bytes.clone()],
+        };
+        let mut enc = fluxd_primitives::encoding::Encoder::new();
+        delegates.consensus_encode(&mut enc);
+        let mut del_key = [0u8; 36];
+        del_key[..32].copy_from_slice(&outpoint.hash);
+        del_key[32..].copy_from_slice(&outpoint.index.to_le_bytes());
+        store
+            .put(Column::FluxnodeDelegates, &del_key, &enc.into_inner())
+            .expect("store delegates");
+
+        let res = rpc_listfluxnodedelegates(
+            &chainstate,
+            vec![json!(tx_hex), json!("1")],
+            &params,
+        )
+        .expect("rpc present");
+        assert_eq!(res["has_delegates"], json!(true));
+        assert_eq!(res["delegate_version"], json!(1));
+        assert_eq!(res["delegate_type"], json!(1));
+        assert_eq!(res["delegate_type_string"], json!("UPDATE"));
+        assert_eq!(res["delegate_keys"], json!([hex_bytes(&key_bytes)]));
+
+        // 3. Invalid txhash / zero txhash / overflow index return error objects matching C++.
+        let bad_hash = rpc_listfluxnodedelegates(&chainstate, vec![json!("abc"), json!("0")], &params)
+            .expect("bad hash");
+        assert!(bad_hash["error"].as_str().unwrap().contains("64 hex"));
+        let zero_hash = rpc_listfluxnodedelegates(
+            &chainstate,
+            vec![json!("0".repeat(64)), json!("0")],
+            &params,
+        )
+        .expect("zero hash");
+        assert_eq!(zero_hash["error"], json!("Invalid transaction hash"));
+        let overflow_idx = rpc_listfluxnodedelegates(
+            &chainstate,
+            vec![json!(tx_hex), json!("4294967296")],
+            &params,
+        )
+        .expect("overflow idx");
+        assert!(overflow_idx["error"].as_str().unwrap().contains("4294967295"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
