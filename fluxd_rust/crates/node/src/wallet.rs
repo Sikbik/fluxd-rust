@@ -1973,18 +1973,22 @@ impl Wallet {
 
         let src_canonical = fs::canonicalize(&self.path)?;
         let dst_canonical = if destination.exists() {
-            fs::canonicalize(destination)?
+            Some(fs::canonicalize(destination)?)
         } else {
             let parent = destination
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let file_name = destination
-                .file_name()
-                .ok_or(WalletError::InvalidData("invalid backup destination"))?;
-            fs::canonicalize(parent)?.join(file_name)
+            if parent.exists() {
+                let file_name = destination
+                    .file_name()
+                    .ok_or(WalletError::InvalidData("invalid backup destination"))?;
+                Some(fs::canonicalize(parent)?.join(file_name))
+            } else {
+                None
+            }
         };
-        if dst_canonical == src_canonical {
+        if dst_canonical.as_ref() == Some(&src_canonical) {
             return Err(WalletError::InvalidData(
                 "backup destination must differ from wallet.dat",
             ));
