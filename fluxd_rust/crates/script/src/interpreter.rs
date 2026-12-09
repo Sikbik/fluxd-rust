@@ -1,4 +1,15 @@
-//! Script interpreter and validation.
+//! Pure-Rust 1:1 port of the C++ Flux (`fluxd` v9.1.0) script interpreter.
+//!
+//! Matches `fluxd/src/script/interpreter.cpp` and `fluxd/src/script/script.cpp`:
+//! - All standard Bitcoin/Zcash Script opcodes, altstack, and 4-byte/5-byte `CScriptNum` math
+//! - Consensus resource limits (`MAX_SCRIPT_SIZE`, `MAX_SCRIPT_ELEMENT_SIZE`, `MAX_OPS_PER_SCRIPT`,
+//!   `MAX_STACK_SIZE`, `MAX_PUBKEYS_PER_MULTISIG`)
+//! - Unconditional rejection of disabled opcodes (including `OP_CODESEPARATOR`) and
+//!   `OP_VERIF`/`OP_VERNOTIF` even inside unexecuted `OP_IF` branches
+//! - Syntactic BIP 66 strict DER checking, `LOW_S`, `STRICTENC`, `MINIMALDATA`, `NULLDUMMY`,
+//!   `SIGPUSHONLY`, `CLEANSTACK`, `DISCOURAGE_UPGRADABLE_NOPS`, and `CHECKLOCKTIMEVERIFY`
+//! - Flux/Zcash signature verification (no `FindAndDelete`, normalized low-S ECDSA verify,
+//!   Sprout + Overwinter + Sapling sighash dispatch)
 
 use fluxd_primitives::hash::{sha256, sha256d};
 use fluxd_primitives::transaction::Transaction;
@@ -7,7 +18,9 @@ use secp256k1::{ecdsa::Signature, Message, PublicKey};
 use sha1::Sha1;
 
 use crate::secp::secp256k1_verify;
-use crate::sighash::{signature_hash, SighashType, SIGHASH_NONE, SIGHASH_SINGLE};
+use crate::sighash::{
+    signature_hash, SighashType, SIGHASH_ALL, SIGHASH_ANYONECANPAY, SIGHASH_SINGLE,
+};
 
 pub type ScriptFlags = u32;
 
@@ -34,46 +47,126 @@ pub const STANDARD_SCRIPT_VERIFY_FLAGS: ScriptFlags = MANDATORY_SCRIPT_VERIFY_FL
 pub const BLOCK_SCRIPT_VERIFY_FLAGS: ScriptFlags =
     SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
 
+pub const MAX_SCRIPT_SIZE: usize = 10_000;
+pub const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
+pub const MAX_OPS_PER_SCRIPT: i32 = 201;
+pub const MAX_STACK_SIZE: usize = 1_000;
+pub const MAX_PUBKEYS_PER_MULTISIG: i32 = 20;
+const LOCKTIME_THRESHOLD: i64 = 500_000_000;
+
+// Push value opcodes
 const OP_0: u8 = 0x00;
-const OP_1NEGATE: u8 = 0x4f;
 const OP_PUSHDATA1: u8 = 0x4c;
 const OP_PUSHDATA2: u8 = 0x4d;
 const OP_PUSHDATA4: u8 = 0x4e;
+const OP_1NEGATE: u8 = 0x4f;
+#[cfg(test)]
+const OP_RESERVED: u8 = 0x50;
 const OP_1: u8 = 0x51;
 const OP_16: u8 = 0x60;
+
+// Control opcodes
+const OP_NOP: u8 = 0x61;
 const OP_IF: u8 = 0x63;
 const OP_NOTIF: u8 = 0x64;
 const OP_ELSE: u8 = 0x67;
 const OP_ENDIF: u8 = 0x68;
+const OP_VERIFY: u8 = 0x69;
+const OP_RETURN: u8 = 0x6a;
+
+// Stack opcodes
+const OP_TOALTSTACK: u8 = 0x6b;
+const OP_FROMALTSTACK: u8 = 0x6c;
 const OP_2DROP: u8 = 0x6d;
-const OP_DUP: u8 = 0x76;
+const OP_2DUP: u8 = 0x6e;
+const OP_3DUP: u8 = 0x6f;
+const OP_2OVER: u8 = 0x70;
+const OP_2ROT: u8 = 0x71;
+const OP_2SWAP: u8 = 0x72;
+const OP_IFDUP: u8 = 0x73;
+const OP_DEPTH: u8 = 0x74;
 const OP_DROP: u8 = 0x75;
+const OP_DUP: u8 = 0x76;
+const OP_NIP: u8 = 0x77;
+const OP_OVER: u8 = 0x78;
+const OP_PICK: u8 = 0x79;
+const OP_ROLL: u8 = 0x7a;
+const OP_ROT: u8 = 0x7b;
+const OP_SWAP: u8 = 0x7c;
+const OP_TUCK: u8 = 0x7d;
+
+// Splice opcodes
+const OP_CAT: u8 = 0x7e;
+const OP_SUBSTR: u8 = 0x7f;
+const OP_LEFT: u8 = 0x80;
+const OP_RIGHT: u8 = 0x81;
+const OP_SIZE: u8 = 0x82;
+
+// Bitwise logic opcodes
+const OP_INVERT: u8 = 0x83;
+const OP_AND: u8 = 0x84;
+const OP_OR: u8 = 0x85;
+const OP_XOR: u8 = 0x86;
+const OP_EQUAL: u8 = 0x87;
+const OP_EQUALVERIFY: u8 = 0x88;
+
+// Numeric opcodes
+const OP_1ADD: u8 = 0x8b;
+const OP_1SUB: u8 = 0x8c;
+const OP_2MUL: u8 = 0x8d;
+const OP_2DIV: u8 = 0x8e;
+const OP_NEGATE: u8 = 0x8f;
+const OP_ABS: u8 = 0x90;
+const OP_NOT: u8 = 0x91;
+const OP_0NOTEQUAL: u8 = 0x92;
+const OP_ADD: u8 = 0x93;
+const OP_SUB: u8 = 0x94;
+const OP_MUL: u8 = 0x95;
+const OP_DIV: u8 = 0x96;
+const OP_MOD: u8 = 0x97;
+const OP_LSHIFT: u8 = 0x98;
+const OP_RSHIFT: u8 = 0x99;
+const OP_BOOLAND: u8 = 0x9a;
+const OP_BOOLOR: u8 = 0x9b;
+const OP_NUMEQUAL: u8 = 0x9c;
+const OP_NUMEQUALVERIFY: u8 = 0x9d;
+const OP_NUMNOTEQUAL: u8 = 0x9e;
+const OP_LESSTHAN: u8 = 0x9f;
+const OP_GREATERTHAN: u8 = 0xa0;
+const OP_LESSTHANOREQUAL: u8 = 0xa1;
+const OP_GREATERTHANOREQUAL: u8 = 0xa2;
+const OP_MIN: u8 = 0xa3;
+const OP_MAX: u8 = 0xa4;
+const OP_WITHIN: u8 = 0xa5;
+
+// Crypto opcodes
 const OP_RIPEMD160: u8 = 0xa6;
 const OP_SHA1: u8 = 0xa7;
 const OP_SHA256: u8 = 0xa8;
 const OP_HASH160: u8 = 0xa9;
 const OP_HASH256: u8 = 0xaa;
 const OP_CODESEPARATOR: u8 = 0xab;
-const OP_EQUAL: u8 = 0x87;
-const OP_EQUALVERIFY: u8 = 0x88;
-const OP_SIZE: u8 = 0x82;
 const OP_CHECKSIG: u8 = 0xac;
 const OP_CHECKSIGVERIFY: u8 = 0xad;
 const OP_CHECKMULTISIG: u8 = 0xae;
 const OP_CHECKMULTISIGVERIFY: u8 = 0xaf;
-const OP_VERIFY: u8 = 0x69;
-const OP_RETURN: u8 = 0x6a;
+
+// Expansion / NOP opcodes
 const OP_NOP1: u8 = 0xb0;
 const OP_CHECKLOCKTIMEVERIFY: u8 = 0xb1;
 const OP_NOP3: u8 = 0xb2;
-const OP_NOP4: u8 = 0xb3;
 const OP_NOP10: u8 = 0xb9;
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum ScriptError {
     StackUnderflow,
     EvalFalse,
     InvalidOpcode,
+    DisabledOpcode,
+    ScriptSize,
+    PushSize,
+    OpCount,
+    StackSize,
     SigEncoding,
     PubkeyEncoding,
     SigHashType,
@@ -82,6 +175,9 @@ pub enum ScriptError {
     NullDummy,
     LockTime,
     MinimalData,
+    CleanStack,
+    DiscourageUpgradableNops,
+    UnbalancedConditional,
     ScriptError(&'static str),
 }
 
@@ -91,6 +187,11 @@ impl std::fmt::Display for ScriptError {
             ScriptError::StackUnderflow => write!(f, "script stack underflow"),
             ScriptError::EvalFalse => write!(f, "script evaluated to false"),
             ScriptError::InvalidOpcode => write!(f, "invalid opcode"),
+            ScriptError::DisabledOpcode => write!(f, "disabled opcode"),
+            ScriptError::ScriptSize => write!(f, "script size limit exceeded"),
+            ScriptError::PushSize => write!(f, "push value size limit exceeded"),
+            ScriptError::OpCount => write!(f, "operation limit exceeded"),
+            ScriptError::StackSize => write!(f, "stack size limit exceeded"),
             ScriptError::SigEncoding => write!(f, "invalid signature encoding"),
             ScriptError::PubkeyEncoding => write!(f, "invalid public key encoding"),
             ScriptError::SigHashType => write!(f, "invalid sighash type"),
@@ -98,7 +199,10 @@ impl std::fmt::Display for ScriptError {
             ScriptError::SigPushOnly => write!(f, "scriptSig is not push-only"),
             ScriptError::NullDummy => write!(f, "null dummy element required"),
             ScriptError::LockTime => write!(f, "locktime check failed"),
-            ScriptError::MinimalData => write!(f, "non-minimal push"),
+            ScriptError::MinimalData => write!(f, "non-minimal push or number encoding"),
+            ScriptError::CleanStack => write!(f, "stack must contain exactly one item"),
+            ScriptError::DiscourageUpgradableNops => write!(f, "upgradable NOP discouraged"),
+            ScriptError::UnbalancedConditional => write!(f, "unbalanced conditional"),
             ScriptError::ScriptError(message) => write!(f, "{message}"),
         }
     }
@@ -119,19 +223,23 @@ pub fn verify_script(
         return Err(ScriptError::SigPushOnly);
     }
 
-    let checker = SignatureChecker {
+    let checker = TransactionSignatureChecker {
         tx,
         input_index,
         amount,
-        flags,
         consensus_branch_id,
     };
 
-    let mut stack = Vec::new();
-    eval_script(script_sig, &mut stack, &checker)?;
+    let mut stack: Vec<Vec<u8>> = Vec::with_capacity(16);
+    eval_script(script_sig, &mut stack, flags, &checker)?;
 
-    let mut stack_copy = stack.clone();
-    eval_script(script_pubkey, &mut stack, &checker)?;
+    let mut stack_copy = if (flags & SCRIPT_VERIFY_P2SH) != 0 {
+        stack.clone()
+    } else {
+        Vec::new()
+    };
+
+    eval_script(script_pubkey, &mut stack, flags, &checker)?;
 
     if stack.is_empty() || !cast_to_bool(stack.last().unwrap()) {
         return Err(ScriptError::EvalFalse);
@@ -141,430 +249,868 @@ pub fn verify_script(
         if !is_push_only(script_sig) {
             return Err(ScriptError::SigPushOnly);
         }
-        if stack_copy.is_empty() {
-            return Err(ScriptError::StackUnderflow);
-        }
-        let redeem_script = stack_copy.pop().ok_or(ScriptError::StackUnderflow)?;
-        stack = stack_copy;
-        eval_script(&redeem_script, &mut stack, &checker)?;
+
+        std::mem::swap(&mut stack, &mut stack_copy);
+        let redeem_script = stack.pop().ok_or(ScriptError::EvalFalse)?;
+        eval_script(&redeem_script, &mut stack, flags, &checker)?;
+
         if stack.is_empty() || !cast_to_bool(stack.last().unwrap()) {
             return Err(ScriptError::EvalFalse);
         }
     }
 
-    if (flags & SCRIPT_VERIFY_CLEANSTACK) != 0 && (stack.len() != 1 || !cast_to_bool(&stack[0])) {
-        return Err(ScriptError::EvalFalse);
+    if (flags & SCRIPT_VERIFY_CLEANSTACK) != 0 && stack.len() != 1 {
+        return Err(ScriptError::CleanStack);
     }
 
     Ok(())
 }
 
-struct SignatureChecker<'a> {
+/// Counts sigops in a single script, matching C++ `CScript::GetSigOpCount(bool fAccurate)`.
+pub fn script_sigop_count(script: &[u8], accurate: bool) -> usize {
+    let mut count = 0usize;
+    let mut pc = 0usize;
+    let mut last_opcode: Option<u8> = None;
+
+    while pc < script.len() {
+        let Ok((opcode, _)) = get_op(script, &mut pc) else {
+            break;
+        };
+        if opcode == OP_CHECKSIG || opcode == OP_CHECKSIGVERIFY {
+            count += 1;
+        } else if opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY {
+            if accurate {
+                if let Some(prev) = last_opcode {
+                    if (OP_1..=OP_16).contains(&prev) {
+                        count += (prev - OP_1 + 1) as usize;
+                    } else {
+                        count += MAX_PUBKEYS_PER_MULTISIG as usize;
+                    }
+                } else {
+                    count += MAX_PUBKEYS_PER_MULTISIG as usize;
+                }
+            } else {
+                count += MAX_PUBKEYS_PER_MULTISIG as usize;
+            }
+        }
+        last_opcode = Some(opcode);
+    }
+    count
+}
+
+/// Counts P2SH redeem-script sigops for an input, matching C++ `CScript::GetSigOpCount(scriptSig)`.
+pub fn p2sh_sigop_count(script_pubkey: &[u8], script_sig: &[u8]) -> usize {
+    if !is_p2sh(script_pubkey) {
+        return script_sigop_count(script_pubkey, true);
+    }
+    let mut pc = 0usize;
+    let mut last_data: &[u8] = &[];
+    while pc < script_sig.len() {
+        let Ok((opcode, data)) = get_op(script_sig, &mut pc) else {
+            return 0;
+        };
+        if opcode > OP_16 {
+            return 0;
+        }
+        last_data = data;
+    }
+    script_sigop_count(last_data, true)
+}
+
+/// Matches C++ `CScript::IsPushOnly()` (`script.cpp:227-240`):
+/// every opcode in `script` must be `<= OP_16` (including `OP_RESERVED = 0x50`)
+/// and all immediate pushdata lengths must be complete.
+pub fn is_push_only(script: &[u8]) -> bool {
+    let mut pc = 0usize;
+    while pc < script.len() {
+        let Ok((opcode, _)) = get_op(script, &mut pc) else {
+            return false;
+        };
+        if opcode > OP_16 {
+            return false;
+        }
+    }
+    true
+}
+
+struct TransactionSignatureChecker<'a> {
     tx: &'a Transaction,
     input_index: usize,
     amount: i64,
-    flags: ScriptFlags,
     consensus_branch_id: u32,
 }
 
-impl<'a> SignatureChecker<'a> {
-    fn check_sig(
-        &self,
-        sig_bytes: &[u8],
-        pubkey_bytes: &[u8],
-        script_code: &[u8],
-    ) -> Result<bool, ScriptError> {
-        if sig_bytes.is_empty() {
-            return Ok(false);
+impl<'a> TransactionSignatureChecker<'a> {
+    fn check_sig(&self, vch_sig: &[u8], vch_pubkey: &[u8], script_code: &[u8]) -> bool {
+        if vch_sig.is_empty() {
+            return false;
         }
-        let sighash_type = *sig_bytes.last().ok_or(ScriptError::SigEncoding)? as u32;
-        if (self.flags & SCRIPT_VERIFY_STRICTENC) != 0 {
-            let base_type = sighash_type & 0x1f;
-            if base_type != 0x01 && base_type != SIGHASH_NONE && base_type != SIGHASH_SINGLE {
-                return Err(ScriptError::SigHashType);
-            }
-        }
-
-        let der = &sig_bytes[..sig_bytes.len() - 1];
-        let sig = Signature::from_der(der).map_err(|_| {
-            fluxd_log::log_debug!(
-                "invalid DER signature (len {}): {}",
-                sig_bytes.len(),
-                bytes_to_hex(sig_bytes)
-            );
-            ScriptError::SigEncoding
-        })?;
-
-        let mut normalized = sig;
-        normalized.normalize_s();
-        let sig_for_verify = if (self.flags & SCRIPT_VERIFY_LOW_S) != 0 {
-            if normalized != sig {
-                return Err(ScriptError::SigEncoding);
-            }
-            normalized
-        } else {
-            normalized
+        // Mirror C++ CPubKey::IsValid() + secp256k1_ec_pubkey_parse:
+        // invalid pubkey returns false (pushes 0), never aborts the script.
+        let Ok(pubkey) = PublicKey::from_slice(vch_pubkey) else {
+            return false;
         };
 
-        if (self.flags & SCRIPT_VERIFY_STRICTENC) != 0 && !is_valid_pubkey(pubkey_bytes) {
-            return Err(ScriptError::PubkeyEncoding);
+        let hash_type = *vch_sig.last().unwrap() as u32;
+        let der = &vch_sig[..vch_sig.len() - 1];
+        if der.is_empty() {
+            return false;
         }
 
-        let pubkey =
-            PublicKey::from_slice(pubkey_bytes).map_err(|_| ScriptError::PubkeyEncoding)?;
-        let sighash = match signature_hash(
+        let Ok(sighash) = signature_hash(
             self.tx,
             Some(self.input_index),
             script_code,
             self.amount,
-            SighashType(sighash_type),
+            SighashType(hash_type),
             self.consensus_branch_id,
-        ) {
-            Ok(hash) => hash,
-            Err(_) => return Ok(false),
+        ) else {
+            return false;
         };
 
-        let msg = Message::from_digest_slice(&sighash).map_err(|_| ScriptError::SigCheck)?;
-        Ok(secp256k1_verify()
-            .verify_ecdsa(&msg, &sig_for_verify, &pubkey)
-            .is_ok())
+        let Ok(mut sig) = Signature::from_der(der) else {
+            return false;
+        };
+        // Mirror C++ CPubKey::Verify (pubkey.cpp:36): normalize S before verify.
+        sig.normalize_s();
+
+        let Ok(msg) = Message::from_digest_slice(&sighash) else {
+            return false;
+        };
+        secp256k1_verify().verify_ecdsa(&msg, &sig, &pubkey).is_ok()
     }
 
-    fn check_lock_time(&self, lock_time: i64) -> Result<(), ScriptError> {
-        const LOCKTIME_THRESHOLD: i64 = 500_000_000;
+    fn check_lock_time(&self, n_lock_time: i64) -> bool {
         let tx_lock_time = self.tx.lock_time as i64;
-        if (tx_lock_time < LOCKTIME_THRESHOLD && lock_time >= LOCKTIME_THRESHOLD)
-            || (tx_lock_time >= LOCKTIME_THRESHOLD && lock_time < LOCKTIME_THRESHOLD)
-        {
-            return Err(ScriptError::LockTime);
+        let same_type = (tx_lock_time < LOCKTIME_THRESHOLD && n_lock_time < LOCKTIME_THRESHOLD)
+            || (tx_lock_time >= LOCKTIME_THRESHOLD && n_lock_time >= LOCKTIME_THRESHOLD);
+        if !same_type {
+            return false;
         }
-
-        if lock_time > tx_lock_time {
-            return Err(ScriptError::LockTime);
+        if n_lock_time > tx_lock_time {
+            return false;
         }
-
-        if self.tx.vin[self.input_index].sequence == u32::MAX {
-            return Err(ScriptError::LockTime);
+        let Some(txin) = self.tx.vin.get(self.input_index) else {
+            return false;
+        };
+        if txin.sequence == u32::MAX {
+            return false;
         }
-
-        Ok(())
+        true
     }
 }
 
 fn eval_script(
     script: &[u8],
     stack: &mut Vec<Vec<u8>>,
-    checker: &SignatureChecker<'_>,
+    flags: ScriptFlags,
+    checker: &TransactionSignatureChecker<'_>,
 ) -> Result<(), ScriptError> {
-    let mut cursor = 0usize;
-    let mut script_code_start = 0usize;
-    let mut exec_stack: Vec<bool> = Vec::new();
-    while cursor < script.len() {
-        let opcode = script[cursor];
-        cursor += 1;
-        let exec = exec_stack.iter().all(|v| *v);
+    if script.len() > MAX_SCRIPT_SIZE {
+        return Err(ScriptError::ScriptSize);
+    }
 
-        match opcode {
-            OP_0 => {
-                if exec {
-                    stack.push(Vec::new());
-                }
+    let mut pc = 0usize;
+    let mut vf_exec: Vec<bool> = Vec::new();
+    let mut altstack: Vec<Vec<u8>> = Vec::new();
+    let mut n_op_count: i32 = 0;
+    let f_require_minimal = (flags & SCRIPT_VERIFY_MINIMALDATA) != 0;
+
+    while pc < script.len() {
+        let f_exec = !vf_exec.contains(&false);
+
+        let (opcode, push_data) = get_op(script, &mut pc)?;
+        if push_data.len() > MAX_SCRIPT_ELEMENT_SIZE {
+            return Err(ScriptError::PushSize);
+        }
+
+        // Note: OP_RESERVED (0x50 <= OP_16) does not count towards the opcode limit.
+        if opcode > OP_16 {
+            n_op_count += 1;
+            if n_op_count > MAX_OPS_PER_SCRIPT {
+                return Err(ScriptError::OpCount);
             }
-            OP_1NEGATE => {
-                if exec {
-                    stack.push(script_num_to_vec(-1));
-                }
+        }
+
+        // Disabled opcodes fail unconditionally, even inside unexecuted IF branches.
+        if is_disabled_opcode(opcode) {
+            return Err(ScriptError::DisabledOpcode);
+        }
+
+        if f_exec && opcode <= OP_PUSHDATA4 {
+            if f_require_minimal && !check_minimal_push(push_data, opcode) {
+                return Err(ScriptError::MinimalData);
             }
-            0x01..=0x4b => {
-                let len = opcode as usize;
-                let data = read_bytes(script, &mut cursor, len)?;
-                if exec {
-                    if (checker.flags & SCRIPT_VERIFY_MINIMALDATA) != 0
-                        && !check_minimal_push(&data, opcode)
-                    {
-                        return Err(ScriptError::MinimalData);
+            stack.push(push_data.to_vec());
+        } else if f_exec || (OP_IF..=OP_ENDIF).contains(&opcode) {
+            match opcode {
+                // Push constants
+                OP_1NEGATE | OP_1..=OP_16 => {
+                    let value = (opcode as i64) - ((OP_1 as i64) - 1);
+                    stack.push(encode_script_num(value));
+                }
+
+                // Control
+                OP_NOP => {}
+
+                OP_CHECKLOCKTIMEVERIFY => {
+                    if (flags & SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY) == 0 {
+                        if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS) != 0 {
+                            return Err(ScriptError::DiscourageUpgradableNops);
+                        }
+                    } else {
+                        let top = stack.last().ok_or(ScriptError::StackUnderflow)?;
+                        // BIP 65 accepts up to 5-byte script numbers (up to 2^39 - 1).
+                        let lock_time = decode_script_num(top, f_require_minimal, 5)?;
+                        if lock_time < 0 {
+                            return Err(ScriptError::LockTime);
+                        }
+                        if !checker.check_lock_time(lock_time) {
+                            return Err(ScriptError::LockTime);
+                        }
                     }
-                    stack.push(data);
                 }
-            }
-            OP_PUSHDATA1 => {
-                let len = read_u8(script, &mut cursor)? as usize;
-                let data = read_bytes(script, &mut cursor, len)?;
-                if exec {
-                    if (checker.flags & SCRIPT_VERIFY_MINIMALDATA) != 0
-                        && !check_minimal_push(&data, opcode)
-                    {
-                        return Err(ScriptError::MinimalData);
+
+                OP_NOP1 | OP_NOP3..=OP_NOP10 => {
+                    if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS) != 0 {
+                        return Err(ScriptError::DiscourageUpgradableNops);
                     }
-                    stack.push(data);
                 }
-            }
-            OP_PUSHDATA2 => {
-                let len = read_u16(script, &mut cursor)? as usize;
-                let data = read_bytes(script, &mut cursor, len)?;
-                if exec {
-                    if (checker.flags & SCRIPT_VERIFY_MINIMALDATA) != 0
-                        && !check_minimal_push(&data, opcode)
-                    {
-                        return Err(ScriptError::MinimalData);
+
+                OP_IF | OP_NOTIF => {
+                    let mut value = false;
+                    if f_exec {
+                        let top = stack.pop().ok_or(ScriptError::UnbalancedConditional)?;
+                        value = cast_to_bool(&top);
+                        if opcode == OP_NOTIF {
+                            value = !value;
+                        }
                     }
-                    stack.push(data);
+                    vf_exec.push(value);
                 }
-            }
-            OP_PUSHDATA4 => {
-                let len = read_u32(script, &mut cursor)? as usize;
-                let data = read_bytes(script, &mut cursor, len)?;
-                if exec {
-                    if (checker.flags & SCRIPT_VERIFY_MINIMALDATA) != 0
-                        && !check_minimal_push(&data, opcode)
-                    {
-                        return Err(ScriptError::MinimalData);
+
+                OP_ELSE => {
+                    let last = vf_exec
+                        .last_mut()
+                        .ok_or(ScriptError::UnbalancedConditional)?;
+                    *last = !*last;
+                }
+
+                OP_ENDIF => {
+                    if vf_exec.pop().is_none() {
+                        return Err(ScriptError::UnbalancedConditional);
                     }
-                    stack.push(data);
                 }
-            }
-            OP_1..=OP_16 => {
-                if exec {
-                    let value = (opcode - OP_1 + 1) as i64;
-                    stack.push(script_num_to_vec(value));
+
+                OP_VERIFY => {
+                    let top = stack.last().ok_or(ScriptError::StackUnderflow)?;
+                    if cast_to_bool(top) {
+                        stack.pop();
+                    } else {
+                        return Err(ScriptError::EvalFalse);
+                    }
                 }
-            }
-            OP_IF | OP_NOTIF => {
-                if exec {
-                    let value = cast_to_bool(&pop(stack)?);
-                    let branch = if opcode == OP_NOTIF { !value } else { value };
-                    exec_stack.push(branch);
-                } else {
-                    exec_stack.push(false);
-                }
-            }
-            OP_ELSE => {
-                if exec_stack.is_empty() {
-                    return Err(ScriptError::InvalidOpcode);
-                }
-                let current = exec_stack.pop().unwrap();
-                exec_stack.push(!current);
-            }
-            OP_ENDIF => {
-                if exec_stack.pop().is_none() {
-                    return Err(ScriptError::InvalidOpcode);
-                }
-            }
-            OP_DUP => {
-                if !exec {
-                    continue;
-                }
-                let top = stack.last().ok_or(ScriptError::StackUnderflow)?.clone();
-                stack.push(top);
-            }
-            OP_DROP => {
-                if !exec {
-                    continue;
-                }
-                let _ = pop(stack)?;
-            }
-            OP_2DROP => {
-                if !exec {
-                    continue;
-                }
-                let _ = pop(stack)?;
-                let _ = pop(stack)?;
-            }
-            OP_SIZE => {
-                if !exec {
-                    continue;
-                }
-                let len = stack.last().ok_or(ScriptError::StackUnderflow)?.len();
-                stack.push(script_num_to_vec(len as i64));
-            }
-            OP_RIPEMD160 => {
-                if !exec {
-                    continue;
-                }
-                let data = pop(stack)?;
-                let mut hasher = Ripemd160::new();
-                hasher.update(data);
-                stack.push(hasher.finalize().to_vec());
-            }
-            OP_SHA1 => {
-                if !exec {
-                    continue;
-                }
-                let data = pop(stack)?;
-                let mut hasher = Sha1::new();
-                hasher.update(data);
-                stack.push(hasher.finalize().to_vec());
-            }
-            OP_SHA256 => {
-                if !exec {
-                    continue;
-                }
-                let data = pop(stack)?;
-                stack.push(sha256(&data).to_vec());
-            }
-            OP_HASH160 => {
-                if !exec {
-                    continue;
-                }
-                let data = pop(stack)?;
-                stack.push(hash160(&data));
-            }
-            OP_HASH256 => {
-                if !exec {
-                    continue;
-                }
-                let data = pop(stack)?;
-                stack.push(sha256d(&data).to_vec());
-            }
-            OP_CODESEPARATOR => {
-                if exec {
-                    script_code_start = cursor;
-                }
-            }
-            OP_EQUAL => {
-                if !exec {
-                    continue;
-                }
-                let a = pop(stack)?;
-                let b = pop(stack)?;
-                stack.push(bool_to_vec(a == b));
-            }
-            OP_EQUALVERIFY => {
-                if !exec {
-                    continue;
-                }
-                let a = pop(stack)?;
-                let b = pop(stack)?;
-                if a != b {
+
+                OP_RETURN => {
                     return Err(ScriptError::EvalFalse);
                 }
-            }
-            OP_VERIFY => {
-                if !exec {
-                    continue;
-                }
-                let value = pop(stack)?;
-                if !cast_to_bool(&value) {
-                    return Err(ScriptError::EvalFalse);
-                }
-            }
-            OP_CHECKLOCKTIMEVERIFY => {
-                if !exec {
-                    continue;
-                }
-                if (checker.flags & SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY) != 0 {
-                    let locktime_bytes = stack.last().ok_or(ScriptError::StackUnderflow)?;
-                    let locktime = decode_script_num(locktime_bytes)?;
-                    checker.check_lock_time(locktime)?;
-                } else if (checker.flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS) != 0 {
-                    return Err(ScriptError::InvalidOpcode);
-                }
-            }
-            OP_NOP1 | OP_NOP3 | OP_NOP4..=OP_NOP10 => {
-                if !exec {
-                    continue;
-                }
-                if (checker.flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS) != 0 {
-                    return Err(ScriptError::InvalidOpcode);
-                }
-            }
-            OP_CHECKSIG | OP_CHECKSIGVERIFY => {
-                if !exec {
-                    continue;
-                }
-                let pubkey = pop(stack)?;
-                let sig = pop(stack)?;
-                let script_code = &script[script_code_start..];
-                let ok = checker.check_sig(&sig, &pubkey, script_code)?;
-                if opcode == OP_CHECKSIGVERIFY {
-                    if !ok {
-                        return Err(ScriptError::SigCheck);
-                    }
-                } else {
-                    stack.push(bool_to_vec(ok));
-                }
-            }
-            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
-                if !exec {
-                    continue;
-                }
-                let n = decode_script_num(&pop(stack)?)? as i64;
-                if !(0..=20).contains(&n) {
-                    return Err(ScriptError::InvalidOpcode);
-                }
-                let mut pubkeys = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    pubkeys.push(pop(stack)?);
-                }
-                pubkeys.reverse();
-                let m = decode_script_num(&pop(stack)?)? as i64;
-                if m < 0 || m > n {
-                    return Err(ScriptError::InvalidOpcode);
-                }
-                let mut sigs = Vec::with_capacity(m as usize);
-                for _ in 0..m {
-                    sigs.push(pop(stack)?);
-                }
-                sigs.reverse();
 
-                let dummy = pop(stack)?;
-                if (checker.flags & SCRIPT_VERIFY_NULLDUMMY) != 0 && !dummy.is_empty() {
-                    return Err(ScriptError::NullDummy);
+                // Stack ops
+                OP_TOALTSTACK => {
+                    let top = stack.pop().ok_or(ScriptError::StackUnderflow)?;
+                    altstack.push(top);
                 }
 
-                let mut sig_index = 0usize;
-                let mut key_index = 0usize;
-                while sig_index < sigs.len() && key_index < pubkeys.len() {
-                    let sig = &sigs[sig_index];
-                    let key = &pubkeys[key_index];
-                    let script_code = &script[script_code_start..];
-                    let ok = checker.check_sig(sig, key, script_code)?;
-                    if ok {
-                        sig_index += 1;
+                OP_FROMALTSTACK => {
+                    let top = altstack.pop().ok_or(ScriptError::StackUnderflow)?;
+                    stack.push(top);
+                }
+
+                OP_2DROP => {
+                    if stack.len() < 2 {
+                        return Err(ScriptError::StackUnderflow);
                     }
-                    key_index += 1;
-                    if pubkeys.len() - key_index < sigs.len() - sig_index {
-                        break;
+                    stack.pop();
+                    stack.pop();
+                }
+
+                OP_2DUP => {
+                    let len = stack.len();
+                    if len < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let v1 = stack[len - 2].clone();
+                    let v2 = stack[len - 1].clone();
+                    stack.push(v1);
+                    stack.push(v2);
+                }
+
+                OP_3DUP => {
+                    let len = stack.len();
+                    if len < 3 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let v1 = stack[len - 3].clone();
+                    let v2 = stack[len - 2].clone();
+                    let v3 = stack[len - 1].clone();
+                    stack.push(v1);
+                    stack.push(v2);
+                    stack.push(v3);
+                }
+
+                OP_2OVER => {
+                    let len = stack.len();
+                    if len < 4 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let v1 = stack[len - 4].clone();
+                    let v2 = stack[len - 3].clone();
+                    stack.push(v1);
+                    stack.push(v2);
+                }
+
+                OP_2ROT => {
+                    let len = stack.len();
+                    if len < 6 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    stack[len - 6..].rotate_left(2);
+                }
+
+                OP_2SWAP => {
+                    let len = stack.len();
+                    if len < 4 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    stack.swap(len - 4, len - 2);
+                    stack.swap(len - 3, len - 1);
+                }
+
+                OP_IFDUP => {
+                    let top = stack.last().ok_or(ScriptError::StackUnderflow)?;
+                    if cast_to_bool(top) {
+                        let dup = top.clone();
+                        stack.push(dup);
                     }
                 }
 
-                let success = sig_index == sigs.len();
-                if opcode == OP_CHECKMULTISIGVERIFY {
-                    if !success {
-                        return Err(ScriptError::SigCheck);
+                OP_DEPTH => {
+                    stack.push(encode_script_num(stack.len() as i64));
+                }
+
+                OP_DROP => {
+                    if stack.pop().is_none() {
+                        return Err(ScriptError::StackUnderflow);
                     }
-                } else {
-                    stack.push(bool_to_vec(success));
                 }
-            }
-            OP_RETURN => {
-                if exec {
-                    return Err(ScriptError::EvalFalse);
+
+                OP_DUP => {
+                    let top = stack.last().ok_or(ScriptError::StackUnderflow)?.clone();
+                    stack.push(top);
                 }
-            }
-            _ => {
-                if exec {
-                    fluxd_log::log_debug!(
-                        "invalid opcode 0x{opcode:02x} in script {}",
-                        bytes_to_hex(script)
-                    );
-                    return Err(ScriptError::InvalidOpcode);
+
+                OP_NIP => {
+                    let len = stack.len();
+                    if len < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    stack.remove(len - 2);
                 }
+
+                OP_OVER => {
+                    let len = stack.len();
+                    if len < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let v = stack[len - 2].clone();
+                    stack.push(v);
+                }
+
+                OP_PICK | OP_ROLL => {
+                    if stack.len() < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let n = decode_script_num(stack.last().unwrap(), f_require_minimal, 4)?
+                        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                    stack.pop();
+                    if n < 0 || (n as usize) >= stack.len() {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let idx = stack.len() - 1 - (n as usize);
+                    let elem = if opcode == OP_ROLL {
+                        stack.remove(idx)
+                    } else {
+                        stack[idx].clone()
+                    };
+                    stack.push(elem);
+                }
+
+                OP_ROT => {
+                    let len = stack.len();
+                    if len < 3 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    stack.swap(len - 3, len - 2);
+                    stack.swap(len - 2, len - 1);
+                }
+
+                OP_SWAP => {
+                    let len = stack.len();
+                    if len < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    stack.swap(len - 2, len - 1);
+                }
+
+                OP_TUCK => {
+                    let len = stack.len();
+                    if len < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let top = stack[len - 1].clone();
+                    stack.insert(len - 2, top);
+                }
+
+                OP_SIZE => {
+                    let top = stack.last().ok_or(ScriptError::StackUnderflow)?;
+                    let len = top.len() as i64;
+                    stack.push(encode_script_num(len));
+                }
+
+                // Bitwise logic
+                OP_EQUAL | OP_EQUALVERIFY => {
+                    if stack.len() < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let v2 = stack.pop().unwrap();
+                    let v1 = stack.pop().unwrap();
+                    let equal = v1 == v2;
+                    if opcode == OP_EQUALVERIFY {
+                        if !equal {
+                            return Err(ScriptError::EvalFalse);
+                        }
+                    } else {
+                        stack.push(bool_to_vec(equal));
+                    }
+                }
+
+                // Unary numeric ops
+                OP_1ADD | OP_1SUB | OP_NEGATE | OP_ABS | OP_NOT | OP_0NOTEQUAL => {
+                    let top = stack.last().ok_or(ScriptError::StackUnderflow)?;
+                    let n = decode_script_num(top, f_require_minimal, 4)?;
+                    let out = match opcode {
+                        OP_1ADD => n + 1,
+                        OP_1SUB => n - 1,
+                        OP_NEGATE => -n,
+                        OP_ABS => n.abs(),
+                        OP_NOT => i64::from(n == 0),
+                        OP_0NOTEQUAL => i64::from(n != 0),
+                        _ => unreachable!(),
+                    };
+                    stack.pop();
+                    stack.push(encode_script_num(out));
+                }
+
+                // Binary numeric ops
+                OP_ADD
+                | OP_SUB
+                | OP_BOOLAND
+                | OP_BOOLOR
+                | OP_NUMEQUAL
+                | OP_NUMEQUALVERIFY
+                | OP_NUMNOTEQUAL
+                | OP_LESSTHAN
+                | OP_GREATERTHAN
+                | OP_LESSTHANOREQUAL
+                | OP_GREATERTHANOREQUAL
+                | OP_MIN
+                | OP_MAX => {
+                    let len = stack.len();
+                    if len < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let n1 = decode_script_num(&stack[len - 2], f_require_minimal, 4)?;
+                    let n2 = decode_script_num(&stack[len - 1], f_require_minimal, 4)?;
+                    let out = match opcode {
+                        OP_ADD => n1 + n2,
+                        OP_SUB => n1 - n2,
+                        OP_BOOLAND => i64::from(n1 != 0 && n2 != 0),
+                        OP_BOOLOR => i64::from(n1 != 0 || n2 != 0),
+                        OP_NUMEQUAL | OP_NUMEQUALVERIFY => i64::from(n1 == n2),
+                        OP_NUMNOTEQUAL => i64::from(n1 != n2),
+                        OP_LESSTHAN => i64::from(n1 < n2),
+                        OP_GREATERTHAN => i64::from(n1 > n2),
+                        OP_LESSTHANOREQUAL => i64::from(n1 <= n2),
+                        OP_GREATERTHANOREQUAL => i64::from(n1 >= n2),
+                        OP_MIN => n1.min(n2),
+                        OP_MAX => n1.max(n2),
+                        _ => unreachable!(),
+                    };
+                    stack.pop();
+                    stack.pop();
+                    if opcode == OP_NUMEQUALVERIFY {
+                        if out == 0 {
+                            return Err(ScriptError::EvalFalse);
+                        }
+                    } else {
+                        stack.push(encode_script_num(out));
+                    }
+                }
+
+                OP_WITHIN => {
+                    let len = stack.len();
+                    if len < 3 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let x = decode_script_num(&stack[len - 3], f_require_minimal, 4)?;
+                    let min = decode_script_num(&stack[len - 2], f_require_minimal, 4)?;
+                    let max = decode_script_num(&stack[len - 1], f_require_minimal, 4)?;
+                    let within = min <= x && x < max;
+                    stack.pop();
+                    stack.pop();
+                    stack.pop();
+                    stack.push(bool_to_vec(within));
+                }
+
+                // Crypto ops
+                OP_RIPEMD160 | OP_SHA1 | OP_SHA256 | OP_HASH160 | OP_HASH256 => {
+                    let data = stack.pop().ok_or(ScriptError::StackUnderflow)?;
+                    let digest = match opcode {
+                        OP_RIPEMD160 => Ripemd160::digest(&data).to_vec(),
+                        OP_SHA1 => Sha1::digest(&data).to_vec(),
+                        OP_SHA256 => sha256(&data).to_vec(),
+                        OP_HASH160 => {
+                            let first = sha256(&data);
+                            Ripemd160::digest(first).to_vec()
+                        }
+                        OP_HASH256 => sha256d(&data).to_vec(),
+                        _ => unreachable!(),
+                    };
+                    stack.push(digest);
+                }
+
+                OP_CHECKSIG | OP_CHECKSIGVERIFY => {
+                    let len = stack.len();
+                    if len < 2 {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let vch_sig = &stack[len - 2];
+                    let vch_pubkey = &stack[len - 1];
+
+                    check_signature_encoding(vch_sig, flags)?;
+                    check_pubkey_encoding(vch_pubkey, flags)?;
+
+                    let ok = checker.check_sig(vch_sig, vch_pubkey, script);
+                    stack.pop();
+                    stack.pop();
+                    if opcode == OP_CHECKSIGVERIFY {
+                        if !ok {
+                            return Err(ScriptError::SigCheck);
+                        }
+                    } else {
+                        stack.push(bool_to_vec(ok));
+                    }
+                }
+
+                OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
+                    // Exact C++ stack indexing from the top:
+                    //   ([sig ...] [pubkey ...] nKeys -- bool)
+                    let mut i: usize = 1;
+                    if stack.len() < i {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+                    let mut n_keys_count = decode_script_num(
+                        &stack[stack.len() - i],
+                        f_require_minimal,
+                        4,
+                    )?
+                    .clamp(i32::MIN as i64, i32::MAX as i64)
+                        as i32;
+                    if !(0..=MAX_PUBKEYS_PER_MULTISIG).contains(&n_keys_count) {
+                        return Err(ScriptError::ScriptError("invalid multisig pubkey count"));
+                    }
+                    n_op_count += n_keys_count;
+                    if n_op_count > MAX_OPS_PER_SCRIPT {
+                        return Err(ScriptError::OpCount);
+                    }
+                    i += 1;
+                    let mut ikey = i;
+                    i += n_keys_count as usize;
+                    if stack.len() < i {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+
+                    let mut n_sigs_count = decode_script_num(
+                        &stack[stack.len() - i],
+                        f_require_minimal,
+                        4,
+                    )?
+                    .clamp(i32::MIN as i64, i32::MAX as i64)
+                        as i32;
+                    if n_sigs_count < 0 || n_sigs_count > n_keys_count {
+                        return Err(ScriptError::ScriptError("invalid multisig sig count"));
+                    }
+                    i += 1;
+                    let mut isig = i;
+                    i += n_sigs_count as usize;
+                    if stack.len() < i {
+                        return Err(ScriptError::StackUnderflow);
+                    }
+
+                    let mut f_success = true;
+                    while f_success && n_sigs_count > 0 {
+                        let vch_sig = &stack[stack.len() - isig];
+                        let vch_pubkey = &stack[stack.len() - ikey];
+
+                        check_signature_encoding(vch_sig, flags)?;
+                        check_pubkey_encoding(vch_pubkey, flags)?;
+
+                        let f_ok = checker.check_sig(vch_sig, vch_pubkey, script);
+                        if f_ok {
+                            isig += 1;
+                            n_sigs_count -= 1;
+                        }
+                        ikey += 1;
+                        n_keys_count -= 1;
+
+                        if n_sigs_count > n_keys_count {
+                            f_success = false;
+                        }
+                    }
+
+                    // Clean up stack of actual arguments (matches `while (i-- > 1) popstack(stack)`).
+                    let pop_count = i - 1;
+                    let new_len = stack.len() - pop_count;
+                    stack.truncate(new_len);
+
+                    // Consume the historical extra dummy element.
+                    let dummy = stack.pop().ok_or(ScriptError::StackUnderflow)?;
+                    if (flags & SCRIPT_VERIFY_NULLDUMMY) != 0 && !dummy.is_empty() {
+                        return Err(ScriptError::NullDummy);
+                    }
+
+                    if opcode == OP_CHECKMULTISIGVERIFY {
+                        if !f_success {
+                            return Err(ScriptError::SigCheck);
+                        }
+                    } else {
+                        stack.push(bool_to_vec(f_success));
+                    }
+                }
+
+                // Includes OP_VER, OP_VERIF, OP_VERNOTIF, OP_RESERVED, OP_RESERVED1, OP_RESERVED2,
+                // and any unknown opcodes.
+                _ => return Err(ScriptError::InvalidOpcode),
             }
+        }
+
+        if stack.len() + altstack.len() > MAX_STACK_SIZE {
+            return Err(ScriptError::StackSize);
         }
     }
 
-    if !exec_stack.is_empty() {
-        return Err(ScriptError::ScriptError("unbalanced conditional"));
+    if !vf_exec.is_empty() {
+        return Err(ScriptError::UnbalancedConditional);
     }
 
     Ok(())
 }
 
-fn pop(stack: &mut Vec<Vec<u8>>) -> Result<Vec<u8>, ScriptError> {
-    stack.pop().ok_or(ScriptError::StackUnderflow)
+#[inline]
+fn is_disabled_opcode(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        OP_CAT
+            | OP_SUBSTR
+            | OP_LEFT
+            | OP_RIGHT
+            | OP_INVERT
+            | OP_AND
+            | OP_OR
+            | OP_XOR
+            | OP_2MUL
+            | OP_2DIV
+            | OP_MUL
+            | OP_DIV
+            | OP_MOD
+            | OP_LSHIFT
+            | OP_RSHIFT
+            | OP_CODESEPARATOR
+    )
 }
 
+#[inline]
+fn get_op<'a>(script: &'a [u8], pc: &mut usize) -> Result<(u8, &'a [u8]), ScriptError> {
+    if *pc >= script.len() {
+        return Err(ScriptError::InvalidOpcode);
+    }
+    let opcode = script[*pc];
+    *pc += 1;
+
+    if opcode <= OP_PUSHDATA4 {
+        let len = if opcode < OP_PUSHDATA1 {
+            opcode as usize
+        } else if opcode == OP_PUSHDATA1 {
+            if script.len() - *pc < 1 {
+                return Err(ScriptError::InvalidOpcode);
+            }
+            let len = script[*pc] as usize;
+            *pc += 1;
+            len
+        } else if opcode == OP_PUSHDATA2 {
+            if script.len() - *pc < 2 {
+                return Err(ScriptError::InvalidOpcode);
+            }
+            let len = u16::from_le_bytes([script[*pc], script[*pc + 1]]) as usize;
+            *pc += 2;
+            len
+        } else {
+            if script.len() - *pc < 4 {
+                return Err(ScriptError::InvalidOpcode);
+            }
+            let len = u32::from_le_bytes([
+                script[*pc],
+                script[*pc + 1],
+                script[*pc + 2],
+                script[*pc + 3],
+            ]) as usize;
+            *pc += 4;
+            len
+        };
+
+        if script.len() - *pc < len {
+            return Err(ScriptError::InvalidOpcode);
+        }
+        let data = &script[*pc..*pc + len];
+        *pc += len;
+        Ok((opcode, data))
+    } else {
+        Ok((opcode, &[]))
+    }
+}
+
+#[inline]
+fn check_minimal_push(data: &[u8], opcode: u8) -> bool {
+    if data.is_empty() {
+        opcode == OP_0
+    } else if data.len() == 1 && (1..=16).contains(&data[0]) {
+        opcode == OP_1 + (data[0] - 1)
+    } else if data.len() == 1 && data[0] == 0x81 {
+        opcode == OP_1NEGATE
+    } else if data.len() <= 75 {
+        opcode as usize == data.len()
+    } else if data.len() <= 255 {
+        opcode == OP_PUSHDATA1
+    } else if data.len() <= 65535 {
+        opcode == OP_PUSHDATA2
+    } else {
+        true
+    }
+}
+
+/// Exact BIP 66 syntactic DER signature + trailing hashtype byte validation,
+/// matching C++ `IsValidSignatureEncoding` (`interpreter.cpp:100-163`).
+fn is_valid_signature_encoding(sig: &[u8]) -> bool {
+    if sig.len() < 9 || sig.len() > 73 {
+        return false;
+    }
+    if sig[0] != 0x30 {
+        return false;
+    }
+    if sig[1] as usize != sig.len() - 3 {
+        return false;
+    }
+    let len_r = sig[3] as usize;
+    if 5 + len_r >= sig.len() {
+        return false;
+    }
+    let len_s = sig[5 + len_r] as usize;
+    if len_r + len_s + 7 != sig.len() {
+        return false;
+    }
+    if sig[2] != 0x02 {
+        return false;
+    }
+    if len_r == 0 {
+        return false;
+    }
+    if (sig[4] & 0x80) != 0 {
+        return false;
+    }
+    if len_r > 1 && sig[4] == 0x00 && (sig[5] & 0x80) == 0 {
+        return false;
+    }
+    if sig[len_r + 4] != 0x02 {
+        return false;
+    }
+    if len_s == 0 {
+        return false;
+    }
+    if (sig[len_r + 6] & 0x80) != 0 {
+        return false;
+    }
+    if len_s > 1 && sig[len_r + 6] == 0x00 && (sig[len_r + 7] & 0x80) == 0 {
+        return false;
+    }
+    true
+}
+
+fn is_low_der_signature(vch_sig: &[u8]) -> bool {
+    if !is_valid_signature_encoding(vch_sig) {
+        return false;
+    }
+    let der = &vch_sig[..vch_sig.len() - 1];
+    let Ok(mut sig) = Signature::from_der(der) else {
+        return false;
+    };
+    let original = sig;
+    sig.normalize_s();
+    sig == original
+}
+
+fn is_defined_hashtype_signature(vch_sig: &[u8]) -> bool {
+    if vch_sig.is_empty() {
+        return false;
+    }
+    let hash_type = (*vch_sig.last().unwrap() as u32) & !SIGHASH_ANYONECANPAY;
+    (SIGHASH_ALL..=SIGHASH_SINGLE).contains(&hash_type)
+}
+
+fn check_signature_encoding(vch_sig: &[u8], flags: ScriptFlags) -> Result<(), ScriptError> {
+    if vch_sig.is_empty() {
+        return Ok(());
+    }
+    if !is_valid_signature_encoding(vch_sig) {
+        return Err(ScriptError::SigEncoding);
+    }
+    if (flags & SCRIPT_VERIFY_LOW_S) != 0 && !is_low_der_signature(vch_sig) {
+        return Err(ScriptError::SigEncoding);
+    }
+    if (flags & SCRIPT_VERIFY_STRICTENC) != 0 && !is_defined_hashtype_signature(vch_sig) {
+        return Err(ScriptError::SigHashType);
+    }
+    Ok(())
+}
+
+fn is_compressed_or_uncompressed_pubkey(pubkey: &[u8]) -> bool {
+    if pubkey.len() < 33 {
+        return false;
+    }
+    match pubkey[0] {
+        0x04 => pubkey.len() == 65,
+        0x02 | 0x03 => pubkey.len() == 33,
+        _ => false,
+    }
+}
+
+fn check_pubkey_encoding(vch_pubkey: &[u8], flags: ScriptFlags) -> Result<(), ScriptError> {
+    if (flags & SCRIPT_VERIFY_STRICTENC) != 0 && !is_compressed_or_uncompressed_pubkey(vch_pubkey) {
+        return Err(ScriptError::PubkeyEncoding);
+    }
+    Ok(())
+}
+
+#[inline]
 fn bool_to_vec(value: bool) -> Vec<u8> {
     if value {
         vec![1]
@@ -573,15 +1119,17 @@ fn bool_to_vec(value: bool) -> Vec<u8> {
     }
 }
 
+#[inline]
 fn cast_to_bool(data: &[u8]) -> bool {
-    for (index, byte) in data.iter().enumerate() {
-        if *byte != 0 {
-            return !(index == data.len() - 1 && *byte == 0x80);
+    for (index, &byte) in data.iter().enumerate() {
+        if byte != 0 {
+            return !(index == data.len() - 1 && byte == 0x80);
         }
     }
     false
 }
 
+#[inline]
 fn is_p2sh(script_pubkey: &[u8]) -> bool {
     script_pubkey.len() == 23
         && script_pubkey[0] == OP_HASH160
@@ -589,147 +1137,79 @@ fn is_p2sh(script_pubkey: &[u8]) -> bool {
         && script_pubkey[22] == OP_EQUAL
 }
 
-fn is_push_only(script: &[u8]) -> bool {
-    let mut cursor = 0usize;
-    while cursor < script.len() {
-        let opcode = script[cursor];
-        cursor += 1;
-        let len = match opcode {
-            0x01..=0x4b => opcode as usize,
-            OP_PUSHDATA1 => read_u8(script, &mut cursor)
-                .map(|v| v as usize)
-                .unwrap_or(usize::MAX),
-            OP_PUSHDATA2 => read_u16(script, &mut cursor)
-                .map(|v| v as usize)
-                .unwrap_or(usize::MAX),
-            OP_PUSHDATA4 => read_u32(script, &mut cursor)
-                .map(|v| v as usize)
-                .unwrap_or(usize::MAX),
-            OP_0 | OP_1NEGATE | OP_1..=OP_16 => 0,
-            _ => return false,
-        };
-        if len > 0 {
-            if cursor + len > script.len() {
-                return false;
-            }
-            cursor += len;
+fn decode_script_num(
+    vch: &[u8],
+    f_require_minimal: bool,
+    max_num_size: usize,
+) -> Result<i64, ScriptError> {
+    if vch.len() > max_num_size {
+        return Err(ScriptError::ScriptError("script number overflow"));
+    }
+    if f_require_minimal && !vch.is_empty() {
+        let last = vch[vch.len() - 1];
+        if (last & 0x7f) == 0 && (vch.len() <= 1 || (vch[vch.len() - 2] & 0x80) == 0) {
+            return Err(ScriptError::MinimalData);
         }
     }
-    true
-}
-
-fn read_bytes(script: &[u8], cursor: &mut usize, len: usize) -> Result<Vec<u8>, ScriptError> {
-    if *cursor + len > script.len() {
-        return Err(ScriptError::StackUnderflow);
-    }
-    let out = script[*cursor..*cursor + len].to_vec();
-    *cursor += len;
-    Ok(out)
-}
-
-fn read_u8(script: &[u8], cursor: &mut usize) -> Result<u8, ScriptError> {
-    if *cursor >= script.len() {
-        return Err(ScriptError::StackUnderflow);
-    }
-    let out = script[*cursor];
-    *cursor += 1;
-    Ok(out)
-}
-
-fn read_u16(script: &[u8], cursor: &mut usize) -> Result<u16, ScriptError> {
-    let bytes = read_bytes(script, cursor, 2)?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn read_u32(script: &[u8], cursor: &mut usize) -> Result<u32, ScriptError> {
-    let bytes = read_bytes(script, cursor, 4)?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn decode_script_num(data: &[u8]) -> Result<i64, ScriptError> {
-    if data.is_empty() {
+    if vch.is_empty() {
         return Ok(0);
     }
-    if data.len() > 4 {
-        return Err(ScriptError::InvalidOpcode);
+    let mut result: u64 = 0;
+    for (i, &byte) in vch.iter().enumerate() {
+        result |= (byte as u64) << (8 * i);
     }
-    let mut result: i64 = 0;
-    for (i, byte) in data.iter().enumerate() {
-        result |= (*byte as i64) << (8 * i);
+    if (vch[vch.len() - 1] & 0x80) != 0 {
+        let sign_bit = 0x80u64 << (8 * (vch.len() - 1));
+        return Ok(-((result & !sign_bit) as i64));
     }
-    let last = *data.last().unwrap();
-    if (last & 0x80) != 0 {
-        let mask = !(0x80i64 << (8 * (data.len() - 1)));
-        result &= mask;
-        result = -result;
-    }
-    Ok(result)
+    Ok(result as i64)
 }
 
-fn script_num_to_vec(value: i64) -> Vec<u8> {
+fn encode_script_num(value: i64) -> Vec<u8> {
     if value == 0 {
         return Vec::new();
     }
-    let mut abs = value.unsigned_abs();
-    let mut result = Vec::new();
-    while abs > 0 {
-        result.push((abs & 0xff) as u8);
-        abs >>= 8;
+    let neg = value < 0;
+    let mut absvalue = value.unsigned_abs();
+    let mut out = Vec::with_capacity(9);
+    while absvalue > 0 {
+        out.push((absvalue & 0xff) as u8);
+        absvalue >>= 8;
     }
-    let sign_bit = 0x80u8;
-    if let Some(last) = result.last_mut() {
-        if (*last & sign_bit) != 0 {
-            result.push(if value < 0 { sign_bit } else { 0 });
-        } else if value < 0 {
-            *last |= sign_bit;
-        }
-    }
-    result
-}
-
-fn hash160(data: &[u8]) -> Vec<u8> {
-    let sha = sha256(data);
-    let mut hasher = Ripemd160::new();
-    hasher.update(sha);
-    hasher.finalize().to_vec()
-}
-
-fn is_valid_pubkey(data: &[u8]) -> bool {
-    match data.len() {
-        33 => data[0] == 0x02 || data[0] == 0x03,
-        65 => data[0] == 0x04,
-        _ => false,
-    }
-}
-
-fn check_minimal_push(data: &[u8], opcode: u8) -> bool {
-    if data.is_empty() {
-        return opcode == OP_0;
-    }
-    if data.len() == 1 && (1..=16).contains(&data[0]) {
-        return opcode == OP_1 + (data[0] - 1);
-    }
-    if data.len() == 1 && data[0] == 0x81 {
-        return opcode == OP_1NEGATE;
-    }
-    if data.len() <= 75 {
-        return opcode == data.len() as u8;
-    }
-    if data.len() <= 255 {
-        return opcode == OP_PUSHDATA1;
-    }
-    if data.len() <= 65535 {
-        return opcode == OP_PUSHDATA2;
-    }
-    true
-}
-
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{:02x}", byte);
+    if (out[out.len() - 1] & 0x80) != 0 {
+        out.push(if neg { 0x80 } else { 0x00 });
+    } else if neg {
+        let last = out.len() - 1;
+        out[last] |= 0x80;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_push_only_includes_op_reserved_and_rejects_truncated_pushdata() {
+        assert!(is_push_only(&[OP_0, OP_1NEGATE, OP_RESERVED, OP_1, OP_16]));
+        assert!(!is_push_only(&[OP_NOP]));
+        assert!(!is_push_only(&[OP_PUSHDATA1]));
+        assert!(!is_push_only(&[OP_PUSHDATA2, 0x01]));
+        assert!(!is_push_only(&[OP_PUSHDATA4, 0x01, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn p2sh_sigop_count_parses_redeem_script_accurately() {
+        // 2-of-3 multisig redeem script
+        let redeem = vec![OP_1 + 1, 0x01, 0x01, 0x01, 0x02, 0x01, 0x03, OP_1 + 2, OP_CHECKMULTISIG];
+        let hash = Ripemd160::digest(sha256(&redeem));
+        let mut spk = vec![OP_HASH160, 0x14];
+        spk.extend_from_slice(&hash);
+        spk.push(OP_EQUAL);
+
+        let mut script_sig = vec![OP_0, redeem.len() as u8];
+        script_sig.extend_from_slice(&redeem);
+
+        assert_eq!(p2sh_sigop_count(&spk, &script_sig), 3);
+    }
 }

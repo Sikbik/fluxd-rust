@@ -305,13 +305,11 @@ fn run_tx_vector_file(json: &str, expect_valid: bool) {
 }
 
 #[test]
-#[ignore = "Phase 0 baseline gate — un-ignore once pure-Rust interpreter rewrite lands"]
 fn cpp_tx_valid_vectors() {
     run_tx_vector_file(include_str!("../../script/tests/vectors/tx_valid.json"), true);
 }
 
 #[test]
-#[ignore = "Phase 0 baseline gate — un-ignore once pure-Rust interpreter rewrite lands"]
 fn cpp_tx_invalid_vectors() {
     run_tx_vector_file(
         include_str!("../../script/tests/vectors/tx_invalid.json"),

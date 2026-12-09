@@ -332,19 +332,16 @@ fn run_script_vector_file(json: &str, expect_valid: bool) {
 }
 
 #[test]
-#[ignore = "Phase 0 baseline gate — un-ignore once pure-Rust interpreter rewrite lands"]
 fn cpp_script_valid_vectors() {
     run_script_vector_file(include_str!("vectors/script_valid.json"), true);
 }
 
 #[test]
-#[ignore = "Phase 0 baseline gate — un-ignore once pure-Rust interpreter rewrite lands"]
 fn cpp_script_invalid_vectors() {
     run_script_vector_file(include_str!("vectors/script_invalid.json"), false);
 }
 
 #[test]
-#[ignore = "Phase 0 baseline gate — un-ignore once pure-Rust interpreter rewrite lands"]
 fn flux_codeseparator_and_disabled_opcodes_in_unexecuted_branches() {
     // C++ fluxd unconditionally disables OP_CODESEPARATOR (0xab) even in unexecuted IF branches,
     // and rejects OP_VERIF (0x65) / OP_VERNOTIF (0x66) even in unexecuted IF branches.
@@ -364,4 +361,27 @@ fn flux_codeseparator_and_disabled_opcodes_in_unexecuted_branches() {
         let res = verify_script(&script_sig, &script_pubkey, &spend, 0, 0, flags, 0);
         assert!(res.is_err(), "{label} must fail in Flux, got Ok");
     }
+}
+
+#[test]
+fn syntactic_der_with_zero_r_pushes_false_instead_of_aborting() {
+    // Syntactically valid BIP 66 DER with r=0, s=1 + SIGHASH_ALL (0x01).
+    // C++ IsValidSignatureEncoding returns true, then CPubKey::Verify returns false,
+    // so `CHECKSIG NOT` must succeed rather than abort with SigEncoding.
+    let script_sig = parse_script("0x09 0x300602010002010101");
+    let script_pubkey = parse_script(
+        "0x21 0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 CHECKSIG NOT",
+    );
+    let credit = build_crediting_tx(&script_pubkey);
+    let spend = build_spending_tx(&script_sig, &credit);
+    verify_script(
+        &script_sig,
+        &script_pubkey,
+        &spend,
+        0,
+        0,
+        SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_STRICTENC | SCRIPT_VERIFY_LOW_S,
+        0,
+    )
+    .expect("syntactic DER with r=0 must evaluate CHECKSIG -> false, NOT -> true");
 }
