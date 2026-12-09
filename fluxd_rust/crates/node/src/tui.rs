@@ -30,7 +30,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Scrollbar,
+    Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Scrollbar,
     ScrollbarOrientation, ScrollbarState, Sparkline, SparklineBar, Table, Wrap,
 };
 use ratatui::Terminal;
@@ -79,6 +79,7 @@ const HEADER_LEAD_STEP: i32 = 5000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Screen {
     Monitor,
+    Fluxnode,
     Stats,
     Peers,
     Db,
@@ -93,7 +94,10 @@ enum Screen {
 struct Theme {
     bg: Color,
     panel: Color,
+    surface: Color,
     border: Color,
+    flux_blue: Color,
+    flux_blue_dim: Color,
     text: Color,
     muted: Color,
     accent: Color,
@@ -105,13 +109,16 @@ struct Theme {
 
 const HEADER_TABS: &[(Screen, &str)] = &[
     (Screen::Monitor, "1:Monitor"),
-    (Screen::Peers, "2:Peers"),
-    (Screen::Db, "3:DB"),
-    (Screen::Mempool, "4:Mempool"),
-    (Screen::Wallet, "5:Wallet"),
-    (Screen::Logs, "6:Logs"),
-    (Screen::Stats, "7:Stats"),
+    (Screen::Fluxnode, "2:FluxNode"),
+    (Screen::Peers, "3:Peers"),
+    (Screen::Db, "4:DB"),
+    (Screen::Mempool, "5:Pool"),
+    (Screen::Wallet, "6:Wallet"),
+    (Screen::Logs, "7:Logs"),
+    (Screen::Stats, "8:Stats"),
 ];
+
+const WALLET_SUMMARY_HEIGHT: u16 = 8;
 
 /// Official Flux mark vector geometry (`viewBox="0 0 30.71 30.71"`, brand badge `#2b61d1`).
 const FLUX_SVG_VIEWBOX: f64 = 30.71;
@@ -195,7 +202,7 @@ fn blend_rgb(bg: (f64, f64, f64), fg: (f64, f64, f64), alpha: f64) -> (f64, f64,
 
 /// Evaluates one MSAA-antialiased pixel of the official Flux logo at normalized `(nx, ny)` in `[0, 1]`.
 fn sample_official_flux_pixel(px: usize, py: usize, size: usize, progress: f64) -> Color {
-    const BG: (f64, f64, f64) = (11.0, 15.0, 22.0);
+    const BG: (f64, f64, f64) = (9.0, 13.0, 20.0);
     const MSAA: usize = 4;
 
     let circle_t = smoothstep(0.00, 0.30, progress);
@@ -276,11 +283,14 @@ fn sample_official_flux_pixel(px: usize, py: usize, size: usize, progress: f64) 
 }
 
 const THEME: Theme = Theme {
-    bg: Color::Rgb(11, 15, 22),
-    panel: Color::Rgb(17, 23, 34),
-    border: Color::Rgb(45, 58, 78),
-    text: Color::Rgb(232, 238, 247),
-    muted: Color::Rgb(125, 140, 162),
+    bg: Color::Rgb(9, 13, 20),
+    panel: Color::Rgb(15, 21, 34),
+    surface: Color::Rgb(22, 31, 49),
+    border: Color::Rgb(33, 46, 68),
+    flux_blue: Color::Rgb(43, 97, 209),
+    flux_blue_dim: Color::Rgb(24, 52, 108),
+    text: Color::Rgb(234, 240, 250),
+    muted: Color::Rgb(126, 143, 170),
     accent: Color::Rgb(56, 189, 248),
     accent_alt: Color::Rgb(52, 211, 153),
     warning: Color::Rgb(251, 191, 36),
@@ -339,18 +349,96 @@ fn style_warn() -> Style {
 }
 
 fn panel_block(title: impl Into<String>) -> Block<'static> {
+    panel_block_accent(title, THEME.flux_blue)
+}
+
+fn panel_block_accent(title: impl Into<String>, accent: Color) -> Block<'static> {
     let title_str = title.into();
-    let label = if title_str.is_empty() {
-        String::new()
-    } else {
-        format!(" {title_str} ")
-    };
-    Block::default()
+    let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(style_border())
-        .style(Style::default().bg(THEME.panel))
-        .title(Span::styled(label, style_title()))
+        .padding(Padding::horizontal(1))
+        .style(Style::default().bg(THEME.panel));
+    if title_str.is_empty() {
+        block
+    } else {
+        block.title(Line::from(vec![
+            Span::styled(" ▍", Style::default().fg(accent).bg(THEME.panel)),
+            Span::styled(
+                format!("{title_str} "),
+                Style::default()
+                    .fg(THEME.text)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+    }
+}
+
+fn fmt_int(value: i64) -> String {
+    let neg = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    for (idx, ch) in digits.chars().enumerate() {
+        let rem = digits.len() - idx;
+        if idx > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn fmt_bytes_short(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Renders a sleek hairline progress meter (`━━━━╸────`) using smooth Unicode bars.
+fn render_meter_spans(ratio: f64, width: usize, fill_color: Color) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let clamped = ratio.clamp(0.0, 1.0);
+    let exact = clamped * width as f64;
+    let full = (exact.floor() as usize).min(width);
+    let has_tip = full < width && (exact - full as f64) >= 0.35;
+    let empty = width.saturating_sub(full + usize::from(has_tip));
+    let mut spans = Vec::with_capacity(3);
+    if full > 0 {
+        spans.push(Span::styled(
+            "━".repeat(full),
+            Style::default().fg(fill_color).bg(THEME.panel),
+        ));
+    }
+    if has_tip {
+        spans.push(Span::styled(
+            "╸",
+            Style::default().fg(fill_color).bg(THEME.panel),
+        ));
+    }
+    if empty > 0 {
+        spans.push(Span::styled(
+            "─".repeat(empty),
+            Style::default().fg(THEME.border).bg(THEME.panel),
+        ));
+    }
+    spans
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -391,6 +479,14 @@ const COMMANDS: &[CommandSpec] = &[
         category: "Quick",
         quick: true,
         action: CommandAction::Navigate(Screen::Monitor),
+    },
+    CommandSpec {
+        command: "/fluxnode",
+        aliases: &["/fn", "/pon"],
+        description: "Active FluxNode & PON Minter view",
+        category: "Quick",
+        quick: true,
+        action: CommandAction::Navigate(Screen::Fluxnode),
     },
     CommandSpec {
         command: "/stats",
@@ -1425,24 +1521,24 @@ fn push_pill_button(
     } else {
         match tone {
             PillTone::Active => Style::default()
-                .fg(THEME.bg)
-                .bg(THEME.accent_alt)
+                .fg(Color::Rgb(165, 216, 255))
+                .bg(THEME.flux_blue_dim)
                 .add_modifier(Modifier::BOLD),
             PillTone::Accent => Style::default()
-                .fg(THEME.bg)
-                .bg(THEME.accent)
+                .fg(Color::Rgb(248, 251, 255))
+                .bg(THEME.flux_blue)
                 .add_modifier(Modifier::BOLD),
             PillTone::Warning => Style::default()
-                .fg(THEME.bg)
-                .bg(THEME.warning)
+                .fg(THEME.warning)
+                .bg(Color::Rgb(46, 37, 18))
                 .add_modifier(Modifier::BOLD),
             PillTone::Danger => Style::default()
-                .fg(THEME.bg)
-                .bg(THEME.danger)
+                .fg(Color::Rgb(255, 240, 240))
+                .bg(Color::Rgb(153, 27, 27))
                 .add_modifier(Modifier::BOLD),
             PillTone::Normal => Style::default()
-                .fg(THEME.text)
-                .bg(Color::Rgb(28, 37, 54)),
+                .fg(THEME.muted)
+                .bg(THEME.surface),
         }
     };
     state.register_button(Rect::new(*cursor_x, row_y, width, 1), action);
@@ -1575,7 +1671,7 @@ fn render_vertical_scrollbar(
 }
 
 fn layout_areas(state: &TuiState, area: Rect) -> (Rect, Rect, Rect, Rect) {
-    let command_height = if state.command_mode { 10 } else { 3 };
+    let command_height = if state.command_mode { 10 } else { 1 };
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1585,12 +1681,17 @@ fn layout_areas(state: &TuiState, area: Rect) -> (Rect, Rect, Rect, Rect) {
         ])
         .split(area);
 
+    let sidebar_width = if area.width >= 110 { 38 } else { 32 };
     let middle = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(0), Constraint::Length(42)])
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(sidebar_width),
+        ])
         .split(vertical[1]);
 
-    (vertical[0], middle[0], middle[1], vertical[2])
+    (vertical[0], middle[0], middle[2], vertical[2])
 }
 
 fn command_palette_areas(area: Rect) -> Option<(Rect, Rect)> {
@@ -2505,7 +2606,8 @@ impl TuiState {
 
     fn cycle_screen(&mut self) {
         self.screen = match self.screen {
-            Screen::Monitor => Screen::Peers,
+            Screen::Monitor => Screen::Fluxnode,
+            Screen::Fluxnode => Screen::Peers,
             Screen::Peers => Screen::Db,
             Screen::Db => Screen::Mempool,
             Screen::Mempool => Screen::Wallet,
@@ -2520,7 +2622,8 @@ impl TuiState {
     fn cycle_screen_reverse(&mut self) {
         self.screen = match self.screen {
             Screen::Monitor => Screen::Stats,
-            Screen::Peers => Screen::Monitor,
+            Screen::Fluxnode => Screen::Monitor,
+            Screen::Peers => Screen::Fluxnode,
             Screen::Db => Screen::Peers,
             Screen::Mempool => Screen::Db,
             Screen::Wallet => Screen::Mempool,
@@ -2892,8 +2995,13 @@ pub fn run_tui(
                 }
             }
 
-            if matches!(state.screen, Screen::Logs) && !state.logs_paused {
-                state.update_logs(logging::capture_snapshot(LOG_SNAPSHOT_LIMIT));
+            if matches!(state.screen, Screen::Logs | Screen::Monitor) && !state.logs_paused {
+                let limit = if matches!(state.screen, Screen::Logs) {
+                    LOG_SNAPSHOT_LIMIT
+                } else {
+                    64
+                };
+                state.update_logs(logging::capture_snapshot(limit));
             }
             if matches!(state.screen, Screen::Wallet)
                 && (now >= next_wallet_refresh || state.wallet_force_refresh)
@@ -4602,6 +4710,10 @@ fn handle_key(
             state.screen = Screen::Monitor;
             Ok(false)
         }
+        (KeyCode::Char('v'), _) => {
+            state.screen = Screen::Fluxnode;
+            Ok(false)
+        }
         (KeyCode::Char('p'), _) => {
             state.screen = Screen::Peers;
             Ok(false)
@@ -4627,26 +4739,30 @@ fn handle_key(
             Ok(false)
         }
         (KeyCode::Char('2'), _) => {
-            state.screen = Screen::Peers;
+            state.screen = Screen::Fluxnode;
             Ok(false)
         }
         (KeyCode::Char('3'), _) => {
-            state.screen = Screen::Db;
+            state.screen = Screen::Peers;
             Ok(false)
         }
         (KeyCode::Char('4'), _) => {
-            state.screen = Screen::Mempool;
+            state.screen = Screen::Db;
             Ok(false)
         }
         (KeyCode::Char('5'), _) => {
-            state.screen = Screen::Wallet;
+            state.screen = Screen::Mempool;
             Ok(false)
         }
         (KeyCode::Char('6'), _) => {
-            state.screen = Screen::Logs;
+            state.screen = Screen::Wallet;
             Ok(false)
         }
         (KeyCode::Char('7'), _) => {
+            state.screen = Screen::Logs;
+            Ok(false)
+        }
+        (KeyCode::Char('8'), _) => {
             state.screen = Screen::Stats;
             Ok(false)
         }
@@ -4721,17 +4837,20 @@ fn handle_mouse(
                     if rect_contains(main_area, event.column, event.row) {
                         let chunks = Layout::default()
                             .direction(Direction::Vertical)
-                            .constraints([Constraint::Length(13), Constraint::Min(10)])
+                            .constraints([
+                                Constraint::Length(WALLET_SUMMARY_HEIGHT),
+                                Constraint::Min(10),
+                            ])
                             .split(main_area);
 
                         let lower_chunks = Layout::default()
                             .direction(Direction::Horizontal)
-                            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+                            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
                             .split(chunks[1]);
 
                         let right_chunks = Layout::default()
                             .direction(Direction::Vertical)
-                            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
                             .split(lower_chunks[1]);
 
                         let addr_area = right_chunks[0];
@@ -4818,9 +4937,8 @@ fn handle_mouse(
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(13),
-                    Constraint::Length(3),
-                    Constraint::Length(3),
+                    Constraint::Length(11),
+                    Constraint::Length(7),
                     Constraint::Min(0),
                 ])
                 .split(sidebar_area);
@@ -4829,8 +4947,12 @@ fn handle_mouse(
                 state.screen = Screen::Monitor;
                 return Ok(false);
             }
-            if rect_contains(chunks[2], event.column, event.row) {
+            if rect_contains(chunks[1], event.column, event.row) {
                 state.screen = Screen::Mempool;
+                return Ok(false);
+            }
+            if rect_contains(chunks[2], event.column, event.row) {
+                state.screen = Screen::Fluxnode;
                 return Ok(false);
             }
         }
@@ -4839,12 +4961,15 @@ fn handle_mouse(
     if matches!(state.screen, Screen::Wallet) && rect_contains(main_area, event.column, event.row) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(13), Constraint::Min(10)])
+            .constraints([
+                Constraint::Length(WALLET_SUMMARY_HEIGHT),
+                Constraint::Min(10),
+            ])
             .split(main_area);
 
         let lower_chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
             .split(chunks[1]);
 
         let left_chunks = Layout::default()
@@ -4854,7 +4979,7 @@ fn handle_mouse(
 
         let right_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
             .split(lower_chunks[1]);
 
         let tx_area = left_chunks[0];
@@ -5031,7 +5156,8 @@ fn draw(
     draw_command_bar(frame, state, cmd_area);
 
     match state.screen {
-        Screen::Monitor => draw_monitor(frame, state, main_area),
+        Screen::Monitor => draw_monitor(frame, state, peer_registry, net_totals, main_area),
+        Screen::Fluxnode => draw_fluxnode(frame, state, main_area),
         Screen::Stats => draw_stats(frame, state, main_area),
         Screen::Peers => draw_peers(frame, state, peer_registry, net_totals, main_area),
         Screen::Db => draw_db(frame, state, main_area),
@@ -5170,7 +5296,7 @@ fn draw_header(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
         &mut cursor,
         area.y,
         max_x,
-        "⬡ fluxd-rust",
+        "◆ FLUX",
         UiButtonAction::Screen(Screen::Monitor),
         PillTone::Accent,
     );
@@ -5180,11 +5306,11 @@ fn draw_header(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
         spans.push(Span::styled(
             label,
             Style::default()
-                .fg(THEME.bg)
-                .bg(THEME.warning)
+                .fg(THEME.warning)
+                .bg(Color::Rgb(46, 37, 18))
                 .add_modifier(Modifier::BOLD),
         ));
-        cursor = cursor.saturating_add(label.len() as u16);
+        cursor = cursor.saturating_add(label.chars().count() as u16);
         spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
         cursor = cursor.saturating_add(1);
     }
@@ -5209,23 +5335,34 @@ fn draw_header(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
     }
 
     if let Some(snap) = state.last_snapshot.as_ref() {
-        let net_badge = format!(" {} ", snap.network.to_ascii_uppercase());
+        let net_badge = format!(" ● {} ", snap.network.to_ascii_uppercase());
         let pct = if snap.best_header_height > 0 {
             ((snap.best_block_height.max(0) as f64 / snap.best_header_height as f64) * 100.0)
                 .clamp(0.0, 100.0)
         } else {
             0.0
         };
-        let (sync_label, sync_color) = if snap.header_gap <= 1 && snap.best_header_height > 0 {
-            (" SYNCED ".to_string(), THEME.success)
+        let (sync_label, sync_fg, sync_bg) = if snap.header_gap <= 1 && snap.best_header_height > 0 {
+            (
+                " ● SYNCED ".to_string(),
+                THEME.success,
+                Color::Rgb(16, 42, 32),
+            )
         } else {
-            (format!(" SYNC {pct:.1}% "), THEME.warning)
+            (
+                format!(" ◐ {pct:.1}% "),
+                THEME.warning,
+                Color::Rgb(44, 34, 16),
+            )
         };
         let ram_badge = snap
             .process_rss_bytes
-            .map(|rss| format!(" RAM {:.0}MiB ", rss as f64 / (1024.0 * 1024.0)))
+            .map(|rss| format!(" {:.0} MiB ", rss as f64 / (1024.0 * 1024.0)))
             .unwrap_or_default();
-        let badges_width = (net_badge.len() + sync_label.len() + ram_badge.len() + 2) as u16;
+        let badges_width = (net_badge.chars().count()
+            + sync_label.chars().count()
+            + ram_badge.chars().count()
+            + if ram_badge.is_empty() { 1 } else { 2 }) as u16;
         if cursor.saturating_add(badges_width) <= max_x {
             let pad = max_x.saturating_sub(cursor.saturating_add(badges_width));
             if pad > 0 {
@@ -5238,22 +5375,22 @@ fn draw_header(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
                 net_badge,
                 Style::default()
                     .fg(THEME.accent)
-                    .bg(THEME.bg)
+                    .bg(THEME.surface)
                     .add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
             spans.push(Span::styled(
                 sync_label,
                 Style::default()
-                    .fg(THEME.bg)
-                    .bg(sync_color)
+                    .fg(sync_fg)
+                    .bg(sync_bg)
                     .add_modifier(Modifier::BOLD),
             ));
             if !ram_badge.is_empty() {
                 spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
                 spans.push(Span::styled(
                     ram_badge,
-                    Style::default().fg(THEME.text).bg(Color::Rgb(28, 37, 54)),
+                    Style::default().fg(THEME.text).bg(THEME.surface),
                 ));
             }
         }
@@ -5264,26 +5401,21 @@ fn draw_header(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
 }
 
 fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
-    let border_style = if state.command_mode {
-        Style::default().fg(THEME.accent)
-    } else if state.quit_confirm_active() {
-        Style::default().fg(THEME.warning)
-    } else {
-        style_border()
-    };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style)
-        .style(Style::default().bg(THEME.panel));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 {
-        return;
-    }
-
     if state.command_mode {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(THEME.accent).bg(THEME.panel))
+            .title(Line::from(vec![
+                Span::styled(" ▍", Style::default().fg(THEME.accent).bg(THEME.panel)),
+                Span::styled("Command Palette ", style_title()),
+            ]))
+            .style(Style::default().bg(THEME.panel));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height == 0 {
+            return;
+        }
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(0), Constraint::Length(1)])
@@ -5323,18 +5455,25 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
                 let idx = start + row;
                 let selected = idx == selected_index;
                 let base_style = if selected {
-                    Style::default().bg(THEME.accent).fg(THEME.bg)
+                    Style::default().bg(THEME.flux_blue_dim).fg(THEME.text)
                 } else {
-                    Style::default()
+                    Style::default().bg(THEME.panel)
                 };
 
                 let cmd_style = if selected {
-                    base_style.add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .bg(THEME.flux_blue_dim)
+                        .fg(Color::Rgb(165, 216, 255))
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     style_command()
                 };
 
-                let meta_style = if selected { base_style } else { style_muted() };
+                let meta_style = if selected {
+                    Style::default().bg(THEME.flux_blue_dim).fg(THEME.text)
+                } else {
+                    style_muted()
+                };
 
                 let cmd_label = shorten(spec.command, cmd_width);
                 let cmd_padded = format!("{:<cmd_width$}", cmd_label, cmd_width = cmd_width);
@@ -5372,7 +5511,7 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
         let mut input_spans = vec![Span::styled(input, Style::default().fg(THEME.text))];
         if state.command_input.len() <= 1 {
             input_spans.push(Span::styled(
-                " Type to search · Tab/Shift+Tab select · Enter run",
+                " Type to search · Tab/Shift+Tab select · Enter run · Esc close",
                 style_muted(),
             ));
         }
@@ -5389,8 +5528,8 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
         ));
     } else if state.quit_confirm_active() {
         let mut spans = Vec::new();
-        let max_x = inner.x.saturating_add(inner.width);
-        let mut cursor = inner.x;
+        let max_x = area.x.saturating_add(area.width);
+        let mut cursor = area.x;
         let prompt = " Stop Flux node?  ";
         spans.push(Span::styled(
             prompt,
@@ -5404,9 +5543,9 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
             &mut spans,
             state,
             &mut cursor,
-            inner.y,
+            area.y,
             max_x,
-            "✓ Yes, Stop (q)",
+            "Yes, Stop (q)",
             UiButtonAction::ConfirmQuit,
             PillTone::Danger,
         );
@@ -5414,25 +5553,25 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
             &mut spans,
             state,
             &mut cursor,
-            inner.y,
+            area.y,
             max_x,
-            "✕ Cancel (Esc)",
+            "Cancel (Esc)",
             UiButtonAction::CancelQuit,
             PillTone::Normal,
         );
         let widget = Paragraph::new(Line::from(spans)).style(style_panel());
-        frame.render_widget(widget, inner);
+        frame.render_widget(widget, area);
     } else {
         let mut spans = Vec::new();
-        let max_x = inner.x.saturating_add(inner.width);
-        let mut cursor = inner.x;
+        let max_x = area.x.saturating_add(area.width);
+        let mut cursor = area.x;
         push_pill_button(
             &mut spans,
             state,
             &mut cursor,
-            inner.y,
+            area.y,
             max_x,
-            "/ Commands",
+            "/ Cmds",
             UiButtonAction::OpenCommands,
             PillTone::Normal,
         );
@@ -5440,9 +5579,9 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
             &mut spans,
             state,
             &mut cursor,
-            inner.y,
+            area.y,
             max_x,
-            "⚙ Setup",
+            "Setup",
             UiButtonAction::ToggleSetup,
             if state.screen == Screen::Setup {
                 PillTone::Active
@@ -5454,7 +5593,7 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
             &mut spans,
             state,
             &mut cursor,
-            inner.y,
+            area.y,
             max_x,
             "? Help",
             UiButtonAction::ToggleHelp,
@@ -5464,12 +5603,12 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
                 PillTone::Normal
             },
         );
-        let adv_label = if state.advanced { "◈ Adv:ON" } else { "◈ Adv:OFF" };
+        let adv_label = if state.advanced { "Adv:ON" } else { "Adv:OFF" };
         push_pill_button(
             &mut spans,
             state,
             &mut cursor,
-            inner.y,
+            area.y,
             max_x,
             adv_label,
             UiButtonAction::ToggleAdvanced,
@@ -5488,7 +5627,7 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
             &mut spans,
             state,
             &mut cursor,
-            inner.y,
+            area.y,
             max_x,
             mouse_label,
             UiButtonAction::ToggleMouse,
@@ -5500,18 +5639,18 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
                 &mut spans,
                 state,
                 &mut cursor,
-                inner.y,
+                area.y,
                 max_x,
                 &lvl,
                 UiButtonAction::LogsCycleLevel,
                 PillTone::Normal,
             );
-            let pause_label = if state.logs_paused { "▶ Resume" } else { "⏸ Pause" };
+            let pause_label = if state.logs_paused { "Resume" } else { "Pause" };
             push_pill_button(
                 &mut spans,
                 state,
                 &mut cursor,
-                inner.y,
+                area.y,
                 max_x,
                 pause_label,
                 UiButtonAction::LogsTogglePause,
@@ -5525,7 +5664,7 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
                 &mut spans,
                 state,
                 &mut cursor,
-                inner.y,
+                area.y,
                 max_x,
                 "Clear",
                 UiButtonAction::LogsClear,
@@ -5536,25 +5675,41 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
             &mut spans,
             state,
             &mut cursor,
-            inner.y,
+            area.y,
             max_x,
-            "⏻ Quit",
+            "Quit",
             UiButtonAction::PromptQuit,
             PillTone::Normal,
         );
 
-        if let Some(status) = state.command_status.clone() {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(status, style_warn()));
+        let notice = if let Some(status) = state.command_status.clone() {
+            Some((status, style_warn()))
         } else if let Some(err) = state.last_error.clone() {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(format!("Error: {err}"), style_error()));
+            Some((format!("Error: {err}"), style_error()))
         } else if let Some(status) = state.startup_status.clone() {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(status, style_warn()));
+            Some((status, style_warn()))
+        } else {
+            Some(("1-8 switch · Tab cycle · / commands".to_string(), style_muted()))
+        };
+
+        if let Some((text, style)) = notice {
+            let avail = max_x.saturating_sub(cursor).saturating_sub(2) as usize;
+            if avail >= 8 {
+                let clipped = shorten(&text, avail);
+                let clipped_len = clipped.chars().count() as u16;
+                let pad = max_x.saturating_sub(cursor.saturating_add(clipped_len).saturating_add(1));
+                if pad > 0 {
+                    spans.push(Span::styled(
+                        " ".repeat(pad as usize),
+                        Style::default().bg(THEME.panel),
+                    ));
+                }
+                spans.push(Span::styled(clipped, style));
+                spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
+            }
         }
         let widget = Paragraph::new(Line::from(spans)).style(style_panel());
-        frame.render_widget(widget, inner);
+        frame.render_widget(widget, area);
     }
 }
 
@@ -5589,9 +5744,8 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(13),
-            Constraint::Length(3),
-            Constraint::Length(3),
+            Constraint::Length(11),
+            Constraint::Length(7),
             Constraint::Min(0),
         ])
         .split(area);
@@ -5601,16 +5755,16 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
         let hps = state
             .headers_per_sec
             .map(|value| format!("{value:.1}"))
-            .unwrap_or_else(|| "-".to_string());
+            .unwrap_or_else(|| "0.0".to_string());
         let bps = state
             .blocks_per_sec
             .map(|value| format!("{value:.1}"))
-            .unwrap_or_else(|| "-".to_string());
+            .unwrap_or_else(|| "0.0".to_string());
         let eta = estimate_sync_eta(snapshot.header_gap, state.blocks_per_sec);
         let rss_str = snapshot
             .process_rss_bytes
             .map(|b| format!("{:.0} MiB", b as f64 / (1024.0 * 1024.0)))
-            .unwrap_or_else(|| "-".to_string());
+            .unwrap_or_else(|| "—".to_string());
         let utxo_total = snapshot
             .utxo_cache_hits
             .saturating_add(snapshot.utxo_cache_misses);
@@ -5620,66 +5774,94 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
                 (snapshot.utxo_cache_hits as f64 / utxo_total as f64) * 100.0
             )
         } else {
-            "-".to_string()
+            "—".to_string()
         };
 
         summary.push(Line::from(vec![
-            Span::styled("Network: ", style_muted()),
-            Span::styled(snapshot.network.clone(), Style::default().fg(THEME.accent).bg(THEME.panel)),
-            Span::styled("  DB: ", style_muted()),
-            Span::raw(snapshot.backend.clone()),
+            Span::styled("Network  ", style_muted()),
+            Span::styled(
+                snapshot.network.to_ascii_uppercase(),
+                Style::default()
+                    .fg(THEME.accent)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", style_muted()),
+            Span::styled(snapshot.backend.clone(), Style::default().fg(THEME.text).bg(THEME.panel)),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("Uptime:  ", style_muted()),
-            Span::raw(format_hms(snapshot.uptime_secs)),
+            Span::styled("Uptime   ", style_muted()),
+            Span::styled(format_hms(snapshot.uptime_secs), Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(" · v", style_muted()),
+            Span::styled(env!("CARGO_PKG_VERSION"), style_muted()),
         ]));
-        let sync_style = if snapshot.header_gap <= 1 && snapshot.best_header_height > 0 {
-            Style::default().fg(THEME.success).bg(THEME.panel).add_modifier(Modifier::BOLD)
+        let (sync_dot, sync_color) = if snapshot.header_gap <= 1 && snapshot.best_header_height > 0 {
+            ("● ", THEME.success)
         } else {
-            Style::default().fg(THEME.warning).bg(THEME.panel).add_modifier(Modifier::BOLD)
+            ("◐ ", THEME.warning)
         };
         summary.push(Line::from(vec![
-            Span::styled("Sync:    ", style_muted()),
-            Span::styled(snapshot.sync_state.clone(), sync_style),
-            Span::styled("  ·  ", style_muted()),
+            Span::styled("State    ", style_muted()),
+            Span::styled(
+                format!("{sync_dot}{}", snapshot.sync_state),
+                Style::default()
+                    .fg(sync_color)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", style_muted()),
             Span::raw(eta),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("Tip:     ", style_muted()),
-            Span::raw(format!(
-                "b{} / h{}",
-                snapshot.best_block_height, snapshot.best_header_height
-            )),
+            Span::styled("Blocks   ", style_muted()),
+            Span::styled(
+                fmt_int(snapshot.best_block_height as i64),
+                Style::default().fg(THEME.text).bg(THEME.panel).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" / ", style_muted()),
+            Span::styled(
+                fmt_int(snapshot.best_header_height as i64),
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("Gap:     ", style_muted()),
-            Span::raw(format!("{} block(s)", snapshot.header_gap.max(0))),
+            Span::styled("Gap      ", style_muted()),
+            Span::raw(format!("{} blk", fmt_int(snapshot.header_gap.max(0)))),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("Speed:   ", style_muted()),
+            Span::styled("Speed    ", style_muted()),
             Span::styled(format!("{bps} b/s"), Style::default().fg(THEME.accent).bg(THEME.panel)),
-            Span::styled("  ·  ", style_muted()),
+            Span::styled(" · ", style_muted()),
             Span::styled(format!("{hps} h/s"), Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
         ]));
         summary.push(Line::from(vec![
-            Span::styled("Memory:  ", style_muted()),
+            Span::styled("Memory   ", style_muted()),
             Span::raw(rss_str),
-            Span::styled("  Cache: ", style_muted()),
+            Span::styled(" · Cache ", style_muted()),
             Span::styled(cache_str, Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
         ]));
         let ov_status = if snapshot.ibd_overlay_active {
             format!(
-                "active ({:.1} MiB)",
+                "ACTIVE ({:.1} MiB)",
                 snapshot.ibd_overlay_dirty_bytes as f64 / (1024.0 * 1024.0)
             )
         } else if snapshot.ibd_overlay_flushes > 0 {
-            format!("{} flushes", snapshot.ibd_overlay_flushes)
+            format!("{} flushes", fmt_int(snapshot.ibd_overlay_flushes as i64))
         } else {
             "standby".to_string()
         };
         summary.push(Line::from(vec![
-            Span::styled("IBD Buf: ", style_muted()),
-            Span::raw(ov_status),
+            Span::styled("IBD Buf  ", style_muted()),
+            Span::styled(
+                ov_status,
+                Style::default()
+                    .fg(if snapshot.ibd_overlay_active {
+                        THEME.accent_alt
+                    } else {
+                        THEME.muted
+                    })
+                    .bg(THEME.panel),
+            ),
         ]));
     } else {
         summary.push(Line::styled(
@@ -5692,113 +5874,198 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
     }
 
     let summary_widget = Paragraph::new(summary)
-        .block(panel_block("Node Status"))
+        .block(panel_block("Node Telemetry"))
         .style(style_panel());
     frame.render_widget(summary_widget, chunks[0]);
 
-    if let Some(snapshot) = state.last_snapshot.as_ref() {
-        let header_height = snapshot.best_header_height.max(0) as f64;
-        let block_height = snapshot.best_block_height.max(0) as f64;
-        let ratio = if header_height > 0.0 {
-            (block_height / header_height).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let sync_gauge = Gauge::default()
-            .block(panel_block("Sync Progress"))
-            .ratio(ratio)
-            .label(Span::styled(
-                format!("{:.1}%", ratio * 100.0),
-                Style::default().fg(THEME.text).add_modifier(Modifier::BOLD),
-            ))
-            .style(style_panel())
-            .gauge_style(Style::default().fg(THEME.accent).bg(Color::Rgb(28, 37, 54)));
-        frame.render_widget(sync_gauge, chunks[1]);
+    // Card 2: Sleek hairline meters for Sync & Mempool.
+    let meters_block = panel_block_accent("Meters", THEME.accent);
+    let meters_inner = meters_block.inner(chunks[1]);
+    frame.render_widget(meters_block, chunks[1]);
+    if meters_inner.width > 6 && meters_inner.height >= 4 {
+        let bar_w = meters_inner.width.saturating_sub(1) as usize;
+        let mut mlines: Vec<Line<'static>> = Vec::with_capacity(5);
+        if let Some(snapshot) = state.last_snapshot.as_ref() {
+            let header_height = snapshot.best_header_height.max(0) as f64;
+            let block_height = snapshot.best_block_height.max(0) as f64;
+            let sync_ratio = if header_height > 0.0 {
+                (block_height / header_height).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let sync_pct = format!("{:.1}%", sync_ratio * 100.0);
+            let sync_label = "Sync Progress";
+            let pad = bar_w.saturating_sub(sync_label.len() + sync_pct.len());
+            mlines.push(Line::from(vec![
+                Span::styled(sync_label, style_muted()),
+                Span::styled(" ".repeat(pad), Style::default().bg(THEME.panel)),
+                Span::styled(
+                    sync_pct,
+                    Style::default()
+                        .fg(if sync_ratio >= 0.999 {
+                            THEME.success
+                        } else {
+                            THEME.accent
+                        })
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            mlines.push(Line::from(render_meter_spans(
+                sync_ratio,
+                bar_w,
+                if sync_ratio >= 0.999 {
+                    THEME.success
+                } else {
+                    THEME.flux_blue
+                },
+            )));
 
-        let mempool_ratio = if snapshot.mempool_max_bytes > 0 {
-            (snapshot.mempool_bytes as f64 / snapshot.mempool_max_bytes as f64).clamp(0.0, 1.0)
+            let mempool_ratio = if snapshot.mempool_max_bytes > 0 {
+                (snapshot.mempool_bytes as f64 / snapshot.mempool_max_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mempool_mb = snapshot.mempool_bytes as f64 / (1024.0 * 1024.0);
+            let mempool_cap_mb = snapshot.mempool_max_bytes as f64 / (1024.0 * 1024.0);
+            let mp_val = format!("{mempool_mb:.1}/{mempool_cap_mb:.0} MiB");
+            let mp_label = format!("Pool ({} tx)", snapshot.mempool_size);
+            let pad2 = bar_w.saturating_sub(mp_label.len() + mp_val.len());
+            mlines.push(Line::from(vec![
+                Span::styled(mp_label, style_muted()),
+                Span::styled(" ".repeat(pad2), Style::default().bg(THEME.panel)),
+                Span::styled(mp_val, Style::default().fg(THEME.text).bg(THEME.panel)),
+            ]));
+            mlines.push(Line::from(render_meter_spans(
+                mempool_ratio,
+                bar_w,
+                THEME.accent_alt,
+            )));
         } else {
-            0.0
-        };
-        let mempool_mb = snapshot.mempool_bytes as f64 / (1024.0 * 1024.0);
-        let mempool_cap_mb = snapshot.mempool_max_bytes as f64 / (1024.0 * 1024.0);
-        let mempool = Gauge::default()
-            .block(panel_block("Mempool"))
-            .ratio(mempool_ratio)
-            .label(Span::styled(
-                format!("{mempool_mb:.1}/{mempool_cap_mb:.0} MiB"),
-                Style::default().fg(THEME.text),
-            ))
-            .style(style_panel())
-            .gauge_style(Style::default().fg(THEME.accent_alt).bg(Color::Rgb(28, 37, 54)));
-        frame.render_widget(mempool, chunks[2]);
+            mlines.push(Line::styled("Waiting for node telemetry...", style_muted()));
+        }
+        frame.render_widget(Paragraph::new(mlines).style(style_panel()), meters_inner);
     }
 
-    let quick_block = panel_block("Quick Actions");
-    let quick_inner = quick_block.inner(chunks[3]);
-    frame.render_widget(quick_block, chunks[3]);
-    if quick_inner.width > 4 && quick_inner.height > 0 {
-        let mut quick_lines: Vec<Line<'static>> = Vec::new();
-        let max_x = quick_inner.x.saturating_add(quick_inner.width);
-        let rows: &[&[(&str, UiButtonAction)]] = &[
-            &[
-                ("Monitor", UiButtonAction::Screen(Screen::Monitor)),
-                ("Peers", UiButtonAction::Screen(Screen::Peers)),
-                ("DB", UiButtonAction::Screen(Screen::Db)),
-            ],
-            &[
-                ("Mempool", UiButtonAction::Screen(Screen::Mempool)),
-                ("Wallet", UiButtonAction::Screen(Screen::Wallet)),
-                ("Logs", UiButtonAction::Screen(Screen::Logs)),
-            ],
-            &[
-                ("Stats", UiButtonAction::Screen(Screen::Stats)),
-                ("Setup", UiButtonAction::ToggleSetup),
-                ("Help", UiButtonAction::ToggleHelp),
-            ],
-        ];
-        for (row_idx, row_btns) in rows.iter().enumerate() {
-            let row_y = quick_inner.y.saturating_add(row_idx as u16);
-            if row_y >= quick_inner.y.saturating_add(quick_inner.height) {
-                break;
-            }
+    // Card 3: Live FluxNode / PON status + focused action controls.
+    let fn_block = panel_block_accent("FluxNode & PON", THEME.accent_alt);
+    let fn_inner = fn_block.inner(chunks[2]);
+    frame.render_widget(fn_block, chunks[2]);
+    if fn_inner.width > 4 && fn_inner.height > 0 {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if let Some(active) = crate::active_fluxnode() {
+            let rt = active.runtime_snapshot();
+            let running = active.is_pon_minter_running();
+            let minted = active.pon_blocks_minted();
+            lines.push(Line::from(vec![
+                Span::styled("Role     ", style_muted()),
+                Span::styled(
+                    "● ACTIVE FLUXNODE",
+                    Style::default()
+                        .fg(THEME.success)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("Minter   ", style_muted()),
+                Span::styled(
+                    if running { "RUNNING" } else { "STANDBY" },
+                    Style::default()
+                        .fg(if running { THEME.accent_alt } else { THEME.warning })
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" · {minted} minted"), style_muted()),
+            ]));
+            let slot_str = if rt.last_slot_checked > 0 {
+                format!("#{}", rt.last_slot_checked)
+            } else {
+                "—".to_string()
+            };
+            let rank_str = rt
+                .last_rank
+                .map(|r| format!("#{r}"))
+                .unwrap_or_else(|| "—".to_string());
+            lines.push(Line::from(vec![
+                Span::styled("Slot     ", style_muted()),
+                Span::raw(format!("{slot_str}  ")),
+                Span::styled("Rank ", style_muted()),
+                Span::styled(rank_str, Style::default().fg(THEME.accent).bg(THEME.panel)),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("Role     ", style_muted()),
+                Span::styled(
+                    "● FULL NODE",
+                    Style::default()
+                        .fg(THEME.accent)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("PON      ", style_muted()),
+                Span::styled("Validator (standby)", style_muted()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("Proto    ", style_muted()),
+                Span::styled("170021 · BIP152 · v2", style_muted()),
+            ]));
+        }
+
+        if fn_inner.height >= 6 {
+            lines.push(Line::raw(""));
+            let btn_row_y = fn_inner.y.saturating_add(lines.len() as u16);
+            let max_x = fn_inner.x.saturating_add(fn_inner.width);
             let mut spans = Vec::new();
-            let mut cursor = quick_inner.x;
-            for &(label, action) in *row_btns {
-                let is_active = match action {
-                    UiButtonAction::Screen(s) => state.screen == s,
-                    UiButtonAction::ToggleSetup => state.screen == Screen::Setup,
-                    UiButtonAction::ToggleHelp => state.screen == Screen::Help,
-                    _ => false,
-                };
-                push_pill_button(
-                    &mut spans,
-                    state,
-                    &mut cursor,
-                    row_y,
-                    max_x,
-                    label,
-                    action,
-                    if is_active {
-                        PillTone::Active
-                    } else {
-                        PillTone::Normal
-                    },
-                );
-            }
-            quick_lines.push(Line::from(spans));
+            let mut cursor = fn_inner.x;
+            push_pill_button(
+                &mut spans,
+                state,
+                &mut cursor,
+                btn_row_y,
+                max_x,
+                "FluxNode",
+                UiButtonAction::Screen(Screen::Fluxnode),
+                if state.screen == Screen::Fluxnode {
+                    PillTone::Active
+                } else {
+                    PillTone::Normal
+                },
+            );
+            push_pill_button(
+                &mut spans,
+                state,
+                &mut cursor,
+                btn_row_y,
+                max_x,
+                "Wallet",
+                UiButtonAction::Screen(Screen::Wallet),
+                if state.screen == Screen::Wallet {
+                    PillTone::Active
+                } else {
+                    PillTone::Normal
+                },
+            );
+            push_pill_button(
+                &mut spans,
+                state,
+                &mut cursor,
+                btn_row_y,
+                max_x,
+                "Setup",
+                UiButtonAction::ToggleSetup,
+                if state.screen == Screen::Setup {
+                    PillTone::Active
+                } else {
+                    PillTone::Normal
+                },
+            );
+            lines.push(Line::from(spans));
         }
-        if quick_inner.height > 4 {
-            quick_lines.push(Line::raw(""));
-            quick_lines.push(Line::styled(
-                "Click tabs/buttons · / for commands",
-                style_muted(),
-            ));
-        }
-        frame.render_widget(
-            Paragraph::new(quick_lines).style(style_panel()),
-            quick_inner,
-        );
+
+        frame.render_widget(Paragraph::new(lines).style(style_panel()), fn_inner);
     }
 }
 
@@ -5814,12 +6081,13 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         Line::raw("  Shift+Tab   Cycle views backwards"),
         Line::raw("  \u{2190}/\u{2192}       Cycle views"),
         Line::raw("  1 / m       Monitor view"),
-        Line::raw("  2 / p       Peers view"),
-        Line::raw("  3 / d       DB view"),
-        Line::raw("  4 / t       Mempool view"),
-        Line::raw("  5 / w       Wallet view"),
-        Line::raw("  6 / l       Logs view"),
-        Line::raw("  7           Stats view"),
+        Line::raw("  2 / v       FluxNode & PON Minter view"),
+        Line::raw("  3 / p       Peers view"),
+        Line::raw("  4 / d       DB view"),
+        Line::raw("  5 / t       Mempool view"),
+        Line::raw("  6 / w       Wallet view"),
+        Line::raw("  7 / l       Logs view"),
+        Line::raw("  8           Stats view"),
         Line::raw("  ? / h       Toggle help"),
         Line::raw("  s           Toggle setup wizard"),
         Line::raw("  a           Toggle advanced metrics"),
@@ -6087,8 +6355,8 @@ fn draw_stats(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(7),
-            Constraint::Length(7),
+            Constraint::Length(5),
+            Constraint::Length(8),
             Constraint::Min(0),
         ])
         .split(area);
@@ -6096,8 +6364,8 @@ fn draw_stats(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let snapshot = state.last_snapshot.as_ref();
     let format_supply = |value: Option<i64>| -> String {
         value
-            .map(|amount| crate::format_amount(amount as i128))
-            .unwrap_or_else(|| "-".to_string())
+            .map(|amount| format!("{} FLUX", crate::format_amount(amount as i128)))
+            .unwrap_or_else(|| "—".to_string())
     };
 
     let (total, transparent, shielded, sprout, sapling) = if let Some(snapshot) = snapshot {
@@ -6110,97 +6378,197 @@ fn draw_stats(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         )
     } else {
         (
-            "-".to_string(),
-            "-".to_string(),
-            "-".to_string(),
-            "-".to_string(),
-            "-".to_string(),
+            "—".to_string(),
+            "—".to_string(),
+            "—".to_string(),
+            "—".to_string(),
+            "—".to_string(),
         )
     };
 
     let supply_columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(34),
-            Constraint::Percentage(33),
-            Constraint::Percentage(33),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
         ])
         .split(layout[0]);
 
     let total_lines = vec![
-        Line::styled("Total supply", style_muted()),
-        Line::styled(total, style_title()),
+        Line::styled("Circulating Supply", style_muted()),
+        Line::styled(
+            total,
+            Style::default()
+                .fg(THEME.text)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
     ];
     let transparent_lines = vec![
-        Line::styled("Transparent", style_muted()),
-        Line::styled(transparent, Style::default().fg(THEME.accent)),
+        Line::styled("Transparent Pool", style_muted()),
+        Line::styled(
+            transparent,
+            Style::default()
+                .fg(THEME.accent)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
     ];
     let shielded_lines = vec![
-        Line::styled("Shielded", style_muted()),
-        Line::styled(shielded, Style::default().fg(THEME.accent_alt)),
+        Line::styled("Shielded Pool", style_muted()),
+        Line::styled(
+            shielded,
+            Style::default()
+                .fg(THEME.accent_alt)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
     ];
 
     frame.render_widget(
         Paragraph::new(total_lines)
-            .block(panel_block("Network Supply"))
+            .block(panel_block_accent("Total Supply", THEME.flux_blue))
             .style(style_panel()),
         supply_columns[0],
     );
     frame.render_widget(
         Paragraph::new(transparent_lines)
-            .block(panel_block("Transparent Pool"))
-            .style(style_panel()),
-        supply_columns[1],
-    );
-    frame.render_widget(
-        Paragraph::new(shielded_lines)
-            .block(panel_block("Shielded Pool"))
+            .block(panel_block_accent("Transparent", THEME.accent))
             .style(style_panel()),
         supply_columns[2],
     );
+    frame.render_widget(
+        Paragraph::new(shielded_lines)
+            .block(panel_block_accent("Shielded", THEME.accent_alt))
+            .style(style_panel()),
+        supply_columns[4],
+    );
 
-    let shielded_lines = vec![
-        Line::from(vec![
-            Span::styled("Sprout:", style_muted()),
-            Span::raw(format!(" {sprout}")),
-        ]),
-        Line::from(vec![
-            Span::styled("Sapling:", style_muted()),
-            Span::raw(format!(" {sapling}")),
-        ]),
-    ];
-    let shielded_panel = Paragraph::new(shielded_lines)
-        .block(panel_block("Shielded Pools"))
-        .style(style_panel());
-    frame.render_widget(shielded_panel, layout[1]);
+    let pool_block = panel_block_accent("Pool Distribution", THEME.accent_alt);
+    let pool_inner = pool_block.inner(layout[1]);
+    frame.render_widget(pool_block, layout[1]);
+    if pool_inner.width > 4 && pool_inner.height > 0 {
+        let mut plines = Vec::new();
+        let total_zat = snapshot
+            .and_then(|s| s.supply_total_zat)
+            .unwrap_or(0)
+            .max(0) as f64;
+        let t_zat = snapshot
+            .and_then(|s| s.supply_transparent_zat)
+            .unwrap_or(0)
+            .max(0) as f64;
+        let sp_zat = snapshot
+            .and_then(|s| s.supply_sprout_zat)
+            .unwrap_or(0)
+            .max(0) as f64;
+        let sa_zat = snapshot
+            .and_then(|s| s.supply_sapling_zat)
+            .unwrap_or(0)
+            .max(0) as f64;
+        let t_pct = if total_zat > 0.0 {
+            (t_zat / total_zat) * 100.0
+        } else {
+            0.0
+        };
+        let sh_pct = if total_zat > 0.0 {
+            ((sp_zat + sa_zat) / total_zat) * 100.0
+        } else {
+            0.0
+        };
+
+        let bar_w = pool_inner.width.saturating_sub(2) as usize;
+        if total_zat > 0.0 && bar_w >= 10 {
+            let t_w = ((t_zat / total_zat) * bar_w as f64).round() as usize;
+            let sp_w = ((sp_zat / total_zat) * bar_w as f64).round() as usize;
+            let sa_w = bar_w.saturating_sub(t_w.saturating_add(sp_w));
+            let mut bar_spans = Vec::new();
+            if t_w > 0 {
+                bar_spans.push(Span::styled(
+                    "━".repeat(t_w.min(bar_w)),
+                    Style::default().fg(THEME.accent).bg(THEME.panel),
+                ));
+            }
+            if sp_w > 0 {
+                bar_spans.push(Span::styled(
+                    "━".repeat(sp_w.min(bar_w.saturating_sub(t_w))),
+                    Style::default().fg(THEME.warning).bg(THEME.panel),
+                ));
+            }
+            if sa_w > 0 {
+                bar_spans.push(Span::styled(
+                    "━".repeat(sa_w),
+                    Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+                ));
+            }
+            plines.push(Line::from(bar_spans));
+        } else {
+            plines.push(Line::from(render_meter_spans(0.0, bar_w, THEME.border)));
+        }
+        plines.push(Line::raw(""));
+        plines.push(Line::from(vec![
+            Span::styled("● Transparent  ", Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::raw(format!("{t_pct:.2}%   ")),
+            Span::styled("● Shielded  ", Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::raw(format!("{sh_pct:.2}%")),
+        ]));
+        plines.push(Line::from(vec![
+            Span::styled("Sprout   ", style_muted()),
+            Span::raw(format!("{sprout}   ")),
+            Span::styled("Sapling   ", style_muted()),
+            Span::raw(sapling),
+        ]));
+        frame.render_widget(Paragraph::new(plines).style(style_panel()), pool_inner);
+    }
 
     let mut chain_lines = Vec::new();
     if let Some(snapshot) = snapshot {
         chain_lines.push(Line::from(vec![
-            Span::styled("Tip:", style_muted()),
-            Span::raw(format!(
-                " h{} b{}",
-                snapshot.best_header_height, snapshot.best_block_height
-            )),
+            Span::styled("Chain Tip      ", style_muted()),
+            Span::styled(
+                fmt_int(snapshot.best_block_height as i64),
+                Style::default()
+                    .fg(THEME.text)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" blocks / ", style_muted()),
+            Span::styled(
+                fmt_int(snapshot.best_header_height as i64),
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
+            Span::styled(" headers", style_muted()),
         ]));
         chain_lines.push(Line::from(vec![
-            Span::styled("Gap:", style_muted()),
-            Span::raw(format!(" {}", snapshot.header_gap)),
+            Span::styled("Header Gap     ", style_muted()),
+            Span::raw(format!("{} block(s)", fmt_int(snapshot.header_gap.max(0)))),
+            Span::styled("   Sync: ", style_muted()),
+            Span::styled(snapshot.sync_state.clone(), Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
         ]));
         chain_lines.push(Line::from(vec![
-            Span::styled("Sync:", style_muted()),
-            Span::raw(format!(" {}", snapshot.sync_state)),
+            Span::styled("Uptime         ", style_muted()),
+            Span::raw(format_hms(snapshot.uptime_secs)),
+            Span::styled("   Backend: ", style_muted()),
+            Span::raw(snapshot.backend.clone()),
         ]));
+        if let Some(hash) = snapshot.best_block_hash.as_deref() {
+            chain_lines.push(Line::from(vec![
+                Span::styled("Tip Hash       ", style_muted()),
+                Span::styled(shorten(hash, 48), Style::default().fg(THEME.muted).bg(THEME.panel)),
+            ]));
+        }
         chain_lines.push(Line::from(vec![
-            Span::styled("Uptime:", style_muted()),
-            Span::raw(format!(" {}s", snapshot.uptime_secs)),
+            Span::styled("Consensus      ", style_muted()),
+            Span::raw("PON + Equihash · FluxNode Deterministic Tiers · Embedded Groth16 VKs"),
         ]));
     } else {
-        chain_lines.push(Line::raw("Waiting for stats..."));
+        chain_lines.push(Line::styled("Waiting for chain stats...", style_muted()));
     }
 
     let chain_panel = Paragraph::new(chain_lines)
-        .block(panel_block("Chain State"))
+        .block(panel_block("Chain & Consensus"))
         .style(style_panel());
     frame.render_widget(chain_panel, layout[2]);
 }
@@ -6244,18 +6612,191 @@ fn resample_window_max(
     out
 }
 
-fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
+fn gradient_bar_color(low: (u8, u8, u8), high: (u8, u8, u8), ratio: f64) -> Color {
+    let t = ratio.clamp(0.0, 1.0);
+    let r = (low.0 as f64 + (high.0 as f64 - low.0 as f64) * t).round() as u8;
+    let g = (low.1 as f64 + (high.1 as f64 - low.1 as f64) * t).round() as u8;
+    let b = (low.2 as f64 + (high.2 as f64 - low.2 as f64) * t).round() as u8;
+    Color::Rgb(r, g, b)
+}
+
+fn draw_monitor(
+    frame: &mut ratatui::Frame<'_>,
+    state: &TuiState,
+    peer_registry: &PeerRegistry,
+    net_totals: &NetTotals,
+    area: Rect,
+) {
+    let show_activity = area.height >= 24;
+    let root_chunks = if show_activity {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(5),
+                Constraint::Min(12),
+                Constraint::Length(6),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(5), Constraint::Min(10)])
+            .split(area)
+    };
+
+    // 1. Top 4-Card KPI Hero Strip.
+    let kpi_cols = Layout::default()
+        .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(50),
+            Constraint::Fill(1),
             Constraint::Length(1),
-            Constraint::Percentage(50),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
         ])
-        .split(area);
+        .split(root_chunks[0]);
+
+    let (peer_count, peer_out, peer_in, rx_bytes, tx_bytes) = if state.is_remote {
+        let out = state.remote_peers.iter().filter(|p| !p.inbound).count();
+        let inb = state.remote_peers.iter().filter(|p| p.inbound).count();
+        let totals = state.remote_net_totals.as_ref();
+        (
+            state.remote_peers.len(),
+            out,
+            inb,
+            totals.map(|t| t.bytes_recv).unwrap_or(0),
+            totals.map(|t| t.bytes_sent).unwrap_or(0),
+        )
+    } else {
+        let snap_peers = peer_registry.snapshot();
+        let out = snap_peers.iter().filter(|p| !p.inbound).count();
+        let inb = snap_peers.iter().filter(|p| p.inbound).count();
+        let totals = net_totals.snapshot();
+        (
+            snap_peers.len(),
+            out,
+            inb,
+            totals.bytes_recv,
+            totals.bytes_sent,
+        )
+    };
+
+    let (tip_main, tip_sub, speed_main, speed_sub, mem_main, mem_sub) =
+        if let Some(snap) = state.last_snapshot.as_ref() {
+            let pct = if snap.best_header_height > 0 {
+                ((snap.best_block_height.max(0) as f64 / snap.best_header_height as f64) * 100.0)
+                    .clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let tip_main = fmt_int(snap.best_block_height as i64);
+            let tip_sub = if snap.header_gap <= 1 && snap.best_header_height > 0 {
+                format!("Synced · Hdr {}", fmt_int(snap.best_header_height as i64))
+            } else {
+                format!(
+                    "Hdr {} · {pct:.1}%",
+                    fmt_int(snap.best_header_height as i64)
+                )
+            };
+            let bps = state.blocks_per_sec.unwrap_or(0.0);
+            let hps = state.headers_per_sec.unwrap_or(0.0);
+            let speed_main = if bps >= 100.0 {
+                format!("{} b/s", fmt_int(bps.round() as i64))
+            } else {
+                format!("{bps:.1} b/s")
+            };
+            let eta = estimate_sync_eta(snap.header_gap, state.blocks_per_sec);
+            let speed_sub = format!("Hdr {hps:.0}/s · {eta}");
+
+            let rss = snap
+                .process_rss_bytes
+                .map(|b| format!("{:.0} MiB", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "—".to_string());
+            let utxo_tot = snap.utxo_cache_hits.saturating_add(snap.utxo_cache_misses);
+            let cache_pct = if utxo_tot > 0 {
+                format!("{:.0}%", (snap.utxo_cache_hits as f64 / utxo_tot as f64) * 100.0)
+            } else {
+                "—".to_string()
+            };
+            let buf = snap
+                .db_write_buffer_bytes
+                .map(fmt_bytes_short)
+                .unwrap_or_else(|| "0 B".to_string());
+            let mem_sub = format!("Hit {cache_pct} · Buf {buf}");
+            (tip_main, tip_sub, speed_main, speed_sub, rss, mem_sub)
+        } else {
+            (
+                "—".to_string(),
+                "Starting engine...".to_string(),
+                "0.0 b/s".to_string(),
+                "Waiting for peers".to_string(),
+                "—".to_string(),
+                "Initializing DB".to_string(),
+            )
+        };
+
+    let render_kpi = |f: &mut ratatui::Frame<'_>,
+                      card_area: Rect,
+                      title: &str,
+                      accent: Color,
+                      primary: String,
+                      sub: String| {
+        let lines = vec![
+            Line::styled(
+                primary,
+                Style::default()
+                    .fg(THEME.text)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                shorten(&sub, card_area.width.saturating_sub(4).max(8) as usize),
+                style_muted(),
+            ),
+        ];
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(panel_block_accent(title, accent))
+                .style(style_panel()),
+            card_area,
+        );
+    };
+
+    render_kpi(frame, kpi_cols[0], "Chain Tip", THEME.flux_blue, tip_main, tip_sub);
+    render_kpi(frame, kpi_cols[2], "Velocity", THEME.accent, speed_main, speed_sub);
+    render_kpi(
+        frame,
+        kpi_cols[4],
+        "Network",
+        THEME.accent_alt,
+        format!("{peer_count} peers"),
+        format!(
+            "{peer_out}o/{peer_in}i · ↓{} ↑{}",
+            fmt_bytes_short(rx_bytes),
+            fmt_bytes_short(tx_bytes)
+        ),
+    );
+    render_kpi(
+        frame,
+        kpi_cols[6],
+        "Memory",
+        Color::Rgb(167, 139, 250),
+        mem_main,
+        mem_sub,
+    );
+
+    // 2. Adaptive Dual Throughput Charts (no dead empty left void during startup!).
+    let chart_sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(root_chunks[1]);
 
     let format_rate = |value: f64| {
         if value >= 1000.0 {
+            fmt_int(value.round() as i64)
+        } else if value >= 100.0 {
             format!("{value:.0}")
         } else {
             format!("{value:.1}")
@@ -6294,21 +6835,23 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     };
 
     let draw_sparkline_panel = |f: &mut ratatui::Frame<'_>,
-                                area: Rect,
+                                chart_box: Rect,
                                 title: &str,
                                 hist: &RateHistory,
                                 current: Option<f64>,
-                                color: Color,
+                                accent: Color,
+                                low_rgb: (u8, u8, u8),
+                                high_rgb: (u8, u8, u8),
                                 show_interval: bool| {
         let points = hist.as_vec();
         if points.is_empty() {
             let widget = Paragraph::new(vec![Line::styled(
-                "Waiting for throughput...",
+                "Collecting live telemetry samples...",
                 style_muted(),
             )])
-            .block(panel_block(title))
+            .block(panel_block_accent(title, accent))
             .style(style_panel());
-            f.render_widget(widget, area);
+            f.render_widget(widget, chart_box);
             return;
         }
 
@@ -6327,35 +6870,37 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
 
         let now_interval = show_interval.then(|| format_interval(now));
 
-        let title_line = if area.width >= 90 {
+        let title_line = if chart_box.width >= 76 {
             if let Some(interval) = now_interval.as_ref() {
                 format!(
-                    "{title} │ now {now:.2}/s ({interval}/b) │ avg {avg:.2}/s │ peak {peak:.2}/s"
+                    "{title} · now {}/s ({interval}/b) · avg {}/s · peak {}/s",
+                    format_rate(now),
+                    format_rate(avg),
+                    format_rate(peak),
                 )
             } else {
-                format!("{title} │ now {now:.1}/s │ avg {avg:.1}/s │ peak {peak:.1}/s")
-            }
-        } else if area.width >= 60 {
-            if let Some(interval) = now_interval.as_ref() {
-                format!("{title} │ {now:.2}/s ({interval}/b)")
-            } else {
-                format!("{title} │ {now:.1}/s")
+                format!(
+                    "{title} · now {}/s · avg {}/s · peak {}/s",
+                    format_rate(now),
+                    format_rate(avg),
+                    format_rate(peak),
+                )
             }
         } else {
-            format!("{title} │ {now:.1}/s")
+            format!("{title} · {}/s (peak {}/s)", format_rate(now), format_rate(peak))
         };
 
-        let block = panel_block(title_line);
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+        let block = panel_block_accent(title_line, accent);
+        let inner = block.inner(chart_box);
+        f.render_widget(block, chart_box);
 
         if inner.width == 0 || inner.height == 0 {
             return;
         }
 
-        let show_y_axis = inner.width >= 34 && inner.height >= 3;
-        let show_x_axis = inner.width >= 34 && inner.height >= 4;
-        let axis_width = if show_y_axis { 10u16 } else { 0u16 };
+        let show_y_axis = inner.width >= 32 && inner.height >= 3;
+        let show_x_axis = inner.width >= 32 && inner.height >= 4;
+        let axis_width = if show_y_axis { 9u16 } else { 0u16 };
 
         let (chart_outer, x_axis_area) = if show_x_axis {
             let chunks = Layout::default()
@@ -6383,20 +6928,23 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
 
         let width = chart_area.width as usize;
 
+        let first_t = points.first().map(|(t, _)| *t).unwrap_or(0.0);
         let now_t = points
             .last()
             .map(|(t, _)| *t)
             .unwrap_or_else(|| values.last().copied().unwrap_or(0.0));
-        let window_secs = 6.0 * 60.0;
+        // Adaptive time window: fills the chart smoothly from second 1 up to 6 minutes!
+        let observed = (now_t - first_t).max(0.0);
+        let window_secs = observed.clamp(12.0, 360.0);
         let window_start_t = now_t - window_secs;
 
         let visible_values = resample_window_max(&points, window_start_t, window_secs, width);
 
         let mut sorted = visible_values.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p90_idx = sorted.len().saturating_sub(1) * 90 / 100;
-        let p90 = sorted.get(p90_idx).copied().unwrap_or(0.0);
-        let display_max = p90.max(avg).max(now).max(1.0);
+        let p95_idx = sorted.len().saturating_sub(1) * 95 / 100;
+        let p95 = sorted.get(p95_idx).copied().unwrap_or(0.0);
+        let display_max = p95.max(avg).max(now).max(1.0);
         let display_max_u64 = display_max.ceil() as u64;
 
         let mut bars = Vec::with_capacity(width);
@@ -6405,18 +6953,23 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             if *value > 0.0 && bar_value == 0 {
                 bar_value = 1;
             }
-
-            let style = if i + 1 == width {
-                Style::default().fg(color).add_modifier(Modifier::BOLD)
+            let ratio = (*value / display_max).clamp(0.0, 1.0);
+            let bar_fg = if bar_value == 0 {
+                THEME.border
             } else {
-                Style::default().fg(color)
+                gradient_bar_color(low_rgb, high_rgb, ratio)
+            };
+            let style = if i + 1 == width && bar_value > 0 {
+                Style::default().fg(bar_fg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(bar_fg)
             };
 
             bars.push(SparklineBar::from(bar_value).style(style));
         }
 
         let sparkline = Sparkline::default()
-            .style(Style::default().fg(color).bg(THEME.panel))
+            .style(Style::default().fg(accent).bg(THEME.panel))
             .max(display_max_u64)
             .data(bars)
             .bar_set(symbols::bar::NINE_LEVELS);
@@ -6453,7 +7006,7 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                         style_muted(),
                     ),
                     Span::raw(" "),
-                    Span::styled(marker, style_muted()),
+                    Span::styled(marker, Style::default().fg(THEME.border).bg(THEME.panel)),
                 ]));
             }
 
@@ -6467,8 +7020,8 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             let chart_width = total_width.saturating_sub(axis_offset);
 
             if chart_width >= 10 {
-                let left = "6m ago";
-                let mid = "3m ago";
+                let left = format!("-{}", format_rel(window_secs));
+                let mid = format!("-{}", format_rel(window_secs / 2.0));
                 let right = "now";
 
                 let mut buf = vec![' '; total_width];
@@ -6479,12 +7032,12 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                     if axis_offset <= total_width {
                         buf[axis_offset - 1] = corner;
                     }
-                    for idx in axis_offset..total_width {
-                        buf[idx] = horiz;
+                    for item in buf.iter_mut().take(total_width).skip(axis_offset) {
+                        *item = horiz;
                     }
                 } else {
-                    for idx in 0..total_width {
-                        buf[idx] = horiz;
+                    for item in buf.iter_mut().take(total_width) {
+                        *item = horiz;
                     }
                 }
 
@@ -6498,7 +7051,7 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
 
                 let left_pos = axis_offset.saturating_add(1);
                 if left_pos < total_width {
-                    write(&mut buf, left_pos, left);
+                    write(&mut buf, left_pos, &left);
                 }
 
                 let right_pos = total_width.saturating_sub(right.chars().count());
@@ -6522,7 +7075,7 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                         && mid_pos >= axis_offset
                         && mid_pos < total_width
                     {
-                        write(&mut buf, mid_pos, mid);
+                        write(&mut buf, mid_pos, &mid);
                     }
                 }
 
@@ -6536,21 +7089,375 @@ fn draw_monitor(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
 
     draw_sparkline_panel(
         frame,
-        sections[0],
+        chart_sections[0],
         "Block Throughput",
         &state.bps_history,
         state.blocks_per_sec,
         THEME.accent,
+        (43, 97, 209),
+        (125, 211, 252),
         true,
     );
     draw_sparkline_panel(
         frame,
-        sections[2],
+        chart_sections[1],
         "Header Throughput",
         &state.hps_history,
         state.headers_per_sec,
         THEME.accent_alt,
+        (16, 128, 110),
+        (110, 231, 183),
         false,
+    );
+
+    // 3. Live Activity Feed (latest 4 daemon events).
+    if show_activity {
+        let feed_block = panel_block_accent("Live Activity", THEME.flux_blue);
+        let feed_inner = feed_block.inner(root_chunks[2]);
+        frame.render_widget(feed_block, root_chunks[2]);
+        if feed_inner.width > 12 && feed_inner.height > 0 {
+            let max_rows = feed_inner.height as usize;
+            let msg_budget = feed_inner.width.saturating_sub(22).max(16) as usize;
+            let mut feed_lines: Vec<Line<'static>> = Vec::with_capacity(max_rows);
+            let recent: Vec<&logging::CapturedLog> = state
+                .logs
+                .iter()
+                .rev()
+                .filter(|entry| (entry.level as u8) <= (logging::Level::Info as u8))
+                .take(max_rows)
+                .collect();
+            if recent.is_empty() {
+                feed_lines.push(Line::styled(
+                    "Listening for network & consensus events...",
+                    style_muted(),
+                ));
+            } else {
+                for entry in recent.into_iter().rev() {
+                    let ts = format_log_ts(entry.ts_ms);
+                    let short_ts = ts.get(0..8).unwrap_or(&ts).to_string();
+                    let lvl = format!("{:<5}", entry.level.as_str().to_ascii_uppercase());
+                    let msg = shorten(&sanitize_log_message(&entry.msg), msg_budget);
+                    feed_lines.push(Line::from(vec![
+                        Span::styled(short_ts, style_muted()),
+                        Span::raw("  "),
+                        Span::styled(lvl, log_level_style(entry.level)),
+                        Span::raw("  "),
+                        Span::styled(msg, Style::default().fg(THEME.text).bg(THEME.panel)),
+                    ]));
+                }
+            }
+            frame.render_widget(Paragraph::new(feed_lines).style(style_panel()), feed_inner);
+        }
+    }
+}
+
+fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Min(6),
+        ])
+        .split(area);
+
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .split(sections[0]);
+
+    let active = crate::active_fluxnode();
+
+    // Card 1: Node Role & Mode.
+    let (role_badge, role_color, role_sub1, role_sub2) = if let Some(id) = active {
+        (
+            "● ACTIVE FLUXNODE",
+            THEME.success,
+            if id.arcane {
+                "OS Mode: ArcaneOS (headless bench)"
+            } else {
+                "OS Mode: Standard (fluxbenchd)"
+            },
+            "Auto-confirm & FluxOS RPC ready",
+        )
+    } else {
+        (
+            "● FULL NODE (STANDBY)",
+            THEME.accent,
+            "Consensus validator · RPC compatible",
+            "Add fluxnode=1 to flux.conf to activate",
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(
+                role_badge,
+                Style::default()
+                    .fg(role_color)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(role_sub1, style_muted()),
+            Line::styled(role_sub2, style_muted()),
+        ])
+        .block(panel_block_accent("Node Role", THEME.flux_blue))
+        .style(style_panel()),
+        top_cols[0],
+    );
+
+    // Card 2: PON Block Minter.
+    let (minter_badge, minter_color, minter_sub1, minter_sub2) = if let Some(id) = active {
+        let rt = id.runtime_snapshot();
+        let running = id.is_pon_minter_running();
+        let minted = id.pon_blocks_minted();
+        let slot = if rt.last_slot_checked > 0 {
+            format!("Slot #{}", fmt_int(rt.last_slot_checked as i64))
+        } else {
+            "Slot: awaiting PON tip".to_string()
+        };
+        let rank = rt
+            .last_rank
+            .map(|r| format!("Rank #{r} · {minted} minted"))
+            .unwrap_or_else(|| format!("Minted: {minted} block(s)"));
+        (
+            if running {
+                "● MINTER RUNNING"
+            } else if id.pon_minter_enabled {
+                "◐ MINTER WAITING"
+            } else {
+                "○ MINTER DISABLED"
+            },
+            if running { THEME.accent_alt } else { THEME.warning },
+            slot,
+            rank,
+        )
+    } else {
+        (
+            "○ MINTER STANDBY",
+            THEME.muted,
+            "30s PON deterministic slot engine".to_string(),
+            "Rank-coordinated CPFP block assembly".to_string(),
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(
+                minter_badge,
+                Style::default()
+                    .fg(minter_color)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(minter_sub1, Style::default().fg(THEME.text).bg(THEME.panel)),
+            Line::styled(minter_sub2, style_muted()),
+        ])
+        .block(panel_block_accent("PON Block Producer", THEME.accent_alt))
+        .style(style_panel()),
+        top_cols[2],
+    );
+
+    // Card 3: Operator Collateral & Verification.
+    let (col_main, col_sub1, col_sub2) = if let Some(id) = active {
+        let hash = stats::hash256_to_hex(&id.collateral.hash);
+        (
+            format!("{}:{}", shorten(&hash, 18), id.collateral.index),
+            format!("Pubkey: {} bytes", id.public_key_bytes.len()),
+            "Low-S DER ECDSA + P2SH delegate ready".to_string(),
+        )
+    } else {
+        let pon_blocks = state
+            .last_snapshot
+            .as_ref()
+            .map(|s| fmt_int(s.pon_sig_blocks as i64))
+            .unwrap_or_else(|| "0".to_string());
+        let fn_txs = state
+            .last_snapshot
+            .as_ref()
+            .map(|s| fmt_int(s.fluxnode_tx_count as i64))
+            .unwrap_or_else(|| "0".to_string());
+        (
+            format!("{pon_blocks} PON blocks verified"),
+            format!("{fn_txs} FluxNode txs processed"),
+            "Deterministic tier list & payouts active".to_string(),
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(
+                col_main,
+                Style::default()
+                    .fg(THEME.text)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(col_sub1, style_muted()),
+            Line::styled(col_sub2, style_muted()),
+        ])
+        .block(panel_block_accent("Collateral & Verification", THEME.accent))
+        .style(style_panel()),
+        top_cols[4],
+    );
+
+    // Middle Card: Live Runtime / Activation Guide.
+    let mut mid_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(id) = active {
+        let rt = id.runtime_snapshot();
+        let hash = stats::hash256_to_hex(&id.collateral.hash);
+        let confirm_tx = rt
+            .last_confirm_txid
+            .as_ref()
+            .map(stats::hash256_to_hex)
+            .unwrap_or_else(|| "none yet".to_string());
+        let tried_h = if rt.last_tried_confirm_height >= 0 {
+            fmt_int(rt.last_tried_confirm_height as i64)
+        } else {
+            "—".to_string()
+        };
+        mid_lines.push(Line::from(vec![
+            Span::styled("Collateral Outpoint   ", style_muted()),
+            Span::styled(
+                format!("{hash}:{}", id.collateral.index),
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
+        ]));
+        mid_lines.push(Line::from(vec![
+            Span::styled("Last Confirm Height   ", style_muted()),
+            Span::raw(tried_h),
+            Span::styled("   Last Confirm Tx: ", style_muted()),
+            Span::raw(shorten(&confirm_tx, 32)),
+        ]));
+        mid_lines.push(Line::from(vec![
+            Span::styled("PON Blocks Minted     ", style_muted()),
+            Span::styled(
+                fmt_int(id.pon_blocks_minted() as i64),
+                Style::default()
+                    .fg(THEME.accent_alt)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   Last Slot: ", style_muted()),
+            Span::raw(if rt.last_slot_checked > 0 {
+                format!("#{}", fmt_int(rt.last_slot_checked as i64))
+            } else {
+                "—".to_string()
+            }),
+            Span::styled("   Rank: ", style_muted()),
+            Span::raw(
+                rt.last_rank
+                    .map(|r| format!("#{r}"))
+                    .unwrap_or_else(|| "—".to_string()),
+            ),
+        ]));
+        if let Some(err) = rt.last_error.as_deref() {
+            mid_lines.push(Line::raw(""));
+            mid_lines.push(Line::from(vec![
+                Span::styled("Last Notice           ", style_warn()),
+                Span::raw(shorten(err, area.width.saturating_sub(26).max(24) as usize)),
+            ]));
+        } else {
+            mid_lines.push(Line::raw(""));
+            mid_lines.push(Line::from(vec![
+                Span::styled("Health                ", style_muted()),
+                Span::styled(
+                    "● Healthy — automatic INITIAL_CONFIRM / UPDATE_CONFIRM & PON minting armed",
+                    Style::default().fg(THEME.success).bg(THEME.panel),
+                ),
+            ]));
+        }
+    } else {
+        mid_lines.push(Line::styled(
+            "Drop-In C++ fluxd v9.1.0 FluxNode Activation (add to flux.conf and restart):",
+            Style::default()
+                .fg(THEME.text)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ));
+        mid_lines.push(Line::raw(""));
+        mid_lines.push(Line::from(vec![
+            Span::styled("  fluxnode=1", Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled("                     # Enable active FluxNode + fluxbenchd auto-confirm", style_muted()),
+        ]));
+        mid_lines.push(Line::from(vec![
+            Span::styled("  fluxnodeprivkey=<WIF>", Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled("          # Operator private key (zeroized in RAM on drop)", style_muted()),
+        ]));
+        mid_lines.push(Line::from(vec![
+            Span::styled("  fluxnodeoutpoint=<TXID>", Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled("        # Collateral funding txid + fluxnodeindex=<N>", style_muted()),
+        ]));
+        mid_lines.push(Line::from(vec![
+            Span::styled("  ponminter=1", Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::styled("                    # Enable 30s Proof-of-Node block production", style_muted()),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(mid_lines)
+            .block(panel_block("Active FluxNode Telemetry"))
+            .style(style_panel()),
+        sections[1],
+    );
+
+    // Bottom Card: Engine & Protocol Interoperability Matrix.
+    let mut cap_lines = vec![
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
+            Span::styled("P2P Protocol 170021   ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "BIP 152 Compact Blocks · sendheaders · BIP 155 addrv2 · multi-peer relay",
+                style_muted(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
+            Span::styled("Shielded Prover/VK    ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "4.8 KB embedded Groth16 verifying keys (0 MB startup download, instant boot)",
+                style_muted(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
+            Span::styled("FluxOS Compatibility  ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "v9.1.0 RPC parity · getfluxnodestatus · listfluxnodedelegates · ZMQ · C++ flags",
+                style_muted(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
+            Span::styled("Fast Sync & Storage   ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "Fjall 3.1 LSM + streaming FLUXSNAP snapshots + pruned --lite mode",
+                style_muted(),
+            ),
+        ]),
+    ];
+    if let Some(snap) = state.last_snapshot.as_ref() {
+        cap_lines.push(Line::from(vec![
+            Span::styled("● ", Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled("Live Consensus Stats  ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                format!(
+                    "PON sigs {} · FluxNode sigs {} · Payout blocks {}",
+                    fmt_int(snap.pon_sig_blocks as i64),
+                    fmt_int(snap.fluxnode_sig_checks as i64),
+                    fmt_int(snap.payout_blocks as i64),
+                ),
+                style_muted(),
+            ),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(cap_lines)
+            .block(panel_block_accent("Interoperability & Readiness", THEME.flux_blue))
+            .style(style_panel()),
+        sections[2],
     );
 }
 
@@ -6563,7 +7470,7 @@ fn draw_peers(
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(10)])
+        .constraints([Constraint::Length(4), Constraint::Min(10)])
         .split(area);
 
     #[derive(Clone, Debug)]
@@ -6584,7 +7491,7 @@ fn draw_peers(
         _ => 3,
     };
 
-    let (_bytes_recv, _bytes_sent, _connections, mut peers) = if state.is_remote {
+    let (bytes_recv, bytes_sent, _connections, mut peers) = if state.is_remote {
         let totals = state.remote_net_totals.as_ref();
         let peers = state
             .remote_peers
@@ -6635,9 +7542,55 @@ fn draw_peers(
             .then_with(|| a.addr.cmp(&b.addr))
     });
 
-    let block = panel_block("Peer list");
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let total_peers = peers.len();
+    let outbound = peers.iter().filter(|p| !p.inbound).count();
+    let inbound = total_peers.saturating_sub(outbound);
+    let block_n = peers.iter().filter(|p| p.kind == "block").count();
+    let header_n = peers.iter().filter(|p| p.kind == "header").count();
+    let relay_n = peers.iter().filter(|p| p.kind == "relay").count();
+    let rx_str = bytes_recv
+        .map(fmt_bytes_short)
+        .unwrap_or_else(|| "—".to_string());
+    let tx_str = bytes_sent
+        .map(fmt_bytes_short)
+        .unwrap_or_else(|| "—".to_string());
+
+    let summary_lines = vec![
+        Line::from(vec![
+            Span::styled("Connected  ", style_muted()),
+            Span::styled(
+                format!("{total_peers}"),
+                Style::default()
+                    .fg(THEME.text)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" ({outbound} out · {inbound} in)   "), style_muted()),
+            Span::styled("● block ", Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::raw(format!("{block_n}  ")),
+            Span::styled("● header ", Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::raw(format!("{header_n}  ")),
+            Span::styled("● relay ", Style::default().fg(Color::Rgb(167, 139, 250)).bg(THEME.panel)),
+            Span::raw(format!("{relay_n}")),
+        ]),
+        Line::from(vec![
+            Span::styled("Traffic    ", style_muted()),
+            Span::styled(format!("↓ {rx_str}"), Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::raw("   "),
+            Span::styled(format!("↑ {tx_str}"), Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled("   ·   Protocol 170021 (BIP 152 + addrv2 + sendheaders)", style_muted()),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(summary_lines)
+            .block(panel_block_accent("Network Summary", THEME.accent_alt))
+            .style(style_panel()),
+        chunks[0],
+    );
+
+    let block = panel_block(format!("Connected Peers ({total_peers})"));
+    let inner = block.inner(chunks[1]);
+    frame.render_widget(block, chunks[1]);
 
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -6659,7 +7612,7 @@ fn draw_peers(
     if peers.is_empty() {
         let mut lines = vec![
             Line::raw(""),
-            Line::from(vec![Span::styled("No peers to display.", style_muted())]),
+            Line::from(vec![Span::styled("Discovering Flux P2P peers...", style_muted())]),
         ];
         if state.is_remote {
             lines.push(Line::raw("Remote attach mode may be waiting on /peers."));
@@ -6670,36 +7623,82 @@ fn draw_peers(
     }
 
     let header_row = Row::new(vec![
-        Cell::from("kind"),
-        Cell::from("dir"),
-        Cell::from("addr"),
-        Cell::from("height"),
-        Cell::from("ver"),
-        Cell::from("ua"),
+        Cell::from("ROLE"),
+        Cell::from("DIR"),
+        Cell::from("ENDPOINT"),
+        Cell::from("HEIGHT"),
+        Cell::from("PROTO"),
+        Cell::from("CLIENT"),
     ])
-    .style(style_title())
+    .style(
+        Style::default()
+            .fg(THEME.muted)
+            .bg(THEME.panel)
+            .add_modifier(Modifier::BOLD),
+    )
     .bottom_margin(1);
 
-    let table_rows = peers.into_iter().skip(scroll).take(max_rows).map(|peer| {
-        let dir = if peer.inbound { "in" } else { "out" };
-        let ua = shorten(&peer.user_agent, 32);
-        Row::new(vec![
-            Cell::from(peer.kind),
-            Cell::from(dir),
-            Cell::from(peer.addr),
-            Cell::from(peer.start_height.to_string()),
-            Cell::from(peer.version.to_string()),
-            Cell::from(ua),
-        ])
-    });
+    let table_rows = peers
+        .into_iter()
+        .skip(scroll)
+        .take(max_rows)
+        .enumerate()
+        .map(|(row_idx, peer)| {
+            let row_bg = if row_idx % 2 == 1 {
+                Color::Rgb(18, 25, 40)
+            } else {
+                THEME.panel
+            };
+            let role_color = match peer.kind.as_str() {
+                "block" => THEME.accent,
+                "header" => THEME.accent_alt,
+                "relay" => Color::Rgb(167, 139, 250),
+                _ => THEME.muted,
+            };
+            let (dir, dir_color) = if peer.inbound {
+                ("in", THEME.accent_alt)
+            } else {
+                ("out", THEME.muted)
+            };
+            let height_str = if peer.start_height >= 0 {
+                fmt_int(peer.start_height as i64)
+            } else {
+                "—".to_string()
+            };
+            let ver_str = if peer.version > 0 {
+                peer.version.to_string()
+            } else {
+                "—".to_string()
+            };
+            let ua_cell = if peer.user_agent.trim().is_empty() {
+                Cell::from(Span::styled("handshaking…", Style::default().fg(THEME.muted).bg(row_bg)))
+            } else {
+                Cell::from(shorten(&peer.user_agent, 34))
+            };
+            Row::new(vec![
+                Cell::from(Span::styled(
+                    peer.kind,
+                    Style::default()
+                        .fg(role_color)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Cell::from(Span::styled(dir, Style::default().fg(dir_color).bg(row_bg))),
+                Cell::from(peer.addr),
+                Cell::from(height_str),
+                Cell::from(ver_str),
+                ua_cell,
+            ])
+            .style(Style::default().fg(THEME.text).bg(row_bg))
+        });
 
     let widths = [
-        Constraint::Length(6),
+        Constraint::Length(7),
         Constraint::Length(4),
         Constraint::Length(22),
-        Constraint::Length(8),
+        Constraint::Length(10),
         Constraint::Length(7),
-        Constraint::Min(10),
+        Constraint::Min(12),
     ];
     let table = Table::new(table_rows, widths)
         .header(header_row)
@@ -6712,16 +7711,35 @@ fn draw_peers(
 fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(9), Constraint::Min(10)])
+        .constraints([Constraint::Length(10), Constraint::Min(10)])
         .split(area);
+
+    let summary_block = panel_block_accent("Fjall 3.1 LSM Engine", THEME.flux_blue);
+    let summary_inner = summary_block.inner(chunks[0]);
+    frame.render_widget(summary_block, chunks[0]);
 
     let mut summary = Vec::new();
     match state.last_snapshot.as_ref() {
         Some(snapshot) => {
+            let meter_w = summary_inner.width.saturating_sub(40).clamp(12, 28) as usize;
             let writebuf = fmt_opt_mib(snapshot.db_write_buffer_bytes);
             let writebuf_max = fmt_opt_mib(snapshot.db_max_write_buffer_bytes);
+            let wb_ratio = match (
+                snapshot.db_write_buffer_bytes,
+                snapshot.db_max_write_buffer_bytes,
+            ) {
+                (Some(cur), Some(max)) if max > 0 => (cur as f64 / max as f64).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
             let journal_bytes = fmt_opt_mib(snapshot.db_journal_disk_space_bytes);
             let journal_max = fmt_opt_mib(snapshot.db_max_journal_bytes);
+            let j_ratio = match (
+                snapshot.db_journal_disk_space_bytes,
+                snapshot.db_max_journal_bytes,
+            ) {
+                (Some(cur), Some(max)) if max > 0 => (cur as f64 / max as f64).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
             let journals = fmt_opt_u64(snapshot.db_journal_count);
             let flushes = fmt_opt_u64(snapshot.db_flushes_completed);
             let compactions_active = fmt_opt_u64(snapshot.db_active_compactions);
@@ -6729,69 +7747,96 @@ fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             let compact_s = snapshot
                 .db_time_compacting_us
                 .map(|us| format!("{:.1}s", us as f64 / 1_000_000.0))
-                .unwrap_or_else(|| "-".to_string());
+                .unwrap_or_else(|| "—".to_string());
             let rss = fmt_opt_mib(snapshot.process_rss_bytes);
-            let ov_dirty = format!("{:.1} MiB", snapshot.ibd_overlay_dirty_bytes as f64 / (1024.0 * 1024.0));
+            let ov_dirty = format!(
+                "{:.1} MiB",
+                snapshot.ibd_overlay_dirty_bytes as f64 / (1024.0 * 1024.0)
+            );
             let saved_pct = if snapshot.ibd_overlay_absorbed_ops > 0 {
                 format!(
-                    "{:.0}% saved",
+                    "{:.0}% coalesced",
                     (snapshot.ibd_overlay_coalesced_ops as f64
                         / snapshot.ibd_overlay_absorbed_ops as f64)
                         * 100.0
                 )
             } else {
-                "-".to_string()
+                "—".to_string()
             };
 
+            let mut wb_line = vec![
+                Span::styled("Write Buffer  ", style_muted()),
+                Span::styled(
+                    format!("{writebuf:>8}/{writebuf_max:<8}  "),
+                    Style::default().fg(THEME.text).bg(THEME.panel),
+                ),
+            ];
+            wb_line.extend(render_meter_spans(wb_ratio, meter_w, THEME.accent));
+            summary.push(Line::from(wb_line));
+
+            let mut j_line = vec![
+                Span::styled("WAL Journal   ", style_muted()),
+                Span::styled(
+                    format!("{journal_bytes:>8}/{journal_max:<8}  "),
+                    Style::default().fg(THEME.text).bg(THEME.panel),
+                ),
+            ];
+            j_line.extend(render_meter_spans(j_ratio, meter_w, THEME.accent_alt));
+            j_line.push(Span::styled(format!("  ({journals} files)"), style_muted()));
+            summary.push(Line::from(j_line));
+
+            summary.push(Line::raw(""));
             summary.push(Line::from(vec![
-                Span::styled("Process RSS:  ", style_muted()),
-                Span::styled(rss, Style::default().fg(THEME.accent).bg(THEME.panel)),
-                Span::raw("   "),
-                Span::styled("Write buffer: ", style_muted()),
-                Span::raw(format!("{writebuf}/{writebuf_max}")),
-            ]));
-            summary.push(Line::from(vec![
-                Span::styled("Journal:      ", style_muted()),
-                Span::raw(format!("{journals} file(s)  {journal_bytes}/{journal_max}")),
-            ]));
-            summary.push(Line::from(vec![
-                Span::styled("Flushes:      ", style_muted()),
+                Span::styled("Process RSS   ", style_muted()),
+                Span::styled(
+                    rss,
+                    Style::default()
+                        .fg(THEME.accent)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("   Flushes: ", style_muted()),
                 Span::raw(flushes),
-                Span::raw("   "),
-                Span::styled("Compactions: ", style_muted()),
+                Span::styled("   Compactions: ", style_muted()),
                 Span::raw(format!(
-                    "active {compactions_active}  done {compactions_done}  time {compact_s}"
+                    "{compactions_active} active · {compactions_done} done ({compact_s})"
                 )),
             ]));
             summary.push(Line::from(vec![
-                Span::styled("IBD Overlay:  ", style_muted()),
+                Span::styled("IBD Overlay   ", style_muted()),
                 Span::styled(
-                    if snapshot.ibd_overlay_active { "ACTIVE" } else { "standby" },
+                    if snapshot.ibd_overlay_active {
+                        "● ACTIVE"
+                    } else {
+                        "○ standby"
+                    },
                     Style::default()
-                        .fg(if snapshot.ibd_overlay_active { THEME.accent_alt } else { THEME.muted })
-                        .bg(THEME.panel),
+                        .fg(if snapshot.ibd_overlay_active {
+                            THEME.accent_alt
+                        } else {
+                            THEME.muted
+                        })
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(
-                    "  dirty {ov_dirty}  flushes {}  coalesced {} ({saved_pct})",
-                    snapshot.ibd_overlay_flushes, snapshot.ibd_overlay_coalesced_ops
+                    "  dirty {ov_dirty} · flushes {} · {} ({saved_pct})",
+                    fmt_int(snapshot.ibd_overlay_flushes as i64),
+                    fmt_int(snapshot.ibd_overlay_coalesced_ops as i64)
                 )),
             ]));
         }
-        None => summary.push(Line::raw("Waiting for stats...")),
+        None => summary.push(Line::styled("Waiting for database telemetry...", style_muted())),
     }
 
     if let Some(err) = state.last_error.as_ref() {
         summary.push(Line::from(vec![
-            Span::styled("Error:", style_error()),
-            Span::raw(" "),
+            Span::styled("Error: ", style_error()),
             Span::raw(err),
         ]));
     }
 
-    let summary_widget = Paragraph::new(summary)
-        .block(panel_block("Fjall status"))
-        .style(style_panel());
-    frame.render_widget(summary_widget, chunks[0]);
+    frame.render_widget(Paragraph::new(summary).style(style_panel()), summary_inner);
 
     let Some(snapshot) = state.last_snapshot.as_ref() else {
         return;
@@ -6800,136 +7845,197 @@ fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let rows = vec![
         (
             "utxo",
-            fmt_opt_u64(snapshot.db_utxo_segments),
-            fmt_opt_u64(snapshot.db_utxo_flushes_completed),
+            snapshot.db_utxo_segments.unwrap_or(0),
+            snapshot.db_utxo_flushes_completed.unwrap_or(0),
         ),
         (
             "txindex",
-            fmt_opt_u64(snapshot.db_tx_index_segments),
-            fmt_opt_u64(snapshot.db_tx_index_flushes_completed),
+            snapshot.db_tx_index_segments.unwrap_or(0),
+            snapshot.db_tx_index_flushes_completed.unwrap_or(0),
         ),
         (
             "spentindex",
-            fmt_opt_u64(snapshot.db_spent_index_segments),
-            fmt_opt_u64(snapshot.db_spent_index_flushes_completed),
+            snapshot.db_spent_index_segments.unwrap_or(0),
+            snapshot.db_spent_index_flushes_completed.unwrap_or(0),
         ),
         (
             "address_outpoint",
-            fmt_opt_u64(snapshot.db_address_outpoint_segments),
-            fmt_opt_u64(snapshot.db_address_outpoint_flushes_completed),
+            snapshot.db_address_outpoint_segments.unwrap_or(0),
+            snapshot.db_address_outpoint_flushes_completed.unwrap_or(0),
         ),
         (
             "address_delta",
-            fmt_opt_u64(snapshot.db_address_delta_segments),
-            fmt_opt_u64(snapshot.db_address_delta_flushes_completed),
+            snapshot.db_address_delta_segments.unwrap_or(0),
+            snapshot.db_address_delta_flushes_completed.unwrap_or(0),
         ),
         (
             "header_index",
-            fmt_opt_u64(snapshot.db_header_index_segments),
-            fmt_opt_u64(snapshot.db_header_index_flushes_completed),
+            snapshot.db_header_index_segments.unwrap_or(0),
+            snapshot.db_header_index_flushes_completed.unwrap_or(0),
         ),
     ];
 
+    let max_segs = rows.iter().map(|(_, s, _)| *s).max().unwrap_or(1).max(1);
     let header_row = Row::new(vec![
-        Cell::from("partition"),
-        Cell::from("segments"),
-        Cell::from("flushes"),
+        Cell::from("KEYSPACE"),
+        Cell::from("SEGMENTS"),
+        Cell::from("FLUSHES"),
+        Cell::from("DISTRIBUTION"),
     ])
-    .style(style_title())
+    .style(
+        Style::default()
+            .fg(THEME.muted)
+            .bg(THEME.panel)
+            .add_modifier(Modifier::BOLD),
+    )
     .bottom_margin(1);
 
-    let table_rows = rows.into_iter().map(|(name, segments, flushes)| {
-        Row::new(vec![
-            Cell::from(name),
-            Cell::from(segments),
-            Cell::from(flushes),
-        ])
-    });
+    let table_rows = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (name, segments, flushes))| {
+            let row_bg = if idx % 2 == 1 {
+                Color::Rgb(18, 25, 40)
+            } else {
+                THEME.panel
+            };
+            let ratio = (segments as f64 / max_segs as f64).clamp(0.0, 1.0);
+            let filled = (ratio * 18.0).round() as usize;
+            let bar = format!("{}{}", "━".repeat(filled), "─".repeat(18 - filled));
+            Row::new(vec![
+                Cell::from(Span::styled(
+                    name,
+                    Style::default().fg(THEME.accent).bg(row_bg),
+                )),
+                Cell::from(fmt_int(segments as i64)),
+                Cell::from(fmt_int(flushes as i64)),
+                Cell::from(Span::styled(
+                    bar,
+                    Style::default().fg(THEME.flux_blue).bg(row_bg),
+                )),
+            ])
+            .style(Style::default().fg(THEME.text).bg(row_bg))
+        });
 
     let widths = [
-        Constraint::Length(20),
-        Constraint::Length(12),
-        Constraint::Length(12),
+        Constraint::Length(18),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Min(20),
     ];
     let table = Table::new(table_rows, widths)
         .header(header_row)
-        .block(panel_block("Partitions"))
+        .block(panel_block("LSM Keyspaces"))
         .style(style_panel())
         .column_spacing(1);
     frame.render_widget(table, chunks[1]);
 }
 
 fn draw_mempool(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
+    let block = panel_block_accent("Transaction Pool", THEME.accent_alt);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
     let mut lines = Vec::new();
+    let bar_w = inner.width.saturating_sub(2).clamp(16, 48) as usize;
 
     match state.last_snapshot.as_ref() {
         Some(snapshot) => {
             let mempool_mb = snapshot.mempool_bytes as f64 / (1024.0 * 1024.0);
             let mempool_cap_mb = snapshot.mempool_max_bytes as f64 / (1024.0 * 1024.0);
+            let ratio = if snapshot.mempool_max_bytes > 0 {
+                (snapshot.mempool_bytes as f64 / snapshot.mempool_max_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let orphan_count = state
                 .orphan_count
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "-".to_string());
+                .map(|value| fmt_int(value as i64))
+                .unwrap_or_else(|| "—".to_string());
             let orphan_mb = state
                 .orphan_bytes
                 .map(|bytes| bytes as f64 / (1024.0 * 1024.0))
                 .map(|value| format!("{value:.2}"))
-                .unwrap_or_else(|| "-".to_string());
+                .unwrap_or_else(|| "—".to_string());
 
             lines.push(Line::from(vec![
-                Span::styled("Mempool:", style_muted()),
-                Span::raw(format!(
-                    " {} tx  {:.1}/{:.0} MiB",
-                    snapshot.mempool_size, mempool_mb, mempool_cap_mb
-                )),
-                Span::raw("  "),
-                Span::styled("Orphans:", style_muted()),
-                Span::raw(format!(" {orphan_count} tx  {orphan_mb} MiB")),
+                Span::styled("Capacity   ", style_muted()),
+                Span::styled(
+                    format!("{} tx", fmt_int(snapshot.mempool_size as i64)),
+                    Style::default()
+                        .fg(THEME.text)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  ({mempool_mb:.2} / {mempool_cap_mb:.0} MiB · {:.1}%)", ratio * 100.0),
+                    style_muted(),
+                ),
             ]));
-
+            lines.push(Line::from(render_meter_spans(ratio, bar_w, THEME.accent_alt)));
+            lines.push(Line::raw(""));
             lines.push(Line::from(vec![
-                Span::styled("RPC:", style_muted()),
-                Span::raw(format!(
-                    " accept {}  reject {}",
-                    snapshot.mempool_rpc_accept, snapshot.mempool_rpc_reject
-                )),
-                Span::raw("  "),
-                Span::styled("Relay:", style_muted()),
-                Span::raw(format!(
-                    " accept {}  reject {}",
-                    snapshot.mempool_relay_accept, snapshot.mempool_relay_reject
-                )),
+                Span::styled("Orphans    ", style_muted()),
+                Span::raw(format!("{orphan_count} tx  ({orphan_mb} MiB)")),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("RPC        ", style_muted()),
+                Span::styled(
+                    format!("✓ {}", fmt_int(snapshot.mempool_rpc_accept as i64)),
+                    Style::default().fg(THEME.success).bg(THEME.panel),
+                ),
+                Span::raw("   "),
+                Span::styled(
+                    format!("✕ {}", fmt_int(snapshot.mempool_rpc_reject as i64)),
+                    Style::default().fg(THEME.danger).bg(THEME.panel),
+                ),
+                Span::styled("     P2P Relay  ", style_muted()),
+                Span::styled(
+                    format!("✓ {}", fmt_int(snapshot.mempool_relay_accept as i64)),
+                    Style::default().fg(THEME.success).bg(THEME.panel),
+                ),
+                Span::raw("   "),
+                Span::styled(
+                    format!("✕ {}", fmt_int(snapshot.mempool_relay_reject as i64)),
+                    Style::default().fg(THEME.danger).bg(THEME.panel),
+                ),
             ]));
 
             if state.advanced {
                 let evicted_mb = snapshot.mempool_evicted_bytes as f64 / (1024.0 * 1024.0);
                 let persisted_mb = snapshot.mempool_persisted_bytes as f64 / (1024.0 * 1024.0);
+                lines.push(Line::raw(""));
                 lines.push(Line::from(vec![
-                    Span::styled("Evicted:", style_muted()),
+                    Span::styled("Evicted    ", style_muted()),
                     Span::raw(format!(
-                        " {} ({:.2} MiB)",
-                        snapshot.mempool_evicted, evicted_mb
+                        "{} ({:.2} MiB)",
+                        fmt_int(snapshot.mempool_evicted as i64),
+                        evicted_mb
                     )),
-                    Span::raw("  "),
-                    Span::styled("Loaded:", style_muted()),
+                    Span::styled("     Loaded  ", style_muted()),
                     Span::raw(format!(
-                        " {}  (reject {})",
-                        snapshot.mempool_loaded, snapshot.mempool_load_reject
+                        "{} (reject {})",
+                        fmt_int(snapshot.mempool_loaded as i64),
+                        fmt_int(snapshot.mempool_load_reject as i64)
                     )),
                 ]));
                 lines.push(Line::from(vec![
-                    Span::styled("Persist:", style_muted()),
+                    Span::styled("Persist    ", style_muted()),
                     Span::raw(format!(
-                        " writes {}  {:.2} MiB",
-                        snapshot.mempool_persisted_writes, persisted_mb
+                        "{} writes · {:.2} MiB",
+                        fmt_int(snapshot.mempool_persisted_writes as i64),
+                        persisted_mb
                     )),
                 ]));
 
                 if let Some(detail) = state.mempool_detail.as_ref() {
                     lines.push(Line::from(vec![
-                        Span::styled("Detail:", style_muted()),
+                        Span::styled("Detail     ", style_muted()),
                         Span::raw(format!(
-                            " {} tx  {:.1} KiB",
+                            "{} tx · {:.1} KiB",
                             detail.size,
                             detail.bytes as f64 / 1024.0
                         )),
@@ -6942,20 +8048,20 @@ fn draw_mempool(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                         .collect::<Vec<_>>()
                         .join("  ");
                     lines.push(Line::from(vec![
-                        Span::styled("Versions:", style_muted()),
-                        Span::raw(format!(" {versions}")),
+                        Span::styled("Versions   ", style_muted()),
+                        Span::raw(versions),
                     ]));
                     lines.push(Line::from(vec![
-                        Span::styled("Fees:", style_muted()),
+                        Span::styled("Fees       ", style_muted()),
                         Span::raw(format!(
-                            " zero {}  nonzero {}",
+                            "zero {} · nonzero {}",
                             detail.fee_zero, detail.fee_nonzero
                         )),
                     ]));
                     lines.push(Line::from(vec![
-                        Span::styled("Ages:", style_muted()),
+                        Span::styled("Ages       ", style_muted()),
                         Span::raw(format!(
-                            " newest {}  median {}  oldest {}",
+                            "newest {} · median {} · oldest {}",
                             format_age(detail.age_secs.newest_secs),
                             format_age(detail.age_secs.median_secs),
                             format_age(detail.age_secs.oldest_secs),
@@ -6963,33 +8069,32 @@ fn draw_mempool(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                     ]));
                 } else if state.is_remote {
                     lines.push(Line::from(vec![
-                        Span::styled("Detail:", style_muted()),
-                        Span::raw(" waiting on /mempool..."),
+                        Span::styled("Detail     ", style_muted()),
+                        Span::raw("waiting on /mempool..."),
                     ]));
                 }
             }
         }
-        None => lines.push(Line::raw("Waiting for stats...")),
+        None => lines.push(Line::styled("Waiting for mempool stats...", style_muted())),
     }
 
     if let Some(err) = state.last_error.as_ref() {
         lines.push(Line::from(vec![
-            Span::styled("Error:", style_error()),
-            Span::raw(" "),
+            Span::styled("Error: ", style_error()),
             Span::raw(err),
         ]));
     }
 
-    let widget = Paragraph::new(lines)
-        .block(panel_block("Pool"))
-        .style(style_panel());
-    frame.render_widget(widget, area);
+    frame.render_widget(Paragraph::new(lines).style(style_panel()), inner);
 }
 
 fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(13), Constraint::Min(10)])
+        .constraints([
+            Constraint::Length(WALLET_SUMMARY_HEIGHT),
+            Constraint::Min(10),
+        ])
         .split(area);
 
     let mut lines = Vec::new();
@@ -7000,81 +8105,54 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let locked = encrypted.unwrap_or(false) && (unlocked_until == 0 || unlocked_until <= now);
     let unlocked_left = unlocked_until.saturating_sub(now);
 
-    let encrypted_label = match encrypted {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "-",
-    };
-    let status = if encrypted == Some(false) {
-        "unlocked (unencrypted)"
+    let (status_badge, status_color) = if encrypted == Some(false) {
+        ("○ Unencrypted", THEME.warning)
     } else if locked {
-        "locked"
+        ("● Locked", THEME.danger)
     } else if encrypted == Some(true) && unlocked_until > now {
-        "unlocked"
+        ("● Unlocked", THEME.success)
     } else {
-        "-"
+        ("—", THEME.muted)
     };
     let unlocked_for = if encrypted == Some(true) && unlocked_until > now {
-        format!("{unlocked_left}s")
+        format!(" ({unlocked_left}s)")
     } else {
-        "-".to_string()
+        String::new()
     };
-
-    lines.push(Line::from(vec![
-        Span::styled("Encrypted:", style_muted()),
-        Span::raw(format!(" {encrypted_label}  ")),
-        Span::styled("Status:", style_muted()),
-        Span::raw(format!(" {status}  ")),
-        Span::styled("Unlocked for:", style_muted()),
-        Span::raw(format!(" {unlocked_for}")),
-    ]));
 
     let key_count = state
         .wallet_key_count
         .map(|value| value.to_string())
-        .unwrap_or_else(|| "-".to_string());
+        .unwrap_or_else(|| "—".to_string());
     let keypool = state
         .wallet_keypool_size
         .map(|value| value.to_string())
-        .unwrap_or_else(|| "-".to_string());
+        .unwrap_or_else(|| "—".to_string());
     let tx_count = state
         .wallet_tx_count
         .map(|value| value.to_string())
-        .unwrap_or_else(|| "-".to_string());
-    let sapling = match state.wallet_has_sapling_keys {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "-",
-    };
+        .unwrap_or_else(|| "—".to_string());
     let paytxfee = state
         .wallet_pay_tx_fee_per_kb
-        .map(|value| format!("{value} zats/kB"))
-        .unwrap_or_else(|| "-".to_string());
+        .map(|value| format!("{value} zat/kB"))
+        .unwrap_or_else(|| "—".to_string());
 
     lines.push(Line::from(vec![
-        Span::styled("Keys:", style_muted()),
-        Span::raw(format!(" {key_count}  ")),
-        Span::styled("Keypool:", style_muted()),
-        Span::raw(format!(" {keypool}  ")),
-        Span::styled("Sapling:", style_muted()),
-        Span::raw(format!(" {sapling}  ")),
-        Span::styled("Wallet txs:", style_muted()),
-        Span::raw(format!(" {tx_count}")),
+        Span::styled("Vault      ", style_muted()),
+        Span::styled(
+            format!("{status_badge}{unlocked_for}"),
+            Style::default()
+                .fg(status_color)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   Keys: ", style_muted()),
+        Span::raw(format!("{key_count} (pool {keypool})")),
+        Span::styled("   Txs: ", style_muted()),
+        Span::raw(tx_count),
+        Span::styled("   Fee: ", style_muted()),
+        Span::raw(paytxfee),
     ]));
-    lines.push(Line::from(vec![
-        Span::styled("paytxfee:", style_muted()),
-        Span::raw(format!(" {paytxfee}")),
-    ]));
-
-    if let Some(snapshot) = state.last_snapshot.as_ref() {
-        lines.push(Line::from(vec![
-            Span::styled("Tip:", style_muted()),
-            Span::raw(format!(
-                " headers {}  blocks {}",
-                snapshot.best_header_height, snapshot.best_block_height
-            )),
-        ]));
-    }
 
     let transparent = state.wallet_transparent.as_ref();
     let watch = state.wallet_transparent_watchonly.as_ref();
@@ -7083,76 +8161,64 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let sapling_notes = state
         .wallet_sapling_note_count
         .map(|value| value.to_string())
-        .unwrap_or_else(|| "-".to_string());
+        .unwrap_or_else(|| "—".to_string());
     let scan_height = state
         .wallet_sapling_scan_height
         .and_then(|value| (value >= 0).then_some(value))
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "-".to_string());
-    let behind = state
-        .last_snapshot
-        .as_ref()
-        .and_then(|snap| {
-            state
-                .wallet_sapling_scan_height
-                .and_then(|h| (h >= 0).then_some(snap.best_block_height - h))
-        })
-        .filter(|delta| *delta >= 0)
-        .map(|delta| delta.to_string())
-        .unwrap_or_else(|| "-".to_string());
+        .map(|value| fmt_int(value as i64))
+        .unwrap_or_else(|| "—".to_string());
 
-    lines.push(Line::raw(""));
     lines.push(Line::from(vec![
-        Span::styled("Transparent (owned):", style_muted()),
-        Span::raw(format!(
-            " confirmed {}  unconf {}  immature {}",
+        Span::styled("Transparent", style_muted()),
+        Span::raw("  "),
+        Span::styled(
             fmt_opt_amount(transparent.map(|b| b.confirmed)),
+            Style::default()
+                .fg(THEME.accent)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" FLUX  ", style_muted()),
+        Span::raw(format!(
+            "unconf {} · immature {} · watch {}",
             fmt_opt_amount(transparent.map(|b| b.unconfirmed)),
             fmt_opt_amount(transparent.map(|b| b.immature)),
-        )),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Transparent (watch-only):", style_muted()),
-        Span::raw(format!(
-            " confirmed {}  unconf {}  immature {}",
             fmt_opt_amount(watch.map(|b| b.confirmed)),
-            fmt_opt_amount(watch.map(|b| b.unconfirmed)),
-            fmt_opt_amount(watch.map(|b| b.immature)),
         )),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("Sapling:", style_muted()),
+        Span::styled("Shielded   ", style_muted()),
+        Span::styled(
+            sapling_spendable,
+            Style::default()
+                .fg(THEME.accent_alt)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" FLUX  ", style_muted()),
         Span::raw(format!(
-            " spendable {sapling_spendable}  watch {sapling_watchonly}"
-        )),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Sapling scan:", style_muted()),
-        Span::raw(format!(
-            " height {scan_height}  behind {behind}  notes {sapling_notes}"
+            "watch {sapling_watchonly} · scan h{scan_height} · {sapling_notes} notes"
         )),
     ]));
 
     if let Some(status) = state.wallet_status.as_ref() {
         lines.push(Line::from(vec![
-            Span::styled("Status:", style_warn()),
-            Span::raw(" "),
+            Span::styled("Status     ", style_warn()),
             Span::raw(status),
         ]));
-    }
-
-    if state.is_remote {
+    } else if let Some(err) = state.wallet_detail_error.as_ref() {
         lines.push(Line::from(vec![
-            Span::styled("Note:", style_warn()),
-            Span::raw(" wallet controls require in-process "),
-            Span::styled("--tui", style_key()),
+            Span::styled("Wallet     ", style_error()),
+            Span::raw(err),
+        ]));
+    } else if state.is_remote {
+        lines.push(Line::from(vec![
+            Span::styled("Note       ", style_warn()),
+            Span::raw("wallet controls require local in-process TUI"),
         ]));
     } else {
         lines.push(Line::from(vec![
-            Span::styled("Keys:", style_muted()),
-            Span::raw(" Up/Down select  "),
-            Span::styled("Enter", style_key()),
-            Span::raw(" QR view  "),
+            Span::styled("Actions    ", style_muted()),
             Span::styled("n", style_key()),
             Span::raw(" new t-addr  "),
             Span::styled("N", style_key()),
@@ -7160,34 +8226,22 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             Span::styled("x", style_key()),
             Span::raw(" send  "),
             Span::styled("i", style_key()),
-            Span::raw(" watch"),
-        ]));
-    }
-
-    if let Some(err) = state.wallet_detail_error.as_ref() {
-        lines.push(Line::from(vec![
-            Span::styled("Wallet:", style_error()),
-            Span::raw(" "),
-            Span::raw(err),
-        ]));
-    }
-
-    if let Some(err) = state.last_error.as_ref() {
-        lines.push(Line::from(vec![
-            Span::styled("Error:", style_error()),
-            Span::raw(" "),
-            Span::raw(err),
+            Span::raw(" watch  "),
+            Span::styled("Enter", style_key()),
+            Span::raw(" expand QR  "),
+            Span::styled("o", style_key()),
+            Span::raw(" explorer"),
         ]));
     }
 
     let summary_widget = Paragraph::new(lines)
-        .block(panel_block("Wallet"))
+        .block(panel_block_accent("Wallet & Balances", THEME.flux_blue))
         .style(style_panel());
     frame.render_widget(summary_widget, chunks[0]);
 
     let lower_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
         .split(chunks[1]);
 
     let left_chunks = Layout::default()
@@ -7197,7 +8251,7 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
 
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(lower_chunks[1]);
 
     let tx_header = Row::new(vec![Cell::from("age"), Cell::from("txid")])
@@ -7400,7 +8454,7 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let qr_inner = panel_block("Receive QR").inner(right_chunks[1]);
     let qr_inner_width = qr_inner.width as usize;
     let qr_inner_height = qr_inner.height as usize;
-    let qr_can_render = qr_inner_width >= 22 && qr_inner_height >= 12;
+    let qr_can_render = qr_inner_width >= 25 && qr_inner_height >= 12;
 
     let mut qr_lines: Vec<Line> = Vec::new();
     if state.is_remote {
@@ -7408,50 +8462,52 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     } else if !state.wallet_show_qr {
         qr_lines.push(Line::raw("QR hidden. Press Enter to open."));
     } else if let Some(selected) = state.wallet_addresses.get(state.wallet_selected_address) {
-        let addr_width = qr_inner_width.saturating_sub(10).max(24);
+        let addr_width = qr_inner_width.saturating_sub(4).max(20);
         qr_lines.push(Line::from(vec![
-            Span::styled("Selected:", style_muted()),
-            Span::raw(" "),
-            Span::raw(shorten(&selected.address, addr_width)),
+            Span::styled(
+                shorten(&selected.address, addr_width),
+                Style::default()
+                    .fg(THEME.accent)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
-        qr_lines.push(Line::from(vec![
-            Span::styled("Actions:", style_muted()),
-            Span::raw(" Enter expand  Click copy  Right-click / o open"),
-        ]));
-        if let Some(bal) = selected.transparent_balance.as_ref() {
+        if qr_inner_height >= 19 {
             qr_lines.push(Line::from(vec![
-                Span::styled("Balance:", style_muted()),
-                Span::raw(format!(
-                    " confirmed {}  unconf {}  immature {}",
-                    crate::format_amount(bal.confirmed as i128),
-                    crate::format_amount(bal.unconfirmed as i128),
-                    crate::format_amount(bal.immature as i128),
-                )),
+                Span::styled("Enter", style_key()),
+                Span::styled(" expand · Click copy · ", style_muted()),
+                Span::styled("o", style_key()),
+                Span::styled(" explorer", style_muted()),
             ]));
         }
-        qr_lines.push(Line::raw(""));
         if qr_can_render {
             let reserved = qr_lines.len();
             let qr_budget_height = qr_inner_height.saturating_sub(reserved).max(1);
             let qr_lines_rendered =
                 build_qr_lines(&selected.address, qr_inner_width, qr_budget_height);
             if qr_lines_rendered.is_empty() {
-                qr_lines.push(Line::styled("QR unavailable for this size.", style_warn()));
+                qr_lines.push(Line::styled(
+                    "Press Enter to open full-size QR modal.",
+                    style_muted(),
+                ));
             } else {
                 qr_lines.extend(qr_lines_rendered);
             }
         } else {
             qr_lines.push(Line::styled(
-                "QR preview collapsed. Press Enter to expand.",
+                "Press Enter to open full-size QR modal.",
                 style_muted(),
             ));
         }
     } else {
-        qr_lines.push(Line::raw("No wallet addresses yet."));
+        qr_lines.push(Line::styled(
+            "Press n to generate a receive address.",
+            style_muted(),
+        ));
     }
     let qr_widget = Paragraph::new(qr_lines)
         .wrap(Wrap { trim: false })
-        .block(panel_block("Receive QR"))
+        .block(panel_block_accent("Receive QR", THEME.accent))
         .style(style_panel());
     frame.render_widget(qr_widget, right_chunks[1]);
 
@@ -7476,11 +8532,12 @@ fn build_qr_lines(address: &str, max_width: usize, max_height: usize) -> Vec<Lin
         Err(_) => return vec![Line::raw("Failed to render QR.")],
     };
 
-    let max_dim = max_width.min(max_height).max(1).min(QR_MAX_DIM) as u32;
+    let max_w = max_width.max(1).min(QR_MAX_DIM) as u32;
+    let max_h = max_height.max(1).min(QR_MAX_DIM) as u32;
     let qr = code
         .render::<unicode::Dense1x2>()
         .quiet_zone(false)
-        .max_dimensions(max_dim, max_dim)
+        .max_dimensions(max_w, max_h)
         .build();
 
     let mut raw_lines = qr.lines().map(str::to_string).collect::<Vec<_>>();
@@ -8242,5 +9299,33 @@ mod tests {
             .expect("confirm quit");
         assert!(quit);
         assert!(*shutdown_rx.borrow());
+    }
+
+    #[test]
+    fn tui_fluxnode_tab_and_visual_helpers() {
+        assert_eq!(fmt_int(0), "0");
+        assert_eq!(fmt_int(999), "999");
+        assert_eq!(fmt_int(1_234_567), "1,234,567");
+        assert_eq!(fmt_int(-42_000), "-42,000");
+
+        let spans = render_meter_spans(0.5, 10, THEME.accent);
+        let rendered: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered.chars().count(), 10);
+
+        let mut state = TuiState::new();
+        let (shutdown_tx, _) = watch::channel(false);
+        assert_eq!(state.screen, Screen::Monitor);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("key 2");
+        assert_eq!(state.screen, Screen::Fluxnode);
+        state.cycle_screen();
+        assert_eq!(state.screen, Screen::Peers);
+        state.cycle_screen_reverse();
+        assert_eq!(state.screen, Screen::Fluxnode);
     }
 }
