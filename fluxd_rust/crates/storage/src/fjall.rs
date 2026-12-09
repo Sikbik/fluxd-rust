@@ -402,6 +402,17 @@ impl KeyValueStore for FjallStore {
         Ok(())
     }
 
+    fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
+        let partition = self.partition(column)?;
+        match partition.prefix(prefix).next() {
+            Some(entry) => {
+                entry.map_err(map_err)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
         if batch.len() == 0 {
             return Ok(());

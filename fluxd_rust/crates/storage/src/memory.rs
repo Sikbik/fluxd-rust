@@ -56,12 +56,25 @@ impl KeyValueStore for MemoryStore {
         visitor: &mut PrefixVisitor<'a>,
     ) -> Result<(), StoreError> {
         let guard = self.inner.read().expect("memory store lock");
-        for ((entry_column, key), value) in guard.iter() {
-            if *entry_column == column && key.starts_with(prefix) {
-                visitor(key.as_slice(), value.as_slice())?;
+        let start = (column, prefix.to_vec());
+        for ((entry_column, key), value) in guard.range(start..) {
+            if *entry_column != column || !key.starts_with(prefix) {
+                break;
             }
+            visitor(key.as_slice(), value.as_slice())?;
         }
         Ok(())
+    }
+
+    fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
+        let guard = self.inner.read().expect("memory store lock");
+        let start = (column, prefix.to_vec());
+        Ok(guard
+            .range(start..)
+            .next()
+            .is_some_and(|((entry_column, key), _)| {
+                *entry_column == column && key.starts_with(prefix)
+            }))
     }
 
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {

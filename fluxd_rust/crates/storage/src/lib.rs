@@ -277,6 +277,15 @@ pub trait KeyValueStore: Send + Sync {
         prefix: &[u8],
         visitor: &mut PrefixVisitor<'a>,
     ) -> Result<(), StoreError>;
+    fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
+        let mut found = false;
+        let mut visitor = |_k: &[u8], _v: &[u8]| -> Result<(), StoreError> {
+            found = true;
+            Ok(())
+        };
+        self.for_each_prefix(column, prefix, &mut visitor)?;
+        Ok(found)
+    }
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError>;
 }
 
@@ -304,6 +313,10 @@ impl<T: KeyValueStore + ?Sized> KeyValueStore for Arc<T> {
         visitor: &mut PrefixVisitor<'a>,
     ) -> Result<(), StoreError> {
         self.as_ref().for_each_prefix(column, prefix, visitor)
+    }
+
+    fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
+        self.as_ref().has_prefix(column, prefix)
     }
 
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {

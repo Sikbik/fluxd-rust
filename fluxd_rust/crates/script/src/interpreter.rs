@@ -1130,11 +1130,19 @@ fn cast_to_bool(data: &[u8]) -> bool {
 }
 
 #[inline]
-fn is_p2sh(script_pubkey: &[u8]) -> bool {
+pub fn is_p2sh(script_pubkey: &[u8]) -> bool {
     script_pubkey.len() == 23
         && script_pubkey[0] == OP_HASH160
         && script_pubkey[1] == 0x14
         && script_pubkey[22] == OP_EQUAL
+}
+
+/// Matches C++ `CScript::IsUnspendable()` (`script.h:590`):
+/// outputs beginning with `OP_RETURN` or exceeding `MAX_SCRIPT_SIZE` can never
+/// be spent and are pruned immediately when entering the UTXO set.
+#[inline]
+pub fn is_unspendable(script: &[u8]) -> bool {
+    (!script.is_empty() && script[0] == OP_RETURN) || script.len() > MAX_SCRIPT_SIZE
 }
 
 fn decode_script_num(
