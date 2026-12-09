@@ -1878,14 +1878,14 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn validate_fluxnode_tx(
+    fn validate_fluxnode_tx<H1: std::hash::BuildHasher, H2: std::hash::BuildHasher>(
         &self,
         tx: &Transaction,
         txid: &Hash256,
         height: i32,
         params: &ChainParams,
-        created_utxos: &HashMap<OutPointKey, CreatedUtxo>,
-        spent_outpoints: &HashSet<OutPointKey>,
+        created_utxos: &HashMap<OutPointKey, CreatedUtxo, H1>,
+        spent_outpoints: &HashSet<OutPointKey, H2>,
         operator_pubkeys: &HashMap<OutPoint, Vec<u8>>,
         signature_checks: Option<&mut Vec<FluxnodeSigCheck>>,
         start_meta: &mut HashMap<OutPoint, FluxnodeStartMeta>,
@@ -2393,11 +2393,11 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(())
     }
 
-    fn lookup_fluxnode_collateral(
+    fn lookup_fluxnode_collateral<H1: std::hash::BuildHasher, H2: std::hash::BuildHasher>(
         &self,
         outpoint: &OutPoint,
-        created_utxos: &HashMap<OutPointKey, CreatedUtxo>,
-        spent_outpoints: &HashSet<OutPointKey>,
+        created_utxos: &HashMap<OutPointKey, CreatedUtxo, H1>,
+        spent_outpoints: &HashSet<OutPointKey, H2>,
     ) -> Result<UtxoEntry, ChainStateError> {
         let key = outpoint_key_bytes(outpoint);
         if spent_outpoints.contains(&key) {
@@ -2968,9 +2968,10 @@ impl<S: KeyValueStore> ChainState<S> {
                 .saturating_add(block.transactions.len())
                 .saturating_add(64),
         );
-        let mut created_utxos: HashMap<OutPointKey, CreatedUtxo> =
-            HashMap::with_capacity(estimated_outputs);
-        let mut spent_outpoints: HashSet<OutPointKey> = HashSet::with_capacity(estimated_inputs);
+        let mut created_utxos: HashMap<OutPointKey, CreatedUtxo, FastKeyBuildHasher> =
+            HashMap::with_capacity_and_hasher(estimated_outputs, FastKeyBuildHasher::default());
+        let mut spent_outpoints: HashSet<OutPointKey, FastKeyBuildHasher> =
+            HashSet::with_capacity_and_hasher(estimated_inputs, FastKeyBuildHasher::default());
         let mut block_script_checks: Vec<ScriptCheck> = Vec::new();
         let branch_id = current_epoch_branch_id(height, &consensus.upgrades);
         let flux_rebrand_active =
@@ -2990,11 +2991,23 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut fluxnode_sig_time = Duration::ZERO;
         // BIP 30: reject blocks containing transactions that would overwrite
         // an older transaction that still has unspent outputs (C++ main.cpp:3870-3875).
-        for txid in txids {
-            if self.store.has_prefix(Column::Utxo, txid)? {
-                return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
-                    "bad-txns-BIP30",
-                )));
+        // Checking each `(txid, vout_index)` via exact point lookup hits the UTXO cache
+        // and LSM bloom filters in O(1) instead of performing a full-SSTable prefix scan
+        // on every transaction during IBD.
+        for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
+            for (out_index, output) in tx.vout.iter().enumerate() {
+                if is_unspendable(&output.script_pubkey) {
+                    continue;
+                }
+                let outpoint_key = outpoint_key_bytes(&OutPoint {
+                    hash: *txid,
+                    index: out_index as u32,
+                });
+                if self.utxo_exists_fast(&outpoint_key)? {
+                    return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+                        "bad-txns-BIP30",
+                    )));
+                }
             }
         }
         let mut block_sigops = 0u32;
@@ -3138,8 +3151,11 @@ impl<S: KeyValueStore> ChainState<S> {
                             utxo_get_us = utxo_get_us.saturating_add(elapsed.as_micros() as u64);
                             match entry {
                                 Some(entry) => {
-                                    let address_key =
-                                        crate::address_index::script_hash(&entry.script_pubkey);
+                                    let address_key = if self.options.index_address {
+                                        crate::address_index::script_hash(&entry.script_pubkey)
+                                    } else {
+                                        None
+                                    };
                                     (entry, address_key)
                                 }
                                 None => {
@@ -5153,6 +5169,15 @@ impl<S: KeyValueStore> ChainState<S> {
 
     fn utxo_entry_cached(&self, key: OutPointKey) -> Result<Option<UtxoEntry>, ChainStateError> {
         self.utxo_entry_cached_inner(key, None)
+    }
+
+    fn utxo_exists_fast(&self, key: &OutPointKey) -> Result<bool, ChainStateError> {
+        if let Ok(mut cache) = self.utxo_cache.lock() {
+            if cache.get(key).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(self.store.get(Column::Utxo, key.as_bytes())?.is_some())
     }
 
     fn utxo_entry_cached_tracked(
