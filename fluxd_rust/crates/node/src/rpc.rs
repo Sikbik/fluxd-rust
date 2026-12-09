@@ -177,6 +177,7 @@ const RPC_METHODS: &[&str] = &[
     "sspstatus",
     "sspsetrelay",
     "sspsend",
+    "ssppollaction",
     "getrawtransaction",
     "gettransaction",
     "listtransactions",
@@ -1669,9 +1670,32 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         ),
         "sspinit" => rpc_sspinit(wallet, params, chain_params),
         "ssppair" => rpc_ssppair(wallet, params, chain_params),
-        "sspstatus" => rpc_sspstatus(wallet, params, chain_params),
+        "sspstatus" => rpc_sspstatus(chainstate, mempool, wallet, params, chain_params),
         "sspsetrelay" => rpc_sspsetrelay(wallet, params),
-        "sspsend" => rpc_sspsend(chainstate, wallet, params, chain_params),
+        "sspsend" => rpc_sspsend(
+            chainstate,
+            mempool,
+            mempool_policy,
+            mempool_metrics,
+            fee_estimator,
+            mempool_flags,
+            wallet,
+            params,
+            chain_params,
+            tx_announce,
+        ),
+        "ssppollaction" => rpc_ssppollaction(
+            chainstate,
+            mempool,
+            mempool_policy,
+            mempool_metrics,
+            fee_estimator,
+            mempool_flags,
+            wallet,
+            params,
+            chain_params,
+            tx_announce,
+        ),
         "zcrawjoinsplit" => rpc_zcrawjoinsplit(chainstate, params, chain_params, params_dir),
         "zcrawreceive" => rpc_zcrawreceive(chainstate, params, chain_params),
         "zcrawkeygen" => rpc_zcrawkeygen(params, chain_params),
@@ -9973,24 +9997,13 @@ fn rpc_ssppair(
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "parameter 0 must be a string"))?;
     let mut synced_records = 0usize;
 
+    let mut requested_flux_one_tap = false;
     if first.eq_ignore_ascii_case("poll") {
-        let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
-        let records = client
-            .poll_sync(&vault)
-            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        synced_records = records.len();
-        let flux_chain = crate::ssp::ssp_flux_chain_id(chain_params.network);
-        for rec in &records {
-            if rec.chain.eq_ignore_ascii_case("btc") && !rec.key_xpub.is_empty() {
-                let _ = vault.pair_btc_key_xpub(&rec.key_xpub);
-            } else if rec.chain.eq_ignore_ascii_case(flux_chain)
-                || rec.chain.eq_ignore_ascii_case("flux")
-            {
-                if !rec.key_xpub.is_empty() {
-                    let _ = vault.pair_flux_key_xpub(&rec.key_xpub, chain_params.network);
-                }
-            }
-        }
+        let outcome =
+            crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, chain_params.network, true)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        synced_records = outcome.fetched_records;
+        requested_flux_one_tap = outcome.requested_flux_one_tap;
     } else {
         let cleaned_btc = first.strip_prefix("btc:").unwrap_or(first);
         vault
@@ -10031,6 +10044,7 @@ fn rpc_ssppair(
         "pairedIdentity": vault.is_paired_identity(),
         "pairedFlux": vault.is_paired_flux(),
         "syncedRecords": synced_records,
+        "requestedFluxOneTap": requested_flux_one_tap,
         "relayUrl": vault.relay_url,
         "walletIdentity": vault.wallet_identity,
         "wkIdentity": vault.wk_identity,
@@ -10042,7 +10056,258 @@ fn rpc_ssppair(
     }))
 }
 
-fn rpc_sspstatus(
+#[derive(Clone, Debug)]
+pub(crate) struct SspPreparedSend {
+    pub from_address: String,
+    pub address_index: u32,
+    pub to_address: String,
+    pub amount_zat: i64,
+    pub fee_zat: i64,
+    pub change_zat: i64,
+    pub partial_hex: String,
+    pub offline_sign_qr: String,
+    pub action: crate::ssp_relay::SspActionRecord,
+}
+
+/// Computes confirmed spendable balance (zatoshis) across all derived SSP 2-of-2 Flux addresses.
+pub(crate) fn ssp_spendable_balance<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    vault: &crate::ssp::SspVaultState,
+    network: Network,
+) -> Result<i64, String> {
+    let derived = vault.derive_flux_receive_addresses(network)?;
+    if derived.is_empty() {
+        return Ok(0);
+    }
+    let scripts: Vec<Vec<u8>> = derived.iter().map(|a| a.script_pubkey.clone()).collect();
+    let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true)
+        .map_err(|e| e.message)?;
+    let total = utxos
+        .iter()
+        .filter(|u| !u.is_coinbase || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY)
+        .fold(0i64, |acc, u| acc.saturating_add(u.value));
+    Ok(total)
+}
+
+/// Auto-selects UTXOs from a single SSP 2-of-2 Flux path (`0-<idx>`), builds a
+/// `utxo-lib` / `SSP Key`-compliant partial transaction (returning change to the
+/// same path per `consumerUtxo.ts`), and packages the `action: "tx"` relay record.
+pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    vault: &crate::ssp::SspVaultState,
+    to_addr: &str,
+    amount_zat: i64,
+    fee_zat: i64,
+    preferred_index: Option<u32>,
+    chain_params: &ChainParams,
+) -> Result<SspPreparedSend, String> {
+    if !vault.is_paired_flux() {
+        return Err("SSP Flux xpub not paired yet; scan QR in SSP Key first".to_string());
+    }
+    if amount_zat <= 0 {
+        return Err("amount must be greater than zero".to_string());
+    }
+    if fee_zat < 0 {
+        return Err("fee cannot be negative".to_string());
+    }
+    let to_script = address_to_script_pubkey(to_addr, chain_params.network)
+        .map_err(|_| "invalid destination address".to_string())?;
+    let total_needed = amount_zat
+        .checked_add(fee_zat)
+        .ok_or_else(|| "amount + fee overflow".to_string())?;
+
+    let mut derived = vault.derive_flux_receive_addresses(chain_params.network)?;
+    if let Some(pref) = preferred_index {
+        derived.sort_by_key(|a| if a.address_index == pref { 0 } else { 1 });
+    }
+
+    let mut chosen: Option<(crate::ssp::SspFluxAddress, Vec<WalletUtxoRow>, i64)> = None;
+    let mut best_available = 0i64;
+    for addr in derived {
+        let mut utxos = collect_wallet_utxos(
+            chainstate,
+            mempool,
+            std::slice::from_ref(&addr.script_pubkey),
+            false,
+        )
+        .map_err(|e| e.message)?;
+        utxos.retain(|u| {
+            u.confirmations > 0
+                && (!u.is_coinbase
+                    || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY)
+        });
+        // Prefer larger UTXOs first to minimize input count & tx size.
+        utxos.sort_by(|a, b| b.value.cmp(&a.value));
+        let addr_total: i64 = utxos.iter().fold(0i64, |acc, u| acc.saturating_add(u.value));
+        best_available = best_available.max(addr_total);
+        if addr_total < total_needed {
+            continue;
+        }
+        let mut selected = Vec::new();
+        let mut sum = 0i64;
+        for u in utxos {
+            sum = sum.saturating_add(u.value);
+            selected.push(u);
+            if sum >= total_needed {
+                break;
+            }
+        }
+        chosen = Some((addr, selected, sum));
+        break;
+    }
+
+    let Some((ssp_addr, selected_utxos, total_in)) = chosen else {
+        return Err(format!(
+            "insufficient confirmed SSP 2-of-2 funds (need {:.8} FLUX, max single-address balance {:.8} FLUX)",
+            total_needed as f64 / COIN as f64,
+            best_available as f64 / COIN as f64
+        ));
+    };
+
+    let mut outputs = vec![TxOut {
+        value: amount_zat,
+        script_pubkey: to_script,
+    }];
+    let change_zat = total_in.saturating_sub(total_needed);
+    if change_zat >= 546 {
+        // SSP Key (`consumerUtxo.ts`) identifies change by matching the request path's scriptPubKey.
+        outputs.push(TxOut {
+            value: change_zat,
+            script_pubkey: ssp_addr.script_pubkey.clone(),
+        });
+    }
+
+    let tip_height = chainstate
+        .best_block()
+        .map_err(|e| e.to_string())?
+        .map(|tip| tip.height)
+        .unwrap_or(0);
+    let next_height = tip_height.saturating_add(1);
+    let branch_id = current_epoch_branch_id(next_height, &chain_params.consensus.upgrades);
+    let expiry_height = if network_upgrade_active(
+        next_height,
+        &chain_params.consensus.upgrades,
+        UpgradeIndex::Acadia,
+    ) {
+        (next_height.saturating_add(40)) as u32
+    } else {
+        0
+    };
+
+    let mut tx = Transaction {
+        f_overwintered: true,
+        version: 4,
+        version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
+        vin: selected_utxos
+            .iter()
+            .map(|u| TxIn {
+                prevout: u.outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+            })
+            .collect(),
+        vout: outputs,
+        lock_time: 0,
+        expiry_height,
+        value_balance: 0,
+        shielded_spends: Vec::new(),
+        shielded_outputs: Vec::new(),
+        join_splits: Vec::new(),
+        join_split_pub_key: [0u8; 32],
+        join_split_sig: [0u8; 64],
+        binding_sig: [0u8; 64],
+        fluxnode: None,
+    };
+
+    let (sk, _pk) = vault.flux_signing_key(0, ssp_addr.address_index)?;
+    for (idx, u) in selected_utxos.iter().enumerate() {
+        let _ = crate::ssp::sign_ssp_flux_partial_input(
+            &mut tx,
+            idx,
+            u.value,
+            branch_id,
+            &sk,
+            &ssp_addr.redeem_script,
+        )?;
+    }
+
+    let partial_raw = tx
+        .consensus_encode()
+        .map_err(|_| "failed to encode partial SSP transaction".to_string())?;
+    let partial_hex = hex_bytes(&partial_raw);
+    let chain_id = crate::ssp::ssp_flux_chain_id(chain_params.network);
+    let path_str = format!("0-{}", ssp_addr.address_index);
+    let offline_sign_qr = format!("{chain_id}:{path_str}:{partial_hex}");
+    let wk_id = vault.wk_identity.clone().unwrap_or_default();
+
+    let action_utxos: Vec<crate::ssp_relay::SspActionUtxo> = selected_utxos
+        .iter()
+        .map(|u| crate::ssp_relay::SspActionUtxo {
+            txid: hash256_to_hex(&u.outpoint.hash),
+            vout: u.outpoint.index,
+            script_pub_key: hex_bytes(&u.script_pubkey),
+            satoshis: u.value.to_string(),
+            confirmations: u.confirmations.max(0) as u32,
+            coinbase: u.is_coinbase,
+        })
+        .collect();
+
+    let action = crate::ssp_relay::SspActionRecord {
+        wk_identity: wk_id,
+        chain: chain_id.to_string(),
+        path: path_str,
+        action: "tx".to_string(),
+        payload: partial_hex.clone(),
+        utxos: Some(action_utxos),
+    };
+
+    Ok(SspPreparedSend {
+        from_address: ssp_addr.address,
+        address_index: ssp_addr.address_index,
+        to_address: to_addr.to_string(),
+        amount_zat,
+        fee_zat,
+        change_zat: if change_zat >= 546 { change_zat } else { 0 },
+        partial_hex,
+        offline_sign_qr,
+        action,
+    })
+}
+
+/// Broadcasts a fully co-signed SSP raw transaction directly into the local mempool & P2P network.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn broadcast_ssp_signed_tx<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+    raw_tx: Vec<u8>,
+) -> Result<String, String> {
+    let txid = submit_raw_transaction(
+        chainstate,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        mempool_flags,
+        chain_params,
+        tx_announce,
+        true,
+        raw_tx,
+    )
+    .map_err(|e| e.message)?;
+    Ok(hash256_to_hex(&txid))
+}
+
+fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
     wallet: &Mutex<Wallet>,
     params: Vec<Value>,
     chain_params: &ChainParams,
@@ -10068,6 +10333,7 @@ fn rpc_sspstatus(
             "builtInRelay": crate::built_in_ssp_relay_addr().map(|a| format!("http://{a}")),
             "pairedIdentity": false,
             "pairedFlux": false,
+            "balance": 0.0,
             "pqVaultCount": 0
         }));
     };
@@ -10075,6 +10341,8 @@ fn rpc_sspstatus(
     let derived = vault
         .derive_flux_receive_addresses(chain_params.network)
         .unwrap_or_default();
+    let balance_zat =
+        ssp_spendable_balance(chainstate, mempool, &vault, chain_params.network).unwrap_or(0);
 
     Ok(json!({
         "initialized": true,
@@ -10084,6 +10352,7 @@ fn rpc_sspstatus(
         "wkIdentity": vault.wk_identity,
         "pairedIdentity": vault.is_paired_identity(),
         "pairedFlux": vault.is_paired_flux(),
+        "balance": balance_zat as f64 / COIN as f64,
         "identityPairingQr": vault.identity_pairing_qr(),
         "fluxPairingQr": vault.flux_pairing_qr(chain_params.network),
         "fluxAddresses": derived.iter().map(|a| json!({
@@ -10102,12 +10371,109 @@ fn rpc_sspstatus(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
     wallet: &Mutex<Wallet>,
     params: Vec<Value>,
     chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
+    let data_dir = {
+        let guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard.data_dir()
+    };
+    let vault = crate::ssp::SspVaultState::load(&data_dir)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_WALLET_ERROR,
+                "SSP vault not initialized; call `sspinit` and `ssppair` first",
+            )
+        })?;
+    if !vault.is_paired_flux() {
+        return Err(RpcError::new(
+            RPC_WALLET_ERROR,
+            "SSP Flux xpub not paired yet; call `ssppair` first",
+        ));
+    }
+
+    // Detect mode:
+    //   Simple 1-step mode (2..=4 args): [to_address, amount, fee?, post_to_relay?]
+    //   Explicit outpoint mode (4..=7 args where arg0 is a 64-hex txid): [txid, vout, to_address, amount, ...]
+    let is_explicit_outpoint = params.len() >= 4
+        && params[0]
+            .as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && params[1].as_u64().is_some();
+
+    if !is_explicit_outpoint {
+        if params.len() < 2 || params.len() > 4 {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "sspsend expects [to_address, amount, fee?, post_to_relay?] or [txid, vout, to_address, amount, address_index?, fee?, post_to_relay?]",
+            ));
+        }
+        let to_addr = params[0]
+            .as_str()
+            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "to_address must be a string"))?;
+        let amount_zat = parse_amount(&params[1])?;
+        let fee_zat = if let Some(fee_val) = params.get(2).filter(|v| !v.is_null()) {
+            parse_amount(fee_val)?
+        } else {
+            10_000
+        };
+        let post_to_relay = params.get(3).and_then(|v| v.as_bool()).unwrap_or(true);
+
+        let prepared = prepare_ssp_auto_send(
+            chainstate,
+            mempool,
+            &vault,
+            to_addr,
+            amount_zat,
+            fee_zat,
+            None,
+            chain_params,
+        )
+        .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+
+        let mut posted_to_relay = false;
+        if post_to_relay {
+            if vault.wk_identity.is_none() {
+                return Err(RpcError::new(
+                    RPC_WALLET_ERROR,
+                    "cannot post to relay before BTC identity pairing (wkIdentity missing)",
+                ));
+            }
+            let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
+            client
+                .post_action(&vault, &prepared.action)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+            posted_to_relay = true;
+        }
+
+        return Ok(json!({
+            "partialHex": prepared.partial_hex,
+            "offlineSignQr": prepared.offline_sign_qr,
+            "fromAddress": prepared.from_address,
+            "addressIndex": prepared.address_index,
+            "toAddress": prepared.to_address,
+            "amount": prepared.amount_zat as f64 / COIN as f64,
+            "fee": prepared.fee_zat as f64 / COIN as f64,
+            "change": prepared.change_zat as f64 / COIN as f64,
+            "postedToRelay": posted_to_relay,
+            "relayUrl": vault.relay_url,
+            "nextStep": "Approve the push notification on your SSP Key phone app (or poll status with `ssppollaction`)."
+        }));
+    }
+
     if params.len() < 4 || params.len() > 7 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -10140,28 +10506,9 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     } else {
         10_000
     };
-    let post_to_relay = params.get(6).and_then(|v| v.as_bool()).unwrap_or(false);
+    let post_to_relay = params.get(6).and_then(|v| v.as_bool()).unwrap_or(true);
 
-    let data_dir = {
-        let guard = wallet
-            .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.data_dir()
-    };
-    let vault = crate::ssp::SspVaultState::load(&data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
-        .ok_or_else(|| {
-            RpcError::new(
-                RPC_WALLET_ERROR,
-                "SSP vault not initialized; call `sspinit` and `ssppair` first",
-            )
-        })?;
-    if !vault.is_paired_flux() {
-        return Err(RpcError::new(
-            RPC_WALLET_ERROR,
-            "SSP Flux xpub not paired yet; call `ssppair` first",
-        ));
-    }
+    let _ = (mempool_policy, mempool_metrics, fee_estimator, mempool_flags, tx_announce);
 
     let w_xpub = crate::ssp::ExtendedPubKey::from_base58(&vault.wallet_flux_xpub)
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
@@ -10211,17 +10558,10 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     }];
     let change = utxo.value - total_out;
     if change >= 546 {
-        let change_addr = crate::ssp::derive_ssp_flux_address(
-            &w_xpub,
-            &k_xpub,
-            1,
-            vault.next_change_index,
-            chain_params.network,
-        )
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        // SSP Key (`consumerUtxo.ts`) identifies change by matching the request path's scriptPubKey.
         outputs.push(TxOut {
             value: change,
-            script_pubkey: change_addr.script_pubkey,
+            script_pubkey: ssp_addr.script_pubkey.clone(),
         });
     }
 
@@ -10302,7 +10642,7 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
             wk_identity: wk_id,
             chain: chain_id.to_string(),
             path: format!("0-{address_index}"),
-            action: "sign".to_string(),
+            action: "tx".to_string(),
             payload: partial_hex.clone(),
             utxos: Some(vec![crate::ssp_relay::SspActionUtxo {
                 txid: hash256_to_hex(&txid),
@@ -10323,13 +10663,87 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
         "partialHex": partial_hex,
         "offlineSignQr": offline_qr,
         "fromAddress": ssp_addr.address,
+        "addressIndex": address_index,
         "toAddress": to_addr,
         "amount": amount_zat as f64 / COIN as f64,
         "fee": fee_zat as f64 / COIN as f64,
         "postedToRelay": posted_to_relay,
         "relayUrl": vault.relay_url,
-        "nextStep": "Approve in SSP Key mobile app (via relay push or scan offlineSignQr), then broadcast the co-signed transaction with sendrawtransaction."
+        "nextStep": "Approve the push notification on your SSP Key phone app (or poll status with `ssppollaction`)."
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rpc_ssppollaction<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<Value, RpcError> {
+    if !params.is_empty() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "ssppollaction takes no parameters",
+        ));
+    }
+    let data_dir = {
+        let guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard.data_dir()
+    };
+    let vault = crate::ssp::SspVaultState::load(&data_dir)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+        .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "SSP vault not initialized"))?;
+    let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
+    let Some(rec) = client
+        .poll_action(&vault)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+    else {
+        return Ok(json!({ "status": "none" }));
+    };
+
+    match crate::ssp_relay::classify_tx_action_response(&rec) {
+        crate::ssp_relay::SspTxActionOutcome::Pending => Ok(json!({
+            "status": "pending",
+            "action": rec.action,
+            "chain": rec.chain,
+        })),
+        crate::ssp_relay::SspTxActionOutcome::ApprovedTxid(txid) => Ok(json!({
+            "status": "approved",
+            "txid": txid,
+            "broadcast": "phone",
+        })),
+        crate::ssp_relay::SspTxActionOutcome::ApprovedRawTx(raw_tx) => {
+            let txid = broadcast_ssp_signed_tx(
+                chainstate,
+                mempool,
+                mempool_policy,
+                mempool_metrics,
+                fee_estimator,
+                mempool_flags,
+                chain_params,
+                tx_announce,
+                raw_tx,
+            )
+            .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+            Ok(json!({
+                "status": "approved",
+                "txid": txid,
+                "broadcast": "local",
+            }))
+        }
+        crate::ssp_relay::SspTxActionOutcome::Rejected(reason) => Ok(json!({
+            "status": "rejected",
+            "reason": reason,
+        })),
+    }
 }
 
 fn rpc_verifymessage(params: Vec<Value>, chain_params: &ChainParams) -> Result<Value, RpcError> {
@@ -33399,9 +33813,22 @@ mod hardening_tests {
         assert_eq!(addrs.len(), 1);
         assert!(addrs[0]["address"].as_str().unwrap().starts_with("t3"));
 
-        let status = rpc_sspstatus(&wallet, vec![], &params).expect("sspstatus");
+        let store = Arc::new(fluxd_storage::memory::MemoryStore::new());
+        let blocks =
+            fluxd_chainstate::flatfiles::FlatFileStore::new(&dir.join("blocks"), 1024 * 1024)
+                .unwrap();
+        let undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
+            &dir.join("blocks"),
+            "undo",
+            1024 * 1024,
+        )
+        .unwrap();
+        let chainstate = ChainState::new(store, blocks, undo);
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let status = rpc_sspstatus(&chainstate, &mempool, &wallet, vec![], &params).expect("sspstatus");
         assert_eq!(status["pairedFlux"], json!(true));
         assert_eq!(status["pqVaultCount"], json!(1));
+        assert_eq!(status["balance"], json!(0.0));
 
         let _ = fs::remove_dir_all(&dir);
     }
