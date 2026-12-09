@@ -5,8 +5,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
+use fluxd_consensus::constants::{CMPHEADERS_VERSION, MAX_CMPCTBLOCK_DEPTH};
 use fluxd_consensus::params::ChainParams;
 use fluxd_consensus::Hash256;
+use fluxd_primitives::block::{Block, BlockHeader, CompactBlockHeader};
+use fluxd_primitives::compact_block::{BlockTransactions, CompactBlock};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_storage::KeyValueStore;
 use tokio::net::TcpListener;
@@ -15,8 +18,10 @@ use tokio::time::{timeout, Duration};
 
 use crate::mempool;
 use crate::p2p::{
-    build_addr_payload, build_headers_payload, build_inv_payload, parse_addr, parse_feefilter,
-    parse_getheaders, parse_inv, parse_reject, Peer, PeerKind, MSG_BLOCK, MSG_TX,
+    build_addr_payload, build_blocktxn_payload, build_cmpctblock_payload, build_cmpheaders_payload,
+    build_headers_payload, build_inv_payload, parse_addr, parse_feefilter, parse_getblocktxn,
+    parse_getheaders, parse_inv, parse_reject, parse_sendcmpct, Peer, PeerKind,
+    MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
 };
 use crate::stats::MempoolMetrics;
 
@@ -329,6 +334,11 @@ async fn handle_inbound_message<S: KeyValueStore>(
             }
         }
         "getheaders" => handle_getheaders(peer, limiter, chainstate, params, payload).await?,
+        "sendheaders" => {}
+        "sendcmpct" => {
+            let _ = parse_sendcmpct(payload);
+        }
+        "getblocktxn" => handle_getblocktxn(peer, limiter, chainstate, payload).await?,
         "inv" => handle_inv(peer, mempool, payload, known, requested).await?,
         "tx" => {
             handle_tx(
@@ -633,10 +643,22 @@ async fn handle_getheaders<S: KeyValueStore>(
         return Ok(());
     }
 
+    let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
+    let use_compact_headers =
+        peer.remote_version() >= CMPHEADERS_VERSION && start_height < latest_checkpoint;
+
+    let max_count = if use_compact_headers {
+        MAX_CMPHEADERS_RESULTS as i32
+    } else {
+        160
+    };
     let mut end_height = start_height
-        .saturating_add(160)
+        .saturating_add(max_count)
         .saturating_sub(1)
         .min(tip_height);
+    if use_compact_headers {
+        end_height = end_height.min(latest_checkpoint.saturating_sub(1));
+    }
     if request.stop != [0u8; 32] {
         if let Some(stop_entry) = chainstate
             .header_entry(&request.stop)
@@ -653,6 +675,31 @@ async fn handle_getheaders<S: KeyValueStore>(
                 }
             }
         }
+    }
+
+    if use_compact_headers {
+        let mut compact_headers = Vec::new();
+        for height in start_height..=end_height {
+            let Some(hash) = chainstate
+                .header_ancestor_hash(&tip_hash, height)
+                .map_err(|err| err.to_string())?
+            else {
+                break;
+            };
+            let Some(bytes) = chainstate
+                .block_header_bytes(&hash)
+                .map_err(|err| err.to_string())?
+            else {
+                break;
+            };
+            let Ok(header) = BlockHeader::consensus_decode(&bytes) else {
+                break;
+            };
+            compact_headers.push(CompactBlockHeader::from_header(header));
+        }
+        let payload = build_cmpheaders_payload(&compact_headers);
+        send_message_limited(peer, limiter, "cmpheaders", &payload).await?;
+        return Ok(());
     }
 
     let mut headers: Vec<Vec<u8>> = Vec::new();
@@ -696,7 +743,7 @@ async fn handle_getdata<S: KeyValueStore>(
         }
         processed += 1;
         match inv.inv_type {
-            MSG_BLOCK => {
+            MSG_BLOCK | MSG_CMPCT_BLOCK => {
                 let location = match chainstate
                     .block_location(&inv.hash)
                     .map_err(|err| err.to_string())?
@@ -717,6 +764,34 @@ async fn handle_getdata<S: KeyValueStore>(
                     }
                     Err(err) => return Err(err.to_string()),
                 };
+                if inv.inv_type == MSG_CMPCT_BLOCK {
+                    let tip_height = chainstate
+                        .best_block()
+                        .ok()
+                        .flatten()
+                        .map(|t| t.height)
+                        .unwrap_or(0);
+                    let block_height = chainstate
+                        .header_entry(&inv.hash)
+                        .ok()
+                        .flatten()
+                        .map(|e| e.height)
+                        .unwrap_or(-1);
+                    let within_depth =
+                        block_height >= 0 && tip_height.saturating_sub(block_height) <= MAX_CMPCTBLOCK_DEPTH;
+                    if within_depth {
+                        if let Ok(block) = Block::consensus_decode(&block_bytes) {
+                            let nonce: u64 = rand::random();
+                            if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
+                                if let Ok(payload) = build_cmpctblock_payload(&cmpct) {
+                                    send_message_limited(peer, limiter, "cmpctblock", &payload)
+                                        .await?;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 send_message_limited(peer, limiter, "block", &block_bytes).await?;
             }
             MSG_TX => {
@@ -745,6 +820,55 @@ async fn handle_getdata<S: KeyValueStore>(
         send_message_limited(peer, limiter, "notfound", &payload).await?;
     }
     Ok(())
+}
+
+async fn handle_getblocktxn<S: KeyValueStore>(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    chainstate: &ChainState<S>,
+    payload: &[u8],
+) -> Result<(), String> {
+    const MAX_GETBLOCKTXN_DEPTH: i32 = 15;
+    let req = parse_getblocktxn(payload)?;
+    let Some(entry) = chainstate
+        .header_entry(&req.block_hash)
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(());
+    };
+    let tip_height = chainstate
+        .best_block()
+        .map_err(|err| err.to_string())?
+        .map(|t| t.height)
+        .unwrap_or(-1);
+    if tip_height.saturating_sub(entry.height) > MAX_GETBLOCKTXN_DEPTH {
+        return Ok(());
+    }
+    let Some(loc) = chainstate
+        .block_location(&req.block_hash)
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(());
+    };
+    let Ok(block_bytes) = chainstate.read_block(loc) else {
+        return Ok(());
+    };
+    let Ok(block) = Block::consensus_decode(&block_bytes) else {
+        return Ok(());
+    };
+    let mut txn = Vec::with_capacity(req.indexes.len());
+    for &idx in &req.indexes {
+        let Some(tx) = block.transactions.get(idx as usize) else {
+            return Err("getblocktxn index out of bounds".to_string());
+        };
+        txn.push(tx.clone());
+    }
+    let resp = BlockTransactions {
+        block_hash: req.block_hash,
+        txn,
+    };
+    let payload = build_blocktxn_payload(&resp)?;
+    send_message_limited(peer, limiter, "blocktxn", &payload).await
 }
 
 async fn request_txids(peer: &mut Peer, txids: &[Hash256]) -> Result<(), String> {

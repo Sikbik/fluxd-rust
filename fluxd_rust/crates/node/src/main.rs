@@ -81,7 +81,7 @@ use fluxd_consensus::{
 };
 use fluxd_fluxnode::storage::FluxnodeRecord;
 use fluxd_pow::validation as pow_validation;
-use fluxd_primitives::block::{Block, BlockHeader, CURRENT_VERSION};
+use fluxd_primitives::block::{Block, BlockHeader, CompactBlockHeader, CURRENT_VERSION};
 use fluxd_primitives::encoding::{Decoder, Encoder};
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
@@ -100,8 +100,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::p2p::{
-    parse_addr, parse_headers, parse_inv, parse_reject, NetTotals, Peer, PeerKind, PeerRegistry,
-    NODE_NETWORK, NODE_NETWORK_LIMITED,
+    parse_addr, parse_cmpheaders, parse_headers, parse_inv, parse_reject, NetTotals, Peer,
+    PeerKind, PeerRegistry, NODE_NETWORK, NODE_NETWORK_LIMITED,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -5143,6 +5143,70 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+enum HeaderBatch {
+    Full(Vec<BlockHeader>),
+    Compact(Vec<CompactBlockHeader>),
+}
+
+impl HeaderBatch {
+    fn is_empty(&self) -> bool {
+        match self {
+            HeaderBatch::Full(v) => v.is_empty(),
+            HeaderBatch::Compact(v) => v.is_empty(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            HeaderBatch::Full(v) => v.len(),
+            HeaderBatch::Compact(v) => v.len(),
+        }
+    }
+
+    fn first_prev_block(&self) -> Option<Hash256> {
+        match self {
+            HeaderBatch::Full(v) => v.first().map(|h| h.prev_block),
+            HeaderBatch::Compact(v) => v.first().map(|h| h.header.prev_block),
+        }
+    }
+
+    fn last_hash(&self) -> Option<Hash256> {
+        match self {
+            HeaderBatch::Full(v) => v.last().map(|h| h.hash()),
+            HeaderBatch::Compact(v) => v.last().map(|h| h.block_hash()),
+        }
+    }
+
+    fn is_contiguous(&self) -> bool {
+        match self {
+            HeaderBatch::Full(v) => headers_are_contiguous(v),
+            HeaderBatch::Compact(v) => v
+                .windows(2)
+                .all(|pair| pair[1].header.prev_block == pair[0].block_hash()),
+        }
+    }
+
+    fn split_off_at(self, at: usize) -> (Self, Self) {
+        match self {
+            HeaderBatch::Full(mut v) => {
+                let rem = v.split_off(at);
+                (HeaderBatch::Full(v), HeaderBatch::Full(rem))
+            }
+            HeaderBatch::Compact(mut v) => {
+                let rem = v.split_off(at);
+                (HeaderBatch::Compact(v), HeaderBatch::Compact(rem))
+            }
+        }
+    }
+
+    fn empty_like(&self) -> Self {
+        match self {
+            HeaderBatch::Full(_) => HeaderBatch::Full(Vec::new()),
+            HeaderBatch::Compact(_) => HeaderBatch::Compact(Vec::new()),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn header_sync_loop<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: Arc<ChainState<S>>,
@@ -5151,7 +5215,7 @@ async fn header_sync_loop<S: KeyValueStore + Send + Sync + 'static>(
     addr_book: Arc<AddrBook>,
     allow_addr_book: bool,
     peer_book: Arc<HeaderPeerBook>,
-    header_tx: mpsc::Sender<Vec<BlockHeader>>,
+    header_tx: mpsc::Sender<HeaderBatch>,
     header_lead: i32,
     header_peers: usize,
     header_metrics: Arc<HeaderMetrics>,
@@ -5190,7 +5254,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
     addr_book: Arc<AddrBook>,
     allow_addr_book: bool,
     peer_book: Arc<HeaderPeerBook>,
-    header_tx: mpsc::Sender<Vec<BlockHeader>>,
+    header_tx: mpsc::Sender<HeaderBatch>,
     header_lead: i32,
     header_peers: usize,
     download_state: &mut HeaderDownloadState,
@@ -5333,14 +5397,15 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                         continue;
                     }
                     peer_book.record_success(peer_addr);
-                    if !headers_are_contiguous(&headers) {
+                    if !headers.is_contiguous() {
                         log_warn!("non-continuous headers sequence from peer");
                         peer_book.record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
                         addr_book.record_failure(peer_addr);
                         break;
                     }
-                    if headers[0].prev_block != download_state.tip_hash {
-                        let prev = headers[0].prev_block;
+                    let first_prev = headers.first_prev_block().unwrap_or([0u8; 32]);
+                    if first_prev != download_state.tip_hash {
+                        let prev = first_prev;
                         let prev_entry = download_state
                             .pending
                             .get(&prev)
@@ -5369,13 +5434,28 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                         }
                     }
                     let validate_start = Instant::now();
-                    if let Err(err) = chainstate.validate_headers_batch_with_cache(
-                        &headers,
-                        &params.consensus,
-                        &mut download_state.pending,
-                        false, // skip PoW here; commit loop validates in parallel
-                        &mut download_state.cache,
-                    ) {
+                    let val_res = match &headers {
+                        HeaderBatch::Full(full) => chainstate
+                            .validate_headers_batch_with_cache(
+                                full,
+                                &params.consensus,
+                                &mut download_state.pending,
+                                false, // skip PoW here; commit loop validates in parallel
+                                &mut download_state.cache,
+                            )
+                            .map(|_| ()),
+                        HeaderBatch::Compact(compact) => {
+                            download_state.cache = HeaderValidationCache::default();
+                            chainstate
+                                .validate_compact_headers_batch(
+                                    compact,
+                                    &params.consensus,
+                                    &mut download_state.pending,
+                                )
+                                .map(|_| ())
+                        }
+                    };
+                    if let Err(err) = val_res {
                         log_warn!("header validation failed: {err}");
                         download_state.reset(chainstate.as_ref(), &params)?;
                         peer_book.record_failure(peer_addr);
@@ -5383,8 +5463,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                         break;
                     }
                     header_metrics.record_validate(headers.len() as u64, validate_start.elapsed());
-                    if let Some(last) = headers.last() {
-                        let hash = last.hash();
+                    if let Some(hash) = headers.last_hash() {
                         if let Some(entry) = download_state.pending.get(&hash) {
                             download_state.tip_hash = hash;
                             download_state.tip_height = entry.height;
@@ -5749,28 +5828,35 @@ fn headers_are_contiguous(headers: &[BlockHeader]) -> bool {
 fn commit_headers_batch<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     params: &ChainParams,
-    headers: &[BlockHeader],
+    headers: &HeaderBatch,
     header_verify_workers: usize,
     header_metrics: &HeaderMetrics,
 ) -> Result<(), String> {
     if headers.is_empty() {
         return Ok(());
     }
-    if header_verify_workers > 1 {
-        let pow_start = Instant::now();
-        prevalidate_pow_headers(chainstate, params, headers, header_verify_workers)?;
-        header_metrics.record_pow(headers.len() as u64, pow_start.elapsed());
-    }
     let commit_start = Instant::now();
     let mut batch = WriteBatch::new();
-    let entries = if header_verify_workers > 1 {
-        chainstate
-            .insert_headers_batch_with_pow(headers, &params.consensus, &mut batch, false)
-            .map_err(|err| err.to_string())?
-    } else {
-        chainstate
-            .insert_headers_batch(headers, &params.consensus, &mut batch)
-            .map_err(|err| err.to_string())?
+    let entries = match headers {
+        HeaderBatch::Full(full) => {
+            if header_verify_workers > 1 {
+                let pow_start = Instant::now();
+                prevalidate_pow_headers(chainstate, params, full, header_verify_workers)?;
+                header_metrics.record_pow(full.len() as u64, pow_start.elapsed());
+            }
+            if header_verify_workers > 1 {
+                chainstate
+                    .insert_headers_batch_with_pow(full, &params.consensus, &mut batch, false)
+                    .map_err(|err| err.to_string())?
+            } else {
+                chainstate
+                    .insert_headers_batch(full, &params.consensus, &mut batch)
+                    .map_err(|err| err.to_string())?
+            }
+        }
+        HeaderBatch::Compact(compact) => chainstate
+            .insert_compact_headers_batch(compact, &params.consensus, &mut batch)
+            .map_err(|err| err.to_string())?,
     };
     chainstate
         .commit_batch(batch)
@@ -5780,7 +5866,7 @@ fn commit_headers_batch<S: KeyValueStore>(
     if let Some((_, last_entry)) = entries.last() {
         if let Ok(Some(best)) = chainstate.best_header() {
             if last_entry.height > best.height {
-                let last_hash = headers.last().map(|header| header.hash());
+                let last_hash = headers.last_hash();
                 let work_cmp = match last_entry.chainwork.cmp(&best.chainwork) {
                     Ordering::Greater => "gt",
                     Ordering::Equal => "eq",
@@ -5909,7 +5995,7 @@ fn prevalidate_pow_headers<S: KeyValueStore>(
 
 #[allow(clippy::too_many_arguments)]
 async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
-    mut header_rx: mpsc::Receiver<Vec<BlockHeader>>,
+    mut header_rx: mpsc::Receiver<HeaderBatch>,
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     write_lock: Arc<Mutex<()>>,
@@ -5919,7 +6005,7 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
     header_metrics: Arc<HeaderMetrics>,
 ) -> Result<(), String> {
     const MAX_PENDING_HEADER_BATCHES: usize = 64;
-    let mut pending: HashMap<Hash256, Vec<BlockHeader>> = HashMap::new();
+    let mut pending: HashMap<Hash256, HeaderBatch> = HashMap::new();
     while let Some(headers) = header_rx.recv().await {
         if headers.is_empty() {
             continue;
@@ -5967,17 +6053,17 @@ fn queue_or_commit_headers<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     params: &ChainParams,
     write_lock: &Mutex<()>,
-    pending: &mut HashMap<Hash256, Vec<BlockHeader>>,
+    pending: &mut HashMap<Hash256, HeaderBatch>,
     max_pending_batches: usize,
     header_lead: i32,
     header_verify_workers: usize,
     header_metrics: &HeaderMetrics,
-    headers: Vec<BlockHeader>,
+    headers: HeaderBatch,
 ) -> Result<(), String> {
     if headers.is_empty() {
         return Ok(());
     }
-    let prev = headers[0].prev_block;
+    let prev = headers.first_prev_block().unwrap_or([0u8; 32]);
     let prev_exists = if prev == params.consensus.hash_genesis_block {
         true
     } else {
@@ -6019,8 +6105,8 @@ fn queue_or_commit_headers<S: KeyValueStore>(
         header_metrics,
     )?;
     if let Some(queued) = remainder {
-        if let Some(last) = commit_headers.last() {
-            pending.entry(last.hash()).or_insert(queued);
+        if let Some(last_hash) = commit_headers.last_hash() {
+            pending.entry(last_hash).or_insert(queued);
         }
     }
     Ok(())
@@ -6030,7 +6116,7 @@ fn drain_ready_header_batches<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     params: &ChainParams,
     write_lock: &Mutex<()>,
-    pending: &mut HashMap<Hash256, Vec<BlockHeader>>,
+    pending: &mut HashMap<Hash256, HeaderBatch>,
     header_lead: i32,
     header_verify_workers: usize,
     header_metrics: &HeaderMetrics,
@@ -6076,8 +6162,8 @@ fn drain_ready_header_batches<S: KeyValueStore>(
                     header_metrics,
                 )?;
                 if let Some(queued) = remainder {
-                    if let Some(last) = commit_headers.last() {
-                        pending.entry(last.hash()).or_insert(queued);
+                    if let Some(last_hash) = commit_headers.last_hash() {
+                        pending.entry(last_hash).or_insert(queued);
                     }
                 }
                 did_commit = true;
@@ -6095,8 +6181,8 @@ fn split_headers_by_lead<S: KeyValueStore>(
     params: &ChainParams,
     header_lead: i32,
     prev_hash: Hash256,
-    mut headers: Vec<BlockHeader>,
-) -> Result<(Vec<BlockHeader>, Option<Vec<BlockHeader>>), String> {
+    headers: HeaderBatch,
+) -> Result<(HeaderBatch, Option<HeaderBatch>), String> {
     if headers.is_empty() {
         return Ok((headers, None));
     }
@@ -6121,14 +6207,15 @@ fn split_headers_by_lead<S: KeyValueStore>(
     };
     let allowed = max_height.saturating_sub(prev_height);
     if allowed <= 0 {
-        return Ok((Vec::new(), Some(headers)));
+        let empty = headers.empty_like();
+        return Ok((empty, Some(headers)));
     }
     let allowed = allowed as usize;
     if allowed >= headers.len() {
         return Ok((headers, None));
     }
-    let remainder = headers.split_off(allowed);
-    Ok((headers, Some(remainder)))
+    let (head, remainder) = headers.split_off_at(allowed);
+    Ok((head, Some(remainder)))
 }
 
 fn refresh_header_cursor<S: KeyValueStore>(
@@ -7268,12 +7355,13 @@ fn connect_stored_unconnected_blocks<S: KeyValueStore>(
 async fn request_headers(
     peer: &mut Peer,
     locator: &[fluxd_consensus::Hash256],
-) -> Result<Vec<fluxd_primitives::block::BlockHeader>, String> {
+) -> Result<HeaderBatch, String> {
     peer.send_getheaders(locator).await?;
     loop {
         let (command, payload) = read_message_with_timeout(peer).await?;
         match command.as_str() {
-            "headers" => return parse_headers(&payload),
+            "headers" => return parse_headers(&payload).map(HeaderBatch::Full),
+            "cmpheaders" => return parse_cmpheaders(&payload).map(HeaderBatch::Compact),
             _ => handle_aux_message(peer, &command, &payload).await?,
         }
     }

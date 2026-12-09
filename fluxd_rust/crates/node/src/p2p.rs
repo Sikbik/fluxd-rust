@@ -4,8 +4,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fluxd_consensus::constants::PROTOCOL_VERSION;
-use fluxd_primitives::block::BlockHeader;
+use fluxd_consensus::constants::{PROTOCOL_VERSION, SENDHEADERS_VERSION};
+use fluxd_primitives::block::{BlockHeader, CompactBlockHeader};
+use fluxd_primitives::compact_block::{
+    BlockTransactions, BlockTransactionsRequest, CompactBlock,
+};
 use fluxd_primitives::encoding::{Decoder, Encoder};
 use fluxd_primitives::hash::sha256d;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,6 +17,7 @@ use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 const MAX_PAYLOAD_SIZE: usize = 4 * 1024 * 1024;
 const MAX_HEADERS_RESULTS: usize = 160;
+pub const MAX_CMPHEADERS_RESULTS: usize = 2000;
 const MAX_ADDR_RESULTS: usize = 1000;
 const MAX_INV_RESULTS: usize = 50_000;
 const MIN_PEER_PROTO_VERSION: i32 = 170_002;
@@ -22,6 +26,8 @@ pub const NODE_NETWORK: u64 = 1;
 pub const NODE_NETWORK_LIMITED: u64 = 1 << 10;
 pub const MSG_TX: u32 = 1;
 pub const MSG_BLOCK: u32 = 2;
+/// Flux v9.1.0 BIP 152 compact block inv type (11; type 4 is MSG_SPORK on Flux).
+pub const MSG_CMPCT_BLOCK: u32 = 11;
 const SEND_TIMEOUT_SECS: u64 = 10;
 const HANDSHAKE_READ_TIMEOUT_SECS: u64 = 30;
 const USER_AGENT: &str = concat!("/fluxd-rust:", env!("CARGO_PKG_VERSION"), "/");
@@ -475,6 +481,10 @@ impl Peer {
                 _ => {}
             }
         }
+        if self.remote_version >= SENDHEADERS_VERSION {
+            let _ = self.send_sendheaders().await;
+            let _ = self.send_sendcmpct(false, 1).await;
+        }
         Ok(())
     }
 
@@ -547,6 +557,72 @@ impl Peer {
     pub async fn send_ping(&mut self, nonce: u64) -> Result<(), String> {
         self.send_message("ping", &nonce.to_le_bytes()).await
     }
+
+    pub async fn send_sendheaders(&mut self) -> Result<(), String> {
+        self.send_message("sendheaders", &[]).await
+    }
+
+    pub async fn send_sendcmpct(&mut self, high_bandwidth: bool, version: u64) -> Result<(), String> {
+        let payload = build_sendcmpct_payload(high_bandwidth, version);
+        self.send_message("sendcmpct", &payload).await
+    }
+}
+
+pub fn build_sendcmpct_payload(high_bandwidth: bool, version: u64) -> Vec<u8> {
+    let mut encoder = Encoder::new();
+    encoder.write_u8(u8::from(high_bandwidth));
+    encoder.write_u64_le(version);
+    encoder.into_inner()
+}
+
+pub fn parse_sendcmpct(payload: &[u8]) -> Result<(bool, u64), String> {
+    let mut decoder = Decoder::new(payload);
+    let flag = decoder.read_u8().map_err(|err| err.to_string())? != 0;
+    let version = decoder.read_u64_le().map_err(|err| err.to_string())?;
+    if !decoder.is_empty() {
+        return Err("trailing bytes in sendcmpct payload".to_string());
+    }
+    Ok((flag, version))
+}
+
+pub fn parse_cmpheaders(payload: &[u8]) -> Result<Vec<CompactBlockHeader>, String> {
+    let mut decoder = Decoder::new(payload);
+    let count = decoder.read_varint().map_err(|err| err.to_string())?;
+    let count = usize::try_from(count).map_err(|_| "cmpheaders count too large".to_string())?;
+    if count > MAX_CMPHEADERS_RESULTS {
+        return Err("cmpheaders count too large".to_string());
+    }
+    let mut headers = Vec::with_capacity(decoder.bounded_capacity(count, 108));
+    for _ in 0..count {
+        let header =
+            CompactBlockHeader::consensus_decode_from(&mut decoder).map_err(|err| err.to_string())?;
+        headers.push(header);
+    }
+    if !decoder.is_empty() {
+        return Err("trailing bytes in cmpheaders payload".to_string());
+    }
+    Ok(headers)
+}
+
+pub fn build_cmpheaders_payload(headers: &[CompactBlockHeader]) -> Vec<u8> {
+    let mut encoder = Encoder::new();
+    encoder.write_varint(headers.len() as u64);
+    for header in headers {
+        header.consensus_encode_into(&mut encoder);
+    }
+    encoder.into_inner()
+}
+
+pub fn build_cmpctblock_payload(block: &CompactBlock) -> Result<Vec<u8>, String> {
+    block.consensus_encode().map_err(|err| err.to_string())
+}
+
+pub fn parse_getblocktxn(payload: &[u8]) -> Result<BlockTransactionsRequest, String> {
+    BlockTransactionsRequest::consensus_decode(payload).map_err(|err| err.to_string())
+}
+
+pub fn build_blocktxn_payload(resp: &BlockTransactions) -> Result<Vec<u8>, String> {
+    resp.consensus_encode().map_err(|err| err.to_string())
 }
 
 pub fn parse_pong_nonce(payload: &[u8]) -> Option<u64> {
@@ -918,5 +994,30 @@ mod tests {
         let lite_info = parse_version(&lite).expect("parse lite version");
         assert_eq!(lite_info.services, NODE_NETWORK_LIMITED);
         assert_eq!(lite_info.services & NODE_NETWORK, 0);
+    }
+
+    #[test]
+    fn sendcmpct_and_cmpheaders_wire_roundtrip() {
+        let raw = build_sendcmpct_payload(true, 1);
+        assert_eq!(raw.len(), 9);
+        assert_eq!(parse_sendcmpct(&raw).expect("parse sendcmpct"), (true, 1));
+
+        let hdr = BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: [0x11; 32],
+            merkle_root: [0x22; 32],
+            final_sapling_root: [0x33; 32],
+            time: 1_700_000_000,
+            bits: 0x1d00_ffff,
+            nonce: [0x44; 32],
+            solution: vec![0x99; 1344],
+            nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let compact = vec![CompactBlockHeader::from_header(hdr)];
+        let payload = build_cmpheaders_payload(&compact);
+        let decoded = parse_cmpheaders(&payload).expect("parse cmpheaders");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].block_hash(), compact[0].block_hash());
     }
 }
