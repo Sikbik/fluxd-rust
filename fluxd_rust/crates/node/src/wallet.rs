@@ -992,17 +992,21 @@ impl Wallet {
             .keys
             .iter()
             .any(|existing| existing.key_hash == key.key_hash)
-            || self
-                .keypool
-                .iter()
-                .any(|entry| entry.key.key_hash == key.key_hash)
         {
             return Ok(());
         }
+        let promoted_from_pool = self
+            .keypool
+            .iter()
+            .position(|entry| entry.key.key_hash == key.key_hash)
+            .and_then(|pos| self.keypool.remove(pos).map(|entry| (pos, entry)));
         let prev_len = self.keys.len();
         self.keys.push(key);
         if let Err(err) = self.save() {
             self.keys.truncate(prev_len);
+            if let Some((pos, entry)) = promoted_from_pool {
+                self.keypool.insert(pos.min(self.keypool.len()), entry);
+            }
             return Err(err);
         }
         self.revision = self.revision.saturating_add(1);
@@ -1786,6 +1790,7 @@ impl Wallet {
         compressed: bool,
         is_change: bool,
     ) -> Result<String, WalletError> {
+        self.lock_if_expired();
         let prev_key_len = self.keys.len();
         let mut change_added = None;
 
@@ -1794,7 +1799,7 @@ impl Wallet {
         } else {
             None
         };
-        let reserved = match popped.as_ref() {
+        let mut reserved = match popped.as_ref() {
             Some(entry) => entry.key.clone(),
             None => {
                 self.require_unlocked()?;
@@ -1805,6 +1810,12 @@ impl Wallet {
         let added_keypool = if self.can_generate_keys() {
             self.ensure_keypool_minimum(DEFAULT_KEYPOOL_SIZE)?
         } else {
+            if self.is_encrypted() {
+                if let Some(secret) = reserved.secret.as_mut() {
+                    secret.zeroize();
+                }
+                reserved.secret = None;
+            }
             0
         };
 
@@ -1949,11 +1960,6 @@ impl Wallet {
     }
 
     pub fn backup_to(&mut self, destination: &Path) -> Result<(), WalletError> {
-        if destination == self.path.as_path() {
-            return Err(WalletError::InvalidData(
-                "backup destination must differ from wallet.dat",
-            ));
-        }
         if let Ok(meta) = fs::metadata(destination) {
             if meta.is_dir() {
                 return Err(WalletError::InvalidData(
@@ -1962,10 +1968,29 @@ impl Wallet {
             }
         }
 
-        if fs::metadata(&self.path).is_err() {
-            self.save()?;
+        // Flush latest state before checking canonical paths and copying.
+        self.save()?;
+
+        let src_canonical = fs::canonicalize(&self.path)?;
+        let dst_canonical = if destination.exists() {
+            fs::canonicalize(destination)?
+        } else {
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let file_name = destination
+                .file_name()
+                .ok_or(WalletError::InvalidData("invalid backup destination"))?;
+            fs::canonicalize(parent)?.join(file_name)
+        };
+        if dst_canonical == src_canonical {
+            return Err(WalletError::InvalidData(
+                "backup destination must differ from wallet.dat",
+            ));
         }
-        let bytes = fs::read(&self.path)?;
+
+        let bytes = fs::read(&src_canonical)?;
         write_file_atomic(destination, &bytes)?;
         Ok(())
     }
@@ -3541,5 +3566,69 @@ mod tests {
             .dump_wif_for_address(&generated_addr)
             .expect("dump after rotation")
             .is_some());
+    }
+
+    #[test]
+    fn expired_unlock_does_not_retain_secret_in_keys_on_keypool_reserve() {
+        let data_dir = temp_data_dir("fluxd-wallet-expired-keypool-test");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        wallet.refill_keypool(4).expect("refill keypool");
+        wallet.encryptwallet("pass").expect("encrypt");
+        wallet.walletpassphrase("pass", 60).expect("unlock");
+        // Simulate an already-expired unlock window right before reserving from keypool.
+        wallet.unlocked_until = 1;
+
+        let addr = wallet
+            .generate_new_address(true)
+            .expect("reserve from keypool after expiry");
+        assert!(matches!(
+            wallet.dump_wif_for_address(&addr),
+            Err(WalletError::WalletLocked)
+        ));
+        assert!(wallet.keys.iter().all(|k| k.secret.is_none()));
+    }
+
+    #[test]
+    fn import_wif_promotes_keypool_key_for_signing_and_dumping() {
+        let data_dir = temp_data_dir("fluxd-wallet-import-keypool-test");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        wallet.refill_keypool(4).expect("refill keypool");
+        let pooled = wallet.keypool.front().expect("keypool entry").key.clone();
+        let pooled_secret = pooled.secret.expect("unencrypted keypool secret");
+        let pooled_wif = secret_key_to_wif(&pooled_secret, Network::Regtest, pooled.compressed);
+        let pooled_addr = pooled.address(Network::Regtest).expect("pooled address");
+        let pooled_spk = pooled.p2pkh_script_pubkey().expect("pooled spk");
+
+        wallet
+            .import_wif(&pooled_wif)
+            .expect("import keypool wif");
+        assert_eq!(
+            wallet
+                .dump_wif_for_address(&pooled_addr)
+                .expect("dump promoted key"),
+            Some(pooled_wif)
+        );
+        assert!(wallet
+            .signing_key_for_script_pubkey(&pooled_spk)
+            .expect("signing key lookup")
+            .is_some());
+    }
+
+    #[test]
+    fn backup_to_rejects_same_canonical_path() {
+        let data_dir = temp_data_dir("fluxd-wallet-backup-canonical-test");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        let same_via_dot = data_dir.join(".").join("wallet.dat");
+        assert!(wallet.backup_to(&same_via_dot).is_err());
+
+        let backup_path = data_dir.join("wallet.bak");
+        wallet.backup_to(&backup_path).expect("valid backup");
+        assert!(backup_path.exists());
     }
 }
