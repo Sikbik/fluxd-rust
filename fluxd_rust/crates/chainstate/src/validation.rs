@@ -202,32 +202,70 @@ pub fn validate_block_with_txids_and_size(
 
     let validate_start = Instant::now();
     validate_header(block, height, params, flags)?;
-    let txids: Vec<Hash256> = block
-        .transactions
-        .iter()
-        .map(|tx| tx.txid())
-        .collect::<Result<Vec<_>, _>>()?;
+    const PARALLEL_TX_THRESHOLD: usize = 16;
+    let txids: Vec<Hash256> = if block.transactions.len() >= PARALLEL_TX_THRESHOLD {
+        block
+            .transactions
+            .par_iter()
+            .map(|tx| tx.txid())
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        block
+            .transactions
+            .iter()
+            .map(|tx| tx.txid())
+            .collect::<Result<Vec<_>, _>>()?
+    };
     validate_merkle_root(block, &txids)?;
     if height > 20 && !coinbase_height_matches(&block.transactions[0], height) {
         return Err(ValidationError::InvalidBlock("coinbase height mismatch"));
     }
 
     let branch_id = current_epoch_branch_id(height, &params.upgrades);
-    let mut seen_txids = HashSet::with_capacity(txids.len());
-    let mut fluxnode_outpoints = HashSet::new();
-    let mut shielded_txs: Vec<&Transaction> = Vec::new();
+    let block_time = block.header.time as i64;
     let mut tx_flags = flags.clone();
     if flags.check_shielded {
         tx_flags.check_shielded = false;
     }
-    for (index, tx) in block.transactions.iter().enumerate() {
-        let block_time = block.header.time as i64;
-        if !is_final_tx(tx, height, block_time) {
-            return Err(ValidationError::InvalidTransaction(
-                "transaction is not final",
-            ));
+    let sigops: u32 = if block.transactions.len() >= PARALLEL_TX_THRESHOLD {
+        let per_tx_sigops: Vec<u32> = block
+            .transactions
+            .par_iter()
+            .enumerate()
+            .map(|(index, tx)| -> Result<u32, ValidationError> {
+                if !is_final_tx(tx, height, block_time) {
+                    return Err(ValidationError::InvalidTransaction(
+                        "transaction is not final",
+                    ));
+                }
+                validate_transaction(tx, index == 0, height, params, branch_id, &tx_flags)?;
+                Ok(tx_legacy_sigops(tx))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        per_tx_sigops
+            .into_iter()
+            .fold(0u32, u32::saturating_add)
+    } else {
+        let mut total_sigops = 0u32;
+        for (index, tx) in block.transactions.iter().enumerate() {
+            if !is_final_tx(tx, height, block_time) {
+                return Err(ValidationError::InvalidTransaction(
+                    "transaction is not final",
+                ));
+            }
+            validate_transaction(tx, index == 0, height, params, branch_id, &tx_flags)?;
+            total_sigops = total_sigops.saturating_add(tx_legacy_sigops(tx));
         }
-        validate_transaction(tx, index == 0, height, params, branch_id, &tx_flags)?;
+        total_sigops
+    };
+    if sigops > MAX_BLOCK_SIGOPS {
+        return Err(ValidationError::InvalidBlock("block sigops limit exceeded"));
+    }
+
+    let mut seen_txids = HashSet::with_capacity(txids.len());
+    let mut fluxnode_outpoints = HashSet::new();
+    let mut shielded_txs: Vec<&Transaction> = Vec::new();
+    for (index, tx) in block.transactions.iter().enumerate() {
         let txid = txids
             .get(index)
             .copied()
@@ -253,10 +291,6 @@ pub fn validate_block_with_txids_and_size(
         {
             shielded_txs.push(tx);
         }
-    }
-    let sigops = block_sigops(block);
-    if sigops > MAX_BLOCK_SIGOPS {
-        return Err(ValidationError::InvalidBlock("block sigops limit exceeded"));
     }
 
     if flags.check_shielded && !shielded_txs.is_empty() {
@@ -808,19 +842,17 @@ fn push_data(script: &mut Vec<u8>, data: &[u8]) {
     script.extend_from_slice(data);
 }
 
-fn block_sigops(block: &Block) -> u32 {
+fn tx_legacy_sigops(tx: &Transaction) -> u32 {
     let mut total = 0u32;
-    for tx in &block.transactions {
-        for input in &tx.vin {
-            total = total.saturating_add(
-                u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX),
-            );
-        }
-        for output in &tx.vout {
-            total = total.saturating_add(
-                u32::try_from(script_sigop_count(&output.script_pubkey, false)).unwrap_or(u32::MAX),
-            );
-        }
+    for input in &tx.vin {
+        total = total.saturating_add(
+            u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX),
+        );
+    }
+    for output in &tx.vout {
+        total = total.saturating_add(
+            u32::try_from(script_sigop_count(&output.script_pubkey, false)).unwrap_or(u32::MAX),
+        );
     }
     total
 }
