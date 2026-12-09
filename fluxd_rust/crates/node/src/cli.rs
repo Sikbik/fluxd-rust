@@ -1,0 +1,1648 @@
+//! Everyday user-friendly CLI subcommands and built-in pure-Rust JSON-RPC client.
+//!
+//! Designed so non-technical users can manage a Flux node with single-word commands
+//! (`fluxd-rust start`, `fluxd-rust lite`, `fluxd-rust status`, `fluxd-rust stop`,
+//! `fluxd-rust doctor`, `fluxd-rust setup`) while preserving full power-user RPC and flag control.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use fluxd_consensus::params::Network;
+use fluxd_shielded::default_params_dir;
+use serde_json::{json, Value};
+
+use crate::rpc::RPC_COOKIE_FILE;
+use crate::{
+    default_rpc_addr, detect_host_ram_mb, load_flux_conf, resolve_default_data_dir, NodeMode,
+    RunProfile, DATA_DIR_LOCK_FILE_NAME,
+};
+
+pub const LOG_FILE_NAME: &str = "fluxd.log";
+const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug)]
+pub struct ClientOpts {
+    pub network: Network,
+    pub network_set: bool,
+    pub data_dir: PathBuf,
+    pub data_dir_set: bool,
+    pub conf_path: Option<PathBuf>,
+    pub rpc_addr: Option<SocketAddr>,
+    pub rpc_user: Option<String>,
+    pub rpc_pass: Option<String>,
+    pub json: bool,
+    pub watch: bool,
+}
+
+impl Default for ClientOpts {
+    fn default() -> Self {
+        Self {
+            network: Network::Mainnet,
+            network_set: false,
+            data_dir: resolve_default_data_dir(),
+            data_dir_set: false,
+            conf_path: None,
+            rpc_addr: None,
+            rpc_user: None,
+            rpc_pass: None,
+            json: false,
+            watch: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SimpleCommand {
+    Status {
+        opts: ClientOpts,
+    },
+    Stop {
+        opts: ClientOpts,
+    },
+    Peers {
+        opts: ClientOpts,
+    },
+    Balance {
+        opts: ClientOpts,
+    },
+    Fluxnodes {
+        opts: ClientOpts,
+    },
+    Rpc {
+        opts: ClientOpts,
+        method: String,
+        params: Vec<String>,
+    },
+    Doctor {
+        data_dir: PathBuf,
+        conf_path: Option<PathBuf>,
+        params_dir: PathBuf,
+        network: Network,
+    },
+    Setup {
+        data_dir: PathBuf,
+        conf_path: Option<PathBuf>,
+        network: Network,
+        node_mode: NodeMode,
+        profile: Option<RunProfile>,
+        force: bool,
+    },
+    Logs {
+        data_dir: PathBuf,
+        lines: usize,
+        follow: bool,
+    },
+    Completions {
+        shell: String,
+    },
+    BackgroundStart {
+        data_dir: PathBuf,
+        forward_args: Vec<String>,
+    },
+}
+
+fn use_color() -> bool {
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+fn paint(code: &str, text: &str) -> String {
+    if use_color() {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn bold(text: &str) -> String {
+    paint("1", text)
+}
+
+fn dim(text: &str) -> String {
+    paint("2", text)
+}
+
+fn green(text: &str) -> String {
+    paint("32", text)
+}
+
+fn yellow(text: &str) -> String {
+    paint("33", text)
+}
+
+fn red(text: &str) -> String {
+    paint("31", text)
+}
+
+fn cyan(text: &str) -> String {
+    paint("36", text)
+}
+
+pub fn short_usage() -> String {
+    let title = bold("fluxd-rust");
+    let hdr = |s: &str| bold(&cyan(s));
+    let cmd = |s: &str| green(s);
+    let col = |s: &str| green(&format!("{s:<24}"));
+    [
+        format!("{title} {} — High-performance pure-Rust Flux node", env!("CARGO_PKG_VERSION")),
+        String::new(),
+        hdr("QUICK START"),
+        format!("  {}  Start your Flux node (interactive TUI dashboard)", col("fluxd-rust start")),
+        format!("  {}  Start in the background (daemon mode)", col("fluxd-rust start -d")),
+        format!("  {}  Start lightweight pruned node (low disk & RAM)", col("fluxd-rust lite")),
+        format!("  {}  Check sync progress, peers, and FluxNodes", col("fluxd-rust status")),
+        format!("  {}  Gracefully stop a running node", col("fluxd-rust stop")),
+        String::new(),
+        hdr("EVERYDAY COMMANDS"),
+        format!("  {}  Start the node (use -d for background, --headless for logs)", col("start")),
+        format!("  {}  Start in lightweight pruned mode (--lite + low-ram)", col("lite")),
+        format!("  {}  Open the live terminal dashboard (or --attach <url>)", col("tui")),
+        format!("  {}  Show live node status (add --watch or --json)", col("status")),
+        format!("  {}  Gracefully shut down the running node", col("stop")),
+        format!("  {}  Show connected P2P peers", col("peers")),
+        format!("  {}  Show wallet balance summary", col("balance")),
+        format!("  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)", col("fluxnodes")),
+        format!("  {}  View node logs (add -f to follow, -n <lines>)", col("logs")),
+        format!("  {}  Create a recommended flux.conf for this machine", col("setup")),
+        format!("  {}  Check RAM, disk, config, cookie, and shielded params", col("doctor")),
+        String::new(),
+        hdr("ADVANCED & MAINTENANCE"),
+        format!("  {}  Call any JSON-RPC method (auto-reads rpc.cookie)", col("rpc <method> [args]")),
+        format!("  {}  Rebuild indexes from local blocks / resync from network", col("reindex | resync")),
+        format!("  {}  Inspect database sizes or check integrity", col("db-info | db-integrity")),
+        format!("  {}  Generate shell tab-completion (bash | zsh | fish)", col("completions <shell>")),
+        String::new(),
+        hdr("COMMON OPTIONS"),
+        format!("  {}  Use testnet or regtest network", cmd("--testnet | --regtest   ")),
+        format!("  {}  Force low-RAM or high-speed resource profile (default: auto)", cmd("--low-ram | --fast      ")),
+        format!("  {}  Use a custom data directory", cmd("--data-dir <path>       ")),
+        format!("  {}  Show all 70+ advanced daemon, RPC, ZMQ, and DB flags", cmd("--help-all              ")),
+        format!("  {}  Print version", cmd("--version               ")),
+    ]
+    .join("\n")
+}
+
+/// Coerces a CLI positional argument into a JSON-RPC parameter value.
+pub fn parse_rpc_param(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed == "true" {
+        return Value::Bool(true);
+    }
+    if trimmed == "false" {
+        return Value::Bool(false);
+    }
+    if trimmed == "null" {
+        return Value::Null;
+    }
+    if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            return parsed;
+        }
+    }
+    if let Ok(int_val) = trimmed.parse::<i64>() {
+        return json!(int_val);
+    }
+    if let Ok(uint_val) = trimmed.parse::<u64>() {
+        return json!(uint_val);
+    }
+    // Only parse floats if it contains a decimal point (avoid hex hashes with 'e' like 123e4).
+    if trimmed.contains('.') {
+        if let Ok(float_val) = trimmed.parse::<f64>() {
+            if float_val.is_finite() {
+                return json!(float_val);
+            }
+        }
+    }
+    Value::String(raw.to_string())
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedRpcEndpoint {
+    addr: SocketAddr,
+    auth: Option<(String, String)>,
+    data_dir: PathBuf,
+}
+
+fn resolve_rpc_endpoint(opts: &ClientOpts) -> Result<ResolvedRpcEndpoint, String> {
+    let data_dir = opts.data_dir.clone();
+    let conf_file = opts
+        .conf_path
+        .clone()
+        .unwrap_or_else(|| data_dir.join("flux.conf"));
+    let conf = load_flux_conf(&conf_file).ok().flatten().unwrap_or_default();
+
+    let mut network = opts.network;
+    if !opts.network_set {
+        let regtest = conf
+            .get("regtest")
+            .and_then(|v| v.last())
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let testnet = conf
+            .get("testnet")
+            .and_then(|v| v.last())
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if regtest {
+            network = Network::Regtest;
+        } else if testnet {
+            network = Network::Testnet;
+        }
+    }
+
+    let addr = if let Some(explicit) = opts.rpc_addr {
+        explicit
+    } else {
+        let default = default_rpc_addr(network);
+        let mut ip: IpAddr = default.ip();
+        let mut port: u16 = default.port();
+        if let Some(raw) = conf.get("rpcbind").and_then(|v| v.last()) {
+            if let Ok(sock) = raw.parse::<SocketAddr>() {
+                ip = sock.ip();
+                port = sock.port();
+            } else if let Ok(parsed_ip) = raw.parse::<IpAddr>() {
+                ip = parsed_ip;
+            }
+        }
+        if let Some(raw_port) = conf.get("rpcport").and_then(|v| v.last()) {
+            if let Ok(parsed_port) = raw_port.parse::<u16>() {
+                port = parsed_port;
+            }
+        }
+        // Connect to loopback if the daemon binds 0.0.0.0 / ::.
+        if ip.is_unspecified() {
+            ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        }
+        SocketAddr::new(ip, port)
+    };
+
+    let auth = if let (Some(u), Some(p)) = (&opts.rpc_user, &opts.rpc_pass) {
+        Some((u.clone(), p.clone()))
+    } else if let (Some(u), Some(p)) = (
+        conf.get("rpcuser").and_then(|v| v.last()),
+        conf.get("rpcpassword").and_then(|v| v.last()),
+    ) {
+        Some((u.clone(), p.clone()))
+    } else {
+        let cookie_path = data_dir.join(RPC_COOKIE_FILE);
+        fs::read_to_string(&cookie_path)
+            .ok()
+            .and_then(|raw| raw.trim().split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+    };
+
+    Ok(ResolvedRpcEndpoint {
+        addr,
+        auth,
+        data_dir,
+    })
+}
+
+fn rpc_call(
+    endpoint: &ResolvedRpcEndpoint,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let mut stream = TcpStream::connect_timeout(&endpoint.addr, RPC_CONNECT_TIMEOUT).map_err(
+        |_| {
+            format!(
+                "Could not connect to your Flux node at {} (is it running?)\n  Tip: Start it with: fluxd-rust start   (or in background: fluxd-rust start -d)",
+                endpoint.addr
+            )
+        },
+    )?;
+    let _ = stream.set_read_timeout(Some(RPC_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(RPC_IO_TIMEOUT));
+
+    let body = serde_json::to_string(&json!({
+        "jsonrpc": "1.0",
+        "id": "fluxd-rust",
+        "method": method,
+        "params": params,
+    }))
+    .map_err(|err| format!("failed to encode RPC request: {err}"))?;
+
+    let mut req = format!(
+        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        endpoint.addr,
+        body.len()
+    );
+    if let Some((user, pass)) = &endpoint.auth {
+        let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Authorization: Basic {encoded}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&body);
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| format!("failed to send RPC request to {}: {err}", endpoint.addr))?;
+
+    let mut raw_resp = Vec::new();
+    stream
+        .read_to_end(&mut raw_resp)
+        .map_err(|err| format!("failed to read RPC response from {}: {err}", endpoint.addr))?;
+
+    let split_pos = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "invalid HTTP response from Flux node RPC".to_string())?;
+    let header_str = String::from_utf8_lossy(&raw_resp[..split_pos]);
+    let status_line = header_str.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body_bytes = &raw_resp[split_pos + 4..];
+
+    if status_code == 401 {
+        return Err(format!(
+            "RPC authentication failed for {}.\n  Checked cookie: {}\n  Tip: Pass --data-dir <path> or --rpc-user/--rpc-pass if using a non-default directory.",
+            endpoint.addr,
+            endpoint.data_dir.join(RPC_COOKIE_FILE).display()
+        ));
+    }
+
+    let decoded_body = if header_str
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked_body(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+
+    let parsed: Value = serde_json::from_slice(&decoded_body).map_err(|err| {
+        format!(
+            "unexpected RPC response (HTTP {status_code}): {err}"
+        )
+    })?;
+
+    if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+        let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown RPC error");
+        return Err(format!("RPC error ({code}): {msg}"));
+    }
+
+    Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let len_str = String::from_utf8_lossy(&input[..pos]);
+        let size_hex = len_str.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "invalid chunked HTTP encoding".to_string())?;
+        input = &input[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if input.len() < size {
+            return Err("truncated chunked HTTP response".to_string());
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size..];
+        if input.starts_with(b"\r\n") {
+            input = &input[2..];
+        }
+    }
+    Ok(out)
+}
+
+/// Parses everyday client/utility subcommands (`status`, `stop`, `peers`, `balance`,
+/// `fluxnodes`, `rpc`, `doctor`, `setup`/`init`, `logs`, `completions`).
+/// Returns `Ok(None)` when the invocation should be handled by the daemon argument parser.
+pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>, String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(None);
+    };
+    let rest = &args[1..];
+    match first {
+        "status" | "stop" | "peers" | "balance" | "fluxnodes" => {
+            let opts = parse_client_opts(rest, first)?;
+            let cmd = match first {
+                "status" => SimpleCommand::Status { opts },
+                "stop" => SimpleCommand::Stop { opts },
+                "peers" => SimpleCommand::Peers { opts },
+                "balance" => SimpleCommand::Balance { opts },
+                "fluxnodes" => SimpleCommand::Fluxnodes { opts },
+                _ => unreachable!(),
+            };
+            Ok(Some(cmd))
+        }
+        "rpc" => {
+            let (opts, positional) = parse_rpc_args(rest)?;
+            let Some((method, params)) = positional.split_first() else {
+                return Err(
+                    "Missing RPC method.\n  Example: fluxd-rust rpc getblockcount\n           fluxd-rust rpc getblockhash 1000"
+                        .to_string(),
+                );
+            };
+            Ok(Some(SimpleCommand::Rpc {
+                opts,
+                method: method.clone(),
+                params: params.to_vec(),
+            }))
+        }
+        "doctor" => {
+            let mut data_dir = resolve_default_data_dir();
+            let mut conf_path: Option<PathBuf> = None;
+            let mut params_dir = default_params_dir();
+            let mut network = Network::Mainnet;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--data-dir" | "-d" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                        data_dir = PathBuf::from(val);
+                    }
+                    "--conf" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --conf".to_string())?;
+                        conf_path = Some(PathBuf::from(val));
+                    }
+                    "--params-dir" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --params-dir".to_string())?;
+                        params_dir = PathBuf::from(val);
+                    }
+                    "--testnet" => network = Network::Testnet,
+                    "--regtest" => network = Network::Regtest,
+                    "--network" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --network".to_string())?;
+                        network = parse_network_str(val)?;
+                    }
+                    other => return Err(format!("unknown option '{other}' for `fluxd-rust doctor`")),
+                }
+                i += 1;
+            }
+            Ok(Some(SimpleCommand::Doctor {
+                data_dir,
+                conf_path,
+                params_dir,
+                network,
+            }))
+        }
+        "setup" | "init" => {
+            let mut data_dir = resolve_default_data_dir();
+            let mut conf_path: Option<PathBuf> = None;
+            let mut network = Network::Mainnet;
+            let mut node_mode = NodeMode::Full;
+            let mut profile: Option<RunProfile> = None;
+            let mut force = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--data-dir" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                        data_dir = PathBuf::from(val);
+                    }
+                    "--conf" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --conf".to_string())?;
+                        conf_path = Some(PathBuf::from(val));
+                    }
+                    "--testnet" => network = Network::Testnet,
+                    "--regtest" => network = Network::Regtest,
+                    "--network" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --network".to_string())?;
+                        network = parse_network_str(val)?;
+                    }
+                    "--lite" => node_mode = NodeMode::Lite,
+                    "--full" => node_mode = NodeMode::Full,
+                    "--low-ram" => profile = Some(RunProfile::Low),
+                    "--fast" => profile = Some(RunProfile::High),
+                    "--profile" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --profile".to_string())?;
+                        if !val.eq_ignore_ascii_case("auto") {
+                            profile = Some(RunProfile::parse(val).ok_or_else(|| {
+                                format!("invalid profile '{val}' (expected auto|low-ram|balanced|fast)")
+                            })?);
+                        }
+                    }
+                    "--force" | "-f" => force = true,
+                    other => return Err(format!("unknown option '{other}' for `fluxd-rust setup`")),
+                }
+                i += 1;
+            }
+            Ok(Some(SimpleCommand::Setup {
+                data_dir,
+                conf_path,
+                network,
+                node_mode,
+                profile,
+                force,
+            }))
+        }
+        "logs" => {
+            let mut data_dir = resolve_default_data_dir();
+            let mut lines: usize = 50;
+            let mut follow = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--data-dir" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                        data_dir = PathBuf::from(val);
+                    }
+                    "-n" | "--lines" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --lines".to_string())?;
+                        lines = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid line count '{val}'"))?;
+                    }
+                    "-f" | "--follow" => follow = true,
+                    other => return Err(format!("unknown option '{other}' for `fluxd-rust logs`")),
+                }
+                i += 1;
+            }
+            Ok(Some(SimpleCommand::Logs {
+                data_dir,
+                lines,
+                follow,
+            }))
+        }
+        "completions" => {
+            let shell = rest.first().cloned().ok_or_else(|| {
+                "Missing shell name.\n  Usage: fluxd-rust completions <bash|zsh|fish>".to_string()
+            })?;
+            Ok(Some(SimpleCommand::Completions { shell }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_network_str(value: &str) -> Result<Network, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => Ok(Network::Mainnet),
+        "testnet" | "test" => Ok(Network::Testnet),
+        "regtest" | "reg" => Ok(Network::Regtest),
+        other => Err(format!(
+            "invalid network '{other}' (expected mainnet|testnet|regtest)"
+        )),
+    }
+}
+
+fn parse_client_opts(args: &[String], cmd_name: &str) -> Result<ClientOpts, String> {
+    let mut opts = ClientOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--testnet" => {
+                opts.network = Network::Testnet;
+                opts.network_set = true;
+            }
+            "--regtest" => {
+                opts.network = Network::Regtest;
+                opts.network_set = true;
+            }
+            "--network" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --network".to_string())?;
+                opts.network = parse_network_str(val)?;
+                opts.network_set = true;
+            }
+            "--data-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                opts.data_dir = PathBuf::from(val);
+                opts.data_dir_set = true;
+            }
+            "--conf" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --conf".to_string())?;
+                opts.conf_path = Some(PathBuf::from(val));
+            }
+            "--rpc-addr" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --rpc-addr".to_string())?;
+                opts.rpc_addr = Some(
+                    val.parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid --rpc-addr '{val}'"))?,
+                );
+            }
+            "--rpc-user" => {
+                i += 1;
+                opts.rpc_user = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --rpc-user".to_string())?
+                        .clone(),
+                );
+            }
+            "--rpc-pass" => {
+                i += 1;
+                opts.rpc_pass = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --rpc-pass".to_string())?
+                        .clone(),
+                );
+            }
+            "--json" => opts.json = true,
+            "--watch" | "-w" => opts.watch = true,
+            other => {
+                return Err(format!(
+                    "unknown option '{other}' for `fluxd-rust {cmd_name}`\n  Tip: Run `fluxd-rust --help` to see available commands."
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn parse_rpc_args(args: &[String]) -> Result<(ClientOpts, Vec<String>), String> {
+    let mut opts = ClientOpts::default();
+    let mut positional = Vec::new();
+    let mut i = 0;
+    let mut after_method = false;
+    while i < args.len() {
+        if !after_method {
+            match args[i].as_str() {
+                "--testnet" => {
+                    opts.network = Network::Testnet;
+                    opts.network_set = true;
+                    i += 1;
+                    continue;
+                }
+                "--regtest" => {
+                    opts.network = Network::Regtest;
+                    opts.network_set = true;
+                    i += 1;
+                    continue;
+                }
+                "--network" => {
+                    i += 1;
+                    let val = args
+                        .get(i)
+                        .ok_or_else(|| "missing value for --network".to_string())?;
+                    opts.network = parse_network_str(val)?;
+                    opts.network_set = true;
+                    i += 1;
+                    continue;
+                }
+                "--data-dir" => {
+                    i += 1;
+                    let val = args
+                        .get(i)
+                        .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                    opts.data_dir = PathBuf::from(val);
+                    opts.data_dir_set = true;
+                    i += 1;
+                    continue;
+                }
+                "--conf" => {
+                    i += 1;
+                    let val = args
+                        .get(i)
+                        .ok_or_else(|| "missing value for --conf".to_string())?;
+                    opts.conf_path = Some(PathBuf::from(val));
+                    i += 1;
+                    continue;
+                }
+                "--rpc-addr" => {
+                    i += 1;
+                    let val = args
+                        .get(i)
+                        .ok_or_else(|| "missing value for --rpc-addr".to_string())?;
+                    opts.rpc_addr = Some(
+                        val.parse::<SocketAddr>()
+                            .map_err(|_| format!("invalid --rpc-addr '{val}'"))?,
+                    );
+                    i += 1;
+                    continue;
+                }
+                "--rpc-user" => {
+                    i += 1;
+                    opts.rpc_user = Some(
+                        args.get(i)
+                            .ok_or_else(|| "missing value for --rpc-user".to_string())?
+                            .clone(),
+                    );
+                    i += 1;
+                    continue;
+                }
+                "--rpc-pass" => {
+                    i += 1;
+                    opts.rpc_pass = Some(
+                        args.get(i)
+                            .ok_or_else(|| "missing value for --rpc-pass".to_string())?
+                            .clone(),
+                    );
+                    i += 1;
+                    continue;
+                }
+                "--json" => {
+                    opts.json = true;
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    after_method = true;
+                }
+            }
+        }
+        positional.push(args[i].clone());
+        i += 1;
+    }
+    Ok((opts, positional))
+}
+
+pub fn run_simple_command(cmd: SimpleCommand) -> Result<(), String> {
+    match cmd {
+        SimpleCommand::Status { opts } => run_status(&opts),
+        SimpleCommand::Stop { opts } => run_stop(&opts),
+        SimpleCommand::Peers { opts } => run_peers(&opts),
+        SimpleCommand::Balance { opts } => run_balance(&opts),
+        SimpleCommand::Fluxnodes { opts } => run_fluxnodes(&opts),
+        SimpleCommand::Rpc {
+            opts,
+            method,
+            params,
+        } => run_rpc(&opts, &method, &params),
+        SimpleCommand::Doctor {
+            data_dir,
+            conf_path,
+            params_dir,
+            network,
+        } => run_doctor(&data_dir, conf_path.as_deref(), &params_dir, network),
+        SimpleCommand::Setup {
+            data_dir,
+            conf_path,
+            network,
+            node_mode,
+            profile,
+            force,
+        } => run_setup(
+            &data_dir,
+            conf_path.as_deref(),
+            network,
+            node_mode,
+            profile,
+            force,
+        ),
+        SimpleCommand::Logs {
+            data_dir,
+            lines,
+            follow,
+        } => run_logs(&data_dir, lines, follow),
+        SimpleCommand::Completions { shell } => run_completions(&shell),
+        SimpleCommand::BackgroundStart {
+            data_dir,
+            forward_args,
+        } => run_background_start(&data_dir, &forward_args),
+    }
+}
+
+fn format_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_progress_bar(pct: f64, width: usize) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * width as f64).round() as usize;
+    let empty = width.saturating_sub(filled);
+    format!(
+        "[{}{}]",
+        green(&"█".repeat(filled)),
+        dim(&"░".repeat(empty))
+    )
+}
+
+fn run_status(opts: &ClientOpts) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    loop {
+        let chain = rpc_call(&endpoint, "getblockchaininfo", json!([]))?;
+        let net = rpc_call(&endpoint, "getnetworkinfo", json!([])).ok();
+        let mempool = rpc_call(&endpoint, "getmempoolinfo", json!([])).ok();
+        let fn_count = rpc_call(&endpoint, "getfluxnodecount", json!([])).ok();
+
+        if opts.json {
+            let combined = json!({
+                "rpc_addr": endpoint.addr.to_string(),
+                "blockchain": chain,
+                "network": net,
+                "mempool": mempool,
+                "fluxnodes": fn_count,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&combined).unwrap_or_else(|_| combined.to_string())
+            );
+            if !opts.watch {
+                return Ok(());
+            }
+        } else {
+            if opts.watch && std::io::stdout().is_terminal() {
+                print!("\x1b[2J\x1b[H");
+            }
+            let chain_name = chain
+                .get("chain")
+                .and_then(Value::as_str)
+                .unwrap_or("main")
+                .to_ascii_uppercase();
+            let blocks = chain.get("blocks").and_then(Value::as_u64).unwrap_or(0);
+            let headers = chain.get("headers").and_then(Value::as_u64).unwrap_or(blocks);
+            let pruned = chain.get("pruned").and_then(Value::as_bool).unwrap_or(false);
+            let pct = if headers == 0 {
+                0.0
+            } else {
+                ((blocks as f64) / (headers as f64) * 100.0).min(100.0)
+            };
+            let gap = headers.saturating_sub(blocks);
+            let state_badge = if gap <= 1 && headers > 0 {
+                green("SYNCED")
+            } else {
+                yellow(&format!("SYNCING ({gap} behind)"))
+            };
+            let mode_str = if pruned { "LITE (pruned)" } else { "FULL" };
+
+            println!(
+                "{}  {}  {}  {}",
+                bold(&cyan("Flux Node")),
+                bold(&chain_name),
+                dim(mode_str),
+                state_badge
+            );
+            println!(
+                "  Sync:      {} {:>5.1}%  ({} / {} blocks)",
+                render_progress_bar(pct, 24),
+                pct,
+                format_commas(blocks),
+                format_commas(headers)
+            );
+            if let Some(best_hash) = chain.get("bestblockhash").and_then(Value::as_str) {
+                let short = if best_hash.len() > 24 {
+                    format!("{}...{}", &best_hash[..12], &best_hash[best_hash.len() - 12..])
+                } else {
+                    best_hash.to_string()
+                };
+                println!("  Tip hash:  {}", dim(&short));
+            }
+            if let Some(net) = &net {
+                let conns = net.get("connections").and_then(Value::as_u64).unwrap_or(0);
+                let subver = net
+                    .get("subversion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let proto = net
+                    .get("protocolversion")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                println!(
+                    "  Network:   {} peer(s)  {}  (protocol {})",
+                    bold(&conns.to_string()),
+                    dim(subver),
+                    proto
+                );
+            }
+            if let Some(mp) = &mempool {
+                let size = mp.get("size").and_then(Value::as_u64).unwrap_or(0);
+                let bytes = mp.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                println!(
+                    "  Mempool:   {} tx(s)  ({})",
+                    format_commas(size),
+                    format_bytes(bytes)
+                );
+            }
+            if let Some(fn_obj) = &fn_count {
+                let total = fn_obj.get("total").and_then(Value::as_u64).unwrap_or(0);
+                let cumulus = fn_obj
+                    .get("cumulus-enabled")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let nimbus = fn_obj
+                    .get("nimbus-enabled")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let stratus = fn_obj
+                    .get("stratus-enabled")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                println!(
+                    "  FluxNodes: {} total  (Cumulus {} · Nimbus {} · Stratus {})",
+                    format_commas(total),
+                    format_commas(cumulus),
+                    format_commas(nimbus),
+                    format_commas(stratus)
+                );
+            }
+            println!("  RPC:       {}", dim(&endpoint.addr.to_string()));
+            if opts.watch {
+                println!("{}", dim("  Refreshing every 2s — press Ctrl+C to exit"));
+            }
+        }
+
+        if !opts.watch {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn run_stop(opts: &ClientOpts) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let res = rpc_call(&endpoint, "stop", json!([]))?;
+    if opts.json {
+        println!("{res}");
+    } else {
+        println!(
+            "{} Stop signal sent to Flux node ({}).",
+            green("OK"),
+            endpoint.addr
+        );
+    }
+    Ok(())
+}
+
+fn run_peers(opts: &ClientOpts) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let res = rpc_call(&endpoint, "getpeerinfo", json!([]))?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+        );
+        return Ok(());
+    }
+    let Some(peers) = res.as_array() else {
+        println!("No peer data returned.");
+        return Ok(());
+    };
+    if peers.is_empty() {
+        println!("No peers currently connected.");
+        return Ok(());
+    }
+    println!(
+        "{}",
+        bold(&format!(
+            "Connected Peers ({})",
+            peers.len()
+        ))
+    );
+    println!(
+        "  {:<24} {:<5} {:>10} {:>8}  {}",
+        dim("ADDRESS"),
+        dim("DIR"),
+        dim("HEIGHT"),
+        dim("PING"),
+        dim("CLIENT")
+    );
+    for peer in peers {
+        let addr = peer.get("addr").and_then(Value::as_str).unwrap_or("-");
+        let inbound = peer
+            .get("inbound")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dir = if inbound { "in" } else { "out" };
+        let height = peer
+            .get("synced_headers")
+            .or_else(|| peer.get("startingheight"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let ping = peer
+            .get("pingtime")
+            .and_then(Value::as_f64)
+            .map(|s| format!("{:.0}ms", s * 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let subver = peer.get("subver").and_then(Value::as_str).unwrap_or("-");
+        println!("  {addr:<24} {dir:<5} {height:>10} {ping:>8}  {subver}");
+    }
+    Ok(())
+}
+
+fn run_balance(opts: &ClientOpts) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let info = rpc_call(&endpoint, "getwalletinfo", json!([]))?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info).unwrap_or_else(|_| info.to_string())
+        );
+        return Ok(());
+    }
+    let bal = info.get("balance").and_then(Value::as_f64).unwrap_or(0.0);
+    let unconf = info
+        .get("unconfirmed_balance")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let immature = info
+        .get("immature_balance")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let txcount = info.get("txcount").and_then(Value::as_u64).unwrap_or(0);
+    println!("{}", bold(&cyan("Wallet Balance")));
+    println!("  Confirmed:   {} FLUX", green(&format!("{bal:.8}")));
+    println!("  Unconfirmed: {unconf:.8} FLUX");
+    println!("  Immature:    {immature:.8} FLUX");
+    println!("  Transactions: {}", format_commas(txcount));
+    Ok(())
+}
+
+fn run_fluxnodes(opts: &ClientOpts) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let info = rpc_call(&endpoint, "getfluxnodecount", json!([]))?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info).unwrap_or_else(|_| info.to_string())
+        );
+        return Ok(());
+    }
+    let total = info.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let stable = info.get("stable").and_then(Value::as_u64).unwrap_or(0);
+    let cumulus = info
+        .get("cumulus-enabled")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let nimbus = info
+        .get("nimbus-enabled")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let stratus = info
+        .get("stratus-enabled")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    println!("{}", bold(&cyan("FluxNode Network")));
+    println!("  Total:    {}  (stable: {})", bold(&format_commas(total)), format_commas(stable));
+    println!("  Cumulus:  {}", format_commas(cumulus));
+    println!("  Nimbus:   {}", format_commas(nimbus));
+    println!("  Stratus:  {}", format_commas(stratus));
+    Ok(())
+}
+
+fn run_rpc(opts: &ClientOpts, method: &str, raw_params: &[String]) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let params: Vec<Value> = raw_params.iter().map(|s| parse_rpc_param(s)).collect();
+    let result = rpc_call(&endpoint, method, Value::Array(params))?;
+    if !opts.json {
+        if let Some(s) = result.as_str() {
+            println!("{s}");
+            return Ok(());
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
+    );
+    Ok(())
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+fn run_doctor(
+    data_dir: &Path,
+    conf_path: Option<&Path>,
+    params_dir: &Path,
+    network: Network,
+) -> Result<(), String> {
+    println!("{}", bold(&cyan("Flux Node Doctor")));
+    println!("  Network:   {network:?}");
+    println!("  Data dir:  {}", data_dir.display());
+    println!();
+
+    let mut warnings = 0usize;
+
+    // 1. Host RAM & auto-profile
+    if let Some(ram_mb) = detect_host_ram_mb() {
+        let rec = RunProfile::select_auto(Some(ram_mb), NodeMode::Full);
+        println!(
+            "  {} System RAM: {:.1} GiB (auto profile: {})",
+            green("[OK]"),
+            ram_mb as f64 / 1024.0,
+            bold(rec.as_str())
+        );
+    } else {
+        println!("  {} System RAM: unable to detect (using balanced profile)", yellow("[WARN]"));
+        warnings += 1;
+    }
+
+    // 2. Data dir status & footprint
+    if data_dir.exists() {
+        let db_bytes = dir_size_bytes(&data_dir.join("db"));
+        let blk_bytes = dir_size_bytes(&data_dir.join("blocks"));
+        let pruned = data_dir.join("blocks").join(".pruned").exists();
+        println!(
+            "  {} Data dir exists (db: {}, blocks: {}{})",
+            green("[OK]"),
+            format_bytes(db_bytes),
+            format_bytes(blk_bytes),
+            if pruned { ", pruned/lite" } else { "" }
+        );
+    } else {
+        println!(
+            "  {} Data dir does not exist yet (will be created on first start)",
+            yellow("[INFO]")
+        );
+    }
+
+    // 3. Running node lock check
+    let lock_path = data_dir.join(DATA_DIR_LOCK_FILE_NAME);
+    if lock_path.exists() {
+        let content = fs::read_to_string(&lock_path).unwrap_or_default();
+        let pid_str = content.trim();
+        let is_locked = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok()
+            .and_then(|f| {
+                use fs2::FileExt;
+                match f.try_lock_exclusive() {
+                    Ok(()) => {
+                        let _ = f.unlock();
+                        Some(false)
+                    }
+                    Err(_) => Some(true),
+                }
+            })
+            .unwrap_or(false);
+        if is_locked {
+            println!("  {} Node status: RUNNING ({pid_str})", green("[OK]"));
+        } else {
+            println!("  {} Node status: stopped", dim("[INFO]"));
+        }
+    } else {
+        println!("  {} Node status: stopped", dim("[INFO]"));
+    }
+
+    // 4. flux.conf check
+    let conf_file = conf_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("flux.conf"));
+    if conf_file.exists() {
+        match load_flux_conf(&conf_file) {
+            Ok(Some(map)) => println!(
+                "  {} Config: {} ({} setting(s))",
+                green("[OK]"),
+                conf_file.display(),
+                map.len()
+            ),
+            Ok(None) => println!(
+                "  {} Config: {} (empty)",
+                green("[OK]"),
+                conf_file.display()
+            ),
+            Err(err) => {
+                println!(
+                    "  {} Config parse error in {}: {err}",
+                    red("[FAIL]"),
+                    conf_file.display()
+                );
+                warnings += 1;
+            }
+        }
+    } else {
+        println!(
+            "  {} Config: no flux.conf (optional — defaults work automatically, or run `fluxd-rust setup`)",
+            dim("[INFO]")
+        );
+    }
+
+    // 5. RPC cookie check
+    let cookie_path = data_dir.join(RPC_COOKIE_FILE);
+    if cookie_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cookie_path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            if (mode & 0o077) != 0 {
+                println!(
+                    "  {} RPC cookie permissions are {:03o} (should be 600): {}",
+                    yellow("[WARN]"),
+                    mode,
+                    cookie_path.display()
+                );
+                warnings += 1;
+            } else {
+                println!("  {} RPC cookie: {} (mode {:03o})", green("[OK]"), cookie_path.display(), mode);
+            }
+        }
+        #[cfg(not(unix))]
+        println!("  {} RPC cookie: {}", green("[OK]"), cookie_path.display());
+    } else {
+        println!("  {} RPC cookie: will be generated automatically on first start", dim("[INFO]"));
+    }
+
+    // 6. Shielded params check
+    let required_params = [
+        "sapling-spend.params",
+        "sapling-output.params",
+        "sprout-groth16.params",
+    ];
+    let missing_params: Vec<&str> = required_params
+        .iter()
+        .copied()
+        .filter(|name| !params_dir.join(name).exists())
+        .collect();
+    if missing_params.is_empty() {
+        println!(
+            "  {} Shielded params present in {}",
+            green("[OK]"),
+            params_dir.display()
+        );
+    } else {
+        println!(
+            "  {} Missing shielded params ({}) — will download automatically on first start",
+            yellow("[INFO]"),
+            missing_params.join(", ")
+        );
+    }
+
+    println!();
+    if warnings == 0 {
+        println!("{} Everything looks ready! Run: {}", green("All good!"), bold("fluxd-rust start"));
+    } else {
+        println!(
+            "{} Found {} warning(s) above.",
+            yellow("Attention:"),
+            warnings
+        );
+    }
+    Ok(())
+}
+
+fn run_setup(
+    data_dir: &Path,
+    conf_path: Option<&Path>,
+    network: Network,
+    node_mode: NodeMode,
+    explicit_profile: Option<RunProfile>,
+    force: bool,
+) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|err| format!("failed to create data dir {}: {err}", data_dir.display()))?;
+    let conf_file = conf_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("flux.conf"));
+    if conf_file.exists() && !force {
+        return Err(format!(
+            "{} already exists.\n  Tip: Pass --force to overwrite it, or start directly with: fluxd-rust start",
+            conf_file.display()
+        ));
+    }
+
+    let ram_mb = detect_host_ram_mb();
+    let profile = explicit_profile.unwrap_or_else(|| RunProfile::select_auto(ram_mb, node_mode));
+    let mut content = String::new();
+    content.push_str("# Generated by `fluxd-rust setup`\n");
+    content.push_str("# Edit any setting below, or remove it to use automatic defaults.\n\n");
+    if network == Network::Testnet {
+        content.push_str("testnet=1\n");
+    } else if network == Network::Regtest {
+        content.push_str("regtest=1\n");
+    }
+    if node_mode == NodeMode::Lite {
+        content.push_str("# Lightweight pruned node mode\n");
+        content.push_str("profile=low-ram\n");
+    } else {
+        content.push_str(&format!("profile={}\n", profile.as_str()));
+    }
+    content.push_str("listen=1\n");
+    content.push_str("rpcbind=127.0.0.1\n");
+    content.push_str("# RPC authentication uses an automatic rpc.cookie by default.\n");
+    content.push_str("# Uncomment rpcuser/rpcpassword only if external tools need fixed credentials:\n");
+    content.push_str("# rpcuser=fluxrpc\n");
+    content.push_str("# rpcpassword=change-me\n");
+
+    fs::write(&conf_file, content)
+        .map_err(|err| format!("failed to write {}: {err}", conf_file.display()))?;
+
+    println!("{} Created {}", green("OK"), conf_file.display());
+    println!(
+        "  Profile:  {} (mode: {}, network: {:?})",
+        bold(profile.as_str()),
+        node_mode.as_str(),
+        network
+    );
+    if node_mode == NodeMode::Lite {
+        println!("\nNext step: {}", bold("fluxd-rust lite"));
+    } else {
+        println!("\nNext step: {}", bold("fluxd-rust start"));
+    }
+    Ok(())
+}
+
+fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), String> {
+    let log_path = data_dir.join(LOG_FILE_NAME);
+    if !log_path.exists() {
+        return Err(format!(
+            "No log file found at {}.\n  Tip: Background nodes write logs there automatically via: fluxd-rust start -d",
+            log_path.display()
+        ));
+    }
+
+    let content = fs::read_to_string(&log_path)
+        .map_err(|err| format!("failed to read {}: {err}", log_path.display()))?;
+    let all_lines: Vec<&str> = content.lines().collect();
+    let start = all_lines.len().saturating_sub(lines);
+    for line in &all_lines[start..] {
+        println!("{line}");
+    }
+
+    if !follow {
+        return Ok(());
+    }
+
+    let mut file = File::open(&log_path)
+        .map_err(|err| format!("failed to open {}: {err}", log_path.display()))?;
+    let mut offset = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let meta_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(offset);
+        if meta_len < offset {
+            offset = 0;
+            let _ = file.seek(SeekFrom::Start(0));
+        }
+        if let Ok(n) = file.read_to_end(&mut buf) {
+            if n > 0 {
+                offset = offset.saturating_add(n as u64);
+                let _ = std::io::stdout().write_all(&buf);
+                let _ = std::io::stdout().flush();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|err| format!("failed to create data dir {}: {err}", data_dir.display()))?;
+    let log_path = data_dir.join(LOG_FILE_NAME);
+    let stdout_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|err| format!("failed to open log file {}: {err}", log_path.display()))?;
+    let stderr_file = stdout_file
+        .try_clone()
+        .map_err(|err| format!("failed to clone log handle: {err}"))?;
+
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to locate fluxd-rust executable: {err}"))?;
+
+    let mut child = Command::new(exe)
+        .args(forward_args)
+        .arg("--headless")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .map_err(|err| format!("failed to start background node: {err}"))?;
+
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_millis(450);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "Flux node exited immediately ({status}). Check logs:\n  fluxd-rust logs   (file: {})",
+                log_path.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    println!("{} Flux node started in background (PID {})", green("OK"), bold(&pid.to_string()));
+    println!("  Logs:    {}", log_path.display());
+    println!("  Status:  {}", bold("fluxd-rust status"));
+    println!("  Stop:    {}", bold("fluxd-rust stop"));
+    Ok(())
+}
+
+fn run_completions(shell: &str) -> Result<(), String> {
+    let cmds = "start lite tui status stop peers balance fluxnodes logs setup doctor rpc reindex resync db-info db-integrity completions help version";
+    match shell.to_ascii_lowercase().as_str() {
+        "bash" => {
+            println!(
+                r#"_fluxd_rust_completions() {{
+    local cur="${{COMP_WORDS[COMP_CWORD]}}"
+    if [[ ${{COMP_CWORD}} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
+    else
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --low-ram --fast --headless --daemon --watch --json --data-dir --help --help-all" -- "$cur") )
+    fi
+}}
+complete -F _fluxd_rust_completions fluxd-rust
+complete -F _fluxd_rust_completions fluxd"#
+            );
+            Ok(())
+        }
+        "zsh" => {
+            println!(
+                r#"#compdef fluxd-rust fluxd
+_fluxd_rust() {{
+    local -a commands
+    commands=(
+        'start:Start your Flux node'
+        'lite:Start lightweight pruned node'
+        'tui:Open live terminal dashboard'
+        'status:Show node sync status'
+        'stop:Gracefully stop the running node'
+        'peers:List connected peers'
+        'balance:Show wallet balance'
+        'fluxnodes:Show FluxNode counts'
+        'logs:View node logs'
+        'setup:Generate flux.conf'
+        'doctor:Run health diagnostics'
+        'rpc:Call any JSON-RPC method'
+        'reindex:Rebuild indexes from blocks'
+        'resync:Resync from network'
+        'db-info:Show DB statistics'
+        'completions:Generate shell completions'
+    )
+    _describe 'command' commands
+}}
+compdef _fluxd_rust fluxd-rust fluxd"#
+            );
+            Ok(())
+        }
+        "fish" => {
+            for (c, desc) in [
+                ("start", "Start your Flux node"),
+                ("lite", "Start lightweight pruned node"),
+                ("tui", "Open live terminal dashboard"),
+                ("status", "Show node sync status"),
+                ("stop", "Gracefully stop the running node"),
+                ("peers", "List connected peers"),
+                ("balance", "Show wallet balance"),
+                ("fluxnodes", "Show FluxNode counts"),
+                ("logs", "View node logs"),
+                ("setup", "Generate flux.conf"),
+                ("doctor", "Run health diagnostics"),
+                ("rpc", "Call any JSON-RPC method"),
+                ("completions", "Generate shell completions"),
+            ] {
+                println!("complete -c fluxd-rust -n '__fish_use_subcommand' -a '{c}' -d '{desc}'");
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unsupported shell '{other}' (expected bash, zsh, or fish)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rpc_param_coerces_json_types_and_preserves_hex_hashes() {
+        assert_eq!(parse_rpc_param("true"), json!(true));
+        assert_eq!(parse_rpc_param("false"), json!(false));
+        assert_eq!(parse_rpc_param("null"), Value::Null);
+        assert_eq!(parse_rpc_param("42"), json!(42));
+        assert_eq!(parse_rpc_param("-5"), json!(-5));
+        assert_eq!(parse_rpc_param("1.25"), json!(1.25));
+        assert_eq!(parse_rpc_param("[1,2]"), json!([1, 2]));
+        assert_eq!(parse_rpc_param("{\"a\":1}"), json!({"a": 1}));
+        // Hex block/tx hashes containing digits + 'e' must remain strings, not floats!
+        assert_eq!(
+            parse_rpc_param("00000000123e4567"),
+            json!("00000000123e4567")
+        );
+        assert_eq!(parse_rpc_param("t1abc"), json!("t1abc"));
+    }
+
+    #[test]
+    fn setup_writes_flux_conf_and_refuses_overwrite_without_force() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-cli-setup-test-{}-{nanos}",
+            std::process::id()
+        ));
+        run_setup(
+            &dir,
+            None,
+            Network::Testnet,
+            NodeMode::Lite,
+            Some(RunProfile::Low),
+            false,
+        )
+        .expect("initial setup");
+        let conf_path = dir.join("flux.conf");
+        let contents = fs::read_to_string(&conf_path).expect("read conf");
+        assert!(contents.contains("testnet=1"));
+        assert!(contents.contains("profile=low-ram"));
+
+        assert!(
+            run_setup(&dir, None, Network::Mainnet, NodeMode::Full, None, false).is_err(),
+            "setup without --force must refuse overwriting existing flux.conf"
+        );
+        run_setup(
+            &dir,
+            None,
+            Network::Mainnet,
+            NodeMode::Full,
+            Some(RunProfile::High),
+            true,
+        )
+        .expect("setup with --force");
+        let overwritten = fs::read_to_string(&conf_path).expect("read overwritten");
+        assert!(overwritten.contains("profile=fast"));
+        assert!(!overwritten.contains("testnet=1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completions_supports_bash_zsh_fish_and_rejects_unknown() {
+        assert!(run_completions("bash").is_ok());
+        assert!(run_completions("zsh").is_ok());
+        assert!(run_completions("fish").is_ok());
+        assert!(run_completions("powershell").is_err());
+    }
+}

@@ -39,6 +39,7 @@ macro_rules! log_trace {
     }};
 }
 
+mod cli;
 mod dashboard;
 mod db_info;
 mod fee_estimator;
@@ -57,7 +58,7 @@ mod zmq;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -172,7 +173,7 @@ const BANLIST_FILE_NAME: &str = "banlist.dat";
 const MEMPOOL_FILE_NAME: &str = "mempool.dat";
 const FEE_ESTIMATES_FILE_NAME: &str = "fee_estimates.dat";
 const REINDEX_REQUEST_FILE_NAME: &str = "reindex.flag";
-const DATA_DIR_LOCK_FILE_NAME: &str = ".lock";
+pub(crate) const DATA_DIR_LOCK_FILE_NAME: &str = ".lock";
 pub(crate) const DB_SCHEMA_VERSION_KEY: &[u8] = b"db_schema_version";
 pub(crate) const DB_SCHEMA_VERSION: u32 = 2;
 pub(crate) const TXINDEX_VERSION_KEY: &[u8] = b"txindex_version";
@@ -313,6 +314,7 @@ struct Config {
     network: Network,
     params_dir: PathBuf,
     fetch_params: bool,
+    no_fetch_params: bool,
     reindex: bool,
     resync: bool,
     reindex_txindex: bool,
@@ -383,7 +385,9 @@ pub(crate) fn zmq_publisher() -> Option<&'static Arc<zmq::ZmqPublisher>> {
 enum CliAction {
     Run(Config),
     TuiAttach { endpoint: String },
+    Simple(cli::SimpleCommand),
     PrintHelp,
+    PrintAdvancedHelp,
     PrintVersion,
 }
 
@@ -1319,12 +1323,19 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
     let cli = parse_args(default_tui)?;
     match cli {
         CliAction::PrintHelp => {
+            println!("{}", cli::short_usage());
+            return Ok(());
+        }
+        CliAction::PrintAdvancedHelp => {
             println!("{}", usage());
             return Ok(());
         }
         CliAction::PrintVersion => {
             println!("fluxd-rust {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
+        }
+        CliAction::Simple(cmd) => {
+            return cli::run_simple_command(cmd);
         }
         CliAction::TuiAttach { endpoint } => {
             tui::run_remote_tui(endpoint)?;
@@ -1362,11 +1373,12 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     log_info!(
-        "Startup: begin (tui={}, backend={:?}, network={:?}, mode={}, data_dir={})",
+        "Startup: begin (tui={}, backend={:?}, network={:?}, mode={}, profile={}, data_dir={})",
         config.tui,
         config.backend,
         config.network,
         config.node_mode.as_str(),
+        config.profile.as_str(),
         config.data_dir.display()
     );
     let params = Arc::new(chain_params(config.network));
@@ -1845,16 +1857,16 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let shielded_params = match load_params(&config.params_dir, config.network) {
         Ok(params) => params,
         Err(err) => {
-            if config.tui && !config.fetch_params {
-                if matches!(err, ShieldedError::MissingParams(_)) {
-                    log_info!("Startup: shielded params missing; fetching (TUI auto-fetch)");
-                    fetch_params(&config.params_dir, config.network)
-                        .map_err(|err| err.to_string())?;
-                    load_params(&config.params_dir, config.network)
-                        .map_err(|err| err.to_string())?
-                } else {
-                    return Err(err.to_string());
-                }
+            if !config.fetch_params
+                && !config.no_fetch_params
+                && matches!(err, ShieldedError::MissingParams(_))
+            {
+                log_info!(
+                    "Startup: shielded params missing; downloading automatically to {}...",
+                    config.params_dir.display()
+                );
+                fetch_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
+                load_params(&config.params_dir, config.network).map_err(|err| err.to_string())?
             } else {
                 return Err(err.to_string());
             }
@@ -8886,7 +8898,7 @@ fn read_datadir_pointer(pointer: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_default_data_dir() -> PathBuf {
+pub(crate) fn resolve_default_data_dir() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join(DATADIR_POINTER_FILE_NAME));
@@ -8910,6 +8922,11 @@ fn parse_args_from<I>(raw_args: I, default_tui: bool) -> Result<CliAction, Strin
 where
     I: IntoIterator<Item = String>,
 {
+    let raw_vec: Vec<String> = raw_args.into_iter().collect();
+    if let Some(simple_cmd) = cli::try_parse_simple_command(&raw_vec)? {
+        return Ok(CliAction::Simple(simple_cmd));
+    }
+
     let mut backend = Backend::Fjall;
     let mut node_mode = NodeMode::Full;
     let mut profile: Option<RunProfile> = None;
@@ -8917,6 +8934,8 @@ where
     let mut conf_path: Option<PathBuf> = None;
     let mut params_dir: Option<PathBuf> = None;
     let mut fetch_params = false;
+    let mut no_fetch_params = false;
+    let mut background = false;
     let mut reindex = false;
     let mut resync = false;
     let mut reindex_txindex = false;
@@ -8987,7 +9006,8 @@ where
     let mut fee_estimates_persist_interval_set = false;
     let mut status_interval_secs: u64 = 15;
     let mut status_interval_set = false;
-    let mut tui = default_tui;
+    let mut tui = default_tui && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut tui_explicit = false;
     let mut tui_attach: Option<String> = None;
     let mut dashboard_addr: Option<SocketAddr> = None;
     let mut db_cache_mb: u64 = DEFAULT_DB_CACHE_MB;
@@ -9016,12 +9036,43 @@ where
     let mut shielded_workers_set = false;
     let mut ibd_batch_mb: u64 = DEFAULT_IBD_BATCH_MB;
     let mut ibd_batch_mb_set = false;
-    let mut args = raw_args.into_iter().peekable();
+    let mut args = raw_vec.iter().cloned().peekable();
 
     if let Some(first) = args.peek().map(|value| value.as_str()) {
         match first {
-            "help" => return Ok(CliAction::PrintHelp),
+            "help" => {
+                let _ = args.next();
+                if args
+                    .peek()
+                    .is_some_and(|v| v == "--all" || v == "all" || v == "advanced")
+                {
+                    return Ok(CliAction::PrintAdvancedHelp);
+                }
+                return Ok(CliAction::PrintHelp);
+            }
             "version" => return Ok(CliAction::PrintVersion),
+            "start" => {
+                let _ = args.next();
+            }
+            "lite" => {
+                node_mode = NodeMode::Lite;
+                let _ = args.next();
+            }
+            "tui" => {
+                tui = true;
+                tui_explicit = true;
+                let _ = args.next();
+            }
+            "reindex" => {
+                reindex = true;
+                tui = false;
+                let _ = args.next();
+            }
+            "resync" => {
+                resync = true;
+                tui = false;
+                let _ = args.next();
+            }
             "db-info" => {
                 db_info = true;
                 let _ = args.next();
@@ -9114,6 +9165,24 @@ where
             }
             "--fetch-params" => {
                 fetch_params = true;
+            }
+            "--no-fetch-params" => {
+                no_fetch_params = true;
+            }
+            "-d" | "--daemon" | "--background" => {
+                background = true;
+                tui = false;
+            }
+            "--headless" | "--no-tui" => {
+                tui = false;
+            }
+            "--testnet" => {
+                network = Network::Testnet;
+                network_set = true;
+            }
+            "--regtest" => {
+                network = Network::Regtest;
+                network_set = true;
             }
             "--reindex" => {
                 reindex = true;
@@ -9502,11 +9571,12 @@ where
             }
             "--tui" => {
                 tui = true;
+                tui_explicit = true;
             }
-            "--tui-attach" => {
+            "--tui-attach" | "--attach" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| format!("missing value for --tui-attach\n{}", usage()))?;
+                    .ok_or_else(|| format!("missing value for --tui-attach\n{}", cli::short_usage()))?;
                 tui_attach = Some(value);
             }
             "--db-cache-mb" => {
@@ -9658,12 +9728,30 @@ where
                 );
             }
             "--help" | "-h" => return Ok(CliAction::PrintHelp),
+            "--help-all" | "--advanced-help" => return Ok(CliAction::PrintAdvancedHelp),
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
             other => {
-                return Err(format!("unknown argument '{other}'\n{}", usage()));
+                return Err(format!(
+                    "Unknown command or option '{other}'.\n  Tip: Run `fluxd-rust --help` for simple commands, or `fluxd-rust --help-all` for advanced flags."
+                ));
             }
         }
     }
+
+    if background {
+        let resolved_dir = data_dir
+            .clone()
+            .unwrap_or_else(resolve_default_data_dir);
+        let forward_args: Vec<String> = raw_vec
+            .into_iter()
+            .filter(|a| a != "-d" && a != "--daemon" && a != "--background")
+            .collect();
+        return Ok(CliAction::Simple(cli::SimpleCommand::BackgroundStart {
+            data_dir: resolved_dir,
+            forward_args,
+        }));
+    }
+    let _ = tui_explicit;
 
     if let Some(endpoint) = tui_attach {
         logging::init(logging::LogConfig {
@@ -10219,6 +10307,7 @@ where
         network,
         params_dir: params_dir.unwrap_or_else(default_params_dir),
         fetch_params,
+        no_fetch_params,
         reindex,
         resync,
         reindex_txindex,
@@ -10281,7 +10370,9 @@ where
     }))
 }
 
-fn load_flux_conf(path: &Path) -> Result<Option<HashMap<String, Vec<String>>>, String> {
+pub(crate) fn load_flux_conf(
+    path: &Path,
+) -> Result<Option<HashMap<String, Vec<String>>>, String> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -10475,7 +10566,7 @@ fn parse_amount_zat(value: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("amount out of range '{value}'"))
 }
 
-fn default_rpc_addr(network: Network) -> SocketAddr {
+pub(crate) fn default_rpc_addr(network: Network) -> SocketAddr {
     let port = match network {
         Network::Mainnet => 16_124,
         Network::Testnet | Network::Regtest => 26_124,
@@ -11383,5 +11474,82 @@ mod tests {
             RunProfile::select_auto(None, NodeMode::Full),
             RunProfile::Default
         );
+    }
+
+    #[test]
+    fn simple_cli_subcommands_route_cleanly() {
+        let parse = |items: &[&str]| {
+            parse_args_from(items.iter().map(|s| s.to_string()), false)
+        };
+
+        assert!(matches!(parse(&["--help"]), Ok(CliAction::PrintHelp)));
+        assert!(matches!(parse(&["help"]), Ok(CliAction::PrintHelp)));
+        assert!(matches!(
+            parse(&["--help-all"]),
+            Ok(CliAction::PrintAdvancedHelp)
+        ));
+        assert!(matches!(
+            parse(&["help", "--all"]),
+            Ok(CliAction::PrintAdvancedHelp)
+        ));
+        assert!(matches!(parse(&["version"]), Ok(CliAction::PrintVersion)));
+
+        // `start` with --testnet --headless produces Run config cleanly.
+        match parse(&["start", "--testnet", "--headless"]).expect("start") {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.network, Network::Testnet);
+                assert!(!cfg.tui);
+                assert_eq!(cfg.node_mode, NodeMode::Full);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // `lite` sets Lite mode and low-ram profile automatically.
+        match parse(&["lite", "--headless"]).expect("lite") {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.node_mode, NodeMode::Lite);
+                assert_eq!(cfg.profile, RunProfile::Low);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // `start -d` routes to BackgroundStart with -d stripped.
+        match parse(&["start", "-d", "--testnet"]).expect("bg start") {
+            CliAction::Simple(cli::SimpleCommand::BackgroundStart { forward_args, .. }) => {
+                assert_eq!(forward_args, vec!["start", "--testnet"]);
+            }
+            _ => panic!("expected BackgroundStart"),
+        }
+
+        // `tui --attach` attaches directly.
+        match parse(&["tui", "--attach", "http://127.0.0.1:8080/stats"]).expect("tui attach") {
+            CliAction::TuiAttach { endpoint } => {
+                assert_eq!(endpoint, "http://127.0.0.1:8080/stats");
+            }
+            _ => panic!("expected TuiAttach"),
+        }
+
+        // Everyday RPC / utility commands route to SimpleCommand.
+        assert!(matches!(
+            parse(&["status", "--watch"]),
+            Ok(CliAction::Simple(cli::SimpleCommand::Status { opts })) if opts.watch
+        ));
+        assert!(matches!(
+            parse(&["stop"]),
+            Ok(CliAction::Simple(cli::SimpleCommand::Stop { .. }))
+        ));
+        assert!(matches!(
+            parse(&["rpc", "getblockhash", "100"]),
+            Ok(CliAction::Simple(cli::SimpleCommand::Rpc { method, params, .. }))
+                if method == "getblockhash" && params == vec!["100"]
+        ));
+        assert!(matches!(
+            parse(&["doctor", "--testnet"]),
+            Ok(CliAction::Simple(cli::SimpleCommand::Doctor { network: Network::Testnet, .. }))
+        ));
+        assert!(matches!(
+            parse(&["completions", "zsh"]),
+            Ok(CliAction::Simple(cli::SimpleCommand::Completions { shell })) if shell == "zsh"
+        ));
     }
 }
