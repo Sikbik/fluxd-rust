@@ -791,10 +791,6 @@ impl Wallet {
         Ok(())
     }
 
-    pub fn record_transaction(&mut self, txid: Hash256, raw: Vec<u8>) -> Result<(), WalletError> {
-        self.record_transaction_with_values(txid, raw, BTreeMap::new())
-    }
-
     pub fn lock_outpoint(&mut self, outpoint: OutPoint) {
         self.locked_outpoints.insert(outpoint);
     }
@@ -1231,10 +1227,6 @@ impl Wallet {
         &self,
     ) -> &BTreeMap<SaplingNoteKey, SaplingIncrementalWitness> {
         &self.sapling_witnesses
-    }
-
-    pub(crate) fn sapling_tree(&self) -> &SaplingCommitmentTree {
-        &self.sapling_tree
     }
 
     pub(crate) fn backfill_sapling_note_rseed(
@@ -2973,18 +2965,6 @@ fn read_block_by_hash<S: KeyValueStore>(
         .read_block(location)
         .map_err(|err| WalletError::ChainState(err.to_string()))?;
     Block::consensus_decode(&bytes).map_err(|_| WalletError::InvalidData("invalid block bytes"))
-}
-
-fn count_sapling_outputs<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    hash: &Hash256,
-) -> Result<usize, WalletError> {
-    let block = read_block_by_hash(chainstate, hash)?;
-    Ok(block
-        .transactions
-        .iter()
-        .map(|tx| tx.shielded_outputs.len())
-        .sum())
 }
 
 #[cfg(test)]

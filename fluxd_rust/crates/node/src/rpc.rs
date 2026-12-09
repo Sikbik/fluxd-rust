@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -40,7 +40,7 @@ use fluxd_consensus::constants::{
     FLUXNODE_START_TX_EXPIRATION_HEIGHT, FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2, MAX_BLOCK_SIGOPS,
     MAX_BLOCK_SIZE, PROTOCOL_VERSION,
 };
-use fluxd_consensus::money::{money_range, CENT, COIN, MAX_MONEY};
+use fluxd_consensus::money::{money_range, COIN, MAX_MONEY};
 use fluxd_consensus::params::{hash256_from_hex, ChainParams, Network};
 use fluxd_consensus::upgrades::{
     current_epoch_branch_id, network_upgrade_active, network_upgrade_state, UpgradeIndex,
@@ -1817,6 +1817,7 @@ fn rpc_zshieldcoinbase(_params: Vec<Value>) -> Result<Value, RpcError> {
     ))
 }
 
+#[cfg(test)]
 fn rpc_shielded_wallet_not_implemented(
     _params: Vec<Value>,
     method: &'static str,
@@ -1824,16 +1825,6 @@ fn rpc_shielded_wallet_not_implemented(
     Err(RpcError::new(
         RPC_WALLET_ERROR,
         format!("{method} not implemented (shielded wallet WIP)"),
-    ))
-}
-
-fn rpc_shielded_not_implemented(
-    _params: Vec<Value>,
-    method: &'static str,
-) -> Result<Value, RpcError> {
-    Err(RpcError::new(
-        RPC_INTERNAL_ERROR,
-        format!("{method} not implemented"),
     ))
 }
 
@@ -10048,18 +10039,8 @@ fn is_dust(value: i64, script_pubkey: &[u8], min_fee_per_kb: i64) -> bool {
     value < dust_threshold
 }
 
-fn estimate_signed_tx_size(tx: &Transaction, scriptsig_len: usize) -> Result<usize, RpcError> {
-    let mut tmp = tx.clone();
-    for input in &mut tmp.vin {
-        let target_len = scriptsig_len.max(input.script_sig.len());
-        input.script_sig = vec![0u8; target_len];
-    }
-    Ok(tmp.consensus_encode().map_err(map_internal)?.len())
-}
-
 fn pushdata_prefix_len(len: usize) -> usize {
     const OP_PUSHDATA1: usize = 0x4c;
-    const OP_PUSHDATA2: usize = 0x4d;
 
     if len < OP_PUSHDATA1 {
         1
