@@ -1224,54 +1224,180 @@ fn open_or_copy_url(url: &str) -> Option<&'static str> {
     None
 }
 
-fn header_line(state: &TuiState, active: Screen) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    spans.push(Span::styled(
-        " fluxd ",
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UiButtonAction {
+    Screen(Screen),
+    OpenCommands,
+    ToggleSetup,
+    ToggleHelp,
+    ToggleAdvanced,
+    ToggleMouse,
+    PromptQuit,
+    ConfirmQuit,
+    CancelQuit,
+    LogsCycleLevel,
+    LogsTogglePause,
+    LogsClear,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UiButton {
+    rect: Rect,
+    action: UiButtonAction,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PillTone {
+    Normal,
+    Active,
+    Accent,
+    Warning,
+    Danger,
+}
+
+fn push_pill_button(
+    spans: &mut Vec<Span<'static>>,
+    state: &mut TuiState,
+    cursor_x: &mut u16,
+    row_y: u16,
+    max_x: u16,
+    label: &str,
+    action: UiButtonAction,
+    tone: PillTone,
+) {
+    let text = format!(" {label} ");
+    let width = text.chars().count() as u16;
+    if cursor_x.saturating_add(width) > max_x {
+        return;
+    }
+    let hovered = state.hovered_button == Some(action);
+    let style = if hovered {
         Style::default()
             .fg(THEME.bg)
             .bg(THEME.accent)
-            .add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::raw(" "));
-
-    if state.is_remote {
-        spans.push(Span::styled(
-            " REMOTE ",
-            Style::default()
+            .add_modifier(Modifier::BOLD)
+    } else {
+        match tone {
+            PillTone::Active => Style::default()
+                .fg(THEME.bg)
+                .bg(THEME.accent_alt)
+                .add_modifier(Modifier::BOLD),
+            PillTone::Accent => Style::default()
+                .fg(THEME.bg)
+                .bg(THEME.accent)
+                .add_modifier(Modifier::BOLD),
+            PillTone::Warning => Style::default()
                 .fg(THEME.bg)
                 .bg(THEME.warning)
                 .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::raw(" "));
+            PillTone::Danger => Style::default()
+                .fg(THEME.bg)
+                .bg(THEME.danger)
+                .add_modifier(Modifier::BOLD),
+            PillTone::Normal => Style::default()
+                .fg(THEME.text)
+                .bg(Color::Rgb(28, 37, 54)),
+        }
+    };
+    state.register_button(Rect::new(*cursor_x, row_y, width, 1), action);
+    spans.push(Span::styled(text, style));
+    *cursor_x = cursor_x.saturating_add(width);
+    if *cursor_x < max_x {
+        spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
+        *cursor_x = cursor_x.saturating_add(1);
     }
+}
 
-    for (screen, label) in [
-        (Screen::Monitor, "Monitor"),
-        (Screen::Stats, "Stats"),
-        (Screen::Peers, "Peers"),
-        (Screen::Db, "DB"),
-        (Screen::Mempool, "Mempool"),
-        (Screen::Wallet, "Wallet"),
-        (Screen::Logs, "Logs"),
-    ] {
-        if screen == active {
-            spans.push(Span::styled(
-                format!(" {label} "),
-                Style::default()
-                    .fg(THEME.accent_alt)
-                    .bg(THEME.panel)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            spans.push(Span::styled(
-                format!(" {label} "),
-                Style::default().fg(THEME.muted).bg(THEME.panel),
-            ));
+fn execute_ui_button(
+    action: UiButtonAction,
+    state: &mut TuiState,
+    shutdown_tx: &watch::Sender<bool>,
+) -> Result<bool, String> {
+    match action {
+        UiButtonAction::Screen(screen) => {
+            state.confirm_quit_until = None;
+            state.screen = screen;
+            Ok(false)
+        }
+        UiButtonAction::OpenCommands => {
+            state.confirm_quit_until = None;
+            state.command_mode = true;
+            state.command_input.clear();
+            state.command_input.push('/');
+            state.command_selected = 0;
+            state.command_status = None;
+            Ok(false)
+        }
+        UiButtonAction::ToggleSetup => {
+            state.confirm_quit_until = None;
+            state.toggle_setup();
+            Ok(false)
+        }
+        UiButtonAction::ToggleHelp => {
+            state.confirm_quit_until = None;
+            state.toggle_help();
+            Ok(false)
+        }
+        UiButtonAction::ToggleAdvanced => {
+            state.toggle_advanced();
+            Ok(false)
+        }
+        UiButtonAction::ToggleMouse => {
+            state.mouse_capture = !state.mouse_capture;
+            set_mouse_capture(state.mouse_capture)?;
+            state.command_status = Some(if state.mouse_capture {
+                "Mouse clicks enabled".to_string()
+            } else {
+                "Mouse capture OFF (terminal text select enabled; press /mouse to re-enable)"
+                    .to_string()
+            });
+            Ok(false)
+        }
+        UiButtonAction::PromptQuit => {
+            if state.is_remote {
+                let _ = shutdown_tx.send(true);
+                return Ok(true);
+            }
+            state.confirm_quit_until = Some(Instant::now() + QUIT_CONFIRM_TTL);
+            Ok(false)
+        }
+        UiButtonAction::ConfirmQuit => {
+            state.confirm_quit_until = None;
+            let _ = shutdown_tx.send(true);
+            Ok(true)
+        }
+        UiButtonAction::CancelQuit => {
+            state.confirm_quit_until = None;
+            state.command_status = Some("Quit cancelled".to_string());
+            Ok(false)
+        }
+        UiButtonAction::LogsCycleLevel => {
+            state.cycle_logs_min_level();
+            Ok(false)
+        }
+        UiButtonAction::LogsTogglePause => {
+            state.toggle_logs_pause();
+            Ok(false)
+        }
+        UiButtonAction::LogsClear => {
+            logging::clear_captured_logs();
+            state.logs.clear();
+            state.logs_scroll = 0;
+            state.logs_follow = true;
+            state.logs_paused = false;
+            Ok(false)
         }
     }
+}
 
-    Line::from(spans)
+fn header_tab_at(state: &TuiState, area: Rect, column: u16, row: u16) -> Option<Screen> {
+    if row != area.y || column < area.x || column >= area.x.saturating_add(area.width) {
+        return None;
+    }
+    match state.button_at(column, row) {
+        Some(UiButtonAction::Screen(screen)) => Some(screen),
+        _ => None,
+    }
 }
 
 fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
@@ -1319,39 +1445,6 @@ fn layout_areas(state: &TuiState, area: Rect) -> (Rect, Rect, Rect, Rect) {
         .split(vertical[1]);
 
     (vertical[0], middle[0], middle[1], vertical[2])
-}
-
-fn header_tab_at(state: &TuiState, area: Rect, column: u16, row: u16) -> Option<Screen> {
-    if row != area.y || column < area.x || column >= area.x.saturating_add(area.width) {
-        return None;
-    }
-
-    let mut cursor = area.x;
-    cursor = cursor.saturating_add(" fluxd ".len() as u16);
-    cursor = cursor.saturating_add(1);
-    if state.is_remote {
-        cursor = cursor.saturating_add(" REMOTE ".len() as u16);
-        cursor = cursor.saturating_add(1);
-    }
-
-    for (screen, label) in [
-        (Screen::Monitor, "Monitor"),
-        (Screen::Stats, "Stats"),
-        (Screen::Peers, "Peers"),
-        (Screen::Db, "DB"),
-        (Screen::Mempool, "Mempool"),
-        (Screen::Wallet, "Wallet"),
-        (Screen::Logs, "Logs"),
-    ] {
-        let width = (label.len() + 2) as u16;
-        let end = cursor.saturating_add(width);
-        if column >= cursor && column < end {
-            return Some(screen);
-        }
-        cursor = end;
-    }
-
-    None
 }
 
 fn command_palette_areas(area: Rect) -> Option<(Rect, Rect)> {
@@ -2096,6 +2189,8 @@ struct TuiState {
     last_ctrl_c: Option<Instant>,
     confirm_quit_until: Option<Instant>,
     splash_started_at: Option<Instant>,
+    ui_buttons: Vec<UiButton>,
+    hovered_button: Option<UiButtonAction>,
 }
 
 impl TuiState {
@@ -2160,6 +2255,34 @@ impl TuiState {
             last_ctrl_c: None,
             confirm_quit_until: None,
             splash_started_at: Some(Instant::now()),
+            ui_buttons: Vec::with_capacity(24),
+            hovered_button: None,
+        }
+    }
+
+    fn clear_buttons(&mut self) {
+        self.ui_buttons.clear();
+    }
+
+    fn register_button(&mut self, rect: Rect, action: UiButtonAction) {
+        self.ui_buttons.push(UiButton { rect, action });
+    }
+
+    fn button_at(&self, col: u16, row: u16) -> Option<UiButtonAction> {
+        self.ui_buttons
+            .iter()
+            .rev()
+            .find(|btn| rect_contains(btn.rect, col, row))
+            .map(|btn| btn.action)
+    }
+
+    fn update_hover(&mut self, col: u16, row: u16) -> bool {
+        let next = self.button_at(col, row);
+        if next != self.hovered_button {
+            self.hovered_button = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -2677,7 +2800,7 @@ pub fn run_tui(
 
         if needs_redraw {
             terminal
-                .draw(|frame| draw(frame, &state, peer_registry.as_ref(), net_totals.as_ref()))
+                .draw(|frame| draw(frame, &mut state, peer_registry.as_ref(), net_totals.as_ref()))
                 .map_err(|err| err.to_string())?;
             needs_redraw = false;
         }
@@ -2735,11 +2858,15 @@ pub fn run_tui(
                             state.dismiss_splash();
                             needs_redraw = true;
                         }
-                    } else if !matches!(event.kind, MouseEventKind::Moved) {
+                    } else if matches!(event.kind, MouseEventKind::Moved) {
+                        if state.update_hover(event.column, event.row) {
+                            needs_redraw = true;
+                        }
+                    } else {
                         let size = terminal.size().map_err(|err| err.to_string())?;
                         let area = Rect::new(0, 0, size.width, size.height);
                         needs_redraw = true;
-                        if handle_mouse(event, &mut state, area)? {
+                        if handle_mouse(event, &mut state, area, &shutdown_tx)? {
                             break;
                         }
                     }
@@ -2831,7 +2958,7 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
 
         if needs_redraw {
             terminal
-                .draw(|frame| draw(frame, &state, &peer_registry, &net_totals))
+                .draw(|frame| draw(frame, &mut state, &peer_registry, &net_totals))
                 .map_err(|err| err.to_string())?;
             needs_redraw = false;
         }
@@ -2871,11 +2998,15 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
                             state.dismiss_splash();
                             needs_redraw = true;
                         }
-                    } else if !matches!(event.kind, MouseEventKind::Moved) {
+                    } else if matches!(event.kind, MouseEventKind::Moved) {
+                        if state.update_hover(event.column, event.row) {
+                            needs_redraw = true;
+                        }
+                    } else {
                         let size = terminal.size().map_err(|err| err.to_string())?;
                         let area = Rect::new(0, 0, size.width, size.height);
                         needs_redraw = true;
-                        if handle_mouse(event, &mut state, area)? {
+                        if handle_mouse(event, &mut state, area, &shutdown_tx)? {
                             break;
                         }
                     }
@@ -4381,7 +4512,12 @@ fn handle_key(
     }
 }
 
-fn handle_mouse(event: MouseEvent, state: &mut TuiState, area: Rect) -> Result<bool, String> {
+fn handle_mouse(
+    event: MouseEvent,
+    state: &mut TuiState,
+    area: Rect,
+    shutdown_tx: &watch::Sender<bool>,
+) -> Result<bool, String> {
     if !state.mouse_capture {
         return Ok(false);
     }
@@ -4523,6 +4659,10 @@ fn handle_mouse(event: MouseEvent, state: &mut TuiState, area: Rect) -> Result<b
     }
 
     if allow_navigation {
+        if let Some(action) = state.button_at(event.column, event.row) {
+            return execute_ui_button(action, state, shutdown_tx);
+        }
+
         if let Some(screen) = header_tab_at(state, header_area, event.column, event.row) {
             state.screen = screen;
             return Ok(false);
@@ -4532,7 +4672,7 @@ fn handle_mouse(event: MouseEvent, state: &mut TuiState, area: Rect) -> Result<b
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(11),
+                    Constraint::Length(13),
                     Constraint::Length(3),
                     Constraint::Length(3),
                     Constraint::Min(0),
@@ -4545,10 +4685,6 @@ fn handle_mouse(event: MouseEvent, state: &mut TuiState, area: Rect) -> Result<b
             }
             if rect_contains(chunks[2], event.column, event.row) {
                 state.screen = Screen::Mempool;
-                return Ok(false);
-            }
-            if rect_contains(chunks[3], event.column, event.row) {
-                state.toggle_help();
                 return Ok(false);
             }
         }
@@ -4729,10 +4865,11 @@ fn handle_mouse(event: MouseEvent, state: &mut TuiState, area: Rect) -> Result<b
 
 fn draw(
     frame: &mut ratatui::Frame<'_>,
-    state: &TuiState,
+    state: &mut TuiState,
     peer_registry: &PeerRegistry,
     net_totals: &NetTotals,
 ) {
+    state.clear_buttons();
     frame.render_widget(Clear, frame.area());
     frame.render_widget(Block::default().style(style_base()), frame.area());
 
@@ -4889,22 +5026,122 @@ fn draw_startup_splash(frame: &mut ratatui::Frame<'_>, state: &TuiState, progres
     frame.render_widget(footer, chunks[7]);
 }
 
-fn draw_header(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
-    let header = header_line(state, state.screen);
-    let widget = Paragraph::new(header).style(style_panel());
+fn draw_header(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let max_x = area.x.saturating_add(area.width);
+    let mut cursor = area.x;
+
+    push_pill_button(
+        &mut spans,
+        state,
+        &mut cursor,
+        area.y,
+        max_x,
+        "⬡ fluxd-rust",
+        UiButtonAction::Screen(Screen::Monitor),
+        PillTone::Accent,
+    );
+
+    if state.is_remote && cursor.saturating_add(9) <= max_x {
+        let label = " REMOTE ";
+        spans.push(Span::styled(
+            label,
+            Style::default()
+                .fg(THEME.bg)
+                .bg(THEME.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+        cursor = cursor.saturating_add(label.len() as u16);
+        spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
+        cursor = cursor.saturating_add(1);
+    }
+
+    let active = state.screen;
+    for &(screen, label) in HEADER_TABS {
+        let tone = if screen == active {
+            PillTone::Active
+        } else {
+            PillTone::Normal
+        };
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            area.y,
+            max_x,
+            label,
+            UiButtonAction::Screen(screen),
+            tone,
+        );
+    }
+
+    if let Some(snap) = state.last_snapshot.as_ref() {
+        let net_badge = format!(" {} ", snap.network.to_ascii_uppercase());
+        let pct = if snap.best_header_height > 0 {
+            ((snap.best_block_height.max(0) as f64 / snap.best_header_height as f64) * 100.0)
+                .clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let (sync_label, sync_color) = if snap.header_gap <= 1 && snap.best_header_height > 0 {
+            (" SYNCED ".to_string(), THEME.success)
+        } else {
+            (format!(" SYNC {pct:.1}% "), THEME.warning)
+        };
+        let ram_badge = snap
+            .process_rss_bytes
+            .map(|rss| format!(" RAM {:.0}MiB ", rss as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_default();
+        let badges_width = (net_badge.len() + sync_label.len() + ram_badge.len() + 2) as u16;
+        if cursor.saturating_add(badges_width) <= max_x {
+            let pad = max_x.saturating_sub(cursor.saturating_add(badges_width));
+            if pad > 0 {
+                spans.push(Span::styled(
+                    " ".repeat(pad as usize),
+                    Style::default().bg(THEME.panel),
+                ));
+            }
+            spans.push(Span::styled(
+                net_badge,
+                Style::default()
+                    .fg(THEME.accent)
+                    .bg(THEME.bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
+            spans.push(Span::styled(
+                sync_label,
+                Style::default()
+                    .fg(THEME.bg)
+                    .bg(sync_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if !ram_badge.is_empty() {
+                spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
+                spans.push(Span::styled(
+                    ram_badge,
+                    Style::default().fg(THEME.text).bg(Color::Rgb(28, 37, 54)),
+                ));
+            }
+        }
+    }
+
+    let widget = Paragraph::new(Line::from(spans)).style(style_panel());
     frame.render_widget(widget, area);
 }
 
-fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
+fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
     let border_style = if state.command_mode {
         Style::default().fg(THEME.accent)
+    } else if state.quit_confirm_active() {
+        Style::default().fg(THEME.warning)
     } else {
         style_border()
     };
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Plain)
+        .border_type(BorderType::Rounded)
         .border_style(border_style)
         .style(Style::default().bg(THEME.panel));
     let inner = block.inner(area);
@@ -5017,25 +5254,170 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect
             cursor_x.min(input_area.x + input_area.width.saturating_sub(1)),
             input_area.y,
         ));
+    } else if state.quit_confirm_active() {
+        let mut spans = Vec::new();
+        let max_x = inner.x.saturating_add(inner.width);
+        let mut cursor = inner.x;
+        let prompt = " Stop Flux node?  ";
+        spans.push(Span::styled(
+            prompt,
+            Style::default()
+                .fg(THEME.warning)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ));
+        cursor = cursor.saturating_add(prompt.chars().count() as u16);
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            inner.y,
+            max_x,
+            "✓ Yes, Stop (q)",
+            UiButtonAction::ConfirmQuit,
+            PillTone::Danger,
+        );
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            inner.y,
+            max_x,
+            "✕ Cancel (Esc)",
+            UiButtonAction::CancelQuit,
+            PillTone::Normal,
+        );
+        let widget = Paragraph::new(Line::from(spans)).style(style_panel());
+        frame.render_widget(widget, inner);
     } else {
-        let mut spans = vec![
-            Span::styled("/", style_key()),
-            Span::raw(" command  "),
-            Span::styled("Tab", style_key()),
-            Span::raw(" views  "),
-            Span::styled("?", style_key()),
-            Span::raw(" help  "),
-            Span::styled("q", style_key()),
-            Span::raw(" quit"),
-        ];
-        if let Some(status) = state.command_status.as_ref() {
-            spans.push(Span::raw("  "));
+        let mut spans = Vec::new();
+        let max_x = inner.x.saturating_add(inner.width);
+        let mut cursor = inner.x;
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            inner.y,
+            max_x,
+            "/ Commands",
+            UiButtonAction::OpenCommands,
+            PillTone::Normal,
+        );
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            inner.y,
+            max_x,
+            "⚙ Setup",
+            UiButtonAction::ToggleSetup,
+            if state.screen == Screen::Setup {
+                PillTone::Active
+            } else {
+                PillTone::Normal
+            },
+        );
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            inner.y,
+            max_x,
+            "? Help",
+            UiButtonAction::ToggleHelp,
+            if state.screen == Screen::Help {
+                PillTone::Active
+            } else {
+                PillTone::Normal
+            },
+        );
+        let adv_label = if state.advanced { "◈ Adv:ON" } else { "◈ Adv:OFF" };
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            inner.y,
+            max_x,
+            adv_label,
+            UiButtonAction::ToggleAdvanced,
+            if state.advanced {
+                PillTone::Active
+            } else {
+                PillTone::Normal
+            },
+        );
+        let mouse_label = if state.mouse_capture {
+            "Mouse:ON"
+        } else {
+            "Mouse:OFF"
+        };
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            inner.y,
+            max_x,
+            mouse_label,
+            UiButtonAction::ToggleMouse,
+            PillTone::Normal,
+        );
+        if state.screen == Screen::Logs {
+            let lvl = format!("Lvl:{}", state.logs_min_level.as_str().to_ascii_uppercase());
+            push_pill_button(
+                &mut spans,
+                state,
+                &mut cursor,
+                inner.y,
+                max_x,
+                &lvl,
+                UiButtonAction::LogsCycleLevel,
+                PillTone::Normal,
+            );
+            let pause_label = if state.logs_paused { "▶ Resume" } else { "⏸ Pause" };
+            push_pill_button(
+                &mut spans,
+                state,
+                &mut cursor,
+                inner.y,
+                max_x,
+                pause_label,
+                UiButtonAction::LogsTogglePause,
+                if state.logs_paused {
+                    PillTone::Warning
+                } else {
+                    PillTone::Normal
+                },
+            );
+            push_pill_button(
+                &mut spans,
+                state,
+                &mut cursor,
+                inner.y,
+                max_x,
+                "Clear",
+                UiButtonAction::LogsClear,
+                PillTone::Normal,
+            );
+        }
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor,
+            inner.y,
+            max_x,
+            "⏻ Quit",
+            UiButtonAction::PromptQuit,
+            PillTone::Normal,
+        );
+
+        if let Some(status) = state.command_status.clone() {
+            spans.push(Span::raw(" "));
             spans.push(Span::styled(status, style_warn()));
-        } else if let Some(err) = state.last_error.as_ref() {
-            spans.push(Span::raw("  "));
+        } else if let Some(err) = state.last_error.clone() {
+            spans.push(Span::raw(" "));
             spans.push(Span::styled(format!("Error: {err}"), style_error()));
-        } else if let Some(status) = state.startup_status.as_ref() {
-            spans.push(Span::raw("  "));
+        } else if let Some(status) = state.startup_status.clone() {
+            spans.push(Span::raw(" "));
             spans.push(Span::styled(status, style_warn()));
         }
         let widget = Paragraph::new(Line::from(spans)).style(style_panel());
@@ -5043,7 +5425,7 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect
     }
 }
 
-fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
+fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
