@@ -4,6 +4,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 pub mod memory;
+pub mod overlay;
 
 #[cfg(feature = "fjall")]
 pub mod fjall;
