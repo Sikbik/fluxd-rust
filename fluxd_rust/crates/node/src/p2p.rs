@@ -499,7 +499,7 @@ pub fn parse_headers(payload: &[u8]) -> Result<Vec<BlockHeader>, String> {
     if count > MAX_HEADERS_RESULTS {
         return Err("header count too large".to_string());
     }
-    let mut headers = Vec::with_capacity(count);
+    let mut headers = Vec::with_capacity(decoder.bounded_capacity(count, 141));
     for _ in 0..count {
         let header = BlockHeader::consensus_decode_from(&mut decoder, true)
             .map_err(|err| err.to_string())?;
@@ -523,7 +523,7 @@ pub fn parse_getheaders(payload: &[u8]) -> Result<GetHeadersRequest, String> {
     if count > 128 {
         return Err("locator count too large".to_string());
     }
-    let mut locator = Vec::with_capacity(count);
+    let mut locator = Vec::with_capacity(decoder.bounded_capacity(count, 32));
     for _ in 0..count {
         let hash = decoder.read_hash_le().map_err(|err| err.to_string())?;
         locator.push(hash);
@@ -542,7 +542,7 @@ pub fn parse_addr(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
     if count > MAX_ADDR_RESULTS {
         return Err("addr count too large".to_string());
     }
-    let mut addrs = Vec::with_capacity(count);
+    let mut addrs = Vec::with_capacity(decoder.bounded_capacity(count, 30));
     for _ in 0..count {
         let _time = decoder.read_u32_le().map_err(|err| err.to_string())?;
         let _services = decoder.read_u64_le().map_err(|err| err.to_string())?;
@@ -611,7 +611,7 @@ pub fn parse_inv(payload: &[u8]) -> Result<Vec<InventoryVector>, String> {
     if count > MAX_INV_RESULTS {
         return Err("inv count too large".to_string());
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(decoder.bounded_capacity(count, 36));
     for _ in 0..count {
         let inv_type = decoder.read_u32_le().map_err(|err| err.to_string())?;
         let hash = decoder.read_hash_le().map_err(|err| err.to_string())?;

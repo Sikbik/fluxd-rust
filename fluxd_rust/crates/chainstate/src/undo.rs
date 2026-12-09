@@ -66,7 +66,7 @@ impl BlockUndo {
         let prev_sprout_tree = decoder.read_var_bytes()?;
         let prev_sapling_tree = decoder.read_var_bytes()?;
         let spent_len = decoder.read_u32_le()? as usize;
-        let mut spent = Vec::with_capacity(spent_len);
+        let mut spent = Vec::with_capacity(decoder.bounded_capacity(spent_len, 37));
         for _ in 0..spent_len {
             let outpoint = OutPoint::consensus_decode(&mut decoder)?;
             let entry_bytes = decoder.read_var_bytes()?;
@@ -75,7 +75,7 @@ impl BlockUndo {
             spent.push(SpentOutput { outpoint, entry });
         }
         let flux_len = decoder.read_u32_le()? as usize;
-        let mut fluxnode = Vec::with_capacity(flux_len);
+        let mut fluxnode = Vec::with_capacity(decoder.bounded_capacity(flux_len, 37));
         for _ in 0..flux_len {
             let collateral = OutPoint::consensus_decode(&mut decoder)?;
             let has_prev = decoder.read_u8()? != 0;
@@ -94,7 +94,7 @@ impl BlockUndo {
             Vec::new()
         } else {
             let extra_len = decoder.read_u32_le()? as usize;
-            let mut extra = Vec::with_capacity(extra_len);
+            let mut extra = Vec::with_capacity(decoder.bounded_capacity(extra_len, 37));
             for _ in 0..extra_len {
                 let collateral = OutPoint::consensus_decode(&mut decoder)?;
                 let has_prev = decoder.read_u8()? != 0;
@@ -121,5 +121,53 @@ impl BlockUndo {
             fluxnode,
             fluxnode_extra,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_undo_counts_fail_without_oom() {
+        // Version 2, empty sprout/sapling trees, spent_len = u32::MAX
+        let bytes = [BLOCK_UNDO_VERSION, 0, 0, 0xff, 0xff, 0xff, 0xff];
+        assert!(BlockUndo::decode(&bytes).is_err());
+
+        // Version 2, 0 spent, flux_len = u32::MAX
+        let bytes2 = [
+            BLOCK_UNDO_VERSION,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+        ];
+        assert!(BlockUndo::decode(&bytes2).is_err());
+
+        // Version 2, 0 spent, 0 flux, extra_len = u32::MAX
+        let bytes3 = [
+            BLOCK_UNDO_VERSION,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+        ];
+        assert!(BlockUndo::decode(&bytes3).is_err());
     }
 }

@@ -223,7 +223,7 @@ fn decode_multisig(bytes: &[u8]) -> Result<Vec<Vec<u8>>, PonError> {
         .map_err(|_| PonError::InvalidHeader("invalid emergency signature count"))?;
     let count = usize::try_from(count)
         .map_err(|_| PonError::InvalidHeader("emergency signature count too large"))?;
-    let mut sigs = Vec::with_capacity(count);
+    let mut sigs = Vec::with_capacity(decoder.bounded_capacity(count, 1));
     for _ in 0..count {
         let sig = decoder
             .read_var_bytes()
