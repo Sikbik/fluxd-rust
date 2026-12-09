@@ -2,12 +2,26 @@
 
 use fluxd_consensus::constants::SIGNED_MESSAGE_MAGIC;
 use fluxd_consensus::Hash256;
-use fluxd_primitives::encoding::Encoder;
-use fluxd_primitives::hash::sha256d;
+use fluxd_primitives::hash::sha256d_chunks;
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 use secp256k1::Message;
 
 use crate::secp::secp256k1_verify;
+
+/// Stack-allocated compressed (33-byte) or uncompressed (65-byte) secp256k1 pubkey
+/// recovered from a compact Bitcoin/Flux signed message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveredPubkey {
+    bytes: [u8; 65],
+    len: u8,
+}
+
+impl RecoveredPubkey {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
 
 #[derive(Debug)]
 pub enum SignedMessageError {
@@ -34,11 +48,39 @@ impl std::fmt::Display for SignedMessageError {
 
 impl std::error::Error for SignedMessageError {}
 
+#[inline]
+fn encode_varint_stack(value: usize, buf: &mut [u8; 9]) -> usize {
+    let value = value as u64;
+    if value < 0xfd {
+        buf[0] = value as u8;
+        1
+    } else if value <= 0xffff {
+        buf[0] = 0xfd;
+        buf[1..3].copy_from_slice(&(value as u16).to_le_bytes());
+        3
+    } else if value <= 0xffff_ffff {
+        buf[0] = 0xfe;
+        buf[1..5].copy_from_slice(&(value as u32).to_le_bytes());
+        5
+    } else {
+        buf[0] = 0xff;
+        buf[1..9].copy_from_slice(&value.to_le_bytes());
+        9
+    }
+}
+
 pub fn signed_message_hash(message: &[u8]) -> Hash256 {
-    let mut encoder = Encoder::new();
-    encoder.write_var_str(SIGNED_MESSAGE_MAGIC);
-    encoder.write_var_bytes(message);
-    sha256d(&encoder.into_inner())
+    let magic = SIGNED_MESSAGE_MAGIC.as_bytes();
+    let mut magic_len = [0u8; 9];
+    let magic_len_n = encode_varint_stack(magic.len(), &mut magic_len);
+    let mut msg_len = [0u8; 9];
+    let msg_len_n = encode_varint_stack(message.len(), &mut msg_len);
+    sha256d_chunks(&[
+        &magic_len[..magic_len_n],
+        magic,
+        &msg_len[..msg_len_n],
+        message,
+    ])
 }
 
 pub fn verify_signed_message(
@@ -52,17 +94,17 @@ pub fn verify_signed_message(
     // Mirror C++ CObfuScationSigner::VerifyMessage / CPubKey::RecoverCompact:
     // recover the public key using the signature's rec_id and compression flag
     // (which also naturally accepts high-S compact signatures) and compare.
-    let recovered = recover_signed_message_pubkey(signature, message)?;
+    let recovered = recover_signed_message_pubkey_bytes(signature, message)?;
     if recovered.as_slice() != expected_pubkey {
         return Err(SignedMessageError::PubkeyMismatch);
     }
     Ok(())
 }
 
-pub fn recover_signed_message_pubkey(
+pub fn recover_signed_message_pubkey_bytes(
     signature: &[u8],
     message: &[u8],
-) -> Result<Vec<u8>, SignedMessageError> {
+) -> Result<RecoveredPubkey, SignedMessageError> {
     let (recoverable, compressed) = decode_compact_signature(signature)?;
     let digest = signed_message_hash(message);
     let msg =
@@ -70,11 +112,24 @@ pub fn recover_signed_message_pubkey(
     let pubkey = secp256k1_verify()
         .recover_ecdsa(&msg, &recoverable)
         .map_err(|_| SignedMessageError::RecoverFailed)?;
-    if compressed {
-        Ok(pubkey.serialize().to_vec())
+    let mut bytes = [0u8; 65];
+    let len = if compressed {
+        let ser = pubkey.serialize();
+        bytes[..33].copy_from_slice(&ser);
+        33u8
     } else {
-        Ok(pubkey.serialize_uncompressed().to_vec())
-    }
+        let ser = pubkey.serialize_uncompressed();
+        bytes.copy_from_slice(&ser);
+        65u8
+    };
+    Ok(RecoveredPubkey { bytes, len })
+}
+
+pub fn recover_signed_message_pubkey(
+    signature: &[u8],
+    message: &[u8],
+) -> Result<Vec<u8>, SignedMessageError> {
+    recover_signed_message_pubkey_bytes(signature, message).map(|pk| pk.as_slice().to_vec())
 }
 
 fn decode_compact_signature(

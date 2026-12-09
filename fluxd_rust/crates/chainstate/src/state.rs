@@ -69,7 +69,7 @@ use fluxd_script::interpreter::{
     is_p2sh, is_unspendable, p2sh_sigop_count, script_sigop_count, verify_script_with_precomputed,
     BLOCK_SCRIPT_VERIFY_FLAGS,
 };
-use fluxd_script::message::verify_signed_message;
+use fluxd_script::message::{recover_signed_message_pubkey_bytes, verify_signed_message};
 use fluxd_script::sighash::PrecomputedTransactionData;
 
 struct ScriptCheck {
@@ -93,15 +93,22 @@ struct FluxnodeSigCheck {
 
 impl FluxnodeSigCheck {
     fn verify(&self) -> Result<(), &'static str> {
+        let recovered = recover_signed_message_pubkey_bytes(&self.signature, &self.message)
+            .map_err(|_| self.error)?;
+        let recovered = recovered.as_slice();
         match &self.pubkeys {
             FluxnodeSigPubkeys::Single(pubkey) => {
-                verify_signed_message(pubkey.as_ref(), &self.signature, &self.message)
-                    .map_err(|_| self.error)
+                if !pubkey.is_empty() && pubkey.as_ref() == recovered {
+                    Ok(())
+                } else {
+                    Err(self.error)
+                }
             }
             FluxnodeSigPubkeys::Any(pubkeys) => {
-                if pubkeys.iter().any(|pubkey| {
-                    verify_signed_message(pubkey.as_ref(), &self.signature, &self.message).is_ok()
-                }) {
+                if pubkeys
+                    .iter()
+                    .any(|pubkey| !pubkey.is_empty() && pubkey.as_ref() == recovered)
+                {
                     Ok(())
                 } else {
                     Err(self.error)
