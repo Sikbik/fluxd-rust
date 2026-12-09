@@ -1,8 +1,10 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+const FLATFILE_WRITE_BUF_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileLocation {
@@ -97,6 +99,39 @@ mod tests {
             Err(FlatFileError::LengthMismatch)
         ));
     }
+
+    #[test]
+    fn buffered_appends_are_coherent_for_reads_rollover_and_truncate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            FlatFileStore::new_with_prefix_and_sync(dir.path(), "blk", 40, false).expect("store");
+
+        let loc0 = store.append(b"first_block").expect("append 0");
+        let loc1 = store.append(b"second_block").expect("append 1");
+        assert_eq!(loc0.file_id, 0);
+        assert_eq!(loc1.file_id, 0);
+
+        // Reads and metadata checks must see buffered writes even before explicit sync().
+        assert!(store.location_fits(loc0).expect("fits 0"));
+        assert!(store.location_fits(loc1).expect("fits 1"));
+        assert_eq!(store.read(loc0).expect("read 0"), b"first_block");
+        assert_eq!(store.read(loc1).expect("read 1"), b"second_block");
+
+        // Rollover into file 1 must flush and sync file 0 cleanly.
+        let loc2 = store.append(b"third_block_rollover").expect("append 2");
+        assert_eq!(loc2.file_id, 1);
+        assert_eq!(store.read(loc2).expect("read 2"), b"third_block_rollover");
+
+        // Explicit sync and truncate_after work cleanly on buffered files.
+        store.sync().expect("sync");
+        let committed_len = loc0.offset + 4 + u64::from(loc0.len);
+        let cleaned = store
+            .truncate_after(0, committed_len)
+            .expect("truncate_after");
+        assert_eq!(cleaned, 2);
+        assert_eq!(store.read(loc0).expect("read 0 after truncate"), b"first_block");
+        assert!(store.file_len(1).expect("len 1").is_none());
+    }
 }
 
 #[derive(Debug)]
@@ -132,11 +167,28 @@ pub struct FlatFileStore {
     state: Mutex<FlatFileState>,
 }
 
+struct ActiveFlatFile {
+    file_id: u32,
+    writer: BufWriter<File>,
+    cursor: u64,
+    dirty: bool,
+}
+
+impl std::fmt::Debug for ActiveFlatFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveFlatFile")
+            .field("file_id", &self.file_id)
+            .field("cursor", &self.cursor)
+            .field("dirty", &self.dirty)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 struct FlatFileState {
     current_file: u32,
     current_len: u64,
-    active_file: Option<(u32, File)>,
+    active_file: Option<ActiveFlatFile>,
 }
 
 impl FlatFileStore {
@@ -177,6 +229,16 @@ impl FlatFileStore {
 
     pub fn set_sync_on_append(&self, enabled: bool) {
         self.sync_on_append.store(enabled, Ordering::Release);
+        if enabled {
+            if let Ok(mut state) = self.state.lock() {
+                if let Some(active) = state.active_file.as_mut() {
+                    if active.dirty && active.writer.flush().is_ok() {
+                        let _ = active.writer.get_ref().sync_data();
+                        active.dirty = false;
+                    }
+                }
+            }
+        }
     }
 
     pub fn sync_on_append(&self) -> bool {
@@ -190,8 +252,11 @@ impl FlatFileStore {
             .ok_or(FlatFileError::InvalidLocation)?;
         let mut state = self.state.lock().expect("flatfile lock");
         if state.current_len > 0 && state.current_len.saturating_add(needed) > self.max_file_size {
-            if let Some((_, file)) = state.active_file.take() {
-                let _ = file.sync_data();
+            if let Some(mut active) = state.active_file.take() {
+                if active.dirty {
+                    active.writer.flush()?;
+                }
+                let _ = active.writer.get_ref().sync_data();
             }
             state.current_file = state
                 .current_file
@@ -202,37 +267,61 @@ impl FlatFileStore {
         let file_id = state.current_file;
         let offset = state.current_len;
         let need_open = match &state.active_file {
-            Some((open_id, _)) => *open_id != file_id,
+            Some(active) => active.file_id != file_id,
             None => true,
         };
         if need_open {
+            if let Some(mut prev) = state.active_file.take() {
+                if prev.dirty {
+                    prev.writer.flush()?;
+                }
+            }
             let path = self.file_path(file_id);
-            let file = OpenOptions::new()
+            let mut file = OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&path)?;
-            state.active_file = Some((file_id, file));
+            file.seek(SeekFrom::Start(offset))?;
+            state.active_file = Some(ActiveFlatFile {
+                file_id,
+                writer: BufWriter::with_capacity(FLATFILE_WRITE_BUF_BYTES, file),
+                cursor: offset,
+                dirty: false,
+            });
         }
 
-        let (_, file) = state
+        let sync_now = self.sync_on_append.load(Ordering::Acquire);
+        let active = state
             .active_file
             .as_mut()
             .expect("active file initialized");
-        file.seek(SeekFrom::Start(offset))?;
         let write_result = (|| -> std::io::Result<()> {
-            file.write_all(&len.to_le_bytes())?;
-            file.write_all(bytes)?;
-            file.flush()?;
-            if self.sync_on_append.load(Ordering::Acquire) {
-                file.sync_data()?;
+            if active.cursor != offset {
+                if active.dirty {
+                    active.writer.flush()?;
+                    active.dirty = false;
+                }
+                active.writer.get_mut().seek(SeekFrom::Start(offset))?;
+                active.cursor = offset;
+            }
+            active.writer.write_all(&len.to_le_bytes())?;
+            active.writer.write_all(bytes)?;
+            active.cursor = offset + needed;
+            active.dirty = true;
+            if sync_now {
+                active.writer.flush()?;
+                active.writer.get_ref().sync_data()?;
+                active.dirty = false;
             }
             Ok(())
         })();
         if let Err(err) = write_result {
-            let _ = file.set_len(offset);
-            let _ = file.sync_data();
+            if let Some(active) = state.active_file.take() {
+                let _ = active.writer.get_ref().set_len(offset);
+                let _ = active.writer.get_ref().sync_data();
+            }
             return Err(FlatFileError::Io(err));
         }
         state.current_len = offset + needed;
@@ -244,14 +333,27 @@ impl FlatFileStore {
     }
 
     pub fn sync(&self) -> Result<(), FlatFileError> {
-        let state = self.state.lock().expect("flatfile lock");
-        if let Some((_, file)) = &state.active_file {
-            file.sync_data()?;
+        let mut state = self.state.lock().expect("flatfile lock");
+        if let Some(active) = state.active_file.as_mut() {
+            if active.dirty {
+                active.writer.flush()?;
+                active.dirty = false;
+            }
+            active.writer.get_ref().sync_data()?;
         }
         Ok(())
     }
 
     pub fn file_len(&self, file_id: u32) -> Result<Option<u64>, FlatFileError> {
+        {
+            let mut state = self.state.lock().expect("flatfile lock");
+            if let Some(active) = state.active_file.as_mut() {
+                if active.file_id == file_id && active.dirty {
+                    active.writer.flush()?;
+                    active.dirty = false;
+                }
+            }
+        }
         let path = self.file_path(file_id);
         match std::fs::metadata(&path) {
             Ok(meta) => Ok(Some(meta.len())),
@@ -288,7 +390,11 @@ impl FlatFileStore {
         committed_len: u64,
     ) -> Result<usize, FlatFileError> {
         let mut state = self.state.lock().expect("flatfile lock");
-        state.active_file = None;
+        if let Some(mut active) = state.active_file.take() {
+            if active.file_id == committed_file && active.dirty {
+                let _ = active.writer.flush();
+            }
+        }
 
         let mut cleaned = 0usize;
         for entry in std::fs::read_dir(&self.dir)? {
@@ -343,6 +449,15 @@ impl FlatFileStore {
         if location.len == 0 {
             return Err(FlatFileError::InvalidLocation);
         }
+        {
+            let mut state = self.state.lock().expect("flatfile lock");
+            if let Some(active) = state.active_file.as_mut() {
+                if active.file_id == location.file_id && active.dirty {
+                    active.writer.flush()?;
+                    active.dirty = false;
+                }
+            }
+        }
         let path = self.file_path(location.file_id);
         let mut file = File::open(&path)?;
         file.seek(SeekFrom::Start(location.offset))?;
@@ -367,7 +482,7 @@ impl FlatFileStore {
 
     pub fn remove_files_below(&self, min_file_id: u32) -> Result<usize, FlatFileError> {
         let mut state = self.state.lock().expect("flatfile lock");
-        if matches!(state.active_file, Some((open_id, _)) if open_id < min_file_id) {
+        if matches!(&state.active_file, Some(active) if active.file_id < min_file_id) {
             state.active_file = None;
         }
         let mut removed = 0usize;
@@ -399,7 +514,7 @@ impl FlatFileStore {
 
     pub fn remove_file(&self, file_id: u32) -> Result<(), FlatFileError> {
         let mut state = self.state.lock().expect("flatfile lock");
-        if matches!(state.active_file, Some((open_id, _)) if open_id == file_id) {
+        if matches!(&state.active_file, Some(active) if active.file_id == file_id) {
             state.active_file = None;
         }
         let path = self.file_path(file_id);
