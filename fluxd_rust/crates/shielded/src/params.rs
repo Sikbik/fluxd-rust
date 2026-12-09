@@ -35,6 +35,14 @@ const SAPLING_SPEND_IC_LEN: usize = 8;
 const SAPLING_OUTPUT_IC_LEN: usize = 6;
 const SPROUT_GROTH16_IC_LEN: usize = 10;
 
+/// Embedded Groth16 verifying keys (4,908 bytes total), matching byte 0..N of the canonical
+/// Zcash/Flux Sapling Spend (1,636 B), Sapling Output (1,444 B), and Sprout Groth16 (1,828 B)
+/// parameter files (verified identical against both `images.runonflux.io` and `download.z.cash`).
+/// Eliminates the 777 MB proving-key download for full consensus verification (Zebra-style).
+const EMBEDDED_SAPLING_SPEND_VK: &[u8] = include_bytes!("../params/sapling-spend.vk");
+const EMBEDDED_SAPLING_OUTPUT_VK: &[u8] = include_bytes!("../params/sapling-output.vk");
+const EMBEDDED_SPROUT_GROTH16_VK: &[u8] = include_bytes!("../params/sprout-groth16.vk");
+
 pub struct ParamPaths {
     pub spend: PathBuf,
     pub output: PathBuf,
@@ -61,8 +69,37 @@ pub fn default_params_dir() -> PathBuf {
     PathBuf::from(".zcash-params")
 }
 
+/// Loads the embedded Groth16 verifying keys directly from the binary (~1 ms, zero disk/network I/O).
+pub fn load_embedded_params() -> Result<ShieldedParams, ShieldedError> {
+    let spend_vk = read_verifying_key_from_reader(
+        EMBEDDED_SAPLING_SPEND_VK,
+        SAPLING_SPEND_IC_LEN,
+        "embedded sapling spend",
+    )?;
+    let output_vk = read_verifying_key_from_reader(
+        EMBEDDED_SAPLING_OUTPUT_VK,
+        SAPLING_OUTPUT_IC_LEN,
+        "embedded sapling output",
+    )?;
+    let sprout_vk = read_verifying_key_from_reader(
+        EMBEDDED_SPROUT_GROTH16_VK,
+        SPROUT_GROTH16_IC_LEN,
+        "embedded sprout groth16",
+    )?;
+
+    Ok(ShieldedParams {
+        spend_vk,
+        output_vk,
+        sprout_vk,
+    })
+}
+
 pub fn load_params(params_dir: &Path, network: Network) -> Result<ShieldedParams, ShieldedError> {
-    let paths = resolve_param_paths(params_dir, network)?;
+    let paths = match resolve_param_paths(params_dir, network) {
+        Ok(paths) => paths,
+        Err(ShieldedError::MissingParams(_)) => return load_embedded_params(),
+        Err(err) => return Err(err),
+    };
     let spend_vk = load_verifying_key(
         &paths.spend,
         SAPLING_SPEND_BYTES,

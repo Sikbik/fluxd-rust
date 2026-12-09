@@ -42,7 +42,6 @@ fn verify_vectors_parse() {
 }
 
 #[test]
-#[ignore = "requires shielded params and is CPU heavy; run via scripts/run_shielded_tests.sh"]
 fn verify_vectors_pass_shielded_checks() {
     let json = include_str!("vectors/verify_transaction.json");
     let rows: Vec<VerifyVector> = serde_json::from_str(json).expect("parse verify_transaction");
