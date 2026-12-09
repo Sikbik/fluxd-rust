@@ -6217,6 +6217,8 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
         let mut timeout_failures = 0usize;
         let mut probing = true;
         let mut at_tip_push_mode = false;
+        let mut consecutive_unsolicited_pushes = 0usize;
+        let mut await_existing_getheaders = false;
 
         loop {
             if peer_ctx.registry.take_disconnect_request(peer_addr) {
@@ -6309,6 +6311,16 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     }
                     Err(err) => Ok(Err(err)),
                 }
+            } else if await_existing_getheaders {
+                await_existing_getheaders = false;
+                tokio::time::timeout(
+                    Duration::from_secs(headers_timeout),
+                    read_headers_response(
+                        &mut peer,
+                        Some((addr_book.as_ref(), params.default_port)),
+                    ),
+                )
+                .await
             } else {
                 tokio::time::timeout(
                     Duration::from_secs(headers_timeout),
@@ -6381,6 +6393,23 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             download_state.tip_height = entry.height;
                             download_state.pending.clear();
                             download_state.cache = HeaderValidationCache::default();
+                        } else if is_unsolicited_tip_push(behind, &headers)
+                            && consecutive_unsolicited_pushes < MAX_UNSOLICITED_TIP_PUSHES
+                        {
+                            // While syncing headers behind tip, `sendheaders`-enabled peers
+                            // push unsolicited 1-block live tip announcements every ~30s ahead
+                            // of our in-flight `getheaders` response. Drain the real response
+                            // instead of resetting/banning a healthy peer.
+                            consecutive_unsolicited_pushes += 1;
+                            await_existing_getheaders = true;
+                            log_debug!(
+                                "ignoring unsolicited {}-header tip push ({}) from {} while syncing at height {}",
+                                headers.len(),
+                                hash256_to_hex(&prev),
+                                peer_addr,
+                                download_state.tip_height
+                            );
+                            continue;
                         } else {
                             log_warn!(
                                 "header batch does not connect to known header {}; resetting",
@@ -6392,6 +6421,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             break;
                         }
                     }
+                    consecutive_unsolicited_pushes = 0;
                     let validate_start = Instant::now();
                     let val_res = run_blocking_inline(|| match &headers {
                         HeaderBatch::Full(full) => chainstate
@@ -8536,12 +8566,16 @@ fn connect_stored_unconnected_blocks<S: KeyValueStore>(
     Ok(())
 }
 
-async fn request_headers(
+const MAX_UNSOLICITED_TIP_PUSHES: usize = 4;
+
+fn is_unsolicited_tip_push(behind: bool, headers: &HeaderBatch) -> bool {
+    behind && !headers.is_empty() && headers.len() <= 8
+}
+
+async fn read_headers_response(
     peer: &mut Peer,
-    locator: &[fluxd_consensus::Hash256],
     addr_harvest: Option<(&AddrBook, u16)>,
 ) -> Result<HeaderBatch, String> {
-    peer.send_getheaders(locator).await?;
     loop {
         let (command, payload) = read_message_with_timeout(peer).await?;
         match command.as_str() {
@@ -8550,6 +8584,15 @@ async fn request_headers(
             _ => handle_aux_message(peer, &command, &payload, addr_harvest).await?,
         }
     }
+}
+
+async fn request_headers(
+    peer: &mut Peer,
+    locator: &[fluxd_consensus::Hash256],
+    addr_harvest: Option<(&AddrBook, u16)>,
+) -> Result<HeaderBatch, String> {
+    peer.send_getheaders(locator).await?;
+    read_headers_response(peer, addr_harvest).await
 }
 
 /// Passively awaits unsolicited tip announcements (`headers`, `cmpctblock`, or block `inv`)
@@ -14011,5 +14054,29 @@ mod tests {
             }
             _ => panic!("expected Complete compact block reconstruction"),
         }
+    }
+
+    #[test]
+    fn unsolicited_tip_push_detection_only_matches_small_batches_while_behind() {
+        let header = BlockHeader {
+            version: fluxd_primitives::block::PON_VERSION,
+            prev_block: [0x11; 32],
+            merkle_root: [0x22; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let single = HeaderBatch::Full(vec![header.clone()]);
+        let empty = HeaderBatch::Full(Vec::new());
+        let large = HeaderBatch::Full(vec![header; 16]);
+
+        assert!(is_unsolicited_tip_push(true, &single));
+        assert!(!is_unsolicited_tip_push(false, &single));
+        assert!(!is_unsolicited_tip_push(true, &empty));
+        assert!(!is_unsolicited_tip_push(true, &large));
     }
 }
