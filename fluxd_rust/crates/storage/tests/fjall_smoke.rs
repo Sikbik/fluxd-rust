@@ -50,7 +50,64 @@ fn fjall_smoke_roundtrip() {
         store.get(Column::Meta, b"batch").expect("get"),
         Some(b"ok".to_vec())
     );
+    assert!(store.has_prefix(Column::Meta, b"prefix:").expect("has_prefix"));
+    assert!(!store.has_prefix(Column::Meta, b"missing:").expect("has_prefix"));
 
+    // Cross-keyspace MVCC ReadSnapshot must stay isolated from subsequent writes.
+    let snap = store.snapshot();
+    let mut batch2 = WriteBatch::new();
+    batch2.put(Column::Meta, b"batch", b"mutated");
+    batch2.put(Column::Utxo, b"utxo1", b"after_snap");
+    store.write_batch(&batch2).expect("batch2 commit");
+
+    assert_eq!(
+        snap.get(Column::Meta, b"batch").expect("snap meta"),
+        Some(b"ok".to_vec())
+    );
+    assert_eq!(
+        snap.get(Column::Utxo, b"utxo1").expect("snap utxo"),
+        None
+    );
+    assert_eq!(
+        store.get(Column::Utxo, b"utxo1").expect("live utxo"),
+        Some(b"after_snap".to_vec())
+    );
+    drop(snap);
+
+    // Sync, reopen, and verify durability across restarts.
+    store.sync().expect("sync");
     drop(store);
+
+    let reopened = FjallStore::open(&dir).expect("reopen fjall");
+    assert_eq!(
+        reopened.get(Column::Meta, b"batch").expect("reopened meta"),
+        Some(b"mutated".to_vec())
+    );
+    assert_eq!(
+        reopened.get(Column::Utxo, b"utxo1").expect("reopened utxo"),
+        Some(b"after_snap".to_vec())
+    );
+    drop(reopened);
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fjall_per_keyspace_memtable_tuning_reduces_cold_budget() {
+    let opts = fluxd_storage::fjall::FjallOptions {
+        memtable_bytes: Some(64 * 1024 * 1024),
+        ..Default::default()
+    };
+    assert_eq!(opts.memtable_size_for_column(Column::Utxo), 64 * 1024 * 1024);
+    assert_eq!(
+        opts.memtable_size_for_column(Column::HeaderIndex),
+        8 * 1024 * 1024
+    );
+    assert_eq!(opts.memtable_size_for_column(Column::Meta), 2 * 1024 * 1024);
+    assert_eq!(
+        opts.memtable_size_for_column(Column::FluxnodeDelegates),
+        2 * 1024 * 1024
+    );
+    // Total budget across 21 columns is ~518 MiB instead of 21 * 64 = 1344 MiB.
+    assert!(opts.total_memtable_budget_bytes() < 600 * 1024 * 1024);
 }

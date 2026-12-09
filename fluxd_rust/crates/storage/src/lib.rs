@@ -262,6 +262,10 @@ impl WriteBatch {
         self.ops.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
     pub fn into_ops(self) -> Vec<WriteOp> {
         self.ops
     }
@@ -269,6 +273,27 @@ impl WriteBatch {
 
 pub type ScanResult = Vec<(Vec<u8>, Vec<u8>)>;
 pub type PrefixVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), StoreError> + 'a;
+
+/// Point-in-time consistent read view across all columns.
+pub trait ReadSnapshot: Send + Sync {
+    fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
+    fn scan_prefix(&self, column: Column, prefix: &[u8]) -> Result<ScanResult, StoreError>;
+    fn for_each_prefix<'a>(
+        &self,
+        column: Column,
+        prefix: &[u8],
+        visitor: &mut PrefixVisitor<'a>,
+    ) -> Result<(), StoreError>;
+    fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
+        let mut found = false;
+        let mut visitor = |_k: &[u8], _v: &[u8]| -> Result<(), StoreError> {
+            found = true;
+            Ok(())
+        };
+        self.for_each_prefix(column, prefix, &mut visitor)?;
+        Ok(found)
+    }
+}
 
 pub trait KeyValueStore: Send + Sync {
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
@@ -289,6 +314,10 @@ pub trait KeyValueStore: Send + Sync {
         };
         self.for_each_prefix(column, prefix, &mut visitor)?;
         Ok(found)
+    }
+    fn snapshot(&self) -> Box<dyn ReadSnapshot>;
+    fn sync(&self) -> Result<(), StoreError> {
+        Ok(())
     }
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError>;
 }
@@ -321,6 +350,14 @@ impl<T: KeyValueStore + ?Sized> KeyValueStore for Arc<T> {
 
     fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
         self.as_ref().has_prefix(column, prefix)
+    }
+
+    fn snapshot(&self) -> Box<dyn ReadSnapshot> {
+        self.as_ref().snapshot()
+    }
+
+    fn sync(&self) -> Result<(), StoreError> {
+        self.as_ref().sync()
     }
 
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {

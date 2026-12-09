@@ -926,6 +926,31 @@ impl KeyValueStore for Store {
         }
     }
 
+    fn has_prefix(
+        &self,
+        column: fluxd_storage::Column,
+        prefix: &[u8],
+    ) -> Result<bool, StoreError> {
+        match self {
+            Store::Memory(store) => store.has_prefix(column, prefix),
+            Store::Fjall(store) => store.has_prefix(column, prefix),
+        }
+    }
+
+    fn snapshot(&self) -> Box<dyn fluxd_storage::ReadSnapshot> {
+        match self {
+            Store::Memory(store) => store.snapshot(),
+            Store::Fjall(store) => store.snapshot(),
+        }
+    }
+
+    fn sync(&self) -> Result<(), StoreError> {
+        match self {
+            Store::Memory(store) => store.sync(),
+            Store::Fjall(store) => store.sync(),
+        }
+    }
+
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
         match self {
             Store::Memory(store) => store.write_batch(batch),
@@ -2934,31 +2959,24 @@ fn open_store(backend: Backend, db_path: &PathBuf, config: &Config) -> Result<St
                 compaction_workers: config.db_compaction_workers,
                 fsync_ms: config.db_fsync_ms,
             };
-            let partition_count = fluxd_storage::Column::ALL.len() as u64;
-            if let (Some(write_buffer), Some(memtable)) =
-                (options.write_buffer_bytes, options.memtable_bytes)
-            {
-                let max_memtables = u64::from(memtable).saturating_mul(partition_count);
-                if write_buffer < max_memtables {
+            let total_memtable_budget = options.total_memtable_budget_bytes();
+            if let Some(write_buffer) = options.write_buffer_bytes {
+                if write_buffer < total_memtable_budget {
                     log_warn!(
-                        "Warning: --db-write-buffer-mb ({}) is below partitions ({}) × --db-memtable-mb ({}); expect frequent flushes / L0 stalls",
+                        "Warning: --db-write-buffer-mb ({}) is below total tuned memtable budget ({} MiB across {} keyspaces); expect frequent flushes",
                         write_buffer / (1024 * 1024),
-                        partition_count,
-                        u64::from(memtable) / (1024 * 1024),
+                        total_memtable_budget / (1024 * 1024),
+                        fluxd_storage::Column::ALL.len(),
                     );
                 }
             }
-            if let (Some(journal), Some(memtable)) = (options.journal_bytes, options.memtable_bytes)
-            {
-                let min_journal = u64::from(memtable)
-                    .saturating_mul(partition_count)
-                    .saturating_mul(2);
+            if let Some(journal) = options.journal_bytes {
+                let min_journal = total_memtable_budget.saturating_mul(2);
                 if journal < min_journal {
                     log_warn!(
-                        "Warning: --db-journal-mb ({}) is below 2 × partitions ({}) × --db-memtable-mb ({}); Fjall may halt writes when journals fill",
+                        "Warning: --db-journal-mb ({}) is below 2 × tuned memtable budget ({} MiB); Fjall may throttle writes when journals fill",
                         journal / (1024 * 1024),
-                        partition_count,
-                        u64::from(memtable) / (1024 * 1024),
+                        min_journal / (1024 * 1024),
                     );
                 }
             }

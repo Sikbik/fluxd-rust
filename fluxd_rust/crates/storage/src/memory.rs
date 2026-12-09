@@ -1,13 +1,66 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use crate::{Column, KeyValueStore, PrefixVisitor, StoreError, WriteBatch, WriteOp};
+use crate::{Column, KeyValueStore, PrefixVisitor, ReadSnapshot, StoreError, WriteBatch, WriteOp};
 
 type MemoryStoreMap = BTreeMap<(Column, Vec<u8>), Vec<u8>>;
 
 #[derive(Default)]
 pub struct MemoryStore {
     inner: RwLock<MemoryStoreMap>,
+}
+
+struct MemorySnapshot {
+    inner: MemoryStoreMap,
+}
+
+impl ReadSnapshot for MemorySnapshot {
+    fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.inner.get(&(column, key.to_vec())).cloned())
+    }
+
+    fn scan_prefix(
+        &self,
+        column: Column,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        let mut results = Vec::new();
+        let start = (column, prefix.to_vec());
+        for ((entry_column, key), value) in self.inner.range(start..) {
+            if *entry_column != column || !key.starts_with(prefix) {
+                break;
+            }
+            results.push((key.clone(), value.clone()));
+        }
+        Ok(results)
+    }
+
+    fn for_each_prefix<'a>(
+        &self,
+        column: Column,
+        prefix: &[u8],
+        visitor: &mut PrefixVisitor<'a>,
+    ) -> Result<(), StoreError> {
+        let start = (column, prefix.to_vec());
+        for ((entry_column, key), value) in self.inner.range(start..) {
+            if *entry_column != column || !key.starts_with(prefix) {
+                break;
+            }
+            visitor(key.as_slice(), value.as_slice())?;
+        }
+        Ok(())
+    }
+
+    fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
+        let start = (column, prefix.to_vec());
+        Ok(self
+            .inner
+            .range(start..)
+            .next()
+            .is_some_and(|((entry_column, key), _)| {
+                *entry_column == column && key.starts_with(prefix)
+            }))
+    }
 }
 
 impl MemoryStore {
@@ -41,10 +94,12 @@ impl KeyValueStore for MemoryStore {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
         let guard = self.inner.read().expect("memory store lock");
         let mut results = Vec::new();
-        for ((entry_column, key), value) in guard.iter() {
-            if *entry_column == column && key.starts_with(prefix) {
-                results.push((key.clone(), value.clone()));
+        let start = (column, prefix.to_vec());
+        for ((entry_column, key), value) in guard.range(start..) {
+            if *entry_column != column || !key.starts_with(prefix) {
+                break;
             }
+            results.push((key.clone(), value.clone()));
         }
         Ok(results)
     }
@@ -75,6 +130,13 @@ impl KeyValueStore for MemoryStore {
             .is_some_and(|((entry_column, key), _)| {
                 *entry_column == column && key.starts_with(prefix)
             }))
+    }
+
+    fn snapshot(&self) -> Box<dyn ReadSnapshot> {
+        let guard = self.inner.read().expect("memory store lock");
+        Box::new(MemorySnapshot {
+            inner: guard.clone(),
+        })
     }
 
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {

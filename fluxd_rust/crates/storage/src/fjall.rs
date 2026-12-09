@@ -1,33 +1,88 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fjall::PersistMode;
-use fjall::{AbstractTree, Batch, Config, Keyspace, PartitionCreateOptions, PartitionHandle};
+use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable, Snapshot};
 
-use crate::{Column, KeyValueStore, PrefixVisitor, StoreError, WriteBatch, WriteOp};
+use crate::{Column, KeyValueStore, PrefixVisitor, ReadSnapshot, StoreError, WriteBatch, WriteOp};
 
 const SLOW_COMMIT_THRESHOLD: Duration = Duration::from_millis(500);
 const SLOW_COMMIT_LOG_INTERVAL_SECS: u64 = 30;
-const WRITE_BUFFER_RELIEF_LOG_INTERVAL_SECS: u64 = 30;
-const WRITE_BUFFER_RELIEF_COOLDOWN_SECS: u64 = 1;
-
-const WRITE_BUFFER_HIGH_WATERMARK_PCT: u64 = 90;
-const JOURNAL_HIGH_WATERMARK_PCT: u64 = 80;
-const JOURNAL_RELIEF_LOG_INTERVAL_SECS: u64 = 30;
-const JOURNAL_RELIEF_COOLDOWN_SECS: u64 = 2;
+const MIN_JOURNAL_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_HOT_MEMTABLE_BYTES: u64 = 64 * 1024 * 1024;
+const MEDIUM_MEMTABLE_CAP_BYTES: u64 = 8 * 1024 * 1024;
+const COLD_MEMTABLE_CAP_BYTES: u64 = 2 * 1024 * 1024;
 
 static LAST_SLOW_COMMIT_LOG_SECS: AtomicU64 = AtomicU64::new(0);
-static LAST_WRITE_BUFFER_RELIEF_LOG_SECS: AtomicU64 = AtomicU64::new(0);
-static LAST_JOURNAL_RELIEF_LOG_SECS: AtomicU64 = AtomicU64::new(0);
 
 pub struct FjallStore {
-    keyspace: Keyspace,
-    partitions: Vec<PartitionHandle>,
+    db: Database,
+    keyspaces: Arc<Vec<Keyspace>>,
     max_write_buffer_bytes: Option<u64>,
     max_journal_bytes: Option<u64>,
-    last_pressure_relief_secs: AtomicU64,
+    fsync_interval_ms: Option<u64>,
+    last_fsync_ms: AtomicU64,
+}
+
+struct FjallSnapshot {
+    snapshot: Snapshot,
+    keyspaces: Arc<Vec<Keyspace>>,
+}
+
+impl FjallSnapshot {
+    fn keyspace(&self, column: Column) -> Result<&Keyspace, StoreError> {
+        self.keyspaces
+            .get(column.index())
+            .ok_or_else(|| StoreError::Backend(format!("missing keyspace {}", column.as_str())))
+    }
+}
+
+impl ReadSnapshot for FjallSnapshot {
+    fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let ks = self.keyspace(column)?;
+        let value = self.snapshot.get(ks, key).map_err(map_err)?;
+        Ok(value.map(|bytes| bytes.to_vec()))
+    }
+
+    fn scan_prefix(
+        &self,
+        column: Column,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        let ks = self.keyspace(column)?;
+        let mut results = Vec::new();
+        for guard in self.snapshot.prefix(ks, prefix) {
+            let (key, value) = guard.into_inner().map_err(map_err)?;
+            results.push((key.to_vec(), value.to_vec()));
+        }
+        Ok(results)
+    }
+
+    fn for_each_prefix<'a>(
+        &self,
+        column: Column,
+        prefix: &[u8],
+        visitor: &mut PrefixVisitor<'a>,
+    ) -> Result<(), StoreError> {
+        let ks = self.keyspace(column)?;
+        for guard in self.snapshot.prefix(ks, prefix) {
+            let (key, value) = guard.into_inner().map_err(map_err)?;
+            visitor(key.as_ref(), value.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
+        let ks = self.keyspace(column)?;
+        match self.snapshot.prefix(ks, prefix).next() {
+            Some(guard) => {
+                let _ = guard.key().map_err(map_err)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -67,114 +122,129 @@ pub struct FjallOptions {
 }
 
 impl FjallOptions {
-    fn apply_config(&self, mut config: Config) -> Config {
-        if let Some(bytes) = self.cache_bytes {
-            config = config.cache_size(bytes);
+    /// Returns the per-keyspace memtable size budget for `column`.
+    ///
+    /// High-volume IBD/index columns use the full configured memtable budget
+    /// (default 64 MiB), medium metadata/index columns cap at 8 MiB, and tiny/cold
+    /// columns cap at 2 MiB to keep worst-case write buffer and WAL retention small.
+    pub fn memtable_size_for_column(&self, column: Column) -> u64 {
+        let base = self
+            .memtable_bytes
+            .map(u64::from)
+            .unwrap_or(DEFAULT_HOT_MEMTABLE_BYTES);
+        match column {
+            Column::Utxo
+            | Column::TxIndex
+            | Column::SpentIndex
+            | Column::AddressOutpoint
+            | Column::AddressDelta
+            | Column::BlockHeader
+            | Column::BlockUndo => base,
+            Column::BlockIndex
+            | Column::HeaderIndex
+            | Column::HeightIndex
+            | Column::TimestampIndex
+            | Column::BlockTimestamp
+            | Column::NullifierSprout
+            | Column::NullifierSapling => base.min(MEDIUM_MEMTABLE_CAP_BYTES),
+            Column::Meta
+            | Column::AnchorSprout
+            | Column::AnchorSapling
+            | Column::Fluxnode
+            | Column::FluxnodeKey
+            | Column::FluxnodeDelegates
+            | Column::UnconnectedBlock => base.min(COLD_MEMTABLE_CAP_BYTES),
         }
-        if let Some(bytes) = self.write_buffer_bytes {
-            config = config.max_write_buffer_size(bytes);
-        }
-        if let Some(bytes) = self.journal_bytes {
-            config = config.max_journaling_size(bytes);
-        }
-        if let Some(workers) = self.flush_workers {
-            config = config.flush_workers(workers);
-        }
-        if let Some(workers) = self.compaction_workers {
-            config = config.compaction_workers(workers);
-        }
-        if let Some(ms) = self.fsync_ms {
-            config = config.fsync_ms(Some(ms));
-        }
-        config
     }
 
-    fn partition_options(&self) -> PartitionCreateOptions {
-        let mut options = PartitionCreateOptions::default();
-        if let Some(bytes) = self.memtable_bytes {
-            options = options.max_memtable_size(bytes);
-        }
-        options
+    /// Total configured memtable capacity summed across all columns.
+    pub fn total_memtable_budget_bytes(&self) -> u64 {
+        Column::ALL
+            .iter()
+            .map(|&column| self.memtable_size_for_column(column))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn keyspace_options(&self, column: Column) -> KeyspaceCreateOptions {
+        KeyspaceCreateOptions::default().max_memtable_size(self.memtable_size_for_column(column))
     }
 }
 
 impl FjallStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::open_with_config(Config::new(path))
-    }
-
-    pub fn open_with_config(config: Config) -> Result<Self, StoreError> {
-        Self::open_with_config_and_options(config, PartitionCreateOptions::default(), None, None)
+        Self::open_with_options(path, FjallOptions::default())
     }
 
     pub fn open_with_options(
         path: impl AsRef<Path>,
         options: FjallOptions,
     ) -> Result<Self, StoreError> {
-        let config = options.apply_config(Config::new(path));
-        let partition_options = options.partition_options();
-        Self::open_with_config_and_options(
-            config,
-            partition_options,
-            options.write_buffer_bytes,
-            options.journal_bytes,
-        )
-    }
-
-    pub fn open_with_config_and_options(
-        config: Config,
-        partition_options: PartitionCreateOptions,
-        max_write_buffer_bytes: Option<u64>,
-        max_journal_bytes: Option<u64>,
-    ) -> Result<Self, StoreError> {
-        let keyspace = config.open().map_err(map_err)?;
-        let mut partitions = Vec::with_capacity(Column::ALL.len());
-        for column in Column::ALL {
-            let handle = keyspace
-                .open_partition(column.as_str(), partition_options.clone())
-                .map_err(map_err)?;
-            partitions.push(handle);
+        let mut builder = Database::builder(path);
+        if let Some(bytes) = options.cache_bytes {
+            builder = builder.cache_size(bytes);
         }
-        let store = Self {
-            keyspace,
-            partitions,
-            max_write_buffer_bytes,
-            max_journal_bytes,
-            last_pressure_relief_secs: AtomicU64::new(0),
+        if let Some(bytes) = options.journal_bytes {
+            builder = builder.max_journaling_size(bytes.max(MIN_JOURNAL_SIZE_BYTES));
+        }
+        let workers = match (options.flush_workers, options.compaction_workers) {
+            (Some(f), Some(c)) => Some(f.saturating_add(c).max(1)),
+            (Some(f), None) => Some(f.max(1)),
+            (None, Some(c)) => Some(c.max(1)),
+            (None, None) => None,
         };
-        store.spawn_journal_pressure_watchdog();
-        Ok(store)
+        if let Some(workers) = workers {
+            builder = builder.worker_threads(workers);
+        }
+
+        let db = builder.open().map_err(map_err)?;
+        let mut keyspaces = Vec::with_capacity(Column::ALL.len());
+        for column in Column::ALL {
+            let ks_opts = options.keyspace_options(column);
+            let handle = db
+                .keyspace(column.as_str(), move || ks_opts)
+                .map_err(map_err)?;
+            keyspaces.push(handle);
+        }
+
+        Ok(Self {
+            db,
+            keyspaces: Arc::new(keyspaces),
+            max_write_buffer_bytes: options.write_buffer_bytes,
+            max_journal_bytes: options.journal_bytes,
+            fsync_interval_ms: options.fsync_ms.map(u64::from),
+            last_fsync_ms: AtomicU64::new(now_millis()),
+        })
     }
 
-    fn partition(&self, column: Column) -> Result<&PartitionHandle, StoreError> {
-        self.partitions
+    fn keyspace(&self, column: Column) -> Result<&Keyspace, StoreError> {
+        self.keyspaces
             .get(column.index())
-            .ok_or_else(|| StoreError::Backend(format!("missing partition {}", column.as_str())))
+            .ok_or_else(|| StoreError::Backend(format!("missing keyspace {}", column.as_str())))
     }
 
     pub fn telemetry_snapshot(&self) -> FjallTelemetrySnapshot {
-        let (utxo_segments, utxo_flushes_completed) = self.partition_telemetry(Column::Utxo);
+        let (utxo_segments, utxo_flushes_completed) = self.keyspace_telemetry(Column::Utxo);
         let (tx_index_segments, tx_index_flushes_completed) =
-            self.partition_telemetry(Column::TxIndex);
+            self.keyspace_telemetry(Column::TxIndex);
         let (spent_index_segments, spent_index_flushes_completed) =
-            self.partition_telemetry(Column::SpentIndex);
+            self.keyspace_telemetry(Column::SpentIndex);
         let (address_outpoint_segments, address_outpoint_flushes_completed) =
-            self.partition_telemetry(Column::AddressOutpoint);
+            self.keyspace_telemetry(Column::AddressOutpoint);
         let (address_delta_segments, address_delta_flushes_completed) =
-            self.partition_telemetry(Column::AddressDelta);
+            self.keyspace_telemetry(Column::AddressDelta);
         let (header_index_segments, header_index_flushes_completed) =
-            self.partition_telemetry(Column::HeaderIndex);
+            self.keyspace_telemetry(Column::HeaderIndex);
 
         FjallTelemetrySnapshot {
-            write_buffer_bytes: self.keyspace.write_buffer_size(),
+            write_buffer_bytes: self.db.write_buffer_size(),
             max_write_buffer_bytes: self.max_write_buffer_bytes,
-            journal_count: self.keyspace.journal_count() as u64,
-            journal_disk_space_bytes: self.keyspace.journal_disk_space(),
+            journal_count: self.db.journal_count() as u64,
+            journal_disk_space_bytes: self.db.journal_disk_space().unwrap_or(0),
             max_journal_bytes: self.max_journal_bytes,
-            flushes_completed: self.keyspace.flushes_completed() as u64,
-            active_compactions: self.keyspace.active_compactions() as u64,
-            compactions_completed: self.keyspace.compactions_completed() as u64,
-            time_compacting_us: self.keyspace.time_compacting().as_micros() as u64,
+            flushes_completed: self.db.outstanding_flushes() as u64,
+            active_compactions: self.db.active_compactions() as u64,
+            compactions_completed: self.db.compactions_completed() as u64,
+            time_compacting_us: self.db.time_compacting().as_micros() as u64,
             utxo_segments,
             utxo_flushes_completed,
             tx_index_segments,
@@ -190,187 +260,30 @@ impl FjallStore {
         }
     }
 
-    fn partition_telemetry(&self, column: Column) -> (u64, u64) {
-        match self.partition(column) {
-            Ok(partition) => (
-                partition.segment_count() as u64,
-                partition.flushes_completed() as u64,
-            ),
+    fn keyspace_telemetry(&self, column: Column) -> (u64, u64) {
+        match self.keyspace(column) {
+            Ok(ks) => (ks.table_count() as u64, ks.sealed_memtable_count() as u64),
             Err(_) => (0, 0),
         }
-    }
-
-    fn maybe_relieve_write_buffer_pressure(&self, touched: u32) {
-        let Some(limit) = self.max_write_buffer_bytes else {
-            return;
-        };
-        if limit == 0 {
-            return;
-        }
-        let current = self.keyspace.write_buffer_size();
-        if current == 0 {
-            return;
-        }
-
-        let watermark = limit.saturating_mul(WRITE_BUFFER_HIGH_WATERMARK_PCT) / 100;
-        if current < watermark {
-            return;
-        }
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let last = self.last_pressure_relief_secs.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < WRITE_BUFFER_RELIEF_COOLDOWN_SECS {
-            return;
-        }
-        let _ = self.last_pressure_relief_secs.compare_exchange(
-            last,
-            now,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-
-        let mut did_rotate = false;
-
-        for column in Column::ALL {
-            if touched & column.bit() == 0 {
-                continue;
-            }
-            let Ok(partition) = self.partition(column) else {
-                continue;
-            };
-            match partition.rotate_memtable() {
-                Ok(true) => {
-                    did_rotate = true;
-                    break;
-                }
-                Ok(false) => {}
-                Err(_) => {}
-            }
-        }
-
-        if !did_rotate {
-            let mut candidates: Vec<(u32, &PartitionHandle)> = self
-                .partitions
-                .iter()
-                .map(|partition| (partition.tree.active_memtable_size(), partition))
-                .collect();
-            candidates.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
-            for (_, partition) in candidates.into_iter().take(3) {
-                match partition.rotate_memtable() {
-                    Ok(true) => {
-                        did_rotate = true;
-                        break;
-                    }
-                    Ok(false) => {}
-                    Err(_) => {}
-                }
-            }
-        }
-
-        if did_rotate {
-            let last = LAST_WRITE_BUFFER_RELIEF_LOG_SECS.load(Ordering::Relaxed);
-            if now.saturating_sub(last) >= WRITE_BUFFER_RELIEF_LOG_INTERVAL_SECS
-                && LAST_WRITE_BUFFER_RELIEF_LOG_SECS
-                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                fluxd_log::log_warn!(
-                    "Warning: Fjall write buffer pressure {pressure:.1}% ({current}B/{limit}B); rotating memtables to trigger flushes",
-                    pressure = current as f64 / limit as f64 * 100.0,
-                );
-            }
-        }
-    }
-
-    fn spawn_journal_pressure_watchdog(&self) {
-        let Some(limit) = self.max_journal_bytes else {
-            return;
-        };
-        if limit == 0 {
-            return;
-        }
-        let keyspace = self.keyspace.clone();
-        let partitions: Vec<PartitionHandle> = self.partitions.iter().cloned().collect();
-        let _ = thread::Builder::new()
-            .name("fjall-journal-watchdog".to_string())
-            .spawn(move || {
-                let mut last_relief = Instant::now()
-                    .checked_sub(Duration::from_secs(JOURNAL_RELIEF_COOLDOWN_SECS))
-                    .unwrap_or_else(Instant::now);
-                let cooldown = Duration::from_secs(JOURNAL_RELIEF_COOLDOWN_SECS);
-                let watermark = limit.saturating_mul(JOURNAL_HIGH_WATERMARK_PCT) / 100;
-                loop {
-                    thread::sleep(Duration::from_millis(500));
-                    let current = keyspace.journal_disk_space();
-                    if current < watermark {
-                        continue;
-                    }
-                    if last_relief.elapsed() < cooldown {
-                        continue;
-                    }
-                    last_relief = Instant::now();
-
-                    let mut candidates: Vec<(u32, &PartitionHandle)> = partitions
-                        .iter()
-                        .map(|partition| (partition.tree.active_memtable_size(), partition))
-                        .collect();
-                    candidates.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
-                    let mut rotated = 0usize;
-                    for (size, partition) in candidates {
-                        if rotated >= 3 {
-                            break;
-                        }
-                        if size == 0 {
-                            continue;
-                        }
-                        if matches!(partition.rotate_memtable(), Ok(true)) {
-                            rotated = rotated.saturating_add(1);
-                        }
-                    }
-
-                    if rotated == 0 {
-                        continue;
-                    }
-
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let last = LAST_JOURNAL_RELIEF_LOG_SECS.load(Ordering::Relaxed);
-                    if now.saturating_sub(last) >= JOURNAL_RELIEF_LOG_INTERVAL_SECS
-                        && LAST_JOURNAL_RELIEF_LOG_SECS
-                            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                            .is_ok()
-                    {
-                        fluxd_log::log_warn!(
-                            "Warning: Fjall journal pressure {pressure:.1}% ({current}B/{limit}B); rotated {rotated} memtable(s) to trigger flush + journal GC",
-                            pressure = current as f64 / limit as f64 * 100.0,
-                        );
-                    }
-                }
-            });
     }
 }
 
 impl KeyValueStore for FjallStore {
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        let partition = self.partition(column)?;
-        let value = partition.get(key).map_err(map_err)?;
+        let ks = self.keyspace(column)?;
+        let value = ks.get(key).map_err(map_err)?;
         Ok(value.map(|bytes| bytes.to_vec()))
     }
 
     fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
-        let partition = self.partition(column)?;
-        partition.insert(key, value).map_err(map_err)?;
+        let ks = self.keyspace(column)?;
+        ks.insert(key, value).map_err(map_err)?;
         Ok(())
     }
 
     fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
-        let partition = self.partition(column)?;
-        partition.remove(key).map_err(map_err)?;
+        let ks = self.keyspace(column)?;
+        ks.remove(key).map_err(map_err)?;
         Ok(())
     }
 
@@ -379,10 +292,10 @@ impl KeyValueStore for FjallStore {
         column: Column,
         prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
-        let partition = self.partition(column)?;
+        let ks = self.keyspace(column)?;
         let mut results = Vec::new();
-        for entry in partition.prefix(prefix) {
-            let (key, value) = entry.map_err(map_err)?;
+        for guard in ks.prefix(prefix) {
+            let (key, value) = guard.into_inner().map_err(map_err)?;
             results.push((key.to_vec(), value.to_vec()));
         }
         Ok(results)
@@ -394,52 +307,72 @@ impl KeyValueStore for FjallStore {
         prefix: &[u8],
         visitor: &mut PrefixVisitor<'a>,
     ) -> Result<(), StoreError> {
-        let partition = self.partition(column)?;
-        for entry in partition.prefix(prefix) {
-            let (key, value) = entry.map_err(map_err)?;
+        let ks = self.keyspace(column)?;
+        for guard in ks.prefix(prefix) {
+            let (key, value) = guard.into_inner().map_err(map_err)?;
             visitor(key.as_ref(), value.as_ref())?;
         }
         Ok(())
     }
 
     fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
-        let partition = self.partition(column)?;
-        match partition.prefix(prefix).next() {
-            Some(entry) => {
-                entry.map_err(map_err)?;
+        let ks = self.keyspace(column)?;
+        match ks.prefix(prefix).next() {
+            Some(guard) => {
+                let _ = guard.key().map_err(map_err)?;
                 Ok(true)
             }
             None => Ok(false),
         }
     }
 
+    fn snapshot(&self) -> Box<dyn ReadSnapshot> {
+        Box::new(FjallSnapshot {
+            snapshot: self.db.snapshot(),
+            keyspaces: Arc::clone(&self.keyspaces),
+        })
+    }
+
+    fn sync(&self) -> Result<(), StoreError> {
+        self.db.persist(PersistMode::SyncData).map_err(map_err)?;
+        self.last_fsync_ms.store(now_millis(), Ordering::Relaxed);
+        Ok(())
+    }
+
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
-        if batch.len() == 0 {
+        if batch.is_empty() {
             return Ok(());
         }
 
-        let mut touched: u32 = 0;
-        let mut fjall_batch = Batch::with_capacity(self.keyspace.clone(), batch.len())
-            .durability(Some(PersistMode::Buffer));
+        let mut sync_now_ms = None;
+        let mut persist_mode = PersistMode::Buffer;
+        if let Some(interval_ms) = self.fsync_interval_ms {
+            let now = now_millis();
+            let last = self.last_fsync_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= interval_ms {
+                persist_mode = PersistMode::SyncData;
+                sync_now_ms = Some(now);
+            }
+        }
+
+        let mut fjall_batch = self.db.batch().durability(Some(persist_mode));
         for op in batch.iter() {
             match op {
                 WriteOp::Put { column, key, value } => {
-                    touched |= (*column).bit();
-                    let partition = self.partition(*column)?;
-                    fjall_batch.insert(partition, key.as_slice(), value.as_slice());
+                    let ks = self.keyspace(*column)?;
+                    fjall_batch.insert(ks, key.as_slice(), value.as_slice());
                 }
                 WriteOp::Delete { column, key } => {
-                    touched |= (*column).bit();
-                    let partition = self.partition(*column)?;
-                    fjall_batch.remove(partition, key.as_slice());
+                    let ks = self.keyspace(*column)?;
+                    fjall_batch.remove(ks, key.as_slice());
                 }
             }
         }
-        if touched != 0 {
-            self.maybe_relieve_write_buffer_pressure(touched);
-        }
         let commit_start = Instant::now();
         fjall_batch.commit().map_err(map_err)?;
+        if let Some(now) = sync_now_ms {
+            self.last_fsync_ms.store(now, Ordering::Relaxed);
+        }
         let elapsed = commit_start.elapsed();
         if elapsed >= SLOW_COMMIT_THRESHOLD {
             let now = SystemTime::now()
@@ -456,14 +389,21 @@ impl KeyValueStore for FjallStore {
                     "Warning: Fjall write_batch commit took {}ms (ops {}, write_buffer {}B, journals {}, active_compactions {})",
                     elapsed.as_millis(),
                     batch.len(),
-                    self.keyspace.write_buffer_size(),
-                    self.keyspace.journal_count(),
-                    self.keyspace.active_compactions(),
+                    self.db.write_buffer_size(),
+                    self.db.journal_count(),
+                    self.db.active_compactions(),
                 );
             }
         }
         Ok(())
     }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn map_err(err: fjall::Error) -> StoreError {
