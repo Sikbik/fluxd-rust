@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
@@ -27,6 +27,9 @@ const PEER_PING_INTERVAL: Duration = Duration::from_secs(120);
 const PEER_PING_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(360);
 const PEER_LIVENESS_TICK: Duration = Duration::from_secs(15);
+const TX_REBROADCAST_INTERVAL: Duration = Duration::from_secs(60);
+const TX_REBROADCAST_MIN_AGE_SECS: u64 = 60;
+const TX_REBROADCAST_BATCH: usize = 256;
 
 pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
     chainstate: Arc<ChainState<S>>,
@@ -138,12 +141,31 @@ async fn tx_relay_peer<S: KeyValueStore>(
     let mut liveness_tick = tokio::time::interval(PEER_LIVENESS_TICK);
     liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     liveness_tick.tick().await;
+    let mut rebroadcast_tick = tokio::time::interval(TX_REBROADCAST_INTERVAL);
+    rebroadcast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    rebroadcast_tick.tick().await;
 
     let _ = peer
         .send_feefilter(mempool_policy.min_relay_fee_per_kb)
         .await;
 
     let _ = peer.send_mempool().await;
+
+    // Announce any unconfirmed transactions already in our local mempool so newly
+    // connected peers (including C++ PON block producers) pick them up immediately
+    // even across peer reconnects or startup races.
+    let initial_txids = collect_rebroadcast_txids(
+        mempool.as_ref(),
+        TX_REBROADCAST_BATCH,
+        peer_fee_filter_per_kb,
+        None,
+    )?;
+    if !initial_txids.is_empty() {
+        for txid in &initial_txids {
+            let _ = touch_known(&mut known, *txid);
+        }
+        announce_txids(&mut peer, &initial_txids).await?;
+    }
 
     loop {
         if peer.take_disconnect_request() {
@@ -199,6 +221,25 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     PeerLivenessAction::Disconnect(reason) => {
                         return Err(reason.to_string());
                     }
+                }
+            }
+            _ = rebroadcast_tick.tick() => {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let cutoff_time = now_secs.saturating_sub(TX_REBROADCAST_MIN_AGE_SECS);
+                let stale_txids = collect_rebroadcast_txids(
+                    mempool.as_ref(),
+                    TX_REBROADCAST_BATCH,
+                    peer_fee_filter_per_kb,
+                    Some(cutoff_time),
+                )?;
+                if !stale_txids.is_empty() {
+                    for txid in &stale_txids {
+                        let _ = touch_known(&mut known, *txid);
+                    }
+                    announce_txids(&mut peer, &stale_txids).await?;
                 }
             }
             announced = announce_rx.recv() => {
@@ -520,6 +561,43 @@ async fn request_txids(peer: &mut Peer, txids: &[Hash256]) -> Result<(), String>
     Ok(())
 }
 
+async fn announce_txids(peer: &mut Peer, txids: &[Hash256]) -> Result<(), String> {
+    for chunk in txids.chunks(TX_GETDATA_BATCH) {
+        peer.send_inv_tx(chunk).await?;
+    }
+    Ok(())
+}
+
+fn collect_rebroadcast_txids(
+    mempool: &Mutex<mempool::Mempool>,
+    limit: usize,
+    peer_fee_filter_per_kb: i64,
+    max_entry_time_secs: Option<u64>,
+) -> Result<Vec<Hash256>, String> {
+    let guard = mempool
+        .lock()
+        .map_err(|_| "mempool lock poisoned".to_string())?;
+    let peer_fee_filter_per_kb = peer_fee_filter_per_kb.max(0);
+    let mut out = Vec::new();
+    for entry in guard.entries() {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(cutoff) = max_entry_time_secs {
+            if entry.time > cutoff {
+                continue;
+            }
+        }
+        if peer_fee_filter_per_kb > 0
+            && fee_rate_per_kb(entry.fee, entry.size()) < peer_fee_filter_per_kb
+        {
+            continue;
+        }
+        out.push(entry.txid);
+    }
+    Ok(out)
+}
+
 fn should_announce_tx(
     mempool: &Mutex<mempool::Mempool>,
     txid: &Hash256,
@@ -800,5 +878,56 @@ mod liveness_tests {
             ),
             PeerLivenessAction::Disconnect(_)
         ));
+    }
+
+    #[test]
+    fn collect_rebroadcast_txids_filters_by_age_and_feefilter() {
+        let mut pool = mempool::Mempool::new(1024 * 1024);
+        let mk_entry = |id: u8, time: u64, fee: i64| mempool::MempoolEntry {
+            txid: [id; 32],
+            tx: Transaction {
+                f_overwintered: true,
+                version: 4,
+                version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
+                vin: Vec::new(),
+                vout: Vec::new(),
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: None,
+            },
+            raw: vec![0u8; 250], // 0.25 kB => fee_rate_per_kb = fee * 4
+            time,
+            height: 100,
+            fee,
+            value_in: 10_000,
+            modified_size: 250,
+            priority: 0.0,
+            was_clear_at_entry: true,
+            fee_delta: 0,
+            priority_delta: 0.0,
+            spent_outpoints: Vec::new(),
+            parents: Vec::new(),
+        };
+        pool.insert(mk_entry(1, 1_000, 1_000)).expect("insert 1"); // 4000 zat/kB, old
+        pool.insert(mk_entry(2, 1_100, 1_000)).expect("insert 2"); // 4000 zat/kB, recent
+        pool.insert(mk_entry(3, 1_000, 10)).expect("insert 3"); // 40 zat/kB, old but low fee
+
+        let pool = Mutex::new(pool);
+
+        // Initial connect (no age filter) with 100 zat/kB feefilter returns tx 1 and tx 2.
+        let mut initial = collect_rebroadcast_txids(&pool, 16, 100, None).expect("initial");
+        initial.sort();
+        assert_eq!(initial, vec![[1u8; 32], [2u8; 32]]);
+
+        // Rebroadcast cutoff at t=1050 returns only old tx 1 above feefilter.
+        let stale = collect_rebroadcast_txids(&pool, 16, 100, Some(1_050)).expect("stale");
+        assert_eq!(stale, vec![[1u8; 32]]);
     }
 }
