@@ -18,7 +18,8 @@ const MAX_ADDR_RESULTS: usize = 1000;
 const MAX_INV_RESULTS: usize = 50_000;
 const MIN_PEER_PROTO_VERSION: i32 = 170_002;
 const READ_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
-const NODE_NETWORK: u64 = 1;
+pub const NODE_NETWORK: u64 = 1;
+pub const NODE_NETWORK_LIMITED: u64 = 1 << 10;
 pub const MSG_TX: u32 = 1;
 pub const MSG_BLOCK: u32 = 2;
 const SEND_TIMEOUT_SECS: u64 = 10;
@@ -64,14 +65,33 @@ struct PeerEntry {
     bytes_recv: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PeerRegistry {
     next_id: AtomicU64,
+    local_services: u64,
     peers: Mutex<HashMap<u64, PeerEntry>>,
     disconnect_requests: Mutex<HashSet<SocketAddr>>,
 }
 
+impl Default for PeerRegistry {
+    fn default() -> Self {
+        Self::new_with_services(NODE_NETWORK)
+    }
+}
+
 impl PeerRegistry {
+    pub fn new_with_services(local_services: u64) -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            local_services,
+            peers: Mutex::new(HashMap::new()),
+            disconnect_requests: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn local_services(&self) -> u64 {
+        self.local_services
+    }
     fn register_internal(&self, addr: SocketAddr, kind: PeerKind, inbound: bool) -> u64 {
         let now = SystemTime::now();
         let entry = PeerEntry {
@@ -409,7 +429,7 @@ impl Peer {
 
     pub async fn handshake(&mut self, start_height: i32) -> Result<(), String> {
         let relay = matches!(self.kind, PeerKind::Relay);
-        let payload = build_version_payload(start_height, relay);
+        let payload = build_version_payload(start_height, relay, self.registry.local_services());
         self.send_message("version", &payload).await?;
 
         let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_READ_TIMEOUT_SECS);
@@ -709,17 +729,17 @@ pub fn parse_feefilter(payload: &[u8]) -> Result<i64, String> {
     Ok(fee.max(0))
 }
 
-fn build_version_payload(start_height: i32, relay: bool) -> Vec<u8> {
+fn build_version_payload(start_height: i32, relay: bool, local_services: u64) -> Vec<u8> {
     let mut encoder = Encoder::new();
     encoder.write_i32_le(PROTOCOL_VERSION);
-    encoder.write_u64_le(NODE_NETWORK);
+    encoder.write_u64_le(local_services);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0);
     encoder.write_i64_le(timestamp);
     write_net_addr(&mut encoder, NODE_NETWORK, [0u8; 16], 0);
-    write_net_addr(&mut encoder, NODE_NETWORK, [0u8; 16], 0);
+    write_net_addr(&mut encoder, local_services, [0u8; 16], 0);
     encoder.write_u64_le(rand::random());
     encoder.write_var_str(USER_AGENT);
     encoder.write_i32_le(start_height);
@@ -868,11 +888,23 @@ mod tests {
         );
         let mut peer2 = peer_res2.expect("connect 2");
         let (mut remote2, _) = accept_res2.expect("accept 2");
-        let mut old_ver_payload = build_version_payload(0, false);
+        let mut old_ver_payload = build_version_payload(0, false, NODE_NETWORK);
         old_ver_payload[0..4].copy_from_slice(&100_000i32.to_le_bytes());
         let old_ver_frame = build_frame(magic, "version", &old_ver_payload);
         remote2.write_all(&old_ver_frame).await.expect("write old version");
         let err2 = peer2.handshake(0).await.expect_err("must reject old version");
         assert!(err2.contains("below minimum"), "got: {err2}");
+    }
+
+    #[test]
+    fn build_version_payload_advertises_local_services() {
+        let full = build_version_payload(100, true, NODE_NETWORK);
+        let full_info = parse_version(&full).expect("parse full version");
+        assert_eq!(full_info.services, NODE_NETWORK);
+
+        let lite = build_version_payload(100, true, NODE_NETWORK_LIMITED);
+        let lite_info = parse_version(&lite).expect("parse lite version");
+        assert_eq!(lite_info.services, NODE_NETWORK_LIMITED);
+        assert_eq!(lite_info.services & NODE_NETWORK, 0);
     }
 }

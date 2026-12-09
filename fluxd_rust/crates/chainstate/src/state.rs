@@ -4119,6 +4119,21 @@ impl<S: KeyValueStore> ChainState<S> {
             };
         }
 
+        if let Some(pruned_blocks) = self.meta_u32_le(META_BLOCK_FILES_PRUNED_FILE_KEY)? {
+            if pruned_blocks > 0 {
+                stats.block_files_recovered = stats
+                    .block_files_recovered
+                    .saturating_add(self.blocks.remove_files_below(pruned_blocks)?);
+            }
+        }
+        if let Some(pruned_undo) = self.meta_u32_le(META_UNDO_FILES_PRUNED_FILE_KEY)? {
+            if pruned_undo > 0 {
+                stats.undo_files_recovered = stats
+                    .undo_files_recovered
+                    .saturating_add(self.undo.remove_files_below(pruned_undo)?);
+            }
+        }
+
         if let Some(tip) = self.best_block()? {
             let entry = self
                 .block_index_entry(&tip.hash)?
@@ -4148,6 +4163,8 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     fn prune_flatfiles(&self) -> Result<(), ChainStateError> {
+        const BIP159_MIN_BLOCKS_TO_KEEP: i64 = 288;
+
         let Some(tip) = self.best_block()? else {
             return Ok(());
         };
@@ -4155,8 +4172,8 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(());
         }
         let tip_height = i64::from(tip.height);
-        let max_depth = max_reorg_depth(tip_height) as i64;
-        let prune_height = tip_height - (max_depth + 1);
+        let keep_blocks = max_reorg_depth(tip_height).max(BIP159_MIN_BLOCKS_TO_KEEP);
+        let prune_height = tip_height - (keep_blocks + 1);
         if prune_height < 0 {
             return Ok(());
         }
@@ -4178,15 +4195,24 @@ impl<S: KeyValueStore> ChainState<S> {
         kind: FlatFileKind,
         prune_height: i32,
     ) -> Result<(), ChainStateError> {
-        let pruned_key = match kind {
-            FlatFileKind::Blocks => META_BLOCK_FILES_PRUNED_FILE_KEY,
-            FlatFileKind::Undo => META_UNDO_FILES_PRUNED_FILE_KEY,
+        let (pruned_key, last_file_key) = match kind {
+            FlatFileKind::Blocks => (
+                META_BLOCK_FILES_PRUNED_FILE_KEY,
+                META_BLOCK_FILES_LAST_FILE_KEY,
+            ),
+            FlatFileKind::Undo => (
+                META_UNDO_FILES_PRUNED_FILE_KEY,
+                META_UNDO_FILES_LAST_FILE_KEY,
+            ),
+        };
+        let Some(last_file_id) = self.meta_u32_le(last_file_key)? else {
+            return Ok(());
         };
         let mut next_file_id = self.meta_u32_le(pruned_key)?.unwrap_or(0);
 
         let mut batch = WriteBatch::new();
-        let mut pruned_any = false;
-        loop {
+        let mut files_to_unlink = Vec::new();
+        while next_file_id < last_file_id {
             let info_key = match kind {
                 FlatFileKind::Blocks => block_file_info_key(next_file_id).to_vec(),
                 FlatFileKind::Undo => undo_file_info_key(next_file_id).to_vec(),
@@ -4203,14 +4229,37 @@ impl<S: KeyValueStore> ChainState<S> {
                 break;
             }
 
-            let remove_result = match kind {
-                FlatFileKind::Blocks => self.blocks.remove_file(next_file_id),
-                FlatFileKind::Undo => self.undo.remove_file(next_file_id),
-            };
-            match remove_result {
-                Ok(()) => {}
-                Err(FlatFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(ChainStateError::FlatFile(err)),
+            // Clear BlockIndex availability bits before unlinking files on disk.
+            if info.height_first >= 0 && info.height_last >= info.height_first {
+                for h in info.height_first..=info.height_last {
+                    let Some(hash) = self.index.height_hash(h)? else {
+                        continue;
+                    };
+                    let Some(mut entry) = self.block_index_entry(&hash)? else {
+                        continue;
+                    };
+                    match kind {
+                        FlatFileKind::Blocks => {
+                            if entry.block.file_id == next_file_id
+                                && (entry.status & STATUS_HAVE_DATA) != 0
+                            {
+                                entry.status &= !STATUS_HAVE_DATA;
+                                batch.put(Column::BlockIndex, hash, entry.encode());
+                            }
+                        }
+                        FlatFileKind::Undo => {
+                            if entry
+                                .undo
+                                .is_some_and(|loc| loc.file_id == next_file_id)
+                            {
+                                entry.undo = None;
+                                entry.status &= !STATUS_HAVE_UNDO;
+                                batch.put(Column::BlockIndex, hash, entry.encode());
+                                batch.delete(Column::BlockUndo, hash);
+                            }
+                        }
+                    }
+                }
             }
 
             if (info.flags & FLATFILE_INFO_FLAG_PRUNED) == 0 {
@@ -4218,25 +4267,52 @@ impl<S: KeyValueStore> ChainState<S> {
                 batch.put(Column::Meta, info_key, info.encode());
             }
 
+            files_to_unlink.push(next_file_id);
             next_file_id = next_file_id.saturating_add(1);
-            pruned_any = true;
         }
 
-        if !pruned_any {
+        if files_to_unlink.is_empty() {
             return Ok(());
         }
 
+        // Persist DB metadata and sync BEFORE unlinking any flatfile on disk so a mid-prune
+        // crash never leaves live DB pointers referencing deleted files.
         batch.put(
             Column::Meta,
             pruned_key,
             next_file_id.to_le_bytes().to_vec(),
         );
         self.store.write_batch(&batch)?;
+        self.store.sync()?;
+
+        if matches!(kind, FlatFileKind::Blocks) {
+            let marker = self.blocks.dir().join(".pruned");
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&marker)
+            {
+                let _ = file.sync_data();
+            }
+        }
 
         if let Ok(mut meta_cache) = self.file_meta.lock() {
             match kind {
                 FlatFileKind::Blocks => meta_cache.blocks = None,
                 FlatFileKind::Undo => meta_cache.undo = None,
+            }
+        }
+
+        for file_id in files_to_unlink {
+            let remove_result = match kind {
+                FlatFileKind::Blocks => self.blocks.remove_file(file_id),
+                FlatFileKind::Undo => self.undo.remove_file(file_id),
+            };
+            match remove_result {
+                Ok(()) => {}
+                Err(FlatFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(ChainStateError::FlatFile(err)),
             }
         }
 
@@ -9513,5 +9589,137 @@ mod tests {
                 "corrupt or mismatched block undo entry"
             ))
         ));
+    }
+
+    #[test]
+    fn prune_flatfiles_clears_index_flags_writes_marker_and_cleans_stray_files_on_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        // Small max_file_size so block 0 lands in file 0 and block 1 rolls into file 1.
+        let blocks = FlatFileStore::new(dir.path(), 128).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 128).expect("undo");
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            1024,
+            ChainStateOptions::lite(),
+        );
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        let flags = ValidationFlags::default();
+
+        let coinbase0 = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let header0 = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = header0.hash();
+        params.consensus.hash_genesis_block = hash0;
+        let block0 = Block {
+            header: header0.clone(),
+            transactions: vec![coinbase0],
+        };
+        let mut hbatch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header0),
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .expect("insert h0");
+        chainstate.commit_batch(hbatch).expect("commit h0");
+        let b0 = chainstate
+            .connect_block(&block0, 0, &params, &flags, true, None, None, None, None)
+            .expect("connect 0");
+        chainstate.commit_batch(b0).expect("commit 0");
+
+        let coinbase1 = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x01, 0x01],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let header1 = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: hash0,
+            merkle_root: [1u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_030,
+            bits: 0x200f_0f0f,
+            nonce: [1u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let block1 = Block {
+            header: header1.clone(),
+            transactions: vec![coinbase1],
+        };
+        let mut hbatch1 = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header1),
+                &params.consensus,
+                &mut hbatch1,
+                false,
+            )
+            .expect("insert h1");
+        chainstate.commit_batch(hbatch1).expect("commit h1");
+        let b1 = chainstate
+            .connect_block(&block1, 1, &params, &flags, true, None, None, None, None)
+            .expect("connect 1");
+        chainstate.commit_batch(b1).expect("commit 1");
+
+        // Block 0 is in file 0, block 1 is in file 1.
+        assert_eq!(chainstate.block_location(&hash0).unwrap().unwrap().file_id, 0);
+        assert!(dir.path().join("data00000.dat").exists());
+        assert!(dir.path().join("data00001.dat").exists());
+
+        // Prune file 0 directly at prune_height = 0.
+        chainstate
+            .prune_flatfiles_kind(FlatFileKind::Blocks, 0)
+            .expect("prune blocks");
+        assert!(!dir.path().join("data00000.dat").exists());
+        assert!(dir.path().join("data00001.dat").exists());
+        assert!(dir.path().join(".pruned").exists());
+        let entry0 = chainstate
+            .block_index_entry(&hash0)
+            .expect("entry0")
+            .expect("present");
+        assert_eq!(entry0.status & STATUS_HAVE_DATA, 0);
+
+        // Simulate a crash after DB metadata committed prune_file=1 but before data00000.dat
+        // was unlinked: startup recovery must clean up the stray pruned file.
+        std::fs::write(dir.path().join("data00000.dat"), b"stray").expect("write stray");
+        let stats = chainstate
+            .recover_flatfiles_on_startup()
+            .expect("recover stray");
+        assert_eq!(stats.block_files_recovered, 1);
+        assert!(!dir.path().join("data00000.dat").exists());
     }
 }

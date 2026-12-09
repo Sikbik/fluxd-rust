@@ -352,6 +352,42 @@ impl FlatFileStore {
         self.dir.join(format!("{}{file_id:05}.dat", self.prefix))
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn remove_files_below(&self, min_file_id: u32) -> Result<usize, FlatFileError> {
+        let mut state = self.state.lock().expect("flatfile lock");
+        if matches!(state.active_file, Some((open_id, _)) if open_id < min_file_id) {
+            state.active_file = None;
+        }
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !name.starts_with(&self.prefix) || !name.ends_with(".dat") {
+                continue;
+            }
+            let id_part = &name[self.prefix.len()..name.len().saturating_sub(4)];
+            let Ok(file_id) = id_part.parse::<u32>() else {
+                continue;
+            };
+            if file_id < min_file_id {
+                match std::fs::remove_file(entry.path()) {
+                    Ok(()) => removed = removed.saturating_add(1),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(FlatFileError::Io(err)),
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn remove_file(&self, file_id: u32) -> Result<(), FlatFileError> {
         let mut state = self.state.lock().expect("flatfile lock");
         if matches!(state.active_file, Some((open_id, _)) if open_id == file_id) {

@@ -101,6 +101,7 @@ use tokio::task::JoinSet;
 
 use crate::p2p::{
     parse_addr, parse_headers, parse_inv, parse_reject, NetTotals, Peer, PeerKind, PeerRegistry,
+    NODE_NETWORK, NODE_NETWORK_LIMITED,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -1113,7 +1114,11 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let _data_dir_lock = lock_data_dir(data_dir)?;
 
     let net_totals = Arc::new(NetTotals::default());
-    let peer_registry = Arc::new(PeerRegistry::default());
+    let local_services = match config.node_mode {
+        NodeMode::Full => NODE_NETWORK,
+        NodeMode::Lite => NODE_NETWORK_LIMITED,
+    };
+    let peer_registry = Arc::new(PeerRegistry::new_with_services(local_services));
 
     let mut tui_thread = TuiThreadGuard::new(shutdown_tx.clone());
     let mut tui_init_tx: Option<crossbeam_channel::Sender<tui::TuiInit>> = None;
@@ -1188,6 +1193,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let _ = fs::remove_file(data_dir.join(FEE_ESTIMATES_FILE_NAME));
         let _ = fs::remove_file(&reindex_flag_path);
     } else if config.reindex || reindex_flag_path.exists() {
+        validate_reindex_allowed(config.node_mode, &blocks_path, &db_path)?;
         reindex_from_flatfiles = blocks_path.exists();
         log_info!(
             "Reindex requested; removing {} (preserving {})",
@@ -2952,6 +2958,76 @@ fn format_amount(amount: i128) -> String {
     let whole = abs / COIN as i128;
     let frac = abs % COIN as i128;
     format!("{sign}{whole}.{frac:08}")
+}
+
+fn validate_reindex_allowed(
+    node_mode: NodeMode,
+    blocks_path: &Path,
+    db_path: &Path,
+) -> Result<(), String> {
+    if matches!(node_mode, NodeMode::Lite) {
+        return Err(
+            "cannot run --reindex in --lite mode because historical block flatfiles are pruned; use --resync instead"
+                .to_string(),
+        );
+    }
+    if blocks_path.join(".pruned").exists() {
+        return Err(
+            "cannot run --reindex because this data directory has pruned block flatfiles; use --resync instead"
+                .to_string(),
+        );
+    }
+    if blocks_path.exists() {
+        let mut min_block_file_id: Option<u32> = None;
+        let mut block_file_count = 0usize;
+        let entries = fs::read_dir(blocks_path).map_err(|err| {
+            format!(
+                "failed to inspect blocks dir {} before reindex: {err}",
+                blocks_path.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| err.to_string())?;
+            if !entry.file_type().map_err(|err| err.to_string())?.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !name.starts_with("data") || !name.ends_with(".dat") {
+                continue;
+            }
+            let id_part = &name[4..name.len().saturating_sub(4)];
+            let Ok(file_id) = id_part.parse::<u32>() else {
+                continue;
+            };
+            block_file_count = block_file_count.saturating_add(1);
+            min_block_file_id = Some(match min_block_file_id {
+                Some(prev) => prev.min(file_id),
+                None => file_id,
+            });
+        }
+        if let Some(min_id) = min_block_file_id {
+            if min_id > 0 {
+                return Err(format!(
+                    "cannot run --reindex because early block flatfiles were pruned (lowest file is data{min_id:05}.dat, missing data00000.dat); use --resync instead"
+                ));
+            }
+        } else if block_file_count == 0 && db_path.exists() {
+            return Err(format!(
+                "cannot run --reindex because {} contains no block flatfiles; refusing to delete {}; use --resync instead",
+                blocks_path.display(),
+                db_path.display()
+            ));
+        }
+    } else if db_path.exists() {
+        return Err(format!(
+            "cannot run --reindex because {} does not exist; refusing to delete {}; use --resync instead",
+            blocks_path.display(),
+            db_path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn open_store(
@@ -10343,5 +10419,39 @@ mod tests {
         assert_eq!(tip_rewound.hash, genesis_hash);
         assert_eq!(tip_rewound.height, 0);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn validate_reindex_allowed_guards_lite_and_pruned_dirs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("fluxd-reindex-guard-{}-{nanos}", std::process::id()));
+        let blocks = dir.join("blocks");
+        let db = dir.join("db");
+        std::fs::create_dir_all(&blocks).expect("blocks");
+        std::fs::create_dir_all(&db).expect("db");
+
+        // Lite mode is always refused.
+        assert!(validate_reindex_allowed(NodeMode::Lite, &blocks, &db).is_err());
+
+        // Empty blocks dir with existing db is refused.
+        assert!(validate_reindex_allowed(NodeMode::Full, &blocks, &db).is_err());
+
+        // Missing data00000.dat (only data00005.dat) is refused.
+        std::fs::write(blocks.join("data00005.dat"), b"x").expect("write 5");
+        assert!(validate_reindex_allowed(NodeMode::Full, &blocks, &db).is_err());
+
+        // Adding data00000.dat allows full reindex.
+        std::fs::write(blocks.join("data00000.dat"), b"x").expect("write 0");
+        assert!(validate_reindex_allowed(NodeMode::Full, &blocks, &db).is_ok());
+
+        // Presence of .pruned marker still refuses reindex.
+        std::fs::write(blocks.join(".pruned"), b"").expect("write marker");
+        assert!(validate_reindex_allowed(NodeMode::Full, &blocks, &db).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

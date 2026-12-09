@@ -17255,7 +17255,7 @@ fn rpc_getnetworkinfo(
     mempool_policy: &MempoolPolicy,
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
-    let local_services: u64 = 1;
+    let local_services: u64 = peer_registry.local_services();
     let local_services_hex = format!("{:016x}", local_services);
     let snapshot = net_totals.snapshot();
     let connections = snapshot.connections.max(peer_registry.count());
