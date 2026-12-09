@@ -470,6 +470,10 @@ struct AddrBookEntry {
     last_failure_epoch: u64,
     last_height: i32,
     last_version: i32,
+    #[serde(default)]
+    last_services: u64,
+    #[serde(default)]
+    last_rtt_ms: u32,
 }
 
 #[derive(Default)]
@@ -493,10 +497,28 @@ impl AddrBook {
     }
 
     fn record_success(&self, addr: SocketAddr, peer: &Peer) {
-        self.record_success_raw(addr, peer.remote_height(), peer.remote_version());
+        self.record_success_with_meta(
+            addr,
+            peer.remote_height(),
+            peer.remote_version(),
+            peer.remote_services(),
+            peer.handshake_rtt_ms(),
+        );
     }
 
+    #[cfg(test)]
     fn record_success_raw(&self, addr: SocketAddr, remote_height: i32, remote_version: i32) {
+        self.record_success_with_meta(addr, remote_height, remote_version, NODE_NETWORK, 0);
+    }
+
+    fn record_success_with_meta(
+        &self,
+        addr: SocketAddr,
+        remote_height: i32,
+        remote_version: i32,
+        remote_services: u64,
+        rtt_ms: u32,
+    ) {
         let now = unix_now_secs();
         let epoch = self.success_epoch.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         if let Ok(mut book) = self.entries.lock() {
@@ -508,6 +530,16 @@ impl AddrBook {
             entry.last_failure_epoch = epoch;
             entry.last_height = remote_height;
             entry.last_version = remote_version;
+            if remote_services != 0 {
+                entry.last_services = remote_services;
+            }
+            if rtt_ms > 0 {
+                entry.last_rtt_ms = if entry.last_rtt_ms == 0 {
+                    rtt_ms
+                } else {
+                    ((u64::from(entry.last_rtt_ms) * 7 + u64::from(rtt_ms) * 3) / 10) as u32
+                };
+            }
             self.revision.fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
@@ -801,6 +833,23 @@ fn addr_score(entry: &AddrBookEntry, now: u64, min_height: i32) -> i64 {
         }
     }
 
+    // Prefer full-history NODE_NETWORK peers and v9.1.0+ (cmpheaders / compact block) peers.
+    if (entry.last_services & NODE_NETWORK) != 0 {
+        score += 350;
+    }
+    if entry.last_version >= fluxd_consensus::constants::PROTOCOL_VERSION {
+        score += 150;
+    }
+    if entry.last_rtt_ms > 0 {
+        if entry.last_rtt_ms <= 40 {
+            score += 200;
+        } else if entry.last_rtt_ms <= 120 {
+            score += 100;
+        } else if entry.last_rtt_ms >= 400 {
+            score -= 150;
+        }
+    }
+
     score
 }
 
@@ -834,6 +883,14 @@ fn merge_addr_entry(existing: &mut AddrBookEntry, incoming: &AddrBookEntry) {
         && incoming.last_version > existing.last_version
     {
         existing.last_version = incoming.last_version;
+    }
+    if incoming.last_services != 0 {
+        existing.last_services = incoming.last_services;
+    }
+    if incoming.last_rtt_ms > 0
+        && (existing.last_rtt_ms == 0 || incoming.last_rtt_ms < existing.last_rtt_ms)
+    {
+        existing.last_rtt_ms = incoming.last_rtt_ms;
     }
 }
 
@@ -2303,18 +2360,47 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         kind: PeerKind::Header,
     };
     let mut retry_delay = Duration::from_secs(1);
-    let mut block_peer = loop {
-        match connect_to_peer(
+    let initial_peer_count = block_peers_target.saturating_add(1);
+    let (mut block_peer, mut block_peers) = loop {
+        match connect_to_peers(
             params.as_ref(),
+            initial_peer_count,
             start_height,
             min_peer_height,
-            addr_book.as_ref(),
+            Some(addr_book.as_ref()),
             &block_peer_ctx,
             Some(header_peer_book.as_ref()),
         )
         .await
         {
-            Ok(peer) => break peer,
+            Ok(mut peers) if !peers.is_empty() => {
+                // Rank best primary peer by highest height, archival NODE_NETWORK support,
+                // and lowest handshake RTT; keep the rest directly as parallel block peers.
+                peers.sort_by(|a, b| {
+                    b.remote_height()
+                        .cmp(&a.remote_height())
+                        .then_with(|| {
+                            let a_full = (a.remote_services() & NODE_NETWORK) != 0;
+                            let b_full = (b.remote_services() & NODE_NETWORK) != 0;
+                            b_full.cmp(&a_full)
+                        })
+                        .then_with(|| a.handshake_rtt_ms().cmp(&b.handshake_rtt_ms()))
+                });
+                let primary = peers.remove(0);
+                peers.truncate(block_peers_target);
+                break (primary, peers);
+            }
+            Ok(_) => {
+                if *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+                log_warn!(
+                    "block peer connect returned no peers; retrying in {}s",
+                    retry_delay.as_secs()
+                );
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(30));
+            }
             Err(err) => {
                 if *shutdown_rx.borrow() {
                     return Ok(());
@@ -2328,38 +2414,15 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             }
         }
     };
-    log_info!("Block peer handshake complete");
-    log_info!("Block peer height {}", block_peer.remote_height());
     log_info!(
-        "Block peer version {} ua {}",
+        "Block peer pool ready: primary {} (height {}, rtt {}ms, ver {} {}) + {} parallel peer(s)",
+        block_peer.addr(),
+        block_peer.remote_height(),
+        block_peer.handshake_rtt_ms(),
         block_peer.remote_version(),
-        block_peer.remote_user_agent()
+        block_peer.remote_user_agent(),
+        block_peers.len()
     );
-
-    let mut block_peers = if block_peers_target == 0 {
-        Vec::new()
-    } else {
-        match connect_to_peers(
-            params.as_ref(),
-            block_peers_target,
-            start_height,
-            min_peer_height,
-            Some(addr_book.as_ref()),
-            &block_peer_ctx,
-            Some(header_peer_book.as_ref()),
-        )
-        .await
-        {
-            Ok(peers) => peers,
-            Err(err) => {
-                log_warn!("failed to connect to additional block peers: {err}");
-                Vec::new()
-            }
-        }
-    };
-    if block_peers.is_empty() {
-        log_warn!("no block peers available, falling back to block peer");
-    }
 
     let header_allow_addr_book = config.header_peer_addrs.is_empty();
     let seed_addrs = if !config.header_peer_addrs.is_empty() {
@@ -3638,6 +3701,8 @@ fn load_peers_file(path: &Path) -> Result<Vec<(SocketAddr, AddrBookEntry)>, Stri
                             last_failure_epoch: 0,
                             last_height: peer.last_height,
                             last_version: peer.last_version,
+                            last_services: 0,
+                            last_rtt_ms: 0,
                         },
                     ));
                 }
@@ -3960,9 +4025,9 @@ async fn connect_to_peer(
     peer_book: Option<&HeaderPeerBook>,
 ) -> Result<Peer, String> {
     let probe_target = if min_height > 0 && addr_book.len() > 0 {
-        12
+        4
     } else {
-        HEADER_PEER_PROBE_COUNT
+        6
     };
     let peers = connect_to_peers(
         params,
@@ -3976,7 +4041,16 @@ async fn connect_to_peer(
     .await?;
     peers
         .into_iter()
-        .max_by_key(|peer| peer.remote_height())
+        .max_by(|a, b| {
+            a.remote_height()
+                .cmp(&b.remote_height())
+                .then_with(|| {
+                    let a_full = (a.remote_services() & NODE_NETWORK) != 0;
+                    let b_full = (b.remote_services() & NODE_NETWORK) != 0;
+                    a_full.cmp(&b_full)
+                })
+                .then_with(|| b.handshake_rtt_ms().cmp(&a.handshake_rtt_ms()))
+        })
         .ok_or_else(|| "unable to connect to any seed".to_string())
 }
 
@@ -4000,14 +4074,19 @@ async fn connect_to_peers(
             min_height = pon_height;
         }
     }
+    // Historical block downloads (>288 blocks behind tip) need full archival NODE_NETWORK peers
+    // rather than pruned NODE_NETWORK_LIMITED nodes that will return `notfound`.
+    let require_full_history = matches!(peer_ctx.kind, PeerKind::Block)
+        && params.network != Network::Regtest
+        && min_height > start_height.saturating_add(288);
 
     let is_allowed = |addr: SocketAddr| peer_book.map(|book| !book.is_banned(addr)).unwrap_or(true);
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
 
     if let Some(peer_book) = peer_book {
-        let mut preferred = peer_book.preferred(HEADER_PEER_PROBE_COUNT);
-        preferred.shuffle(&mut rand::thread_rng());
+        // Keep throughput/RTT-ranked preferred peers in priority order at the front.
+        let preferred = peer_book.preferred(HEADER_PEER_PROBE_COUNT);
         for addr in preferred {
             if seen.insert(addr) && is_allowed(addr) {
                 candidates.push(addr);
@@ -4015,14 +4094,17 @@ async fn connect_to_peers(
         }
     }
 
-    let mut addrs = resolve_seed_addresses(params).await?;
     if let Some(addr_book) = addr_book {
         for addr in addr_book.sample_for_height(ADDR_BOOK_SAMPLE, min_height) {
-            addrs.push(addr);
+            if seen.insert(addr) && is_allowed(addr) {
+                candidates.push(addr);
+            }
         }
     }
-    addrs.shuffle(&mut rand::thread_rng());
-    for addr in addrs {
+
+    let mut seed_addrs = resolve_seed_addresses(params).await?;
+    seed_addrs.shuffle(&mut rand::thread_rng());
+    for addr in seed_addrs {
         if seen.insert(addr) && is_allowed(addr) {
             candidates.push(addr);
         }
@@ -4034,6 +4116,8 @@ async fn connect_to_peers(
     log_debug!("Peer candidates {}", candidates.len());
 
     let mut peers = Vec::new();
+    let mut connected_addrs = HashSet::new();
+    let mut limited_fallback = Vec::new();
     let mut behind = Vec::new();
     let mut behind_peers = 0usize;
     let mut behind_logged = 0usize;
@@ -4043,7 +4127,9 @@ async fn connect_to_peers(
     const MAX_CONNECT_ERRORS_LOGGED: usize = 8;
     let mut join_set = JoinSet::new();
     let mut next_index = 0usize;
-    let max_parallel = candidates.len().min(count.saturating_mul(2).max(4));
+    let max_parallel = candidates
+        .len()
+        .min(count.saturating_mul(4).clamp(12, 28));
 
     while next_index < candidates.len() && join_set.len() < max_parallel {
         let addr = candidates[next_index];
@@ -4065,9 +4151,13 @@ async fn connect_to_peers(
                 if let Some(addr_book) = addr_book {
                     addr_book.record_success(addr, &peer);
                 }
+                if let Some(peer_book) = peer_book {
+                    peer_book.record_rtt(addr, peer.handshake_rtt_ms());
+                }
 
                 let remote_height = peer.remote_height();
                 let remote_version = peer.remote_version();
+                let remote_services = peer.remote_services();
                 let remote_agent = peer.remote_user_agent().to_string();
                 if min_height > 0 && remote_height >= 0 && remote_height < min_height {
                     behind_peers = behind_peers.saturating_add(1);
@@ -4082,16 +4172,24 @@ async fn connect_to_peers(
                         behind_logged += 1;
                     }
                     behind.push(peer);
-                } else {
+                } else if require_full_history && (remote_services & NODE_NETWORK) == 0 {
                     log_debug!(
-                        "Connected to {addr} (height {} ver {} ua {})",
+                        "Peer {addr} lacks NODE_NETWORK (services {:#x}); reserving as fallback during historical IBD",
+                        remote_services
+                    );
+                    limited_fallback.push(peer);
+                } else if connected_addrs.insert(addr) {
+                    log_debug!(
+                        "Connected to {addr} (height {} rtt {}ms ver {} ua {})",
                         remote_height,
+                        peer.handshake_rtt_ms(),
                         remote_version,
                         remote_agent
                     );
                     peers.push(peer);
                 }
                 if peers.len() >= count {
+                    join_set.abort_all();
                     break;
                 }
             }
@@ -4136,6 +4234,18 @@ async fn connect_to_peers(
             "peer connect: {} additional behind peer(s) suppressed",
             behind_peers - behind_logged
         );
+    }
+
+    if peers.len() < count && !limited_fallback.is_empty() && peers.is_empty() {
+        limited_fallback.sort_by_key(|p| p.handshake_rtt_ms());
+        for peer in limited_fallback {
+            if connected_addrs.insert(peer.addr()) {
+                peers.push(peer);
+                if peers.len() >= count {
+                    break;
+                }
+            }
+        }
     }
 
     if peers.is_empty() && !behind.is_empty() {
@@ -4195,9 +4305,31 @@ async fn connect_and_handshake(
     }
 }
 
+const DNS_LOOKUP_TIMEOUT_SECS: u64 = 3;
+const SEED_CACHE_TTL_SECS: u64 = 300;
+
+static SEED_ADDR_CACHE: OnceLock<Mutex<HashMap<([u8; 4], u16), (Instant, Vec<SocketAddr>)>>> =
+    OnceLock::new();
+
 async fn resolve_seed_addresses(params: &ChainParams) -> Result<Vec<SocketAddr>, String> {
+    let cache = SEED_ADDR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = (params.message_start, params.default_port);
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_at, cached)) = guard.get(&cache_key) {
+            if cached_at.elapsed() < Duration::from_secs(SEED_CACHE_TTL_SECS)
+                && !cached.is_empty()
+            {
+                let mut addrs = cached.clone();
+                addrs.shuffle(&mut rand::thread_rng());
+                return Ok(addrs);
+            }
+        }
+    }
+
     let mut addrs = Vec::new();
     let mut seen = HashSet::new();
+    let mut dns_queries: Vec<String> = Vec::new();
+
     for seed in params.fixed_seeds {
         if let Ok(addr) = seed.parse::<SocketAddr>() {
             if seen.insert(addr) {
@@ -4210,32 +4342,49 @@ async fn resolve_seed_addresses(params: &ChainParams) -> Result<Vec<SocketAddr>,
         } else {
             format!("{seed}:{}", params.default_port)
         };
-        match tokio::net::lookup_host(host).await {
-            Ok(entries) => {
-                for addr in entries {
-                    if seen.insert(addr) {
-                        addrs.push(addr);
+        dns_queries.push(host);
+    }
+    for seed in params.dns_seeds {
+        dns_queries.push(format!("{seed}:{}", params.default_port));
+    }
+
+    // Resolve all DNS seeds concurrently with a per-seed timeout so one dead seed
+    // never stalls startup or peer refills.
+    let mut join_set = JoinSet::new();
+    for host in dns_queries {
+        join_set.spawn(async move {
+            let res = tokio::time::timeout(
+                Duration::from_secs(DNS_LOOKUP_TIMEOUT_SECS),
+                tokio::net::lookup_host(host.clone()),
+            )
+            .await;
+            match res {
+                Ok(Ok(entries)) => (host, Ok(entries.collect::<Vec<_>>())),
+                Ok(Err(err)) => (host, Err(err.to_string())),
+                Err(_) => (host, Err("dns lookup timed out".to_string())),
+            }
+        });
+    }
+    while let Some(result) = join_set.join_next().await {
+        if let Ok((host, outcome)) = result {
+            match outcome {
+                Ok(entries) => {
+                    for addr in entries {
+                        if seen.insert(addr) {
+                            addrs.push(addr);
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                log_debug!("failed to resolve fixed seed {seed}: {err}");
+                Err(err) => {
+                    log_debug!("failed to resolve seed {host}: {err}");
+                }
             }
         }
     }
-    for seed in params.dns_seeds {
-        let host = format!("{seed}:{}", params.default_port);
-        match tokio::net::lookup_host(host).await {
-            Ok(entries) => {
-                for addr in entries {
-                    if seen.insert(addr) {
-                        addrs.push(addr);
-                    }
-                }
-            }
-            Err(err) => {
-                log_debug!("failed to resolve {seed}: {err}");
-            }
+
+    if !addrs.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(cache_key, (Instant::now(), addrs.clone()));
         }
     }
     addrs.shuffle(&mut rand::thread_rng());
@@ -5856,7 +6005,7 @@ async fn connect_to_candidates(
     let probe_count = candidates.len();
     let target_peers = target_peers.max(1).min(probe_count);
     let attempt_target = probe_count.min(target_peers.saturating_mul(8).max(target_peers));
-    let max_parallel = attempt_target.clamp(1, 8);
+    let max_parallel = attempt_target.clamp(1, 16);
     let mut join_set = JoinSet::new();
     let mut next_index = 0usize;
     let mut peers = Vec::new();
@@ -5884,6 +6033,10 @@ async fn connect_to_candidates(
                     addr_book.record_success(addr, &peer);
                 }
                 peers.push(peer);
+                if peers.len() >= target_peers {
+                    join_set.abort_all();
+                    break;
+                }
             }
             Ok((addr, Err(err))) => {
                 if let Some(addr_book) = addr_book {
