@@ -84,6 +84,9 @@ use fluxd_consensus::{
 use fluxd_fluxnode::storage::FluxnodeRecord;
 use fluxd_pow::validation as pow_validation;
 use fluxd_primitives::block::{Block, BlockHeader, CompactBlockHeader, CURRENT_VERSION};
+use fluxd_primitives::compact_block::{
+    BlockTransactionsRequest, CompactBlock, CompactBlockStatus, PartiallyDownloadedBlock,
+};
 use fluxd_primitives::encoding::{Decoder, Encoder};
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
@@ -103,8 +106,9 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinSet;
 
 use crate::p2p::{
-    parse_addr, parse_cmpheaders, parse_headers, parse_inv, parse_reject, NetTotals, Peer,
-    PeerKind, PeerRegistry, NODE_NETWORK, NODE_NETWORK_LIMITED,
+    parse_addr, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers, parse_inv,
+    parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, MSG_BLOCK, NODE_NETWORK,
+    NODE_NETWORK_LIMITED,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -152,6 +156,8 @@ const HEADER_TIMEOUT_RETRIES_BEHIND: usize = 2;
 const HEADER_TIMEOUT_RETRIES_IDLE: usize = 3;
 const HEADER_STALL_SECS_IDLE: u64 = 90;
 const HEADER_IDLE_REPROBE_SECS: u64 = 120;
+const HEADER_PUSH_WAIT_SECS: u64 = 15;
+const COMPACT_BLOCK_TIMEOUT_SECS: u64 = 8;
 const BLOCK_STALL_SECS: u64 = 30;
 const BLOCK_PEER_REFILL_SECS: u64 = 10;
 const BLOCK_PEER_BAN_SECS_NOTFOUND: u64 = 300;
@@ -2542,6 +2548,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         header_peers
     );
     let (header_tx, header_rx) = mpsc::channel(HEADER_BATCH_QUEUE);
+    let header_notify = Arc::new(Notify::new());
     let header_chainstate = Arc::clone(&chainstate);
     let header_params = Arc::clone(&params);
     let header_seeds = Arc::clone(&seed_addrs);
@@ -2552,6 +2559,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let header_commit_lock = Arc::clone(&write_lock);
     let header_commit_cursor = Arc::clone(&header_cursor);
     let header_commit_metrics = Arc::clone(&header_metrics);
+    let header_commit_notify = Arc::clone(&header_notify);
     tokio::spawn(async move {
         if let Err(err) = header_commit_loop(
             header_rx,
@@ -2562,6 +2570,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             header_verify_workers,
             header_commit_cursor,
             header_commit_metrics,
+            header_commit_notify,
         )
         .await
         {
@@ -2644,6 +2653,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         Arc::clone(&connect_metrics),
         Arc::clone(&write_lock),
         Arc::clone(&header_cursor),
+        Arc::clone(&header_notify),
         header_lead,
         getdata_batch,
         inflight_per_peer,
@@ -5855,6 +5865,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
         let mut last_headers_at = Instant::now();
         let mut timeout_failures = 0usize;
         let mut probing = true;
+        let mut at_tip_push_mode = false;
 
         loop {
             if peer_ctx.registry.take_disconnect_request(peer_addr) {
@@ -5917,15 +5928,47 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 HEADERS_TIMEOUT_SECS_IDLE
             };
             let request_start = Instant::now();
-            let headers_result = tokio::time::timeout(
-                Duration::from_secs(headers_timeout),
-                request_headers(
+            let headers_result = if at_tip_push_mode && !behind && !probing && peer_supports_cmpheaders
+            {
+                match wait_for_pushed_headers(
                     &mut peer,
                     &locator,
                     Some((addr_book.as_ref(), params.default_port)),
-                ),
-            )
-            .await;
+                    Duration::from_secs(HEADER_PUSH_WAIT_SECS),
+                )
+                .await
+                {
+                    Ok(Some(batch)) => Ok(Ok(batch)),
+                    Ok(None) => {
+                        // Quiet interval elapsed without a push: run a single getheaders probe
+                        // for liveness/fork detection on the next cycle.
+                        at_tip_push_mode = false;
+                        if last_headers_at.elapsed() > Duration::from_secs(HEADER_IDLE_REPROBE_SECS)
+                        {
+                            log_warn!(
+                                "header peer idle at height {} for {:?}; reconnecting",
+                                download_state.tip_height,
+                                last_headers_at.elapsed()
+                            );
+                            peer_book.record_failure(peer_addr);
+                            addr_book.record_failure(peer_addr);
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(err) => Ok(Err(err)),
+                }
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(headers_timeout),
+                    request_headers(
+                        &mut peer,
+                        &locator,
+                        Some((addr_book.as_ref(), params.default_port)),
+                    ),
+                )
+                .await
+            };
             match headers_result {
                 Ok(Ok(headers)) => {
                     header_metrics.record_request(1, request_start.elapsed());
@@ -5935,6 +5978,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             log_warn!("header peer returned no headers while behind");
                             peer_book.record_failure(peer_addr);
                             addr_book.record_failure(peer_addr);
+                            tokio::time::sleep(idle_sleep).await;
                         } else if last_headers_at.elapsed()
                             > Duration::from_secs(HEADER_IDLE_REPROBE_SECS)
                         {
@@ -5946,9 +5990,19 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             peer_book.record_failure(peer_addr);
                             addr_book.record_failure(peer_addr);
                             break;
+                        } else if peer_supports_cmpheaders {
+                            // Caught up at tip on a sendheaders-capable peer: switch immediately
+                            // to passive push reception instead of sleeping and polling.
+                            at_tip_push_mode = true;
+                        } else {
+                            tokio::time::sleep(idle_sleep).await;
                         }
-                        tokio::time::sleep(idle_sleep).await;
                         continue;
+                    }
+                    if !behind && peer_supports_cmpheaders && headers.len() < 16 {
+                        at_tip_push_mode = true;
+                    } else {
+                        at_tip_push_mode = false;
                     }
                     peer_book.record_success(peer_addr);
                     if !headers.is_contiguous() {
@@ -6578,6 +6632,7 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
     header_verify_workers: usize,
     header_cursor: Arc<Mutex<HeaderCursor>>,
     header_metrics: Arc<HeaderMetrics>,
+    header_notify: Arc<Notify>,
 ) -> Result<(), String> {
     const MAX_PENDING_HEADER_BATCHES: usize = 64;
     const MAX_COALESCED_HEADER_BATCHES: usize = 8;
@@ -6656,6 +6711,7 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
         if let Err(err) = refresh_header_cursor(chainstate.as_ref(), &header_cursor) {
             log_warn!("header cursor refresh failed (continuing): {err}");
         }
+        header_notify.notify_waiters();
     }
     Ok(())
 }
@@ -6875,6 +6931,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     connect_metrics: Arc<ConnectMetrics>,
     write_lock: Arc<Mutex<()>>,
     header_cursor: Arc<Mutex<HeaderCursor>>,
+    header_notify: Arc<Notify>,
     header_lead: i32,
     getdata_batch: usize,
     inflight_per_peer: usize,
@@ -7099,25 +7156,63 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 }
                 last_progress_at = Instant::now();
             }
-            let download_future = download_blocks(
-                block_peer,
-                block_peers,
-                peer_book,
-                Some((Arc::clone(&addr_book), params.default_port)),
-                Arc::clone(&metrics),
-                &missing,
-                getdata_batch,
-                inflight_per_peer,
-            );
-            let download_result = tokio::select! {
-                _ = shutdown.changed() => {
-                    if let Some(in_flight) = in_flight_connect.take() {
-                        let _ = in_flight.handle.await;
+            // At tip on a protocol 170021+ peer, request BIP 152 compact blocks first and
+            // reconstruct directly from mempool (with getblocktxn diff fallback), falling back
+            // transparently to full block download if anything fails.
+            let try_compact = missing.len() <= 2
+                && gap <= 2
+                && block_peer.remote_version() >= fluxd_consensus::constants::PROTOCOL_VERSION;
+            let compact_received = if try_compact {
+                let compact_future = fetch_tip_blocks_compact(
+                    block_peer,
+                    &missing,
+                    mempool.as_ref(),
+                    Some((addr_book.as_ref(), params.default_port)),
+                    Arc::clone(&metrics),
+                );
+                let compact_res = tokio::select! {
+                    _ = shutdown.changed() => {
+                        if let Some(in_flight) = in_flight_connect.take() {
+                            let _ = in_flight.handle.await;
+                        }
+                        log_info!("Shutdown requested; aborting compact block fetch.");
+                        break;
                     }
-                    log_info!("Shutdown requested; aborting block fetch.");
-                    break;
+                    result = compact_future => result,
+                };
+                match compact_res {
+                    Ok(received) => Some(received),
+                    Err(err) => {
+                        log_debug!("compact tip fetch fell back to full block download: {err}");
+                        None
+                    }
                 }
-                result = download_future => result,
+            } else {
+                None
+            };
+            let download_result = if let Some(received) = compact_received {
+                Ok(received)
+            } else {
+                let download_future = download_blocks(
+                    block_peer,
+                    block_peers,
+                    peer_book,
+                    Some((Arc::clone(&addr_book), params.default_port)),
+                    Arc::clone(&metrics),
+                    &missing,
+                    getdata_batch,
+                    inflight_per_peer,
+                );
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if let Some(in_flight) = in_flight_connect.take() {
+                            let _ = in_flight.handle.await;
+                        }
+                        log_info!("Shutdown requested; aborting block fetch.");
+                        break;
+                    }
+                    result = download_future => result,
+                }
             };
 
             // Before committing the newly downloaded batch (or handling download failure),
@@ -7242,6 +7337,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         } else {
             tokio::select! {
                 _ = shutdown.changed() => break,
+                _ = header_notify.notified() => {}
                 _ = tokio::time::sleep(idle_sleep) => {}
             }
         }
@@ -8103,6 +8199,192 @@ async fn request_headers(
             _ => handle_aux_message(peer, &command, &payload, addr_harvest).await?,
         }
     }
+}
+
+/// Passively awaits unsolicited tip announcements (`headers`, `cmpctblock`, or block `inv`)
+/// from a `sendheaders`-enabled peer so new PON blocks trigger sync in milliseconds without
+/// waiting for polling intervals. Returns `Ok(None)` on quiet timeout so the caller can probe.
+async fn wait_for_pushed_headers(
+    peer: &mut Peer,
+    locator: &[fluxd_consensus::Hash256],
+    addr_harvest: Option<(&AddrBook, u16)>,
+    max_wait: Duration,
+) -> Result<Option<HeaderBatch>, String> {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (command, payload) = match tokio::time::timeout(remaining, peer.read_message()).await {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        match command.as_str() {
+            "headers" => {
+                let batch = parse_headers(&payload)?;
+                if !batch.is_empty() {
+                    return Ok(Some(HeaderBatch::Full(batch)));
+                }
+            }
+            "cmpheaders" => {
+                let batch = parse_cmpheaders(&payload)?;
+                if !batch.is_empty() {
+                    return Ok(Some(HeaderBatch::Compact(batch)));
+                }
+            }
+            "cmpctblock" => {
+                if let Ok(cmpct) = parse_cmpctblock(&payload) {
+                    return Ok(Some(HeaderBatch::Full(vec![cmpct.header])));
+                }
+            }
+            "inv" => {
+                let has_block_inv = parse_inv(&payload)
+                    .map(|items| items.iter().any(|item| item.inv_type == MSG_BLOCK))
+                    .unwrap_or(false);
+                if has_block_inv {
+                    peer.send_getheaders(locator).await?;
+                }
+            }
+            _ => handle_aux_message(peer, &command, &payload, addr_harvest).await?,
+        }
+    }
+}
+
+enum CompactReconstructStep {
+    Complete(Block),
+    Missing {
+        partial: PartiallyDownloadedBlock,
+        indexes: Vec<u16>,
+    },
+    Fallback(&'static str),
+}
+
+fn reconstruct_compact_block_from_mempool(
+    cmpct: &CompactBlock,
+    mempool: &Mutex<mempool::Mempool>,
+) -> CompactReconstructStep {
+    let Ok(guard) = mempool.lock() else {
+        return CompactReconstructStep::Fallback("mempool lock poisoned");
+    };
+    let iter = guard.entries().map(|entry| (&entry.txid, &entry.tx));
+    match PartiallyDownloadedBlock::init_from_compact(cmpct, iter) {
+        Ok((partial, CompactBlockStatus::Complete)) => match partial.fill_block(Vec::new()) {
+            Ok(block) => CompactReconstructStep::Complete(block),
+            Err(_) => CompactReconstructStep::Fallback("complete compact fill failed"),
+        },
+        Ok((partial, CompactBlockStatus::MissingTransactions)) => {
+            let indexes = partial.missing_indexes();
+            CompactReconstructStep::Missing { partial, indexes }
+        }
+        Ok((_, CompactBlockStatus::CollisionFallback))
+        | Err(CompactBlockStatus::CollisionFallback) => {
+            CompactReconstructStep::Fallback("short txid collision")
+        }
+        Ok((_, CompactBlockStatus::Invalid)) | Err(_) => {
+            CompactReconstructStep::Fallback("invalid compact block structure")
+        }
+    }
+}
+
+async fn fetch_tip_blocks_compact(
+    peer: &mut Peer,
+    hashes: &[Hash256],
+    mempool: &Mutex<mempool::Mempool>,
+    addr_harvest: Option<(&AddrBook, u16)>,
+    metrics: Arc<SyncMetrics>,
+) -> Result<HashMap<Hash256, ReceivedBlock>, String> {
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let started = Instant::now();
+    let mut wanted: HashSet<Hash256> = hashes.iter().copied().collect();
+    let mut partials: HashMap<Hash256, PartiallyDownloadedBlock> = HashMap::new();
+    let mut received: HashMap<Hash256, ReceivedBlock> = HashMap::with_capacity(hashes.len());
+    peer.send_getdata_cmpct_blocks(hashes).await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(COMPACT_BLOCK_TIMEOUT_SECS);
+    while !wanted.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("compact block tip fetch timed out".to_string());
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (command, payload) = match tokio::time::timeout(remaining, peer.read_message()).await {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Err("compact block tip fetch timed out".to_string()),
+        };
+        match command.as_str() {
+            "cmpctblock" => {
+                let cmpct = parse_cmpctblock(&payload)?;
+                let hash = cmpct.header.hash();
+                if !wanted.contains(&hash) {
+                    continue;
+                }
+                match reconstruct_compact_block_from_mempool(&cmpct, mempool) {
+                    CompactReconstructStep::Complete(block) => {
+                        let prev_block = block.header.prev_block;
+                        let bytes = block
+                            .consensus_encode()
+                            .map_err(|err| format!("compact block encode failed: {err}"))?;
+                        wanted.remove(&hash);
+                        received.insert(hash, ReceivedBlock { prev_block, bytes });
+                    }
+                    CompactReconstructStep::Missing { partial, indexes } => {
+                        let req = BlockTransactionsRequest {
+                            block_hash: hash,
+                            indexes,
+                        };
+                        peer.send_getblocktxn(&req).await?;
+                        partials.insert(hash, partial);
+                    }
+                    CompactReconstructStep::Fallback(reason) => {
+                        return Err(format!("compact block fallback ({reason})"));
+                    }
+                }
+            }
+            "blocktxn" => {
+                let resp = parse_blocktxn(&payload)?;
+                let Some(partial) = partials.remove(&resp.block_hash) else {
+                    continue;
+                };
+                let block = partial
+                    .fill_block(resp.txn)
+                    .map_err(|_| "compact blocktxn fill failed".to_string())?;
+                let hash = block.header.hash();
+                let prev_block = block.header.prev_block;
+                let bytes = block
+                    .consensus_encode()
+                    .map_err(|err| format!("compact block encode failed: {err}"))?;
+                wanted.remove(&hash);
+                received.insert(hash, ReceivedBlock { prev_block, bytes });
+            }
+            "block" => {
+                let bytes = payload;
+                let header = BlockHeader::consensus_decode_prefix(&bytes)
+                    .map_err(|err| format!("peer invalid block decode: {err}"))?;
+                let hash = header.hash();
+                if wanted.remove(&hash) {
+                    partials.remove(&hash);
+                    received.insert(
+                        hash,
+                        ReceivedBlock {
+                            prev_block: header.prev_block,
+                            bytes,
+                        },
+                    );
+                }
+            }
+            "notfound" => return Err("peer returned notfound for compact block".to_string()),
+            "reject" => return Err("peer rejected compact block request".to_string()),
+            _ => handle_aux_message(peer, &command, &payload, addr_harvest).await?,
+        }
+    }
+    metrics.record_download(received.len() as u64, started.elapsed());
+    Ok(received)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12783,5 +13065,111 @@ mod tests {
         assert_eq!(high_16.header_verify_workers, 15);
         assert_eq!(high_16.db_flush_workers, 4);
         assert_eq!(high_16.db_compaction_workers, 8);
+    }
+
+    #[test]
+    fn compact_block_reconstruction_uses_mempool_and_reports_missing_indexes() {
+        let mk_tx = |val: i64| Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [val as u8; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x01, val as u8],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: val,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let coinbase = mk_tx(1);
+        let tx_known = mk_tx(2);
+        let tx_missing = mk_tx(3);
+        let block = Block {
+            header: BlockHeader {
+                version: fluxd_primitives::block::PON_VERSION,
+                prev_block: [0x11; 32],
+                merkle_root: [0x22; 32],
+                final_sapling_root: [0x33; 32],
+                time: 1_750_000_000,
+                bits: 0x1e0ffff0,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint {
+                    hash: [0x44; 32],
+                    index: 0,
+                },
+                block_sig: vec![0x30; 64],
+            },
+            transactions: vec![coinbase, tx_known.clone(), tx_missing.clone()],
+        };
+        let cmpct = CompactBlock::from_block(&block, 777).expect("compact block");
+
+        let mk_entry = |tx: Transaction| {
+            let txid = tx.txid().expect("txid");
+            let raw = tx.consensus_encode().expect("encode");
+            let spent_outpoints = tx.vin.iter().map(|i| i.prevout.clone()).collect();
+            mempool::MempoolEntry {
+                txid,
+                tx,
+                modified_size: raw.len(),
+                raw,
+                time: 100,
+                height: 10,
+                fee: 1000,
+                value_in: 10_000,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints,
+                parents: Vec::new(),
+            }
+        };
+
+        let mut pool = mempool::Mempool::new(1024 * 1024);
+        pool.insert(mk_entry(tx_known.clone())).expect("insert known");
+        let pool_mutex = Mutex::new(pool);
+
+        // Partial reconstruction finds tx_known in mempool and asks only for index 2.
+        match reconstruct_compact_block_from_mempool(&cmpct, &pool_mutex) {
+            CompactReconstructStep::Missing { partial, indexes } => {
+                assert_eq!(indexes, vec![2]);
+                let filled = partial
+                    .fill_block(vec![tx_missing.clone()])
+                    .expect("fill missing");
+                assert_eq!(filled.transactions.len(), 3);
+                assert_eq!(filled.header.hash(), block.header.hash());
+            }
+            _ => panic!("expected Missing with index 2"),
+        }
+
+        // Once tx_missing is also in mempool, reconstruction completes with 0 missing txs.
+        pool_mutex
+            .lock()
+            .unwrap()
+            .insert(mk_entry(tx_missing))
+            .expect("insert missing");
+        match reconstruct_compact_block_from_mempool(&cmpct, &pool_mutex) {
+            CompactReconstructStep::Complete(reconstructed) => {
+                assert_eq!(reconstructed.transactions.len(), 3);
+                assert_eq!(reconstructed.header.hash(), block.header.hash());
+            }
+            _ => panic!("expected Complete compact block reconstruction"),
+        }
     }
 }
