@@ -69,6 +69,13 @@ impl std::fmt::Display for MempoolError {
 
 impl std::error::Error for MempoolError {}
 
+pub const BIP125_MAX_REPLACEMENT_CANDIDATES: usize = 100;
+
+/// Returns `true` if `tx` directly signals opt-in Replace-By-Fee per BIP 125 (`nSequence < 0xfffffffe`).
+pub fn signals_opt_in_rbf(tx: &Transaction) -> bool {
+    tx.vin.iter().any(|input| input.sequence < 0xffff_fffe)
+}
+
 const MEMPOOL_HEIGHT: u32 = 0x7fff_ffff;
 const MAX_PRIORITY: f64 = 1e16;
 
@@ -498,6 +505,200 @@ impl Mempool {
             }
         }
 
+        Ok(outcome)
+    }
+
+    /// Collects all direct conflicting mempool txids for `tx` across transparent inputs
+    /// and Sprout/Sapling nullifiers.
+    pub fn collect_conflicts(&self, tx: &Transaction) -> Vec<Hash256> {
+        let mut seen: HashSet<Hash256> = HashSet::new();
+        let mut conflicts = Vec::new();
+        for input in &tx.vin {
+            if let Some(conflict) = self.spent.get(&input.prevout) {
+                if seen.insert(*conflict) {
+                    conflicts.push(*conflict);
+                }
+            }
+        }
+        for joinsplit in &tx.join_splits {
+            for nullifier in &joinsplit.nullifiers {
+                if let Some(conflict) = self.sprout_nullifiers.get(nullifier) {
+                    if seen.insert(*conflict) {
+                        conflicts.push(*conflict);
+                    }
+                }
+            }
+        }
+        for spend in &tx.shielded_spends {
+            if let Some(conflict) = self.sapling_nullifiers.get(&spend.nullifier) {
+                if seen.insert(*conflict) {
+                    conflicts.push(*conflict);
+                }
+            }
+        }
+        conflicts
+    }
+
+    /// Returns `true` if `txid` signals BIP 125 opt-in RBF directly or inherits it from
+    /// any unconfirmed mempool ancestor.
+    pub fn is_replaceable(&self, txid: &Hash256) -> bool {
+        let mut visited: HashSet<Hash256> = HashSet::new();
+        let mut stack: Vec<Hash256> = vec![*txid];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            let Some(entry) = self.entries.get(&cur) else {
+                continue;
+            };
+            if signals_opt_in_rbf(&entry.tx) {
+                return true;
+            }
+            for parent in &entry.parents {
+                if !visited.contains(parent) {
+                    stack.push(*parent);
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff `tx` has at least one mempool conflict AND every direct conflict
+    /// signals BIP 125 opt-in RBF (directly or via an unconfirmed ancestor).
+    pub fn can_replace_conflicts(&self, tx: &Transaction) -> bool {
+        let conflicts = self.collect_conflicts(tx);
+        !conflicts.is_empty() && conflicts.iter().all(|cid| self.is_replaceable(cid))
+    }
+
+    /// Inserts `entry`, performing BIP 125 opt-in Replace-By-Fee if all conflicting
+    /// mempool transactions signal replaceability and the fee/feerate/eviction rules pass.
+    pub fn insert_with_rbf(
+        &mut self,
+        entry: MempoolEntry,
+        min_incremental_fee: i64,
+    ) -> Result<MempoolInsertOutcome, MempoolError> {
+        if self.entries.contains_key(&entry.txid) {
+            return Err(MempoolError::new(
+                MempoolErrorKind::AlreadyInMempool,
+                "transaction already in mempool",
+            ));
+        }
+
+        let direct_conflicts = self.collect_conflicts(&entry.tx);
+        if direct_conflicts.is_empty() {
+            return self.insert(entry);
+        }
+
+        // Rule 1 (BIP 125): every direct conflict must signal opt-in RBF (or inherit it).
+        for cid in &direct_conflicts {
+            if !self.is_replaceable(cid) {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::ConflictingInput,
+                    format!(
+                        "conflicting tx {} does not signal BIP 125 RBF",
+                        hash256_to_hex(cid)
+                    ),
+                ));
+            }
+        }
+
+        // Collect complete eviction set (all direct conflicts + all their descendants).
+        let mut eviction_set: HashSet<Hash256> = HashSet::new();
+        let mut stack: Vec<Hash256> = direct_conflicts.clone();
+        while let Some(cur) = stack.pop() {
+            if !eviction_set.insert(cur) {
+                continue;
+            }
+            if eviction_set.len() > BIP125_MAX_REPLACEMENT_CANDIDATES {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::ConflictingInput,
+                    "too many potential replacements (exceeds BIP 125 limit of 100)",
+                ));
+            }
+            if let Some(children) = self.children.get(&cur) {
+                for child in children {
+                    if !eviction_set.contains(child) {
+                        stack.push(*child);
+                    }
+                }
+            }
+        }
+
+        // Reject if the replacement itself spends an output from a transaction being evicted.
+        for parent in &entry.parents {
+            if eviction_set.contains(parent) {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::ConflictingInput,
+                    "replacement transaction spends an output of a transaction it replaces",
+                ));
+            }
+        }
+        for outpoint in &entry.spent_outpoints {
+            if eviction_set.contains(&outpoint.hash) {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::ConflictingInput,
+                    "replacement transaction spends an output of a transaction it replaces",
+                ));
+            }
+        }
+
+        // Rule 3 & 4 (BIP 125): strictly higher total fee than all evicted txs + incremental relay fee.
+        let mut evicted_fees: i64 = 0;
+        let mut evicted_bytes: usize = 0;
+        for cid in &eviction_set {
+            if let Some(evicted) = self.entries.get(cid) {
+                evicted_fees = evicted_fees.saturating_add(evicted.modified_fee());
+                evicted_bytes = evicted_bytes.saturating_add(evicted.size());
+            }
+        }
+        let required_fee = evicted_fees.saturating_add(min_incremental_fee.max(1));
+        if entry.fee < required_fee {
+            return Err(MempoolError::new(
+                MempoolErrorKind::InsufficientFee,
+                format!(
+                    "insufficient RBF fee: {} < required {} (evicted fees {} + incremental {})",
+                    entry.fee,
+                    required_fee,
+                    evicted_fees,
+                    min_incremental_fee.max(1)
+                ),
+            ));
+        }
+
+        // Rule 6: replacement feerate must strictly exceed every direct conflict's feerate.
+        let rep_size = entry.size().max(1) as i128;
+        let rep_fee = entry.fee as i128;
+        for cid in &direct_conflicts {
+            if let Some(conflict) = self.entries.get(cid) {
+                let conf_size = conflict.size().max(1) as i128;
+                let conf_fee = conflict.modified_fee() as i128;
+                if rep_fee.saturating_mul(conf_size) <= conf_fee.saturating_mul(rep_size) {
+                    return Err(MempoolError::new(
+                        MempoolErrorKind::InsufficientFee,
+                        "replacement feerate does not strictly exceed conflicting transaction feerate",
+                    ));
+                }
+            }
+        }
+
+        // Commit replacement: remove all conflicting conflicts + descendants, then insert `entry`.
+        let mut replaced_txids: Vec<Hash256> = Vec::with_capacity(eviction_set.len());
+        let mut replaced_count = 0usize;
+        let mut replaced_bytes = 0usize;
+        for cid in direct_conflicts {
+            let removed = self.remove_with_descendants(&cid);
+            for rem in removed {
+                replaced_count += 1;
+                replaced_bytes = replaced_bytes.saturating_add(rem.size());
+                replaced_txids.push(rem.txid);
+            }
+        }
+
+        let mut outcome = self.insert(entry)?;
+        outcome.evicted = outcome.evicted.saturating_add(replaced_count as u64);
+        outcome.evicted_bytes = outcome.evicted_bytes.saturating_add(replaced_bytes as u64);
+        outcome.evicted_txids.extend(replaced_txids);
+        let _ = evicted_bytes;
         Ok(outcome)
     }
 
@@ -1940,4 +2141,104 @@ fn is_standard_op_return(script_pubkey: &[u8], max_bytes: usize) -> bool {
         return false;
     }
     cursor.saturating_add(len) == script_pubkey.len()
+}
+
+#[cfg(test)]
+mod rbf_tests {
+    use super::*;
+    use fluxd_primitives::transaction::{TxIn, TxOut};
+
+    fn dummy_entry(
+        txid_byte: u8,
+        prev_hash: u8,
+        prev_idx: u32,
+        sequence: u32,
+        fee: i64,
+        size: usize,
+        parents: Vec<Hash256>,
+    ) -> MempoolEntry {
+        let outpoint = OutPoint {
+            hash: [prev_hash; 32],
+            index: prev_idx,
+        };
+        let tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence,
+            }],
+            vout: vec![TxOut {
+                value: 100_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        MempoolEntry {
+            txid: [txid_byte; 32],
+            tx,
+            raw: vec![0u8; size],
+            time: 1_700_000_000,
+            height: 100,
+            fee,
+            value_in: 100_000 + fee,
+            modified_size: size,
+            priority: 0.0,
+            was_clear_at_entry: true,
+            fee_delta: 0,
+            priority_delta: 0.0,
+            spent_outpoints: vec![outpoint],
+            parents,
+        }
+    }
+
+    #[test]
+    fn bip125_rbf_replaces_signaling_tx_and_descendants_and_rejects_non_signaling() {
+        let mut pool = Mempool::new(10 * 1024 * 1024);
+
+        // Non-RBF tx (sequence = 0xffffffff) cannot be replaced.
+        let final_tx = dummy_entry(1, 0xaa, 0, 0xffff_ffff, 1_000, 200, vec![]);
+        pool.insert(final_tx).expect("insert final");
+        let attempt = dummy_entry(2, 0xaa, 0, 0xffff_fffd, 50_000, 200, vec![]);
+        assert!(!pool.can_replace_conflicts(&attempt.tx));
+        let err = pool
+            .insert_with_rbf(attempt, 1_000)
+            .expect_err("must reject non-RBF conflict");
+        assert_eq!(err.kind, MempoolErrorKind::ConflictingInput);
+
+        // Opt-in RBF parent (sequence = 0xfffffffd) + unconfirmed child.
+        let parent = dummy_entry(10, 0xbb, 0, 0xffff_fffd, 2_000, 200, vec![]);
+        let child = dummy_entry(11, 10, 0, 0xffff_ffff, 3_000, 200, vec![[10; 32]]);
+        pool.insert(parent).expect("insert rbf parent");
+        pool.insert(child).expect("insert child");
+
+        // Insufficient fee (5_000 == parent+child, fails incremental fee 1_000).
+        let low_rep = dummy_entry(12, 0xbb, 0, 0xffff_fffd, 5_500, 200, vec![]);
+        assert!(pool.can_replace_conflicts(&low_rep.tx));
+        let err = pool
+            .insert_with_rbf(low_rep, 1_000)
+            .expect_err("must reject insufficient fee");
+        assert_eq!(err.kind, MempoolErrorKind::InsufficientFee);
+
+        // Valid replacement pays > 2_000 + 3_000 + 1_000 = 6_000 and higher feerate.
+        let good_rep = dummy_entry(13, 0xbb, 0, 0xffff_fffd, 7_000, 200, vec![]);
+        let outcome = pool
+            .insert_with_rbf(good_rep, 1_000)
+            .expect("valid RBF replacement");
+        assert_eq!(outcome.evicted, 2);
+        assert!(pool.contains(&[13; 32]));
+        assert!(!pool.contains(&[10; 32]));
+        assert!(!pool.contains(&[11; 32]));
+    }
 }

@@ -102,6 +102,13 @@ pub enum SimpleCommand {
     Completions {
         shell: String,
     },
+    InstallService {
+        data_dir: PathBuf,
+        lite: bool,
+        system: bool,
+        output: Option<PathBuf>,
+        dry_run: bool,
+    },
     BackgroundStart {
         data_dir: PathBuf,
         forward_args: Vec<String>,
@@ -178,6 +185,7 @@ pub fn short_usage() -> String {
         format!("  {}  Export, import, or inspect fast-sync state snapshots", col("snapshot <export|import|inspect> <file>")),
         format!("  {}  Inspect database sizes or check integrity", col("db-info | db-integrity")),
         format!("  {}  Generate shell tab-completion (bash | zsh | fish)", col("completions <shell>")),
+        format!("  {}  Generate & install a hardened systemd service unit", col("install-service")),
         String::new(),
         hdr("COMMON OPTIONS"),
         format!("  {}  Use testnet or regtest network", cmd("--testnet | --regtest   ")),
@@ -610,6 +618,49 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
             })?;
             Ok(Some(SimpleCommand::Completions { shell }))
         }
+        "install-service" => {
+            let mut data_dir = resolve_default_data_dir();
+            let mut lite = false;
+            let mut system = false;
+            let mut output: Option<PathBuf> = None;
+            let mut dry_run = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--data-dir" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                        data_dir = PathBuf::from(val);
+                    }
+                    "--lite" => lite = true,
+                    "--system" => system = true,
+                    "--user" => system = false,
+                    "--dry-run" => dry_run = true,
+                    "--output" | "-o" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --output".to_string())?;
+                        output = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' for `fluxd-rust install-service`"
+                        ))
+                    }
+                }
+                i += 1;
+            }
+            Ok(Some(SimpleCommand::InstallService {
+                data_dir,
+                lite,
+                system,
+                output,
+                dry_run,
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -836,6 +887,13 @@ pub fn run_simple_command(cmd: SimpleCommand) -> Result<(), String> {
             follow,
         } => run_logs(&data_dir, lines, follow),
         SimpleCommand::Completions { shell } => run_completions(&shell),
+        SimpleCommand::InstallService {
+            data_dir,
+            lite,
+            system,
+            output,
+            dry_run,
+        } => run_install_service(&data_dir, lite, system, output.as_deref(), dry_run),
         SimpleCommand::BackgroundStart {
             data_dir,
             forward_args,
@@ -1501,8 +1559,83 @@ fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), 
     Ok(())
 }
 
+fn render_systemd_unit(bin_path: &Path, data_dir: &Path, lite: bool) -> String {
+    let mode_flag = if lite { " --lite" } else { "" };
+    format!(
+        "[Unit]\n\
+Description=fluxd-rust — Pure-Rust Flux Blockchain Node\n\
+After=network-online.target\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={} start --headless{} --data-dir {}\n\
+Restart=on-failure\n\
+RestartSec=5\n\
+TimeoutStopSec=90\n\
+KillSignal=SIGINT\n\
+LimitNOFILE=65536\n\
+NoNewPrivileges=true\n\
+PrivateTmp=true\n\
+ProtectSystem=full\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n",
+        bin_path.display(),
+        mode_flag,
+        data_dir.display()
+    )
+}
+
+fn run_install_service(
+    data_dir: &Path,
+    lite: bool,
+    system: bool,
+    output: Option<&Path>,
+    dry_run: bool,
+) -> Result<(), String> {
+    let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fluxd-rust"));
+    let unit = render_systemd_unit(&bin_path, data_dir, lite);
+    if dry_run {
+        print!("{unit}");
+        return Ok(());
+    }
+
+    let target = if let Some(path) = output {
+        path.to_path_buf()
+    } else if system {
+        PathBuf::from("/etc/systemd/system/fluxd-rust.service")
+    } else {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is not set; pass --output <path>".to_string())?;
+        home.join(".config/systemd/user/fluxd-rust.service")
+    };
+
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    fs::write(&target, &unit)
+        .map_err(|err| format!("failed to write {}: {err}", target.display()))?;
+
+    println!("{} Installed systemd service unit:", green("✓"));
+    println!("  {}", target.display());
+    println!();
+    if system {
+        println!("Enable and start:");
+        println!("  sudo systemctl daemon-reload");
+        println!("  sudo systemctl enable --now fluxd-rust");
+    } else {
+        println!("Enable and start:");
+        println!("  systemctl --user daemon-reload");
+        println!("  systemctl --user enable --now fluxd-rust");
+    }
+    Ok(())
+}
+
 fn run_completions(shell: &str) -> Result<(), String> {
-    let cmds = "start lite tui status stop peers balance fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions help version";
+    let cmds = "start lite tui status stop peers balance fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => {
             println!(
@@ -1646,5 +1779,29 @@ mod tests {
         assert!(run_completions("zsh").is_ok());
         assert!(run_completions("fish").is_ok());
         assert!(run_completions("powershell").is_err());
+    }
+
+    #[test]
+    fn install_service_renders_hardened_systemd_unit_and_writes_file() {
+        let unit = render_systemd_unit(
+            Path::new("/usr/local/bin/fluxd-rust"),
+            Path::new("/var/lib/fluxd"),
+            true,
+        );
+        assert!(unit.contains("ExecStart=/usr/local/bin/fluxd-rust start --headless --lite --data-dir /var/lib/fluxd"));
+        assert!(unit.contains("NoNewPrivileges=true"));
+        assert!(unit.contains("ProtectSystem=full"));
+        assert!(unit.contains("KillSignal=SIGINT"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "fluxd-rust-service-test-{}.service",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        run_install_service(Path::new("/tmp/flux-data"), false, false, Some(&tmp), false)
+            .expect("install service to custom output");
+        let written = fs::read_to_string(&tmp).expect("read written unit");
+        assert!(written.contains("start --headless --data-dir /tmp/flux-data"));
+        let _ = fs::remove_file(&tmp);
     }
 }

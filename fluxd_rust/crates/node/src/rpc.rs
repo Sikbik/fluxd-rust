@@ -11882,31 +11882,30 @@ fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
             let _ = tx_announce.send(txid);
             return Ok(txid);
         }
-        for input in &tx.vin {
-            if guard.spender(&input.prevout).is_some() {
+        let has_input_conflict = tx
+            .vin
+            .iter()
+            .any(|input| guard.spender(&input.prevout).is_some());
+        let has_shielded_conflict = tx.join_splits.iter().any(|js| {
+            js.nullifiers
+                .iter()
+                .any(|nf| guard.sprout_nullifier_spender(nf).is_some())
+        }) || tx
+            .shielded_spends
+            .iter()
+            .any(|spend| guard.sapling_nullifier_spender(&spend.nullifier).is_some());
+
+        if (has_input_conflict || has_shielded_conflict) && !guard.can_replace_conflicts(&tx) {
+            if has_input_conflict {
                 return Err(RpcError::new(
                     RPC_TRANSACTION_REJECTED,
                     format!("{REJECT_DUPLICATE}: bad-txns-inputs-spent"),
                 ));
             }
-        }
-        for joinsplit in &tx.join_splits {
-            for nullifier in &joinsplit.nullifiers {
-                if guard.sprout_nullifier_spender(nullifier).is_some() {
-                    return Err(RpcError::new(
-                        RPC_TRANSACTION_REJECTED,
-                        format!("{REJECT_DUPLICATE}: bad-txns-shielded-requirements-not-met"),
-                    ));
-                }
-            }
-        }
-        for spend in &tx.shielded_spends {
-            if guard.sapling_nullifier_spender(&spend.nullifier).is_some() {
-                return Err(RpcError::new(
-                    RPC_TRANSACTION_REJECTED,
-                    format!("{REJECT_DUPLICATE}: bad-txns-shielded-requirements-not-met"),
-                ));
-            }
+            return Err(RpcError::new(
+                RPC_TRANSACTION_REJECTED,
+                format!("{REJECT_DUPLICATE}: bad-txns-shielded-requirements-not-met"),
+            ));
         }
         guard.prevouts_for_tx(&tx)
     };
@@ -11978,11 +11977,12 @@ fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
         was_clear_at_entry: entry.was_clear_at_entry,
     };
 
+    let min_inc_fee = mempool_policy.min_relay_fee_for_size(entry.size()).max(1);
     let insert_outcome = {
         let mut guard = mempool
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
-        guard.insert(entry)
+        guard.insert_with_rbf(entry, min_inc_fee)
     };
     match insert_outcome {
         Ok(outcome) => {
