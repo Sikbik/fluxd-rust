@@ -197,7 +197,7 @@ impl HeaderPeerBook {
                 (*addr, composite)
             })
             .collect();
-        entries.sort_by(|a, b| b.1.cmp(&a.1));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         entries.truncate(limit);
         entries.into_iter().map(|(addr, _)| addr).collect()
     }

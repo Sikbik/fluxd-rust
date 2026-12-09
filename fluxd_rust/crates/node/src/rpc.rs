@@ -484,7 +484,7 @@ impl AsyncOpManager {
         let mut ids: Vec<&str> = self
             .ops
             .values()
-            .filter(|entry| filter.map_or(true, |f| entry.status == f))
+            .filter(|entry| filter.is_none_or(|f| entry.status == f))
             .map(|entry| entry.operationid.as_str())
             .collect();
         ids.sort_unstable();
@@ -574,7 +574,7 @@ pub(crate) fn tui_async_ops_snapshot(limit: usize) -> Vec<AsyncOpSnapshot> {
             finished_time: entry.finished_time,
         })
         .collect();
-    out.sort_by(|a, b| b.creation_time.cmp(&a.creation_time));
+    out.sort_by_key(|row| std::cmp::Reverse(row.creation_time));
     if limit > 0 && out.len() > limit {
         out.truncate(limit);
     }
@@ -804,7 +804,6 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
         let mempool_metrics = Arc::clone(&mempool_metrics);
         let header_metrics = Arc::clone(&header_metrics);
         let fee_estimator = Arc::clone(&fee_estimator);
-        let tx_confirm_target = tx_confirm_target;
         let mempool_flags = mempool_flags.clone();
         let miner_address = miner_address.clone();
         let params = params.clone();
@@ -1025,7 +1024,7 @@ fn parse_longpollid(value: &str) -> Option<(Hash256, u64)> {
 }
 
 fn longpoll_state_from_params(params: &[Value]) -> Option<(Hash256, u64)> {
-    let obj = params.get(0)?.as_object()?;
+    let obj = params.first()?.as_object()?;
     let value = obj.get("longpollid")?.as_str()?;
     parse_longpollid(value)
 }
@@ -1924,7 +1923,7 @@ fn rpc_reindex(
     fs::write(&flag_path, b"reindex\n").map_err(|err| {
         RpcError::new(
             RPC_INTERNAL_ERROR,
-            &format!("failed to write {}: {err}", flag_path.display()),
+            format!("failed to write {}: {err}", flag_path.display()),
         )
     })?;
     shutdown_tx
@@ -1947,7 +1946,7 @@ fn rpc_rescanblockchain<S: fluxd_storage::KeyValueStore>(
         ));
     }
     let tip_height = best_block_height(chainstate)?;
-    let start_height = match params.get(0) {
+    let start_height = match params.first() {
         Some(value) if !value.is_null() => parse_u32(value, "start_height")? as i32,
         _ => 0,
     };
@@ -2823,7 +2822,7 @@ fn rpc_getnewaddress(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value
             "getnewaddress expects 0 to 2 parameters",
         ));
     }
-    if let Some(value) = params.get(0) {
+    if let Some(value) = params.first() {
         if !value.is_null() && value.as_str().is_none() {
             return Err(RpcError::new(
                 RPC_INVALID_PARAMETER,
@@ -2832,7 +2831,7 @@ fn rpc_getnewaddress(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value
         }
     }
     let label = params
-        .get(0)
+        .first()
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
@@ -3194,7 +3193,7 @@ fn rpc_getbalance<S: fluxd_storage::KeyValueStore>(
             "getbalance expects 0 to 3 parameters",
         ));
     }
-    if let Some(value) = params.get(0) {
+    if let Some(value) = params.first() {
         if value.is_null() {
             // account omitted
         } else if let Some(account) = value.as_str() {
@@ -4284,17 +4283,17 @@ fn joinsplits_to_json(joinsplits: &[fluxd_primitives::transaction::JoinSplit]) -
                     "nullifiers": joinsplit
                         .nullifiers
                         .iter()
-                        .map(|hash| hash256_to_hex(hash))
+                        .map(hash256_to_hex)
                         .collect::<Vec<_>>(),
                     "commitments": joinsplit
                         .commitments
                         .iter()
-                        .map(|hash| hash256_to_hex(hash))
+                        .map(hash256_to_hex)
                         .collect::<Vec<_>>(),
                     "macs": joinsplit
                         .macs
                         .iter()
-                        .map(|hash| hash256_to_hex(hash))
+                        .map(hash256_to_hex)
                         .collect::<Vec<_>>(),
                     "vpub_old": amount_to_value(joinsplit.vpub_old),
                     "vpub_new": amount_to_value(joinsplit.vpub_new),
@@ -5132,7 +5131,7 @@ fn rpc_listreceivedbyaddress<S: fluxd_storage::KeyValueStore>(
             "listreceivedbyaddress expects 0 to 4 parameters",
         ));
     }
-    let minconf = match params.get(0) {
+    let minconf = match params.first() {
         Some(value) if !value.is_null() => parse_u32(value, "minconf")? as i32,
         _ => 1,
     };
@@ -5305,7 +5304,7 @@ fn rpc_listreceivedbyaddress<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.sort_by_key(|row| std::cmp::Reverse(row.0));
     Ok(Value::Array(
         out.into_iter().map(|(_amount, row)| row).collect(),
     ))
@@ -5324,7 +5323,7 @@ fn rpc_listunspent<S: fluxd_storage::KeyValueStore>(
             "listunspent expects 0 to 3 parameters",
         ));
     }
-    let minconf = match params.get(0) {
+    let minconf = match params.first() {
         Some(value) if !value.is_null() => parse_u32(value, "minconf")? as i32,
         _ => 1,
     };
@@ -5875,12 +5874,12 @@ fn rpc_getblockfilter<S: fluxd_storage::KeyValueStore>(
                     continue;
                 };
                 let cache_key = (tx_loc.block.file_id, tx_loc.block.offset);
-                if !block_cache.contains_key(&cache_key) {
+                if let std::collections::hash_map::Entry::Vacant(e) = block_cache.entry(cache_key) {
                     if let Ok(prev_bytes) = chainstate.read_block(tx_loc.block) {
                         if let Ok(prev_block) =
                             fluxd_primitives::block::Block::consensus_decode(&prev_bytes)
                         {
-                            block_cache.insert(cache_key, prev_block);
+                            e.insert(prev_block);
                         }
                     }
                 }
@@ -6478,7 +6477,7 @@ fn rpc_zcrawreceive<S: fluxd_storage::KeyValueStore>(
         .sprout_witness_paths(&commitments)
         .map_err(map_internal)?;
     let exists = witnesses
-        .get(0)
+        .first()
         .map(|witness| witness.is_some())
         .unwrap_or(false);
 
@@ -7775,7 +7774,7 @@ fn rpc_zgettotalbalance<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let minconf = match params.get(0) {
+    let minconf = match params.first() {
         Some(value) if !value.is_null() => parse_u32(value, "minconf")? as i32,
         _ => 1,
     };
@@ -7898,7 +7897,7 @@ fn rpc_zlistunspent<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let minconf = match params.get(0) {
+    let minconf = match params.first() {
         Some(value) if !value.is_null() => parse_u32(value, "minconf")? as i32,
         _ => 1,
     };
@@ -8031,7 +8030,7 @@ fn rpc_zlistunspent<S: fluxd_storage::KeyValueStore>(
 
         let mut nullifier_set: HashSet<([u8; 43], [u8; 32])> = HashSet::new();
         let mut extfvk_cache: HashMap<[u8; 43], [u8; 169]> = HashMap::new();
-        for (_key, note) in guard.sapling_note_map().iter() {
+        for note in guard.sapling_note_map().values() {
             let extfvk = match extfvk_cache.get(&note.address) {
                 Some(bytes) => *bytes,
                 None => {
@@ -8246,7 +8245,7 @@ fn rpc_zlistreceivedbyaddress<S: fluxd_storage::KeyValueStore>(
         let mut nullifier_set = HashSet::new();
         if spendable {
             let mut extfvk_cache: HashMap<[u8; 43], [u8; 169]> = HashMap::new();
-            for (_key, note) in guard.sapling_note_map().iter() {
+            for note in guard.sapling_note_map().values() {
                 let extfvk = match extfvk_cache.get(&note.address) {
                     Some(bytes) => *bytes,
                     None => {
@@ -10147,7 +10146,7 @@ pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
                     || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY)
         });
         // Prefer larger UTXOs first to minimize input count & tx size.
-        utxos.sort_by(|a, b| b.value.cmp(&a.value));
+        utxos.sort_by_key(|u| std::cmp::Reverse(u.value));
         let addr_total: i64 = utxos
             .iter()
             .fold(0i64, |acc, u| acc.saturating_add(u.value));
@@ -11444,7 +11443,7 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                 let key_hash = hash160(&pubkey_bytes);
                 let script_pubkey = p2pkh_script_pubkey(&key_hash);
                 let pubkey = PublicKey::from_secret_key(&secp, &secret);
-                key_overrides_by_pubkey.insert(pubkey.serialize(), secret.clone());
+                key_overrides_by_pubkey.insert(pubkey.serialize(), secret);
                 key_overrides.insert(script_pubkey, (secret, pubkey_bytes));
             }
         }
@@ -11531,7 +11530,7 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
         match classify_script_pubkey(&prevout.script_pubkey) {
             ScriptType::P2Pkh => {
                 let (secret, pubkey_bytes) = match key_overrides.get(&prevout.script_pubkey) {
-                    Some((secret, pubkey)) => (secret.clone(), pubkey.clone()),
+                    Some((secret, pubkey)) => (*secret, pubkey.clone()),
                     None => match wallet_signing_key_for_script_pubkey(&prevout.script_pubkey)? {
                         Some((secret, pubkey)) => (secret, pubkey),
                         None => {
@@ -11644,7 +11643,7 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                     let mut signatures = Vec::new();
                     for pubkey in pubkeys {
                         let secret = match key_overrides_by_pubkey.get(&pubkey.serialize()) {
-                            Some(secret) => Some(secret.clone()),
+                            Some(secret) => Some(*secret),
                             None => wallet_signing_key_for_pubkey(&pubkey)?,
                         };
                         let Some(secret) = secret else {
@@ -11703,7 +11702,7 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
 
                 if classify_script_pubkey(&redeem_script) == ScriptType::P2Pkh {
                     let (secret, pubkey_bytes) = match key_overrides.get(redeem_script.as_slice()) {
-                        Some((secret, pubkey)) => (secret.clone(), pubkey.clone()),
+                        Some((secret, pubkey)) => (*secret, pubkey.clone()),
                         None => match wallet_signing_key_for_script_pubkey(&redeem_script)? {
                             Some((secret, pubkey)) => (secret, pubkey),
                             None => {
@@ -12542,7 +12541,7 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
 fn wallet_tx_lock_time(best_height: i32) -> u32 {
     let mut lock_time = best_height.saturating_sub(10).max(0) as u32;
     let mut rng = rand::thread_rng();
-    if rng.next_u32() % 10 == 0 {
+    if rng.next_u32().is_multiple_of(10) {
         let back = (rng.next_u32() % 100) as u32;
         lock_time = lock_time.saturating_sub(back);
     }
@@ -13012,13 +13011,11 @@ fn rpc_sendmany<S: fluxd_storage::KeyValueStore>(
         }
     }
     if let Some(value) = params.get(4) {
-        if !value.is_null() {
-            if value.as_array().is_none() {
-                return Err(RpcError::new(
-                    RPC_INVALID_PARAMETER,
-                    "subtractfeefrom must be an array",
-                ));
-            }
+        if !value.is_null() && value.as_array().is_none() {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "subtractfeefrom must be an array",
+            ));
         }
     }
 
@@ -13078,7 +13075,7 @@ fn rpc_sendmany<S: fluxd_storage::KeyValueStore>(
     let lock_time = wallet_tx_lock_time(next_height.saturating_sub(1));
 
     let mut ordered: Vec<(&String, &Value)> = outputs.iter().collect();
-    ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+    ordered.sort_by_key(|(a, _)| *a);
 
     let mut vout = Vec::with_capacity(ordered.len());
     let mut subtract_fee_from_vout: Vec<usize> = Vec::new();
@@ -13865,7 +13862,7 @@ fn rpc_verifychain<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let checklevel = if let Some(value) = params.get(0) {
+    let checklevel = if let Some(value) = params.first() {
         parse_u32(value, "checklevel")?
     } else {
         3
@@ -14474,7 +14471,7 @@ fn rpc_getblocktemplate<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let request = match params.get(0) {
+    let request = match params.first() {
         None => None,
         Some(value) => Some(value.as_object().ok_or_else(|| {
             RpcError::new(
@@ -15046,10 +15043,7 @@ fn rpc_getmininginfo<S: fluxd_storage::KeyValueStore>(
             .block_index_entry(&tip.hash)
             .map_err(map_internal)?
         {
-            Some(entry) => (
-                i64::try_from(entry.block.len).unwrap_or(0),
-                i64::from(entry.tx_count),
-            ),
+            Some(entry) => (i64::from(entry.block.len), i64::from(entry.tx_count)),
             None => (0, 0),
         },
         None => (0, 0),
@@ -15644,10 +15638,10 @@ fn rpc_viewdeterministicfluxnodelist<S: fluxd_storage::KeyValueStore>(
                 fluxnode_payment_address(chainstate, record, chain_params)?.unwrap_or_default();
 
             if !filter.is_empty()
-                && txhash.find(&filter) == None
-                && pubkey_hex.find(&filter) == None
-                && record.ip.find(&filter) == None
-                && payment_address.find(&filter) == None
+                && txhash.find(&filter).is_none()
+                && pubkey_hex.find(&filter).is_none()
+                && record.ip.find(&filter).is_none()
+                && payment_address.find(&filter).is_none()
             {
                 continue;
             }
@@ -15776,7 +15770,7 @@ fn rpc_listfluxnodeconf<S: fluxd_storage::KeyValueStore>(
         ));
     }
     let filter = params
-        .get(0)
+        .first()
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -17726,10 +17720,11 @@ fn find_fluxnode_start_keys_in_chain<S: fluxd_storage::KeyValueStore>(
                         pubkey,
                         redeem_script,
                         ..
-                    } if collateral == outpoint => {
-                        if !pubkey.is_empty() && !redeem_script.is_empty() {
-                            return Some((pubkey.clone(), None, Some(redeem_script.clone())));
-                        }
+                    } if collateral == outpoint
+                        && !pubkey.is_empty()
+                        && !redeem_script.is_empty() =>
+                    {
+                        return Some((pubkey.clone(), None, Some(redeem_script.clone())));
                     }
                     _ => {}
                 },
@@ -18917,7 +18912,7 @@ fn rpc_getnetworkhashps<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let lookup = params.get(0).map(|v| parse_i64(v, "blocks")).transpose()?;
+    let lookup = params.first().map(|v| parse_i64(v, "blocks")).transpose()?;
     let height = params.get(1).map(|v| parse_i64(v, "height")).transpose()?;
     let rate = network_hashps(
         chainstate,
@@ -18940,7 +18935,7 @@ fn rpc_getnetworksolps<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let lookup = params.get(0).map(|v| parse_i64(v, "blocks")).transpose()?;
+    let lookup = params.first().map(|v| parse_i64(v, "blocks")).transpose()?;
     let height = params.get(1).map(|v| parse_i64(v, "height")).transpose()?;
     let rate = network_hashps(
         chainstate,
@@ -19920,7 +19915,7 @@ mod tests {
         value
             .as_bytes()
             .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+            .all(|byte: &u8| byte.is_ascii_hexdigit())
     }
 
     fn setup_regtest_chainstate() -> (
@@ -20098,7 +20093,7 @@ mod tests {
             let mut header_batch = WriteBatch::new();
             chainstate
                 .insert_headers_batch_with_pow(
-                    &[header.clone()],
+                    std::slice::from_ref(&header),
                     &params.consensus,
                     &mut header_batch,
                     false,
@@ -20212,7 +20207,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -20320,7 +20315,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -20448,7 +20443,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -20495,10 +20490,10 @@ mod tests {
         let operator_pubkey_key = dedupe_key(&operator_pubkey);
         let collateral_pubkey_key = dedupe_key(&collateral_pubkey);
 
-        batch.put(Column::FluxnodeKey, &operator_pubkey_key.0, operator_pubkey);
+        batch.put(Column::FluxnodeKey, operator_pubkey_key.0, operator_pubkey);
         batch.put(
             Column::FluxnodeKey,
-            &collateral_pubkey_key.0,
+            collateral_pubkey_key.0,
             collateral_pubkey,
         );
 
@@ -21549,7 +21544,7 @@ mod tests {
         let txids = value.as_array().expect("array");
         let expected = hash256_to_hex(&txid);
         assert_eq!(
-            txids.get(0).and_then(Value::as_str),
+            txids.first().and_then(Value::as_str),
             Some(expected.as_str())
         );
     }
@@ -22452,7 +22447,7 @@ mod tests {
         let mut fork_header_batch_1 = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[fork_block_1.header.clone()],
+                std::slice::from_ref(&fork_block_1.header),
                 &params.consensus,
                 &mut fork_header_batch_1,
                 false,
@@ -22574,7 +22569,7 @@ mod tests {
         let mut fork_header_batch_2 = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[fork_block_2.header.clone()],
+                std::slice::from_ref(&fork_block_2.header),
                 &params.consensus,
                 &mut fork_header_batch_2,
                 false,
@@ -23251,7 +23246,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -23568,7 +23563,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -23775,7 +23770,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -24220,7 +24215,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -27070,7 +27065,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: to_script,
             }],
             lock_time: 0,
@@ -27212,7 +27207,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: to_script,
             }],
             lock_time: 0,
@@ -27317,7 +27312,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: to_script,
             }],
             lock_time: 0,
@@ -27423,7 +27418,7 @@ mod tests {
                 sequence: u32::MAX,
             }],
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: to_script,
             }],
             lock_time: 0,
@@ -27496,7 +27491,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: p2pkh_script([0x22u8; 20]),
             }],
             lock_time: 0,
@@ -27570,7 +27565,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: p2pkh_script([0x22u8; 20]),
             }],
             lock_time: 0,
@@ -27660,7 +27655,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: p2pkh_script([0x22u8; 20]),
             }],
             lock_time: 0,
@@ -27701,7 +27696,7 @@ mod tests {
         let funded_tx = Transaction::consensus_decode(&funded_bytes).expect("decode funded tx");
         assert_eq!(funded_tx.vout.len(), 2);
         assert_eq!(funded_tx.vout[0].value, 4 * COIN - fee_zat);
-        assert_eq!(funded_tx.vout[1].value, 1 * COIN);
+        assert_eq!(funded_tx.vout[1].value, COIN);
     }
 
     #[test]
@@ -27750,7 +27745,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: p2pkh_script([0x22u8; 20]),
             }],
             lock_time: 0,
@@ -27846,7 +27841,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: p2pkh_script([0x22u8; 20]),
             }],
             lock_time: 0,
@@ -27940,7 +27935,7 @@ mod tests {
             version_group_id: 0,
             vin: Vec::new(),
             vout: vec![TxOut {
-                value: 1 * COIN,
+                value: COIN,
                 script_pubkey: p2pkh_script([0x22u8; 20]),
             }],
             lock_time: 0,
@@ -28082,7 +28077,7 @@ mod tests {
             index: 0,
         };
         let utxo_a = fluxd_chainstate::utxo::UtxoEntry {
-            value: 1 * COIN,
+            value: COIN,
             script_pubkey: script_a.clone(),
             height: 0,
             is_coinbase: false,
@@ -28129,10 +28124,7 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            totals.get(&addr_a).map(|(amount, _)| *amount),
-            Some(1 * COIN)
-        );
+        assert_eq!(totals.get(&addr_a).map(|(amount, _)| *amount), Some(COIN));
         assert_eq!(
             totals.get(&addr_b).map(|(amount, _)| *amount),
             Some(2 * COIN)
@@ -28191,9 +28183,9 @@ mod tests {
 
         let mut batch = WriteBatch::new();
         for (outpoint, value, script) in [
-            (a1.clone(), 1 * COIN, script_a.clone()),
+            (a1.clone(), COIN, script_a.clone()),
             (a2.clone(), 2 * COIN, script_a.clone()),
-            (b1.clone(), 1 * COIN, script_b.clone()),
+            (b1.clone(), COIN, script_b.clone()),
             (b2.clone(), 3 * COIN, script_b.clone()),
         ] {
             let utxo_entry = fluxd_chainstate::utxo::UtxoEntry {
@@ -28229,11 +28221,11 @@ mod tests {
             ],
             vout: vec![
                 TxOut {
-                    value: 1 * COIN,
+                    value: COIN,
                     script_pubkey: p2pkh_script([0x77u8; 20]),
                 },
                 TxOut {
-                    value: 1 * COIN,
+                    value: COIN,
                     script_pubkey: script_c.clone(),
                 },
             ],
@@ -28338,7 +28330,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -28386,7 +28378,7 @@ mod tests {
 
         assert_eq!(grouped.get(&addr_a).copied(), Some(2 * COIN));
         assert_eq!(grouped.get(&addr_b).copied(), Some(3 * COIN));
-        assert_eq!(grouped.get(&addr_c).copied(), Some(1 * COIN));
+        assert_eq!(grouped.get(&addr_c).copied(), Some(COIN));
     }
 
     #[test]
@@ -29041,7 +29033,7 @@ mod tests {
         .expect("rpc");
         assert_eq!(parse_amount(&received).expect("amount"), miner_value);
 
-        let incoming_value = 1 * COIN;
+        let incoming_value = COIN;
         let incoming_prevout = OutPoint {
             hash: [0x55u8; 32],
             index: 0,
@@ -29553,7 +29545,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -32141,7 +32133,7 @@ fn default_miner_address_from_wallet_for_blocktemplate(
         return Ok(None);
     }
 
-    let request_obj = params.get(0).and_then(Value::as_object);
+    let request_obj = params.first().and_then(Value::as_object);
     if !params.is_empty() && request_obj.is_none() {
         return Ok(None);
     }
@@ -32384,9 +32376,9 @@ fn parse_verbosity(value: &Value) -> Result<i32, RpcError> {
     }
 }
 
-fn parse_addresses_param<'a>(
-    value: &'a Value,
-) -> Result<(Vec<String>, Option<&'a serde_json::Map<String, Value>>), RpcError> {
+fn parse_addresses_param(
+    value: &Value,
+) -> Result<(Vec<String>, Option<&serde_json::Map<String, Value>>), RpcError> {
     match value {
         Value::String(address) => Ok((vec![address.clone()], None)),
         Value::Object(map) => {
@@ -32590,7 +32582,7 @@ fn resolve_prevout_via_txindex<S: fluxd_storage::KeyValueStore>(
     network: Network,
 ) -> Result<(i64, Option<String>), RpcError> {
     let prev_txid = outpoint.hash;
-    if !tx_cache.contains_key(&prev_txid) {
+    if let std::collections::hash_map::Entry::Vacant(e) = tx_cache.entry(prev_txid) {
         let location = chainstate
             .tx_location(&prev_txid)
             .map_err(map_internal)?
@@ -32606,7 +32598,7 @@ fn resolve_prevout_via_txindex<S: fluxd_storage::KeyValueStore>(
             .get(tx_index)
             .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "Spent information not available"))?
             .clone();
-        tx_cache.insert(prev_txid, tx);
+        e.insert(tx);
     }
 
     let tx = tx_cache
@@ -33822,10 +33814,10 @@ mod hardening_tests {
 
         let store = Arc::new(fluxd_storage::memory::MemoryStore::new());
         let blocks =
-            fluxd_chainstate::flatfiles::FlatFileStore::new(&dir.join("blocks"), 1024 * 1024)
+            fluxd_chainstate::flatfiles::FlatFileStore::new(dir.join("blocks"), 1024 * 1024)
                 .unwrap();
         let undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
-            &dir.join("blocks"),
+            dir.join("blocks"),
             "undo",
             1024 * 1024,
         )

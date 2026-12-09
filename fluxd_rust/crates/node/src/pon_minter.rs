@@ -373,7 +373,7 @@ pub fn select_mempool_txs_cpfp(
         }
 
         // Compact `remaining_ids` periodically so large mempools stay fast.
-        if selected_set.len() % 64 == 0 {
+        if selected_set.len().is_multiple_of(64) {
             remaining_ids.retain(|id| !selected_set.contains(id) && !rejected_set.contains(id));
         }
     }
@@ -1411,12 +1411,14 @@ mod tests {
         params.consensus.hash_genesis_block = genesis_hash;
         params.consensus.checkpoints.clear();
 
-        let mut flags = ValidationFlags::default();
-        flags.check_pow = false;
+        let flags = ValidationFlags {
+            check_pow: false,
+            ..Default::default()
+        };
         let mut genesis_hdr_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[genesis.header.clone()],
+                std::slice::from_ref(&genesis.header),
                 &params.consensus,
                 &mut genesis_hdr_batch,
                 false,

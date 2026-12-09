@@ -17,7 +17,6 @@ use crate::stats::{snapshot_stats, HeaderMetrics, SyncMetrics};
 use crate::Backend;
 use crate::Store;
 use crate::{mempool::Mempool, stats::MempoolMetrics};
-use serde_json;
 
 const MAX_REQUEST_BYTES: usize = 8192;
 

@@ -376,10 +376,11 @@ fn scan_flatfile_meta(
     last_len_key: &[u8],
     parse_key: fn(&[u8]) -> Option<u32>,
 ) -> Result<FlatfileMetaSummary, String> {
-    let mut summary = FlatfileMetaSummary::default();
-
-    summary.last_file_id = read_u32_le(store, last_file_key)?;
-    summary.last_file_len = read_u64_le(store, last_len_key)?;
+    let mut summary = FlatfileMetaSummary {
+        last_file_id: read_u32_le(store, last_file_key)?,
+        last_file_len: read_u64_le(store, last_len_key)?,
+        ..Default::default()
+    };
 
     let entries = store
         .scan_prefix(Column::Meta, prefix)

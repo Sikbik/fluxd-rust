@@ -546,7 +546,7 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
 
-        header.block_sig = encode_multisig(&[sig1.clone()]);
+        header.block_sig = encode_multisig(std::slice::from_ref(&sig1));
         let err = validate_pon_header(
             &header,
             params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height,

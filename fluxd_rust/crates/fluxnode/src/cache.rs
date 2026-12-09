@@ -403,7 +403,7 @@ mod tests {
             500,
             Some(super::FluxnodeStartMeta {
                 tier: 1,
-                collateral_value: 1_000_0000_0000,
+                collateral_value: 100_000_000_000,
             }),
         )
         .expect("apply v6 start");

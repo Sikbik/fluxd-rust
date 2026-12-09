@@ -362,12 +362,12 @@ impl std::hash::Hasher for FastKeyHasher {
     fn write(&mut self, bytes: &[u8]) {
         const MUL: u64 = 0x517c_c1b7_2722_0a95;
         let mut h = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
             h = (h ^ word).wrapping_mul(MUL);
         }
-        for &byte in chunks.remainder() {
+        for &byte in remainder {
             h = (h ^ u64::from(byte)).wrapping_mul(MUL);
         }
         self.0 = h;
@@ -2282,7 +2282,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 )?;
                 let tier =
                     fluxnode_tier_from_collateral(height, collateral.value, &params.fluxnode)
-                        .ok_or_else(|| {
+                        .ok_or({
                             ChainStateError::Validation(ValidationError::Fluxnode(
                                 "fluxnode collateral amount invalid",
                             ))
@@ -2378,7 +2378,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         collateral_entry.value,
                         &params.fluxnode,
                     )
-                    .ok_or_else(|| {
+                    .ok_or({
                         ChainStateError::Validation(ValidationError::Fluxnode(
                             "fluxnode collateral amount invalid",
                         ))
@@ -2507,12 +2507,11 @@ impl<S: KeyValueStore> ChainState<S> {
                         )));
                     }
 
-                    let raw_pubkeys =
-                        parse_multisig_redeem_script(redeem_script).ok_or_else(|| {
-                            ChainStateError::Validation(ValidationError::Fluxnode(
-                                "fluxnode redeem script not multisig",
-                            ))
-                        })?;
+                    let raw_pubkeys = parse_multisig_redeem_script(redeem_script).ok_or({
+                        ChainStateError::Validation(ValidationError::Fluxnode(
+                            "fluxnode redeem script not multisig",
+                        ))
+                    })?;
 
                     let collateral_entry = self.lookup_fluxnode_collateral(
                         collateral,
@@ -2533,7 +2532,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         collateral_entry.value,
                         &params.fluxnode,
                     )
-                    .ok_or_else(|| {
+                    .ok_or({
                         ChainStateError::Validation(ValidationError::Fluxnode(
                             "fluxnode collateral amount invalid",
                         ))
@@ -2570,7 +2569,7 @@ impl<S: KeyValueStore> ChainState<S> {
                                 !pubkey.is_empty() && pubkey.as_ref() == recovered.as_slice()
                             })
                         } else {
-                            let pubkeys = filter_valid_cpubkeys(raw_pubkeys).ok_or_else(|| {
+                            let pubkeys = filter_valid_cpubkeys(raw_pubkeys).ok_or({
                                 ChainStateError::Validation(ValidationError::Fluxnode(
                                     "fluxnode redeem script has no valid pubkeys",
                                 ))
@@ -2617,7 +2616,7 @@ impl<S: KeyValueStore> ChainState<S> {
                                 }
                             }
                         } else {
-                            let pubkeys = filter_valid_cpubkeys(raw_pubkeys).ok_or_else(|| {
+                            let pubkeys = filter_valid_cpubkeys(raw_pubkeys).ok_or({
                                 ChainStateError::Validation(ValidationError::Fluxnode(
                                     "fluxnode redeem script has no valid pubkeys",
                                 ))
@@ -2697,13 +2696,13 @@ impl<S: KeyValueStore> ChainState<S> {
                 )?;
                 ensure_fluxnode_collateral_mature(collateral_entry.height, height)?;
                 fluxnode_tier_from_collateral(height, collateral_entry.value, &params.fluxnode)
-                    .ok_or_else(|| {
+                    .ok_or({
                         ChainStateError::Validation(ValidationError::Fluxnode(
                             "fluxnode collateral amount invalid",
                         ))
                     })?;
 
-                let record = self.fluxnode_record(&confirm.collateral)?.ok_or_else(|| {
+                let record = self.fluxnode_record(&confirm.collateral)?.ok_or({
                     ChainStateError::Validation(ValidationError::Fluxnode(
                         "fluxnode confirm missing start record",
                     ))
@@ -2769,12 +2768,11 @@ impl<S: KeyValueStore> ChainState<S> {
                     if let Some(pubkey) = operator_pubkeys.get(&confirm.collateral) {
                         Arc::from(pubkey.as_slice())
                     } else {
-                        self.fluxnode_key_bytes(record.operator_pubkey)?
-                            .ok_or_else(|| {
-                                ChainStateError::Validation(ValidationError::Fluxnode(
-                                    "fluxnode operator pubkey missing",
-                                ))
-                            })?
+                        self.fluxnode_key_bytes(record.operator_pubkey)?.ok_or({
+                            ChainStateError::Validation(ValidationError::Fluxnode(
+                                "fluxnode operator pubkey missing",
+                            ))
+                        })?
                     };
 
                 if let Some(PreverifiedFluxnodeEntry::Confirm {
@@ -2803,17 +2801,16 @@ impl<S: KeyValueStore> ChainState<S> {
                         params.fluxnode.benchmarking_public_keys,
                         confirm.benchmark_sig_time,
                     )
-                    .ok_or_else(|| {
+                    .ok_or({
                         ChainStateError::Validation(ValidationError::Fluxnode(
                             "fluxnode benchmark key missing",
                         ))
                     })?;
-                    let benchmark_pubkey =
-                        hex_to_bytes_cached(benchmark_key.key).ok_or_else(|| {
-                            ChainStateError::Validation(ValidationError::Fluxnode(
-                                "invalid benchmark pubkey",
-                            ))
-                        })?;
+                    let benchmark_pubkey = hex_to_bytes_cached(benchmark_key.key).ok_or({
+                        ChainStateError::Validation(ValidationError::Fluxnode(
+                            "invalid benchmark pubkey",
+                        ))
+                    })?;
 
                     let benchmark_msg = fluxnode_benchmark_message(confirm);
 
@@ -2870,7 +2867,7 @@ impl<S: KeyValueStore> ChainState<S> {
         if let Some(entry) = created_utxos.get(&key) {
             return Ok(entry.entry.clone());
         }
-        self.utxo_entry_cached(key)?.ok_or_else(|| {
+        self.utxo_entry_cached(key)?.ok_or({
             ChainStateError::Validation(ValidationError::Fluxnode("fluxnode collateral not found"))
         })
     }
@@ -3951,9 +3948,9 @@ impl<S: KeyValueStore> ChainState<S> {
 
             if let Some(collateral) = fluxnode_collateral(tx) {
                 let key = outpoint_key_bytes(collateral);
-                if !fluxnode_before.contains_key(&key) {
+                if let std::collections::hash_map::Entry::Vacant(e) = fluxnode_before.entry(key) {
                     let prev = self.fluxnode_record(collateral)?;
-                    fluxnode_before.insert(key, (collateral.clone(), prev));
+                    e.insert((collateral.clone(), prev));
                 }
                 if fluxnode_updates_delegates(tx) && !delegate_before.contains_key(&key) {
                     let prev = self.store.get(Column::FluxnodeDelegates, key.as_bytes())?;
@@ -4377,9 +4374,9 @@ impl<S: KeyValueStore> ChainState<S> {
                 if record.status != FluxnodeStatus::Confirmed {
                     continue;
                 }
-                if !fluxnode_before.contains_key(&key) {
+                if let std::collections::hash_map::Entry::Vacant(e) = fluxnode_before.entry(key) {
                     let prev = self.fluxnode_record(collateral)?;
-                    fluxnode_before.insert(key, (collateral.clone(), prev));
+                    e.insert((collateral.clone(), prev));
                 }
                 record.last_paid_height = height as u32;
                 batch.put(Column::Fluxnode, key.as_bytes(), record.encode());
@@ -4518,7 +4515,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     None
                 };
                 let block_bytes = block_bytes
-                    .or_else(|| encoded_block_bytes.as_deref())
+                    .or(encoded_block_bytes.as_deref())
                     .ok_or(ChainStateError::CorruptIndex("block bytes missing"))?;
                 let flatfile_start = Instant::now();
                 let location = self.blocks.append(block_bytes)?;
@@ -5728,12 +5725,12 @@ impl<S: KeyValueStore> ChainState<S> {
                 for joinsplit in &tx.join_splits {
                     for commitment in &joinsplit.commitments {
                         let node = SproutNode::from_hash(commitment);
-                        tree.append(node.clone()).map_err(|_| {
+                        tree.append(node).map_err(|_| {
                             ChainStateError::InvalidHeader("sprout commitment tree is full")
                         })?;
 
                         for witness in witnesses.iter_mut().filter_map(|w| w.as_mut()) {
-                            witness.append(node.clone()).map_err(|_| {
+                            witness.append(node).map_err(|_| {
                                 ChainStateError::InvalidHeader("sprout witness append failed")
                             })?;
                         }
@@ -7285,13 +7282,12 @@ fn validate_fluxnode_collateral_script(
             return Ok(());
         }
 
-        let key =
-            select_timed_pubkey(params.fluxnode.p2sh_public_keys, sig_time).ok_or_else(|| {
-                ChainStateError::Validation(ValidationError::Fluxnode(
-                    "fluxnode p2sh signing key missing",
-                ))
-            })?;
-        let expected = hex_to_bytes_cached(key.key).ok_or_else(|| {
+        let key = select_timed_pubkey(params.fluxnode.p2sh_public_keys, sig_time).ok_or({
+            ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode p2sh signing key missing",
+            ))
+        })?;
+        let expected = hex_to_bytes_cached(key.key).ok_or({
             ChainStateError::Validation(ValidationError::Fluxnode(
                 "invalid fluxnode p2sh signing pubkey",
             ))
@@ -9954,7 +9950,7 @@ mod tests {
         let mut batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[genesis_header.clone()],
+                std::slice::from_ref(&genesis_header),
                 &params.consensus,
                 &mut batch,
                 false,
@@ -9982,7 +9978,7 @@ mod tests {
         let mut batch1 = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header1.clone()],
+                std::slice::from_ref(&header1),
                 &params.consensus,
                 &mut batch1,
                 false,

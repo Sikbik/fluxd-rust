@@ -64,7 +64,10 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
     if let Some(stripped) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         text = stripped;
     }
-    assert!(text.len() % 2 == 0, "hex string has odd length: {text}");
+    assert!(
+        text.len().is_multiple_of(2),
+        "hex string has odd length: {text}"
+    );
     let mut bytes = Vec::with_capacity(text.len() / 2);
     for i in (0..text.len()).step_by(2) {
         let byte = u8::from_str_radix(&text[i..i + 2], 16).expect("valid hex");

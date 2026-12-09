@@ -199,13 +199,10 @@ fn reorg_reverts_utxo_spent_and_address_indexes() {
         .expect("connect block 101");
     chainstate.commit_batch(batch).expect("commit 101");
 
-    assert_eq!(
-        chainstate
-            .utxo_entry(&fund_outpoint)
-            .expect("utxo")
-            .is_some(),
-        true
-    );
+    assert!(chainstate
+        .utxo_entry(&fund_outpoint)
+        .expect("utxo")
+        .is_some());
     assert_eq!(
         chainstate
             .address_outpoints(&script_a)
@@ -258,13 +255,10 @@ fn reorg_reverts_utxo_spent_and_address_indexes() {
         .expect("connect 103a");
     chainstate.commit_batch(batch).expect("commit 103a");
 
-    assert_eq!(
-        chainstate
-            .utxo_entry(&fund_outpoint)
-            .expect("utxo")
-            .is_some(),
-        false
-    );
+    assert!(!chainstate
+        .utxo_entry(&fund_outpoint)
+        .expect("utxo")
+        .is_some());
     assert_eq!(
         chainstate
             .address_outpoints(&script_a)
@@ -317,13 +311,10 @@ fn reorg_reverts_utxo_spent_and_address_indexes() {
         .commit_batch(batch)
         .expect("commit disconnect 102a");
 
-    assert_eq!(
-        chainstate
-            .utxo_entry(&fund_outpoint)
-            .expect("utxo")
-            .is_some(),
-        true
-    );
+    assert!(chainstate
+        .utxo_entry(&fund_outpoint)
+        .expect("utxo")
+        .is_some());
     assert_eq!(
         chainstate.spent_info(&fund_outpoint).expect("spent index"),
         None
@@ -386,13 +377,10 @@ fn reorg_reverts_utxo_spent_and_address_indexes() {
         .expect("connect 103b");
     chainstate.commit_batch(batch).expect("commit 103b");
 
-    assert_eq!(
-        chainstate
-            .utxo_entry(&fund_outpoint)
-            .expect("utxo")
-            .is_some(),
-        false
-    );
+    assert!(!chainstate
+        .utxo_entry(&fund_outpoint)
+        .expect("utxo")
+        .is_some());
     assert_eq!(
         chainstate
             .address_outpoints(&script_c)

@@ -287,7 +287,7 @@ impl TxConfirmStats {
                 best_far_bucket = bucket_usize;
 
                 let next = bucket.saturating_add(step);
-                if let Some(next_bucket) = usize::try_from(next).ok() {
+                if let Ok(next_bucket) = usize::try_from(next) {
                     cur_near_bucket = next_bucket;
                 }
             }

@@ -1159,13 +1159,13 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
             tx_min_fee = 0;
         }
 
-        if tx.join_splits.is_empty() || fee < ASYNC_RPC_OPERATION_DEFAULT_MINERS_FEE {
-            if fee < tx_min_fee {
-                return Err(MempoolError::new(
-                    MempoolErrorKind::InsufficientFee,
-                    "insufficient fee",
-                ));
-            }
+        if (tx.join_splits.is_empty() || fee < ASYNC_RPC_OPERATION_DEFAULT_MINERS_FEE)
+            && fee < tx_min_fee
+        {
+            return Err(MempoolError::new(
+                MempoolErrorKind::InsufficientFee,
+                "insufficient fee",
+            ));
         }
 
         if fee < min_relay_fee {
@@ -1214,22 +1214,12 @@ const DEFAULT_MAX_ORPHANS: usize = 100;
 const DEFAULT_MAX_ORPHAN_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_ORPHAN_TTL_SECS: u64 = 20 * 60;
 
+#[derive(Default)]
 pub struct OrphanProcessOutcome {
     pub accepted: Vec<OrphanAcceptedTx>,
     pub evicted: u64,
     pub evicted_bytes: u64,
     pub evicted_txids: Vec<Hash256>,
-}
-
-impl Default for OrphanProcessOutcome {
-    fn default() -> Self {
-        Self {
-            accepted: Vec::new(),
-            evicted: 0,
-            evicted_bytes: 0,
-            evicted_txids: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1994,7 +1984,7 @@ mod tests {
 
         let child = mempool.entries.get(&child_txid).expect("child remains");
         assert!(child.parents.is_empty());
-        assert!(mempool.children.get(&parent_txid).is_none());
+        assert!(!mempool.children.contains_key(&parent_txid));
     }
 
     #[test]

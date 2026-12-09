@@ -820,14 +820,9 @@ async fn handle_getdata<S: KeyValueStore>(
     payload: &[u8],
 ) -> Result<(), String> {
     let invs = parse_inv(payload)?;
-    let mut processed = 0usize;
     let mut missing_blocks: Vec<Hash256> = Vec::new();
     let mut missing_txs: Vec<Hash256> = Vec::new();
-    for inv in invs {
-        if processed >= MAX_INBOUND_GETDATA {
-            break;
-        }
-        processed += 1;
+    for inv in invs.into_iter().take(MAX_INBOUND_GETDATA) {
         match inv.inv_type {
             MSG_BLOCK | MSG_CMPCT_BLOCK => {
                 let location = match chainstate

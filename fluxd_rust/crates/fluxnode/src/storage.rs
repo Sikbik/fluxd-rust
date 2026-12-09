@@ -178,7 +178,7 @@ mod tests {
                     0
                 },
                 last_paid_height: 180,
-                collateral_value: 12_500_0000_0000,
+                collateral_value: 1_250_000_000_000,
                 operator_pubkey: KeyId([0x11; 32]),
                 collateral_pubkey: Some(KeyId([0x22; 32])),
                 p2sh_script: None,

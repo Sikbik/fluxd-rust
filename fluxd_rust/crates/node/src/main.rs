@@ -802,7 +802,7 @@ impl AddrBook {
         let to_bucket_lists = |mut buckets: HashMap<u64, Vec<(SocketAddr, i64)>>| {
             let mut out = Vec::with_capacity(buckets.len());
             for entries in buckets.values_mut() {
-                entries.sort_by(|a, b| a.1.cmp(&b.1));
+                entries.sort_by_key(|a| a.1);
                 if entries.len() > BUCKET_KEEP {
                     let drop = entries.len() - BUCKET_KEEP;
                     entries.drain(0..drop);
@@ -1098,7 +1098,7 @@ fn prune_addr_book(book: &mut HashMap<SocketAddr, AddrBookEntry>, now: u64) {
         .iter()
         .map(|(addr, entry)| (*addr, addr_score(entry, now, i32::MIN)))
         .collect();
-    scored.sort_by(|a, b| a.1.cmp(&b.1));
+    scored.sort_by_key(|a| a.1);
     let excess = book.len().saturating_sub(ADDR_BOOK_MAX);
     for (addr, _) in scored.into_iter().take(excess) {
         book.remove(&addr);
@@ -1568,6 +1568,7 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, String> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .map_err(|err| format!("failed to open lock file {}: {err}", lock_path.display()))?;
 
@@ -1612,19 +1613,17 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
     match cli {
         CliAction::PrintHelp => {
             println!("{}", cli::short_usage());
-            return Ok(());
+            Ok(())
         }
         CliAction::PrintAdvancedHelp => {
             println!("{}", usage());
-            return Ok(());
+            Ok(())
         }
         CliAction::PrintVersion => {
             println!("fluxd-rust {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+            Ok(())
         }
-        CliAction::Simple(cmd) => {
-            return cli::run_simple_command(cmd);
-        }
+        CliAction::Simple(cmd) => cli::run_simple_command(cmd),
         CliAction::SnapshotInspect(path) => {
             let file = fs::File::open(&path)
                 .map_err(|err| format!("failed to open snapshot {}: {err}", path.display()))?;
@@ -1643,15 +1642,15 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
                 }))
                 .map_err(|err| err.to_string())?
             );
-            return Ok(());
+            Ok(())
         }
         CliAction::TuiAttach { endpoint } => {
             tui::run_remote_tui(endpoint)?;
-            return Ok(());
+            Ok(())
         }
         CliAction::Run(config) => {
             let start_time = Instant::now();
-            return run_with_config(start_time, config).await;
+            run_with_config(start_time, config).await
         }
     }
 }
@@ -2570,7 +2569,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                             Vec::new()
                         }
                     };
-                    snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+                    snapshot.sort_by_key(|a| a.0);
                     match save_mempool_file(&mempool_path, &snapshot) {
                         Ok(bytes) => mempool_metrics.note_persisted(bytes as u64),
                         Err(err) => {
@@ -4360,7 +4359,7 @@ fn persist_mempool_loop(
             (revision, snapshot)
         };
 
-        snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+        snapshot.sort_by_key(|a| a.0);
         let persisted = match save_mempool_file(&path, &snapshot) {
             Ok(bytes) => bytes as u64,
             Err(err) => {
@@ -5238,7 +5237,7 @@ fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
                 .map_err(|err| err.to_string())?;
 
             connected_blocks = connected_blocks.saturating_add(1);
-            if connected_blocks > 0 && connected_blocks % 100_000 == 0 {
+            if connected_blocks > 0 && connected_blocks.is_multiple_of(100_000) {
                 let tip = chainstate
                     .best_block()
                     .map_err(|err| err.to_string())?
@@ -5535,8 +5534,8 @@ impl TxOutCache {
         if self.capacity == 0 {
             return;
         }
-        if self.entries.contains_key(&txid) {
-            self.entries.insert(txid, outputs);
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(txid) {
+            e.insert(outputs);
             return;
         }
         self.entries.insert(txid, outputs);
@@ -6396,11 +6395,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                         }
                         continue;
                     }
-                    if !behind && peer_supports_cmpheaders && headers.len() < 16 {
-                        at_tip_push_mode = true;
-                    } else {
-                        at_tip_push_mode = false;
-                    }
+                    at_tip_push_mode = !behind && peer_supports_cmpheaders && headers.len() < 16;
                     peer_book.record_success(peer_addr);
                     if !headers.is_contiguous() {
                         log_warn!("non-continuous headers sequence from peer");
@@ -7211,8 +7206,8 @@ fn drain_ready_header_batches<S: KeyValueStore>(
 ) -> Result<(), String> {
     loop {
         let ready: Vec<Hash256> = pending
-            .iter()
-            .filter_map(|(prev, _)| {
+            .keys()
+            .filter_map(|prev| {
                 let exists = if *prev == params.consensus.hash_genesis_block {
                     true
                 } else {
@@ -12453,9 +12448,7 @@ pub(crate) fn load_flux_conf(path: &Path) -> Result<Option<HashMap<String, Vec<S
             continue;
         }
         let key = key.to_ascii_lowercase();
-        out.entry(key)
-            .or_insert_with(Vec::new)
-            .push(value.to_string());
+        out.entry(key).or_default().push(value.to_string());
     }
     Ok(Some(out))
 }
@@ -12868,7 +12861,7 @@ mod tests {
                 let last = *layer.last().expect("non-empty");
                 layer.push(last);
             }
-            let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
             for pair in layer.chunks(2) {
                 next.push(merkle_hash_pair(&pair[0], &pair[1]));
             }
@@ -12995,7 +12988,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -13470,10 +13463,12 @@ mod tests {
         let store = Arc::new(Store::memory());
         let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
         let params = chain_params(Network::Regtest);
-        let mut flags = ValidationFlags::default();
-        flags.check_pow = false;
-        flags.check_pon = false;
-        flags.check_shielded = false;
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_shielded: false,
+            ..Default::default()
+        };
         let genesis = build_genesis_block(&params).expect("genesis block");
         let genesis_bytes = genesis.consensus_encode().expect("encode genesis");
         let init_batch = chainstate

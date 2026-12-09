@@ -794,12 +794,12 @@ fn hex_decode(hex_str: &str) -> Result<Vec<u8>, String> {
         .strip_prefix("0x")
         .or_else(|| hex_str.trim().strip_prefix("0X"))
         .unwrap_or_else(|| hex_str.trim());
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("odd hex length".to_string());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     let bytes = s.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char)
             .to_digit(16)
             .ok_or_else(|| "invalid hex digit".to_string())?;

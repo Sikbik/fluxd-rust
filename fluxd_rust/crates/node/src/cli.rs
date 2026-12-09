@@ -499,10 +499,7 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
 
 fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
         let len_str = String::from_utf8_lossy(&input[..pos]);
         let size_hex = len_str.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
@@ -1046,7 +1043,7 @@ fn format_commas(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (idx, ch) in s.chars().enumerate() {
-        if idx > 0 && (s.len() - idx) % 3 == 0 {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -1442,14 +1439,14 @@ fn run_doctor(
             .write(true)
             .open(&lock_path)
             .ok()
-            .and_then(|f| {
+            .map(|f| {
                 use fs2::FileExt;
                 match f.try_lock_exclusive() {
                     Ok(()) => {
                         let _ = f.unlock();
-                        Some(false)
+                        false
                     }
-                    Err(_) => Some(true),
+                    Err(_) => true,
                 }
             })
             .unwrap_or(false);

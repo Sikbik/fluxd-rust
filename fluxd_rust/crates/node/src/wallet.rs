@@ -1420,10 +1420,10 @@ impl Wallet {
                         .ok_or(WalletError::InvalidData("invalid sapling note commitment"))?;
                     let node = SaplingNode::from_cmu(&cmu);
                     self.sapling_tree
-                        .append(node.clone())
+                        .append(node)
                         .map_err(|_| WalletError::InvalidData("sapling tree append failed"))?;
                     for witness in self.sapling_witnesses.values_mut() {
-                        witness.append(node.clone()).map_err(|_| {
+                        witness.append(node).map_err(|_| {
                             WalletError::InvalidData("sapling witness append failed")
                         })?;
                     }
@@ -1441,9 +1441,7 @@ impl Wallet {
                                 self.sapling_witnesses.insert(note_key, witness);
                             }
                             std::collections::btree_map::Entry::Occupied(_) => {
-                                if !self.sapling_witnesses.contains_key(&note_key) {
-                                    self.sapling_witnesses.insert(note_key, witness);
-                                }
+                                self.sapling_witnesses.entry(note_key).or_insert(witness);
                             }
                         }
                     }

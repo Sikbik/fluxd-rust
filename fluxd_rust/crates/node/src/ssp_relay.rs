@@ -570,10 +570,12 @@ pub fn poll_and_apply_ssp_sync(
     out.paired_btc_now = !had_btc && vault.is_paired_identity();
     out.paired_flux_now = !had_flux && vault.is_paired_flux();
 
-    if auto_request_flux && out.paired_btc_now && !vault.is_paired_flux() {
-        if client.request_flux_chain_sync(vault, network).is_ok() {
-            out.requested_flux_one_tap = true;
-        }
+    if auto_request_flux
+        && out.paired_btc_now
+        && !vault.is_paired_flux()
+        && client.request_flux_chain_sync(vault, network).is_ok()
+    {
+        out.requested_flux_one_tap = true;
     }
 
     Ok(out)

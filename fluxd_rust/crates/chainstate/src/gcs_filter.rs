@@ -47,7 +47,7 @@ pub fn siphash_2_4(k0: u64, k1: u64, data: &[u8]) -> u64 {
     }
 
     let full_blocks = data.len() / 8;
-    for chunk in data[..full_blocks * 8].chunks_exact(8) {
+    for chunk in data[..full_blocks * 8].as_chunks::<8>().0 {
         let m = u64::from_le_bytes([
             chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
         ]);

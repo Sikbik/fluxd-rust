@@ -674,13 +674,15 @@ mod tests {
         let bytes0 = genesis.consensus_encode().expect("enc0");
         params.consensus.hash_genesis_block = hash0;
 
-        let mut flags = ValidationFlags::default();
-        flags.check_pow = false;
+        let flags = ValidationFlags {
+            check_pow: false,
+            ..Default::default()
+        };
 
         let mut b0 = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[genesis.header.clone()],
+                std::slice::from_ref(&genesis.header),
                 &params.consensus,
                 &mut b0,
                 false,
@@ -728,7 +730,7 @@ mod tests {
         let mut b1 = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[block1.header.clone()],
+                std::slice::from_ref(&block1.header),
                 &params.consensus,
                 &mut b1,
                 false,
@@ -853,11 +855,13 @@ mod tests {
             transactions: vec![cb2],
         };
         let bytes2 = block2.consensus_encode().expect("enc2");
-        let mut flags = ValidationFlags::default();
-        flags.check_pow = false;
+        let flags = ValidationFlags {
+            check_pow: false,
+            ..Default::default()
+        };
         let mut b2 = WriteBatch::new();
         dst.insert_headers_batch_with_pow(
-            &[block2.header.clone()],
+            std::slice::from_ref(&block2.header),
             &params.consensus,
             &mut b2,
             false,

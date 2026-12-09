@@ -116,7 +116,7 @@ impl<S: KeyValueStore> AddressDeltaIndex<S> {
         Ok(out)
     }
 
-    pub fn for_each<'a>(
+    pub fn for_each(
         &self,
         script_pubkey: &[u8],
         visitor: &mut dyn FnMut(AddressDeltaEntry) -> Result<(), StoreError>,

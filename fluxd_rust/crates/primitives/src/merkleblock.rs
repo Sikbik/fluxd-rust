@@ -109,7 +109,7 @@ impl PartialMerkleTree {
             return None;
         }
 
-        if (bits_used + 7) / 8 != (self.bits.len() + 7) / 8 {
+        if bits_used.div_ceil(8) != self.bits.len().div_ceil(8) {
             return None;
         }
 
@@ -236,7 +236,7 @@ impl Encodable for PartialMerkleTree {
             encoder.write_hash_le(hash);
         }
 
-        let mut flag_bytes = vec![0u8; (self.bits.len() + 7) / 8];
+        let mut flag_bytes = vec![0u8; self.bits.len().div_ceil(8)];
         for (idx, bit) in self.bits.iter().copied().enumerate() {
             if bit {
                 flag_bytes[idx / 8] |= 1u8 << (idx % 8);
@@ -330,7 +330,7 @@ mod tests {
                 let last = *layer.last().expect("non-empty");
                 layer.push(last);
             }
-            let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
             for pair in layer.chunks(2) {
                 let left = pair[0];
                 let right = pair[1];

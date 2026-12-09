@@ -100,21 +100,21 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                 if checklevel >= 3 {
                     for (index, txid) in txids.iter().enumerate() {
                         let tx_location = chainstate
-                            .tx_location(&txid)
+                            .tx_location(txid)
                             .map_err(|err| err.to_string())?
                             .ok_or_else(|| {
-                                format!("missing txindex entry {}", hash256_to_hex(&txid))
+                                format!("missing txindex entry {}", hash256_to_hex(txid))
                             })?;
                         if tx_location.block != block_location {
                             return Err(format!(
                                 "txindex block location mismatch {}",
-                                hash256_to_hex(&txid)
+                                hash256_to_hex(txid)
                             ));
                         }
                         if tx_location.index != index as u32 {
                             return Err(format!(
                                 "txindex position mismatch {}",
-                                hash256_to_hex(&txid)
+                                hash256_to_hex(txid)
                             ));
                         }
                     }
@@ -184,7 +184,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                                         details.satoshis
                                     ));
                                 }
-                                if !matches!(details.address_type, 0 | 1 | 2) {
+                                if !matches!(details.address_type, 0..=2) {
                                     return Err(format!(
                                         "spent index invalid address type for {}:{} at height {}: {}",
                                         hash256_to_hex(&input.prevout.hash),
@@ -381,7 +381,7 @@ pub(crate) fn compute_merkle_root(txids: &[Hash256]) -> Hash256 {
             let last = *layer.last().expect("non-empty");
             layer.push(last);
         }
-        let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
         for pair in layer.chunks(2) {
             next.push(merkle_hash_pair(&pair[0], &pair[1]));
         }
@@ -583,7 +583,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
@@ -739,7 +739,7 @@ mod tests {
         let mut header_batch = WriteBatch::new();
         chainstate
             .insert_headers_batch_with_pow(
-                &[header.clone()],
+                std::slice::from_ref(&header),
                 &params.consensus,
                 &mut header_batch,
                 false,
