@@ -12,7 +12,9 @@ use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
 use crate::mempool;
-use crate::p2p::{parse_feefilter, parse_inv, parse_reject, InventoryVector, Peer, MSG_TX};
+use crate::p2p::{
+    parse_feefilter, parse_inv, parse_pong_nonce, parse_reject, InventoryVector, Peer, MSG_TX,
+};
 use crate::stats::MempoolMetrics;
 
 const TX_GETDATA_BATCH: usize = 128;
@@ -21,6 +23,10 @@ const TX_REQUESTED_CAP: usize = 4_096;
 const MAX_TX_GETDATA_SERVE: usize = 256;
 const TX_RECONNECT_DELAY_SECS: u64 = 3;
 const TX_REJECT_LOG_INTERVAL_SECS: u64 = 60;
+const PEER_PING_INTERVAL: Duration = Duration::from_secs(120);
+const PEER_PING_TIMEOUT: Duration = Duration::from_secs(30);
+const PEER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(360);
+const PEER_LIVENESS_TICK: Duration = Duration::from_secs(15);
 
 pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
     chainstate: Arc<ChainState<S>>,
@@ -127,6 +133,11 @@ async fn tx_relay_peer<S: KeyValueStore>(
     let mut requested: HashSet<Hash256> = HashSet::new();
     let mut reject_stats = TxRejectStats::new();
     let mut peer_fee_filter_per_kb: i64 = 0;
+    let mut last_recv = Instant::now();
+    let mut pending_ping: Option<(u64, Instant)> = None;
+    let mut liveness_tick = tokio::time::interval(PEER_LIVENESS_TICK);
+    liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    liveness_tick.tick().await;
 
     let _ = peer
         .send_feefilter(mempool_policy.min_relay_fee_per_kb)
@@ -143,6 +154,15 @@ async fn tx_relay_peer<S: KeyValueStore>(
         tokio::select! {
             msg = peer.read_message() => {
                 let (command, payload) = msg?;
+                last_recv = Instant::now();
+                if command == "pong" {
+                    if let (Some((expected, _)), Some(got)) = (pending_ping, parse_pong_nonce(&payload)) {
+                        if got == expected {
+                            pending_ping = None;
+                        }
+                    }
+                    continue;
+                }
                 handle_peer_message(
                     &mut peer,
                     &command,
@@ -161,6 +181,25 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     &mut peer_fee_filter_per_kb,
                 )
                 .await?;
+            }
+            _ = liveness_tick.tick() => {
+                match check_peer_liveness(
+                    last_recv.elapsed(),
+                    pending_ping.map(|(_, sent)| sent.elapsed()),
+                    PEER_PING_INTERVAL,
+                    PEER_PING_TIMEOUT,
+                    PEER_INACTIVITY_TIMEOUT,
+                ) {
+                    PeerLivenessAction::Ok => {}
+                    PeerLivenessAction::SendPing => {
+                        let nonce: u64 = rand::random();
+                        peer.send_ping(nonce).await?;
+                        pending_ping = Some((nonce, Instant::now()));
+                    }
+                    PeerLivenessAction::Disconnect(reason) => {
+                        return Err(reason.to_string());
+                    }
+                }
             }
             announced = announce_rx.recv() => {
                 match announced {
@@ -666,5 +705,100 @@ impl TxRejectStats {
         self.insert_already_in_mempool = 0;
         self.insert_conflicting_input = 0;
         self.insert_other = 0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerLivenessAction {
+    Ok,
+    SendPing,
+    Disconnect(&'static str),
+}
+
+fn check_peer_liveness(
+    since_last_recv: Duration,
+    pending_ping_elapsed: Option<Duration>,
+    ping_interval: Duration,
+    ping_timeout: Duration,
+    inactivity_timeout: Duration,
+) -> PeerLivenessAction {
+    if since_last_recv >= inactivity_timeout {
+        return PeerLivenessAction::Disconnect("peer inactivity timeout");
+    }
+    if let Some(ping_age) = pending_ping_elapsed {
+        if ping_age >= ping_timeout {
+            return PeerLivenessAction::Disconnect("peer ping timeout (zombie connection)");
+        }
+        return PeerLivenessAction::Ok;
+    }
+    if since_last_recv >= ping_interval {
+        return PeerLivenessAction::SendPing;
+    }
+    PeerLivenessAction::Ok
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    #[test]
+    fn peer_liveness_constants_match_pr274() {
+        assert_eq!(PEER_PING_INTERVAL, Duration::from_secs(120));
+        assert_eq!(PEER_PING_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(PEER_INACTIVITY_TIMEOUT, Duration::from_secs(360));
+    }
+
+    #[test]
+    fn peer_liveness_probes_then_disconnects_zombie() {
+        assert_eq!(
+            check_peer_liveness(
+                Duration::from_secs(60),
+                None,
+                PEER_PING_INTERVAL,
+                PEER_PING_TIMEOUT,
+                PEER_INACTIVITY_TIMEOUT,
+            ),
+            PeerLivenessAction::Ok
+        );
+        assert_eq!(
+            check_peer_liveness(
+                Duration::from_secs(120),
+                None,
+                PEER_PING_INTERVAL,
+                PEER_PING_TIMEOUT,
+                PEER_INACTIVITY_TIMEOUT,
+            ),
+            PeerLivenessAction::SendPing
+        );
+        assert_eq!(
+            check_peer_liveness(
+                Duration::from_secs(135),
+                Some(Duration::from_secs(15)),
+                PEER_PING_INTERVAL,
+                PEER_PING_TIMEOUT,
+                PEER_INACTIVITY_TIMEOUT,
+            ),
+            PeerLivenessAction::Ok
+        );
+        assert!(matches!(
+            check_peer_liveness(
+                Duration::from_secs(155),
+                Some(Duration::from_secs(30)),
+                PEER_PING_INTERVAL,
+                PEER_PING_TIMEOUT,
+                PEER_INACTIVITY_TIMEOUT,
+            ),
+            PeerLivenessAction::Disconnect(_)
+        ));
+        assert!(matches!(
+            check_peer_liveness(
+                Duration::from_secs(360),
+                None,
+                PEER_PING_INTERVAL,
+                PEER_PING_TIMEOUT,
+                PEER_INACTIVITY_TIMEOUT,
+            ),
+            PeerLivenessAction::Disconnect(_)
+        ));
     }
 }

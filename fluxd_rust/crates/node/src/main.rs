@@ -161,6 +161,8 @@ const ADDR_DISCOVERY_PEERS: usize = 4;
 const ADDR_DISCOVERY_INTERVAL_SECS: u64 = 120;
 const ADDR_DISCOVERY_TIMEOUT_SECS: u64 = 6;
 const PEERS_FILE_NAME: &str = "peers.dat";
+const ANCHORS_FILE_NAME: &str = "anchors.dat";
+const MAX_ANCHOR_PEERS: usize = 2;
 const BANLIST_FILE_NAME: &str = "banlist.dat";
 const MEMPOOL_FILE_NAME: &str = "mempool.dat";
 const FEE_ESTIMATES_FILE_NAME: &str = "fee_estimates.dat";
@@ -417,6 +419,8 @@ struct AddrBookEntry {
     last_attempt: u64,
     successes: u32,
     failures: u32,
+    #[serde(default)]
+    last_failure_epoch: u64,
     last_height: i32,
     last_version: i32,
 }
@@ -425,6 +429,7 @@ struct AddrBookEntry {
 struct AddrBook {
     entries: Mutex<HashMap<SocketAddr, AddrBookEntry>>,
     revision: AtomicU64,
+    success_epoch: AtomicU64,
 }
 
 impl AddrBook {
@@ -441,28 +446,67 @@ impl AddrBook {
     }
 
     fn record_success(&self, addr: SocketAddr, peer: &Peer) {
+        self.record_success_raw(addr, peer.remote_height(), peer.remote_version());
+    }
+
+    fn record_success_raw(&self, addr: SocketAddr, remote_height: i32, remote_version: i32) {
         let now = unix_now_secs();
+        let epoch = self.success_epoch.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         if let Ok(mut book) = self.entries.lock() {
             let entry = book.entry(addr).or_default();
             entry.last_seen = now;
             entry.last_success = now;
             entry.successes = entry.successes.saturating_add(1);
-            entry.failures = entry.failures.saturating_sub(1);
-            entry.last_height = peer.remote_height();
-            entry.last_version = peer.remote_version();
+            entry.failures = 0;
+            entry.last_failure_epoch = epoch;
+            entry.last_height = remote_height;
+            entry.last_version = remote_version;
             self.revision.fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
 
     fn record_failure(&self, addr: SocketAddr) {
         let now = unix_now_secs();
+        let current_epoch = self.success_epoch.load(AtomicOrdering::Relaxed);
         if let Ok(mut book) = self.entries.lock() {
             let entry = book.entry(addr).or_default();
             entry.last_seen = now;
             entry.last_failure = now;
-            entry.failures = entry.failures.saturating_add(1);
+            // Smart failure counting (Bitcoin Core PR #11560 / Flux PR #274):
+            // only increment failures once per success epoch so a local network
+            // blip cannot spiral penalties across all peers in the address book.
+            if entry.failures == 0 || entry.last_failure_epoch < current_epoch {
+                entry.failures = entry.failures.saturating_add(1);
+                entry.last_failure_epoch = current_epoch;
+            }
             self.revision.fetch_add(1, AtomicOrdering::Relaxed);
         }
+    }
+
+    fn insert_anchors(&self, anchors: &[SocketAddr]) -> usize {
+        if anchors.is_empty() {
+            return 0;
+        }
+        let now = unix_now_secs();
+        let mut inserted = 0;
+        if let Ok(mut book) = self.entries.lock() {
+            for &addr in anchors {
+                if addr.port() == 0 {
+                    continue;
+                }
+                let entry = book.entry(addr).or_default();
+                entry.last_seen = now;
+                entry.last_success = now;
+                entry.successes = entry.successes.max(1);
+                entry.failures = 0;
+                entry.last_attempt = 0;
+                inserted += 1;
+            }
+        }
+        if inserted > 0 {
+            self.revision.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        inserted
     }
 
     fn insert_many(&self, addrs: Vec<SocketAddr>) -> usize {
@@ -1302,6 +1346,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let addr_book = Arc::new(AddrBook::default());
     let added_nodes = Arc::new(Mutex::new(HashSet::<String>::new()));
     let peers_path = data_dir.join(PEERS_FILE_NAME);
+    let anchors_path = data_dir.join(ANCHORS_FILE_NAME);
     let banlist_path = data_dir.join(BANLIST_FILE_NAME);
     let mempool_path = data_dir.join(MEMPOOL_FILE_NAME);
 
@@ -1313,6 +1358,18 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             }
         }
         Err(err) => log_warn!("failed to load peers file: {err}"),
+    }
+
+    match load_and_remove_anchors_file(&anchors_path) {
+        Ok(anchors) if !anchors.is_empty() => {
+            let loaded = addr_book.insert_anchors(&anchors);
+            log_info!(
+                "Loaded {loaded} anchor peer(s) from {}",
+                anchors_path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(err) => log_warn!("failed to load anchor peers: {err}"),
     }
 
     if !config.addnode_nodes.is_empty() {
@@ -2203,6 +2260,13 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         shutdown_rx.clone(),
     )
     .await?;
+
+    let anchor_addrs = select_anchor_peers(peer_registry.as_ref());
+    if !anchor_addrs.is_empty() {
+        if let Err(err) = save_anchors_file(&anchors_path, &anchor_addrs) {
+            log_warn!("failed to save anchor peers on shutdown: {err}");
+        }
+    }
 
     if *shutdown_rx.borrow() {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3312,6 +3376,7 @@ fn load_peers_file(path: &Path) -> Result<Vec<(SocketAddr, AddrBookEntry)>, Stri
                             last_attempt: 0,
                             successes: peer.successes,
                             failures: peer.failures,
+                            last_failure_epoch: 0,
                             last_height: peer.last_height,
                             last_version: peer.last_version,
                         },
@@ -3325,6 +3390,56 @@ fn load_peers_file(path: &Path) -> Result<Vec<(SocketAddr, AddrBookEntry)>, Stri
             other, PEERS_FILE_VERSION, PEERS_FILE_VERSION_V1
         )),
     }
+}
+
+fn select_anchor_peers(peer_registry: &PeerRegistry) -> Vec<SocketAddr> {
+    let mut outbound: Vec<_> = peer_registry
+        .snapshot()
+        .into_iter()
+        .filter(|peer| !peer.inbound && peer.addr.port() != 0)
+        .collect();
+    outbound.sort_by_key(|peer| peer.connected_since);
+    let mut out = Vec::new();
+    for peer in outbound {
+        if !out.contains(&peer.addr) {
+            out.push(peer.addr);
+            if out.len() >= MAX_ANCHOR_PEERS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn save_anchors_file(path: &Path, anchors: &[SocketAddr]) -> Result<(), String> {
+    let list: Vec<String> = anchors
+        .iter()
+        .take(MAX_ANCHOR_PEERS)
+        .map(ToString::to_string)
+        .collect();
+    let payload = serde_json::to_vec(&list).map_err(|err| err.to_string())?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, payload).map_err(|err| err.to_string())?;
+    fs::rename(&tmp, path).map_err(|err| err.to_string())
+}
+
+fn load_and_remove_anchors_file(path: &Path) -> Result<Vec<SocketAddr>, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let _ = fs::remove_file(path);
+    let raw: Vec<String> = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+    let mut out = Vec::new();
+    for item in raw.into_iter().take(MAX_ANCHOR_PEERS) {
+        if let Ok(addr) = item.parse::<SocketAddr>() {
+            if addr.port() != 0 && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn save_peers_file(path: &Path, peers: &[(SocketAddr, AddrBookEntry)]) -> Result<(), String> {
@@ -10461,5 +10576,49 @@ mod tests {
         assert!(validate_reindex_allowed(NodeMode::Full, &blocks, &db).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn addr_book_epoch_failure_counting_prevents_outage_penalty_spiral() {
+        let book = AddrBook::default();
+        let peer_a: SocketAddr = "1.2.3.4:16125".parse().unwrap();
+        let peer_b: SocketAddr = "5.6.7.8:16125".parse().unwrap();
+
+        // Repeated failures while no peer succeeds stay capped at 1.
+        book.record_failure(peer_a);
+        book.record_failure(peer_a);
+        book.record_failure(peer_a);
+        assert_eq!(book.entries.lock().unwrap()[&peer_a].failures, 1);
+
+        // Once another peer succeeds, epoch advances and a new failure counts once more.
+        book.record_success_raw(peer_b, 2_000_000, 170020);
+        book.record_failure(peer_a);
+        book.record_failure(peer_a);
+        assert_eq!(book.entries.lock().unwrap()[&peer_a].failures, 2);
+
+        // When peer_a itself succeeds, its failures reset to 0.
+        book.record_success_raw(peer_a, 2_000_000, 170020);
+        assert_eq!(book.entries.lock().unwrap()[&peer_a].failures, 0);
+    }
+
+    #[test]
+    fn anchor_peers_round_trip_and_remove_file_on_load() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "fluxd-anchors-test-{}-{nanos}.dat",
+            std::process::id()
+        ));
+        let a: SocketAddr = "1.2.3.4:16125".parse().unwrap();
+        let b: SocketAddr = "5.6.7.8:16125".parse().unwrap();
+        let c: SocketAddr = "9.10.11.12:16125".parse().unwrap();
+        save_anchors_file(&path, &[a, b, c]).expect("save anchors");
+        assert!(path.exists());
+
+        let loaded = load_and_remove_anchors_file(&path).expect("load anchors");
+        assert_eq!(loaded, vec![a, b]);
+        assert!(!path.exists(), "anchors.dat must be removed after loading");
     }
 }

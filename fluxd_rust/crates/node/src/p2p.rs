@@ -253,7 +253,7 @@ impl NetTotals {
 
     pub fn dec_connections(&self) {
         self.connections
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 Some(value.saturating_sub(1))
             })
             .ok();
@@ -543,6 +543,18 @@ impl Peer {
         let payload = build_feefilter_payload(fee_rate_per_kb);
         self.send_message("feefilter", &payload).await
     }
+
+    pub async fn send_ping(&mut self, nonce: u64) -> Result<(), String> {
+        self.send_message("ping", &nonce.to_le_bytes()).await
+    }
+}
+
+pub fn parse_pong_nonce(payload: &[u8]) -> Option<u64> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let bytes: [u8; 8] = payload[..8].try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
 }
 
 impl Drop for Peer {
