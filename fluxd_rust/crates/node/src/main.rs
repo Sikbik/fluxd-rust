@@ -12064,8 +12064,10 @@ where
     let db_compaction_workers = Some(db_compaction_workers);
 
     if tui {
+        // Keep INFO logs enabled for the in-memory TUI Live Activity feed and Logs tab
+        // (stderr is suppressed automatically while the alternate-screen TUI is active).
         if !log_level_explicit {
-            log_level = logging::Level::Warn;
+            log_level = logging::Level::Info;
         }
         if !status_interval_set {
             status_interval_secs = 0;

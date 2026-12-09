@@ -6612,6 +6612,55 @@ fn resample_window_max(
     out
 }
 
+fn resample_window_smooth(
+    points: &[(f64, f64)],
+    window_start_t: f64,
+    window_secs: f64,
+    width: usize,
+) -> Vec<f64> {
+    if width == 0 || points.is_empty() || !window_secs.is_finite() || window_secs <= 0.0 {
+        return vec![0.0; width];
+    }
+    let raw_max = resample_window_max(points, window_start_t, window_secs, width);
+    // If we have enough distinct points to populate most columns directly, keep exact bucket max.
+    let populated = raw_max.iter().filter(|v| **v > 0.0).count();
+    if populated * 2 >= width {
+        return raw_max;
+    }
+
+    // Smooth linear interpolation across columns between observed samples so the chart
+    // renders as a continuous, lush wave even during the first seconds of startup.
+    let first_t = points.first().map(|(t, _)| *t).unwrap_or(window_start_t);
+    let last_t = points.last().map(|(t, _)| *t).unwrap_or(window_start_t);
+    let mut out = vec![0.0; width];
+    let step = window_secs / width as f64;
+    for (col, slot) in out.iter_mut().enumerate() {
+        let t_col = window_start_t + (col as f64 + 0.5) * step;
+        if t_col < first_t || t_col > last_t + step {
+            continue;
+        }
+        // Preserve any direct spike that landed in this column.
+        let mut val = raw_max[col];
+        let idx = points.partition_point(|(t, _)| *t < t_col);
+        let interp = if idx == 0 {
+            points[0].1.max(0.0)
+        } else if idx >= points.len() {
+            points[points.len() - 1].1.max(0.0)
+        } else {
+            let (t0, v0) = points[idx - 1];
+            let (t1, v1) = points[idx];
+            let dt = (t1 - t0).max(1e-6);
+            let alpha = ((t_col - t0) / dt).clamp(0.0, 1.0);
+            (v0.max(0.0) + (v1.max(0.0) - v0.max(0.0)) * alpha).max(0.0)
+        };
+        if interp > val {
+            val = interp;
+        }
+        *slot = val;
+    }
+    out
+}
+
 fn gradient_bar_color(low: (u8, u8, u8), high: (u8, u8, u8), ratio: f64) -> Color {
     let t = ratio.clamp(0.0, 1.0);
     let r = (low.0 as f64 + (high.0 as f64 - low.0 as f64) * t).round() as u8;
@@ -6658,7 +6707,7 @@ fn draw_monitor(
         ])
         .split(root_chunks[0]);
 
-    let (peer_count, peer_out, peer_in, rx_bytes, tx_bytes) = if state.is_remote {
+    let (peer_count, peer_out, peer_in, rx_bytes, _tx_bytes) = if state.is_remote {
         let out = state.remote_peers.iter().filter(|p| !p.inbound).count();
         let inb = state.remote_peers.iter().filter(|p| p.inbound).count();
         let totals = state.remote_net_totals.as_ref();
@@ -6693,10 +6742,10 @@ fn draw_monitor(
             };
             let tip_main = fmt_int(snap.best_block_height as i64);
             let tip_sub = if snap.header_gap <= 1 && snap.best_header_height > 0 {
-                format!("Synced · Hdr {}", fmt_int(snap.best_header_height as i64))
+                format!("Synced · {}", fmt_int(snap.best_header_height as i64))
             } else {
                 format!(
-                    "Hdr {} · {pct:.1}%",
+                    "H {} · {pct:.0}%",
                     fmt_int(snap.best_header_height as i64)
                 )
             };
@@ -6707,8 +6756,14 @@ fn draw_monitor(
             } else {
                 format!("{bps:.1} b/s")
             };
-            let eta = estimate_sync_eta(snap.header_gap, state.blocks_per_sec);
-            let speed_sub = format!("Hdr {hps:.0}/s · {eta}");
+            let hps_short = if hps >= 1000.0 {
+                format!("{:.1}k", hps / 1000.0)
+            } else {
+                format!("{hps:.0}")
+            };
+            let eta = estimate_sync_eta(snap.header_gap, state.blocks_per_sec)
+                .replace("ETA ", "");
+            let speed_sub = format!("H {hps_short}/s · {eta}");
 
             let rss = snap
                 .process_rss_bytes
@@ -6722,8 +6777,8 @@ fn draw_monitor(
             };
             let buf = snap
                 .db_write_buffer_bytes
-                .map(fmt_bytes_short)
-                .unwrap_or_else(|| "0 B".to_string());
+                .map(|b| format!("{:.0}M", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_else(|| "0M".to_string());
             let mem_sub = format!("Hit {cache_pct} · Buf {buf}");
             (tip_main, tip_sub, speed_main, speed_sub, rss, mem_sub)
         } else {
@@ -6772,11 +6827,7 @@ fn draw_monitor(
         "Network",
         THEME.accent_alt,
         format!("{peer_count} peers"),
-        format!(
-            "{peer_out}o/{peer_in}i · ↓{} ↑{}",
-            fmt_bytes_short(rx_bytes),
-            fmt_bytes_short(tx_bytes)
-        ),
+        format!("{peer_out}o/{peer_in}i · ↓{}", fmt_bytes_short(rx_bytes)),
     );
     render_kpi(
         frame,
@@ -6938,7 +6989,7 @@ fn draw_monitor(
         let window_secs = observed.clamp(12.0, 360.0);
         let window_start_t = now_t - window_secs;
 
-        let visible_values = resample_window_max(&points, window_start_t, window_secs, width);
+        let visible_values = resample_window_smooth(&points, window_start_t, window_secs, width);
 
         let mut sorted = visible_values.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -7190,8 +7241,8 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         (
             "● FULL NODE (STANDBY)",
             THEME.accent,
-            "Consensus validator · RPC compatible",
-            "Add fluxnode=1 to flux.conf to activate",
+            "Consensus validator",
+            "Set fluxnode=1 to activate",
         )
     };
     frame.render_widget(
@@ -7241,8 +7292,8 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         (
             "○ MINTER STANDBY",
             THEME.muted,
-            "30s PON deterministic slot engine".to_string(),
-            "Rank-coordinated CPFP block assembly".to_string(),
+            "30s PON slot engine".to_string(),
+            "CPFP block assembly".to_string(),
         )
     };
     frame.render_widget(
@@ -7282,9 +7333,9 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             .map(|s| fmt_int(s.fluxnode_tx_count as i64))
             .unwrap_or_else(|| "0".to_string());
         (
-            format!("{pon_blocks} PON blocks verified"),
-            format!("{fn_txs} FluxNode txs processed"),
-            "Deterministic tier list & payouts active".to_string(),
+            format!("{pon_blocks} PON blocks"),
+            format!("{fn_txs} FluxNode txs"),
+            "Tiered list & payouts".to_string(),
         )
     };
     frame.render_widget(
@@ -7407,33 +7458,33 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let mut cap_lines = vec![
         Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
-            Span::styled("P2P Protocol 170021   ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled("P2P Protocol 170021  ", Style::default().fg(THEME.text).bg(THEME.panel)),
             Span::styled(
-                "BIP 152 Compact Blocks · sendheaders · BIP 155 addrv2 · multi-peer relay",
+                "BIP 152 Compact Blocks · sendheaders · addrv2 · multi-peer",
                 style_muted(),
             ),
         ]),
         Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
-            Span::styled("Shielded Prover/VK    ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled("Shielded Prover/VK   ", Style::default().fg(THEME.text).bg(THEME.panel)),
             Span::styled(
-                "4.8 KB embedded Groth16 verifying keys (0 MB startup download, instant boot)",
+                "4.8 KB embedded Groth16 VKs (0 MB download, instant boot)",
                 style_muted(),
             ),
         ]),
         Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
-            Span::styled("FluxOS Compatibility  ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled("FluxOS Compatibility ", Style::default().fg(THEME.text).bg(THEME.panel)),
             Span::styled(
-                "v9.1.0 RPC parity · getfluxnodestatus · listfluxnodedelegates · ZMQ · C++ flags",
+                "v9.1.0 RPC · getfluxnodestatus · delegates · ZMQ · C++ flags",
                 style_muted(),
             ),
         ]),
         Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
-            Span::styled("Fast Sync & Storage   ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled("Fast Sync & Storage  ", Style::default().fg(THEME.text).bg(THEME.panel)),
             Span::styled(
-                "Fjall 3.1 LSM + streaming FLUXSNAP snapshots + pruned --lite mode",
+                "Fjall 3.1 LSM · streaming FLUXSNAP snapshots · --lite mode",
                 style_muted(),
             ),
         ]),
@@ -7901,7 +7952,20 @@ fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             };
             let ratio = (segments as f64 / max_segs as f64).clamp(0.0, 1.0);
             let filled = (ratio * 18.0).round() as usize;
-            let bar = format!("{}{}", "━".repeat(filled), "─".repeat(18 - filled));
+            let empty = 18usize.saturating_sub(filled);
+            let mut bar_spans = Vec::with_capacity(2);
+            if filled > 0 {
+                bar_spans.push(Span::styled(
+                    "━".repeat(filled),
+                    Style::default().fg(THEME.flux_blue).bg(row_bg),
+                ));
+            }
+            if empty > 0 {
+                bar_spans.push(Span::styled(
+                    "─".repeat(empty),
+                    Style::default().fg(THEME.border).bg(row_bg),
+                ));
+            }
             Row::new(vec![
                 Cell::from(Span::styled(
                     name,
@@ -7909,10 +7973,7 @@ fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                 )),
                 Cell::from(fmt_int(segments as i64)),
                 Cell::from(fmt_int(flushes as i64)),
-                Cell::from(Span::styled(
-                    bar,
-                    Style::default().fg(THEME.flux_blue).bg(row_bg),
-                )),
+                Cell::from(Line::from(bar_spans)),
             ])
             .style(Style::default().fg(THEME.text).bg(row_bg))
         });
