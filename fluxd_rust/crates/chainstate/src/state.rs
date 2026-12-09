@@ -1693,11 +1693,12 @@ impl<S: KeyValueStore> ChainState<S> {
                         )));
                     }
 
-                    let pubkeys = parse_multisig_redeem_script(redeem_script).ok_or_else(|| {
-                        ChainStateError::Validation(ValidationError::Fluxnode(
-                            "fluxnode redeem script not multisig",
-                        ))
-                    })?;
+                    let raw_pubkeys =
+                        parse_multisig_redeem_script(redeem_script).ok_or_else(|| {
+                            ChainStateError::Validation(ValidationError::Fluxnode(
+                                "fluxnode redeem script not multisig",
+                            ))
+                        })?;
 
                     let collateral_entry =
                         self.lookup_fluxnode_collateral(collateral, created_utxos)?;
@@ -1757,29 +1758,36 @@ impl<S: KeyValueStore> ChainState<S> {
                                 "fluxnode start signature invalid",
                             )));
                         }
-                    } else if let Some(signature_checks) = signature_checks {
-                        let pubkeys = pubkeys
-                            .into_iter()
-                            .map(|pubkey| Arc::from(pubkey.into_boxed_slice()))
-                            .collect();
-                        signature_checks.push(FluxnodeSigCheck {
-                            pubkeys: FluxnodeSigPubkeys::Any(pubkeys),
-                            signature: sig.clone(),
-                            message,
-                            error: "fluxnode start signature invalid",
-                        });
                     } else {
-                        let mut ok = false;
-                        for pubkey in pubkeys {
-                            if verify_signed_message(&pubkey, sig, &message).is_ok() {
-                                ok = true;
-                                break;
+                        let pubkeys = filter_valid_cpubkeys(raw_pubkeys).ok_or_else(|| {
+                            ChainStateError::Validation(ValidationError::Fluxnode(
+                                "fluxnode redeem script has no valid pubkeys",
+                            ))
+                        })?;
+                        if let Some(signature_checks) = signature_checks {
+                            let pubkeys = pubkeys
+                                .into_iter()
+                                .map(|pubkey| Arc::from(pubkey.into_boxed_slice()))
+                                .collect();
+                            signature_checks.push(FluxnodeSigCheck {
+                                pubkeys: FluxnodeSigPubkeys::Any(pubkeys),
+                                signature: sig.clone(),
+                                message,
+                                error: "fluxnode start signature invalid",
+                            });
+                        } else {
+                            let mut ok = false;
+                            for pubkey in pubkeys {
+                                if verify_signed_message(&pubkey, sig, &message).is_ok() {
+                                    ok = true;
+                                    break;
+                                }
                             }
-                        }
-                        if !ok {
-                            return Err(ChainStateError::Validation(ValidationError::Fluxnode(
-                                "fluxnode start signature invalid",
-                            )));
+                            if !ok {
+                                return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                                    "fluxnode start signature invalid",
+                                )));
+                            }
                         }
                     }
                 }
@@ -5543,14 +5551,39 @@ fn fluxnode_confirm_expired_for_pay_height(
     pay_height >= fluxnode_confirm_expire_height(last_confirmed_height, consensus)
 }
 
+fn is_p2sh_fluxnode_pubkey(pubkey: &[u8], params: &ChainParams) -> bool {
+    if pubkey.is_empty() {
+        return false;
+    }
+    params.fluxnode.p2sh_public_keys.iter().any(|entry| {
+        hex_to_bytes_cached(entry.key)
+            .is_some_and(|expected| expected.as_ref() == pubkey)
+    })
+}
+
 fn validate_fluxnode_collateral_script(
     script_pubkey: &[u8],
-    _height: i32,
+    height: i32,
     collateral_pubkey: &[u8],
     sig_time: u32,
     params: &ChainParams,
     redeem_script: Option<&[u8]>,
 ) -> Result<(), ChainStateError> {
+    // Matches C++ CCoinsViewCache::CheckFluxnodeTxInput (`coins.cpp:656-675`):
+    // legacy foundation P2SH signing pubkeys are only valid in [Halving, P2ShNodes).
+    if is_p2sh_fluxnode_pubkey(collateral_pubkey, params) {
+        if !network_upgrade_active(height, &params.consensus.upgrades, UpgradeIndex::Halving) {
+            return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode p2sh collateral key before halving activation",
+            )));
+        }
+        if network_upgrade_active(height, &params.consensus.upgrades, UpgradeIndex::P2ShNodes) {
+            return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                "legacy fluxnode p2sh collateral key retired after p2sh nodes activation",
+            )));
+        }
+    }
+
     if let Some(script_hash) = script_p2sh_hash(script_pubkey) {
         if let Some(redeem_script) = redeem_script {
             if hash160(redeem_script) != script_hash {
@@ -5631,13 +5664,11 @@ fn select_timed_pubkey(
     keys: &[fluxd_consensus::TimedPublicKey],
     time: u32,
 ) -> Option<fluxd_consensus::TimedPublicKey> {
-    let mut current = *keys.first()?;
-    for key in keys {
-        if key.valid_from <= time && key.valid_from >= current.valid_from {
-            current = *key;
-        }
-    }
-    Some(current)
+    keys.iter()
+        .rev()
+        .find(|key| time >= key.valid_from)
+        .or_else(|| keys.first())
+        .copied()
 }
 
 fn hex_to_bytes(input: &str) -> Option<Vec<u8>> {
@@ -5673,70 +5704,93 @@ fn hex_to_bytes_cached(input: &'static str) -> Option<Arc<[u8]>> {
     Some(Arc::from(bytes.into_boxed_slice()))
 }
 
-fn parse_multisig_redeem_script(script: &[u8]) -> Option<Vec<Vec<u8>>> {
-    const OP_1: u8 = 0x51;
-    const OP_16: u8 = 0x60;
-    const OP_CHECKMULTISIG: u8 = 0xae;
+fn read_script_op<'a>(script: &'a [u8], cursor: &mut usize) -> Option<(u8, &'a [u8])> {
     const OP_PUSHDATA1: u8 = 0x4c;
     const OP_PUSHDATA2: u8 = 0x4d;
+    const OP_PUSHDATA4: u8 = 0x4e;
 
-    if script.len() < 1 + 1 + 1 {
-        return None;
-    }
-    let mut cursor = 0usize;
-    let opcode = *script.get(cursor)?;
-    cursor += 1;
-    if !(OP_1..=OP_16).contains(&opcode) {
-        return None;
-    }
-    let required = opcode - OP_1 + 1;
-
-    let mut pubkeys: Vec<Vec<u8>> = Vec::new();
-    while cursor < script.len() {
-        let op = *script.get(cursor)?;
-        if (OP_1..=OP_16).contains(&op) {
-            break;
-        }
-        cursor += 1;
-        let len = if op <= 75 {
+    let op = *script.get(*cursor)?;
+    *cursor += 1;
+    if op <= OP_PUSHDATA4 {
+        let len = if op < OP_PUSHDATA1 {
             op as usize
         } else if op == OP_PUSHDATA1 {
-            let len = *script.get(cursor)? as usize;
-            cursor += 1;
+            let len = *script.get(*cursor)? as usize;
+            *cursor += 1;
             len
         } else if op == OP_PUSHDATA2 {
-            let lo = *script.get(cursor)? as u16;
-            let hi = *script.get(cursor + 1)? as u16;
-            cursor += 2;
-            u16::from_le_bytes([lo as u8, hi as u8]) as usize
+            let bytes = script.get(*cursor..*cursor + 2)?;
+            *cursor += 2;
+            u16::from_le_bytes([bytes[0], bytes[1]]) as usize
         } else {
-            return None;
+            let bytes = script.get(*cursor..*cursor + 4)?;
+            *cursor += 4;
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
         };
-        if cursor + len > script.len() {
-            return None;
-        }
-        let data = &script[cursor..cursor + len];
-        cursor += len;
-        if matches!(data.len(), 33 | 65) {
-            pubkeys.push(data.to_vec());
-        }
+        let data = script.get(*cursor..*cursor + len)?;
+        *cursor += len;
+        Some((op, data))
+    } else {
+        Some((op, &[]))
+    }
+}
+
+fn decode_small_int(op: u8) -> Option<u8> {
+    const OP_0: u8 = 0x00;
+    const OP_1: u8 = 0x51;
+    const OP_16: u8 = 0x60;
+    if op == OP_0 {
+        Some(0)
+    } else if (OP_1..=OP_16).contains(&op) {
+        Some(op - OP_1 + 1)
+    } else {
+        None
+    }
+}
+
+fn is_valid_cpubkey(bytes: &[u8]) -> bool {
+    (bytes.len() == 33 && matches!(bytes[0], 0x02 | 0x03))
+        || (bytes.len() == 65 && matches!(bytes[0], 0x04 | 0x06 | 0x07))
+}
+
+fn filter_valid_cpubkeys(pubkeys: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    let valid: Vec<Vec<u8>> = pubkeys
+        .into_iter()
+        .filter(|pk| is_valid_cpubkey(pk))
+        .collect();
+    if valid.is_empty() {
+        None
+    } else {
+        Some(valid)
+    }
+}
+
+/// Matches C++ `Solver` (`TX_MULTISIG` template in `script/standard.cpp:80-158`):
+/// `OP_SMALLINTEGER <33..=65 byte pubkeys...> OP_SMALLINTEGER OP_CHECKMULTISIG`
+/// with `1 <= m <= n <= 16` and exact key count `n`.
+fn parse_multisig_redeem_script(script: &[u8]) -> Option<Vec<Vec<u8>>> {
+    const OP_PUSHDATA4: u8 = 0x4e;
+    const OP_CHECKMULTISIG: u8 = 0xae;
+
+    let mut cursor = 0usize;
+    let (m_op, _) = read_script_op(script, &mut cursor)?;
+    let required = decode_small_int(m_op)?;
+
+    let mut pubkeys: Vec<Vec<u8>> = Vec::new();
+    let (mut op, mut data) = read_script_op(script, &mut cursor)?;
+    while op <= OP_PUSHDATA4 && (33..=65).contains(&data.len()) {
+        pubkeys.push(data.to_vec());
+        let next = read_script_op(script, &mut cursor)?;
+        op = next.0;
+        data = next.1;
     }
 
-    let total_opcode = *script.get(cursor)?;
-    cursor += 1;
-    if !(OP_1..=OP_16).contains(&total_opcode) {
+    let total = decode_small_int(op)?;
+    let (check_op, _) = read_script_op(script, &mut cursor)?;
+    if check_op != OP_CHECKMULTISIG || cursor != script.len() {
         return None;
     }
-    let total = total_opcode - OP_1 + 1;
-
-    if cursor >= script.len() || script[cursor] != OP_CHECKMULTISIG {
-        return None;
-    }
-    cursor += 1;
-    if cursor != script.len() {
-        return None;
-    }
-    if total as usize != pubkeys.len() || required > total {
+    if required < 1 || total < 1 || required > total || pubkeys.len() != total as usize {
         return None;
     }
     Some(pubkeys)
@@ -7973,5 +8027,81 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn legacy_p2sh_fluxnode_key_respects_halving_and_p2shnodes_gates() {
+        let params = chain_params(Network::Mainnet);
+        let p2sh_key_entry = params.fluxnode.p2sh_public_keys[0];
+        let p2sh_pubkey = hex_to_bytes_cached(p2sh_key_entry.key).expect("hex key");
+        let mut p2sh_spk = vec![0xa9, 0x14];
+        p2sh_spk.extend_from_slice(&[0x55; 20]);
+        p2sh_spk.push(0x87);
+
+        let halving_height =
+            params.consensus.upgrades[UpgradeIndex::Halving as usize].activation_height;
+        let p2shnodes_height =
+            params.consensus.upgrades[UpgradeIndex::P2ShNodes as usize].activation_height;
+
+        // Before Halving: rejected.
+        assert!(validate_fluxnode_collateral_script(
+            &p2sh_spk,
+            halving_height - 1,
+            &p2sh_pubkey,
+            p2sh_key_entry.valid_from,
+            &params,
+            None,
+        )
+        .is_err());
+
+        // Between Halving and P2ShNodes: accepted.
+        assert!(validate_fluxnode_collateral_script(
+            &p2sh_spk,
+            halving_height,
+            &p2sh_pubkey,
+            p2sh_key_entry.valid_from,
+            &params,
+            None,
+        )
+        .is_ok());
+
+        // At/after P2ShNodes: legacy P2SH key retired.
+        assert!(validate_fluxnode_collateral_script(
+            &p2sh_spk,
+            p2shnodes_height,
+            &p2sh_pubkey,
+            p2sh_key_entry.valid_from,
+            &params,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_multisig_redeem_script_matches_cpp_solver() {
+        // 1-of-1 with OP_PUSHDATA4 and 33-byte compressed pubkey must succeed.
+        let mut pk = vec![0x02u8; 33];
+        pk[1] = 0x11;
+        let mut script = vec![0x51, 0x4e, 33, 0, 0, 0];
+        script.extend_from_slice(&pk);
+        script.extend_from_slice(&[0x51, 0xae]);
+        let parsed = parse_multisig_redeem_script(&script).expect("OP_PUSHDATA4 multisig");
+        assert_eq!(parsed, vec![pk.clone()]);
+        assert_eq!(filter_valid_cpubkeys(parsed), Some(vec![pk.clone()]));
+
+        // Garbage 5-byte push before a valid key must NOT be skipped (old bug).
+        let mut bad = vec![0x51, 0x05, 1, 2, 3, 4, 5, 33];
+        bad.extend_from_slice(&pk);
+        bad.extend_from_slice(&[0x51, 0xae]);
+        assert!(parse_multisig_redeem_script(&bad).is_none());
+
+        // 40-byte push satisfies Solver (33..=65) for IsMultiSigRedeemScript,
+        // but filter_valid_cpubkeys (ListPubKeysFromMultiSigScript) drops it.
+        let mut forty = vec![0x51, 40];
+        forty.extend_from_slice(&[0x02u8; 40]);
+        forty.extend_from_slice(&[0x51, 0xae]);
+        let parsed40 = parse_multisig_redeem_script(&forty).expect("40-byte push in Solver");
+        assert_eq!(parsed40.len(), 1);
+        assert!(filter_valid_cpubkeys(parsed40).is_none());
     }
 }
