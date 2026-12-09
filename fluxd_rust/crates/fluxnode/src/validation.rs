@@ -5,7 +5,6 @@ use fluxd_primitives::transaction::{
     has_flux_tx_delegates_feature, is_flux_tx_normal_type, is_flux_tx_p2sh_type, FluxnodeDelegates,
     FluxnodeTx, FluxnodeTxV5, FluxnodeTxV6, FLUXNODE_TX_TYPE_P2SH_BIT,
 };
-use secp256k1::PublicKey;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FluxnodeTier {
@@ -56,16 +55,12 @@ pub fn p2sh_keys_at(time: u32, params: &ChainParams) -> Vec<TimedPublicKey> {
 }
 
 fn select_active_key(time: u32, keys: &[TimedPublicKey], label: &'static str) -> TimedPublicKey {
-    let mut current = keys
-        .first()
+    keys.iter()
+        .rev()
+        .find(|key| time >= key.valid_from)
+        .or_else(|| keys.first())
         .copied()
-        .unwrap_or_else(|| panic!("missing {label} public keys"));
-    for key in keys {
-        if key.valid_from <= time && key.valid_from >= current.valid_from {
-            current = *key;
-        }
-    }
-    current
+        .unwrap_or_else(|| panic!("missing {label} public keys"))
 }
 
 pub fn fluxnode_params(params: &ChainParams) -> &FluxnodeParams {
@@ -84,12 +79,7 @@ fn validate_fluxnode_v5(tx: &FluxnodeTxV5, version: i32) -> Result<(), &'static 
         return Err("fluxnode v5 payload used with non-v5 transaction");
     }
     match tx {
-        FluxnodeTxV5::Start(start) => {
-            if start.collateral_pubkey.is_empty() || start.pubkey.is_empty() {
-                return Err("fluxnode v5 start missing pubkeys");
-            }
-        }
-        FluxnodeTxV5::Confirm(_) => {}
+        FluxnodeTxV5::Start(_) | FluxnodeTxV5::Confirm(_) => {}
     }
     Ok(())
 }
@@ -124,11 +114,12 @@ fn validate_fluxnode_v6(tx: &FluxnodeTxV6, version: i32) -> Result<(), &'static 
                     return Err("fluxnode v6 delegates has too many keys");
                 }
                 for pubkey in &delegates.delegate_starting_keys {
-                    if pubkey.len() != 33 {
+                    // Matches C++ CFluxnodeDelegates::IsValid() (`transaction.h:144`):
+                    // `CPubKey::IsValid() && CPubKey::IsCompressed()` checks syntactic
+                    // 33-byte 0x02/0x03 encoding, NOT full secp256k1 curve membership.
+                    if pubkey.len() != 33 || !matches!(pubkey[0], 0x02 | 0x03) {
                         return Err("fluxnode v6 delegate pubkey must be compressed");
                     }
-                    PublicKey::from_slice(pubkey)
-                        .map_err(|_| "fluxnode v6 delegate pubkey invalid")?;
                 }
             } else if start.using_delegates || start.delegates.is_some() {
                 return Err("fluxnode v6 delegates present without feature");
@@ -137,4 +128,72 @@ fn validate_fluxnode_v6(tx: &FluxnodeTxV6, version: i32) -> Result<(), &'static 
         FluxnodeTxV6::Confirm(_) => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxd_primitives::outpoint::OutPoint;
+    use fluxd_primitives::transaction::{
+        FluxnodeStartV5, FluxnodeStartV6, FluxnodeStartVariantV6, FLUXNODE_TX_FEATURE_DELEGATES_BIT,
+        FLUXNODE_TX_TYPE_NORMAL_BIT,
+    };
+
+    #[test]
+    fn v6_delegates_check_is_syntactic_like_cpp_cpubkey_is_valid() {
+        // 0x02 followed by all 0xff bytes is NOT a valid point on secp256k1,
+        // but C++ `CPubKey::IsValid() && CPubKey::IsCompressed()` accepts it.
+        let mut off_curve = vec![0x02u8; 33];
+        for b in &mut off_curve[1..] {
+            *b = 0xff;
+        }
+        let tx = FluxnodeTx::V6(FluxnodeTxV6::Start(FluxnodeStartV6 {
+            flux_tx_version: FLUXNODE_TX_TYPE_NORMAL_BIT | FLUXNODE_TX_FEATURE_DELEGATES_BIT,
+            variant: FluxnodeStartVariantV6::Normal {
+                collateral: OutPoint::null(),
+                collateral_pubkey: vec![0x02; 33],
+                pubkey: vec![0x03; 33],
+                sig_time: 100,
+                sig: Vec::new(),
+            },
+            using_delegates: true,
+            delegates: Some(FluxnodeDelegates {
+                version: FluxnodeDelegates::INITIAL_VERSION,
+                kind: FluxnodeDelegates::UPDATE,
+                delegate_starting_keys: vec![off_curve],
+            }),
+        }));
+        assert!(validate_fluxnode_tx(&tx, 6).is_ok());
+
+        // Header byte 0x04 with len 33 or uncompressed 65 bytes must be rejected.
+        let bad_tx = FluxnodeTx::V6(FluxnodeTxV6::Start(FluxnodeStartV6 {
+            flux_tx_version: FLUXNODE_TX_TYPE_NORMAL_BIT | FLUXNODE_TX_FEATURE_DELEGATES_BIT,
+            variant: FluxnodeStartVariantV6::Normal {
+                collateral: OutPoint::null(),
+                collateral_pubkey: vec![0x02; 33],
+                pubkey: vec![0x03; 33],
+                sig_time: 100,
+                sig: Vec::new(),
+            },
+            using_delegates: true,
+            delegates: Some(FluxnodeDelegates {
+                version: FluxnodeDelegates::INITIAL_VERSION,
+                kind: FluxnodeDelegates::UPDATE,
+                delegate_starting_keys: vec![vec![0x04; 33]],
+            }),
+        }));
+        assert!(validate_fluxnode_tx(&bad_tx, 6).is_err());
+    }
+
+    #[test]
+    fn v5_start_allows_empty_operator_pubkey_like_cpp_checktransaction() {
+        let tx = FluxnodeTx::V5(FluxnodeTxV5::Start(FluxnodeStartV5 {
+            collateral: OutPoint::null(),
+            collateral_pubkey: vec![0x02; 33],
+            pubkey: Vec::new(),
+            sig_time: 100,
+            sig: Vec::new(),
+        }));
+        assert!(validate_fluxnode_tx(&tx, 5).is_ok());
+    }
 }
