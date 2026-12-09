@@ -323,7 +323,7 @@ impl Decodable for FluxnodeDelegates {
         if version == Self::INITIAL_VERSION && kind == Self::UPDATE {
             let count = decoder.read_varint()?;
             let count = usize::try_from(count).map_err(|_| DecodeError::SizeTooLarge)?;
-            delegate_starting_keys.reserve(count);
+            delegate_starting_keys.reserve(decoder.bounded_capacity(count, 1));
             for _ in 0..count {
                 delegate_starting_keys.push(decoder.read_var_bytes()?);
             }
@@ -635,8 +635,8 @@ impl Transaction {
             });
         }
 
-        let vin = read_vec(decoder)?;
-        let vout = read_vec(decoder)?;
+        let vin = read_vec_bounded(decoder, 41)?;
+        let vout = read_vec_bounded(decoder, 9)?;
         let lock_time = decoder.read_u32_le()?;
         let expiry_height = if is_overwinter_v3 || is_sapling_v4 {
             decoder.read_u32_le()?
@@ -646,8 +646,8 @@ impl Transaction {
 
         let (value_balance, shielded_spends, shielded_outputs) = if is_sapling_v4 {
             let value_balance = decoder.read_i64_le()?;
-            let shielded_spends = read_vec(decoder)?;
-            let shielded_outputs = read_vec(decoder)?;
+            let shielded_spends = read_vec_bounded(decoder, 384)?;
+            let shielded_outputs = read_vec_bounded(decoder, 948)?;
             (value_balance, shielded_spends, shielded_outputs)
         } else {
             (0, Vec::new(), Vec::new())
@@ -657,7 +657,8 @@ impl Transaction {
             let count = decoder.read_varint()?;
             let count = usize::try_from(count).map_err(|_| DecodeError::SizeTooLarge)?;
             let use_groth = f_overwintered && version >= 4;
-            let mut join_splits = Vec::with_capacity(count);
+            let min_js_bytes = if use_groth { 1698 } else { 1802 };
+            let mut join_splits = Vec::with_capacity(decoder.bounded_capacity(count, min_js_bytes));
             for _ in 0..count {
                 join_splits.push(JoinSplit::consensus_decode_with(decoder, use_groth)?);
             }
@@ -706,10 +707,13 @@ fn write_vec<T: Encodable>(encoder: &mut Encoder, values: &[T]) {
     }
 }
 
-fn read_vec<T: Decodable>(decoder: &mut Decoder) -> Result<Vec<T>, DecodeError> {
+fn read_vec_bounded<T: Decodable>(
+    decoder: &mut Decoder,
+    min_item_bytes: usize,
+) -> Result<Vec<T>, DecodeError> {
     let count = decoder.read_varint()?;
     let count = usize::try_from(count).map_err(|_| DecodeError::SizeTooLarge)?;
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(decoder.bounded_capacity(count, min_item_bytes));
     for _ in 0..count {
         values.push(T::consensus_decode(decoder)?);
     }
@@ -1050,3 +1054,48 @@ impl std::fmt::Display for TransactionEncodeError {
 }
 
 impl std::error::Error for TransactionEncodeError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_varint_counts_fail_without_oom() {
+        // Forged v4 Sapling transaction with 33,554,432 vin / vout / spends / outputs / joinsplits.
+        let max_compact: [u8; 5] = [0xfe, 0x00, 0x00, 0x00, 0x02];
+
+        // 1. Huge vin count
+        let mut raw_vin = vec![0x01, 0x00, 0x00, 0x00];
+        raw_vin.extend_from_slice(&max_compact);
+        assert!(Transaction::consensus_decode(&raw_vin).is_err());
+
+        // 2. Huge JoinSplit count in v2 tx
+        let mut raw_js = vec![
+            0x02, 0x00, 0x00, 0x00, // version 2
+            0x00, // 0 vin
+            0x00, // 0 vout
+            0x00, 0x00, 0x00, 0x00, // lock_time
+        ];
+        raw_js.extend_from_slice(&max_compact);
+        assert!(Transaction::consensus_decode(&raw_js).is_err());
+
+        // 3. Huge Sapling spend count in v4 overwintered tx
+        let mut raw_spend = vec![
+            0x04, 0x00, 0x00, 0x80, // v4 overwintered
+            0x85, 0x20, 0x2f, 0x89, // SAPLING_VERSION_GROUP_ID
+            0x00, // 0 vin
+            0x00, // 0 vout
+            0x00, 0x00, 0x00, 0x00, // lock_time
+            0x00, 0x00, 0x00, 0x00, // expiry_height
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // value_balance
+        ];
+        raw_spend.extend_from_slice(&max_compact);
+        assert!(Transaction::consensus_decode(&raw_spend).is_err());
+
+        // 4. Huge FluxnodeDelegates starting key count
+        let mut raw_del = vec![FluxnodeDelegates::INITIAL_VERSION, FluxnodeDelegates::UPDATE];
+        raw_del.extend_from_slice(&max_compact);
+        let mut dec = Decoder::new(&raw_del);
+        assert!(FluxnodeDelegates::consensus_decode(&mut dec).is_err());
+    }
+}

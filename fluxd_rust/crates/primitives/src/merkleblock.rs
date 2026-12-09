@@ -260,7 +260,7 @@ impl Decodable for PartialMerkleTree {
         if hash_count > n_transactions as usize {
             return Err(DecodeError::InvalidData("too many hashes in merkle tree"));
         }
-        let mut hashes = Vec::with_capacity(hash_count);
+        let mut hashes = Vec::with_capacity(decoder.bounded_capacity(hash_count, 32));
         for _ in 0..hash_count {
             hashes.push(decoder.read_hash_le()?);
         }

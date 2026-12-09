@@ -152,7 +152,7 @@ impl Block {
         let header = BlockHeader::consensus_decode_from(&mut decoder, true)?;
         let count = decoder.read_varint()?;
         let count = usize::try_from(count).map_err(|_| DecodeError::SizeTooLarge)?;
-        let mut transactions = Vec::with_capacity(count);
+        let mut transactions = Vec::with_capacity(decoder.bounded_capacity(count, 10));
         for _ in 0..count {
             transactions.push(Transaction::decode_from(&mut decoder, true)?);
         }

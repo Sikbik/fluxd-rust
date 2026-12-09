@@ -114,6 +114,13 @@ impl<'a> Decoder<'a> {
         self.input.len().saturating_sub(self.cursor)
     }
 
+    /// Safe initial `Vec` capacity bounded by the remaining input length.
+    /// Prevents remote OOM from huge compact-size counts on small payloads.
+    pub fn bounded_capacity(&self, count: usize, min_item_bytes: usize) -> usize {
+        let per_item = min_item_bytes.max(1);
+        count.min(self.remaining() / per_item)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cursor >= self.input.len()
     }
