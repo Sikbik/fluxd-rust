@@ -811,6 +811,22 @@ pub struct ChainStateOptions {
 }
 
 impl ChainStateOptions {
+    /// Standard full-node storage options matching C++ `fluxd` defaults:
+    /// keeps full block & undo flatfiles and headers, with heavy Insight
+    /// explorer secondary indexes (`txindex`, `spentindex`, `addressindex`,
+    /// `timestampindex`) disabled until opted in via `--explorer` / `--txindex`.
+    pub const fn standard() -> Self {
+        Self {
+            store_block_headers: true,
+            index_tx: false,
+            index_spent: false,
+            index_address: false,
+            index_timestamp: false,
+            prune_blocks: false,
+            prune_undo: false,
+        }
+    }
+
     pub const fn full() -> Self {
         Self {
             store_block_headers: true,

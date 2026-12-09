@@ -320,6 +320,10 @@ struct Config {
     reindex_txindex: bool,
     reindex_spentindex: bool,
     reindex_addressindex: bool,
+    index_tx: bool,
+    index_spent: bool,
+    index_address: bool,
+    index_timestamp: bool,
     db_info: bool,
     db_info_keys: bool,
     db_integrity: bool,
@@ -1549,7 +1553,13 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let undo = FlatFileStore::new_with_prefix(&blocks_path, "undo", DEFAULT_MAX_FLATFILE_SIZE)
         .map_err(|err| err.to_string())?;
     let chainstate_options = match config.node_mode {
-        NodeMode::Full => ChainStateOptions::full(),
+        NodeMode::Full => ChainStateOptions {
+            index_tx: config.index_tx || config.reindex_txindex,
+            index_spent: config.index_spent || config.reindex_spentindex,
+            index_address: config.index_address || config.reindex_addressindex,
+            index_timestamp: config.index_timestamp,
+            ..ChainStateOptions::standard()
+        },
         NodeMode::Lite => ChainStateOptions::lite(),
     };
     let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
@@ -8949,6 +8959,14 @@ where
     let mut reindex_txindex = false;
     let mut reindex_spentindex = false;
     let mut reindex_addressindex = false;
+    let mut index_tx = false;
+    let mut index_tx_set = false;
+    let mut index_spent = false;
+    let mut index_spent_set = false;
+    let mut index_address = false;
+    let mut index_address_set = false;
+    let mut index_timestamp = false;
+    let mut index_timestamp_set = false;
     let mut db_info = false;
     let mut db_info_keys = false;
     let mut db_integrity = false;
@@ -8960,6 +8978,7 @@ where
     let mut debug_fluxnode_payee_candidates: Option<DebugFluxnodePayeeCandidates> = None;
     let mut check_script = true;
     let mut assume_valid_checkpoints = true;
+    let mut assume_valid_set = false;
     let mut log_level = logging::Level::Info;
     let mut log_level_set = false;
     let mut log_level_explicit = false;
@@ -9208,6 +9227,32 @@ where
             "--reindex-addressindex" => {
                 reindex_addressindex = true;
             }
+            "--explorer" | "--insightexplorer" => {
+                index_tx = true;
+                index_tx_set = true;
+                index_spent = true;
+                index_spent_set = true;
+                index_address = true;
+                index_address_set = true;
+                index_timestamp = true;
+                index_timestamp_set = true;
+            }
+            "--txindex" => {
+                index_tx = true;
+                index_tx_set = true;
+            }
+            "--spentindex" => {
+                index_spent = true;
+                index_spent_set = true;
+            }
+            "--addressindex" => {
+                index_address = true;
+                index_address_set = true;
+            }
+            "--timestampindex" => {
+                index_timestamp = true;
+                index_timestamp_set = true;
+            }
             "--db-info" => {
                 db_info = true;
             }
@@ -9310,6 +9355,7 @@ where
             }
             "--verify-all-scripts" | "--no-assumevalid" => {
                 assume_valid_checkpoints = false;
+                assume_valid_set = true;
             }
             "--miner-address" | "--mineraddress" => {
                 let value = args
@@ -10079,11 +10125,118 @@ where
             }
         }
 
+        if let Some(values) = conf.get("insightexplorer").or_else(|| conf.get("explorer")) {
+            if let Some(raw) = values.last() {
+                match parse_conf_bool(raw) {
+                    Some(enabled) => {
+                        if !index_tx_set {
+                            index_tx = enabled;
+                        }
+                        if !index_spent_set {
+                            index_spent = enabled;
+                        }
+                        if !index_address_set {
+                            index_address = enabled;
+                        }
+                        if !index_timestamp_set {
+                            index_timestamp = enabled;
+                        }
+                    }
+                    None => {
+                        return Err(format!(
+                            "invalid insightexplorer value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if !index_tx_set {
+            if let Some(values) = conf.get("txindex") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(v) => index_tx = v,
+                        None => {
+                            return Err(format!(
+                                "invalid txindex value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !index_spent_set {
+            if let Some(values) = conf.get("spentindex") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(v) => index_spent = v,
+                        None => {
+                            return Err(format!(
+                                "invalid spentindex value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !index_address_set {
+            if let Some(values) = conf.get("addressindex") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(v) => index_address = v,
+                        None => {
+                            return Err(format!(
+                                "invalid addressindex value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !index_timestamp_set {
+            if let Some(values) = conf.get("timestampindex") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(v) => index_timestamp = v,
+                        None => {
+                            return Err(format!(
+                                "invalid timestampindex value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !assume_valid_set {
+            if let Some(values) = conf.get("assumevalid").or_else(|| conf.get("checkpoints")) {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(v) => assume_valid_checkpoints = v,
+                        None => {
+                            return Err(format!(
+                                "invalid assumevalid value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         let supported_keys = [
             "addnode",
+            "addressindex",
+            "assumevalid",
             "bind",
+            "checkpoints",
             "dbcache",
+            "explorer",
             "headerlead",
+            "insightexplorer",
             "limitfreerelay",
             "logformat",
             "loglevel",
@@ -10100,8 +10253,11 @@ where
             "rpcport",
             "rpcuser",
             "regtest",
+            "spentindex",
             "testnet",
+            "timestampindex",
             "txconfirmtarget",
+            "txindex",
             "zmqpubhashblock",
             "zmqpubhashtx",
             "zmqpubrawblock",
@@ -10325,6 +10481,10 @@ where
         reindex_txindex,
         reindex_spentindex,
         reindex_addressindex,
+        index_tx,
+        index_spent,
+        index_address,
+        index_timestamp,
         db_info,
         db_info_keys,
         db_integrity,
@@ -10686,6 +10846,11 @@ fn usage() -> String {
         "  --reindex-txindex  Rebuild txindex from blocks under --data-dir/blocks",
         "  --reindex-spentindex  Rebuild spent index from blocks under --data-dir/blocks",
         "  --reindex-addressindex  Rebuild address index (outpoints + deltas) from blocks under --data-dir/blocks",
+        "  --explorer  Enable all Insight block-explorer indexes (txindex, spentindex, addressindex, timestampindex)",
+        "  --txindex  Maintain transaction lookup index (off by default, matching C++ fluxd)",
+        "  --spentindex  Maintain spent-output index (off by default)",
+        "  --addressindex  Maintain address outpoint & delta indexes (off by default)",
+        "  --timestampindex  Maintain block timestamp index (off by default)",
         "  --db-info  Print DB/flatfile size breakdown and fjall telemetry, then exit",
         "  --db-info-keys  Like --db-info, but also counts keys/bytes in each DB partition (slow)",
         "  --db-integrity  Print DB/flatfile sanity + verify last 288 blocks (checklevel 5), then exit nonzero on failure",
@@ -11565,5 +11730,43 @@ mod tests {
             parse(&["completions", "zsh"]),
             Ok(CliAction::Simple(cli::SimpleCommand::Completions { shell })) if shell == "zsh"
         ));
+
+        // Standard full nodes default to explorer indexes OFF and assumevalid ON.
+        match parse(&["start", "--headless"]).expect("default start") {
+            CliAction::Run(cfg) => {
+                assert!(!cfg.index_tx);
+                assert!(!cfg.index_spent);
+                assert!(!cfg.index_address);
+                assert!(!cfg.index_timestamp);
+                assert!(cfg.assume_valid_checkpoints);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // `--explorer` opts into all four Insight explorer indexes.
+        match parse(&["start", "--headless", "--explorer"]).expect("explorer start") {
+            CliAction::Run(cfg) => {
+                assert!(cfg.index_tx);
+                assert!(cfg.index_spent);
+                assert!(cfg.index_address);
+                assert!(cfg.index_timestamp);
+                assert!(cfg.assume_valid_checkpoints);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // Granular `--txindex` + `--verify-all-scripts`.
+        match parse(&["start", "--headless", "--txindex", "--verify-all-scripts"])
+            .expect("txindex + verify-all-scripts")
+        {
+            CliAction::Run(cfg) => {
+                assert!(cfg.index_tx);
+                assert!(!cfg.index_spent);
+                assert!(!cfg.index_address);
+                assert!(!cfg.index_timestamp);
+                assert!(!cfg.assume_valid_checkpoints);
+            }
+            _ => panic!("expected Run"),
+        }
     }
 }

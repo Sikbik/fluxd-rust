@@ -181,6 +181,7 @@ pub fn short_usage() -> String {
         hdr("COMMON OPTIONS"),
         format!("  {}  Use testnet or regtest network", cmd("--testnet | --regtest   ")),
         format!("  {}  Force low-RAM or high-speed resource profile (default: auto)", cmd("--low-ram | --fast      ")),
+        format!("  {}  Enable Insight explorer indexes (off by default for fast sync)", cmd("--explorer              ")),
         format!("  {}  Use a custom data directory", cmd("--data-dir <path>       ")),
         format!("  {}  Show all 70+ advanced daemon, RPC, ZMQ, and DB flags", cmd("--help-all              ")),
         format!("  {}  Print version", cmd("--version               ")),
@@ -1509,7 +1510,7 @@ fn run_completions(shell: &str) -> Result<(), String> {
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
     else
-        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --low-ram --fast --headless --daemon --watch --json --data-dir --help --help-all" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --watch --json --data-dir --help --help-all" -- "$cur") )
     fi
 }}
 complete -F _fluxd_rust_completions fluxd-rust
