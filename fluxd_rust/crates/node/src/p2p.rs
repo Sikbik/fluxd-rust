@@ -21,7 +21,9 @@ pub const MAX_CMPHEADERS_RESULTS: usize = 2000;
 const MAX_ADDR_RESULTS: usize = 1000;
 const MAX_INV_RESULTS: usize = 50_000;
 const MIN_PEER_PROTO_VERSION: i32 = 170_002;
-const READ_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+const READ_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
+const READ_BUF_COMPACT_THRESHOLD: usize = 64 * 1024;
+const READ_BUF_CHUNK_RESERVE: usize = 64 * 1024;
 pub const NODE_NETWORK: u64 = 1;
 pub const NODE_NETWORK_LIMITED: u64 = 1 << 10;
 pub const MSG_TX: u32 = 1;
@@ -277,11 +279,13 @@ impl NetTotals {
 pub struct Peer {
     stream: TcpStream,
     read_buf: Vec<u8>,
+    read_pos: usize,
     magic: [u8; 4],
     remote_height: i32,
     remote_version: i32,
     remote_services: u64,
     remote_user_agent: String,
+    handshake_rtt_ms: u32,
     kind: PeerKind,
     addr: SocketAddr,
     registry_id: u64,
@@ -300,16 +304,19 @@ impl Peer {
         let stream = TcpStream::connect(addr)
             .await
             .map_err(|err| err.to_string())?;
+        let _ = stream.set_nodelay(true);
         net_totals.inc_connections();
         let registry_id = registry.register(addr, kind);
         Ok(Self {
             stream,
             read_buf: Vec::new(),
+            read_pos: 0,
             magic,
             remote_height: -1,
             remote_version: 0,
             remote_services: 0,
             remote_user_agent: String::new(),
+            handshake_rtt_ms: 0,
             kind,
             addr,
             registry_id,
@@ -326,16 +333,19 @@ impl Peer {
         registry: Arc<PeerRegistry>,
         net_totals: Arc<NetTotals>,
     ) -> Self {
+        let _ = stream.set_nodelay(true);
         net_totals.inc_connections();
         let registry_id = registry.register_inbound(addr, kind);
         Self {
             stream,
             read_buf: Vec::new(),
+            read_pos: 0,
             magic,
             remote_height: -1,
             remote_version: 0,
             remote_services: 0,
             remote_user_agent: String::new(),
+            handshake_rtt_ms: 0,
             kind,
             addr,
             registry_id,
@@ -370,20 +380,22 @@ impl Peer {
         Ok(())
     }
 
-    /// Cancel-safe P2P frame reader backed by `self.read_buf`.
+    /// Cancel-safe P2P frame reader backed by `self.read_buf` + `self.read_pos`.
     /// Dropping the returned future mid-frame (e.g. inside `tokio::select!` or `timeout`)
-    /// preserves any partial bytes already read from the TCP stream.
+    /// preserves any partial bytes already read from the TCP stream without `O(N)` front-drains.
     pub async fn read_message(&mut self) -> Result<(String, Vec<u8>), String> {
         loop {
-            if self.read_buf.len() >= 24 {
-                if self.read_buf[..4] != self.magic {
+            let unread = self.read_buf.len() - self.read_pos;
+            if unread >= 24 {
+                let start = self.read_pos;
+                if self.read_buf[start..start + 4] != self.magic {
                     return Err("invalid magic".to_string());
                 }
                 let length = u32::from_le_bytes([
-                    self.read_buf[16],
-                    self.read_buf[17],
-                    self.read_buf[18],
-                    self.read_buf[19],
+                    self.read_buf[start + 16],
+                    self.read_buf[start + 17],
+                    self.read_buf[start + 18],
+                    self.read_buf[start + 19],
                 ]) as usize;
                 if length > MAX_PAYLOAD_SIZE {
                     return Err("payload too large".to_string());
@@ -391,49 +403,76 @@ impl Peer {
                 let frame_len = 24usize
                     .checked_add(length)
                     .ok_or_else(|| "payload too large".to_string())?;
-                if self.read_buf.len() >= frame_len {
-                    let command = self.read_buf[4..16]
+                if unread >= frame_len {
+                    let body_start = start + 24;
+                    let body_end = start + frame_len;
+                    let checksum = [
+                        self.read_buf[start + 20],
+                        self.read_buf[start + 21],
+                        self.read_buf[start + 22],
+                        self.read_buf[start + 23],
+                    ];
+                    let calc = sha256d(&self.read_buf[body_start..body_end]);
+                    if checksum != calc[..4] {
+                        return Err("invalid payload checksum".to_string());
+                    }
+                    let command = self.read_buf[start + 4..start + 16]
                         .iter()
                         .take_while(|byte| **byte != 0)
                         .map(|byte| *byte as char)
                         .collect::<String>();
-                    let checksum = [
-                        self.read_buf[20],
-                        self.read_buf[21],
-                        self.read_buf[22],
-                        self.read_buf[23],
-                    ];
-                    let payload = self.read_buf[24..frame_len].to_vec();
-                    self.read_buf.drain(..frame_len);
-                    if self.read_buf.is_empty()
-                        && self.read_buf.capacity() > READ_BUF_SHRINK_THRESHOLD
+                    let payload = self.read_buf[body_start..body_end].to_vec();
+                    self.read_pos = body_end;
+                    if self.read_pos == self.read_buf.len() {
+                        self.read_buf.clear();
+                        self.read_pos = 0;
+                        if self.read_buf.capacity() > READ_BUF_SHRINK_THRESHOLD {
+                            self.read_buf.shrink_to(READ_BUF_SHRINK_THRESHOLD);
+                        }
+                    } else if self.read_pos >= READ_BUF_COMPACT_THRESHOLD
+                        && self.read_pos * 2 >= self.read_buf.len()
                     {
-                        self.read_buf.shrink_to(READ_BUF_SHRINK_THRESHOLD);
-                    }
-                    let calc = sha256d(&payload);
-                    if checksum != calc[..4] {
-                        return Err("invalid payload checksum".to_string());
+                        self.read_buf.copy_within(self.read_pos.., 0);
+                        self.read_buf.truncate(self.read_buf.len() - self.read_pos);
+                        self.read_pos = 0;
                     }
                     self.net_totals.add_recv(frame_len);
                     self.registry.note_recv(self.registry_id, frame_len);
                     return Ok((command, payload));
                 }
+
+                // Pre-reserve the full expected frame so large blocks avoid repeated reallocs.
+                let needed = frame_len - unread;
+                if self.read_buf.capacity() - self.read_buf.len() < needed.min(READ_BUF_CHUNK_RESERVE) {
+                    if self.read_pos > 0 {
+                        self.read_buf.copy_within(self.read_pos.., 0);
+                        self.read_buf.truncate(unread);
+                        self.read_pos = 0;
+                    }
+                    self.read_buf.reserve(needed.max(READ_BUF_CHUNK_RESERVE));
+                }
+            } else if self.read_buf.capacity() - self.read_buf.len() < 16 * 1024 {
+                if self.read_pos > 0 {
+                    self.read_buf.copy_within(self.read_pos.., 0);
+                    self.read_buf.truncate(unread);
+                    self.read_pos = 0;
+                }
+                self.read_buf.reserve(READ_BUF_CHUNK_RESERVE);
             }
 
-            let mut chunk = [0u8; 8192];
             let n = self
                 .stream
-                .read(&mut chunk)
+                .read_buf(&mut self.read_buf)
                 .await
                 .map_err(|err| err.to_string())?;
             if n == 0 {
                 return Err("unexpected eof".to_string());
             }
-            self.read_buf.extend_from_slice(&chunk[..n]);
         }
     }
 
     pub async fn handshake(&mut self, start_height: i32) -> Result<(), String> {
+        let handshake_start = Instant::now();
         let relay = matches!(self.kind, PeerKind::Relay);
         let payload = build_version_payload(start_height, relay, self.registry.local_services());
         self.send_message("version", &payload).await?;
@@ -481,6 +520,10 @@ impl Peer {
                 _ => {}
             }
         }
+        self.handshake_rtt_ms = handshake_start
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32;
         if self.remote_version >= SENDHEADERS_VERSION {
             let _ = self.send_sendheaders().await;
             let _ = self.send_sendcmpct(false, 1).await;
@@ -502,6 +545,14 @@ impl Peer {
 
     pub fn remote_version(&self) -> i32 {
         self.remote_version
+    }
+
+    pub fn remote_services(&self) -> u64 {
+        self.remote_services
+    }
+
+    pub fn handshake_rtt_ms(&self) -> u32 {
+        self.handshake_rtt_ms
     }
 
     pub fn remote_user_agent(&self) -> &str {
@@ -1019,5 +1070,42 @@ mod tests {
         let decoded = parse_cmpheaders(&payload).expect("parse cmpheaders");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].block_hash(), compact[0].block_hash());
+    }
+
+    #[tokio::test]
+    async fn read_message_handles_pipelined_burst_frames_and_compacts_cursor() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let registry = Arc::new(PeerRegistry::default());
+        let net_totals = Arc::new(NetTotals::default());
+        let (peer_res, accept_res) = tokio::join!(
+            Peer::connect(addr, magic, PeerKind::Block, registry, net_totals),
+            listener.accept()
+        );
+        let mut peer = peer_res.expect("connect");
+        let (mut writer, _) = accept_res.expect("accept");
+
+        // Send 8 back-to-back 24 KiB frames in a single burst (> 192 KiB total,
+        // crossing READ_BUF_COMPACT_THRESHOLD mid-burst).
+        let mut burst = Vec::new();
+        for idx in 0u8..8 {
+            let body = vec![idx; 24 * 1024];
+            burst.extend_from_slice(&build_frame(magic, "block", &body));
+        }
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&burst).await.expect("write burst");
+        });
+
+        for idx in 0u8..8 {
+            let (cmd, body) = peer.read_message().await.expect("read burst frame");
+            assert_eq!(cmd, "block");
+            assert_eq!(body.len(), 24 * 1024);
+            assert!(body.iter().all(|&b| b == idx));
+        }
+        writer_task.await.expect("writer join");
+        assert_eq!(peer.read_pos, 0);
+        assert!(peer.read_buf.is_empty());
     }
 }
