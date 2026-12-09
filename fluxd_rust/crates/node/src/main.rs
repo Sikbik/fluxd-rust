@@ -99,7 +99,7 @@ use fluxd_storage::{KeyValueStore, StoreError, WriteBatch};
 use fs2::FileExt;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinSet;
 
 use crate::p2p::{
@@ -115,7 +115,7 @@ const DEFAULT_MAX_FLATFILE_SIZE: u64 = 128 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 8;
 const DEFAULT_GETDATA_BATCH: usize = 128;
-const DEFAULT_BLOCK_PEERS: usize = 4;
+const DEFAULT_BLOCK_PEERS: usize = 6;
 const DEFAULT_HEADER_PEERS: usize = 6;
 const DEFAULT_HEADER_LEAD: i32 = 0;
 const DEFAULT_INFLIGHT_PER_PEER: usize = 2;
@@ -137,8 +137,12 @@ const READ_TIMEOUT_SECS: u64 = 120;
 const READ_TIMEOUT_RETRIES: usize = 3;
 const BLOCK_READ_TIMEOUT_SECS: u64 = 30;
 const BLOCK_READ_TIMEOUT_RETRIES: usize = 2;
-const BLOCK_IDLE_SECS: u64 = 45;
-const BLOCK_STRAGGLER_IDLE_SECS: u64 = 12;
+const BLOCK_IDLE_SECS: u64 = 30;
+const BLOCK_STRAGGLER_IDLE_SECS: u64 = 6;
+const BLOCK_HEDGE_DELAY_SECS: u64 = 2;
+const MIN_ADAPTIVE_CHUNK: usize = 16;
+const SLOW_PEER_MIN_BPS: f64 = 128.0 * 1024.0;
+const SLOW_PEER_MEDIAN_RATIO: f64 = 0.15;
 const CONNECT_PIPELINE_IDLE_SECS: u64 = 120;
 const HEADERS_TIMEOUT_SECS_PROBE: u64 = 12;
 const HEADERS_TIMEOUT_SECS_BEHIND: u64 = 20;
@@ -148,8 +152,8 @@ const HEADER_TIMEOUT_RETRIES_BEHIND: usize = 2;
 const HEADER_TIMEOUT_RETRIES_IDLE: usize = 3;
 const HEADER_STALL_SECS_IDLE: u64 = 90;
 const HEADER_IDLE_REPROBE_SECS: u64 = 120;
-const BLOCK_STALL_SECS: u64 = 90;
-const BLOCK_PEER_REFILL_SECS: u64 = 30;
+const BLOCK_STALL_SECS: u64 = 30;
+const BLOCK_PEER_REFILL_SECS: u64 = 10;
 const BLOCK_PEER_BAN_SECS_NOTFOUND: u64 = 300;
 const BLOCK_PEER_BAN_SECS_TIMEOUT: u64 = 120;
 const BLOCK_PEER_BAN_SECS_PROTOCOL: u64 = 900;
@@ -8014,6 +8018,169 @@ async fn download_blocks_single(
     Ok(received)
 }
 
+fn adaptive_chunk_size(
+    remaining: usize,
+    peer_count: usize,
+    inflight_per_peer: usize,
+    getdata_batch: usize,
+) -> usize {
+    let max_chunk = getdata_batch.max(1);
+    if peer_count <= 1 || remaining <= MIN_ADAPTIVE_CHUNK {
+        return max_chunk;
+    }
+    let slots = peer_count
+        .saturating_mul(inflight_per_peer.max(1))
+        .saturating_mul(2)
+        .max(1);
+    (remaining / slots).clamp(MIN_ADAPTIVE_CHUNK.min(max_chunk), max_chunk)
+}
+
+fn is_chronically_slow_peer(bps: f64, median_bps: f64) -> bool {
+    median_bps > SLOW_PEER_MIN_BPS
+        && bps > 0.0
+        && bps < SLOW_PEER_MIN_BPS
+        && bps < median_bps * SLOW_PEER_MEDIAN_RATIO
+}
+
+struct InFlightChunk {
+    owner: SocketAddr,
+    remaining: HashSet<Hash256>,
+    last_progress: Instant,
+    hedged: bool,
+}
+
+/// Coordinates parallel block downloads across peers with dynamic work-stealing
+/// and speculative tail-hedging so slow peers never stall a batch.
+struct BlockDownloadCoordinator {
+    queue: VecDeque<Vec<Hash256>>,
+    needed: HashSet<Hash256>,
+    received: HashMap<Hash256, ReceivedBlock>,
+    in_flight: Vec<InFlightChunk>,
+    getdata_batch: usize,
+    hedge_delay: Duration,
+}
+
+impl BlockDownloadCoordinator {
+    fn new(
+        hashes: &[Hash256],
+        chunk_size: usize,
+        getdata_batch: usize,
+        hedge_delay: Duration,
+    ) -> Self {
+        let chunk_size = chunk_size.max(1);
+        let queue: VecDeque<Vec<Hash256>> = hashes
+            .chunks(chunk_size)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        let needed: HashSet<Hash256> = hashes.iter().copied().collect();
+        Self {
+            queue,
+            needed,
+            received: HashMap::with_capacity(hashes.len()),
+            in_flight: Vec::new(),
+            getdata_batch: getdata_batch.max(1),
+            hedge_delay,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.needed.is_empty()
+    }
+
+    fn queue_is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn pop_or_hedge(&mut self, owner: SocketAddr, allow_hedge: bool) -> Option<Vec<Hash256>> {
+        if self.needed.is_empty() {
+            return None;
+        }
+        while let Some(chunk) = self.queue.pop_front() {
+            let filtered: Vec<Hash256> = chunk
+                .into_iter()
+                .filter(|h| self.needed.contains(h))
+                .collect();
+            if filtered.is_empty() {
+                continue;
+            }
+            let remaining: HashSet<Hash256> = filtered.iter().copied().collect();
+            self.in_flight.push(InFlightChunk {
+                owner,
+                remaining,
+                last_progress: Instant::now(),
+                hedged: false,
+            });
+            return Some(filtered);
+        }
+
+        if !allow_hedge {
+            return None;
+        }
+
+        // Speculative tail hedging: if another peer has held unreceived blocks for >= hedge_delay,
+        // let this idle fast peer race for them.
+        let now = Instant::now();
+        let target_idx = self
+            .in_flight
+            .iter()
+            .enumerate()
+            .filter(|(_, chunk)| {
+                chunk.owner != owner
+                    && !chunk.hedged
+                    && !chunk.remaining.is_empty()
+                    && now.saturating_duration_since(chunk.last_progress) >= self.hedge_delay
+            })
+            .min_by_key(|(_, chunk)| chunk.last_progress)
+            .map(|(idx, _)| idx)?;
+
+        self.in_flight[target_idx].hedged = true;
+        let stolen: Vec<Hash256> = self.in_flight[target_idx]
+            .remaining
+            .iter()
+            .copied()
+            .filter(|h| self.needed.contains(h))
+            .take(self.getdata_batch)
+            .collect();
+        if stolen.is_empty() {
+            return None;
+        }
+        let remaining: HashSet<Hash256> = stolen.iter().copied().collect();
+        self.in_flight.push(InFlightChunk {
+            owner,
+            remaining,
+            last_progress: now,
+            hedged: true,
+        });
+        Some(stolen)
+    }
+
+    /// Records a downloaded block. Returns `(accepted_new, batch_complete)`.
+    fn record_block(&mut self, owner: SocketAddr, hash: Hash256, block: ReceivedBlock) -> (bool, bool) {
+        let now = Instant::now();
+        let accepted = self.needed.remove(&hash);
+        if accepted {
+            self.received.insert(hash, block);
+        }
+        for chunk in &mut self.in_flight {
+            if chunk.remaining.remove(&hash) && chunk.owner == owner {
+                chunk.last_progress = now;
+            }
+        }
+        self.in_flight.retain(|chunk| !chunk.remaining.is_empty());
+        (accepted, self.needed.is_empty())
+    }
+
+    fn release_peer(&mut self, owner: SocketAddr) {
+        self.in_flight.retain(|chunk| chunk.owner != owner);
+    }
+
+    fn peer_has_remaining(&self, owner: SocketAddr) -> bool {
+        self.in_flight
+            .iter()
+            .any(|chunk| chunk.owner == owner && !chunk.remaining.is_empty())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_blocks_multi(
     block_peer: &mut Peer,
@@ -8045,23 +8212,30 @@ async fn download_blocks_multi(
         }
         rounds = rounds.saturating_add(1);
 
-        let chunks: Vec<Vec<fluxd_consensus::Hash256>> = remaining
-            .chunks(getdata_batch)
-            .map(|chunk| chunk.to_vec())
-            .collect();
-        let queue = Arc::new(Mutex::new(VecDeque::from(chunks)));
+        let total_peers = peers.len().saturating_add(1);
+        let chunk_size =
+            adaptive_chunk_size(remaining.len(), total_peers, inflight_per_peer, getdata_batch);
+        let coordinator = Arc::new(Mutex::new(BlockDownloadCoordinator::new(
+            &remaining,
+            chunk_size,
+            getdata_batch,
+            Duration::from_secs(BLOCK_HEDGE_DELAY_SECS),
+        )));
+        let done_notify = Arc::new(Notify::new());
         let multi_peer = !peers.is_empty();
 
         let before = received.len();
         let download_start = Instant::now();
         let mut join_set = JoinSet::new();
         for peer in peers.drain(..) {
-            let queue = Arc::clone(&queue);
+            let coordinator = Arc::clone(&coordinator);
+            let done_notify = Arc::clone(&done_notify);
             join_set.spawn(async move {
                 let mut peer = peer;
-                let outcome = fetch_blocks_on_peer_queue_inner(
+                let outcome = fetch_blocks_on_peer_coordinated(
                     &mut peer,
-                    &queue,
+                    &coordinator,
+                    &done_notify,
                     inflight_per_peer,
                     multi_peer,
                 )
@@ -8070,10 +8244,12 @@ async fn download_blocks_multi(
             });
         }
 
-        let queue_for_block_peer = Arc::clone(&queue);
-        let block_peer_task = fetch_blocks_on_peer_queue_inner(
+        let coordinator_for_primary = Arc::clone(&coordinator);
+        let notify_for_primary = Arc::clone(&done_notify);
+        let block_peer_task = fetch_blocks_on_peer_coordinated(
             block_peer,
-            &queue_for_block_peer,
+            &coordinator_for_primary,
+            &notify_for_primary,
             inflight_per_peer,
             multi_peer,
         );
@@ -8090,11 +8266,23 @@ async fn download_blocks_multi(
 
         let (block_peer_outcome, peer_outcomes) = tokio::join!(block_peer_task, peer_tasks);
 
+        if let Ok(mut guard) = coordinator.lock() {
+            received.extend(guard.received.drain());
+        }
+
+        let mut peer_speeds: Vec<f64> = Vec::new();
         let block_peer_addr = block_peer.addr();
-        if !block_peer_outcome.received.is_empty() {
-            received.extend(block_peer_outcome.received);
+        if block_peer_outcome.blocks_received > 0 {
             if let Some(peer_book) = peer_book {
                 peer_book.record_success(block_peer_addr);
+                peer_book.record_throughput(
+                    block_peer_addr,
+                    block_peer_outcome.bytes_received,
+                    block_peer_outcome.elapsed,
+                );
+            }
+            if let Some(bps) = block_peer_outcome.bps() {
+                peer_speeds.push(bps);
             }
         }
         if let Some(err) = block_peer_outcome.error {
@@ -8107,13 +8295,13 @@ async fn download_blocks_multi(
             }
         }
 
-        let mut next_peers = Vec::new();
+        let mut healthy_peers: Vec<(Peer, Option<f64>)> = Vec::new();
         for (peer, outcome) in peer_outcomes {
             let addr = peer.addr();
-            if !outcome.received.is_empty() {
-                received.extend(outcome.received);
+            if outcome.blocks_received > 0 {
                 if let Some(peer_book) = peer_book {
                     peer_book.record_success(addr);
+                    peer_book.record_throughput(addr, outcome.bytes_received, outcome.elapsed);
                 }
             }
             if let Some(err) = outcome.error {
@@ -8125,6 +8313,37 @@ async fn download_blocks_multi(
                     }
                 }
                 continue;
+            }
+            let bps = outcome.bps();
+            if let Some(speed) = bps {
+                peer_speeds.push(speed);
+            }
+            healthy_peers.push((peer, bps));
+        }
+
+        // Automatically evict chronically slow laggard peers when we have faster peers available
+        // so the refill loop quickly replaces them with high-throughput peers.
+        let median_bps = if peer_speeds.len() >= 3 {
+            peer_speeds.sort_by(|a, b| a.total_cmp(b));
+            peer_speeds[peer_speeds.len() / 2]
+        } else {
+            0.0
+        };
+        let mut next_peers = Vec::with_capacity(healthy_peers.len());
+        for (peer, bps) in healthy_peers {
+            if let Some(speed) = bps {
+                if next_peers.len() + 1 >= 2 && is_chronically_slow_peer(speed, median_bps) {
+                    log_debug!(
+                        "Dropping slow block peer {} ({:.0} KiB/s vs median {:.0} KiB/s)",
+                        peer.addr(),
+                        speed / 1024.0,
+                        median_bps / 1024.0
+                    );
+                    if let Some(peer_book) = peer_book {
+                        peer_book.record_failure(peer.addr());
+                    }
+                    continue;
+                }
             }
             next_peers.push(peer);
         }
@@ -8154,51 +8373,113 @@ async fn download_blocks_multi(
 }
 
 struct BlockPeerFetchOutcome {
-    received: HashMap<fluxd_consensus::Hash256, ReceivedBlock>,
+    blocks_received: u64,
+    bytes_received: u64,
+    elapsed: Duration,
     error: Option<String>,
 }
 
-async fn fetch_blocks_on_peer_queue_inner(
+impl BlockPeerFetchOutcome {
+    fn bps(&self) -> Option<f64> {
+        let secs = self.elapsed.as_secs_f64();
+        if self.bytes_received == 0 || secs <= 0.001 {
+            return None;
+        }
+        Some((self.bytes_received as f64) / secs)
+    }
+}
+
+async fn fetch_blocks_on_peer_coordinated(
     peer: &mut Peer,
-    queue: &Arc<Mutex<VecDeque<Vec<fluxd_consensus::Hash256>>>>,
+    coordinator: &Arc<Mutex<BlockDownloadCoordinator>>,
+    done_notify: &Arc<Notify>,
     inflight_per_peer: usize,
     multi_peer: bool,
 ) -> BlockPeerFetchOutcome {
-    let mut received: HashMap<fluxd_consensus::Hash256, ReceivedBlock> = HashMap::new();
-    let mut inflight: Vec<HashSet<fluxd_consensus::Hash256>> = Vec::new();
+    let addr = peer.addr();
+    let started = Instant::now();
+    let mut blocks_received = 0u64;
+    let mut bytes_received = 0u64;
+    let mut local_inflight: Vec<HashSet<fluxd_consensus::Hash256>> = Vec::new();
+    let inflight_target = inflight_per_peer.max(1);
 
-    let pop_chunk = || -> Option<Vec<fluxd_consensus::Hash256>> {
-        let Ok(mut guard) = queue.lock() else {
+    let finish = |blocks_received, bytes_received, error| {
+        if let Ok(mut guard) = coordinator.lock() {
+            guard.release_peer(addr);
+        }
+        BlockPeerFetchOutcome {
+            blocks_received,
+            bytes_received,
+            elapsed: started.elapsed(),
+            error,
+        }
+    };
+
+    let pop_chunk = |allow_hedge: bool| -> Option<Vec<Hash256>> {
+        let Ok(mut guard) = coordinator.lock() else {
             return None;
         };
-        guard.pop_front()
+        guard.pop_or_hedge(addr, allow_hedge)
     };
 
-    let queue_is_empty = || -> bool {
-        queue.lock().map(|guard| guard.is_empty()).unwrap_or(true)
-    };
-
-    let inflight_target = inflight_per_peer.max(1);
-    while inflight.len() < inflight_target {
-        let Some(chunk) = pop_chunk() else {
+    while local_inflight.len() < inflight_target {
+        let Some(chunk) = pop_chunk(false) else {
             break;
         };
-        if chunk.is_empty() {
-            continue;
-        }
         maybe_log_block_request(chunk.len());
         if let Err(err) = peer.send_getdata_blocks(&chunk).await {
-            return BlockPeerFetchOutcome {
-                received,
-                error: Some(err),
-            };
+            return finish(blocks_received, bytes_received, Some(err));
         }
-        inflight.push(chunk.into_iter().collect());
+        local_inflight.push(chunk.into_iter().collect());
     }
 
     let mut last_block_at = Instant::now();
-    while !inflight.is_empty() {
-        let tail_straggler = multi_peer && queue_is_empty();
+    loop {
+        let (batch_done, queue_empty, peer_has_remaining) = match coordinator.lock() {
+            Ok(guard) => (
+                guard.is_done(),
+                guard.queue_is_empty(),
+                guard.peer_has_remaining(addr),
+            ),
+            Err(_) => return finish(blocks_received, bytes_received, None),
+        };
+        if batch_done {
+            return finish(blocks_received, bytes_received, None);
+        }
+        if !peer_has_remaining {
+            local_inflight.clear();
+        }
+
+        // Refill up to inflight_target from fresh queue or speculative tail hedging.
+        while local_inflight.len() < inflight_target {
+            let Some(chunk) = pop_chunk(multi_peer) else {
+                break;
+            };
+            maybe_log_block_request(chunk.len());
+            if let Err(err) = peer.send_getdata_blocks(&chunk).await {
+                return finish(blocks_received, bytes_received, Some(err));
+            }
+            local_inflight.push(chunk.into_iter().collect());
+            last_block_at = Instant::now();
+        }
+
+        if local_inflight.is_empty() {
+            if !multi_peer {
+                return finish(blocks_received, bytes_received, None);
+            }
+            // Wait briefly for either batch completion or another peer's tail chunk
+            // to cross BLOCK_HEDGE_DELAY_SECS so we can steal/hedge it.
+            tokio::select! {
+                _ = done_notify.notified() => {
+                    return finish(blocks_received, bytes_received, None);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    continue;
+                }
+            }
+        }
+
+        let tail_straggler = multi_peer && queue_empty;
         let idle_limit = if tail_straggler {
             BLOCK_STRAGGLER_IDLE_SECS
         } else {
@@ -8215,62 +8496,62 @@ async fn fetch_blocks_on_peer_queue_inner(
             BLOCK_READ_TIMEOUT_RETRIES
         };
         if last_block_at.elapsed() > Duration::from_secs(idle_limit) {
-            return BlockPeerFetchOutcome {
-                received,
-                error: Some("block peer stalled (no blocks received)".to_string()),
-            };
+            return finish(
+                blocks_received,
+                bytes_received,
+                Some("block peer stalled (no blocks received)".to_string()),
+            );
         }
-        let (command, payload) =
-            match read_message_with_timeout_opts(peer, read_timeout, read_retries).await {
-            Ok(message) => message,
-            Err(err) => {
-                return BlockPeerFetchOutcome {
-                    received,
-                    error: Some(err),
-                };
+
+        let read_res = tokio::select! {
+            biased;
+            _ = done_notify.notified() => {
+                return finish(blocks_received, bytes_received, None);
             }
+            res = read_message_with_timeout_opts(peer, read_timeout, read_retries) => res,
         };
+        let (command, payload) = match read_res {
+            Ok(message) => message,
+            Err(err) => return finish(blocks_received, bytes_received, Some(err)),
+        };
+
         match command.as_str() {
             "block" => {
                 let bytes = payload;
+                let byte_len = bytes.len() as u64;
                 let block = match Block::consensus_decode(&bytes) {
                     Ok(block) => block,
                     Err(err) => {
-                        return BlockPeerFetchOutcome {
-                            received,
-                            error: Some(format!("peer invalid block decode: {err}")),
-                        };
+                        return finish(
+                            blocks_received,
+                            bytes_received,
+                            Some(format!("peer invalid block decode: {err}")),
+                        );
                     }
                 };
                 let hash = block.header.hash();
-                let mut matched = false;
-                if let Some(pos) = inflight.iter_mut().position(|set| set.contains(&hash)) {
-                    matched = true;
-                    let set = &mut inflight[pos];
-                    set.remove(&hash);
-                    if set.is_empty() {
-                        inflight.remove(pos);
-                        while inflight.len() < inflight_target {
-                            let Some(chunk) = pop_chunk() else {
-                                break;
-                            };
-                            if chunk.is_empty() {
-                                continue;
-                            }
-                            maybe_log_block_request(chunk.len());
-                            if let Err(err) = peer.send_getdata_blocks(&chunk).await {
-                                return BlockPeerFetchOutcome {
-                                    received,
-                                    error: Some(err),
-                                };
-                            }
-                            inflight.push(chunk.into_iter().collect());
-                        }
+                let mut matched_local = false;
+                if let Some(pos) = local_inflight.iter_mut().position(|set| set.contains(&hash)) {
+                    matched_local = true;
+                    local_inflight[pos].remove(&hash);
+                    if local_inflight[pos].is_empty() {
+                        local_inflight.remove(pos);
                     }
                 }
-                if matched {
-                    received.insert(hash, ReceivedBlock { block, bytes });
+                let (accepted, done) = match coordinator.lock() {
+                    Ok(mut guard) => {
+                        guard.record_block(addr, hash, ReceivedBlock { block, bytes })
+                    }
+                    Err(_) => (false, true),
+                };
+                if matched_local || accepted {
+                    blocks_received = blocks_received.saturating_add(1);
+                    bytes_received = bytes_received.saturating_add(byte_len);
                     last_block_at = Instant::now();
+                }
+                if done {
+                    done_notify.notify_waiters();
+                    return finish(blocks_received, bytes_received, None);
                 }
             }
             "notfound" => {
@@ -8285,10 +8566,7 @@ async fn fetch_blocks_on_peer_queue_inner(
                     }
                     _ => "peer returned notfound for block request".to_string(),
                 };
-                return BlockPeerFetchOutcome {
-                    received,
-                    error: Some(message),
-                };
+                return finish(blocks_received, bytes_received, Some(message));
             }
             "reject" => {
                 let message = match parse_reject(&payload) {
@@ -8304,25 +8582,14 @@ async fn fetch_blocks_on_peer_queue_inner(
                     }
                     Err(err) => format!("peer sent reject (unparseable): {err}"),
                 };
-                return BlockPeerFetchOutcome {
-                    received,
-                    error: Some(message),
-                };
+                return finish(blocks_received, bytes_received, Some(message));
             }
             _ => {
                 if let Err(err) = handle_aux_message(peer, &command, &payload, None).await {
-                    return BlockPeerFetchOutcome {
-                        received,
-                        error: Some(err),
-                    };
+                    return finish(blocks_received, bytes_received, Some(err));
                 }
             }
         }
-    }
-
-    BlockPeerFetchOutcome {
-        received,
-        error: None,
     }
 }
 
@@ -10486,10 +10753,10 @@ where
         match active_profile {
             RunProfile::Low => {
                 set_default!(getdata_batch, getdata_batch_set, 64);
-                set_default!(block_peers, block_peers_set, 2);
+                set_default!(block_peers, block_peers_set, 3);
                 set_default!(header_peers, header_peers_set, 4);
                 set_default!(tx_peers, tx_peers_set, 1);
-                set_default!(inflight_per_peer, inflight_per_peer_set, 1);
+                set_default!(inflight_per_peer, inflight_per_peer_set, 2);
                 set_default!(header_lead, header_lead_set, DEFAULT_HEADER_LEAD);
 
                 set_default!(mempool_max_mb, mempool_max_mb_set, 64);
@@ -10525,10 +10792,10 @@ where
             }
             RunProfile::High => {
                 set_default!(getdata_batch, getdata_batch_set, 256);
-                set_default!(block_peers, block_peers_set, 6);
+                set_default!(block_peers, block_peers_set, 8);
                 set_default!(header_peers, header_peers_set, 10);
                 set_default!(tx_peers, tx_peers_set, 3);
-                set_default!(inflight_per_peer, inflight_per_peer_set, 2);
+                set_default!(inflight_per_peer, inflight_per_peer_set, 3);
                 set_default!(header_lead, header_lead_set, DEFAULT_HEADER_LEAD);
 
                 set_default!(mempool_max_mb, mempool_max_mb_set, 300);
@@ -12009,5 +12276,68 @@ mod tests {
             vec![39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 27, 23, 15, 0]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_download_coordinator_hedges_slow_tail_chunks_and_detects_laggards() {
+        // Adaptive chunking keeps chunks nimble across many peers.
+        assert_eq!(adaptive_chunk_size(1024, 6, 2, 128), 42);
+        assert_eq!(adaptive_chunk_size(64, 6, 2, 128), 16);
+        assert_eq!(adaptive_chunk_size(1024, 1, 2, 128), 128);
+
+        // Slow peer detection evicts a 20 KiB/s laggard when median is 4 MiB/s.
+        assert!(is_chronically_slow_peer(20.0 * 1024.0, 4.0 * 1024.0 * 1024.0));
+        assert!(!is_chronically_slow_peer(2.0 * 1024.0 * 1024.0, 4.0 * 1024.0 * 1024.0));
+        assert!(!is_chronically_slow_peer(50.0 * 1024.0, 80.0 * 1024.0));
+
+        // Speculative hedging lets fast peer steal unreceived blocks from slow peer.
+        let slow: SocketAddr = "10.0.0.1:16125".parse().unwrap();
+        let fast: SocketAddr = "10.0.0.2:16125".parse().unwrap();
+        let hashes = vec![[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+        let mut coord = BlockDownloadCoordinator::new(&hashes, 2, 128, Duration::ZERO);
+
+        let c1 = coord.pop_or_hedge(slow, true).expect("chunk 1 for slow");
+        let c2 = coord.pop_or_hedge(fast, true).expect("chunk 2 for fast");
+        assert_eq!(c1.len(), 2);
+        assert_eq!(c2.len(), 2);
+
+        let dummy_block = |h: Hash256| ReceivedBlock {
+            block: Block {
+                header: BlockHeader {
+                    version: fluxd_primitives::block::CURRENT_VERSION,
+                    prev_block: h,
+                    merkle_root: [0u8; 32],
+                    final_sapling_root: [0u8; 32],
+                    time: 0,
+                    bits: 0,
+                    nonce: [0u8; 32],
+                    solution: Vec::new(),
+                    nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+                    block_sig: Vec::new(),
+                },
+                transactions: Vec::new(),
+            },
+            bytes: vec![0u8; 1024],
+        };
+
+        // Fast peer finishes chunk 2.
+        for h in c2 {
+            let (accepted, done) = coord.record_block(fast, h, dummy_block(h));
+            assert!(accepted);
+            assert!(!done);
+        }
+        // Slow peer hasn't delivered chunk 1; fast peer hedges it immediately (hedge_delay=0).
+        let hedged = coord.pop_or_hedge(fast, true).expect("hedged chunk");
+        assert_eq!(hedged.len(), 2);
+        // Second hedge on the same chunk must NOT duplicate.
+        assert!(coord.pop_or_hedge(fast, true).is_none());
+
+        // Fast peer delivers hedged blocks -> batch completes immediately!
+        let (acc1, done1) = coord.record_block(fast, hedged[0], dummy_block(hedged[0]));
+        assert!(acc1 && !done1);
+        let (acc2, done2) = coord.record_block(fast, hedged[1], dummy_block(hedged[1]));
+        assert!(acc2 && done2);
+        assert!(coord.is_done());
+        assert_eq!(coord.received.len(), 4);
     }
 }
