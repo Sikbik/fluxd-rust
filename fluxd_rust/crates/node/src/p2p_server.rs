@@ -110,6 +110,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
     fee_estimator: Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
+    block_announce: broadcast::Sender<Hash256>,
 ) -> Result<(), String> {
     let local_addr = listener.local_addr().ok();
     if let Some(addr) = local_addr {
@@ -151,6 +152,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let fee_estimator = Arc::clone(&fee_estimator);
         let flags = flags.clone();
         let tx_announce = tx_announce.clone();
+        let block_announce = block_announce.clone();
 
         tokio::spawn(async move {
             if let Err(err) = handle_inbound_peer(
@@ -168,6 +170,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 fee_estimator,
                 flags,
                 tx_announce,
+                block_announce,
             )
             .await
             {
@@ -183,6 +186,7 @@ pub async fn bind_inbound_p2p(bind_addr: SocketAddr) -> Result<TcpListener, Stri
         .map_err(|err| format!("failed to bind p2p listener {bind_addr}: {err}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     stream: tokio::net::TcpStream,
     remote_addr: SocketAddr,
@@ -198,6 +202,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     fee_estimator: Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
+    block_announce: broadcast::Sender<Hash256>,
 ) -> Result<(), String> {
     let mut peer = Peer::from_inbound(
         stream,
@@ -221,9 +226,12 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     }
 
     let mut announce_rx = tx_announce.subscribe();
+    let mut block_announce_rx = block_announce.subscribe();
     let mut known: HashSet<Hash256> = HashSet::new();
     let mut requested: HashSet<Hash256> = HashSet::new();
     let mut peer_fee_filter_per_kb: i64 = 0;
+    let mut peer_prefers_headers = false;
+    let mut peer_wants_cmpct_hb = false;
     let mut limiter = InboundRateLimiter::new();
 
     let _ = peer
@@ -265,6 +273,8 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &mut known,
                     &mut requested,
                     &mut peer_fee_filter_per_kb,
+                    &mut peer_prefers_headers,
+                    &mut peer_wants_cmpct_hb,
                 ).await?;
             }
             announced = announce_rx.recv() => {
@@ -282,12 +292,63 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 }
             }
+            new_block = block_announce_rx.recv() => {
+                match new_block {
+                    Ok(block_hash) => {
+                        announce_block_limited(
+                            &mut peer,
+                            &mut limiter,
+                            chainstate.as_ref(),
+                            block_hash,
+                            peer_prefers_headers,
+                            peer_wants_cmpct_hb,
+                        )
+                        .await?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+            }
         }
     }
 
     Ok(())
 }
 
+async fn announce_block_limited<S: KeyValueStore>(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    chainstate: &ChainState<S>,
+    block_hash: Hash256,
+    peer_prefers_headers: bool,
+    peer_wants_cmpct_hb: bool,
+) -> Result<(), String> {
+    if peer_wants_cmpct_hb {
+        if let Ok(Some(location)) = chainstate.block_location(&block_hash) {
+            if let Ok(block_bytes) = chainstate.read_block(location) {
+                if let Ok(block) = Block::consensus_decode(&block_bytes) {
+                    let nonce: u64 = rand::random();
+                    if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
+                        if let Ok(payload) = build_cmpctblock_payload(&cmpct) {
+                            return send_message_limited(peer, limiter, "cmpctblock", &payload)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if peer_prefers_headers {
+        if let Ok(Some(header_bytes)) = chainstate.block_header_bytes(&block_hash) {
+            let payload = build_headers_payload(&[header_bytes]);
+            return send_message_limited(peer, limiter, "headers", &payload).await;
+        }
+    }
+    let payload = build_inv_payload(&[block_hash], MSG_BLOCK);
+    send_message_limited(peer, limiter, "inv", &payload).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_inbound_message<S: KeyValueStore>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
@@ -306,6 +367,8 @@ async fn handle_inbound_message<S: KeyValueStore>(
     known: &mut HashSet<Hash256>,
     requested: &mut HashSet<Hash256>,
     peer_fee_filter_per_kb: &mut i64,
+    peer_prefers_headers: &mut bool,
+    peer_wants_cmpct_hb: &mut bool,
 ) -> Result<(), String> {
     match command {
         "ping" => send_message_limited(peer, limiter, "pong", payload).await?,
@@ -334,9 +397,15 @@ async fn handle_inbound_message<S: KeyValueStore>(
             }
         }
         "getheaders" => handle_getheaders(peer, limiter, chainstate, params, payload).await?,
-        "sendheaders" => {}
+        "sendheaders" => {
+            *peer_prefers_headers = true;
+        }
         "sendcmpct" => {
-            let _ = parse_sendcmpct(payload);
+            if let Ok((announce, version)) = parse_sendcmpct(payload) {
+                if version == 1 {
+                    *peer_wants_cmpct_hb = announce;
+                }
+            }
         }
         "getblocktxn" => handle_getblocktxn(peer, limiter, chainstate, payload).await?,
         "inv" => handle_inv(peer, mempool, payload, known, requested).await?,

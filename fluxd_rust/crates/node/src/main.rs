@@ -48,6 +48,7 @@ mod mempool;
 mod p2p;
 mod p2p_server;
 mod peer_book;
+mod pon_minter;
 mod rpc;
 mod stats;
 mod tui;
@@ -400,6 +401,7 @@ static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::O
 static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeIdentity>> =
     std::sync::OnceLock::new();
 static BLOCK_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
+static BLOCK_ANNOUNCE: std::sync::OnceLock<broadcast::Sender<Hash256>> = std::sync::OnceLock::new();
 
 pub(crate) fn zmq_publisher() -> Option<&'static Arc<zmq::ZmqPublisher>> {
     ZMQ_PUBLISHER.get()
@@ -412,6 +414,12 @@ pub(crate) fn active_fluxnode() -> Option<&'static Arc<active_fluxnode::ActiveFl
 pub(crate) fn notify_new_block() {
     if let Some(notify) = BLOCK_NOTIFY.get() {
         notify.notify_waiters();
+    }
+}
+
+pub(crate) fn announce_new_block(hash: Hash256) {
+    if let Some(tx) = BLOCK_ANNOUNCE.get() {
+        let _ = tx.send(hash);
     }
 }
 
@@ -1973,6 +1981,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let fee_estimator = Arc::new(Mutex::new(fee_estimator));
 
     let (tx_announce, _) = broadcast::channel::<Hash256>(TX_ANNOUNCE_QUEUE);
+    let (block_announce, _) = broadcast::channel::<Hash256>(256);
+    let _ = BLOCK_ANNOUNCE.set(block_announce.clone());
 
     let wallet_start = Instant::now();
     let wallet =
@@ -2407,6 +2417,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let fee_estimator = Arc::clone(&fee_estimator);
         let flags = flags.clone();
         let tx_announce = tx_announce.clone();
+        let block_announce = block_announce.clone();
         tokio::spawn(async move {
             if let Err(err) = p2p_server::serve_inbound_p2p(
                 listener,
@@ -2422,6 +2433,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 fee_estimator,
                 flags,
                 tx_announce,
+                block_announce,
             )
             .await
             {
@@ -2629,6 +2641,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let relay_fee_estimator = Arc::clone(&fee_estimator);
         let relay_flags = flags.clone();
         let relay_tx_announce = tx_announce.clone();
+        let relay_block_announce = block_announce.clone();
         let relay_target = config.tx_peers;
         tokio::spawn(async move {
             if let Err(err) = tx_relay::tx_relay_loop(
@@ -2642,6 +2655,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 relay_fee_estimator,
                 relay_flags,
                 relay_tx_announce,
+                relay_block_announce,
                 relay_target,
             )
             .await
@@ -2690,6 +2704,37 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             )
             .await;
         });
+        if identity.pon_minter_enabled {
+            let pm_identity = Arc::clone(&identity);
+            let pm_chainstate = Arc::clone(&chainstate);
+            let pm_write_lock = Arc::clone(&write_lock);
+            let pm_mempool = Arc::clone(&mempool);
+            let pm_policy = Arc::clone(&mempool_policy);
+            let pm_fee_estimator = Arc::clone(&fee_estimator);
+            let pm_peer_registry = Arc::clone(&peer_registry);
+            let pm_params = Arc::clone(&params);
+            let pm_flags = flags.clone();
+            let pm_block_announce = block_announce.clone();
+            let pm_block_notify = Arc::clone(&block_notify);
+            let pm_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                pon_minter::pon_minter_loop(
+                    pm_identity,
+                    pm_chainstate,
+                    pm_write_lock,
+                    pm_mempool,
+                    pm_policy,
+                    pm_fee_estimator,
+                    pm_peer_registry,
+                    pm_params,
+                    pm_flags,
+                    pm_block_announce,
+                    pm_block_notify,
+                    pm_shutdown,
+                )
+                .await;
+            });
+        }
         Some(identity)
     } else {
         None
@@ -9696,6 +9741,15 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             );
             ibd_guard.maybe_flush_threshold()?;
             notify_new_block();
+            let header_height = chainstate
+                .best_header()
+                .ok()
+                .flatten()
+                .map(|h| h.height)
+                .unwrap_or(verified_block.height);
+            if header_height.saturating_sub(verified_block.height) <= 2 {
+                announce_new_block(hash);
+            }
 
             pending.pop_front();
             continue;

@@ -13867,6 +13867,11 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
                 );
             }
         }
+        if let Some(zmq_pub) = crate::zmq_publisher() {
+            zmq_pub.notify_block_committed(&hash, height, Some(&bytes));
+        }
+        crate::notify_new_block();
+        crate::announce_new_block(hash);
         return Ok(map_result(Value::Null));
     }
 

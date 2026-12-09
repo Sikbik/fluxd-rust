@@ -4,8 +4,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
+use fluxd_consensus::constants::MAX_CMPCTBLOCK_DEPTH;
 use fluxd_consensus::params::ChainParams;
 use fluxd_consensus::Hash256;
+use fluxd_primitives::block::{Block, BlockHeader};
+use fluxd_primitives::compact_block::{BlockTransactions, CompactBlock};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_storage::KeyValueStore;
 use tokio::sync::broadcast;
@@ -13,7 +16,9 @@ use tokio::task::JoinSet;
 
 use crate::mempool;
 use crate::p2p::{
-    parse_feefilter, parse_inv, parse_pong_nonce, parse_reject, InventoryVector, Peer, MSG_TX,
+    build_blocktxn_payload, build_cmpctblock_payload, parse_feefilter, parse_getblocktxn,
+    parse_inv, parse_pong_nonce, parse_reject, parse_sendcmpct, InventoryVector, Peer, MSG_BLOCK,
+    MSG_CMPCT_BLOCK, MSG_TX,
 };
 use crate::stats::MempoolMetrics;
 
@@ -31,6 +36,7 @@ const TX_REBROADCAST_INTERVAL: Duration = Duration::from_secs(60);
 const TX_REBROADCAST_MIN_AGE_SECS: u64 = 60;
 const TX_REBROADCAST_BATCH: usize = 256;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
@@ -42,6 +48,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
     fee_estimator: Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
+    block_announce: broadcast::Sender<Hash256>,
     peer_target: usize,
 ) -> Result<(), String> {
     if peer_target == 0 {
@@ -80,6 +87,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                         let fee_estimator = Arc::clone(&fee_estimator);
                         let flags = flags.clone();
                         let tx_announce = tx_announce.clone();
+                        let block_announce = block_announce.clone();
                         join_set.spawn(async move {
                             let addr = peer.addr();
                             let result = tx_relay_peer(
@@ -93,6 +101,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                                 fee_estimator,
                                 flags,
                                 tx_announce,
+                                block_announce,
                             )
                             .await;
                             if let Err(err) = &result {
@@ -134,12 +143,16 @@ async fn tx_relay_peer<S: KeyValueStore>(
     fee_estimator: Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
+    block_announce: broadcast::Sender<Hash256>,
 ) -> Result<(), String> {
     let mut announce_rx = tx_announce.subscribe();
+    let mut block_announce_rx = block_announce.subscribe();
     let mut known: HashSet<Hash256> = HashSet::new();
     let mut requested: HashSet<Hash256> = HashSet::new();
     let mut reject_stats = TxRejectStats::new();
     let mut peer_fee_filter_per_kb: i64 = 0;
+    let mut peer_prefers_headers = false;
+    let mut peer_wants_cmpct_hb = false;
     let mut last_recv = Instant::now();
     let mut pending_ping: Option<(u64, Instant)> = None;
     let mut liveness_tick = tokio::time::interval(PEER_LIVENESS_TICK);
@@ -207,6 +220,8 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     &mut requested,
                     &mut reject_stats,
                     &mut peer_fee_filter_per_kb,
+                    &mut peer_prefers_headers,
+                    &mut peer_wants_cmpct_hb,
                 )
                 .await?;
             }
@@ -263,8 +278,55 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 }
             }
+            new_block = block_announce_rx.recv() => {
+                match new_block {
+                    Ok(block_hash) => {
+                        announce_block_to_outbound(
+                            &mut peer,
+                            chainstate.as_ref(),
+                            block_hash,
+                            peer_prefers_headers,
+                            peer_wants_cmpct_hb,
+                        )
+                        .await?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+            }
         }
     }
+}
+
+async fn announce_block_to_outbound<S: KeyValueStore>(
+    peer: &mut Peer,
+    chainstate: &ChainState<S>,
+    block_hash: Hash256,
+    peer_prefers_headers: bool,
+    peer_wants_cmpct_hb: bool,
+) -> Result<(), String> {
+    if peer_wants_cmpct_hb {
+        if let Ok(Some(location)) = chainstate.block_location(&block_hash) {
+            if let Ok(block_bytes) = chainstate.read_block(location) {
+                if let Ok(block) = Block::consensus_decode(&block_bytes) {
+                    let nonce: u64 = rand::random();
+                    if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
+                        if let Ok(payload) = build_cmpctblock_payload(&cmpct) {
+                            return peer.send_message("cmpctblock", &payload).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if peer_prefers_headers {
+        if let Ok(Some(header_bytes)) = chainstate.block_header_bytes(&block_hash) {
+            if let Ok(header) = BlockHeader::consensus_decode(&header_bytes) {
+                return peer.send_headers(&[header]).await;
+            }
+        }
+    }
+    peer.send_inv_blocks(&[block_hash]).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,6 +347,8 @@ async fn handle_peer_message<S: KeyValueStore>(
     requested: &mut HashSet<Hash256>,
     reject_stats: &mut TxRejectStats,
     peer_fee_filter_per_kb: &mut i64,
+    peer_prefers_headers: &mut bool,
+    peer_wants_cmpct_hb: &mut bool,
 ) -> Result<(), String> {
     match command {
         "inv" => {
@@ -487,30 +551,110 @@ async fn handle_peer_message<S: KeyValueStore>(
                 *peer_fee_filter_per_kb = filter;
             }
         }
+        "sendheaders" => {
+            *peer_prefers_headers = true;
+        }
+        "sendcmpct" => {
+            if let Ok((announce, version)) = parse_sendcmpct(payload) {
+                if version == 1 {
+                    *peer_wants_cmpct_hb = announce;
+                }
+            }
+        }
+        "getblocktxn" => {
+            if let Ok(req) = parse_getblocktxn(payload) {
+                if let Ok(Some(loc)) = chainstate.block_location(&req.block_hash) {
+                    if let Ok(block_bytes) = chainstate.read_block(loc) {
+                        if let Ok(block) = Block::consensus_decode(&block_bytes) {
+                            let mut txn = Vec::with_capacity(req.indexes.len());
+                            let mut ok = true;
+                            for &idx in &req.indexes {
+                                if let Some(tx) = block.transactions.get(idx as usize) {
+                                    txn.push(tx.clone());
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                let resp = BlockTransactions {
+                                    block_hash: req.block_hash,
+                                    txn,
+                                };
+                                if let Ok(out) = build_blocktxn_payload(&resp) {
+                                    peer.send_message("blocktxn", &out).await?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         "getdata" => {
             let vectors = parse_inv(payload)?;
-            let txids = inventory_txids(&vectors);
-            if txids.is_empty() {
-                return Ok(());
-            }
-            let mut seen = HashSet::with_capacity(txids.len().min(MAX_TX_GETDATA_SERVE));
-            let mut served = 0usize;
-            for txid in txids {
-                if !seen.insert(txid) {
-                    continue;
-                }
-                if served >= MAX_TX_GETDATA_SERVE {
-                    break;
-                }
-                let raw = {
-                    let guard = mempool
-                        .lock()
-                        .map_err(|_| "mempool lock poisoned".to_string())?;
-                    guard.get(&txid).map(|entry| entry.raw.clone())
-                };
-                if let Some(raw) = raw {
-                    peer.send_message("tx", &raw).await?;
-                    served += 1;
+            let mut seen_tx = HashSet::with_capacity(vectors.len().min(MAX_TX_GETDATA_SERVE));
+            let mut served_tx = 0usize;
+            let mut served_blocks = 0usize;
+            const MAX_RELAY_BLOCK_GETDATA_SERVE: usize = 16;
+            for vector in vectors {
+                match vector.inv_type {
+                    MSG_TX => {
+                        if !seen_tx.insert(vector.hash) || served_tx >= MAX_TX_GETDATA_SERVE {
+                            continue;
+                        }
+                        let raw = {
+                            let guard = mempool
+                                .lock()
+                                .map_err(|_| "mempool lock poisoned".to_string())?;
+                            guard.get(&vector.hash).map(|entry| entry.raw.clone())
+                        };
+                        if let Some(raw) = raw {
+                            peer.send_message("tx", &raw).await?;
+                            served_tx += 1;
+                        }
+                    }
+                    MSG_BLOCK | MSG_CMPCT_BLOCK => {
+                        if served_blocks >= MAX_RELAY_BLOCK_GETDATA_SERVE {
+                            continue;
+                        }
+                        let Ok(Some(location)) = chainstate.block_location(&vector.hash) else {
+                            continue;
+                        };
+                        let Ok(block_bytes) = chainstate.read_block(location) else {
+                            continue;
+                        };
+                        if vector.inv_type == MSG_CMPCT_BLOCK {
+                            let tip_height = chainstate
+                                .best_block()
+                                .ok()
+                                .flatten()
+                                .map(|t| t.height)
+                                .unwrap_or(0);
+                            let block_height = chainstate
+                                .header_entry(&vector.hash)
+                                .ok()
+                                .flatten()
+                                .map(|e| e.height)
+                                .unwrap_or(-1);
+                            if block_height >= 0
+                                && tip_height.saturating_sub(block_height) <= MAX_CMPCTBLOCK_DEPTH
+                            {
+                                if let Ok(block) = Block::consensus_decode(&block_bytes) {
+                                    let nonce: u64 = rand::random();
+                                    if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
+                                        if let Ok(out) = build_cmpctblock_payload(&cmpct) {
+                                            peer.send_message("cmpctblock", &out).await?;
+                                            served_blocks += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        peer.send_message("block", &block_bytes).await?;
+                        served_blocks += 1;
+                    }
+                    _ => {}
                 }
             }
         }
