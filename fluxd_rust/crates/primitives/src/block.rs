@@ -106,6 +106,17 @@ impl BlockHeader {
         Ok(header)
     }
 
+    /// Decodes ONLY the leading block header from a serialized block payload
+    /// without parsing the transactions that follow.
+    pub fn consensus_decode_prefix(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut decoder = Decoder::new(bytes);
+        let header = Self::consensus_decode_from(&mut decoder, true)?;
+        if decoder.is_empty() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        Ok(header)
+    }
+
     pub fn consensus_decode_for_hash(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut decoder = Decoder::new(bytes);
         let header = Self::consensus_decode_from(&mut decoder, false)?;
@@ -365,5 +376,36 @@ mod tests {
             ..pow_small
         };
         assert_eq!(pon.hash(), sha256d(&pon.consensus_encode_for_hash()));
+    }
+
+    #[test]
+    fn consensus_decode_prefix_reads_header_without_decoding_transactions() {
+        let header = BlockHeader {
+            version: PON_VERSION,
+            prev_block: [5u8; 32],
+            merkle_root: [6u8; 32],
+            final_sapling_root: [7u8; 32],
+            time: 1_750_000_000,
+            bits: 0x1e0ffff0,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint {
+                hash: [8u8; 32],
+                index: 2,
+            },
+            block_sig: vec![0x30; 64],
+        };
+        let header_bytes = header.consensus_encode();
+        // Header-only buffer without any tx payload must be rejected as truncated.
+        assert!(matches!(
+            BlockHeader::consensus_decode_prefix(&header_bytes),
+            Err(DecodeError::UnexpectedEof)
+        ));
+
+        let mut payload = header_bytes;
+        payload.extend_from_slice(&[0xff, 0xff, 0xff]); // arbitrary trailing body bytes
+        let decoded = BlockHeader::consensus_decode_prefix(&payload).expect("decode prefix");
+        assert_eq!(decoded, header);
+        assert_eq!(decoded.hash(), header.hash());
     }
 }

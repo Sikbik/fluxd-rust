@@ -1001,7 +1001,6 @@ struct HeaderCursor {
 struct VerifyJob {
     hash: fluxd_consensus::Hash256,
     height: i32,
-    block: Arc<Block>,
     bytes: Arc<Vec<u8>>,
     pre_flags: Arc<ValidationFlags>,
     consensus: Arc<fluxd_consensus::params::ConsensusParams>,
@@ -1012,14 +1011,14 @@ struct VerifyJob {
 }
 
 struct ReceivedBlock {
-    block: Block,
+    prev_block: Hash256,
     bytes: Vec<u8>,
 }
 
 struct VerifyResult {
     hash: fluxd_consensus::Hash256,
     height: i32,
-    block: Arc<Block>,
+    block: Option<Arc<Block>>,
     bytes: Arc<Vec<u8>>,
     txids: Vec<fluxd_consensus::Hash256>,
     needs_shielded: bool,
@@ -1075,9 +1074,42 @@ impl VerifyPool {
                 .name(format!("fluxd-verify-{idx}"))
                 .spawn(move || {
                     while let Ok(job) = verify_rx.recv() {
+                        let block = match Block::consensus_decode(job.bytes.as_slice()) {
+                            Ok(block) => {
+                                if block.header.hash() != job.hash {
+                                    let _ = job.event_tx.send(PipelineEvent::Verify(VerifyResult {
+                                        hash: job.hash,
+                                        height: job.height,
+                                        block: None,
+                                        bytes: job.bytes,
+                                        txids: Vec::new(),
+                                        needs_shielded: false,
+                                        error: Some((
+                                            "peer invalid block decode: header hash mismatch"
+                                                .to_string(),
+                                            true,
+                                        )),
+                                    }));
+                                    continue;
+                                }
+                                Arc::new(block)
+                            }
+                            Err(err) => {
+                                let _ = job.event_tx.send(PipelineEvent::Verify(VerifyResult {
+                                    hash: job.hash,
+                                    height: job.height,
+                                    block: None,
+                                    bytes: job.bytes,
+                                    txids: Vec::new(),
+                                    needs_shielded: false,
+                                    error: Some((format!("peer invalid block decode: {err}"), true)),
+                                }));
+                                continue;
+                            }
+                        };
                         let block_size = u32::try_from(job.bytes.len()).unwrap_or(u32::MAX);
                         let (txids, error) = match validate_block_with_txids_and_size(
-                            job.block.as_ref(),
+                            block.as_ref(),
                             job.height,
                             &job.consensus,
                             &job.pre_flags,
@@ -1095,14 +1127,14 @@ impl VerifyPool {
                         let mut needs_shielded = false;
                         if error.is_none()
                             && job.shielded_enabled
-                            && block_needs_shielded(job.block.as_ref())
+                            && block_needs_shielded(block.as_ref())
                         {
                             if let Some(params) = job.shielded_params {
                                 needs_shielded = true;
                                 let shielded_job = ShieldedJob {
                                     hash: job.hash,
                                     height: job.height,
-                                    block: Arc::clone(&job.block),
+                                    block: Arc::clone(&block),
                                     consensus: Arc::clone(&job.consensus),
                                     params,
                                     validation_metrics: job.validation_metrics,
@@ -1112,7 +1144,7 @@ impl VerifyPool {
                                     let _ = job.event_tx.send(PipelineEvent::Verify(VerifyResult {
                                         hash: job.hash,
                                         height: job.height,
-                                        block: job.block,
+                                        block: Some(block),
                                         bytes: job.bytes,
                                         txids,
                                         needs_shielded,
@@ -1125,7 +1157,7 @@ impl VerifyPool {
                         let _ = job.event_tx.send(PipelineEvent::Verify(VerifyResult {
                             hash: job.hash,
                             height: job.height,
-                            block: job.block,
+                            block: Some(block),
                             bytes: job.bytes,
                             txids,
                             needs_shielded,
@@ -2604,7 +2636,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         Arc::clone(&fee_estimator),
         Arc::clone(&sync_metrics),
         Arc::clone(&params),
-        addr_book.as_ref(),
+        Arc::clone(&addr_book),
         &block_peer_ctx,
         Some(header_peer_book.as_ref()),
         &flags,
@@ -6829,7 +6861,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     fee_estimator: Arc<Mutex<fee_estimator::FeeEstimator>>,
     metrics: Arc<SyncMetrics>,
     params: Arc<ChainParams>,
-    addr_book: &AddrBook,
+    addr_book: Arc<AddrBook>,
     peer_ctx: &PeerContext,
     peer_book: Option<&HeaderPeerBook>,
     flags: &ValidationFlags,
@@ -6918,7 +6950,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 params.as_ref(),
                 best_block_height,
                 best_header_height,
-                addr_book,
+                addr_book.as_ref(),
                 peer_ctx,
                 peer_book,
             )
@@ -6965,7 +6997,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 needed,
                 start_height,
                 best_header_height,
-                Some(addr_book),
+                Some(addr_book.as_ref()),
                 peer_ctx,
                 peer_book,
             )
@@ -7026,7 +7058,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                     params.as_ref(),
                     start_height,
                     best_header_height,
-                    addr_book,
+                    addr_book.as_ref(),
                     peer_ctx,
                     peer_book,
                 )
@@ -7045,7 +7077,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                         block_peers_target,
                         start_height,
                         best_header_height,
-                        Some(addr_book),
+                        Some(addr_book.as_ref()),
                         peer_ctx,
                         peer_book,
                     )
@@ -7065,6 +7097,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 block_peer,
                 block_peers,
                 peer_book,
+                Some((Arc::clone(&addr_book), params.default_port)),
                 Arc::clone(&metrics),
                 &missing,
                 getdata_batch,
@@ -7147,7 +7180,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                         params.as_ref(),
                         start_height,
                         best_header_height,
-                        addr_book,
+                        addr_book.as_ref(),
                         peer_ctx,
                         peer_book,
                     )
@@ -7166,7 +7199,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                             block_peers_target,
                             start_height,
                             best_header_height,
-                            Some(addr_book),
+                            Some(addr_book.as_ref()),
                             peer_ctx,
                             peer_book,
                         )
@@ -8089,6 +8122,7 @@ async fn download_blocks(
     peer: &mut Peer,
     block_peers: &mut Vec<Peer>,
     peer_book: Option<&HeaderPeerBook>,
+    addr_harvest: Option<(Arc<AddrBook>, u16)>,
     metrics: Arc<SyncMetrics>,
     hashes: &[fluxd_consensus::Hash256],
     getdata_batch: usize,
@@ -8102,6 +8136,7 @@ async fn download_blocks(
         let addr = peer.addr();
         let result = download_blocks_single(
             peer,
+            addr_harvest,
             Arc::clone(&metrics),
             hashes,
             getdata_batch,
@@ -8126,6 +8161,7 @@ async fn download_blocks(
         peer,
         block_peers,
         peer_book,
+        addr_harvest,
         metrics,
         hashes,
         getdata_batch,
@@ -8136,6 +8172,7 @@ async fn download_blocks(
 
 async fn download_blocks_single(
     peer: &mut Peer,
+    addr_harvest: Option<(Arc<AddrBook>, u16)>,
     metrics: Arc<SyncMetrics>,
     hashes: &[fluxd_consensus::Hash256],
     getdata_batch: usize,
@@ -8146,7 +8183,8 @@ async fn download_blocks_single(
         .map(|chunk| chunk.to_vec())
         .collect();
     let download_start = Instant::now();
-    let received = fetch_blocks_on_peer_inner(peer, chunks, inflight_per_peer).await?;
+    let received =
+        fetch_blocks_on_peer_inner(peer, chunks, inflight_per_peer, addr_harvest).await?;
     metrics.record_download(received.len() as u64, download_start.elapsed());
     Ok(received)
 }
@@ -8319,6 +8357,7 @@ async fn download_blocks_multi(
     block_peer: &mut Peer,
     block_peers: &mut Vec<Peer>,
     peer_book: Option<&HeaderPeerBook>,
+    addr_harvest: Option<(Arc<AddrBook>, u16)>,
     metrics: Arc<SyncMetrics>,
     hashes: &[fluxd_consensus::Hash256],
     getdata_batch: usize,
@@ -8363,6 +8402,9 @@ async fn download_blocks_multi(
         for peer in peers.drain(..) {
             let coordinator = Arc::clone(&coordinator);
             let done_notify = Arc::clone(&done_notify);
+            let peer_harvest = addr_harvest
+                .as_ref()
+                .map(|(book, port)| (Arc::clone(book), *port));
             join_set.spawn(async move {
                 let mut peer = peer;
                 let outcome = fetch_blocks_on_peer_coordinated(
@@ -8371,6 +8413,7 @@ async fn download_blocks_multi(
                     &done_notify,
                     inflight_per_peer,
                     multi_peer,
+                    peer_harvest,
                 )
                 .await;
                 (peer, outcome)
@@ -8379,12 +8422,16 @@ async fn download_blocks_multi(
 
         let coordinator_for_primary = Arc::clone(&coordinator);
         let notify_for_primary = Arc::clone(&done_notify);
+        let primary_harvest = addr_harvest
+            .as_ref()
+            .map(|(book, port)| (Arc::clone(book), *port));
         let block_peer_task = fetch_blocks_on_peer_coordinated(
             block_peer,
             &coordinator_for_primary,
             &notify_for_primary,
             inflight_per_peer,
             multi_peer,
+            primary_harvest,
         );
         let peer_tasks = async move {
             let mut out = Vec::new();
@@ -8528,6 +8575,7 @@ async fn fetch_blocks_on_peer_coordinated(
     done_notify: &Arc<Notify>,
     inflight_per_peer: usize,
     multi_peer: bool,
+    addr_harvest: Option<(Arc<AddrBook>, u16)>,
 ) -> BlockPeerFetchOutcome {
     let addr = peer.addr();
     let started = Instant::now();
@@ -8652,8 +8700,10 @@ async fn fetch_blocks_on_peer_coordinated(
             "block" => {
                 let bytes = payload;
                 let byte_len = bytes.len() as u64;
-                let block = match Block::consensus_decode(&bytes) {
-                    Ok(block) => block,
+                // Decode ONLY the header prefix on the async network thread; full transaction
+                // and script deserialization runs in parallel across VerifyPool worker threads.
+                let header = match BlockHeader::consensus_decode_prefix(&bytes) {
+                    Ok(header) => header,
                     Err(err) => {
                         return finish(
                             blocks_received,
@@ -8662,7 +8712,8 @@ async fn fetch_blocks_on_peer_coordinated(
                         );
                     }
                 };
-                let hash = block.header.hash();
+                let hash = header.hash();
+                let prev_block = header.prev_block;
                 let mut matched_local = false;
                 if let Some(pos) = local_inflight.iter_mut().position(|set| set.contains(&hash)) {
                     matched_local = true;
@@ -8673,7 +8724,7 @@ async fn fetch_blocks_on_peer_coordinated(
                 }
                 let (accepted, done) = match coordinator.lock() {
                     Ok(mut guard) => {
-                        guard.record_block(addr, hash, ReceivedBlock { block, bytes })
+                        guard.record_block(addr, hash, ReceivedBlock { prev_block, bytes })
                     }
                     Err(_) => (false, true),
                 };
@@ -8718,7 +8769,10 @@ async fn fetch_blocks_on_peer_coordinated(
                 return finish(blocks_received, bytes_received, Some(message));
             }
             _ => {
-                if let Err(err) = handle_aux_message(peer, &command, &payload, None).await {
+                let harvest_ref = addr_harvest
+                    .as_ref()
+                    .map(|(book, port)| (book.as_ref(), *port));
+                if let Err(err) = handle_aux_message(peer, &command, &payload, harvest_ref).await {
                     return finish(blocks_received, bytes_received, Some(err));
                 }
             }
@@ -8730,6 +8784,7 @@ async fn fetch_blocks_on_peer_inner(
     peer: &mut Peer,
     chunks: Vec<Vec<fluxd_consensus::Hash256>>,
     inflight_per_peer: usize,
+    addr_harvest: Option<(Arc<AddrBook>, u16)>,
 ) -> Result<HashMap<fluxd_consensus::Hash256, ReceivedBlock>, String> {
     let mut received: HashMap<fluxd_consensus::Hash256, ReceivedBlock> = HashMap::new();
     if chunks.is_empty() {
@@ -8762,9 +8817,10 @@ async fn fetch_blocks_on_peer_inner(
         match command.as_str() {
             "block" => {
                 let bytes = payload;
-                let block = Block::consensus_decode(&bytes)
+                let header = BlockHeader::consensus_decode_prefix(&bytes)
                     .map_err(|err| format!("peer invalid block decode: {err}"))?;
-                let hash = block.header.hash();
+                let hash = header.hash();
+                let prev_block = header.prev_block;
                 let mut matched = false;
                 if let Some(pos) = inflight.iter_mut().position(|set| set.contains(&hash)) {
                     matched = true;
@@ -8782,7 +8838,7 @@ async fn fetch_blocks_on_peer_inner(
                     }
                 }
                 if matched {
-                    received.insert(hash, ReceivedBlock { block, bytes });
+                    received.insert(hash, ReceivedBlock { prev_block, bytes });
                     last_block_at = Instant::now();
                 }
             }
@@ -8816,7 +8872,12 @@ async fn fetch_blocks_on_peer_inner(
                 };
                 return Err(message);
             }
-            _ => handle_aux_message(peer, &command, &payload, None).await?,
+            _ => {
+                let harvest_ref = addr_harvest
+                    .as_ref()
+                    .map(|(book, port)| (book.as_ref(), *port));
+                handle_aux_message(peer, &command, &payload, harvest_ref).await?;
+            }
         }
     }
 
@@ -9052,7 +9113,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         && !batch_blocks.is_empty()
         && batch_blocks
             .windows(2)
-            .all(|pair| pair[1].2.block.header.prev_block == pair[0].0)
+            .all(|pair| pair[1].2.prev_block == pair[0].0)
         && {
             let (tail_hash, tail_height, _) = batch_blocks.last().expect("non-empty batch");
             chainstate
@@ -9074,7 +9135,6 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         let job = VerifyJob {
             hash,
             height,
-            block: Arc::new(received_block.block),
             bytes,
             pre_flags: Arc::clone(&pre_flags),
             consensus: Arc::clone(&consensus),
@@ -9331,9 +9391,17 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                         error
                     ));
                 }
+                let Some(block) = result.block else {
+                    ibd_guard.flush_and_disable()?;
+                    return Err(format!(
+                        "peer invalid block decode at height {} ({})",
+                        result.height,
+                        hash256_to_hex(&result.hash),
+                    ));
+                };
                 let entry = VerifiedBlock {
                     height: result.height,
-                    block: result.block,
+                    block,
                     bytes: result.bytes,
                     txids: result.txids,
                 };
@@ -12170,7 +12238,13 @@ mod tests {
             };
             let bytes = block.consensus_encode().expect("encode");
             pending.push_back(hash);
-            received.insert(hash, ReceivedBlock { block, bytes });
+            received.insert(
+                hash,
+                ReceivedBlock {
+                    prev_block: block.header.prev_block,
+                    bytes,
+                },
+            );
         }
 
         let mut header_batch = WriteBatch::new();
@@ -12465,21 +12539,7 @@ mod tests {
         assert_eq!(c2.len(), 2);
 
         let dummy_block = |h: Hash256| ReceivedBlock {
-            block: Block {
-                header: BlockHeader {
-                    version: fluxd_primitives::block::CURRENT_VERSION,
-                    prev_block: h,
-                    merkle_root: [0u8; 32],
-                    final_sapling_root: [0u8; 32],
-                    time: 0,
-                    bits: 0,
-                    nonce: [0u8; 32],
-                    solution: Vec::new(),
-                    nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
-                    block_sig: Vec::new(),
-                },
-                transactions: Vec::new(),
-            },
+            prev_block: h,
             bytes: vec![0u8; 1024],
         };
 
