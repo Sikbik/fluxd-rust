@@ -119,7 +119,7 @@ const HEADER_TABS: &[(Screen, &str)] = &[
 ];
 
 const WALLET_MODE_BAR_HEIGHT: u16 = 3;
-const WALLET_SUMMARY_HEIGHT: u16 = 6;
+const WALLET_SUMMARY_HEIGHT: u16 = 7;
 const WALLET_ALT_SUMMARY_HEIGHT: u16 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5646,7 +5646,7 @@ fn handle_mouse(
                 .split(main_area);
             let lower = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
                 .split(chunks[2]);
             let left = Layout::default()
                 .direction(Direction::Vertical)
@@ -9132,21 +9132,21 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
 
     let lower = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
         .split(chunks[1]);
 
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
         .split(lower[0]);
 
     // Left Top: Identity & Pairing Checklist
     let mut id_lines: Vec<Line<'static>> = Vec::new();
     if let Some(vault) = vault_opt.as_ref() {
-        let id_w = left[0].width.saturating_sub(16).max(16) as usize;
+        let id_w = left[0].width.saturating_sub(16).max(14) as usize;
         id_lines.push(Line::from(vec![
             Span::styled("Path       ", style_muted()),
-            Span::styled("m/48'/19167'/0'/0'  (71B sorted 2-of-2 P2SH)", style_panel()),
+            Span::styled("m/48'/19167'/0'/0' · 71B P2SH", style_panel()),
         ]));
         id_lines.push(Line::from(vec![
             Span::styled("Wallet ID  ", style_muted()),
@@ -9271,7 +9271,8 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
     frame.render_widget(
         Paragraph::new(addr_lines)
             .block(panel_block("2-of-2 Flux Addresses (t3…)"))
-            .style(style_panel()),
+            .style(style_panel())
+            .wrap(Wrap { trim: false }),
         left[1],
     );
 
@@ -9363,7 +9364,7 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
             ),
             Span::styled(
                 format!(
-                    "   1-of-1: {single_count} (70B) · 2-of-2 Multisig: {multi_count} (141B) · C++ fluxd v9.1.0 Standard"
+                    "   1-of-1: {single_count} (70B) · 2-of-2: {multi_count} (141B) · Mainnet Std"
                 ),
                 style_muted(),
             ),
@@ -9494,12 +9495,12 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
     let mut spec_lines: Vec<Line<'static>> = Vec::new();
     if let Some(rec) = vault_list.get(sel_idx) {
         let is_ms = rec.kind == "pq_2of2_multisig";
-        let field_w = left[1].width.saturating_sub(15).max(16) as usize;
+        let field_w = left[1].width.saturating_sub(18).max(14) as usize;
         spec_lines.push(Line::from(vec![
-            Span::styled("Vault Type  ", style_muted()),
+            Span::styled("Type       ", style_muted()),
             Span::styled(
                 if is_ms {
-                    "2-of-2 Quantum Multisig (dual SHA-256 + 2-of-2 ECDSA)"
+                    "2-of-2 Quantum Multisig (dual SHA-256)"
                 } else {
                     "1-of-1 PQ Hash-Vault (SHA-256 + ECDSA)"
                 },
@@ -9510,32 +9511,32 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
             ),
         ]));
         spec_lines.push(Line::from(vec![
-            Span::styled("P2SH Spec   ", style_muted()),
+            Span::styled("P2SH Spec  ", style_muted()),
             Span::raw(if is_ms {
-                "141 bytes redeemScript · 2 sigops · ~357B scriptSig"
+                "141B redeem · 2 sigops · ~357B scriptSig"
             } else {
-                "70 bytes redeemScript · 1 sigop · ~180B scriptSig"
+                "70B redeem · 1 sigop · ~180B scriptSig"
             }),
         ]));
         for (i, c) in rec.commits_hex.iter().enumerate() {
             spec_lines.push(Line::from(vec![
-                Span::styled(format!("Commit [{i}]  "), style_muted()),
+                Span::styled(format!("Commit[{i}]  "), style_muted()),
                 Span::styled(shorten(c, field_w), style_panel()),
             ]));
         }
         for (i, pk) in rec.pubkeys_hex.iter().enumerate() {
             spec_lines.push(Line::from(vec![
-                Span::styled(format!("Pubkey [{i}]  "), style_muted()),
+                Span::styled(format!("Pubkey[{i}]  "), style_muted()),
                 Span::styled(shorten(pk, field_w), style_muted()),
             ]));
         }
         spec_lines.push(Line::from(vec![
-            Span::styled("Spend RPC   ", style_muted()),
+            Span::styled("Spend RPC  ", style_muted()),
             Span::styled(
                 if is_ms {
-                    "spendpqmultisigvault (stored in ssp_vault.json 0600)"
+                    "spendpqmultisigvault (ssp_vault.json)"
                 } else {
-                    "spendpqvault (stored in ssp_vault.json 0600)"
+                    "spendpqvault (ssp_vault.json)"
                 },
                 Style::default().fg(THEME.success).bg(THEME.panel),
             ),
@@ -9727,17 +9728,7 @@ fn draw_wallet_standard(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, ar
     let summary_inner = summary_block.inner(chunks[0]);
     frame.render_widget(summary_block, chunks[0]);
 
-    if let Some(status) = state.wallet_status.as_ref() {
-        lines.push(Line::from(vec![
-            Span::styled("Status     ", style_warn()),
-            Span::raw(status.clone()),
-        ]));
-    } else if let Some(err) = state.wallet_detail_error.as_ref() {
-        lines.push(Line::from(vec![
-            Span::styled("Wallet     ", style_error()),
-            Span::raw(err.clone()),
-        ]));
-    } else if state.is_remote {
+    if state.is_remote {
         lines.push(Line::from(vec![
             Span::styled("Note       ", style_warn()),
             Span::raw("wallet controls require local in-process TUI"),
@@ -9798,6 +9789,18 @@ fn draw_wallet_standard(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, ar
             PillTone::Normal,
         );
         lines.push(Line::from(action_spans));
+
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::from(vec![
+                Span::styled("Status     ", style_warn()),
+                Span::raw(status.clone()),
+            ]));
+        } else if let Some(err) = state.wallet_detail_error.as_ref() {
+            lines.push(Line::from(vec![
+                Span::styled("Wallet     ", style_error()),
+                Span::raw(err.clone()),
+            ]));
+        }
     }
 
     let summary_widget = Paragraph::new(lines).style(style_panel());
@@ -10081,7 +10084,12 @@ fn build_qr_lines(address: &str, max_width: usize, max_height: usize) -> Vec<Lin
         return Vec::new();
     }
 
-    let code = match QrCode::new(address.as_bytes()) {
+    let ec = if address.len() > 64 {
+        qrcode::EcLevel::L
+    } else {
+        qrcode::EcLevel::M
+    };
+    let code = match QrCode::with_error_correction_level(address.as_bytes(), ec) {
         Ok(code) => code,
         Err(_) => return vec![Line::raw("Failed to render QR.")],
     };
