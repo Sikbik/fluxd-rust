@@ -184,7 +184,7 @@ pub fn short_usage() -> String {
         format!("  {}  Gracefully shut down the running node", col("stop")),
         format!("  {}  Show connected P2P peers", col("peers")),
         format!("  {}  Show wallet balance summary", col("balance")),
-        format!("  {}  SSP 2-of-2 mobile multisig (init | pair | relay | status)", col("ssp [subcmd]")),
+        format!("  {}  SSP 2-of-2 mobile multisig (init | pair | send | relay | status)", col("ssp [subcmd]")),
         format!("  {}  Zero-fork post-quantum vaults (new | multisig)", col("pq [new|multisig]")),
         format!("  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)", col("fluxnodes")),
         format!("  {}  View node logs (add -f to follow, -n <lines>)", col("logs")),
@@ -1692,19 +1692,150 @@ fn run_install_service(
 
 fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
     let endpoint = resolve_rpc_endpoint(opts)?;
-    let (method, params): (&str, Vec<Value>) = match subcommand.to_ascii_lowercase().as_str() {
+    let sub = subcommand.to_ascii_lowercase();
+
+    if sub == "send" {
+        let mut positional = Vec::new();
+        let mut no_wait = false;
+        for a in args {
+            if a == "--no-wait" {
+                no_wait = true;
+            } else {
+                positional.push(a.clone());
+            }
+        }
+        if positional.len() < 2 || positional.len() > 3 {
+            return Err(
+                "usage: fluxd-rust ssp send <to_address> <amount> [fee] [--no-wait]".to_string(),
+            );
+        }
+        let mut params = vec![
+            json!(positional[0]),
+            parse_rpc_param(&positional[1]),
+        ];
+        if let Some(fee) = positional.get(2) {
+            params.push(parse_rpc_param(fee));
+        } else {
+            params.push(Value::Null);
+        }
+        params.push(Value::Bool(true)); // post_to_relay = true
+
+        let sent = rpc_call(&endpoint, "sspsend", Value::Array(params))?;
+        if opts.json && no_wait {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&sent).unwrap_or_else(|_| sent.to_string())
+            );
+            return Ok(());
+        }
+        if !opts.json {
+            println!("{}", bold(&cyan("SSP 2-of-2 Send")));
+            if let Some(from) = sent.get("fromAddress").and_then(|v| v.as_str()) {
+                println!("  From:   {from}");
+            }
+            if let Some(to) = sent.get("toAddress").and_then(|v| v.as_str()) {
+                println!("  To:     {to}");
+            }
+            if let Some(amt) = sent.get("amount").and_then(|v| v.as_f64()) {
+                let fee = sent.get("fee").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                println!("  Amount: {} FLUX  (fee {:.8} FLUX)", green(&format!("{amt:.8}")), fee);
+            }
+            if let Some(relay) = sent.get("relayUrl").and_then(|v| v.as_str()) {
+                println!("  Relay:  {}", cyan(relay));
+            }
+        }
+        if no_wait {
+            if !opts.json {
+                println!("\n  {}", yellow("Sent to relay! Tap Approve on your SSP Key phone app."));
+            }
+            return Ok(());
+        }
+
+        if !opts.json {
+            println!(
+                "\n  {} Waiting for approval on your SSP Key phone app (Ctrl+C to stop)...",
+                yellow("◐")
+            );
+        }
+        let started = std::time::Instant::now();
+        let timeout = Duration::from_secs(120);
+        while started.elapsed() < timeout {
+            std::thread::sleep(Duration::from_secs(2));
+            let poll = rpc_call(&endpoint, "ssppollaction", Value::Array(vec![]))?;
+            match poll.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                "approved" => {
+                    if opts.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&poll).unwrap_or_else(|_| poll.to_string())
+                        );
+                    } else {
+                        let txid = poll.get("txid").and_then(|v| v.as_str()).unwrap_or("");
+                        let via = poll.get("broadcast").and_then(|v| v.as_str()).unwrap_or("phone");
+                        println!("  {} Approved & broadcast ({via})! txid: {}", green("✓"), green(txid));
+                    }
+                    return Ok(());
+                }
+                "rejected" => {
+                    let reason = poll
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Rejected on SSP Key phone");
+                    return Err(reason.to_string());
+                }
+                _ => {}
+            }
+        }
+        return Err(
+            "timed out after 120s waiting for SSP Key phone approval (you can still approve in the app or run `fluxd-rust rpc ssppollaction`)".to_string(),
+        );
+    }
+
+    if sub == "pair" && (args.is_empty() || (args.len() == 1 && (args[0] == "--wait" || args[0] == "poll"))) {
+        let wait_mode = args.is_empty() || args[0] == "--wait";
+        let started = std::time::Instant::now();
+        let timeout = Duration::from_secs(120);
+        let mut announced_btc = false;
+        loop {
+            let val = rpc_call(&endpoint, "ssppair", Value::Array(vec![json!("poll")]))?;
+            let paired_id = val.get("pairedIdentity").and_then(|v| v.as_bool()).unwrap_or(false);
+            let paired_flux = val.get("pairedFlux").and_then(|v| v.as_bool()).unwrap_or(false);
+            if paired_flux || !wait_mode || started.elapsed() >= timeout {
+                if opts.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                    );
+                    return Ok(());
+                }
+                print_ssp_status_summary(&val);
+                return Ok(());
+            }
+            if paired_id && !announced_btc {
+                announced_btc = true;
+                if !opts.json {
+                    println!(
+                        "  {} BTC identity paired! Sent one-tap Flux sync request to your SSP Key phone...",
+                        green("✓")
+                    );
+                }
+            } else if !announced_btc && started.elapsed() < Duration::from_secs(3) && !opts.json {
+                println!(
+                    "  {} Waiting for SSP Key phone scan (Ctrl+C to stop)...",
+                    yellow("◐")
+                );
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    let (method, params): (&str, Vec<Value>) = match sub.as_str() {
         "status" => ("sspstatus", vec![]),
         "init" => (
             "sspinit",
             args.iter().take(1).map(|s| json!(s)).collect(),
         ),
-        "pair" => {
-            if args.is_empty() {
-                ("ssppair", vec![json!("poll")])
-            } else {
-                ("ssppair", args.iter().take(2).map(|s| json!(s)).collect())
-            }
-        }
+        "pair" => ("ssppair", args.iter().take(2).map(|s| json!(s)).collect()),
         "relay" => {
             let url = args.first().ok_or_else(|| {
                 "usage: fluxd-rust ssp relay <public | local | https://your-relay>".to_string()
@@ -1713,7 +1844,7 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
         }
         other => {
             return Err(format!(
-                "unknown ssp subcommand '{other}' (expected: status | init [relay] | pair [poll | <btc_xpub> [flux_xpub]] | relay <url>)"
+                "unknown ssp subcommand '{other}' (expected: status | init [relay] | pair [--wait | poll | <btc_xpub> [flux_xpub]] | send <to> <amount> [fee] | relay <url>)"
             ));
         }
     };
@@ -1726,7 +1857,11 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
         );
         return Ok(());
     }
+    print_ssp_status_summary(&val);
+    Ok(())
+}
 
+fn print_ssp_status_summary(val: &Value) {
     println!("{}", bold(&cyan("SSP 2-of-2 Multisig Wallet")));
     if let Some(relay) = val.get("relayUrl").and_then(|v| v.as_str()) {
         println!("  Relay:          {}", cyan(relay));
@@ -1739,6 +1874,9 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
     }
     if let Some(wk) = val.get("wkIdentity").and_then(|v| v.as_str()) {
         println!("  Paired wkID:    {}", green(wk));
+    }
+    if let Some(bal) = val.get("balance").and_then(|v| v.as_f64()) {
+        println!("  Balance:        {} FLUX", green(&format!("{bal:.8}")));
     }
     if let Some(paired) = val.get("pairedFlux").and_then(|v| v.as_bool()) {
         let badge = if paired {
@@ -1767,7 +1905,6 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
     if let Some(hint) = val.get("instructions").and_then(|v| v.as_str()) {
         println!("\n  {}", dim(hint));
     }
-    Ok(())
 }
 
 fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
