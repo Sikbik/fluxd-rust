@@ -109,6 +109,16 @@ pub enum SimpleCommand {
         output: Option<PathBuf>,
         dry_run: bool,
     },
+    Ssp {
+        opts: ClientOpts,
+        subcommand: String,
+        args: Vec<String>,
+    },
+    Pq {
+        opts: ClientOpts,
+        subcommand: String,
+        args: Vec<String>,
+    },
     BackgroundStart {
         data_dir: PathBuf,
         forward_args: Vec<String>,
@@ -174,6 +184,8 @@ pub fn short_usage() -> String {
         format!("  {}  Gracefully shut down the running node", col("stop")),
         format!("  {}  Show connected P2P peers", col("peers")),
         format!("  {}  Show wallet balance summary", col("balance")),
+        format!("  {}  SSP 2-of-2 mobile multisig (init | pair | relay | status)", col("ssp [subcmd]")),
+        format!("  {}  Zero-fork post-quantum vaults (new | multisig)", col("pq [new|multisig]")),
         format!("  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)", col("fluxnodes")),
         format!("  {}  View node logs (add -f to follow, -n <lines>)", col("logs")),
         format!("  {}  Create a recommended flux.conf for this machine", col("setup")),
@@ -661,6 +673,40 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
                 dry_run,
             }))
         }
+        "ssp" => {
+            let (opts, positional) = parse_rpc_args(&args[1..])?;
+            let subcommand = positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "status".to_string());
+            let rest = if positional.len() > 1 {
+                positional[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(SimpleCommand::Ssp {
+                opts,
+                subcommand,
+                args: rest,
+            }))
+        }
+        "pq" => {
+            let (opts, positional) = parse_rpc_args(&args[1..])?;
+            let subcommand = positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "new".to_string());
+            let rest = if positional.len() > 1 {
+                positional[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(SimpleCommand::Pq {
+                opts,
+                subcommand,
+                args: rest,
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -894,6 +940,16 @@ pub fn run_simple_command(cmd: SimpleCommand) -> Result<(), String> {
             output,
             dry_run,
         } => run_install_service(&data_dir, lite, system, output.as_deref(), dry_run),
+        SimpleCommand::Ssp {
+            opts,
+            subcommand,
+            args,
+        } => run_ssp_cli(&opts, &subcommand, &args),
+        SimpleCommand::Pq {
+            opts,
+            subcommand,
+            args,
+        } => run_pq_cli(&opts, &subcommand, &args),
         SimpleCommand::BackgroundStart {
             data_dir,
             forward_args,
@@ -1634,6 +1690,146 @@ fn run_install_service(
     Ok(())
 }
 
+fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let (method, params): (&str, Vec<Value>) = match subcommand.to_ascii_lowercase().as_str() {
+        "status" => ("sspstatus", vec![]),
+        "init" => (
+            "sspinit",
+            args.iter().take(1).map(|s| json!(s)).collect(),
+        ),
+        "pair" => {
+            if args.is_empty() {
+                ("ssppair", vec![json!("poll")])
+            } else {
+                ("ssppair", args.iter().take(2).map(|s| json!(s)).collect())
+            }
+        }
+        "relay" => {
+            let url = args.first().ok_or_else(|| {
+                "usage: fluxd-rust ssp relay <public | local | https://your-relay>".to_string()
+            })?;
+            ("sspsetrelay", vec![json!(url)])
+        }
+        other => {
+            return Err(format!(
+                "unknown ssp subcommand '{other}' (expected: status | init [relay] | pair [poll | <btc_xpub> [flux_xpub]] | relay <url>)"
+            ));
+        }
+    };
+
+    let val = rpc_call(&endpoint, method, Value::Array(params))?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+        );
+        return Ok(());
+    }
+
+    println!("{}", bold(&cyan("SSP 2-of-2 Multisig Wallet")));
+    if let Some(relay) = val.get("relayUrl").and_then(|v| v.as_str()) {
+        println!("  Relay:          {}", cyan(relay));
+    }
+    if let Some(local) = val.get("builtInRelay").and_then(|v| v.as_str()) {
+        println!("  Built-in relay: {}", green(local));
+    }
+    if let Some(id) = val.get("walletIdentity").and_then(|v| v.as_str()) {
+        println!("  Wallet ID:      {id}");
+    }
+    if let Some(wk) = val.get("wkIdentity").and_then(|v| v.as_str()) {
+        println!("  Paired wkID:    {}", green(wk));
+    }
+    if let Some(paired) = val.get("pairedFlux").and_then(|v| v.as_bool()) {
+        let badge = if paired {
+            green("PAIRED (ready for 2-of-2 Flux)")
+        } else {
+            yellow("NOT PAIRED (scan QR in SSP Key mobile app)")
+        };
+        println!("  Flux status:    {badge}");
+    }
+    if let Some(qr) = val.get("identityPairingQr").and_then(|v| v.as_str()) {
+        println!("  Step 1 QR:      {qr}");
+    }
+    if let Some(qr) = val.get("fluxPairingQr").and_then(|v| v.as_str()) {
+        println!("  Step 2 QR:      {qr}");
+    }
+    if let Some(addrs) = val.get("fluxAddresses").and_then(|v| v.as_array()) {
+        if !addrs.is_empty() {
+            println!("  2-of-2 Addrs:");
+            for a in addrs {
+                let idx = a.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                let addr = a.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                println!("    [{idx}] {}", green(addr));
+            }
+        }
+    }
+    if let Some(hint) = val.get("instructions").and_then(|v| v.as_str()) {
+        println!("\n  {}", dim(hint));
+    }
+    Ok(())
+}
+
+fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let (method, params): (&str, Vec<Value>) = match subcommand.to_ascii_lowercase().as_str() {
+        "new" | "single" | "1of1" => (
+            "createpqvault",
+            args.iter().take(1).map(|s| json!(s)).collect(),
+        ),
+        "multisig" | "2of2" => (
+            "createpqmultisigvault",
+            args.iter().take(2).map(|s| json!(s)).collect(),
+        ),
+        other => {
+            return Err(format!(
+                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b])"
+            ));
+        }
+    };
+
+    let val = rpc_call(&endpoint, method, Value::Array(params))?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+        );
+        return Ok(());
+    }
+
+    let kind = val
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pq_1of1");
+    println!(
+        "{}",
+        bold(&cyan(&format!("Zero-Fork Post-Quantum Vault ({kind})")))
+    );
+    if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
+        println!("  Vault Address:  {}", green(addr));
+    }
+    if let Some(sz) = val.get("scriptSize").and_then(|v| v.as_u64()) {
+        println!("  Redeem Size:    {sz} bytes (standard mainnet P2SH)");
+    }
+    if let Some(rs) = val.get("redeemScript").and_then(|v| v.as_str()) {
+        println!("  Redeem Script:  {rs}");
+    }
+    if let Some(p) = val.get("preimage").and_then(|v| v.as_str()) {
+        println!("  Secret Preimg:  {}", yellow(p));
+    }
+    if let Some(arr) = val.get("preimages").and_then(|v| v.as_array()) {
+        for (i, p) in arr.iter().enumerate() {
+            if let Some(s) = p.as_str() {
+                println!("  Preimage [{}]:   {}", i, yellow(s));
+            }
+        }
+    }
+    if let Some(w) = val.get("singleUseWarning").and_then(|v| v.as_str()) {
+        println!("\n  {} {w}", yellow("NOTE:"));
+    }
+    Ok(())
+}
+
 fn run_completions(shell: &str) -> Result<(), String> {
     let cmds = "start lite tui status stop peers balance fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
     match shell.to_ascii_lowercase().as_str() {
@@ -1665,6 +1861,8 @@ _fluxd_rust() {{
         'stop:Gracefully stop the running node'
         'peers:List connected peers'
         'balance:Show wallet balance'
+        'ssp:Manage SSP 2-of-2 mobile multisig'
+        'pq:Create zero-fork post-quantum vaults'
         'fluxnodes:Show FluxNode counts'
         'logs:View node logs'
         'setup:Generate flux.conf'
@@ -1690,6 +1888,8 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("stop", "Gracefully stop the running node"),
                 ("peers", "List connected peers"),
                 ("balance", "Show wallet balance"),
+                ("ssp", "Manage SSP 2-of-2 mobile multisig"),
+                ("pq", "Create zero-fork post-quantum vaults"),
                 ("fluxnodes", "Show FluxNode counts"),
                 ("logs", "View node logs"),
                 ("setup", "Generate flux.conf"),
@@ -1803,5 +2003,33 @@ mod tests {
         let written = fs::read_to_string(&tmp).expect("read written unit");
         assert!(written.contains("start --headless --data-dir /tmp/flux-data"));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parse_ssp_and_pq_simple_commands() {
+        let ssp_cmd = try_parse_simple_command(&[
+            "ssp".to_string(),
+            "relay".to_string(),
+            "local".to_string(),
+        ])
+        .expect("parse ssp")
+        .expect("should match ssp");
+        match ssp_cmd {
+            SimpleCommand::Ssp {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "relay");
+                assert_eq!(args, vec!["local"]);
+            }
+            _ => panic!("expected SimpleCommand::Ssp"),
+        }
+
+        let pq_cmd = try_parse_simple_command(&["pq".to_string(), "multisig".to_string()])
+            .expect("parse pq")
+            .expect("should match pq");
+        match pq_cmd {
+            SimpleCommand::Pq { subcommand, .. } => assert_eq!(subcommand, "multisig"),
+            _ => panic!("expected SimpleCommand::Pq"),
+        }
     }
 }
