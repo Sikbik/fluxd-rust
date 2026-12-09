@@ -5,7 +5,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fluxd_consensus::constants::{
     max_reorg_depth, COINBASE_MATURITY, FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1,
     FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2, FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3,
-    FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4, FLUXNODE_DOS_REMOVE_AMOUNT,
+    FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4, FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1,
+    FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V1, FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V2,
+    FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3, FLUXNODE_DOS_REMOVE_AMOUNT,
     FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC, MAX_BLOCK_SIGOPS,
     MAX_SCRIPT_SIZE, MIN_BLOCK_VERSION, MIN_PON_BLOCK_VERSION,
 };
@@ -1466,6 +1468,7 @@ impl<S: KeyValueStore> ChainState<S> {
         self.expected_bits(prev_hash, height, next_time, params, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_fluxnode_tx(
         &self,
         tx: &Transaction,
@@ -1473,6 +1476,7 @@ impl<S: KeyValueStore> ChainState<S> {
         height: i32,
         params: &ChainParams,
         created_utxos: &HashMap<OutPointKey, CreatedUtxo>,
+        spent_outpoints: &HashSet<OutPointKey>,
         operator_pubkeys: &HashMap<OutPoint, Vec<u8>>,
         signature_checks: Option<&mut Vec<FluxnodeSigCheck>>,
         start_meta: &mut HashMap<OutPoint, FluxnodeStartMeta>,
@@ -1506,8 +1510,11 @@ impl<S: KeyValueStore> ChainState<S> {
                     )));
                 }
 
-                let collateral =
-                    self.lookup_fluxnode_collateral(&start.collateral, created_utxos)?;
+                let collateral = self.lookup_fluxnode_collateral(
+                    &start.collateral,
+                    created_utxos,
+                    spent_outpoints,
+                )?;
                 ensure_fluxnode_collateral_mature(collateral.height, height)?;
                 validate_fluxnode_collateral_script(
                     &collateral.script_pubkey,
@@ -1583,8 +1590,11 @@ impl<S: KeyValueStore> ChainState<S> {
                         )));
                     }
 
-                    let collateral_entry =
-                        self.lookup_fluxnode_collateral(collateral, created_utxos)?;
+                    let collateral_entry = self.lookup_fluxnode_collateral(
+                        collateral,
+                        created_utxos,
+                        spent_outpoints,
+                    )?;
                     ensure_fluxnode_collateral_mature(collateral_entry.height, height)?;
                     validate_fluxnode_collateral_script(
                         &collateral_entry.script_pubkey,
@@ -1700,8 +1710,11 @@ impl<S: KeyValueStore> ChainState<S> {
                             ))
                         })?;
 
-                    let collateral_entry =
-                        self.lookup_fluxnode_collateral(collateral, created_utxos)?;
+                    let collateral_entry = self.lookup_fluxnode_collateral(
+                        collateral,
+                        created_utxos,
+                        spent_outpoints,
+                    )?;
                     ensure_fluxnode_collateral_mature(collateral_entry.height, height)?;
                     validate_fluxnode_collateral_script(
                         &collateral_entry.script_pubkey,
@@ -1799,32 +1812,6 @@ impl<S: KeyValueStore> ChainState<S> {
                         "fluxnode confirm has null collateral",
                     )));
                 }
-                let record = self.fluxnode_record(&confirm.collateral)?.ok_or_else(|| {
-                    ChainStateError::Validation(ValidationError::Fluxnode(
-                        "fluxnode confirm missing start record",
-                    ))
-                })?;
-                match confirm.update_type {
-                    0 => {
-                        if record.confirmed_height != 0 {
-                            return Err(ChainStateError::Validation(ValidationError::Fluxnode(
-                                "fluxnode confirm already confirmed",
-                            )));
-                        }
-                    }
-                    1 => {
-                        if record.confirmed_height == 0 {
-                            return Err(ChainStateError::Validation(ValidationError::Fluxnode(
-                                "fluxnode update confirm before initial confirm",
-                            )));
-                        }
-                    }
-                    _ => {
-                        return Err(ChainStateError::Validation(ValidationError::Fluxnode(
-                            "fluxnode confirm has invalid update type",
-                        )));
-                    }
-                }
                 if confirm.sig.is_empty() || confirm.benchmark_sig.is_empty() {
                     return Err(ChainStateError::Validation(ValidationError::Fluxnode(
                         "fluxnode confirm missing signatures",
@@ -1850,6 +1837,82 @@ impl<S: KeyValueStore> ChainState<S> {
                     return Err(ChainStateError::Validation(ValidationError::Fluxnode(
                         "fluxnode confirm ip too large",
                     )));
+                }
+
+                // Matches C++ CCoinsViewCache::CheckFluxnodeTxInput (`coins.cpp:630-686`,
+                // called in `main.cpp:3959` for BOTH START and CONFIRM transactions).
+                let collateral_entry = self.lookup_fluxnode_collateral(
+                    &confirm.collateral,
+                    created_utxos,
+                    spent_outpoints,
+                )?;
+                ensure_fluxnode_collateral_mature(collateral_entry.height, height)?;
+                fluxnode_tier_from_collateral(height, collateral_entry.value, &params.fluxnode)
+                    .ok_or_else(|| {
+                        ChainStateError::Validation(ValidationError::Fluxnode(
+                            "fluxnode collateral amount invalid",
+                        ))
+                    })?;
+
+                let record = self.fluxnode_record(&confirm.collateral)?.ok_or_else(|| {
+                    ChainStateError::Validation(ValidationError::Fluxnode(
+                        "fluxnode confirm missing start record",
+                    ))
+                })?;
+                if record.tier > confirm.benchmark_tier {
+                    return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                        "fluxnode confirm benchmark tier too low for collateral",
+                    )));
+                }
+                match confirm.update_type {
+                    0 => {
+                        if record.status != FluxnodeStatus::Started {
+                            return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                                "fluxnode initial confirm requires started status",
+                            )));
+                        }
+                    }
+                    1 => {
+                        if record.status != FluxnodeStatus::Confirmed {
+                            return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                                "fluxnode update confirm requires confirmed status",
+                            )));
+                        }
+                        let distance = i64::from(height) - i64::from(record.last_confirmed_height);
+                        let ip_change_ok = network_upgrade_active(
+                            height,
+                            &params.consensus.upgrades,
+                            UpgradeIndex::Flux,
+                        ) && confirm.ip != record.ip
+                            && distance >= i64::from(FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1);
+                        if !ip_change_ok {
+                            let min_distance = if network_upgrade_active(
+                                height,
+                                &params.consensus.upgrades,
+                                UpgradeIndex::Pon,
+                            ) {
+                                FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3
+                            } else if network_upgrade_active(
+                                height,
+                                &params.consensus.upgrades,
+                                UpgradeIndex::Halving,
+                            ) {
+                                FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V2
+                            } else {
+                                FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V1
+                            };
+                            if distance <= i64::from(min_distance) {
+                                return Err(ChainStateError::Validation(
+                                    ValidationError::Fluxnode("fluxnode update confirm too soon"),
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                            "fluxnode confirm has invalid update type",
+                        )));
+                    }
                 }
 
                 let operator_pubkey =
@@ -1925,8 +1988,14 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         outpoint: &OutPoint,
         created_utxos: &HashMap<OutPointKey, CreatedUtxo>,
+        spent_outpoints: &HashSet<OutPointKey>,
     ) -> Result<UtxoEntry, ChainStateError> {
         let key = outpoint_key_bytes(outpoint);
+        if spent_outpoints.contains(&key) {
+            return Err(ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode collateral spent in block",
+            )));
+        }
         if let Some(entry) = created_utxos.get(&key) {
             return Ok(entry.entry.clone());
         }
@@ -2605,6 +2674,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     height,
                     params,
                     &created_utxos,
+                    &spent_outpoints,
                     &fluxnode_operator_pubkeys,
                     Some(&mut fluxnode_sig_checks),
                     &mut fluxnode_start_meta,
@@ -4664,34 +4734,67 @@ impl<S: KeyValueStore> ChainState<S> {
         self.fluxnode_key_bytes(record.operator_pubkey)
     }
 
+    pub fn fluxnode_delegates(
+        &self,
+        collateral: &OutPoint,
+    ) -> Result<Option<FluxnodeDelegates>, ChainStateError> {
+        let key = outpoint_key_bytes(collateral);
+        let raw_bytes: Option<Vec<u8>> =
+            if let Some(bytes) = self.store.get(Column::FluxnodeDelegates, key.as_bytes())? {
+                Some(bytes)
+            } else if let Some(record) = self.fluxnode_record(collateral)? {
+                match record.delegates {
+                    Some(del_key) => Some(
+                        self.fluxnode_key_bytes(del_key)?
+                            .ok_or(ChainStateError::CorruptIndex(
+                                "fluxnode delegates key missing",
+                            ))?
+                            .to_vec(),
+                    ),
+                    None => None,
+                }
+            } else {
+                None
+            };
+        let Some(bytes) = raw_bytes else {
+            return Ok(None);
+        };
+        let mut decoder = Decoder::new(&bytes);
+        let delegates = FluxnodeDelegates::consensus_decode(&mut decoder)
+            .map_err(|_| ChainStateError::CorruptIndex("invalid fluxnode delegates entry"))?;
+        if !decoder.is_empty() || delegates.kind != FluxnodeDelegates::UPDATE {
+            return Err(ChainStateError::CorruptIndex(
+                "invalid fluxnode delegates entry",
+            ));
+        }
+        Ok(Some(delegates))
+    }
+
+    pub fn all_fluxnode_delegates(
+        &self,
+    ) -> Result<Vec<(OutPoint, FluxnodeDelegates)>, ChainStateError> {
+        let mut results = Vec::new();
+        self.store
+            .for_each_prefix(Column::FluxnodeDelegates, &[], &mut |key, value| {
+                let mut key_dec = Decoder::new(key);
+                let outpoint = OutPoint::consensus_decode(&mut key_dec)
+                    .map_err(|err| StoreError::Backend(err.to_string()))?;
+                let mut val_dec = Decoder::new(value);
+                let delegates = FluxnodeDelegates::consensus_decode(&mut val_dec)
+                    .map_err(|err| StoreError::Backend(err.to_string()))?;
+                results.push((outpoint, delegates));
+                Ok(())
+            })?;
+        Ok(results)
+    }
+
     fn delegate_pubkeys_for_outpoint(
         &self,
         collateral: &OutPoint,
     ) -> Result<Vec<Arc<[u8]>>, ChainStateError> {
-        let Some(record) = self.fluxnode_record(collateral)? else {
+        let Some(delegates) = self.fluxnode_delegates(collateral)? else {
             return Ok(Vec::new());
         };
-        let Some(key) = record.delegates else {
-            return Ok(Vec::new());
-        };
-        let bytes = self
-            .fluxnode_key_bytes(key)?
-            .ok_or(ChainStateError::CorruptIndex(
-                "fluxnode delegates key missing",
-            ))?;
-        let mut decoder = Decoder::new(bytes.as_ref());
-        let delegates = FluxnodeDelegates::consensus_decode(&mut decoder)
-            .map_err(|_| ChainStateError::CorruptIndex("invalid fluxnode delegates entry"))?;
-        if !decoder.is_empty() {
-            return Err(ChainStateError::CorruptIndex(
-                "invalid fluxnode delegates entry",
-            ));
-        }
-        if delegates.kind != FluxnodeDelegates::UPDATE {
-            return Err(ChainStateError::CorruptIndex(
-                "invalid fluxnode delegates entry",
-            ));
-        }
         Ok(delegates
             .delegate_starting_keys
             .into_iter()
@@ -4707,6 +4810,7 @@ impl<S: KeyValueStore> ChainState<S> {
         params: &ChainParams,
     ) -> Result<(), ChainStateError> {
         let created_utxos = HashMap::new();
+        let spent_outpoints = HashSet::new();
         let operator_pubkeys = HashMap::new();
         let mut start_meta = HashMap::new();
         self.validate_fluxnode_tx(
@@ -4715,6 +4819,7 @@ impl<S: KeyValueStore> ChainState<S> {
             height,
             params,
             &created_utxos,
+            &spent_outpoints,
             &operator_pubkeys,
             None,
             &mut start_meta,
@@ -7164,6 +7269,7 @@ mod tests {
                 FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC,
                 &params,
                 &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 None,
                 &mut start_meta,
@@ -7270,6 +7376,7 @@ mod tests {
                 FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC,
                 &params,
                 &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 None,
                 &mut start_meta,
@@ -7376,6 +7483,7 @@ mod tests {
                 FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC,
                 &params,
                 &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 None,
                 &mut start_meta,
@@ -7489,6 +7597,7 @@ mod tests {
                 2_020_002,
                 &params,
                 &HashMap::new(),
+                &HashSet::new(),
                 &HashMap::new(),
                 None,
                 &mut start_meta,
@@ -7535,6 +7644,20 @@ mod tests {
             delegates: None,
             ip: String::new(),
         };
+        store
+            .put(
+                Column::Utxo,
+                outpoint_key_bytes(&collateral_outpoint).as_bytes(),
+                &UtxoEntry {
+                    value: 1_000 * COIN,
+                    script_pubkey: vec![0x51],
+                    height: 0,
+                    is_coinbase: false,
+                }
+                .encode(),
+            )
+            .expect("store collateral utxo");
+
         store
             .put(
                 Column::Fluxnode,
@@ -7591,7 +7714,7 @@ mod tests {
 
         let txid = tx.txid().expect("txid");
         let mut operator_pubkeys = HashMap::new();
-        operator_pubkeys.insert(collateral_outpoint, operator_pubkey.serialize().to_vec());
+        operator_pubkeys.insert(collateral_outpoint.clone(), operator_pubkey.serialize().to_vec());
         let mut start_meta = HashMap::new();
         chainstate
             .validate_fluxnode_tx(
@@ -7600,11 +7723,287 @@ mod tests {
                 100,
                 &params,
                 &HashMap::new(),
+                &HashSet::new(),
                 &operator_pubkeys,
                 None,
                 &mut start_meta,
             )
             .expect("confirm valid");
+
+        // Intra-block spent collateral must reject CONFIRM (P0-5 / CheckFluxnodeTxInput).
+        let mut spent = HashSet::new();
+        spent.insert(outpoint_key_bytes(&collateral_outpoint));
+        let err = chainstate
+            .validate_fluxnode_tx(
+                &tx,
+                &txid,
+                100,
+                &params,
+                &HashMap::new(),
+                &spent,
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .expect_err("spent collateral must reject confirm");
+        assert!(matches!(
+            err,
+            ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode collateral spent in block"
+            ))
+        ));
+
+        // Immature collateral (< 100 confs) must reject CONFIRM.
+        let err = chainstate
+            .validate_fluxnode_tx(
+                &tx,
+                &txid,
+                99,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .expect_err("immature collateral must reject confirm");
+        assert!(matches!(
+            err,
+            ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode collateral too new"
+            ))
+        ));
+    }
+
+    #[test]
+    fn fluxnode_confirm_enforces_tier_status_and_update_interval_rules() {
+        const BENCH_KEYS: [TimedPublicKey; 1] = [TimedPublicKey {
+            key: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            valid_from: 0,
+        }];
+
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+
+        let operator_secret = make_test_secret_key(2);
+        let benchmark_secret = make_test_secret_key(1);
+        let secp = Secp256k1::signing_only();
+        let operator_pubkey = secp256k1::PublicKey::from_secret_key(&secp, &operator_secret);
+        let collateral_outpoint = OutPoint {
+            hash: [0x77; 32],
+            index: 0,
+        };
+        store
+            .put(
+                Column::Utxo,
+                outpoint_key_bytes(&collateral_outpoint).as_bytes(),
+                &UtxoEntry {
+                    value: 40_000 * COIN,
+                    script_pubkey: vec![0x51],
+                    height: 0,
+                    is_coinbase: false,
+                }
+                .encode(),
+            )
+            .expect("store collateral utxo");
+
+        let mut params = chain_params(Network::Regtest);
+        params.fluxnode.benchmarking_public_keys = &BENCH_KEYS;
+        let mut operator_pubkeys = HashMap::new();
+        operator_pubkeys.insert(collateral_outpoint.clone(), operator_pubkey.serialize().to_vec());
+
+        let sign_confirm = |benchmark_tier: u8, update_type: u8, ip: &str| -> (Transaction, Hash256) {
+            let mut tx = Transaction {
+                f_overwintered: false,
+                version: FLUXNODE_TX_VERSION,
+                version_group_id: 0,
+                vin: Vec::new(),
+                vout: Vec::new(),
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(FluxnodeConfirmTx {
+                    collateral: collateral_outpoint.clone(),
+                    sig_time: 10,
+                    benchmark_tier,
+                    benchmark_sig_time: 10,
+                    update_type,
+                    ip: ip.to_string(),
+                    sig: Vec::new(),
+                    benchmark_sig: Vec::new(),
+                }))),
+            };
+            let confirm = match tx.fluxnode.as_mut() {
+                Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm))) => confirm,
+                _ => unreachable!(),
+            };
+            let op_msg = fluxnode_confirm_message(confirm);
+            let op_sig = secp.sign_ecdsa_recoverable(
+                &Message::from_digest_slice(&signed_message_hash(&op_msg)).unwrap(),
+                &operator_secret,
+            );
+            confirm.sig = encode_compact(&op_sig, true).to_vec();
+            let b_msg = fluxnode_benchmark_message(confirm);
+            let b_sig = secp.sign_ecdsa_recoverable(
+                &Message::from_digest_slice(&signed_message_hash(&b_msg)).unwrap(),
+                &benchmark_secret,
+            );
+            confirm.benchmark_sig = encode_compact(&b_sig, true).to_vec();
+            let txid = tx.txid().unwrap();
+            (tx, txid)
+        };
+
+        // 1) Benchmark tier lower than collateral tier (Stratus=3 vs Cumulus=1) must fail.
+        let started_stratus = FluxnodeRecord {
+            collateral: collateral_outpoint.clone(),
+            status: FluxnodeStatus::Started,
+            tier: 3,
+            start_height: 100,
+            confirmed_height: 0,
+            last_confirmed_height: 0,
+            last_paid_height: 0,
+            collateral_value: 40_000 * COIN,
+            operator_pubkey: KeyId([0x11; 32]),
+            collateral_pubkey: None,
+            p2sh_script: None,
+            delegates: None,
+            ip: String::new(),
+        };
+        store
+            .put(
+                Column::Fluxnode,
+                outpoint_key_bytes(&collateral_outpoint).as_bytes(),
+                &started_stratus.encode(),
+            )
+            .expect("store started");
+        let (low_bench_tx, low_bench_txid) = sign_confirm(1, 0, "1.2.3.4");
+        let mut start_meta = HashMap::new();
+        let err = chainstate
+            .validate_fluxnode_tx(
+                &low_bench_tx,
+                &low_bench_txid,
+                110,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .expect_err("benchmark tier below collateral tier must fail");
+        assert!(matches!(
+            err,
+            ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode confirm benchmark tier too low for collateral"
+            ))
+        ));
+
+        // 2) INITIAL_CONFIRM must fail when node is in DosProtection state.
+        let mut dos_record = started_stratus.clone();
+        dos_record.status = FluxnodeStatus::DosProtection;
+        store
+            .put(
+                Column::Fluxnode,
+                outpoint_key_bytes(&collateral_outpoint).as_bytes(),
+                &dos_record.encode(),
+            )
+            .expect("store dos");
+        let (init_tx, init_txid) = sign_confirm(3, 0, "1.2.3.4");
+        let err = chainstate
+            .validate_fluxnode_tx(
+                &init_tx,
+                &init_txid,
+                170,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .expect_err("initial confirm in DoS state must fail");
+        assert!(matches!(
+            err,
+            ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode initial confirm requires started status"
+            ))
+        ));
+
+        // 3) UPDATE_CONFIRM enforces CheckConfirmationHeights + IP change shortcut.
+        let mut confirmed_record = started_stratus;
+        confirmed_record.status = FluxnodeStatus::Confirmed;
+        confirmed_record.confirmed_height = 200;
+        confirmed_record.last_confirmed_height = 200;
+        confirmed_record.ip = "1.2.3.4".to_string();
+        store
+            .put(
+                Column::Fluxnode,
+                outpoint_key_bytes(&collateral_outpoint).as_bytes(),
+                &confirmed_record.encode(),
+            )
+            .expect("store confirmed");
+
+        // Same IP at distance 40 (<= V1 min 40, regtest upgrades) must fail.
+        let (same_ip_tx, same_ip_txid) = sign_confirm(3, 1, "1.2.3.4");
+        let err = chainstate
+            .validate_fluxnode_tx(
+                &same_ip_tx,
+                &same_ip_txid,
+                240,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .expect_err("same-IP update confirm at min distance must fail");
+        assert!(matches!(
+            err,
+            ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode update confirm too soon"
+            ))
+        ));
+
+        // Different IP at distance 4 (< 5) still fails, distance 5 (>= 5) after Flux upgrade passes.
+        params.consensus.upgrades[UpgradeIndex::Flux as usize].activation_height = 1;
+        let (new_ip_tx, new_ip_txid) = sign_confirm(3, 1, "5.6.7.8");
+        assert!(chainstate
+            .validate_fluxnode_tx(
+                &new_ip_tx,
+                &new_ip_txid,
+                204,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .is_err());
+        chainstate
+            .validate_fluxnode_tx(
+                &new_ip_tx,
+                &new_ip_txid,
+                205,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .expect("IP-change update confirm at distance 5 passes after Flux upgrade");
     }
 
     #[test]
