@@ -62,7 +62,8 @@ use fluxd_pon::validation as pon_validation;
 use fluxd_pow::difficulty::{block_proof, HeaderInfo};
 use fluxd_pow::validation as pow_validation;
 use fluxd_script::interpreter::{
-    is_p2sh, p2sh_sigop_count, script_sigop_count, verify_script, BLOCK_SCRIPT_VERIFY_FLAGS,
+    is_p2sh, is_unspendable, p2sh_sigop_count, script_sigop_count, verify_script,
+    BLOCK_SCRIPT_VERIFY_FLAGS,
 };
 use fluxd_script::message::verify_signed_message;
 
@@ -2553,6 +2554,15 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut fluxnode_tx_time = Duration::ZERO;
         let mut fluxnode_tx_count = 0u64;
         let mut fluxnode_sig_time = Duration::ZERO;
+        // BIP 30: reject blocks containing transactions that would overwrite
+        // an older transaction that still has unspent outputs (C++ main.cpp:3870-3875).
+        for txid in txids {
+            if self.store.has_prefix(Column::Utxo, txid)? {
+                return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "bad-txns-BIP30",
+                )));
+            }
+        }
         let mut block_sigops = 0u32;
         for (index, tx) in block.transactions.iter().enumerate() {
             let is_coinbase = index == 0;
@@ -2903,6 +2913,9 @@ impl<S: KeyValueStore> ChainState<S> {
             }
 
             for (out_index, output) in tx.vout.iter().enumerate() {
+                if is_unspendable(&output.script_pubkey) {
+                    continue;
+                }
                 let outpoint = OutPoint {
                     hash: txid,
                     index: out_index as u32,
@@ -3424,6 +3437,9 @@ impl<S: KeyValueStore> ChainState<S> {
         for (tx_index, tx) in block.transactions.iter().enumerate().rev() {
             let txid = tx.txid()?;
             for (output_index, output) in tx.vout.iter().enumerate() {
+                if is_unspendable(&output.script_pubkey) {
+                    continue;
+                }
                 let outpoint = OutPoint {
                     hash: txid,
                     index: output_index as u32,
@@ -7737,6 +7753,223 @@ mod tests {
                 ChainStateError::Validation(ValidationError::InvalidBlock(
                     "block sigops limit exceeded"
                 ))
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn unspendable_outputs_are_pruned_from_utxo_set_and_stats_across_disconnect() {
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+
+        let coinbase = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![
+                TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51], // spendable
+                },
+                TxOut {
+                    value: 500,
+                    script_pubkey: vec![0x6a, 0x04, 1, 2, 3, 4], // OP_RETURN
+                },
+                TxOut {
+                    value: 250,
+                    script_pubkey: vec![0x51; MAX_SCRIPT_SIZE + 1], // > MAX_SCRIPT_SIZE
+                },
+            ],
+        );
+        let cb_txid = coinbase.txid().expect("cb txid");
+        let header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: current_time_secs() as u32,
+            bits: block_bits_from_params(&params.consensus),
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let block_hash = header.hash();
+        params.consensus.hash_genesis_block = block_hash;
+        let mut hbatch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header),
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .expect("insert header");
+        chainstate.commit_batch(hbatch).expect("commit header");
+
+        let block = Block {
+            header,
+            transactions: vec![coinbase],
+        };
+        let batch = chainstate
+            .connect_block(
+                &block,
+                0,
+                &params,
+                &ValidationFlags::default(),
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("connect");
+        chainstate.commit_batch(batch).expect("commit");
+
+        // Only vout[0] is spendable; OP_RETURN and oversized scripts are pruned.
+        assert!(chainstate
+            .utxo_exists(&OutPoint {
+                hash: cb_txid,
+                index: 0,
+            })
+            .expect("vout0"));
+        assert!(!chainstate
+            .utxo_exists(&OutPoint {
+                hash: cb_txid,
+                index: 1,
+            })
+            .expect("vout1"));
+        assert!(!chainstate
+            .utxo_exists(&OutPoint {
+                hash: cb_txid,
+                index: 2,
+            })
+            .expect("vout2"));
+        assert_eq!(
+            chainstate.utxo_stats().expect("stats"),
+            Some(UtxoStats {
+                txouts: 1,
+                total_amount: 1_000,
+            })
+        );
+        assert_eq!(
+            chainstate.compute_utxo_stats().expect("recompute stats"),
+            UtxoStats {
+                txouts: 1,
+                total_amount: 1_000,
+            }
+        );
+
+        let disconnect_batch = chainstate
+            .disconnect_block(&block_hash)
+            .expect("disconnect");
+        chainstate
+            .commit_batch(disconnect_batch)
+            .expect("commit disconnect");
+        assert_eq!(
+            chainstate.utxo_stats().expect("stats after disconnect"),
+            Some(UtxoStats {
+                txouts: 0,
+                total_amount: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn connect_block_enforces_bip30_against_unspent_txid() {
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+
+        let dup_coinbase = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let dup_txid = dup_coinbase.txid().expect("txid");
+
+        // Pre-seed an unspent output for dup_txid.
+        let mut seed = WriteBatch::new();
+        chainstate.utxos.put(
+            &mut seed,
+            &OutPoint {
+                hash: dup_txid,
+                index: 0,
+            },
+            &UtxoEntry {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+                height: 0,
+                is_coinbase: true,
+            },
+        );
+        chainstate.commit_batch(seed).expect("seed");
+
+        let header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: current_time_secs() as u32,
+            bits: block_bits_from_params(&params.consensus),
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        params.consensus.hash_genesis_block = header.hash();
+        let mut hbatch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header),
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .expect("insert header");
+        chainstate.commit_batch(hbatch).expect("commit header");
+
+        let block = Block {
+            header,
+            transactions: vec![dup_coinbase],
+        };
+        let err = chainstate
+            .connect_block(
+                &block,
+                0,
+                &params,
+                &ValidationFlags::default(),
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect_err("must reject BIP 30 overwrite");
+        assert!(
+            matches!(
+                err,
+                ChainStateError::Validation(ValidationError::InvalidBlock("bad-txns-BIP30"))
             ),
             "unexpected error: {err:?}"
         );
