@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -699,6 +700,8 @@ struct TrackedFlatFile {
 struct FlatFileMetaCache {
     blocks: Option<TrackedFlatFile>,
     undo: Option<TrackedFlatFile>,
+    blocks_high: Option<Option<(u32, u64)>>,
+    undo_high: Option<Option<(u32, u64)>>,
 }
 
 struct DifficultyWindow {
@@ -886,6 +889,7 @@ pub struct ChainState<S> {
     fluxnode_payments: Mutex<FluxnodePaymentsCache>,
     utxo_stats_cache: Mutex<Option<Option<UtxoStats>>>,
     value_pools_cache: Mutex<Option<Option<ValuePools>>>,
+    has_unconnected_blocks: AtomicBool,
     options: ChainStateOptions,
 }
 
@@ -922,6 +926,9 @@ impl<S: KeyValueStore> ChainState<S> {
         utxo_cache_capacity: usize,
         options: ChainStateOptions,
     ) -> Self {
+        let has_unconnected_blocks = store
+            .has_prefix(Column::UnconnectedBlock, &[])
+            .unwrap_or(true);
         Self {
             utxos: UtxoSet::new(Arc::clone(&store)),
             anchors_sprout: AnchorSet::new(Arc::clone(&store), Column::AnchorSprout),
@@ -944,6 +951,7 @@ impl<S: KeyValueStore> ChainState<S> {
             fluxnode_payments: Mutex::new(FluxnodePaymentsCache::new()),
             utxo_stats_cache: Mutex::new(None),
             value_pools_cache: Mutex::new(None),
+            has_unconnected_blocks: AtomicBool::new(has_unconnected_blocks),
             options,
         }
     }
@@ -4379,6 +4387,8 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut utxo_stats_update: Option<Option<UtxoStats>> = None;
         let mut value_pools_update: Option<Option<ValuePools>> = None;
         let mut header_cache_updates: Vec<(Hash256, HeaderEntry)> = Vec::new();
+        let mut saw_unconnected_put = false;
+        let mut saw_unconnected_delete = false;
         for op in batch.iter() {
             match op {
                 WriteOp::Put { column, key, value } => match *column {
@@ -4408,19 +4418,38 @@ impl<S: KeyValueStore> ChainState<S> {
                             header_cache_updates.push((hash, entry));
                         }
                     }
+                    Column::UnconnectedBlock => {
+                        saw_unconnected_put = true;
+                    }
                     _ => {}
                 },
-                WriteOp::Delete { column, key } if *column == Column::Meta => {
-                    if key.as_slice() == UTXO_STATS_KEY {
-                        utxo_stats_update = Some(None);
-                    } else if key.as_slice() == VALUE_POOLS_KEY {
-                        value_pools_update = Some(None);
+                WriteOp::Delete { column, key } => match *column {
+                    Column::Meta => {
+                        if key.as_slice() == UTXO_STATS_KEY {
+                            utxo_stats_update = Some(None);
+                        } else if key.as_slice() == VALUE_POOLS_KEY {
+                            value_pools_update = Some(None);
+                        }
                     }
-                }
-                _ => {}
+                    Column::UnconnectedBlock => {
+                        saw_unconnected_delete = true;
+                    }
+                    _ => {}
+                },
             }
         }
         self.store.write_batch(&batch)?;
+        if saw_unconnected_put {
+            self.has_unconnected_blocks
+                .store(true, AtomicOrdering::Release);
+        } else if saw_unconnected_delete {
+            let remaining = self
+                .store
+                .has_prefix(Column::UnconnectedBlock, &[])
+                .unwrap_or(true);
+            self.has_unconnected_blocks
+                .store(remaining, AtomicOrdering::Release);
+        }
         if let Some(updated) = utxo_stats_update {
             if let Ok(mut cache) = self.utxo_stats_cache.lock() {
                 *cache = Some(updated);
@@ -4443,32 +4472,68 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         let ops = batch.into_ops();
         if let Ok(mut meta_cache) = self.file_meta.lock() {
+            let mut next_block_file: Option<u32> = None;
+            let mut next_block_len: Option<u64> = None;
+            let mut next_undo_file: Option<u32> = None;
+            let mut next_undo_len: Option<u64> = None;
             for op in &ops {
                 match op {
                     WriteOp::Put { column, key, value } if *column == Column::Meta => {
-                        if let Some(file_id) = parse_block_file_info_key(key.as_slice()) {
+                        let k = key.as_slice();
+                        if let Some(file_id) = parse_block_file_info_key(k) {
                             if let Some(info) = FlatFileInfo::decode(value.as_slice()) {
                                 meta_cache.blocks = Some(TrackedFlatFile { file_id, info });
                             }
-                        } else if let Some(file_id) = parse_undo_file_info_key(key.as_slice()) {
+                        } else if let Some(file_id) = parse_undo_file_info_key(k) {
                             if let Some(info) = FlatFileInfo::decode(value.as_slice()) {
                                 meta_cache.undo = Some(TrackedFlatFile { file_id, info });
                             }
+                        } else if k == META_BLOCK_FILES_LAST_FILE_KEY {
+                            next_block_file =
+                                value.as_slice().try_into().ok().map(u32::from_le_bytes);
+                        } else if k == META_BLOCK_FILES_LAST_LEN_KEY {
+                            next_block_len =
+                                value.as_slice().try_into().ok().map(u64::from_le_bytes);
+                        } else if k == META_UNDO_FILES_LAST_FILE_KEY {
+                            next_undo_file =
+                                value.as_slice().try_into().ok().map(u32::from_le_bytes);
+                        } else if k == META_UNDO_FILES_LAST_LEN_KEY {
+                            next_undo_len =
+                                value.as_slice().try_into().ok().map(u64::from_le_bytes);
                         }
                     }
                     WriteOp::Delete { column, key } if *column == Column::Meta => {
-                        if let Some(file_id) = parse_block_file_info_key(key.as_slice()) {
+                        let k = key.as_slice();
+                        if let Some(file_id) = parse_block_file_info_key(k) {
                             if meta_cache.blocks.map(|tracked| tracked.file_id) == Some(file_id) {
                                 meta_cache.blocks = None;
                             }
-                        } else if let Some(file_id) = parse_undo_file_info_key(key.as_slice()) {
+                        } else if let Some(file_id) = parse_undo_file_info_key(k) {
                             if meta_cache.undo.map(|tracked| tracked.file_id) == Some(file_id) {
                                 meta_cache.undo = None;
                             }
+                        } else if k == META_BLOCK_FILES_LAST_FILE_KEY
+                            || k == META_BLOCK_FILES_LAST_LEN_KEY
+                        {
+                            meta_cache.blocks_high = None;
+                        } else if k == META_UNDO_FILES_LAST_FILE_KEY
+                            || k == META_UNDO_FILES_LAST_LEN_KEY
+                        {
+                            meta_cache.undo_high = None;
                         }
                     }
                     _ => {}
                 }
+            }
+            if let (Some(f), Some(l)) = (next_block_file, next_block_len) {
+                meta_cache.blocks_high = Some(Some((f, l)));
+            } else if next_block_file.is_some() || next_block_len.is_some() {
+                meta_cache.blocks_high = None;
+            }
+            if let (Some(f), Some(l)) = (next_undo_file, next_undo_len) {
+                meta_cache.undo_high = Some(Some((f, l)));
+            } else if next_undo_file.is_some() || next_undo_len.is_some() {
+                meta_cache.undo_high = None;
             }
         }
         let mut fluxnode_updates: Vec<WriteOp> = Vec::new();
@@ -4831,10 +4896,17 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(self.block_index_entry(hash)?.map(|entry| entry.block))
     }
 
+    pub fn has_unconnected_blocks(&self) -> bool {
+        self.has_unconnected_blocks.load(AtomicOrdering::Acquire)
+    }
+
     pub fn unconnected_block_bytes(
         &self,
         hash: &Hash256,
     ) -> Result<Option<Vec<u8>>, ChainStateError> {
+        if !self.has_unconnected_blocks.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
         Ok(self.store.get(Column::UnconnectedBlock, hash)?)
     }
 
@@ -4917,6 +4989,37 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(info)
     }
 
+    fn flatfile_high_cached(
+        &self,
+        kind: FlatFileKind,
+        last_file_key: &[u8],
+        last_len_key: &[u8],
+    ) -> Result<Option<(u32, u64)>, ChainStateError> {
+        if let Ok(cache) = self.file_meta.lock() {
+            let cached = match kind {
+                FlatFileKind::Blocks => cache.blocks_high,
+                FlatFileKind::Undo => cache.undo_high,
+            };
+            if let Some(high) = cached {
+                return Ok(high);
+            }
+        }
+        let high = match (
+            self.meta_u32_le(last_file_key)?,
+            self.meta_u64_le(last_len_key)?,
+        ) {
+            (Some(prev_file), Some(prev_len)) => Some((prev_file, prev_len)),
+            _ => None,
+        };
+        if let Ok(mut cache) = self.file_meta.lock() {
+            match kind {
+                FlatFileKind::Blocks => cache.blocks_high = Some(high),
+                FlatFileKind::Undo => cache.undo_high = Some(high),
+            }
+        }
+        Ok(high)
+    }
+
     fn update_flatfile_meta(
         &self,
         batch: &mut WriteBatch,
@@ -4958,13 +5061,7 @@ impl<S: KeyValueStore> ChainState<S> {
         };
         batch.put(Column::Meta, info_key, info.encode());
 
-        let prev_high = match (
-            self.meta_u32_le(last_file_key)?,
-            self.meta_u64_le(last_len_key)?,
-        ) {
-            (Some(prev_file), Some(prev_len)) => Some((prev_file, prev_len)),
-            _ => None,
-        };
+        let prev_high = self.flatfile_high_cached(kind, last_file_key, last_len_key)?;
         if prev_high.is_none_or(|prev| (file_id, file_len) >= prev) {
             batch.put(Column::Meta, last_file_key, file_id.to_le_bytes().to_vec());
             batch.put(Column::Meta, last_len_key, file_len.to_le_bytes().to_vec());
@@ -10527,5 +10624,45 @@ mod tests {
                 Some(inserted[0].0)
             );
         }
+    }
+
+    #[test]
+    fn has_unconnected_blocks_tracks_put_and_delete_across_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 1024 * 1024).unwrap();
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 1024 * 1024).unwrap();
+        let chainstate = ChainState::new(store, blocks, undo);
+        let h1 = [0x11u8; 32];
+        let h2 = [0x22u8; 32];
+
+        assert!(!chainstate.has_unconnected_blocks());
+        assert!(chainstate.unconnected_block_bytes(&h1).unwrap().is_none());
+
+        let mut batch = WriteBatch::new();
+        chainstate.store_unconnected_block_bytes(&mut batch, &h1, &[1, 2, 3]);
+        chainstate.store_unconnected_block_bytes(&mut batch, &h2, &[4, 5, 6]);
+        chainstate.commit_batch(batch).unwrap();
+        assert!(chainstate.has_unconnected_blocks());
+        assert_eq!(
+            chainstate.unconnected_block_bytes(&h1).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+
+        let mut del1 = WriteBatch::new();
+        chainstate.delete_unconnected_block(&mut del1, &h1);
+        chainstate.commit_batch(del1).unwrap();
+        assert!(chainstate.has_unconnected_blocks());
+        assert!(chainstate.unconnected_block_bytes(&h1).unwrap().is_none());
+        assert_eq!(
+            chainstate.unconnected_block_bytes(&h2).unwrap(),
+            Some(vec![4, 5, 6])
+        );
+
+        let mut del2 = WriteBatch::new();
+        chainstate.delete_unconnected_block(&mut del2, &h2);
+        chainstate.commit_batch(del2).unwrap();
+        assert!(!chainstate.has_unconnected_blocks());
+        assert!(chainstate.unconnected_block_bytes(&h2).unwrap().is_none());
     }
 }

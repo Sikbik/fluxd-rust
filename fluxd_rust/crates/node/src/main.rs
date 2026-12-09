@@ -7646,7 +7646,7 @@ fn collect_missing_blocks<S: KeyValueStore>(
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
 
-    let mut missing = Vec::with_capacity(max_count.min(256));
+    let mut missing = Vec::with_capacity(max_count);
     let mut hash = end_hash;
     loop {
         if hash == anchor_hash {
