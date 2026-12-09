@@ -191,7 +191,9 @@ impl HeaderPeerBook {
                     .as_ref()
                     .and_then(|map| map.get(addr))
                     .map_or(0, PeerPerf::rank_bonus);
-                let composite = i64::from(*score).saturating_mul(10).saturating_add(perf_bonus);
+                let composite = i64::from(*score)
+                    .saturating_mul(10)
+                    .saturating_add(perf_bonus);
                 (*addr, composite)
             })
             .collect();

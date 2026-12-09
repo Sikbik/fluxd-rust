@@ -167,8 +167,16 @@ mod tests {
                 status,
                 tier: 2,
                 start_height: 100,
-                confirmed_height: if status == FluxnodeStatus::Confirmed { 105 } else { 0 },
-                last_confirmed_height: if status == FluxnodeStatus::Confirmed { 200 } else { 0 },
+                confirmed_height: if status == FluxnodeStatus::Confirmed {
+                    105
+                } else {
+                    0
+                },
+                last_confirmed_height: if status == FluxnodeStatus::Confirmed {
+                    200
+                } else {
+                    0
+                },
                 last_paid_height: 180,
                 collateral_value: 12_500_0000_0000,
                 operator_pubkey: KeyId([0x11; 32]),

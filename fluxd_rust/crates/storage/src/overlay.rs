@@ -545,7 +545,10 @@ mod tests {
         overlay.put(Column::Meta, b"tip", b"1").expect("put");
         assert!(!overlay.has_dirty());
         assert_eq!(
-            overlay.inner().get(Column::Meta, b"tip").expect("inner get"),
+            overlay
+                .inner()
+                .get(Column::Meta, b"tip")
+                .expect("inner get"),
             Some(b"1".to_vec())
         );
     }
@@ -612,7 +615,10 @@ mod tests {
         assert!(!overlay.has_dirty());
 
         // Snapshot still sees pre-102 state.
-        assert_eq!(snap.get(Column::Meta, b"best").unwrap(), Some(b"101".to_vec()));
+        assert_eq!(
+            snap.get(Column::Meta, b"best").unwrap(),
+            Some(b"101".to_vec())
+        );
         assert_eq!(snap.scan_prefix(Column::Utxo, b"a:").unwrap(), scanned);
 
         // Inner store now matches post-flush state.
@@ -620,7 +626,10 @@ mod tests {
             overlay.inner().get(Column::Meta, b"best").unwrap(),
             Some(b"102".to_vec())
         );
-        assert_eq!(overlay.inner().scan_prefix(Column::Utxo, b"a:").unwrap(), scanned);
+        assert_eq!(
+            overlay.inner().scan_prefix(Column::Utxo, b"a:").unwrap(),
+            scanned
+        );
     }
 
     #[test]

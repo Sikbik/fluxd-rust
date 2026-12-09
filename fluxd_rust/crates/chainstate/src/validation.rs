@@ -242,9 +242,7 @@ pub fn validate_block_with_txids_and_size(
                 Ok(tx_legacy_sigops(tx))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        per_tx_sigops
-            .into_iter()
-            .fold(0u32, u32::saturating_add)
+        per_tx_sigops.into_iter().fold(0u32, u32::saturating_add)
     } else {
         let mut total_sigops = 0u32;
         for (index, tx) in block.transactions.iter().enumerate() {

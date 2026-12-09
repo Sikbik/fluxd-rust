@@ -476,8 +476,7 @@ mod tests {
 
         // High-S DER signature must also verify (matches C++ CPubKey::Verify normalize_s).
         header.block_sig = negate_der_signature_s(&sig);
-        validate_pon_signature(&header, &params, &pubkey.serialize())
-            .expect("high-S signature ok");
+        validate_pon_signature(&header, &params, &pubkey.serialize()).expect("high-S signature ok");
 
         // Oversized regular PON signature (>73B) must be rejected as SignatureFailure.
         header.block_sig = vec![0x30; MAX_BLOCK_SIG_SIZE + 1];

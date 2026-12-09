@@ -1641,7 +1641,9 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             )
         }
         "verifychain" => rpc_verifychain(chainstate, params),
-        "validateaddress" => rpc_validateaddress_with_chainstate(chainstate, wallet, params, chain_params),
+        "validateaddress" => {
+            rpc_validateaddress_with_chainstate(chainstate, wallet, params, chain_params)
+        }
         "createpqvault" => rpc_createpqvault(wallet, params, chain_params),
         "spendpqvault" => rpc_spendpqvault(
             chainstate,
@@ -5839,10 +5841,7 @@ fn rpc_getblockfilter<S: fluxd_storage::KeyValueStore>(
             "getblockfilter expects 1 or 2 parameters: blockhash [filtertype]",
         ));
     }
-    let filter_type = params
-        .get(1)
-        .and_then(|v| v.as_str())
-        .unwrap_or("basic");
+    let filter_type = params.get(1).and_then(|v| v.as_str()).unwrap_or("basic");
     if !filter_type.eq_ignore_ascii_case("basic") {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -5896,11 +5895,8 @@ fn rpc_getblockfilter<S: fluxd_storage::KeyValueStore>(
         }
     }
 
-    let filter = fluxd_chainstate::gcs_filter::BasicBlockFilter::from_block(
-        &hash,
-        &block,
-        &spent_scripts,
-    );
+    let filter =
+        fluxd_chainstate::gcs_filter::BasicBlockFilter::from_block(&hash, &block, &spent_scripts);
     let filter_hash = filter.filter_hash();
 
     Ok(json!({
@@ -9127,14 +9123,20 @@ fn rpc_validateaddress(
             } else if let Some((commit_hash, vault_pubkey)) =
                 crate::pq_vault::parse_pq_vault_redeem_script(&redeem_script)
             {
-                out.insert("script".to_string(), Value::String("pq_hash_vault".to_string()));
+                out.insert(
+                    "script".to_string(),
+                    Value::String("pq_hash_vault".to_string()),
+                );
                 out.insert("is_pq_vault".to_string(), Value::Bool(true));
                 out.insert("hex".to_string(), Value::String(hex_bytes(&redeem_script)));
                 out.insert(
                     "pq_commit_hash".to_string(),
                     Value::String(hex_bytes(&commit_hash)),
                 );
-                out.insert("pubkey".to_string(), Value::String(hex_bytes(&vault_pubkey)));
+                out.insert(
+                    "pubkey".to_string(),
+                    Value::String(hex_bytes(&vault_pubkey)),
+                );
             } else if let Some(parsed_pq) =
                 crate::pq_vault::parse_pq_multisig_redeem_script(&redeem_script)
             {
@@ -9213,9 +9215,7 @@ fn rpc_createpqvault(
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        let addr = guard
-            .generate_new_address(true)
-            .map_err(map_wallet_error)?;
+        let addr = guard.generate_new_address(true).map_err(map_wallet_error)?;
         let spk = address_to_script_pubkey(&addr, chain_params.network)
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to derive wallet script"))?;
         let raw = guard
@@ -9223,10 +9223,7 @@ fn rpc_createpqvault(
             .map_err(map_wallet_error)?
             .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "wallet key missing pubkey"))?;
         raw.try_into().map_err(|_| {
-            RpcError::new(
-                RPC_INTERNAL_ERROR,
-                "generated wallet key is not compressed",
-            )
+            RpcError::new(RPC_INTERNAL_ERROR, "generated wallet key is not compressed")
         })?
     };
 
@@ -9305,9 +9302,9 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "preimage_hex must be a string"))?;
     let preimage_vec = bytes_from_hex(preimage_hex)
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid preimage hex"))?;
-    let mut preimage: [u8; 32] = preimage_vec.try_into().map_err(|_| {
-        RpcError::new(RPC_INVALID_PARAMETER, "preimage must be exactly 32 bytes")
-    })?;
+    let mut preimage: [u8; 32] = preimage_vec
+        .try_into()
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "preimage must be exactly 32 bytes"))?;
     let redeem_hex = params[5].as_str().ok_or_else(|| {
         RpcError::new(RPC_INVALID_PARAMETER, "redeem_script_hex must be a string")
     })?;
@@ -9318,10 +9315,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
     } else {
         10_000
     };
-    let broadcast = params
-        .get(7)
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let broadcast = params.get(7).and_then(|v| v.as_bool()).unwrap_or(false);
 
     let (_commit_hash, pubkey_bytes) =
         crate::pq_vault::parse_pq_vault_redeem_script(&redeem_script).ok_or_else(|| {
@@ -9488,11 +9482,13 @@ fn unix_now_secs() -> u64 {
 fn record_pq_vault_in_store(data_dir: &Path, rec: crate::ssp::PqVaultRecord) {
     let mut store = match crate::ssp::SspVaultState::load(data_dir) {
         Ok(Some(existing)) => existing,
-        _ => match crate::ssp::SspVaultState::generate_new(Some(&crate::configured_ssp_relay_url()))
-        {
-            Ok(fresh) => fresh,
-            Err(_) => return,
-        },
+        _ => {
+            match crate::ssp::SspVaultState::generate_new(Some(&crate::configured_ssp_relay_url()))
+            {
+                Ok(fresh) => fresh,
+                Err(_) => return,
+            }
+        }
     };
     store.pq_vaults.retain(|v| v.address != rec.address);
     store.pq_vaults.push(rec);
@@ -9506,27 +9502,24 @@ fn generate_compressed_wallet_pubkey(
     let mut guard = wallet
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-    let addr = guard
-        .generate_new_address(true)
-        .map_err(map_wallet_error)?;
+    let addr = guard.generate_new_address(true).map_err(map_wallet_error)?;
     let spk = address_to_script_pubkey(&addr, network)
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to derive wallet script"))?;
     let raw = guard
         .pubkey_bytes_for_p2pkh_script_pubkey(&spk)
         .map_err(map_wallet_error)?
         .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "wallet key missing pubkey"))?;
-    raw.try_into().map_err(|_| {
-        RpcError::new(
-            RPC_INTERNAL_ERROR,
-            "generated wallet key is not compressed",
-        )
-    })
+    raw.try_into()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "generated wallet key is not compressed"))
 }
 
 fn parse_compressed_pubkey_param(val: &Value, label: &str) -> Result<[u8; 33], RpcError> {
-    let hex_str = val
-        .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, format!("{label} must be a hex string")))?;
+    let hex_str = val.as_str().ok_or_else(|| {
+        RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("{label} must be a hex string"),
+        )
+    })?;
     let raw = bytes_from_hex(hex_str)
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, format!("invalid {label} hex")))?;
     raw.try_into().map_err(|_| {
@@ -9578,8 +9571,16 @@ fn rpc_createpqmultisigvault(
             address: vault.address.clone(),
             redeem_script_hex: hex_bytes(&vault.redeem_script),
             commits_hex: vault.commits_sorted.iter().map(|c| hex_bytes(c)).collect(),
-            pubkeys_hex: vault.pubkeys_sorted.iter().map(|pk| hex_bytes(pk)).collect(),
-            preimages_hex: vault.preimages_sorted.iter().map(|p| hex_bytes(p)).collect(),
+            pubkeys_hex: vault
+                .pubkeys_sorted
+                .iter()
+                .map(|pk| hex_bytes(pk))
+                .collect(),
+            preimages_hex: vault
+                .preimages_sorted
+                .iter()
+                .map(|p| hex_bytes(p))
+                .collect(),
             created_at: unix_now_secs(),
         },
     );
@@ -9634,29 +9635,26 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "invalid destination address"))?;
     let amount_zat = parse_amount(&params[3])?;
 
-    let mut preimage_a: [u8; 32] = bytes_from_hex(
-        params[4]
-            .as_str()
-            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "preimage_a_hex must be string"))?,
-    )
-    .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid preimage_a hex"))?
-    .try_into()
-    .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "preimage_a must be 32 bytes"))?;
-    let mut preimage_b: [u8; 32] = bytes_from_hex(
-        params[5]
-            .as_str()
-            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "preimage_b_hex must be string"))?,
-    )
-    .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid preimage_b hex"))?
-    .try_into()
-    .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "preimage_b must be 32 bytes"))?;
+    let mut preimage_a: [u8; 32] =
+        bytes_from_hex(params[4].as_str().ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "preimage_a_hex must be string")
+        })?)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid preimage_a hex"))?
+        .try_into()
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "preimage_a must be 32 bytes"))?;
+    let mut preimage_b: [u8; 32] =
+        bytes_from_hex(params[5].as_str().ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "preimage_b_hex must be string")
+        })?)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid preimage_b hex"))?
+        .try_into()
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "preimage_b must be 32 bytes"))?;
 
-    let redeem_script = bytes_from_hex(
-        params[6].as_str().ok_or_else(|| {
+    let redeem_script =
+        bytes_from_hex(params[6].as_str().ok_or_else(|| {
             RpcError::new(RPC_INVALID_PARAMETER, "redeem_script_hex must be string")
-        })?,
-    )
-    .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid redeem_script hex"))?;
+        })?)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid redeem_script hex"))?;
     let fee_zat = if let Some(fee_val) = params.get(7).filter(|v| !v.is_null()) {
         parse_amount(fee_val)?
     } else {
@@ -9664,8 +9662,8 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
     };
     let broadcast = params.get(8).and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let parsed_pq = crate::pq_vault::parse_pq_multisig_redeem_script(&redeem_script)
-        .ok_or_else(|| {
+    let parsed_pq =
+        crate::pq_vault::parse_pq_multisig_redeem_script(&redeem_script).ok_or_else(|| {
             RpcError::new(
                 RPC_INVALID_PARAMETER,
                 "redeem script is not a canonical 141-byte 2-of-2 PQ multisig vault",
@@ -9773,8 +9771,12 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         let guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        let s0 = guard.signing_key_for_pubkey(&pk0).map_err(map_wallet_error)?;
-        let s1 = guard.signing_key_for_pubkey(&pk1).map_err(map_wallet_error)?;
+        let s0 = guard
+            .signing_key_for_pubkey(&pk0)
+            .map_err(map_wallet_error)?;
+        let s1 = guard
+            .signing_key_for_pubkey(&pk1)
+            .map_err(map_wallet_error)?;
         (s0, s1)
     };
     let (Some(sk0), Some(sk1)) = (sk0, sk1) else {
@@ -9928,7 +9930,12 @@ fn rpc_sspsetrelay(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, 
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "relay_url must be a non-empty string"))?;
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "relay_url must be a non-empty string",
+            )
+        })?;
     let normalized = if raw_url.eq_ignore_ascii_case("public") {
         crate::ssp::DEFAULT_SSP_RELAY_URL.to_string()
     } else if raw_url.eq_ignore_ascii_case("local") {
@@ -10081,11 +10088,12 @@ pub(crate) fn ssp_spendable_balance<S: fluxd_storage::KeyValueStore>(
         return Ok(0);
     }
     let scripts: Vec<Vec<u8>> = derived.iter().map(|a| a.script_pubkey.clone()).collect();
-    let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true)
-        .map_err(|e| e.message)?;
+    let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true).map_err(|e| e.message)?;
     let total = utxos
         .iter()
-        .filter(|u| !u.is_coinbase || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY)
+        .filter(|u| {
+            !u.is_coinbase || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY
+        })
         .fold(0i64, |acc, u| acc.saturating_add(u.value));
     Ok(total)
 }
@@ -10140,7 +10148,9 @@ pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
         });
         // Prefer larger UTXOs first to minimize input count & tx size.
         utxos.sort_by(|a, b| b.value.cmp(&a.value));
-        let addr_total: i64 = utxos.iter().fold(0i64, |acc, u| acc.saturating_add(u.value));
+        let addr_total: i64 = utxos
+            .iter()
+            .fold(0i64, |acc, u| acc.saturating_add(u.value));
         best_available = best_available.max(addr_total);
         if addr_total < total_needed {
             continue;
@@ -10508,14 +10518,19 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     };
     let post_to_relay = params.get(6).and_then(|v| v.as_bool()).unwrap_or(true);
 
-    let _ = (mempool_policy, mempool_metrics, fee_estimator, mempool_flags, tx_announce);
+    let _ = (
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        mempool_flags,
+        tx_announce,
+    );
 
     let w_xpub = crate::ssp::ExtendedPubKey::from_base58(&vault.wallet_flux_xpub)
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-    let k_xpub = crate::ssp::ExtendedPubKey::from_base58(
-        vault.key_flux_xpub.as_deref().unwrap_or_default(),
-    )
-    .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let k_xpub =
+        crate::ssp::ExtendedPubKey::from_base58(vault.key_flux_xpub.as_deref().unwrap_or_default())
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
     let ssp_addr = crate::ssp::derive_ssp_flux_address(
         &w_xpub,
         &k_xpub,
@@ -15148,8 +15163,12 @@ fn try_activate_best_header_from_unconnected<S: fluxd_storage::KeyValueStore>(
                 Err(ChainStateError::InvalidHeader("block does not extend best block tip"))
                 | Err(ChainStateError::InvalidHeader("block height does not match header index")) =>
                 {
-                    let _ = crate::reorg_to_best_header(chainstate, write_lock, &chain_params.consensus)
-        .map_err(map_internal)?;
+                    let _ = crate::reorg_to_best_header(
+                        chainstate,
+                        write_lock,
+                        &chain_params.consensus,
+                    )
+                    .map_err(map_internal)?;
                     return Ok(None);
                 }
                 Err(ChainStateError::InvalidHeader(message)) => {
@@ -15195,8 +15214,9 @@ fn try_activate_best_header_from_unconnected<S: fluxd_storage::KeyValueStore>(
                 }
             };
             if should_reorg {
-                let _ = crate::reorg_to_best_header(chainstate, write_lock, &chain_params.consensus)
-        .map_err(map_internal)?;
+                let _ =
+                    crate::reorg_to_best_header(chainstate, write_lock, &chain_params.consensus)
+                        .map_err(map_internal)?;
                 return Ok(None);
             }
 
@@ -16975,15 +16995,10 @@ fn rpc_getfluxnodestatus<S: fluxd_storage::KeyValueStore>(
         }
         None => {
             if let Some(active) = active_collateral {
-                let selected = conf_entries
-                    .iter()
-                    .find(|entry| entry.collateral == active);
+                let selected = conf_entries.iter().find(|entry| entry.collateral == active);
                 (active, selected)
             } else if conf_entries.is_empty() {
-                return Err(RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    "This is not a Flux Node",
-                ));
+                return Err(RpcError::new(RPC_INTERNAL_ERROR, "This is not a Flux Node"));
             } else if conf_entries.len() > 1 {
                 return Err(RpcError::new(
                     RPC_INVALID_PARAMETER,
@@ -17102,10 +17117,7 @@ fn ensure_fluxnode_mode(data_dir: &Path) -> Result<(), RpcError> {
     }
     let conf_entries = read_fluxnode_conf(data_dir)?;
     if conf_entries.is_empty() {
-        return Err(RpcError::new(
-            RPC_INTERNAL_ERROR,
-            "This is not a Flux Node",
-        ));
+        return Err(RpcError::new(RPC_INTERNAL_ERROR, "This is not a Flux Node"));
     }
     Ok(())
 }
@@ -25791,7 +25803,11 @@ mod tests {
         );
         record_cumulus.status = FluxnodeStatus::DosProtection;
         let dos_key = fluxd_chainstate::utxo::outpoint_key_bytes(&record_cumulus.collateral);
-        batch.put(Column::Fluxnode, dos_key.as_bytes(), record_cumulus.encode());
+        batch.put(
+            Column::Fluxnode,
+            dos_key.as_bytes(),
+            record_cumulus.encode(),
+        );
         add_fluxnode_record_to_batch(
             &mut batch,
             OutPoint {
@@ -33483,8 +33499,8 @@ mod hardening_tests {
 
     #[test]
     fn zcbenchmark_rejects_excessive_samplecount() {
-        let err = rpc_zcbenchmark(vec![json!("sleep"), json!(1000)])
-            .expect_err("must cap samplecount");
+        let err =
+            rpc_zcbenchmark(vec![json!("sleep"), json!(1000)]).expect_err("must cap samplecount");
         assert_eq!(err.code, RPC_INVALID_PARAMETER);
     }
 
@@ -33512,10 +33528,8 @@ mod hardening_tests {
         let addr = listener.local_addr().expect("addr");
 
         // 1. Oversized headers rejected.
-        let (client_res, server_res) = tokio::join!(
-            tokio::net::TcpStream::connect(addr),
-            listener.accept()
-        );
+        let (client_res, server_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         let mut client = client_res.expect("connect");
         let (mut server, _) = server_res.expect("accept");
         let huge = format!("POST / HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "A".repeat(20_000));
@@ -33530,10 +33544,8 @@ mod hardening_tests {
         let _ = write_task.await;
 
         // 2. Too many headers rejected.
-        let (client_res, server_res) = tokio::join!(
-            tokio::net::TcpStream::connect(addr),
-            listener.accept()
-        );
+        let (client_res, server_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         let mut client = client_res.expect("connect");
         let (mut server, _) = server_res.expect("accept");
         let mut many = String::from("POST / HTTP/1.1\r\n");
@@ -33549,10 +33561,8 @@ mod hardening_tests {
         assert!(err.contains("too many http headers"), "got: {err}");
 
         // 3. Invalid Content-Length rejected.
-        let (client_res, server_res) = tokio::join!(
-            tokio::net::TcpStream::connect(addr),
-            listener.accept()
-        );
+        let (client_res, server_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         let mut client = client_res.expect("connect");
         let (mut server, _) = server_res.expect("accept");
         client
@@ -33566,10 +33576,8 @@ mod hardening_tests {
         assert!(err.contains("invalid content-length"), "got: {err}");
 
         // 4. Slowloris timeout triggers promptly.
-        let (client_res, server_res) = tokio::join!(
-            tokio::net::TcpStream::connect(addr),
-            listener.accept()
-        );
+        let (client_res, server_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         let mut _client = client_res.expect("connect");
         let (mut server, _) = server_res.expect("accept");
         _client
@@ -33681,23 +33689,16 @@ mod hardening_tests {
         };
 
         // Before Kamata activation, RPC returns error matching C++ IsFluxnodeTransactionsActive.
-        let inactive = rpc_listfluxnodedelegates(
-            &chainstate,
-            vec![json!(tx_hex), json!("1")],
-            &params,
-        )
-        .expect_err("must reject before Kamata");
+        let inactive =
+            rpc_listfluxnodedelegates(&chainstate, vec![json!(tx_hex), json!("1")], &params)
+                .expect_err("must reject before Kamata");
         assert!(inactive.message.contains("not active yet"));
 
         params.consensus.upgrades[UpgradeIndex::Kamata as usize].activation_height = 0;
 
         // 1. Outpoint without delegates returns has_delegates = false.
-        let res = rpc_listfluxnodedelegates(
-            &chainstate,
-            vec![json!(tx_hex), json!("1")],
-            &params,
-        )
-        .expect("rpc missing");
+        let res = rpc_listfluxnodedelegates(&chainstate, vec![json!(tx_hex), json!("1")], &params)
+            .expect("rpc missing");
         assert_eq!(res["has_delegates"], json!(false));
         assert_eq!(res["collateral"], json!(format!("COutPoint({tx_hex}, 1)")));
         assert!(res.get("delegate_keys").is_none());
@@ -33718,12 +33719,8 @@ mod hardening_tests {
             .put(Column::FluxnodeDelegates, &del_key, &enc.into_inner())
             .expect("store delegates");
 
-        let res = rpc_listfluxnodedelegates(
-            &chainstate,
-            vec![json!(tx_hex), json!("1")],
-            &params,
-        )
-        .expect("rpc present");
+        let res = rpc_listfluxnodedelegates(&chainstate, vec![json!(tx_hex), json!("1")], &params)
+            .expect("rpc present");
         assert_eq!(res["has_delegates"], json!(true));
         assert_eq!(res["delegate_version"], json!(1));
         assert_eq!(res["delegate_type"], json!(1));
@@ -33731,8 +33728,9 @@ mod hardening_tests {
         assert_eq!(res["delegate_keys"], json!([hex_bytes(&key_bytes)]));
 
         // 3. Invalid txhash / zero txhash / overflow index return error objects matching C++.
-        let bad_hash = rpc_listfluxnodedelegates(&chainstate, vec![json!("abc"), json!("0")], &params)
-            .expect("bad hash");
+        let bad_hash =
+            rpc_listfluxnodedelegates(&chainstate, vec![json!("abc"), json!("0")], &params)
+                .expect("bad hash");
         assert!(bad_hash["error"].as_str().unwrap().contains("64 hex"));
         let zero_hash = rpc_listfluxnodedelegates(
             &chainstate,
@@ -33775,14 +33773,16 @@ mod hardening_tests {
         let wallet = Mutex::new(Wallet::load_or_create(&dir, Network::Mainnet).unwrap());
 
         // 1. Create a 2-of-2 zero-fork Quantum Multisig Vault and verify `validateaddress` decodes it.
-        let pq_ms = rpc_createpqmultisigvault(&wallet, vec![], &params).expect("createpqmultisigvault");
+        let pq_ms =
+            rpc_createpqmultisigvault(&wallet, vec![], &params).expect("createpqmultisigvault");
         assert_eq!(pq_ms["kind"], json!("pq_2of2_multisig"));
         assert_eq!(pq_ms["scriptSize"], json!(141));
         assert_eq!(pq_ms["sigops"], json!(2));
         let pq_addr = pq_ms["address"].as_str().unwrap().to_string();
         assert!(pq_addr.starts_with("t3"));
 
-        let validated = rpc_validateaddress(&wallet, vec![json!(pq_addr)], &params).expect("validateaddress");
+        let validated =
+            rpc_validateaddress(&wallet, vec![json!(pq_addr)], &params).expect("validateaddress");
         assert_eq!(validated["isvalid"], json!(true));
         assert_eq!(validated["isscript"], json!(true));
         assert_eq!(validated["script"], json!("pq_2of2_multisig"));
@@ -33793,10 +33793,17 @@ mod hardening_tests {
         // 2. Initialize SSP vault, update relay URL, and pair with a simulated phone SSP Key.
         let init = rpc_sspinit(&wallet, vec![], &params).expect("sspinit");
         assert_eq!(init["initialized"], json!(true));
-        assert!(init["identityPairingQr"].as_str().unwrap().starts_with("btc:xpub"));
-        assert!(init["fluxPairingQr"].as_str().unwrap().starts_with("flux:xpub"));
+        assert!(init["identityPairingQr"]
+            .as_str()
+            .unwrap()
+            .starts_with("btc:xpub"));
+        assert!(init["fluxPairingQr"]
+            .as_str()
+            .unwrap()
+            .starts_with("flux:xpub"));
 
-        let rel = rpc_sspsetrelay(&wallet, vec![json!("http://127.0.0.1:3080")]).expect("sspsetrelay");
+        let rel =
+            rpc_sspsetrelay(&wallet, vec![json!("http://127.0.0.1:3080")]).expect("sspsetrelay");
         assert_eq!(rel["relayUrl"], json!("http://127.0.0.1:3080"));
 
         let phone = crate::ssp::SspVaultState::from_seed(&[0x55; 32], None).unwrap();
@@ -33825,7 +33832,8 @@ mod hardening_tests {
         .unwrap();
         let chainstate = ChainState::new(store, blocks, undo);
         let mempool = Mutex::new(Mempool::new(1024 * 1024));
-        let status = rpc_sspstatus(&chainstate, &mempool, &wallet, vec![], &params).expect("sspstatus");
+        let status =
+            rpc_sspstatus(&chainstate, &mempool, &wallet, vec![], &params).expect("sspstatus");
         assert_eq!(status["pairedFlux"], json!(true));
         assert_eq!(status["pqVaultCount"], json!(1));
         assert_eq!(status["balance"], json!(0.0));

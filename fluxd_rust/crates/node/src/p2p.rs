@@ -6,9 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fluxd_consensus::constants::{PROTOCOL_VERSION, SENDHEADERS_VERSION};
 use fluxd_primitives::block::{BlockHeader, CompactBlockHeader};
-use fluxd_primitives::compact_block::{
-    BlockTransactions, BlockTransactionsRequest, CompactBlock,
-};
+use fluxd_primitives::compact_block::{BlockTransactions, BlockTransactionsRequest, CompactBlock};
 use fluxd_primitives::encoding::{Decoder, Encoder};
 use fluxd_primitives::hash::sha256d;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -446,7 +444,9 @@ impl Peer {
 
                 // Pre-reserve the full expected frame so large blocks avoid repeated reallocs.
                 let needed = frame_len - unread;
-                if self.read_buf.capacity() - self.read_buf.len() < needed.min(READ_BUF_CHUNK_RESERVE) {
+                if self.read_buf.capacity() - self.read_buf.len()
+                    < needed.min(READ_BUF_CHUNK_RESERVE)
+                {
                     if self.read_pos > 0 {
                         self.read_buf.copy_within(self.read_pos.., 0);
                         self.read_buf.truncate(unread);
@@ -599,10 +599,7 @@ impl Peer {
         self.send_message("getdata", &payload).await
     }
 
-    pub async fn send_getblocktxn(
-        &mut self,
-        req: &BlockTransactionsRequest,
-    ) -> Result<(), String> {
+    pub async fn send_getblocktxn(&mut self, req: &BlockTransactionsRequest) -> Result<(), String> {
         let payload = build_getblocktxn_payload(req);
         self.send_message("getblocktxn", &payload).await
     }
@@ -655,7 +652,11 @@ impl Peer {
         self.send_message("sendheaders", &[]).await
     }
 
-    pub async fn send_sendcmpct(&mut self, high_bandwidth: bool, version: u64) -> Result<(), String> {
+    pub async fn send_sendcmpct(
+        &mut self,
+        high_bandwidth: bool,
+        version: u64,
+    ) -> Result<(), String> {
         let payload = build_sendcmpct_payload(high_bandwidth, version);
         self.send_message("sendcmpct", &payload).await
     }
@@ -687,8 +688,8 @@ pub fn parse_cmpheaders(payload: &[u8]) -> Result<Vec<CompactBlockHeader>, Strin
     }
     let mut headers = Vec::with_capacity(decoder.bounded_capacity(count, 108));
     for _ in 0..count {
-        let header =
-            CompactBlockHeader::consensus_decode_from(&mut decoder).map_err(|err| err.to_string())?;
+        let header = CompactBlockHeader::consensus_decode_from(&mut decoder)
+            .map_err(|err| err.to_string())?;
         headers.push(header);
     }
     if !decoder.is_empty() {
@@ -880,7 +881,9 @@ pub fn parse_addrv2(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
         if addr_len > BIP155_MAX_ADDR_LEN {
             return Err("addrv2 address length exceeds BIP 155 limit".to_string());
         }
-        let addr_bytes = decoder.read_bytes(addr_len).map_err(|err| err.to_string())?;
+        let addr_bytes = decoder
+            .read_bytes(addr_len)
+            .map_err(|err| err.to_string())?;
         let port_bytes = decoder.read_bytes(2).map_err(|err| err.to_string())?;
         let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
 
@@ -1173,8 +1176,14 @@ mod tests {
         let mut peer = peer_res.expect("connect");
         let (mut remote, _) = accept_res.expect("accept");
         let bad_version = build_frame(magic, "version", &[0x01, 0x02]);
-        remote.write_all(&bad_version).await.expect("write bad version");
-        let err = peer.handshake(0).await.expect_err("must reject malformed version");
+        remote
+            .write_all(&bad_version)
+            .await
+            .expect("write bad version");
+        let err = peer
+            .handshake(0)
+            .await
+            .expect_err("must reject malformed version");
         assert!(err.contains("invalid version payload"), "got: {err}");
 
         // 2. Old protocol version below MIN_PEER_PROTO_VERSION
@@ -1189,8 +1198,14 @@ mod tests {
         let mut old_ver_payload = build_version_payload(0, false, NODE_NETWORK);
         old_ver_payload[0..4].copy_from_slice(&100_000i32.to_le_bytes());
         let old_ver_frame = build_frame(magic, "version", &old_ver_payload);
-        remote2.write_all(&old_ver_frame).await.expect("write old version");
-        let err2 = peer2.handshake(0).await.expect_err("must reject old version");
+        remote2
+            .write_all(&old_ver_frame)
+            .await
+            .expect("write old version");
+        let err2 = peer2
+            .handshake(0)
+            .await
+            .expect_err("must reject old version");
         assert!(err2.contains("below minimum"), "got: {err2}");
     }
 

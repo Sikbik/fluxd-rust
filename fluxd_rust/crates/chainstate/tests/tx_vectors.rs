@@ -295,7 +295,12 @@ fn run_tx_vector_file(json: &str, expect_valid: bool) {
 
     assert!(exercised > 0, "no tx vectors exercised");
     if !failures.is_empty() {
-        let preview = failures.iter().take(25).cloned().collect::<Vec<_>>().join("\n");
+        let preview = failures
+            .iter()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
         panic!(
             "{} of {} tx vectors failed (expect_valid={expect_valid}):\n{preview}",
             failures.len(),
@@ -306,7 +311,10 @@ fn run_tx_vector_file(json: &str, expect_valid: bool) {
 
 #[test]
 fn cpp_tx_valid_vectors() {
-    run_tx_vector_file(include_str!("../../script/tests/vectors/tx_valid.json"), true);
+    run_tx_vector_file(
+        include_str!("../../script/tests/vectors/tx_valid.json"),
+        true,
+    );
 }
 
 #[test]

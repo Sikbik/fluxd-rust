@@ -131,8 +131,9 @@ impl ActiveFluxnodeIdentity {
             .ok_or_else(|| {
                 "You must specify a fluxnodeprivkey in the configuration.".to_string()
             })?;
-        let (secret_bytes, compressed) = wif_to_secret_key(wif, network)
-            .map_err(|_| "Invalid fluxnodeprivkey. Please check WIF format and network.".to_string())?;
+        let (secret_bytes, compressed) = wif_to_secret_key(wif, network).map_err(|_| {
+            "Invalid fluxnodeprivkey. Please check WIF format and network.".to_string()
+        })?;
         let secret = SecretKey::from_slice(&secret_bytes)
             .map_err(|_| "Invalid fluxnodeprivkey scalar.".to_string())?;
         let secp = Secp256k1::new();
@@ -263,21 +264,18 @@ pub fn needed_confirm_update_type(
     match record.status {
         FluxnodeStatus::Started => Some(FLUXNODE_UPDATE_INITIAL_CONFIRM),
         FluxnodeStatus::Confirmed => {
-            let min_interval = if network_upgrade_active(
-                current_height,
-                &consensus.upgrades,
-                UpgradeIndex::Pon,
-            ) {
-                FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3
-            } else if network_upgrade_active(
-                current_height,
-                &consensus.upgrades,
-                UpgradeIndex::Halving,
-            ) {
-                FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V2
-            } else {
-                FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V1
-            };
+            let min_interval =
+                if network_upgrade_active(current_height, &consensus.upgrades, UpgradeIndex::Pon) {
+                    FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3
+                } else if network_upgrade_active(
+                    current_height,
+                    &consensus.upgrades,
+                    UpgradeIndex::Halving,
+                ) {
+                    FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V2
+                } else {
+                    FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V1
+                };
             let delta = current_height.saturating_sub(record.last_confirmed_height as i32);
             if delta > min_interval {
                 Some(FLUXNODE_UPDATE_CONFIRM)
@@ -347,18 +345,24 @@ pub fn build_operator_signed_confirm_tx(
 }
 
 fn mempool_has_fluxnode_tx_for_collateral(mempool: &Mempool, collateral: &OutPoint) -> bool {
-    mempool.entries().any(|entry| match entry.tx.fluxnode.as_ref() {
-        Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(c)))
-        | Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) => &c.collateral == collateral,
-        Some(FluxnodeTx::V5(FluxnodeTxV5::Start(s))) => &s.collateral == collateral,
-        Some(FluxnodeTx::V6(FluxnodeTxV6::Start(s))) => match &s.variant {
-            fluxd_primitives::transaction::FluxnodeStartVariantV6::Normal { collateral: c, .. }
-            | fluxd_primitives::transaction::FluxnodeStartVariantV6::P2sh { collateral: c, .. } => {
-                c == collateral
-            }
-        },
-        None => false,
-    })
+    mempool
+        .entries()
+        .any(|entry| match entry.tx.fluxnode.as_ref() {
+            Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(c)))
+            | Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) => &c.collateral == collateral,
+            Some(FluxnodeTx::V5(FluxnodeTxV5::Start(s))) => &s.collateral == collateral,
+            Some(FluxnodeTx::V6(FluxnodeTxV6::Start(s))) => match &s.variant {
+                fluxd_primitives::transaction::FluxnodeStartVariantV6::Normal {
+                    collateral: c,
+                    ..
+                }
+                | fluxd_primitives::transaction::FluxnodeStartVariantV6::P2sh {
+                    collateral: c,
+                    ..
+                } => c == collateral,
+            },
+            None => false,
+        })
 }
 
 fn find_bench_binary(names: &[&str]) -> Option<PathBuf> {
@@ -495,7 +499,10 @@ pub fn ensure_fluxbenchd_started(identity: &ActiveFluxnodeIdentity, network: Net
             }
         }
         Err(err) => {
-            log_warn!("Active FluxNode: failed to start {}: {err}", daemon.display());
+            log_warn!(
+                "Active FluxNode: failed to start {}: {err}",
+                daemon.display()
+            );
         }
     }
 }
@@ -529,12 +536,8 @@ fn sign_confirm_with_fluxbench(
     if params.network == Network::Regtest {
         // Regtest local bypass matching C++ `IsTestnetBenchmarkBypassActive()`.
         let mut out = tx.clone();
-        let tier = fluxnode_tier_from_collateral(
-            height,
-            record.collateral_value,
-            &params.fluxnode,
-        )
-        .unwrap_or(1);
+        let tier = fluxnode_tier_from_collateral(height, record.collateral_value, &params.fluxnode)
+            .unwrap_or(1);
         let now = unix_now_u32();
         match out.fluxnode.as_mut() {
             Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(c)))
@@ -739,7 +742,15 @@ pub async fn active_fluxnode_loop<S: KeyValueStore + Send + Sync + 'static>(
         let fl = flags.clone();
         let ann = tx_announce.clone();
         match tokio::task::spawn_blocking(move || {
-            try_manage_active_fluxnode(&id, cs.as_ref(), mp.as_ref(), pol.as_ref(), p.as_ref(), &fl, &ann)
+            try_manage_active_fluxnode(
+                &id,
+                cs.as_ref(),
+                mp.as_ref(),
+                pol.as_ref(),
+                p.as_ref(),
+                &fl,
+                &ann,
+            )
         })
         .await
         {

@@ -177,7 +177,9 @@ fn verify_auth_fields(
         .and_then(|v| v.as_str())
         .ok_or_else(|| "auth message missing action".to_string())?;
     if action != expected_action {
-        return Err(format!("auth action mismatch: got {action}, expected {expected_action}"));
+        return Err(format!(
+            "auth action mismatch: got {action}, expected {expected_action}"
+        ));
     }
     let identity = parsed
         .get("identity")
@@ -342,7 +344,11 @@ impl SspRelayClient {
     }
 
     /// Posts a cosigning action (e.g. partially signed Flux tx or `chainsyncrequest`) to `POST /v1/action`.
-    pub fn post_action(&self, vault: &SspVaultState, action: &SspActionRecord) -> Result<(), String> {
+    pub fn post_action(
+        &self,
+        vault: &SspVaultState,
+        action: &SspActionRecord,
+    ) -> Result<(), String> {
         let wk_id = vault
             .wk_identity
             .as_deref()
@@ -662,7 +668,13 @@ async fn handle_relay_connection(
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.len() > MAX_RELAY_HTTP_BYTES {
-            let _ = send_json_response(&mut stream, 413, "Payload Too Large", json!({"status": "error", "message": "payload too large"})).await;
+            let _ = send_json_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                json!({"status": "error", "message": "payload too large"}),
+            )
+            .await;
             return Ok(());
         }
         if header_end.is_none() {
@@ -928,56 +940,104 @@ fn route_relay_request(
     if method == "GET" {
         if let Some(id) = path.strip_prefix("/v1/sync/") {
             if id.is_empty() {
-                return (400, "Bad Request", json!({ "status": "error", "message": "missing id" }));
+                return (
+                    400,
+                    "Bad Request",
+                    json!({ "status": "error", "message": "missing id" }),
+                );
             }
             if let Err(err) = check_read_headers_if_present(path, id, headers) {
-                return (401, "Unauthorized", json!({ "status": "error", "message": err }));
+                return (
+                    401,
+                    "Unauthorized",
+                    json!({ "status": "error", "message": err }),
+                );
             }
             let Ok(mut guard) = store.lock() else {
                 return (500, "Internal Server Error", json!({ "status": "error" }));
             };
             guard.sweep_expired();
             if let Some(entry) = guard.syncs.get(id) {
-                return (200, "OK", json!({ "status": "success", "data": entry.records }));
+                return (
+                    200,
+                    "OK",
+                    json!({ "status": "success", "data": entry.records }),
+                );
             }
-            return (404, "Not Found", json!({ "status": "error", "message": "no sync record" }));
+            return (
+                404,
+                "Not Found",
+                json!({ "status": "error", "message": "no sync record" }),
+            );
         }
 
         if let Some(id) = path.strip_prefix("/v1/action/") {
             if id.is_empty() {
-                return (400, "Bad Request", json!({ "status": "error", "message": "missing id" }));
+                return (
+                    400,
+                    "Bad Request",
+                    json!({ "status": "error", "message": "missing id" }),
+                );
             }
             if let Err(err) = check_read_headers_if_present(path, id, headers) {
-                return (401, "Unauthorized", json!({ "status": "error", "message": err }));
+                return (
+                    401,
+                    "Unauthorized",
+                    json!({ "status": "error", "message": err }),
+                );
             }
             let Ok(mut guard) = store.lock() else {
                 return (500, "Internal Server Error", json!({ "status": "error" }));
             };
             guard.sweep_expired();
             if let Some(entry) = guard.actions.get(id) {
-                return (200, "OK", json!({ "status": "success", "data": entry.record }));
+                return (
+                    200,
+                    "OK",
+                    json!({ "status": "success", "data": entry.record }),
+                );
             }
-            return (404, "Not Found", json!({ "status": "error", "message": "no pending action" }));
+            return (
+                404,
+                "Not Found",
+                json!({ "status": "error", "message": "no pending action" }),
+            );
         }
     }
 
     if method == "POST" && path == "/v1/sync" {
         let Ok(raw_val) = serde_json::from_slice::<Value>(body_bytes) else {
-            return (400, "Bad Request", json!({ "status": "error", "message": "invalid JSON" }));
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": "invalid JSON" }),
+            );
         };
         let Some(raw_obj) = raw_val.as_object() else {
-            return (400, "Bad Request", json!({ "status": "error", "message": "body must be object" }));
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": "body must be object" }),
+            );
         };
         let Ok(record) = serde_json::from_value::<SspSyncRecord>(raw_val.clone()) else {
-            return (400, "Bad Request", json!({ "status": "error", "message": "invalid sync payload" }));
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": "invalid sync payload" }),
+            );
         };
         let authenticated =
             match check_post_auth_if_present(&record.wk_identity, "sync", body_bytes, raw_obj) {
-            Ok(auth) => auth,
-            Err(err) => {
-                return (401, "Unauthorized", json!({ "status": "error", "message": err }));
-            }
-        };
+                Ok(auth) => auth,
+                Err(err) => {
+                    return (
+                        401,
+                        "Unauthorized",
+                        json!({ "status": "error", "message": err }),
+                    );
+                }
+            };
 
         let Ok(mut guard) = store.lock() else {
             return (500, "Internal Server Error", json!({ "status": "error" }));
@@ -1023,18 +1083,34 @@ fn route_relay_request(
 
     if method == "POST" && path == "/v1/action" {
         let Ok(raw_val) = serde_json::from_slice::<Value>(body_bytes) else {
-            return (400, "Bad Request", json!({ "status": "error", "message": "invalid JSON" }));
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": "invalid JSON" }),
+            );
         };
         let Some(raw_obj) = raw_val.as_object() else {
-            return (400, "Bad Request", json!({ "status": "error", "message": "body must be object" }));
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": "body must be object" }),
+            );
         };
         let Ok(record) = serde_json::from_value::<SspActionRecord>(raw_val.clone()) else {
-            return (400, "Bad Request", json!({ "status": "error", "message": "invalid action payload" }));
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": "invalid action payload" }),
+            );
         };
         if let Err(err) =
             check_post_auth_if_present(&record.wk_identity, "action", body_bytes, raw_obj)
         {
-            return (401, "Unauthorized", json!({ "status": "error", "message": err }));
+            return (
+                401,
+                "Unauthorized",
+                json!({ "status": "error", "message": err }),
+            );
         }
 
         let Ok(mut guard) = store.lock() else {
@@ -1051,7 +1127,11 @@ fn route_relay_request(
         return (200, "OK", json!({ "status": "success" }));
     }
 
-    (404, "Not Found", json!({ "status": "error", "message": "not found" }))
+    (
+        404,
+        "Not Found",
+        json!({ "status": "error", "message": "not found" }),
+    )
 }
 
 #[cfg(test)]
@@ -1140,14 +1220,19 @@ mod tests {
             payload: "0400008085202f89deadbeef".to_string(),
             utxos: None,
         };
-        client.post_action(&wallet, &tx_action).expect("post action");
+        client
+            .post_action(&wallet, &tx_action)
+            .expect("post action");
         let fetched = client
             .poll_action(&wallet)
             .expect("poll action")
             .expect("action present");
         assert_eq!(fetched.payload, "0400008085202f89deadbeef");
         assert_eq!(fetched.chain, "flux");
-        assert_eq!(classify_tx_action_response(&fetched), SspTxActionOutcome::Pending);
+        assert_eq!(
+            classify_tx_action_response(&fetched),
+            SspTxActionOutcome::Pending
+        );
 
         // 5. Phone approves transaction (`action: "txid"` -> 64-hex txid), then tests rejection (`txrejected`).
         let txid_hex = "a".repeat(64);

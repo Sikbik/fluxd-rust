@@ -167,44 +167,125 @@ pub fn short_usage() -> String {
     let cmd = |s: &str| green(s);
     let col = |s: &str| green(&format!("{s:<24}"));
     [
-        format!("{title} {} — High-performance pure-Rust Flux node", env!("CARGO_PKG_VERSION")),
+        format!(
+            "{title} {} — High-performance pure-Rust Flux node",
+            env!("CARGO_PKG_VERSION")
+        ),
         String::new(),
         hdr("QUICK START"),
-        format!("  {}  Start your Flux node (interactive TUI dashboard)", col("fluxd-rust start")),
-        format!("  {}  Start in the background (daemon mode)", col("fluxd-rust start -d")),
-        format!("  {}  Start lightweight pruned node (low disk & RAM)", col("fluxd-rust lite")),
-        format!("  {}  Check sync progress, peers, and FluxNodes", col("fluxd-rust status")),
-        format!("  {}  Gracefully stop a running node", col("fluxd-rust stop")),
+        format!(
+            "  {}  Start your Flux node (interactive TUI dashboard)",
+            col("fluxd-rust start")
+        ),
+        format!(
+            "  {}  Start in the background (daemon mode)",
+            col("fluxd-rust start -d")
+        ),
+        format!(
+            "  {}  Start lightweight pruned node (low disk & RAM)",
+            col("fluxd-rust lite")
+        ),
+        format!(
+            "  {}  Check sync progress, peers, and FluxNodes",
+            col("fluxd-rust status")
+        ),
+        format!(
+            "  {}  Gracefully stop a running node",
+            col("fluxd-rust stop")
+        ),
         String::new(),
         hdr("EVERYDAY COMMANDS"),
-        format!("  {}  Start the node (use -d for background, --headless for logs)", col("start")),
-        format!("  {}  Start in lightweight pruned mode (--lite + low-ram)", col("lite")),
-        format!("  {}  Open the live terminal dashboard (or --attach <url>)", col("tui")),
-        format!("  {}  Show live node status (add --watch or --json)", col("status")),
+        format!(
+            "  {}  Start the node (use -d for background, --headless for logs)",
+            col("start")
+        ),
+        format!(
+            "  {}  Start in lightweight pruned mode (--lite + low-ram)",
+            col("lite")
+        ),
+        format!(
+            "  {}  Open the live terminal dashboard (or --attach <url>)",
+            col("tui")
+        ),
+        format!(
+            "  {}  Show live node status (add --watch or --json)",
+            col("status")
+        ),
         format!("  {}  Gracefully shut down the running node", col("stop")),
         format!("  {}  Show connected P2P peers", col("peers")),
         format!("  {}  Show wallet balance summary", col("balance")),
-        format!("  {}  SSP 2-of-2 mobile multisig (init | pair | send | relay | status)", col("ssp [subcmd]")),
-        format!("  {}  Zero-fork post-quantum vaults (new | multisig)", col("pq [new|multisig]")),
-        format!("  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)", col("fluxnodes")),
-        format!("  {}  View node logs (add -f to follow, -n <lines>)", col("logs")),
-        format!("  {}  Create a recommended flux.conf for this machine", col("setup")),
-        format!("  {}  Check RAM, disk, config, cookie, and shielded params", col("doctor")),
+        format!(
+            "  {}  SSP 2-of-2 mobile multisig (init | pair | send | relay | status)",
+            col("ssp [subcmd]")
+        ),
+        format!(
+            "  {}  Zero-fork post-quantum vaults (new | multisig)",
+            col("pq [new|multisig]")
+        ),
+        format!(
+            "  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)",
+            col("fluxnodes")
+        ),
+        format!(
+            "  {}  View node logs (add -f to follow, -n <lines>)",
+            col("logs")
+        ),
+        format!(
+            "  {}  Create a recommended flux.conf for this machine",
+            col("setup")
+        ),
+        format!(
+            "  {}  Check RAM, disk, config, cookie, and shielded params",
+            col("doctor")
+        ),
         String::new(),
         hdr("ADVANCED & MAINTENANCE"),
-        format!("  {}  Call any JSON-RPC method (auto-reads rpc.cookie)", col("rpc <method> [args]")),
-        format!("  {}  Rebuild indexes from local blocks / resync from network", col("reindex | resync")),
-        format!("  {}  Export, import, or inspect fast-sync state snapshots", col("snapshot <export|import|inspect> <file>")),
-        format!("  {}  Inspect database sizes or check integrity", col("db-info | db-integrity")),
-        format!("  {}  Generate shell tab-completion (bash | zsh | fish)", col("completions <shell>")),
-        format!("  {}  Generate & install a hardened systemd service unit", col("install-service")),
+        format!(
+            "  {}  Call any JSON-RPC method (auto-reads rpc.cookie)",
+            col("rpc <method> [args]")
+        ),
+        format!(
+            "  {}  Rebuild indexes from local blocks / resync from network",
+            col("reindex | resync")
+        ),
+        format!(
+            "  {}  Export, import, or inspect fast-sync state snapshots",
+            col("snapshot <export|import|inspect> <file>")
+        ),
+        format!(
+            "  {}  Inspect database sizes or check integrity",
+            col("db-info | db-integrity")
+        ),
+        format!(
+            "  {}  Generate shell tab-completion (bash | zsh | fish)",
+            col("completions <shell>")
+        ),
+        format!(
+            "  {}  Generate & install a hardened systemd service unit",
+            col("install-service")
+        ),
         String::new(),
         hdr("COMMON OPTIONS"),
-        format!("  {}  Use testnet or regtest network", cmd("--testnet | --regtest   ")),
-        format!("  {}  Force low-RAM or high-speed resource profile (default: auto)", cmd("--low-ram | --fast      ")),
-        format!("  {}  Enable Insight explorer indexes (off by default for fast sync)", cmd("--explorer              ")),
-        format!("  {}  Use a custom data directory", cmd("--data-dir <path>       ")),
-        format!("  {}  Show all 70+ advanced daemon, RPC, ZMQ, and DB flags", cmd("--help-all              ")),
+        format!(
+            "  {}  Use testnet or regtest network",
+            cmd("--testnet | --regtest   ")
+        ),
+        format!(
+            "  {}  Force low-RAM or high-speed resource profile (default: auto)",
+            cmd("--low-ram | --fast      ")
+        ),
+        format!(
+            "  {}  Enable Insight explorer indexes (off by default for fast sync)",
+            cmd("--explorer              ")
+        ),
+        format!(
+            "  {}  Use a custom data directory",
+            cmd("--data-dir <path>       ")
+        ),
+        format!(
+            "  {}  Show all 70+ advanced daemon, RPC, ZMQ, and DB flags",
+            cmd("--help-all              ")
+        ),
         format!("  {}  Print version", cmd("--version               ")),
     ]
     .join("\n")
@@ -259,7 +340,10 @@ fn resolve_rpc_endpoint(opts: &ClientOpts) -> Result<ResolvedRpcEndpoint, String
         .conf_path
         .clone()
         .unwrap_or_else(|| data_dir.join("flux.conf"));
-    let conf = load_flux_conf(&conf_file).ok().flatten().unwrap_or_default();
+    let conf = load_flux_conf(&conf_file)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
 
     let mut network = opts.network;
     if !opts.network_set {
@@ -313,9 +397,11 @@ fn resolve_rpc_endpoint(opts: &ClientOpts) -> Result<ResolvedRpcEndpoint, String
         Some((u.clone(), p.clone()))
     } else {
         let cookie_path = data_dir.join(RPC_COOKIE_FILE);
-        fs::read_to_string(&cookie_path)
-            .ok()
-            .and_then(|raw| raw.trim().split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+        fs::read_to_string(&cookie_path).ok().and_then(|raw| {
+            raw.trim()
+                .split_once(':')
+                .map(|(u, p)| (u.to_string(), p.to_string()))
+        })
     };
 
     Ok(ResolvedRpcEndpoint {
@@ -325,11 +411,7 @@ fn resolve_rpc_endpoint(opts: &ClientOpts) -> Result<ResolvedRpcEndpoint, String
     })
 }
 
-fn rpc_call(
-    endpoint: &ResolvedRpcEndpoint,
-    method: &str,
-    params: Value,
-) -> Result<Value, String> {
+fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Result<Value, String> {
     let mut stream = TcpStream::connect_timeout(&endpoint.addr, RPC_CONNECT_TIMEOUT).map_err(
         |_| {
             format!(
@@ -400,11 +482,8 @@ fn rpc_call(
         body_bytes.to_vec()
     };
 
-    let parsed: Value = serde_json::from_slice(&decoded_body).map_err(|err| {
-        format!(
-            "unexpected RPC response (HTTP {status_code}): {err}"
-        )
-    })?;
+    let parsed: Value = serde_json::from_slice(&decoded_body)
+        .map_err(|err| format!("unexpected RPC response (HTTP {status_code}): {err}"))?;
 
     if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
         let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
@@ -517,7 +596,9 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
                             .ok_or_else(|| "missing value for --network".to_string())?;
                         network = parse_network_str(val)?;
                     }
-                    other => return Err(format!("unknown option '{other}' for `fluxd-rust doctor`")),
+                    other => {
+                        return Err(format!("unknown option '{other}' for `fluxd-rust doctor`"))
+                    }
                 }
                 i += 1;
             }
@@ -572,12 +653,16 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
                             .ok_or_else(|| "missing value for --profile".to_string())?;
                         if !val.eq_ignore_ascii_case("auto") {
                             profile = Some(RunProfile::parse(val).ok_or_else(|| {
-                                format!("invalid profile '{val}' (expected auto|low-ram|balanced|fast)")
+                                format!(
+                                    "invalid profile '{val}' (expected auto|low-ram|balanced|fast)"
+                                )
                             })?);
                         }
                     }
                     "--force" | "-f" => force = true,
-                    other => return Err(format!("unknown option '{other}' for `fluxd-rust setup`")),
+                    other => {
+                        return Err(format!("unknown option '{other}' for `fluxd-rust setup`"))
+                    }
                 }
                 i += 1;
             }
@@ -1029,8 +1114,14 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
                 .unwrap_or("main")
                 .to_ascii_uppercase();
             let blocks = chain.get("blocks").and_then(Value::as_u64).unwrap_or(0);
-            let headers = chain.get("headers").and_then(Value::as_u64).unwrap_or(blocks);
-            let pruned = chain.get("pruned").and_then(Value::as_bool).unwrap_or(false);
+            let headers = chain
+                .get("headers")
+                .and_then(Value::as_u64)
+                .unwrap_or(blocks);
+            let pruned = chain
+                .get("pruned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let pct = if headers == 0 {
                 0.0
             } else {
@@ -1060,7 +1151,11 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
             );
             if let Some(best_hash) = chain.get("bestblockhash").and_then(Value::as_str) {
                 let short = if best_hash.len() > 24 {
-                    format!("{}...{}", &best_hash[..12], &best_hash[best_hash.len() - 12..])
+                    format!(
+                        "{}...{}",
+                        &best_hash[..12],
+                        &best_hash[best_hash.len() - 12..]
+                    )
                 } else {
                     best_hash.to_string()
                 };
@@ -1068,10 +1163,7 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
             }
             if let Some(net) = &net {
                 let conns = net.get("connections").and_then(Value::as_u64).unwrap_or(0);
-                let subver = net
-                    .get("subversion")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let subver = net.get("subversion").and_then(Value::as_str).unwrap_or("");
                 let proto = net
                     .get("protocolversion")
                     .and_then(Value::as_u64)
@@ -1160,13 +1252,7 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
         println!("No peers currently connected.");
         return Ok(());
     }
-    println!(
-        "{}",
-        bold(&format!(
-            "Connected Peers ({})",
-            peers.len()
-        ))
-    );
+    println!("{}", bold(&format!("Connected Peers ({})", peers.len())));
     println!(
         "  {:<24} {:<5} {:>10} {:>8}  {}",
         dim("ADDRESS"),
@@ -1251,7 +1337,11 @@ fn run_fluxnodes(opts: &ClientOpts) -> Result<(), String> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     println!("{}", bold(&cyan("FluxNode Network")));
-    println!("  Total:    {}  (stable: {})", bold(&format_commas(total)), format_commas(stable));
+    println!(
+        "  Total:    {}  (stable: {})",
+        bold(&format_commas(total)),
+        format_commas(stable)
+    );
     println!("  Cumulus:  {}", format_commas(cumulus));
     println!("  Nimbus:   {}", format_commas(nimbus));
     println!("  Stratus:  {}", format_commas(stratus));
@@ -1316,7 +1406,10 @@ fn run_doctor(
             bold(rec.as_str())
         );
     } else {
-        println!("  {} System RAM: unable to detect (using balanced profile)", yellow("[WARN]"));
+        println!(
+            "  {} System RAM: unable to detect (using balanced profile)",
+            yellow("[WARN]")
+        );
         warnings += 1;
     }
 
@@ -1420,13 +1513,21 @@ fn run_doctor(
                 );
                 warnings += 1;
             } else {
-                println!("  {} RPC cookie: {} (mode {:03o})", green("[OK]"), cookie_path.display(), mode);
+                println!(
+                    "  {} RPC cookie: {} (mode {:03o})",
+                    green("[OK]"),
+                    cookie_path.display(),
+                    mode
+                );
             }
         }
         #[cfg(not(unix))]
         println!("  {} RPC cookie: {}", green("[OK]"), cookie_path.display());
     } else {
-        println!("  {} RPC cookie: will be generated automatically on first start", dim("[INFO]"));
+        println!(
+            "  {} RPC cookie: will be generated automatically on first start",
+            dim("[INFO]")
+        );
     }
 
     // 6. Shielded params check
@@ -1456,7 +1557,11 @@ fn run_doctor(
 
     println!();
     if warnings == 0 {
-        println!("{} Everything looks ready! Run: {}", green("All good!"), bold("fluxd-rust start"));
+        println!(
+            "{} Everything looks ready! Run: {}",
+            green("All good!"),
+            bold("fluxd-rust start")
+        );
     } else {
         println!(
             "{} Found {} warning(s) above.",
@@ -1506,7 +1611,9 @@ fn run_setup(
     content.push_str("listen=1\n");
     content.push_str("rpcbind=127.0.0.1\n");
     content.push_str("# RPC authentication uses an automatic rpc.cookie by default.\n");
-    content.push_str("# Uncomment rpcuser/rpcpassword only if external tools need fixed credentials:\n");
+    content.push_str(
+        "# Uncomment rpcuser/rpcpassword only if external tools need fixed credentials:\n",
+    );
     content.push_str("# rpcuser=fluxrpc\n");
     content.push_str("# rpcpassword=change-me\n");
 
@@ -1608,7 +1715,11 @@ fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), 
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    println!("{} Flux node started in background (PID {})", green("OK"), bold(&pid.to_string()));
+    println!(
+        "{} Flux node started in background (PID {})",
+        green("OK"),
+        bold(&pid.to_string())
+    );
     println!("  Logs:    {}", log_path.display());
     println!("  Status:  {}", bold("fluxd-rust status"));
     println!("  Stop:    {}", bold("fluxd-rust stop"));
@@ -1709,10 +1820,7 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
                 "usage: fluxd-rust ssp send <to_address> <amount> [fee] [--no-wait]".to_string(),
             );
         }
-        let mut params = vec![
-            json!(positional[0]),
-            parse_rpc_param(&positional[1]),
-        ];
+        let mut params = vec![json!(positional[0]), parse_rpc_param(&positional[1])];
         if let Some(fee) = positional.get(2) {
             params.push(parse_rpc_param(fee));
         } else {
@@ -1738,7 +1846,11 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
             }
             if let Some(amt) = sent.get("amount").and_then(|v| v.as_f64()) {
                 let fee = sent.get("fee").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                println!("  Amount: {} FLUX  (fee {:.8} FLUX)", green(&format!("{amt:.8}")), fee);
+                println!(
+                    "  Amount: {} FLUX  (fee {:.8} FLUX)",
+                    green(&format!("{amt:.8}")),
+                    fee
+                );
             }
             if let Some(relay) = sent.get("relayUrl").and_then(|v| v.as_str()) {
                 println!("  Relay:  {}", cyan(relay));
@@ -1746,7 +1858,10 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
         }
         if no_wait {
             if !opts.json {
-                println!("\n  {}", yellow("Sent to relay! Tap Approve on your SSP Key phone app."));
+                println!(
+                    "\n  {}",
+                    yellow("Sent to relay! Tap Approve on your SSP Key phone app.")
+                );
             }
             return Ok(());
         }
@@ -1767,12 +1882,20 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
                     if opts.json {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&poll).unwrap_or_else(|_| poll.to_string())
+                            serde_json::to_string_pretty(&poll)
+                                .unwrap_or_else(|_| poll.to_string())
                         );
                     } else {
                         let txid = poll.get("txid").and_then(|v| v.as_str()).unwrap_or("");
-                        let via = poll.get("broadcast").and_then(|v| v.as_str()).unwrap_or("phone");
-                        println!("  {} Approved & broadcast ({via})! txid: {}", green("✓"), green(txid));
+                        let via = poll
+                            .get("broadcast")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("phone");
+                        println!(
+                            "  {} Approved & broadcast ({via})! txid: {}",
+                            green("✓"),
+                            green(txid)
+                        );
                     }
                     return Ok(());
                 }
@@ -1791,15 +1914,23 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
         );
     }
 
-    if sub == "pair" && (args.is_empty() || (args.len() == 1 && (args[0] == "--wait" || args[0] == "poll"))) {
+    if sub == "pair"
+        && (args.is_empty() || (args.len() == 1 && (args[0] == "--wait" || args[0] == "poll")))
+    {
         let wait_mode = args.is_empty() || args[0] == "--wait";
         let started = std::time::Instant::now();
         let timeout = Duration::from_secs(120);
         let mut announced_btc = false;
         loop {
             let val = rpc_call(&endpoint, "ssppair", Value::Array(vec![json!("poll")]))?;
-            let paired_id = val.get("pairedIdentity").and_then(|v| v.as_bool()).unwrap_or(false);
-            let paired_flux = val.get("pairedFlux").and_then(|v| v.as_bool()).unwrap_or(false);
+            let paired_id = val
+                .get("pairedIdentity")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let paired_flux = val
+                .get("pairedFlux")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if paired_flux || !wait_mode || started.elapsed() >= timeout {
                 if opts.json {
                     println!(
@@ -1831,10 +1962,7 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
 
     let (method, params): (&str, Vec<Value>) = match sub.as_str() {
         "status" => ("sspstatus", vec![]),
-        "init" => (
-            "sspinit",
-            args.iter().take(1).map(|s| json!(s)).collect(),
-        ),
+        "init" => ("sspinit", args.iter().take(1).map(|s| json!(s)).collect()),
         "pair" => ("ssppair", args.iter().take(2).map(|s| json!(s)).collect()),
         "relay" => {
             let url = args.first().ok_or_else(|| {
@@ -2125,7 +2253,9 @@ mod tests {
             Path::new("/var/lib/fluxd"),
             true,
         );
-        assert!(unit.contains("ExecStart=/usr/local/bin/fluxd-rust start --headless --lite --data-dir /var/lib/fluxd"));
+        assert!(unit.contains(
+            "ExecStart=/usr/local/bin/fluxd-rust start --headless --lite --data-dir /var/lib/fluxd"
+        ));
         assert!(unit.contains("NoNewPrivileges=true"));
         assert!(unit.contains("ProtectSystem=full"));
         assert!(unit.contains("KillSignal=SIGINT"));

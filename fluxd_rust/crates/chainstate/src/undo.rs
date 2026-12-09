@@ -209,19 +209,7 @@ mod tests {
         assert!(BlockUndo::decode(&bytes).is_err());
 
         // Version 3, 0 spent, flux_len = u32::MAX
-        let bytes2 = [
-            BLOCK_UNDO_VERSION,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0xff,
-            0xff,
-            0xff,
-            0xff,
-        ];
+        let bytes2 = [BLOCK_UNDO_VERSION, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
         assert!(BlockUndo::decode(&bytes2).is_err());
 
         // Version 3, 0 spent, 0 flux, extra_len = u32::MAX

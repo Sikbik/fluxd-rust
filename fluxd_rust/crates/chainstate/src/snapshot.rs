@@ -545,7 +545,9 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     /// Reads the header metadata of a snapshot stream without modifying any database state.
-    pub fn inspect_snapshot_header<R: Read>(reader: R) -> Result<(Network, i32, Hash256), SnapshotError> {
+    pub fn inspect_snapshot_header<R: Read>(
+        reader: R,
+    ) -> Result<(Network, i32, Hash256), SnapshotError> {
         let mut hr = HashingReader::new(reader);
         let mut magic = [0u8; 8];
         hr.read_hashed(&mut magic)?;
@@ -677,11 +679,26 @@ mod tests {
 
         let mut b0 = WriteBatch::new();
         chainstate
-            .insert_headers_batch_with_pow(&[genesis.header.clone()], &params.consensus, &mut b0, false)
+            .insert_headers_batch_with_pow(
+                &[genesis.header.clone()],
+                &params.consensus,
+                &mut b0,
+                false,
+            )
             .expect("hdr0");
         chainstate.commit_batch(b0).expect("commit hdr0");
         let cb = chainstate
-            .connect_block(&genesis, 0, &params, &flags, false, None, None, Some(&bytes0), None)
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&bytes0),
+                None,
+            )
             .expect("connect0");
         chainstate.commit_batch(cb).expect("commit0");
 
@@ -710,11 +727,26 @@ mod tests {
         let bytes1 = block1.consensus_encode().expect("enc1");
         let mut b1 = WriteBatch::new();
         chainstate
-            .insert_headers_batch_with_pow(&[block1.header.clone()], &params.consensus, &mut b1, false)
+            .insert_headers_batch_with_pow(
+                &[block1.header.clone()],
+                &params.consensus,
+                &mut b1,
+                false,
+            )
             .expect("hdr1");
         chainstate.commit_batch(b1).expect("commit hdr1");
         let cb = chainstate
-            .connect_block(&block1, 1, &params, &flags, false, None, None, Some(&bytes1), None)
+            .connect_block(
+                &block1,
+                1,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&bytes1),
+                None,
+            )
             .expect("connect1");
         chainstate.commit_batch(cb).expect("commit1");
 
@@ -742,7 +774,11 @@ mod tests {
         };
         let mut fn_batch = WriteBatch::new();
         fn_batch.put(Column::FluxnodeKey, key_id.0, pubkey);
-        fn_batch.put(Column::Fluxnode, OutPointKey::new(&collateral).as_bytes(), rec.encode());
+        fn_batch.put(
+            Column::Fluxnode,
+            OutPointKey::new(&collateral).as_bytes(),
+            rec.encode(),
+        );
         chainstate.commit_batch(fn_batch).expect("commit fn");
 
         (chainstate, params, block1, dir)
@@ -820,11 +856,26 @@ mod tests {
         let mut flags = ValidationFlags::default();
         flags.check_pow = false;
         let mut b2 = WriteBatch::new();
-        dst.insert_headers_batch_with_pow(&[block2.header.clone()], &params.consensus, &mut b2, false)
-            .expect("hdr2");
+        dst.insert_headers_batch_with_pow(
+            &[block2.header.clone()],
+            &params.consensus,
+            &mut b2,
+            false,
+        )
+        .expect("hdr2");
         dst.commit_batch(b2).expect("commit hdr2");
         let conn2 = dst
-            .connect_block(&block2, 2, &params, &flags, false, None, None, Some(&bytes2), None)
+            .connect_block(
+                &block2,
+                2,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&bytes2),
+                None,
+            )
             .expect("connect2 on imported snapshot");
         dst.commit_batch(conn2).expect("commit2");
 

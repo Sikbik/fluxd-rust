@@ -132,12 +132,7 @@ impl ZmqPublisher {
     }
 
     /// Publishes block-level events strictly after the block has been committed to chainstate.
-    pub fn notify_block_committed(
-        &self,
-        hash: &Hash256,
-        height: i32,
-        raw_block: Option<&[u8]>,
-    ) {
+    pub fn notify_block_committed(&self, hash: &Hash256, height: i32, raw_block: Option<&[u8]>) {
         if self.has_topic(ZmqTopic::HashBlock) {
             self.publish_raw(ZmqTopic::HashBlock, reverse_hash(hash).to_vec());
         }
@@ -230,9 +225,9 @@ pub fn encode_chainreorg(
 
 pub fn parse_zmq_tcp_endpoint(raw: &str) -> Result<SocketAddr, String> {
     let trimmed = raw.trim();
-    let host_port = trimmed
-        .strip_prefix("tcp://")
-        .ok_or_else(|| format!("unsupported ZMQ endpoint '{trimmed}' (expected tcp://host:port)"))?;
+    let host_port = trimmed.strip_prefix("tcp://").ok_or_else(|| {
+        format!("unsupported ZMQ endpoint '{trimmed}' (expected tcp://host:port)")
+    })?;
     let host_port = if let Some(rest) = host_port.strip_prefix("*:") {
         format!("0.0.0.0:{rest}")
     } else {
@@ -488,7 +483,10 @@ mod tests {
         assert_eq!(hbh.len(), 36);
         assert_eq!(hbh[0], 0xbb);
         assert_eq!(hbh[31], 0xaa);
-        assert_eq!(u32::from_le_bytes(hbh[32..36].try_into().unwrap()), 2_100_000);
+        assert_eq!(
+            u32::from_le_bytes(hbh[32..36].try_into().unwrap()),
+            2_100_000
+        );
 
         let reorg = encode_chainreorg(&[0x11; 32], 100, &[0x22; 32], 102, &[0x33; 32], 99);
         assert_eq!(reorg.len(), 108);
@@ -520,13 +518,19 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.expect("connect");
         client.set_nodelay(true).expect("nodelay");
         let mut server_greeting = [0u8; ZMTP_GREETING_LEN];
-        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut server_greeting))
-            .await
-            .expect("greeting timeout")
-            .expect("greeting");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.read_exact(&mut server_greeting),
+        )
+        .await
+        .expect("greeting timeout")
+        .expect("greeting");
         assert_eq!(server_greeting[0], 0xff);
         assert_eq!(server_greeting[10], 3);
-        client.write_all(&zmtp_v3_greeting()).await.expect("send greeting");
+        client
+            .write_all(&zmtp_v3_greeting())
+            .await
+            .expect("send greeting");
 
         let (flags, body) =
             tokio::time::timeout(Duration::from_secs(2), read_zmtp_frame(&mut client))
@@ -535,7 +539,10 @@ mod tests {
                 .expect("server ready");
         assert_eq!(flags & 0x04, 0x04);
         assert_eq!(&body[1..6], b"READY");
-        client.write_all(&encode_zmtp_ready_pub()).await.expect("client ready");
+        client
+            .write_all(&encode_zmtp_ready_pub())
+            .await
+            .expect("client ready");
 
         // Subscribe to "hashblockheight".
         let mut sub_body = vec![1u8];
@@ -560,11 +567,10 @@ mod tests {
                 .await
                 .expect("payload timeout")
                 .expect("payload frame");
-        let (f3, seq) =
-            tokio::time::timeout(Duration::from_secs(2), read_zmtp_frame(&mut client))
-                .await
-                .expect("seq timeout")
-                .expect("seq frame");
+        let (f3, seq) = tokio::time::timeout(Duration::from_secs(2), read_zmtp_frame(&mut client))
+            .await
+            .expect("seq timeout")
+            .expect("seq frame");
         assert_eq!(f1 & 0x01, 0x01);
         assert_eq!(f2 & 0x01, 0x01);
         assert_eq!(f3 & 0x01, 0x00);

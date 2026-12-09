@@ -322,7 +322,12 @@ fn run_script_vector_file(json: &str, expect_valid: bool) {
 
     assert!(exercised > 0, "no script vectors exercised");
     if !failures.is_empty() {
-        let preview = failures.iter().take(25).cloned().collect::<Vec<_>>().join("\n");
+        let preview = failures
+            .iter()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
         panic!(
             "{} of {} script vectors failed (expect_valid={expect_valid}):\n{preview}",
             failures.len(),
@@ -346,12 +351,42 @@ fn flux_codeseparator_and_disabled_opcodes_in_unexecuted_branches() {
     // C++ fluxd unconditionally disables OP_CODESEPARATOR (0xab) even in unexecuted IF branches,
     // and rejects OP_VERIF (0x65) / OP_VERNOTIF (0x66) even in unexecuted IF branches.
     let cases = [
-        ("1", "CODESEPARATOR 1", SCRIPT_VERIFY_P2SH, "executed CODESEPARATOR"),
-        ("0", "IF CODESEPARATOR ENDIF 1", SCRIPT_VERIFY_P2SH, "unexecuted CODESEPARATOR"),
-        ("0", "IF CAT ENDIF 1", SCRIPT_VERIFY_P2SH, "unexecuted OP_CAT"),
-        ("0", "IF MUL ENDIF 1", SCRIPT_VERIFY_P2SH, "unexecuted OP_MUL"),
-        ("0", "IF VERIF ENDIF 1", SCRIPT_VERIFY_P2SH, "unexecuted OP_VERIF"),
-        ("0", "IF VERNOTIF ENDIF 1", SCRIPT_VERIFY_P2SH, "unexecuted OP_VERNOTIF"),
+        (
+            "1",
+            "CODESEPARATOR 1",
+            SCRIPT_VERIFY_P2SH,
+            "executed CODESEPARATOR",
+        ),
+        (
+            "0",
+            "IF CODESEPARATOR ENDIF 1",
+            SCRIPT_VERIFY_P2SH,
+            "unexecuted CODESEPARATOR",
+        ),
+        (
+            "0",
+            "IF CAT ENDIF 1",
+            SCRIPT_VERIFY_P2SH,
+            "unexecuted OP_CAT",
+        ),
+        (
+            "0",
+            "IF MUL ENDIF 1",
+            SCRIPT_VERIFY_P2SH,
+            "unexecuted OP_MUL",
+        ),
+        (
+            "0",
+            "IF VERIF ENDIF 1",
+            SCRIPT_VERIFY_P2SH,
+            "unexecuted OP_VERIF",
+        ),
+        (
+            "0",
+            "IF VERNOTIF ENDIF 1",
+            SCRIPT_VERIFY_P2SH,
+            "unexecuted OP_VERNOTIF",
+        ),
     ];
     for (sig_s, pk_s, flags, label) in cases {
         let script_sig = parse_script(sig_s);

@@ -76,7 +76,9 @@ fn verify_joinsplit_signature(
     // against canonical R bytes, and does NOT reject non-zero small-order keys/R
     // (which `ed25519_dalek::VerifyingKey::verify_strict` would reject).
     if pubkey.iter().all(|&b| b == 0) {
-        return Err(ShieldedError::InvalidTransaction("invalid joinsplit pubkey"));
+        return Err(ShieldedError::InvalidTransaction(
+            "invalid joinsplit pubkey",
+        ));
     }
     let key = VerifyingKey::from_bytes(pubkey)
         .map_err(|_| ShieldedError::InvalidTransaction("invalid joinsplit pubkey"))?;
@@ -166,10 +168,10 @@ fn verify_sapling_spend(
     let proof = Proof::<Bls12>::read(&spend.zkproof[..])
         .map_err(|_| ShieldedError::InvalidTransaction("invalid sapling spend proof"))?;
 
-    let rk_affine: jubjub::AffinePoint =
-        Option::from(jubjub::AffinePoint::from_bytes(rk.into())).ok_or(
-            ShieldedError::InvalidTransaction("sapling spend auth key invalid"),
-        )?;
+    let rk_affine: jubjub::AffinePoint = Option::from(jubjub::AffinePoint::from_bytes(rk.into()))
+        .ok_or(ShieldedError::InvalidTransaction(
+        "sapling spend auth key invalid",
+    ))?;
     if bool::from(rk_affine.is_small_order()) {
         return Err(ShieldedError::InvalidTransaction(
             "sapling spend description invalid",
@@ -225,10 +227,10 @@ fn verify_sapling_output(
 
     let cv_affine = cv.as_inner().to_affine();
     let epk_affine = epk.to_affine();
-    let cmu_scalar: bls12_381::Scalar =
-        Option::from(bls12_381::Scalar::from_repr(cmu.to_bytes())).ok_or(
-            ShieldedError::InvalidTransaction("sapling note commitment invalid"),
-        )?;
+    let cmu_scalar: bls12_381::Scalar = Option::from(bls12_381::Scalar::from_repr(cmu.to_bytes()))
+        .ok_or(ShieldedError::InvalidTransaction(
+            "sapling note commitment invalid",
+        ))?;
     let public_input = [
         cv_affine.get_u(),
         cv_affine.get_v(),

@@ -846,13 +846,9 @@ fn eval_script(
                     if stack.len() < i {
                         return Err(ScriptError::StackUnderflow);
                     }
-                    let mut n_keys_count = decode_script_num(
-                        &stack[stack.len() - i],
-                        f_require_minimal,
-                        4,
-                    )?
-                    .clamp(i32::MIN as i64, i32::MAX as i64)
-                        as i32;
+                    let mut n_keys_count =
+                        decode_script_num(&stack[stack.len() - i], f_require_minimal, 4)?
+                            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                     if !(0..=MAX_PUBKEYS_PER_MULTISIG).contains(&n_keys_count) {
                         return Err(ScriptError::ScriptError("invalid multisig pubkey count"));
                     }
@@ -867,13 +863,9 @@ fn eval_script(
                         return Err(ScriptError::StackUnderflow);
                     }
 
-                    let mut n_sigs_count = decode_script_num(
-                        &stack[stack.len() - i],
-                        f_require_minimal,
-                        4,
-                    )?
-                    .clamp(i32::MIN as i64, i32::MAX as i64)
-                        as i32;
+                    let mut n_sigs_count =
+                        decode_script_num(&stack[stack.len() - i], f_require_minimal, 4)?
+                            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                     if n_sigs_count < 0 || n_sigs_count > n_keys_count {
                         return Err(ScriptError::ScriptError("invalid multisig sig count"));
                     }
@@ -1236,7 +1228,17 @@ mod tests {
     #[test]
     fn p2sh_sigop_count_parses_redeem_script_accurately() {
         // 2-of-3 multisig redeem script
-        let redeem = vec![OP_1 + 1, 0x01, 0x01, 0x01, 0x02, 0x01, 0x03, OP_1 + 2, OP_CHECKMULTISIG];
+        let redeem = vec![
+            OP_1 + 1,
+            0x01,
+            0x01,
+            0x01,
+            0x02,
+            0x01,
+            0x03,
+            OP_1 + 2,
+            OP_CHECKMULTISIG,
+        ];
         let hash = Ripemd160::digest(sha256(&redeem));
         let mut spk = vec![OP_HASH160, 0x14];
         spk.extend_from_slice(&hash);

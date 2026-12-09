@@ -863,8 +863,8 @@ async fn handle_getdata<S: KeyValueStore>(
                         .flatten()
                         .map(|e| e.height)
                         .unwrap_or(-1);
-                    let within_depth =
-                        block_height >= 0 && tip_height.saturating_sub(block_height) <= MAX_CMPCTBLOCK_DEPTH;
+                    let within_depth = block_height >= 0
+                        && tip_height.saturating_sub(block_height) <= MAX_CMPCTBLOCK_DEPTH;
                     if within_depth {
                         if let Ok(block) = Block::consensus_decode(&block_bytes) {
                             let nonce: u64 = rand::random();

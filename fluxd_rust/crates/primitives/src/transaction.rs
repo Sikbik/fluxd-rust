@@ -1125,7 +1125,10 @@ mod tests {
         assert!(Transaction::consensus_decode(&raw_spend).is_err());
 
         // 4. Huge FluxnodeDelegates starting key count
-        let mut raw_del = vec![FluxnodeDelegates::INITIAL_VERSION, FluxnodeDelegates::UPDATE];
+        let mut raw_del = vec![
+            FluxnodeDelegates::INITIAL_VERSION,
+            FluxnodeDelegates::UPDATE,
+        ];
         raw_del.extend_from_slice(&max_compact);
         let mut dec = Decoder::new(&raw_del);
         assert!(FluxnodeDelegates::consensus_decode(&mut dec).is_err());

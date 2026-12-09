@@ -135,8 +135,8 @@ mod tests {
     use super::*;
     use fluxd_primitives::outpoint::OutPoint;
     use fluxd_primitives::transaction::{
-        FluxnodeStartV5, FluxnodeStartV6, FluxnodeStartVariantV6, FLUXNODE_TX_FEATURE_DELEGATES_BIT,
-        FLUXNODE_TX_TYPE_NORMAL_BIT,
+        FluxnodeStartV5, FluxnodeStartV6, FluxnodeStartVariantV6,
+        FLUXNODE_TX_FEATURE_DELEGATES_BIT, FLUXNODE_TX_TYPE_NORMAL_BIT,
     };
 
     #[test]

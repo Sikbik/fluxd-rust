@@ -169,24 +169,23 @@ pub fn preverify_block_fluxnode_sigs(
                 let msg = fluxnode_confirm_message(confirm);
                 let operator = recover_signed_message_pubkey_bytes(&confirm.sig, &msg)
                     .map_err(|_| "fluxnode confirm signature invalid");
-                let benchmark_verified = match select_timed_pubkey(
-                    benchmarking_public_keys,
-                    confirm.benchmark_sig_time,
-                ) {
-                    None => Err("fluxnode benchmark key missing"),
-                    Some(benchmark_key) => match hex_to_bytes_cached(benchmark_key.key) {
-                        None => Err("invalid benchmark pubkey"),
-                        Some(benchmark_pubkey) => {
-                            let benchmark_msg = fluxnode_benchmark_message(confirm);
-                            verify_signed_message(
-                                benchmark_pubkey.as_ref(),
-                                &confirm.benchmark_sig,
-                                &benchmark_msg,
-                            )
-                            .map_err(|_| "fluxnode benchmark signature invalid")
-                        }
-                    },
-                };
+                let benchmark_verified =
+                    match select_timed_pubkey(benchmarking_public_keys, confirm.benchmark_sig_time)
+                    {
+                        None => Err("fluxnode benchmark key missing"),
+                        Some(benchmark_key) => match hex_to_bytes_cached(benchmark_key.key) {
+                            None => Err("invalid benchmark pubkey"),
+                            Some(benchmark_pubkey) => {
+                                let benchmark_msg = fluxnode_benchmark_message(confirm);
+                                verify_signed_message(
+                                    benchmark_pubkey.as_ref(),
+                                    &confirm.benchmark_sig,
+                                    &benchmark_msg,
+                                )
+                                .map_err(|_| "fluxnode benchmark signature invalid")
+                            }
+                        },
+                    };
                 entries.push((
                     tx_index,
                     PreverifiedFluxnodeEntry::Confirm {
@@ -1337,19 +1336,15 @@ impl<S: KeyValueStore> ChainState<S> {
                 continue;
             }
 
-            let next_height = if compact.header.prev_block == [0u8; 32]
-                && hash == params.hash_genesis_block
-            {
-                0
-            } else {
-                let prev_entry = header_entry_with_pending(
-                    self,
-                    Some(pending),
-                    &compact.header.prev_block,
-                )?
-                .ok_or(ChainStateError::MissingHeader)?;
-                prev_entry.height + 1
-            };
+            let next_height =
+                if compact.header.prev_block == [0u8; 32] && hash == params.hash_genesis_block {
+                    0
+                } else {
+                    let prev_entry =
+                        header_entry_with_pending(self, Some(pending), &compact.header.prev_block)?
+                            .ok_or(ChainStateError::MissingHeader)?;
+                    prev_entry.height + 1
+                };
 
             if next_height >= latest_cp {
                 if !compact.header.is_pon() {
@@ -1378,7 +1373,8 @@ impl<S: KeyValueStore> ChainState<S> {
                 continue;
             }
 
-            let entry = self.build_compact_header_entry(compact, params, latest_cp, Some(pending))?;
+            let entry =
+                self.build_compact_header_entry(compact, params, latest_cp, Some(pending))?;
             pending.insert(hash, entry.clone());
             results.push((hash, entry));
         }
@@ -1432,12 +1428,9 @@ impl<S: KeyValueStore> ChainState<S> {
             {
                 0
             } else {
-                let prev_entry = header_entry_with_pending(
-                    self,
-                    Some(&pending),
-                    &compact.header.prev_block,
-                )?
-                .ok_or(ChainStateError::MissingHeader)?;
+                let prev_entry =
+                    header_entry_with_pending(self, Some(&pending), &compact.header.prev_block)?
+                        .ok_or(ChainStateError::MissingHeader)?;
                 prev_entry.height + 1
             };
 
@@ -1712,7 +1705,9 @@ impl<S: KeyValueStore> ChainState<S> {
                 let prev_hash = header.prev_block;
                 let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
                 if !is_genesis {
-                    if let Some(prev_entry) = header_entry_with_pending(self, Some(pending), &prev_hash)? {
+                    if let Some(prev_entry) =
+                        header_entry_with_pending(self, Some(pending), &prev_hash)?
+                    {
                         let prev_chainwork = prev_entry.chainwork_value();
                         let work = primitive_types::U256::from(1u64 << 40);
                         let expected_work = prev_chainwork + work;
@@ -1979,7 +1974,9 @@ impl<S: KeyValueStore> ChainState<S> {
                 let prev_hash = header.prev_block;
                 let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
                 if !is_genesis {
-                    if let Some(prev_entry) = header_entry_with_pending(self, Some(pending), &prev_hash)? {
+                    if let Some(prev_entry) =
+                        header_entry_with_pending(self, Some(pending), &prev_hash)?
+                    {
                         let prev_chainwork = prev_entry.chainwork_value();
                         let work = primitive_types::U256::from(1u64 << 40);
                         let expected_work = prev_chainwork + work;
@@ -2412,7 +2409,8 @@ impl<S: KeyValueStore> ChainState<S> {
                             ChainStateError::Validation(ValidationError::Fluxnode(msg))
                         })?;
                         let matched = if signing_as_delegate {
-                            let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
+                            let delegate_pubkeys =
+                                self.delegate_pubkeys_for_outpoint(collateral)?;
                             delegate_pubkeys.iter().any(|pubkey| {
                                 !pubkey.is_empty() && pubkey.as_ref() == recovered.as_slice()
                             })
@@ -2428,7 +2426,8 @@ impl<S: KeyValueStore> ChainState<S> {
                     } else {
                         let message = hash256_to_hex_bytes(txid);
                         if signing_as_delegate {
-                            let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
+                            let delegate_pubkeys =
+                                self.delegate_pubkeys_for_outpoint(collateral)?;
                             if let Some(signature_checks) = signature_checks {
                                 signature_checks.push(FluxnodeSigCheck {
                                     pubkeys: FluxnodeSigPubkeys::Any(delegate_pubkeys),
@@ -2562,7 +2561,8 @@ impl<S: KeyValueStore> ChainState<S> {
                     if let Some(PreverifiedFluxnodeEntry::Start(recovered)) = preverified {
                         *preverified_sig_checks = preverified_sig_checks.saturating_add(1);
                         let matched = if signing_as_delegate {
-                            let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
+                            let delegate_pubkeys =
+                                self.delegate_pubkeys_for_outpoint(collateral)?;
                             let recovered = recovered.map_err(|msg| {
                                 ChainStateError::Validation(ValidationError::Fluxnode(msg))
                             })?;
@@ -2590,7 +2590,8 @@ impl<S: KeyValueStore> ChainState<S> {
                     } else {
                         let message = hash256_to_hex_bytes(txid);
                         if signing_as_delegate {
-                            let delegate_pubkeys = self.delegate_pubkeys_for_outpoint(collateral)?;
+                            let delegate_pubkeys =
+                                self.delegate_pubkeys_for_outpoint(collateral)?;
                             if let Some(signature_checks) = signature_checks {
                                 signature_checks.push(FluxnodeSigCheck {
                                     pubkeys: FluxnodeSigPubkeys::Any(delegate_pubkeys),
@@ -2732,7 +2733,8 @@ impl<S: KeyValueStore> ChainState<S> {
                             &params.consensus.upgrades,
                             UpgradeIndex::Flux,
                         ) && confirm.ip != record.ip
-                            && distance >= i64::from(FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1);
+                            && distance
+                                >= i64::from(FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1);
                         if !ip_change_ok {
                             let min_distance = if network_upgrade_active(
                                 height,
@@ -2784,7 +2786,8 @@ impl<S: KeyValueStore> ChainState<S> {
                     let recovered = operator.map_err(|msg| {
                         ChainStateError::Validation(ValidationError::Fluxnode(msg))
                     })?;
-                    if operator_pubkey.is_empty() || recovered.as_slice() != operator_pubkey.as_ref()
+                    if operator_pubkey.is_empty()
+                        || recovered.as_slice() != operator_pubkey.as_ref()
                     {
                         return Err(ChainStateError::Validation(ValidationError::Fluxnode(
                             "fluxnode confirm signature invalid",
@@ -2805,11 +2808,12 @@ impl<S: KeyValueStore> ChainState<S> {
                             "fluxnode benchmark key missing",
                         ))
                     })?;
-                    let benchmark_pubkey = hex_to_bytes_cached(benchmark_key.key).ok_or_else(|| {
-                        ChainStateError::Validation(ValidationError::Fluxnode(
-                            "invalid benchmark pubkey",
-                        ))
-                    })?;
+                    let benchmark_pubkey =
+                        hex_to_bytes_cached(benchmark_key.key).ok_or_else(|| {
+                            ChainStateError::Validation(ValidationError::Fluxnode(
+                                "invalid benchmark pubkey",
+                            ))
+                        })?;
 
                     let benchmark_msg = fluxnode_benchmark_message(confirm);
 
@@ -3331,8 +3335,8 @@ impl<S: KeyValueStore> ChainState<S> {
             .best_header()?
             .map(|tip| tip.height)
             .unwrap_or(height);
-        let store_undo =
-            !self.options.prune_undo || height >= best_header_height.saturating_sub(keep_undo_window);
+        let store_undo = !self.options.prune_undo
+            || height >= best_header_height.saturating_sub(keep_undo_window);
 
         let txids_owned = if !prevalidated {
             if skip_expensive_checks && flags.check_shielded {
@@ -3568,19 +3572,19 @@ impl<S: KeyValueStore> ChainState<S> {
         if estimated_inputs > 0 {
             const UTXO_PREFETCH_PARALLEL_THRESHOLD: usize = 8;
             let prefetch_start = Instant::now();
-            let block_txid_set: HashSet<Hash256, FastKeyBuildHasher> = if block.transactions.len() > 2
-            {
-                let mut set = HashSet::with_capacity_and_hasher(
-                    block.transactions.len(),
-                    FastKeyBuildHasher::default(),
-                );
-                for txid in txids {
-                    set.insert(*txid);
-                }
-                set
-            } else {
-                HashSet::with_hasher(FastKeyBuildHasher::default())
-            };
+            let block_txid_set: HashSet<Hash256, FastKeyBuildHasher> =
+                if block.transactions.len() > 2 {
+                    let mut set = HashSet::with_capacity_and_hasher(
+                        block.transactions.len(),
+                        FastKeyBuildHasher::default(),
+                    );
+                    for txid in txids {
+                        set.insert(*txid);
+                    }
+                    set
+                } else {
+                    HashSet::with_hasher(FastKeyBuildHasher::default())
+                };
             let mut db_miss_keys: Vec<OutPointKey> = Vec::new();
             let mut seen_prefetch: HashSet<OutPointKey, FastKeyBuildHasher> =
                 HashSet::with_capacity_and_hasher(estimated_inputs, FastKeyBuildHasher::default());
@@ -3609,23 +3613,25 @@ impl<S: KeyValueStore> ChainState<S> {
                 }
             }
             for (key, bytes) in cache_hits {
-                let entry =
-                    UtxoEntry::decode(&bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
+                let entry = UtxoEntry::decode(&bytes)
+                    .map_err(|err| StoreError::Backend(err.to_string()))?;
                 prefetched_utxos.insert(key, Some(entry));
             }
             if db_miss_keys.len() >= UTXO_PREFETCH_PARALLEL_THRESHOLD {
                 let fetched: Vec<(OutPointKey, Option<UtxoEntry>)> = db_miss_keys
                     .par_iter()
-                    .map(|key| -> Result<(OutPointKey, Option<UtxoEntry>), ChainStateError> {
-                        let entry = match self.store.get(Column::Utxo, key.as_bytes())? {
-                            Some(bytes) => Some(
-                                UtxoEntry::decode(&bytes)
-                                    .map_err(|err| StoreError::Backend(err.to_string()))?,
-                            ),
-                            None => None,
-                        };
-                        Ok((*key, entry))
-                    })
+                    .map(
+                        |key| -> Result<(OutPointKey, Option<UtxoEntry>), ChainStateError> {
+                            let entry = match self.store.get(Column::Utxo, key.as_bytes())? {
+                                Some(bytes) => Some(
+                                    UtxoEntry::decode(&bytes)
+                                        .map_err(|err| StoreError::Backend(err.to_string()))?,
+                                ),
+                                None => None,
+                            };
+                            Ok((*key, entry))
+                        },
+                    )
                     .collect::<Result<Vec<_>, _>>()?;
                 for (key, entry) in fetched {
                     prefetched_utxos.insert(key, entry);
@@ -3876,9 +3882,9 @@ impl<S: KeyValueStore> ChainState<S> {
                             .unwrap_or(u32::MAX),
                         );
                         if block_sigops > MAX_BLOCK_SIGOPS {
-                            return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
-                                "block sigops limit exceeded",
-                            )));
+                            return Err(ChainStateError::Validation(
+                                ValidationError::InvalidBlock("block sigops limit exceeded"),
+                            ));
                         }
                     }
                     if run_script_checks {
@@ -4197,8 +4203,7 @@ impl<S: KeyValueStore> ChainState<S> {
             let cache = self.fluxnode_payments.lock().map_err(|_| {
                 ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
             })?;
-            let pon_active =
-                network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon);
+            let pon_active = network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon);
 
             // 1. CheckForExpiredStartTx (`fluxnode.cpp:479-508`)
             let start_exp = if pon_active {
@@ -4319,7 +4324,8 @@ impl<S: KeyValueStore> ChainState<S> {
             // 3c. Spent collateral outpoints (`fluxnode.cpp:285-290`)
             for &spent_key in &spent_outpoints {
                 if let Some(record) = cache.records_by_outpoint.get(&spent_key) {
-                    if record.status == FluxnodeStatus::Confirmed && expired_keys.insert(spent_key) {
+                    if record.status == FluxnodeStatus::Confirmed && expired_keys.insert(spent_key)
+                    {
                         confirmed_to_delete.push(record.clone());
                     }
                 }
@@ -4710,11 +4716,9 @@ impl<S: KeyValueStore> ChainState<S> {
         let bytes = self.read_block(location)?;
         let block = Block::consensus_decode(&bytes)
             .map_err(|_| ChainStateError::CorruptIndex("invalid block bytes"))?;
-        let mut undo = self
-            .block_undo(hash, &block.header.prev_block)?
-            .ok_or(ChainStateError::CorruptIndex(
-                "missing block undo entry; resync required",
-            ))?;
+        let mut undo = self.block_undo(hash, &block.header.prev_block)?.ok_or(
+            ChainStateError::CorruptIndex("missing block undo entry; resync required"),
+        )?;
 
         let mut batch = WriteBatch::new();
         let mut utxo_stats = self.utxo_stats_or_compute()?;
@@ -5403,10 +5407,7 @@ impl<S: KeyValueStore> ChainState<S> {
                             }
                         }
                         FlatFileKind::Undo => {
-                            if entry
-                                .undo
-                                .is_some_and(|loc| loc.file_id == next_file_id)
-                            {
+                            if entry.undo.is_some_and(|loc| loc.file_id == next_file_id) {
                                 entry.undo = None;
                                 entry.status &= !STATUS_HAVE_UNDO;
                                 batch.put(Column::BlockIndex, hash, entry.encode());
@@ -5820,7 +5821,9 @@ impl<S: KeyValueStore> ChainState<S> {
             let undo_bytes = self.undo.read(location)?;
             return BlockUndo::decode_with_checksum(&undo_bytes, prev_block_hash)
                 .map(Some)
-                .map_err(|_| ChainStateError::CorruptIndex("corrupt or mismatched block undo entry"));
+                .map_err(|_| {
+                    ChainStateError::CorruptIndex("corrupt or mismatched block undo entry")
+                });
         }
         BlockUndo::decode_with_checksum(&bytes, prev_block_hash)
             .map(Some)
@@ -5969,7 +5972,8 @@ impl<S: KeyValueStore> ChainState<S> {
             Some(bytes) => bytes,
             None => return Ok(None),
         };
-        let entry = UtxoEntry::decode(&bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
+        let entry =
+            UtxoEntry::decode(&bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
         Ok(Some(entry))
     }
 
@@ -7244,8 +7248,7 @@ fn is_p2sh_fluxnode_pubkey(pubkey: &[u8], params: &ChainParams) -> bool {
         return false;
     }
     params.fluxnode.p2sh_public_keys.iter().any(|entry| {
-        hex_to_bytes_cached(entry.key)
-            .is_some_and(|expected| expected.as_ref() == pubkey)
+        hex_to_bytes_cached(entry.key).is_some_and(|expected| expected.as_ref() == pubkey)
     })
 }
 
@@ -7529,7 +7532,11 @@ fn fluxnode_benchmark_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
     use std::io::Write;
     let mut msg = Vec::with_capacity(confirm.sig.len() + 32 + confirm.ip.len());
     msg.extend_from_slice(&confirm.sig);
-    let _ = write!(msg, "{}{}", confirm.benchmark_tier, confirm.benchmark_sig_time);
+    let _ = write!(
+        msg,
+        "{}{}",
+        confirm.benchmark_tier, confirm.benchmark_sig_time
+    );
     msg.extend_from_slice(confirm.ip.as_bytes());
     msg
 }
@@ -9042,8 +9049,14 @@ mod tests {
                 status: status_with_block(status_with_header(0)),
             },
         );
-        init_batch.put(Column::Meta, VALUE_POOLS_KEY, ValuePools::default().encode());
-        chainstate.index.set_height_hash(&mut init_batch, 60, &prev60);
+        init_batch.put(
+            Column::Meta,
+            VALUE_POOLS_KEY,
+            ValuePools::default().encode(),
+        );
+        chainstate
+            .index
+            .set_height_hash(&mut init_batch, 60, &prev60);
         chainstate.index.set_best_block(&mut init_batch, &prev60);
         chainstate.commit_batch(init_batch).expect("seed tip 60");
 
@@ -9090,7 +9103,9 @@ mod tests {
 
         // Disconnect height 62: confirmed record must be restored cleanly!
         let undo_batch = chainstate.disconnect_block(&hash62).expect("disconnect 62");
-        chainstate.commit_batch(undo_batch).expect("commit disconnect 62");
+        chainstate
+            .commit_batch(undo_batch)
+            .expect("commit disconnect 62");
         assert_eq!(
             chainstate
                 .fluxnode_record(&collateral_outpoint)
@@ -9393,8 +9408,14 @@ mod tests {
                 status: status_with_block(status_with_header(0)),
             },
         );
-        tip_batch.put(Column::Meta, VALUE_POOLS_KEY, ValuePools::default().encode());
-        chainstate.index.set_height_hash(&mut tip_batch, 2_019_811, &prev);
+        tip_batch.put(
+            Column::Meta,
+            VALUE_POOLS_KEY,
+            ValuePools::default().encode(),
+        );
+        chainstate
+            .index
+            .set_height_hash(&mut tip_batch, 2_019_811, &prev);
         chainstate.index.set_best_block(&mut tip_batch, &prev);
         chainstate.commit_batch(tip_batch).expect("seed tip");
 
@@ -9450,7 +9471,9 @@ mod tests {
                 status: status_with_block(status_with_header(0)),
             },
         );
-        chainstate.index.set_height_hash(&mut tip2, 2_019_931, &prev2);
+        chainstate
+            .index
+            .set_height_hash(&mut tip2, 2_019_931, &prev2);
         chainstate.index.set_best_block(&mut tip2, &prev2);
         chainstate.commit_batch(tip2).expect("seed tip2");
 
@@ -9605,7 +9628,10 @@ mod tests {
 
         let txid = tx.txid().expect("txid");
         let mut operator_pubkeys = HashMap::new();
-        operator_pubkeys.insert(collateral_outpoint.clone(), operator_pubkey.serialize().to_vec());
+        operator_pubkeys.insert(
+            collateral_outpoint.clone(),
+            operator_pubkey.serialize().to_vec(),
+        );
         let mut start_meta = HashMap::new();
         chainstate
             .validate_fluxnode_tx(
@@ -9660,9 +9686,7 @@ mod tests {
             .expect_err("immature collateral must reject confirm");
         assert!(matches!(
             err,
-            ChainStateError::Validation(ValidationError::Fluxnode(
-                "fluxnode collateral too new"
-            ))
+            ChainStateError::Validation(ValidationError::Fluxnode("fluxnode collateral too new"))
         ));
     }
 
@@ -9705,54 +9729,58 @@ mod tests {
         let mut params = chain_params(Network::Regtest);
         params.fluxnode.benchmarking_public_keys = &BENCH_KEYS;
         let mut operator_pubkeys = HashMap::new();
-        operator_pubkeys.insert(collateral_outpoint.clone(), operator_pubkey.serialize().to_vec());
+        operator_pubkeys.insert(
+            collateral_outpoint.clone(),
+            operator_pubkey.serialize().to_vec(),
+        );
 
-        let sign_confirm = |benchmark_tier: u8, update_type: u8, ip: &str| -> (Transaction, Hash256) {
-            let mut tx = Transaction {
-                f_overwintered: false,
-                version: FLUXNODE_TX_VERSION,
-                version_group_id: 0,
-                vin: Vec::new(),
-                vout: Vec::new(),
-                lock_time: 0,
-                expiry_height: 0,
-                value_balance: 0,
-                shielded_spends: Vec::new(),
-                shielded_outputs: Vec::new(),
-                join_splits: Vec::new(),
-                join_split_pub_key: [0u8; 32],
-                join_split_sig: [0u8; 64],
-                binding_sig: [0u8; 64],
-                fluxnode: Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(FluxnodeConfirmTx {
-                    collateral: collateral_outpoint.clone(),
-                    sig_time: 10,
-                    benchmark_tier,
-                    benchmark_sig_time: 10,
-                    update_type,
-                    ip: ip.to_string(),
-                    sig: Vec::new(),
-                    benchmark_sig: Vec::new(),
-                }))),
+        let sign_confirm =
+            |benchmark_tier: u8, update_type: u8, ip: &str| -> (Transaction, Hash256) {
+                let mut tx = Transaction {
+                    f_overwintered: false,
+                    version: FLUXNODE_TX_VERSION,
+                    version_group_id: 0,
+                    vin: Vec::new(),
+                    vout: Vec::new(),
+                    lock_time: 0,
+                    expiry_height: 0,
+                    value_balance: 0,
+                    shielded_spends: Vec::new(),
+                    shielded_outputs: Vec::new(),
+                    join_splits: Vec::new(),
+                    join_split_pub_key: [0u8; 32],
+                    join_split_sig: [0u8; 64],
+                    binding_sig: [0u8; 64],
+                    fluxnode: Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(FluxnodeConfirmTx {
+                        collateral: collateral_outpoint.clone(),
+                        sig_time: 10,
+                        benchmark_tier,
+                        benchmark_sig_time: 10,
+                        update_type,
+                        ip: ip.to_string(),
+                        sig: Vec::new(),
+                        benchmark_sig: Vec::new(),
+                    }))),
+                };
+                let confirm = match tx.fluxnode.as_mut() {
+                    Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm))) => confirm,
+                    _ => unreachable!(),
+                };
+                let op_msg = fluxnode_confirm_message(confirm);
+                let op_sig = secp.sign_ecdsa_recoverable(
+                    &Message::from_digest_slice(&signed_message_hash(&op_msg)).unwrap(),
+                    &operator_secret,
+                );
+                confirm.sig = encode_compact(&op_sig, true).to_vec();
+                let b_msg = fluxnode_benchmark_message(confirm);
+                let b_sig = secp.sign_ecdsa_recoverable(
+                    &Message::from_digest_slice(&signed_message_hash(&b_msg)).unwrap(),
+                    &benchmark_secret,
+                );
+                confirm.benchmark_sig = encode_compact(&b_sig, true).to_vec();
+                let txid = tx.txid().unwrap();
+                (tx, txid)
             };
-            let confirm = match tx.fluxnode.as_mut() {
-                Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm))) => confirm,
-                _ => unreachable!(),
-            };
-            let op_msg = fluxnode_confirm_message(confirm);
-            let op_sig = secp.sign_ecdsa_recoverable(
-                &Message::from_digest_slice(&signed_message_hash(&op_msg)).unwrap(),
-                &operator_secret,
-            );
-            confirm.sig = encode_compact(&op_sig, true).to_vec();
-            let b_msg = fluxnode_benchmark_message(confirm);
-            let b_sig = secp.sign_ecdsa_recoverable(
-                &Message::from_digest_slice(&signed_message_hash(&b_msg)).unwrap(),
-                &benchmark_secret,
-            );
-            confirm.benchmark_sig = encode_compact(&b_sig, true).to_vec();
-            let txid = tx.txid().unwrap();
-            (tx, txid)
-        };
 
         // 1) Benchmark tier lower than collateral tier (Stratus=3 vs Cumulus=1) must fail.
         let started_stratus = FluxnodeRecord {
@@ -9953,7 +9981,12 @@ mod tests {
         let hash = header1.hash();
         let mut batch1 = WriteBatch::new();
         chainstate
-            .insert_headers_batch_with_pow(&[header1.clone()], &params.consensus, &mut batch1, false)
+            .insert_headers_batch_with_pow(
+                &[header1.clone()],
+                &params.consensus,
+                &mut batch1,
+                false,
+            )
             .expect("insert pon header");
         store.write_batch(&batch1).expect("commit pon header");
 
@@ -10031,9 +10064,7 @@ mod tests {
                 height: 0,
                 is_coinbase: false,
             };
-            chainstate
-                .utxos
-                .put(&mut seed_batch, &outpoint, &entry);
+            chainstate.utxos.put(&mut seed_batch, &outpoint, &entry);
             inputs.push(TxIn {
                 prevout: outpoint,
                 script_sig: script_sig.clone(),
@@ -10539,7 +10570,11 @@ mod tests {
                 status: status_with_block(status_with_header(0)),
             },
         );
-        seed.put(Column::Meta, VALUE_POOLS_KEY, ValuePools::default().encode());
+        seed.put(
+            Column::Meta,
+            VALUE_POOLS_KEY,
+            ValuePools::default().encode(),
+        );
         chainstate.index.set_height_hash(&mut seed, 9, &prev);
         chainstate.index.set_best_block(&mut seed, &prev);
         chainstate.commit_batch(seed).expect("seed");
@@ -10634,9 +10669,7 @@ mod tests {
             .is_none());
 
         // Disconnect block 10: node MUST be restored with original last_paid_height = 0!
-        let undo_batch = chainstate
-            .disconnect_block(&hash10)
-            .expect("disconnect 10");
+        let undo_batch = chainstate.disconnect_block(&hash10).expect("disconnect 10");
         chainstate.commit_batch(undo_batch).expect("commit undo 10");
         let restored = chainstate
             .fluxnode_record(&collateral)
@@ -10726,12 +10759,8 @@ mod tests {
             .undo
             .append(b"uncommitted_undo_tail")
             .expect("append undo tail");
-        assert!(
-            chainstate.blocks.file_len(0).expect("len").unwrap() > committed_block_len
-        );
-        assert!(
-            chainstate.undo.file_len(0).expect("len").unwrap() > committed_undo_len
-        );
+        assert!(chainstate.blocks.file_len(0).expect("len").unwrap() > committed_block_len);
+        assert!(chainstate.undo.file_len(0).expect("len").unwrap() > committed_undo_len);
 
         let stats = chainstate
             .recover_flatfiles_on_startup()
@@ -10942,7 +10971,10 @@ mod tests {
         chainstate.commit_batch(b1).expect("commit 1");
 
         // Block 0 is in file 0, block 1 is in file 1.
-        assert_eq!(chainstate.block_location(&hash0).unwrap().unwrap().file_id, 0);
+        assert_eq!(
+            chainstate.block_location(&hash0).unwrap().unwrap().file_id,
+            0
+        );
         assert!(dir.path().join("data00000.dat").exists());
         assert!(dir.path().join("data00001.dat").exists());
 
@@ -11338,8 +11370,7 @@ mod tests {
             } else {
                 let expected_skip_height = get_skip_height(height as i32) as usize;
                 assert_eq!(
-                    entry.skip_hash,
-                    inserted[expected_skip_height].0,
+                    entry.skip_hash, inserted[expected_skip_height].0,
                     "skip_hash mismatch at height {height}"
                 );
             }
@@ -11406,12 +11437,18 @@ mod tests {
         };
 
         let sk_col = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let pk_col = PublicKey::from_secret_key(&secp, &sk_col).serialize().to_vec();
+        let pk_col = PublicKey::from_secret_key(&secp, &sk_col)
+            .serialize()
+            .to_vec();
         let sk_op = SecretKey::from_slice(&[0x22; 32]).unwrap();
-        let pk_op = PublicKey::from_secret_key(&secp, &sk_op).serialize().to_vec();
+        let pk_op = PublicKey::from_secret_key(&secp, &sk_op)
+            .serialize()
+            .to_vec();
         let sk_bench = SecretKey::from_slice(&[0x33; 32]).unwrap();
-        let pk_bench_hex: &'static str =
-            Box::leak(bytes_to_hex(&PublicKey::from_secret_key(&secp, &sk_bench).serialize()).into_boxed_str());
+        let pk_bench_hex: &'static str = Box::leak(
+            bytes_to_hex(&PublicKey::from_secret_key(&secp, &sk_bench).serialize())
+                .into_boxed_str(),
+        );
         let bench_keys: &'static [TimedPublicKey] = Box::leak(Box::new([TimedPublicKey {
             key: pk_bench_hex,
             valid_from: 0,
@@ -11498,7 +11535,9 @@ mod tests {
 
         assert!(pre.get(0).is_none());
         match pre.get(1) {
-            Some(PreverifiedFluxnodeEntry::Start(Ok(pk))) => assert_eq!(pk.as_slice(), pk_col.as_slice()),
+            Some(PreverifiedFluxnodeEntry::Start(Ok(pk))) => {
+                assert_eq!(pk.as_slice(), pk_col.as_slice())
+            }
             other => panic!("expected recovered start pubkey, got {other:?}"),
         }
         match pre.get(2) {

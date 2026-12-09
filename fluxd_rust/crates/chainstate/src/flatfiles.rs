@@ -129,7 +129,10 @@ mod tests {
             .truncate_after(0, committed_len)
             .expect("truncate_after");
         assert_eq!(cleaned, 2);
-        assert_eq!(store.read(loc0).expect("read 0 after truncate"), b"first_block");
+        assert_eq!(
+            store.read(loc0).expect("read 0 after truncate"),
+            b"first_block"
+        );
         assert!(store.file_len(1).expect("len 1").is_none());
     }
 }
@@ -293,10 +296,7 @@ impl FlatFileStore {
         }
 
         let sync_now = self.sync_on_append.load(Ordering::Acquire);
-        let active = state
-            .active_file
-            .as_mut()
-            .expect("active file initialized");
+        let active = state.active_file.as_mut().expect("active file initialized");
         let write_result = (|| -> std::io::Result<()> {
             if active.cursor != offset {
                 if active.dirty {

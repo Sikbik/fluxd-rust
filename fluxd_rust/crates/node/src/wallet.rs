@@ -3557,7 +3557,9 @@ mod tests {
 
         // Trigger multiple unlocked saves (import, new address, fee change, passphrase change).
         let imported_wif = secret_key_to_wif(&[0x2a; 32], Network::Regtest, true);
-        wallet.import_wif(&imported_wif).expect("import while unlocked");
+        wallet
+            .import_wif(&imported_wif)
+            .expect("import while unlocked");
         let generated_addr = wallet
             .generate_new_address(true)
             .expect("generate while unlocked");
@@ -3568,8 +3570,8 @@ mod tests {
         // Drop without locking first — simulates daemon restart/crash right after unlocked save.
         drop(wallet);
 
-        let mut reloaded =
-            Wallet::load_or_create(&data_dir, Network::Regtest).expect("reload after unlocked save");
+        let mut reloaded = Wallet::load_or_create(&data_dir, Network::Regtest)
+            .expect("reload after unlocked save");
         assert!(reloaded.is_encrypted());
         reloaded
             .walletpassphrase("initial-passphrase", 60)
@@ -3634,9 +3636,7 @@ mod tests {
         let pooled_addr = pooled.address(Network::Regtest).expect("pooled address");
         let pooled_spk = pooled.p2pkh_script_pubkey().expect("pooled spk");
 
-        wallet
-            .import_wif(&pooled_wif)
-            .expect("import keypool wif");
+        wallet.import_wif(&pooled_wif).expect("import keypool wif");
         assert_eq!(
             wallet
                 .dump_wif_for_address(&pooled_addr)

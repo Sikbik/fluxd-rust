@@ -359,7 +359,9 @@ mod tests {
         assert_eq!(filter.n_elements, 3);
         assert!(filter.match_any(&block_hash, &[s1]).expect("match s1"));
         assert!(filter.match_any(&block_hash, &[s2]).expect("match s2"));
-        assert!(filter.match_any(&block_hash, &[missing, s3]).expect("match any"));
+        assert!(filter
+            .match_any(&block_hash, &[missing, s3])
+            .expect("match any"));
         assert!(!filter.match_any(&block_hash, &[missing]).expect("no match"));
 
         let h0 = [0u8; 32];
@@ -374,6 +376,8 @@ mod tests {
         let filter = BasicBlockFilter::build(&block_hash, &[]);
         assert_eq!(filter.n_elements, 0);
         assert_eq!(filter.content, vec![0x00]);
-        assert!(!filter.match_any(&block_hash, &[b"anything"]).expect("empty match"));
+        assert!(!filter
+            .match_any(&block_hash, &[b"anything"])
+            .expect("empty match"));
     }
 }

@@ -1584,9 +1584,7 @@ fn push_pill_button(
                 .fg(Color::Rgb(255, 240, 240))
                 .bg(Color::Rgb(153, 27, 27))
                 .add_modifier(Modifier::BOLD),
-            PillTone::Normal => Style::default()
-                .fg(THEME.muted)
-                .bg(THEME.surface),
+            PillTone::Normal => Style::default().fg(THEME.muted).bg(THEME.surface),
         }
     };
     state.register_button(Rect::new(*cursor_x, row_y, width, 1), action);
@@ -1694,7 +1692,8 @@ fn execute_ui_button(
         }
         UiButtonAction::WalletOpenSend => {
             if state.is_remote {
-                state.wallet_status = Some("Remote attach mode: wallet send unavailable.".to_string());
+                state.wallet_status =
+                    Some("Remote attach mode: wallet send unavailable.".to_string());
             } else {
                 state.wallet_modal = Some(WalletModal::Send);
                 state.wallet_send_form = WalletSendForm::default();
@@ -1825,10 +1824,7 @@ fn tui_ensure_ssp_vault(state: &mut TuiState) -> Result<(), String> {
     Ok(())
 }
 
-fn tui_ssp_init_or_new_addr(
-    state: &mut TuiState,
-    wallet_ops: Option<&InProcessWalletOps<'_>>,
-) {
+fn tui_ssp_init_or_new_addr(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
         state.wallet_status = Some("Remote attach mode: SSP vault requires local TUI.".to_string());
         return;
@@ -1853,9 +1849,8 @@ fn tui_ssp_init_or_new_addr(
     };
     if !vault.is_paired_flux() {
         state.ssp_qr_step = if vault.is_paired_identity() { 1 } else { 0 };
-        state.wallet_status = Some(
-            "Scan pairing QR in SSP Key mobile app, then click Poll Relay (N).".to_string(),
-        );
+        state.wallet_status =
+            Some("Scan pairing QR in SSP Key mobile app, then click Poll Relay (N).".to_string());
         return;
     }
     vault.next_receive_index = vault.next_receive_index.saturating_add(1);
@@ -2089,9 +2084,8 @@ fn drain_ssp_async_events(
                             raw_tx,
                         ) {
                             Ok(txid) => {
-                                state.wallet_status = Some(format!(
-                                    "✓ Co-signed & broadcast! txid: {txid}"
-                                ));
+                                state.wallet_status =
+                                    Some(format!("✓ Co-signed & broadcast! txid: {txid}"));
                                 state.wallet_force_refresh = true;
                             }
                             Err(err) => {
@@ -2118,12 +2112,10 @@ fn drain_ssp_async_events(
     changed
 }
 
-fn tui_ssp_poll_relay(
-    state: &mut TuiState,
-    _wallet_ops: Option<&InProcessWalletOps<'_>>,
-) {
+fn tui_ssp_poll_relay(state: &mut TuiState, _wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
-        state.wallet_status = Some("Remote attach mode: SSP relay poll requires local TUI.".to_string());
+        state.wallet_status =
+            Some("Remote attach mode: SSP relay poll requires local TUI.".to_string());
         return;
     }
     if let Err(err) = tui_ensure_ssp_vault(state) {
@@ -2136,7 +2128,8 @@ fn tui_ssp_poll_relay(
 
 fn tui_ssp_toggle_relay(state: &mut TuiState) {
     if state.is_remote {
-        state.wallet_status = Some("Remote attach mode: relay toggle requires local TUI.".to_string());
+        state.wallet_status =
+            Some("Remote attach mode: relay toggle requires local TUI.".to_string());
         return;
     }
     if let Err(err) = tui_ensure_ssp_vault(state) {
@@ -2166,10 +2159,7 @@ fn tui_ssp_toggle_relay(state: &mut TuiState) {
 }
 
 fn tui_ssp_cycle_qr(state: &mut TuiState) {
-    let has_flux = state
-        .ssp_vault
-        .as_ref()
-        .is_some_and(|v| v.is_paired_flux());
+    let has_flux = state.ssp_vault.as_ref().is_some_and(|v| v.is_paired_flux());
     let has_pending = state.ssp_pending_tx.is_some();
     let max_steps = if has_pending {
         4
@@ -2251,12 +2241,10 @@ fn tui_generate_pubkey_for_pq(
     Ok(secp256k1::PublicKey::from_secret_key(&secp, &sk).serialize())
 }
 
-fn tui_pq_create_single(
-    state: &mut TuiState,
-    wallet_ops: Option<&InProcessWalletOps<'_>>,
-) {
+fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
-        state.wallet_status = Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
+        state.wallet_status =
+            Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
         return;
     }
     let pk = match tui_generate_pubkey_for_pq(wallet_ops, state.network) {
@@ -2302,12 +2290,10 @@ fn tui_pq_create_single(
     state.wallet_force_refresh = true;
 }
 
-fn tui_pq_create_multisig(
-    state: &mut TuiState,
-    wallet_ops: Option<&InProcessWalletOps<'_>>,
-) {
+fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
-        state.wallet_status = Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
+        state.wallet_status =
+            Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
         return;
     }
     let pk_a = match tui_generate_pubkey_for_pq(wallet_ops, state.network) {
@@ -3969,7 +3955,14 @@ pub fn run_tui(
 
         if needs_redraw {
             terminal
-                .draw(|frame| draw(frame, &mut state, peer_registry.as_ref(), net_totals.as_ref()))
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        &mut state,
+                        peer_registry.as_ref(),
+                        net_totals.as_ref(),
+                    )
+                })
                 .map_err(|err| err.to_string())?;
             needs_redraw = false;
         }
@@ -3979,13 +3972,14 @@ pub fn run_tui(
         } else {
             next_sample
         };
-        let poll_timeout = next_wake
-            .saturating_duration_since(Instant::now())
-            .min(if state.splash_active() {
-                SPLASH_FRAME_INTERVAL
-            } else {
-                UI_TICK
-            });
+        let poll_timeout =
+            next_wake
+                .saturating_duration_since(Instant::now())
+                .min(if state.splash_active() {
+                    SPLASH_FRAME_INTERVAL
+                } else {
+                    UI_TICK
+                });
         if event::poll(poll_timeout).map_err(|err| err.to_string())? {
             match event::read().map_err(|err| err.to_string())? {
                 Event::Key(key) => {
@@ -4156,13 +4150,14 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
         } else {
             next_sample.min(next_peers_refresh)
         };
-        let poll_timeout = next_wake
-            .saturating_duration_since(Instant::now())
-            .min(if state.splash_active() {
-                SPLASH_FRAME_INTERVAL
-            } else {
-                UI_TICK
-            });
+        let poll_timeout =
+            next_wake
+                .saturating_duration_since(Instant::now())
+                .min(if state.splash_active() {
+                    SPLASH_FRAME_INTERVAL
+                } else {
+                    UI_TICK
+                });
         if event::poll(poll_timeout).map_err(|err| err.to_string())? {
             match event::read().map_err(|err| err.to_string())? {
                 Event::Key(key) => {
@@ -5287,7 +5282,8 @@ fn handle_key(
                     let to = state.wallet_send_form.to.trim().to_string();
                     let amt_raw = state.wallet_send_form.amount.trim().to_string();
                     if to.is_empty() || amt_raw.is_empty() {
-                        state.wallet_status = Some("Missing destination address or amount.".to_string());
+                        state.wallet_status =
+                            Some("Missing destination address or amount.".to_string());
                         return Ok(false);
                     }
                     let amount_zat = match parse_flux_zatoshis(&amt_raw) {
@@ -5460,9 +5456,7 @@ fn handle_key(
 
     if state.quit_confirm_active() {
         match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), _)
-            | (KeyCode::Char('y'), _)
-            | (KeyCode::Enter, _) => {
+            (KeyCode::Char('q'), _) | (KeyCode::Char('y'), _) | (KeyCode::Enter, _) => {
                 state.confirm_quit_until = None;
                 let _ = shutdown_tx.send(true);
                 return Ok(true);
@@ -6008,14 +6002,14 @@ fn handle_mouse(
                 payload.clone()
             };
             if rect_contains(modal_area, event.column, event.row) {
-                let status = if link_click && (payload.starts_with("t1") || payload.starts_with("t3"))
-                {
-                    open_or_copy_url(&target).map(str::to_string)
-                } else if clipboard_copy(&target).is_ok() {
-                    Some(format!("{label} copied"))
-                } else {
-                    None
-                };
+                let status =
+                    if link_click && (payload.starts_with("t1") || payload.starts_with("t3")) {
+                        open_or_copy_url(&target).map(str::to_string)
+                    } else if clipboard_copy(&target).is_ok() {
+                        Some(format!("{label} copied"))
+                    } else {
+                        None
+                    };
                 if let Some(status) = status {
                     state.command_status = Some(status);
                 }
@@ -6416,17 +6410,16 @@ fn draw_startup_splash(frame: &mut ratatui::Frame<'_>, state: &TuiState, progres
 
     // Animated brand reveal.
     let full_title = "F L U X D - R U S T";
-    let reveal_chars = ((progress * 1.9).clamp(0.0, 1.0) * full_title.len() as f64).round() as usize;
+    let reveal_chars =
+        ((progress * 1.9).clamp(0.0, 1.0) * full_title.len() as f64).round() as usize;
     let visible_title: String = full_title.chars().take(reveal_chars).collect();
-    let title = Paragraph::new(Line::from(vec![
-        Span::styled(
-            visible_title,
-            Style::default()
-                .fg(THEME.text)
-                .bg(THEME.bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]))
+    let title = Paragraph::new(Line::from(vec![Span::styled(
+        visible_title,
+        Style::default()
+            .fg(THEME.text)
+            .bg(THEME.bg)
+            .add_modifier(Modifier::BOLD),
+    )]))
     .alignment(ratatui::layout::Alignment::Center);
     frame.render_widget(title, chunks[3]);
 
@@ -6445,8 +6438,14 @@ fn draw_startup_splash(frame: &mut ratatui::Frame<'_>, state: &TuiState, progres
     let filled = ((progress * bar_width as f64).round() as usize).min(bar_width);
     let empty = bar_width.saturating_sub(filled);
     let bar = Paragraph::new(Line::from(vec![
-        Span::styled("━".repeat(filled), Style::default().fg(THEME.accent_alt).bg(THEME.bg)),
-        Span::styled("─".repeat(empty), Style::default().fg(THEME.border).bg(THEME.bg)),
+        Span::styled(
+            "━".repeat(filled),
+            Style::default().fg(THEME.accent_alt).bg(THEME.bg),
+        ),
+        Span::styled(
+            "─".repeat(empty),
+            Style::default().fg(THEME.border).bg(THEME.bg),
+        ),
     ]))
     .alignment(ratatui::layout::Alignment::Center);
     frame.render_widget(bar, chunks[6]);
@@ -6523,7 +6522,8 @@ fn draw_header(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
         } else {
             0.0
         };
-        let (sync_label, sync_fg, sync_bg) = if snap.header_gap <= 1 && snap.best_header_height > 0 {
+        let (sync_label, sync_fg, sync_bg) = if snap.header_gap <= 1 && snap.best_header_height > 0
+        {
             (
                 " ● SYNCED ".to_string(),
                 THEME.success,
@@ -6870,7 +6870,10 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
         } else if let Some(status) = state.startup_status.clone() {
             Some((status, style_warn()))
         } else {
-            Some(("1-8 switch · Tab cycle · / commands".to_string(), style_muted()))
+            Some((
+                "1-8 switch · Tab cycle · / commands".to_string(),
+                style_muted(),
+            ))
         };
 
         if let Some((text, style)) = notice {
@@ -6878,7 +6881,8 @@ fn draw_command_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: 
             if avail >= 8 {
                 let clipped = shorten(&text, avail);
                 let clipped_len = clipped.chars().count() as u16;
-                let pad = max_x.saturating_sub(cursor.saturating_add(clipped_len).saturating_add(1));
+                let pad =
+                    max_x.saturating_sub(cursor.saturating_add(clipped_len).saturating_add(1));
                 if pad > 0 {
                     spans.push(Span::styled(
                         " ".repeat(pad as usize),
@@ -6968,15 +6972,22 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" · ", style_muted()),
-            Span::styled(snapshot.backend.clone(), Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                snapshot.backend.clone(),
+                Style::default().fg(THEME.text).bg(THEME.panel),
+            ),
         ]));
         summary.push(Line::from(vec![
             Span::styled("Uptime   ", style_muted()),
-            Span::styled(format_hms(snapshot.uptime_secs), Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                format_hms(snapshot.uptime_secs),
+                Style::default().fg(THEME.text).bg(THEME.panel),
+            ),
             Span::styled(" · v", style_muted()),
             Span::styled(env!("CARGO_PKG_VERSION"), style_muted()),
         ]));
-        let (sync_dot, sync_color) = if snapshot.header_gap <= 1 && snapshot.best_header_height > 0 {
+        let (sync_dot, sync_color) = if snapshot.header_gap <= 1 && snapshot.best_header_height > 0
+        {
             ("● ", THEME.success)
         } else {
             ("◐ ", THEME.warning)
@@ -6997,7 +7008,10 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
             Span::styled("Blocks   ", style_muted()),
             Span::styled(
                 fmt_int(snapshot.best_block_height as i64),
-                Style::default().fg(THEME.text).bg(THEME.panel).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(THEME.text)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" / ", style_muted()),
             Span::styled(
@@ -7011,15 +7025,24 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
         ]));
         summary.push(Line::from(vec![
             Span::styled("Speed    ", style_muted()),
-            Span::styled(format!("{bps} b/s"), Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled(
+                format!("{bps} b/s"),
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
             Span::styled(" · ", style_muted()),
-            Span::styled(format!("{hps} h/s"), Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::styled(
+                format!("{hps} h/s"),
+                Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+            ),
         ]));
         summary.push(Line::from(vec![
             Span::styled("Memory   ", style_muted()),
             Span::raw(rss_str),
             Span::styled(" · Cache ", style_muted()),
-            Span::styled(cache_str, Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::styled(
+                cache_str,
+                Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+            ),
         ]));
         let ov_status = if snapshot.ibd_overlay_active {
             format!(
@@ -7153,7 +7176,11 @@ fn draw_sidebar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect
                 Span::styled(
                     if running { "RUNNING" } else { "STANDBY" },
                     Style::default()
-                        .fg(if running { THEME.accent_alt } else { THEME.warning })
+                        .fg(if running {
+                            THEME.accent_alt
+                        } else {
+                            THEME.warning
+                        })
                         .bg(THEME.panel)
                         .add_modifier(Modifier::BOLD),
                 ),
@@ -7690,9 +7717,15 @@ fn draw_stats(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         }
         plines.push(Line::raw(""));
         plines.push(Line::from(vec![
-            Span::styled("● Transparent  ", Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled(
+                "● Transparent  ",
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
             Span::raw(format!("{t_pct:.2}%   ")),
-            Span::styled("● Shielded  ", Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::styled(
+                "● Shielded  ",
+                Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+            ),
             Span::raw(format!("{sh_pct:.2}%")),
         ]));
         plines.push(Line::from(vec![
@@ -7726,7 +7759,10 @@ fn draw_stats(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             Span::styled("Header Gap     ", style_muted()),
             Span::raw(format!("{} block(s)", fmt_int(snapshot.header_gap.max(0)))),
             Span::styled("   Sync: ", style_muted()),
-            Span::styled(snapshot.sync_state.clone(), Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::styled(
+                snapshot.sync_state.clone(),
+                Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+            ),
         ]));
         chain_lines.push(Line::from(vec![
             Span::styled("Uptime         ", style_muted()),
@@ -7737,7 +7773,10 @@ fn draw_stats(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         if let Some(hash) = snapshot.best_block_hash.as_deref() {
             chain_lines.push(Line::from(vec![
                 Span::styled("Tip Hash       ", style_muted()),
-                Span::styled(shorten(hash, 48), Style::default().fg(THEME.muted).bg(THEME.panel)),
+                Span::styled(
+                    shorten(hash, 48),
+                    Style::default().fg(THEME.muted).bg(THEME.panel),
+                ),
             ]));
         }
         chain_lines.push(Line::from(vec![
@@ -7925,10 +7964,7 @@ fn draw_monitor(
             let tip_sub = if snap.header_gap <= 1 && snap.best_header_height > 0 {
                 format!("Synced · {}", fmt_int(snap.best_header_height as i64))
             } else {
-                format!(
-                    "H {} · {pct:.0}%",
-                    fmt_int(snap.best_header_height as i64)
-                )
+                format!("H {} · {pct:.0}%", fmt_int(snap.best_header_height as i64))
             };
             let bps = state.blocks_per_sec.unwrap_or(0.0);
             let hps = state.headers_per_sec.unwrap_or(0.0);
@@ -7942,8 +7978,7 @@ fn draw_monitor(
             } else {
                 format!("{hps:.0}")
             };
-            let eta = estimate_sync_eta(snap.header_gap, state.blocks_per_sec)
-                .replace("ETA ", "");
+            let eta = estimate_sync_eta(snap.header_gap, state.blocks_per_sec).replace("ETA ", "");
             let speed_sub = format!("H {hps_short}/s · {eta}");
 
             let rss = snap
@@ -7952,7 +7987,10 @@ fn draw_monitor(
                 .unwrap_or_else(|| "—".to_string());
             let utxo_tot = snap.utxo_cache_hits.saturating_add(snap.utxo_cache_misses);
             let cache_pct = if utxo_tot > 0 {
-                format!("{:.0}%", (snap.utxo_cache_hits as f64 / utxo_tot as f64) * 100.0)
+                format!(
+                    "{:.0}%",
+                    (snap.utxo_cache_hits as f64 / utxo_tot as f64) * 100.0
+                )
             } else {
                 "—".to_string()
             };
@@ -8000,8 +8038,22 @@ fn draw_monitor(
         );
     };
 
-    render_kpi(frame, kpi_cols[0], "Chain Tip", THEME.flux_blue, tip_main, tip_sub);
-    render_kpi(frame, kpi_cols[2], "Velocity", THEME.accent, speed_main, speed_sub);
+    render_kpi(
+        frame,
+        kpi_cols[0],
+        "Chain Tip",
+        THEME.flux_blue,
+        tip_main,
+        tip_sub,
+    );
+    render_kpi(
+        frame,
+        kpi_cols[2],
+        "Velocity",
+        THEME.accent,
+        speed_main,
+        speed_sub,
+    );
     render_kpi(
         frame,
         kpi_cols[4],
@@ -8119,7 +8171,11 @@ fn draw_monitor(
                 )
             }
         } else {
-            format!("{title} · {}/s (peak {}/s)", format_rate(now), format_rate(peak))
+            format!(
+                "{title} · {}/s (peak {}/s)",
+                format_rate(now),
+                format_rate(peak)
+            )
         };
 
         let block = panel_block_accent(title_line, accent);
@@ -8465,7 +8521,11 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             } else {
                 "○ MINTER DISABLED"
             },
-            if running { THEME.accent_alt } else { THEME.warning },
+            if running {
+                THEME.accent_alt
+            } else {
+                THEME.warning
+            },
             slot,
             rank,
         )
@@ -8531,7 +8591,10 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             Line::styled(col_sub1, style_muted()),
             Line::styled(col_sub2, style_muted()),
         ])
-        .block(panel_block_accent("Collateral & Verification", THEME.accent))
+        .block(panel_block_accent(
+            "Collateral & Verification",
+            THEME.accent,
+        ))
         .style(style_panel()),
         top_cols[4],
     );
@@ -8612,20 +8675,44 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         ));
         mid_lines.push(Line::raw(""));
         mid_lines.push(Line::from(vec![
-            Span::styled("  fluxnode=1", Style::default().fg(THEME.accent).bg(THEME.panel)),
-            Span::styled("                     # Enable active FluxNode + fluxbenchd auto-confirm", style_muted()),
+            Span::styled(
+                "  fluxnode=1",
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
+            Span::styled(
+                "                     # Enable active FluxNode + fluxbenchd auto-confirm",
+                style_muted(),
+            ),
         ]));
         mid_lines.push(Line::from(vec![
-            Span::styled("  fluxnodeprivkey=<WIF>", Style::default().fg(THEME.accent).bg(THEME.panel)),
-            Span::styled("          # Operator private key (zeroized in RAM on drop)", style_muted()),
+            Span::styled(
+                "  fluxnodeprivkey=<WIF>",
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
+            Span::styled(
+                "          # Operator private key (zeroized in RAM on drop)",
+                style_muted(),
+            ),
         ]));
         mid_lines.push(Line::from(vec![
-            Span::styled("  fluxnodeoutpoint=<TXID>", Style::default().fg(THEME.accent).bg(THEME.panel)),
-            Span::styled("        # Collateral funding txid + fluxnodeindex=<N>", style_muted()),
+            Span::styled(
+                "  fluxnodeoutpoint=<TXID>",
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
+            Span::styled(
+                "        # Collateral funding txid + fluxnodeindex=<N>",
+                style_muted(),
+            ),
         ]));
         mid_lines.push(Line::from(vec![
-            Span::styled("  ponminter=1", Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
-            Span::styled("                    # Enable 30s Proof-of-Node block production", style_muted()),
+            Span::styled(
+                "  ponminter=1",
+                Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+            ),
+            Span::styled(
+                "                    # Enable 30s Proof-of-Node block production",
+                style_muted(),
+            ),
         ]));
     }
     frame.render_widget(
@@ -8639,7 +8726,10 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let mut cap_lines = vec![
         Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
-            Span::styled("P2P Protocol 170021  ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "P2P Protocol 170021  ",
+                Style::default().fg(THEME.text).bg(THEME.panel),
+            ),
             Span::styled(
                 "BIP 152 Compact Blocks · sendheaders · addrv2 · multi-peer",
                 style_muted(),
@@ -8647,7 +8737,10 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
-            Span::styled("Shielded Prover/VK   ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "Shielded Prover/VK   ",
+                Style::default().fg(THEME.text).bg(THEME.panel),
+            ),
             Span::styled(
                 "4.8 KB embedded Groth16 VKs (0 MB download, instant boot)",
                 style_muted(),
@@ -8655,7 +8748,10 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
-            Span::styled("FluxOS Compatibility ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "FluxOS Compatibility ",
+                Style::default().fg(THEME.text).bg(THEME.panel),
+            ),
             Span::styled(
                 "v9.1.0 RPC · getfluxnodestatus · delegates · ZMQ · C++ flags",
                 style_muted(),
@@ -8663,7 +8759,10 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.success).bg(THEME.panel)),
-            Span::styled("Fast Sync & Storage  ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "Fast Sync & Storage  ",
+                Style::default().fg(THEME.text).bg(THEME.panel),
+            ),
             Span::styled(
                 "Fjall 3.1 LSM · streaming FLUXSNAP snapshots · --lite mode",
                 style_muted(),
@@ -8673,7 +8772,10 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     if let Some(snap) = state.last_snapshot.as_ref() {
         cap_lines.push(Line::from(vec![
             Span::styled("● ", Style::default().fg(THEME.accent).bg(THEME.panel)),
-            Span::styled("Live Consensus Stats  ", Style::default().fg(THEME.text).bg(THEME.panel)),
+            Span::styled(
+                "Live Consensus Stats  ",
+                Style::default().fg(THEME.text).bg(THEME.panel),
+            ),
             Span::styled(
                 format!(
                     "PON sigs {} · FluxNode sigs {} · Payout blocks {}",
@@ -8687,7 +8789,10 @@ fn draw_fluxnode(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     }
     frame.render_widget(
         Paragraph::new(cap_lines)
-            .block(panel_block_accent("Interoperability & Readiness", THEME.flux_blue))
+            .block(panel_block_accent(
+                "Interoperability & Readiness",
+                THEME.flux_blue,
+            ))
             .style(style_panel()),
         sections[2],
     );
@@ -8797,20 +8902,43 @@ fn draw_peers(
                     .bg(THEME.panel)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" ({outbound} out · {inbound} in)   "), style_muted()),
-            Span::styled("● block ", Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled(
+                format!(" ({outbound} out · {inbound} in)   "),
+                style_muted(),
+            ),
+            Span::styled(
+                "● block ",
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
             Span::raw(format!("{block_n}  ")),
-            Span::styled("● header ", Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::styled(
+                "● header ",
+                Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+            ),
             Span::raw(format!("{header_n}  ")),
-            Span::styled("● relay ", Style::default().fg(Color::Rgb(167, 139, 250)).bg(THEME.panel)),
+            Span::styled(
+                "● relay ",
+                Style::default()
+                    .fg(Color::Rgb(167, 139, 250))
+                    .bg(THEME.panel),
+            ),
             Span::raw(format!("{relay_n}")),
         ]),
         Line::from(vec![
             Span::styled("Traffic    ", style_muted()),
-            Span::styled(format!("↓ {rx_str}"), Style::default().fg(THEME.accent_alt).bg(THEME.panel)),
+            Span::styled(
+                format!("↓ {rx_str}"),
+                Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+            ),
             Span::raw("   "),
-            Span::styled(format!("↑ {tx_str}"), Style::default().fg(THEME.accent).bg(THEME.panel)),
-            Span::styled("   ·   Protocol 170021 (BIP 152 + addrv2 + sendheaders)", style_muted()),
+            Span::styled(
+                format!("↑ {tx_str}"),
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
+            Span::styled(
+                "   ·   Protocol 170021 (BIP 152 + addrv2 + sendheaders)",
+                style_muted(),
+            ),
         ]),
     ];
     frame.render_widget(
@@ -8844,7 +8972,10 @@ fn draw_peers(
     if peers.is_empty() {
         let mut lines = vec![
             Line::raw(""),
-            Line::from(vec![Span::styled("Discovering Flux P2P peers...", style_muted())]),
+            Line::from(vec![Span::styled(
+                "Discovering Flux P2P peers...",
+                style_muted(),
+            )]),
         ];
         if state.is_remote {
             lines.push(Line::raw("Remote attach mode may be waiting on /peers."));
@@ -8903,7 +9034,10 @@ fn draw_peers(
                 "—".to_string()
             };
             let ua_cell = if peer.user_agent.trim().is_empty() {
-                Cell::from(Span::styled("handshaking…", Style::default().fg(THEME.muted).bg(row_bg)))
+                Cell::from(Span::styled(
+                    "handshaking…",
+                    Style::default().fg(THEME.muted).bg(row_bg),
+                ))
             } else {
                 Cell::from(shorten(&peer.user_agent, 34))
             };
@@ -9058,7 +9192,10 @@ fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                 )),
             ]));
         }
-        None => summary.push(Line::styled("Waiting for database telemetry...", style_muted())),
+        None => summary.push(Line::styled(
+            "Waiting for database telemetry...",
+            style_muted(),
+        )),
     }
 
     if let Some(err) = state.last_error.as_ref() {
@@ -9213,11 +9350,18 @@ fn draw_mempool(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("  ({mempool_mb:.2} / {mempool_cap_mb:.0} MiB · {:.1}%)", ratio * 100.0),
+                    format!(
+                        "  ({mempool_mb:.2} / {mempool_cap_mb:.0} MiB · {:.1}%)",
+                        ratio * 100.0
+                    ),
                     style_muted(),
                 ),
             ]));
-            lines.push(Line::from(render_meter_spans(ratio, bar_w, THEME.accent_alt)));
+            lines.push(Line::from(render_meter_spans(
+                ratio,
+                bar_w,
+                THEME.accent_alt,
+            )));
             lines.push(Line::raw(""));
             lines.push(Line::from(vec![
                 Span::styled("Orphans    ", style_muted()),
@@ -9443,7 +9587,10 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
         Some(_) => ("◐ AUTO-POLLING PHONE SCAN", THEME.warning),
     };
 
-    let summary_block = panel_block_accent("SSP 2-of-2 Mobile Multisig (RunOnFlux/ssp-wallet)", THEME.accent);
+    let summary_block = panel_block_accent(
+        "SSP 2-of-2 Mobile Multisig (RunOnFlux/ssp-wallet)",
+        THEME.accent,
+    );
     let summary_inner = summary_block.inner(chunks[0]);
     frame.render_widget(summary_block, chunks[0]);
 
@@ -9628,7 +9775,10 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
         ]));
         id_lines.push(Line::from(vec![
             Span::styled("Wallet ID  ", style_muted()),
-            Span::styled(shorten(&vault.wallet_identity, id_w), Style::default().fg(THEME.accent).bg(THEME.panel)),
+            Span::styled(
+                shorten(&vault.wallet_identity, id_w),
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
         ]));
         let wk_display = vault
             .wk_identity
@@ -9640,7 +9790,10 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
             Span::styled(
                 wk_display,
                 if vault.wk_identity.is_some() {
-                    Style::default().fg(THEME.success).bg(THEME.panel).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(THEME.success)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     style_warn()
                 },
@@ -9651,15 +9804,31 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
         id_lines.push(Line::from(vec![
             Span::styled("Step 1     ", style_muted()),
             Span::styled(
-                if s1_ok { "✓ BTC identity paired" } else { "○ Scan btc:xpub in SSP Key" },
-                if s1_ok { Style::default().fg(THEME.success).bg(THEME.panel) } else { style_panel() },
+                if s1_ok {
+                    "✓ BTC identity paired"
+                } else {
+                    "○ Scan btc:xpub in SSP Key"
+                },
+                if s1_ok {
+                    Style::default().fg(THEME.success).bg(THEME.panel)
+                } else {
+                    style_panel()
+                },
             ),
         ]));
         id_lines.push(Line::from(vec![
             Span::styled("Step 2     ", style_muted()),
             Span::styled(
-                if s2_ok { "✓ Flux 2-of-2 chain synced" } else { "○ Scan flux:xpub or Poll Relay" },
-                if s2_ok { Style::default().fg(THEME.success).bg(THEME.panel) } else { style_panel() },
+                if s2_ok {
+                    "✓ Flux 2-of-2 chain synced"
+                } else {
+                    "○ Scan flux:xpub or Poll Relay"
+                },
+                if s2_ok {
+                    Style::default().fg(THEME.success).bg(THEME.panel)
+                } else {
+                    style_panel()
+                },
             ),
         ]));
         if let Some(local) = built_in_relay {
@@ -9682,12 +9851,21 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
     } else {
         id_lines.push(Line::styled(
             "SSP 2-of-2 Multisig protects your Flux with phone 2FA.",
-            Style::default().fg(THEME.accent).bg(THEME.panel).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(THEME.accent)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
         ));
         id_lines.push(Line::raw(""));
-        id_lines.push(Line::raw("• Uses standard BIP 48 m/48'/19167'/0'/0' 2-of-2 P2SH"));
-        id_lines.push(Line::raw("• Compatible with official RunOnFlux SSP Key phone app"));
-        id_lines.push(Line::raw("• Works over relay.sspwallet.io OR your own built-in relay"));
+        id_lines.push(Line::raw(
+            "• Uses standard BIP 48 m/48'/19167'/0'/0' 2-of-2 P2SH",
+        ));
+        id_lines.push(Line::raw(
+            "• Compatible with official RunOnFlux SSP Key phone app",
+        ));
+        id_lines.push(Line::raw(
+            "• Works over relay.sspwallet.io OR your own built-in relay",
+        ));
         id_lines.push(Line::raw(""));
         id_lines.push(Line::from(vec![
             Span::styled("Press ", style_muted()),
@@ -9767,7 +9945,8 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
     if qr_inner.width > 0 && qr_inner.height > 0 {
         let mut qr_lines: Vec<Line<'static>> = Vec::new();
         if let Some((_, payload)) = qr_payload {
-            let rendered = build_qr_lines(&payload, qr_inner.width as usize, qr_inner.height as usize);
+            let rendered =
+                build_qr_lines(&payload, qr_inner.width as usize, qr_inner.height as usize);
             if !rendered.is_empty() {
                 qr_lines.extend(rendered);
             } else {
@@ -9775,7 +9954,10 @@ fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: R
                 let w = qr_inner.width.saturating_sub(2).max(16) as usize;
                 qr_lines.push(Line::styled(
                     shorten(&payload, w),
-                    Style::default().fg(THEME.accent).bg(THEME.panel).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(THEME.accent)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
                 ));
                 qr_lines.push(Line::raw(""));
                 qr_lines.push(Line::from(vec![
@@ -9824,8 +10006,10 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
         .count();
     let single_count = vault_list.len().saturating_sub(multi_count);
 
-    let summary_block =
-        panel_block_accent("Zero-Fork Post-Quantum Vaults (128-bit SHA-256 + ECDSA)", THEME.accent_alt);
+    let summary_block = panel_block_accent(
+        "Zero-Fork Post-Quantum Vaults (128-bit SHA-256 + ECDSA)",
+        THEME.accent_alt,
+    );
     let summary_inner = summary_block.inner(chunks[0]);
     frame.render_widget(summary_block, chunks[0]);
 
@@ -9934,7 +10118,11 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
         for (idx, rec) in vault_list.iter().enumerate() {
             let selected = idx == sel_idx;
             let is_ms = rec.kind == "pq_2of2_multisig";
-            let badge = if is_ms { "[2-of-2 141B]" } else { "[1-of-1  70B]" };
+            let badge = if is_ms {
+                "[2-of-2 141B]"
+            } else {
+                "[1-of-1  70B]"
+            };
             let badge_style = if is_ms {
                 Style::default()
                     .fg(THEME.accent_alt)
@@ -9983,7 +10171,11 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
                     "1-of-1 PQ Hash-Vault (SHA-256 + ECDSA)"
                 },
                 Style::default()
-                    .fg(if is_ms { THEME.accent_alt } else { THEME.accent })
+                    .fg(if is_ms {
+                        THEME.accent_alt
+                    } else {
+                        THEME.accent
+                    })
                     .bg(THEME.panel)
                     .add_modifier(Modifier::BOLD),
             ),
@@ -10022,11 +10214,16 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
     } else {
         spec_lines.push(Line::styled(
             "How 2-of-2 Quantum Multisig works (Zero Hard Fork):",
-            Style::default().fg(THEME.accent_alt).bg(THEME.panel).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(THEME.accent_alt)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
         ));
         spec_lines.push(Line::raw("  OP_SHA256 <commit_1> OP_EQUALVERIFY"));
         spec_lines.push(Line::raw("  OP_SHA256 <commit_2> OP_EQUALVERIFY"));
-        spec_lines.push(Line::raw("  OP_2 <sorted_pk1> <sorted_pk2> OP_2 OP_CHECKMULTISIG"));
+        spec_lines.push(Line::raw(
+            "  OP_2 <sorted_pk1> <sorted_pk2> OP_2 OP_CHECKMULTISIG",
+        ));
         spec_lines.push(Line::raw(""));
         spec_lines.push(Line::styled(
             "Both 256-bit secret preimages AND both ECDSA signatures are required to spend.",
@@ -10053,7 +10250,11 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
             let w = qr_inner.width.saturating_sub(2).max(16) as usize;
             qr_lines.push(Line::from(vec![
                 Span::styled(
-                    if is_ms { "◈ 2-of-2 PQ  " } else { "◈ 1-of-1 PQ  " },
+                    if is_ms {
+                        "◈ 2-of-2 PQ  "
+                    } else {
+                        "◈ 1-of-1 PQ  "
+                    },
                     Style::default()
                         .fg(THEME.accent_alt)
                         .bg(THEME.panel)
@@ -10067,10 +10268,15 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
-            let budget_h = (qr_inner.height as usize).saturating_sub(qr_lines.len()).max(1);
+            let budget_h = (qr_inner.height as usize)
+                .saturating_sub(qr_lines.len())
+                .max(1);
             let rendered = build_qr_lines(&rec.address, qr_inner.width as usize, budget_h);
             if rendered.is_empty() {
-                qr_lines.push(Line::styled("Press Enter to open full-size QR.", style_muted()));
+                qr_lines.push(Line::styled(
+                    "Press Enter to open full-size QR.",
+                    style_muted(),
+                ));
             } else {
                 qr_lines.extend(rendered);
             }
@@ -10508,15 +10714,13 @@ fn draw_wallet_standard(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, ar
         qr_lines.push(Line::raw("QR hidden. Press Enter to open."));
     } else if let Some(selected) = state.wallet_addresses.get(state.wallet_selected_address) {
         let addr_width = qr_inner_width.saturating_sub(4).max(20);
-        qr_lines.push(Line::from(vec![
-            Span::styled(
-                shorten(&selected.address, addr_width),
-                Style::default()
-                    .fg(THEME.accent)
-                    .bg(THEME.panel)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        qr_lines.push(Line::from(vec![Span::styled(
+            shorten(&selected.address, addr_width),
+            Style::default()
+                .fg(THEME.accent)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        )]));
         if qr_inner_height >= 19 {
             qr_lines.push(Line::from(vec![
                 Span::styled("Enter", style_key()),
@@ -10646,11 +10850,7 @@ fn draw_wallet_qr_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
         lines.push(Line::raw(""));
         let reserved = lines.len();
         let qr_budget_height = inner.height.saturating_sub(reserved as u16) as usize;
-        let qr_lines = build_qr_lines(
-            payload.as_str(),
-            inner.width as usize,
-            qr_budget_height,
-        );
+        let qr_lines = build_qr_lines(payload.as_str(), inner.width as usize, qr_budget_height);
         if qr_lines.is_empty() {
             lines.push(Line::styled("QR unavailable for this size.", style_warn()));
         } else {
@@ -10818,7 +11018,10 @@ fn draw_wallet_ssp_send_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) 
 
     let widget = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
-        .block(panel_block_accent("Send via SSP 2-of-2 (Phone Approval)", THEME.accent))
+        .block(panel_block_accent(
+            "Send via SSP 2-of-2 (Phone Approval)",
+            THEME.accent,
+        ))
         .style(style_panel());
     frame.render_widget(widget, area);
 }
@@ -11379,7 +11582,10 @@ mod tests {
     #[test]
     fn tui_splash_esc_navigation_quit_confirm_and_button_hit_testing() {
         let mut state = TuiState::new();
-        assert!(state.mouse_capture, "mouse capture should be enabled by default");
+        assert!(
+            state.mouse_capture,
+            "mouse capture should be enabled by default"
+        );
         assert!(state.splash_active(), "startup splash should start active");
         assert!(state.dismiss_splash());
         assert!(!state.splash_active());
@@ -11415,7 +11621,10 @@ mod tests {
         state.register_button(Rect::new(20, 10, 14, 1), UiButtonAction::CancelQuit);
         assert_eq!(state.button_at(25, 10), Some(UiButtonAction::CancelQuit));
         assert!(state.update_hover(25, 10));
-        assert!(!state.update_hover(26, 10), "hover within same button must not redraw");
+        assert!(
+            !state.update_hover(26, 10),
+            "hover within same button must not redraw"
+        );
         let quit = execute_ui_button(UiButtonAction::CancelQuit, &mut state, &shutdown_tx, None)
             .expect("cancel quit");
         assert!(!quit);
@@ -11457,8 +11666,13 @@ mod tests {
         assert_eq!(state.wallet_mode, WalletMode::SspMultisig);
 
         // Init SSP vault via button action, verify pairing QR and relay toggle.
-        execute_ui_button(UiButtonAction::SspInitOrNewAddr, &mut state, &shutdown_tx, None)
-            .expect("init ssp");
+        execute_ui_button(
+            UiButtonAction::SspInitOrNewAddr,
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("init ssp");
         let (_, qr0) = state.active_wallet_qr_payload().expect("btc pairing qr");
         assert!(qr0.starts_with("btc:xpub"));
 
@@ -11467,8 +11681,13 @@ mod tests {
         let (_, qr1) = state.active_wallet_qr_payload().expect("flux pairing qr");
         assert!(qr1.starts_with("flux:xpub"));
 
-        execute_ui_button(UiButtonAction::SspToggleRelay, &mut state, &shutdown_tx, None)
-            .expect("toggle relay");
+        execute_ui_button(
+            UiButtonAction::SspToggleRelay,
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("toggle relay");
         assert!(state
             .ssp_vault
             .as_ref()
@@ -11488,8 +11707,13 @@ mod tests {
 
         execute_ui_button(UiButtonAction::PqNewSingle, &mut state, &shutdown_tx, None)
             .expect("pq 1of1");
-        execute_ui_button(UiButtonAction::PqNewMultisig, &mut state, &shutdown_tx, None)
-            .expect("pq 2of2");
+        execute_ui_button(
+            UiButtonAction::PqNewMultisig,
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("pq 2of2");
 
         let vaults = &state.ssp_vault.as_ref().unwrap().pq_vaults;
         assert_eq!(vaults.len(), 2);
@@ -11556,7 +11780,8 @@ mod tests {
         state.network = Network::Mainnet;
         state.screen = Screen::Wallet;
         state.wallet_mode = WalletMode::SspMultisig;
-        let wallet_vault = crate::ssp::SspVaultState::from_seed(&[0x11; 32], Some(&base_url)).unwrap();
+        let wallet_vault =
+            crate::ssp::SspVaultState::from_seed(&[0x11; 32], Some(&base_url)).unwrap();
         wallet_vault.save(&dir).unwrap();
         state.ssp_vault = Some(wallet_vault.clone());
 

@@ -679,7 +679,9 @@ impl AddrBook {
         if let Ok(mut book) = self.entries.lock() {
             let mut netgroup_counts: HashMap<u64, usize> = HashMap::new();
             for existing in book.keys() {
-                *netgroup_counts.entry(addr_bucket_key(existing)).or_insert(0) += 1;
+                *netgroup_counts
+                    .entry(addr_bucket_key(existing))
+                    .or_insert(0) += 1;
             }
             for addr in addrs {
                 if addr.port() == 0 {
@@ -723,7 +725,9 @@ impl AddrBook {
         if let Ok(mut book) = self.entries.lock() {
             let mut netgroup_counts: HashMap<u64, usize> = HashMap::new();
             for existing in book.keys() {
-                *netgroup_counts.entry(addr_bucket_key(existing)).or_insert(0) += 1;
+                *netgroup_counts
+                    .entry(addr_bucket_key(existing))
+                    .or_insert(0) += 1;
             }
             for (addr, mut entry) in entries {
                 if addr.port() == 0 {
@@ -854,16 +858,46 @@ impl AddrBook {
         let mut seen_groups: HashSet<u64> = HashSet::new();
         let tried_target = limit.saturating_mul(3).saturating_div(4);
         // Pass 1: strictly distinct /16 IPv4 and /32 IPv6 netgroups across tried + new (eclipse resistance).
-        take_round_robin_diverse(&mut tried_lists, tried_target, &mut seen_groups, true, &mut addrs);
+        take_round_robin_diverse(
+            &mut tried_lists,
+            tried_target,
+            &mut seen_groups,
+            true,
+            &mut addrs,
+        );
         let remaining = limit.saturating_sub(addrs.len());
-        take_round_robin_diverse(&mut new_lists, remaining, &mut seen_groups, true, &mut addrs);
+        take_round_robin_diverse(
+            &mut new_lists,
+            remaining,
+            &mut seen_groups,
+            true,
+            &mut addrs,
+        );
         let remaining = limit.saturating_sub(addrs.len());
-        take_round_robin_diverse(&mut tried_lists, remaining, &mut seen_groups, true, &mut addrs);
+        take_round_robin_diverse(
+            &mut tried_lists,
+            remaining,
+            &mut seen_groups,
+            true,
+            &mut addrs,
+        );
         // Pass 2: if fewer unique subnets exist than requested `limit`, fill remaining slots round-robin.
         let remaining = limit.saturating_sub(addrs.len());
-        take_round_robin_diverse(&mut tried_lists, remaining, &mut seen_groups, false, &mut addrs);
+        take_round_robin_diverse(
+            &mut tried_lists,
+            remaining,
+            &mut seen_groups,
+            false,
+            &mut addrs,
+        );
         let remaining = limit.saturating_sub(addrs.len());
-        take_round_robin_diverse(&mut new_lists, remaining, &mut seen_groups, false, &mut addrs);
+        take_round_robin_diverse(
+            &mut new_lists,
+            remaining,
+            &mut seen_groups,
+            false,
+            &mut addrs,
+        );
         addrs.truncate(limit);
         addrs
     }
@@ -1184,20 +1218,21 @@ impl VerifyPool {
                         let block = match Block::consensus_decode(job.bytes.as_slice()) {
                             Ok(block) => {
                                 if block.header.hash() != job.hash {
-                                    let _ = job.event_tx.send(PipelineEvent::Verify(VerifyResult {
-                                        hash: job.hash,
-                                        height: job.height,
-                                        block: None,
-                                        bytes: job.bytes,
-                                        txids: Vec::new(),
-                                        preverified_fluxnode_sigs: Default::default(),
-                                        needs_shielded: false,
-                                        error: Some((
-                                            "peer invalid block decode: header hash mismatch"
-                                                .to_string(),
-                                            true,
-                                        )),
-                                    }));
+                                    let _ =
+                                        job.event_tx.send(PipelineEvent::Verify(VerifyResult {
+                                            hash: job.hash,
+                                            height: job.height,
+                                            block: None,
+                                            bytes: job.bytes,
+                                            txids: Vec::new(),
+                                            preverified_fluxnode_sigs: Default::default(),
+                                            needs_shielded: false,
+                                            error: Some((
+                                                "peer invalid block decode: header hash mismatch"
+                                                    .to_string(),
+                                                true,
+                                            )),
+                                        }));
                                     continue;
                                 }
                                 Arc::new(block)
@@ -1211,7 +1246,10 @@ impl VerifyPool {
                                     txids: Vec::new(),
                                     preverified_fluxnode_sigs: Default::default(),
                                     needs_shielded: false,
-                                    error: Some((format!("peer invalid block decode: {err}"), true)),
+                                    error: Some((
+                                        format!("peer invalid block decode: {err}"),
+                                        true,
+                                    )),
                                 }));
                                 continue;
                             }
@@ -1259,16 +1297,20 @@ impl VerifyPool {
                                     event_tx: job.event_tx.clone(),
                                 };
                                 if shielded_tx.send(shielded_job).is_err() {
-                                    let _ = job.event_tx.send(PipelineEvent::Verify(VerifyResult {
-                                        hash: job.hash,
-                                        height: job.height,
-                                        block: Some(block),
-                                        bytes: job.bytes,
-                                        txids,
-                                        preverified_fluxnode_sigs: Default::default(),
-                                        needs_shielded,
-                                        error: Some(("shielded queue closed".to_string(), true)),
-                                    }));
+                                    let _ =
+                                        job.event_tx.send(PipelineEvent::Verify(VerifyResult {
+                                            hash: job.hash,
+                                            height: job.height,
+                                            block: Some(block),
+                                            bytes: job.bytes,
+                                            txids,
+                                            preverified_fluxnode_sigs: Default::default(),
+                                            needs_shielded,
+                                            error: Some((
+                                                "shielded queue closed".to_string(),
+                                                true,
+                                            )),
+                                        }));
                                     continue;
                                 }
                             }
@@ -1463,11 +1505,7 @@ impl KeyValueStore for Store {
         }
     }
 
-    fn has_prefix(
-        &self,
-        column: fluxd_storage::Column,
-        prefix: &[u8],
-    ) -> Result<bool, StoreError> {
+    fn has_prefix(&self, column: fluxd_storage::Column, prefix: &[u8]) -> Result<bool, StoreError> {
         match self {
             Store::Memory(store) => store.has_prefix(column, prefix),
             Store::Fjall(store) => store.has_prefix(column, prefix),
@@ -2127,9 +2165,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             config.ssp_relay_url.clone()
         };
         let _ = SSP_RELAY_URL.set(effective_url.clone());
-        log_info!(
-            "Built-in SSP Relay listening on http://{bound} (active relay: {effective_url})"
-        );
+        log_info!("Built-in SSP Relay listening on http://{bound} (active relay: {effective_url})");
     } else {
         let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
     }
@@ -4533,9 +4569,7 @@ async fn connect_to_peers(
     const MAX_CONNECT_ERRORS_LOGGED: usize = 8;
     let mut join_set = JoinSet::new();
     let mut next_index = 0usize;
-    let max_parallel = candidates
-        .len()
-        .min(count.saturating_mul(4).clamp(12, 28));
+    let max_parallel = candidates.len().min(count.saturating_mul(4).clamp(12, 28));
 
     while next_index < candidates.len() && join_set.len() < max_parallel {
         let addr = candidates[next_index];
@@ -4722,8 +4756,7 @@ async fn resolve_seed_addresses(params: &ChainParams) -> Result<Vec<SocketAddr>,
     let cache_key = (params.message_start, params.default_port);
     if let Ok(guard) = cache.lock() {
         if let Some((cached_at, cached)) = guard.get(&cache_key) {
-            if cached_at.elapsed() < Duration::from_secs(SEED_CACHE_TTL_SECS)
-                && !cached.is_empty()
+            if cached_at.elapsed() < Duration::from_secs(SEED_CACHE_TTL_SECS) && !cached.is_empty()
             {
                 let mut addrs = cached.clone();
                 addrs.shuffle(&mut rand::thread_rng());
@@ -6281,57 +6314,58 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 HEADERS_TIMEOUT_SECS_IDLE
             };
             let request_start = Instant::now();
-            let headers_result = if at_tip_push_mode && !behind && !probing && peer_supports_cmpheaders
-            {
-                match wait_for_pushed_headers(
-                    &mut peer,
-                    &locator,
-                    Some((addr_book.as_ref(), params.default_port)),
-                    Duration::from_secs(HEADER_PUSH_WAIT_SECS),
-                )
-                .await
-                {
-                    Ok(Some(batch)) => Ok(Ok(batch)),
-                    Ok(None) => {
-                        // Quiet interval elapsed without a push: run a single getheaders probe
-                        // for liveness/fork detection on the next cycle.
-                        at_tip_push_mode = false;
-                        if last_headers_at.elapsed() > Duration::from_secs(HEADER_IDLE_REPROBE_SECS)
-                        {
-                            log_warn!(
-                                "header peer idle at height {} for {:?}; reconnecting",
-                                download_state.tip_height,
-                                last_headers_at.elapsed()
-                            );
-                            peer_book.record_failure(peer_addr);
-                            addr_book.record_failure(peer_addr);
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(err) => Ok(Err(err)),
-                }
-            } else if await_existing_getheaders {
-                await_existing_getheaders = false;
-                tokio::time::timeout(
-                    Duration::from_secs(headers_timeout),
-                    read_headers_response(
-                        &mut peer,
-                        Some((addr_book.as_ref(), params.default_port)),
-                    ),
-                )
-                .await
-            } else {
-                tokio::time::timeout(
-                    Duration::from_secs(headers_timeout),
-                    request_headers(
+            let headers_result =
+                if at_tip_push_mode && !behind && !probing && peer_supports_cmpheaders {
+                    match wait_for_pushed_headers(
                         &mut peer,
                         &locator,
                         Some((addr_book.as_ref(), params.default_port)),
-                    ),
-                )
-                .await
-            };
+                        Duration::from_secs(HEADER_PUSH_WAIT_SECS),
+                    )
+                    .await
+                    {
+                        Ok(Some(batch)) => Ok(Ok(batch)),
+                        Ok(None) => {
+                            // Quiet interval elapsed without a push: run a single getheaders probe
+                            // for liveness/fork detection on the next cycle.
+                            at_tip_push_mode = false;
+                            if last_headers_at.elapsed()
+                                > Duration::from_secs(HEADER_IDLE_REPROBE_SECS)
+                            {
+                                log_warn!(
+                                    "header peer idle at height {} for {:?}; reconnecting",
+                                    download_state.tip_height,
+                                    last_headers_at.elapsed()
+                                );
+                                peer_book.record_failure(peer_addr);
+                                addr_book.record_failure(peer_addr);
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(err) => Ok(Err(err)),
+                    }
+                } else if await_existing_getheaders {
+                    await_existing_getheaders = false;
+                    tokio::time::timeout(
+                        Duration::from_secs(headers_timeout),
+                        read_headers_response(
+                            &mut peer,
+                            Some((addr_book.as_ref(), params.default_port)),
+                        ),
+                    )
+                    .await
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_secs(headers_timeout),
+                        request_headers(
+                            &mut peer,
+                            &locator,
+                            Some((addr_book.as_ref(), params.default_port)),
+                        ),
+                    )
+                    .await
+                };
             match headers_result {
                 Ok(Ok(headers)) => {
                     header_metrics.record_request(1, request_start.elapsed());
@@ -6689,7 +6723,12 @@ fn rank_header_peer_key(
     let near_tip = max_height <= 0 || remote_height >= max_height.saturating_sub(16);
     let supports_cmpheaders = remote_version >= fluxd_consensus::constants::PROTOCOL_VERSION;
     let rtt = if rtt_ms == 0 { u32::MAX } else { rtt_ms };
-    (near_tip, supports_cmpheaders, remote_height, std::cmp::Reverse(rtt))
+    (
+        near_tip,
+        supports_cmpheaders,
+        remote_height,
+        std::cmp::Reverse(rtt),
+    )
 }
 
 fn pick_best_height_peer(peers: Vec<Peer>) -> Option<Peer> {
@@ -7470,13 +7509,9 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             getdata_batch,
             inflight_per_peer,
         );
-        let in_flight_len = in_flight_connect
-            .as_ref()
-            .map_or(0, |job| job.hashes.len());
-        let mut missing = collect_missing_blocks(
-            chainstate.as_ref(),
-            max_fetch.saturating_add(in_flight_len),
-        )?;
+        let in_flight_len = in_flight_connect.as_ref().map_or(0, |job| job.hashes.len());
+        let mut missing =
+            collect_missing_blocks(chainstate.as_ref(), max_fetch.saturating_add(in_flight_len))?;
         // Exclude hashes already verifying/connecting in the overlapping background batch,
         // and avoid re-downloading competing-fork blocks already pre-validated and buffered.
         missing.retain(|hash| {
@@ -9031,7 +9066,12 @@ impl BlockDownloadCoordinator {
     }
 
     /// Records a downloaded block. Returns `(accepted_new, batch_complete)`.
-    fn record_block(&mut self, owner: SocketAddr, hash: Hash256, block: ReceivedBlock) -> (bool, bool) {
+    fn record_block(
+        &mut self,
+        owner: SocketAddr,
+        hash: Hash256,
+        block: ReceivedBlock,
+    ) -> (bool, bool) {
         let now = Instant::now();
         let accepted = self.needed.remove(&hash);
         if accepted {
@@ -9090,8 +9130,12 @@ async fn download_blocks_multi(
         rounds = rounds.saturating_add(1);
 
         let total_peers = peers.len().saturating_add(1);
-        let chunk_size =
-            adaptive_chunk_size(remaining.len(), total_peers, inflight_per_peer, getdata_batch);
+        let chunk_size = adaptive_chunk_size(
+            remaining.len(),
+            total_peers,
+            inflight_per_peer,
+            getdata_batch,
+        );
         let coordinator = Arc::new(Mutex::new(BlockDownloadCoordinator::new(
             &remaining,
             chunk_size,
@@ -9420,7 +9464,10 @@ async fn fetch_blocks_on_peer_coordinated(
                 let hash = header.hash();
                 let prev_block = header.prev_block;
                 let mut matched_local = false;
-                if let Some(pos) = local_inflight.iter_mut().position(|set| set.contains(&hash)) {
+                if let Some(pos) = local_inflight
+                    .iter_mut()
+                    .position(|set| set.contains(&hash))
+                {
                     matched_local = true;
                     local_inflight[pos].remove(&hash);
                     if local_inflight[pos].is_empty() {
@@ -9741,7 +9788,11 @@ impl<S: KeyValueStore + IbdBatchControl> Drop for IbdBatchGuard<'_, S> {
             self.active = false;
             let flushed_ok = if let Ok(_guard) = self.write_lock.lock() {
                 let sync_ok = self.chainstate.sync().is_ok();
-                let disable_ok = self.chainstate.store().disable_and_flush_ibd_buffer().is_ok();
+                let disable_ok = self
+                    .chainstate
+                    .store()
+                    .disable_and_flush_ibd_buffer()
+                    .is_ok();
                 sync_ok && disable_ok
             } else {
                 false
@@ -9855,8 +9906,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     drop(event_tx);
 
     let batch_len = received_heights.len();
-    let use_ibd_batching =
-        verify_settings.ibd_batch_bytes > 0 && batch_len >= IBD_BATCH_MIN_BLOCKS;
+    let use_ibd_batching = verify_settings.ibd_batch_bytes > 0 && batch_len >= IBD_BATCH_MIN_BLOCKS;
     let mut ibd_guard = IbdBatchGuard::enter(
         chainstate,
         write_lock,
@@ -9955,7 +10005,10 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     if !non_poisoning {
                         if let Ok(_guard) = write_lock.lock() {
                             let mut fail_batch = WriteBatch::new();
-                            if chainstate.mark_header_failed(&mut fail_batch, &hash).is_ok() {
+                            if chainstate
+                                .mark_header_failed(&mut fail_batch, &hash)
+                                .is_ok()
+                            {
                                 let _ = chainstate.commit_batch(fail_batch);
                             }
                         }
@@ -10357,7 +10410,8 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             None => (stripped, None),
         };
         let key_lower = raw_key.to_ascii_lowercase();
-        let bool_val = opt_val.map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let bool_val =
+            opt_val.map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
 
         // Map C++ `fluxd` flag names / aliases to canonical `fluxd-rust` flags.
         match key_lower.as_str() {
@@ -10719,9 +10773,9 @@ where
                     "missing snapshot subcommand (expected: export <file> | import <file> | inspect <file>)"
                         .to_string()
                 })?;
-                let path_arg = args.next().ok_or_else(|| {
-                    format!("missing file path for `snapshot {sub} <file>`")
-                })?;
+                let path_arg = args
+                    .next()
+                    .ok_or_else(|| format!("missing file path for `snapshot {sub} <file>`"))?;
                 match sub.as_str() {
                     "export" => {
                         snapshot_action = Some(SnapshotAction::Export(PathBuf::from(path_arg)));
@@ -11096,7 +11150,10 @@ where
                     .next()
                     .ok_or_else(|| format!("missing value for --ssp-relay-server\n{}", usage()))?;
                 let parsed = value.parse::<SocketAddr>().map_err(|_| {
-                    format!("invalid --ssp-relay-server address '{value}' (expected host:port)\n{}", usage())
+                    format!(
+                        "invalid --ssp-relay-server address '{value}' (expected host:port)\n{}",
+                        usage()
+                    )
                 })?;
                 ssp_relay_server = Some(parsed);
                 ssp_relay_server_set = true;
@@ -11276,9 +11333,9 @@ where
                 tui_explicit = true;
             }
             "--tui-attach" | "--attach" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("missing value for --tui-attach\n{}", cli::short_usage()))?;
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --tui-attach\n{}", cli::short_usage())
+                })?;
                 tui_attach = Some(value);
             }
             "--db-cache-mb" => {
@@ -11474,9 +11531,7 @@ where
     }
 
     if background {
-        let resolved_dir = data_dir
-            .clone()
-            .unwrap_or_else(resolve_default_data_dir);
+        let resolved_dir = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
         let forward_args: Vec<String> = raw_vec
             .into_iter()
             .filter(|a| a != "-d" && a != "--daemon" && a != "--background")
@@ -12364,9 +12419,7 @@ where
     }))
 }
 
-pub(crate) fn load_flux_conf(
-    path: &Path,
-) -> Result<Option<HashMap<String, Vec<String>>>, String> {
+pub(crate) fn load_flux_conf(path: &Path) -> Result<Option<HashMap<String, Vec<String>>>, String> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -13257,11 +13310,13 @@ mod tests {
                 false,
             )
             .expect("insert fork headers");
-        chainstate.commit_batch(hbatch).expect("commit fork headers");
+        chainstate
+            .commit_batch(hbatch)
+            .expect("commit fork headers");
 
         // Must NOT disconnect tip_before because fork block bodies are absent.
-        let did_reorg = reorg_to_best_header(&chainstate, &write_lock, &params.consensus)
-            .expect("reorg check");
+        let did_reorg =
+            reorg_to_best_header(&chainstate, &write_lock, &params.consensus).expect("reorg check");
         assert!(!did_reorg);
         let tip_after = chainstate.best_block().expect("best").expect("tip");
         assert_eq!(tip_after.hash, tip_before.hash);
@@ -13288,8 +13343,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir()
-            .join(format!("fluxd-reindex-guard-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-reindex-guard-{}-{nanos}",
+            std::process::id()
+        ));
         let blocks = dir.join("blocks");
         let db = dir.join("db");
         std::fs::create_dir_all(&blocks).expect("blocks");
@@ -13351,7 +13408,10 @@ mod tests {
             })
             .collect();
         let inserted = book.insert_many(flood);
-        assert_eq!(inserted, 64, "per-/16 cap must block single-subnet table flood");
+        assert_eq!(
+            inserted, 64,
+            "per-/16 cap must block single-subnet table flood"
+        );
 
         // Add 5 honest peers on distinct /16 subnets.
         let honest: Vec<SocketAddr> = vec![
@@ -13571,9 +13631,7 @@ mod tests {
 
     #[test]
     fn simple_cli_subcommands_route_cleanly() {
-        let parse = |items: &[&str]| {
-            parse_args_from(items.iter().map(|s| s.to_string()), false)
-        };
+        let parse = |items: &[&str]| parse_args_from(items.iter().map(|s| s.to_string()), false);
 
         assert!(matches!(parse(&["--help"]), Ok(CliAction::PrintHelp)));
         assert!(matches!(parse(&["help"]), Ok(CliAction::PrintHelp)));
@@ -13638,7 +13696,10 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["doctor", "--testnet"]),
-            Ok(CliAction::Simple(cli::SimpleCommand::Doctor { network: Network::Testnet, .. }))
+            Ok(CliAction::Simple(cli::SimpleCommand::Doctor {
+                network: Network::Testnet,
+                ..
+            }))
         ));
         assert!(matches!(
             parse(&["completions", "zsh"]),
@@ -13740,15 +13801,13 @@ mod tests {
 
     #[test]
     fn build_locator_uses_exponential_skip_steps_to_genesis() {
-        let dir = std::env::temp_dir().join(format!(
-            "fluxd-locator-skip-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-locator-skip-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = Arc::new(MemoryStore::new());
         let blocks = FlatFileStore::new(dir.join("blocks"), 1024 * 1024).expect("blocks");
-        let undo = FlatFileStore::new_with_prefix(dir.join("blocks"), "undo", 1024 * 1024)
-            .expect("undo");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.join("blocks"), "undo", 1024 * 1024).expect("undo");
         let chainstate = ChainState::new(store, blocks, undo);
         let mut params = chain_params(Network::Regtest);
 
@@ -13804,8 +13863,14 @@ mod tests {
         assert_eq!(adaptive_chunk_size(1024, 1, 2, 128), 128);
 
         // Slow peer detection evicts a 20 KiB/s laggard when median is 4 MiB/s.
-        assert!(is_chronically_slow_peer(20.0 * 1024.0, 4.0 * 1024.0 * 1024.0));
-        assert!(!is_chronically_slow_peer(2.0 * 1024.0 * 1024.0, 4.0 * 1024.0 * 1024.0));
+        assert!(is_chronically_slow_peer(
+            20.0 * 1024.0,
+            4.0 * 1024.0 * 1024.0
+        ));
+        assert!(!is_chronically_slow_peer(
+            2.0 * 1024.0 * 1024.0,
+            4.0 * 1024.0 * 1024.0
+        ));
         assert!(!is_chronically_slow_peer(50.0 * 1024.0, 80.0 * 1024.0));
 
         // Speculative hedging lets fast peer steal unreceived blocks from slow peer.
@@ -14030,7 +14095,8 @@ mod tests {
         };
 
         let mut pool = mempool::Mempool::new(1024 * 1024);
-        pool.insert(mk_entry(tx_known.clone())).expect("insert known");
+        pool.insert(mk_entry(tx_known.clone()))
+            .expect("insert known");
         let pool_mutex = Mutex::new(pool);
 
         // Partial reconstruction finds tx_known in mempool and asks only for index 2.

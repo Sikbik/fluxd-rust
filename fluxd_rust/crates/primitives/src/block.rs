@@ -372,13 +372,19 @@ mod tests {
             nodes_collateral: OutPoint::null(),
             block_sig: Vec::new(),
         };
-        assert_eq!(pow_small.hash(), sha256d(&pow_small.consensus_encode_for_hash()));
+        assert_eq!(
+            pow_small.hash(),
+            sha256d(&pow_small.consensus_encode_for_hash())
+        );
 
         let pow_large = BlockHeader {
             solution: vec![0xcd; 1_344],
             ..pow_small.clone()
         };
-        assert_eq!(pow_large.hash(), sha256d(&pow_large.consensus_encode_for_hash()));
+        assert_eq!(
+            pow_large.hash(),
+            sha256d(&pow_large.consensus_encode_for_hash())
+        );
 
         let pon = BlockHeader {
             version: PON_VERSION,

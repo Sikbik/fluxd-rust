@@ -204,7 +204,8 @@ pub fn sign_pq_vault_input(
     let mut sig_bytes = sig.serialize_der().to_vec();
     sig_bytes.push(SIGHASH_ALL as u8);
 
-    let mut script_sig = Vec::with_capacity(sig_bytes.len() + PQ_VAULT_PREIMAGE_LEN + redeem_script.len() + 6);
+    let mut script_sig =
+        Vec::with_capacity(sig_bytes.len() + PQ_VAULT_PREIMAGE_LEN + redeem_script.len() + 6);
     push_minimal_data(&mut script_sig, &sig_bytes)?;
     push_minimal_data(&mut script_sig, preimage)?;
     push_minimal_data(&mut script_sig, redeem_script)?;
@@ -365,9 +366,17 @@ pub fn generate_pq_multisig_vault_with_preimages(
         .ok_or_else(|| "failed to encode 2-of-2 PQ multisig P2SH address".to_string())?;
 
     let (pubkeys_sorted, commits_sorted, preimages_sorted) = if pk_a < pk_b {
-        ([*pk_a, *pk_b], [commit_a, commit_b], [preimage_a, preimage_b])
+        (
+            [*pk_a, *pk_b],
+            [commit_a, commit_b],
+            [preimage_a, preimage_b],
+        )
     } else {
-        ([*pk_b, *pk_a], [commit_b, commit_a], [preimage_b, preimage_a])
+        (
+            [*pk_b, *pk_a],
+            [commit_b, commit_a],
+            [preimage_b, preimage_a],
+        )
     };
 
     Ok(PqMultisigVaultSpec {
@@ -440,7 +449,9 @@ pub fn assemble_pq_multisig_input(
         .ok_or_else(|| "redeem script is not a canonical 2-of-2 PQ multisig vault".to_string())?;
 
     // Order signatures to match [sorted_pk1, sorted_pk2].
-    let (ordered_sig1, ordered_sig2) = if *sig_a.0 == parsed.pubkeys[0] && *sig_b.0 == parsed.pubkeys[1] {
+    let (ordered_sig1, ordered_sig2) = if *sig_a.0 == parsed.pubkeys[0]
+        && *sig_b.0 == parsed.pubkeys[1]
+    {
         (sig_a.1, sig_b.1)
     } else if *sig_b.0 == parsed.pubkeys[0] && *sig_a.0 == parsed.pubkeys[1] {
         (sig_b.1, sig_a.1)
@@ -456,13 +467,19 @@ pub fn assemble_pq_multisig_input(
     } else if hb == parsed.commits[0] && ha == parsed.commits[1] {
         (preimage_b, preimage_a)
     } else {
-        return Err("preimages do not match both SHA-256 commitments in this 2-of-2 PQ vault".to_string());
+        return Err(
+            "preimages do not match both SHA-256 commitments in this 2-of-2 PQ vault".to_string(),
+        );
     };
 
     // Stack execution order (bottom -> top):
     //   OP_0 <sig1> <sig2> <preimage_2> <preimage_1> <redeem_script>
     let mut script_sig = Vec::with_capacity(
-        1 + ordered_sig1.len() + ordered_sig2.len() + 2 * PQ_VAULT_PREIMAGE_LEN + redeem_script.len() + 12,
+        1 + ordered_sig1.len()
+            + ordered_sig2.len()
+            + 2 * PQ_VAULT_PREIMAGE_LEN
+            + redeem_script.len()
+            + 12,
     );
     script_sig.push(OP_0);
     push_minimal_data(&mut script_sig, ordered_sig1)?;
@@ -550,7 +567,8 @@ mod tests {
         );
 
         let params = fluxd_consensus::params::chain_params(Network::Mainnet);
-        let test_height = params.consensus.upgrades[UpgradeIndex::Acadia.as_usize()].activation_height + 10;
+        let test_height =
+            params.consensus.upgrades[UpgradeIndex::Acadia.as_usize()].activation_height + 10;
         let branch_id = current_epoch_branch_id(test_height, &params.consensus.upgrades);
         let mut tx = sample_sapling_spend_tx(vault.script_pubkey.clone(), 99_990_000);
         sign_pq_vault_input(
@@ -619,10 +637,12 @@ mod tests {
         let pre_b = [0xb2; 32];
 
         // Deterministic regardless of argument order (pk_a, pk_b) vs (pk_b, pk_a).
-        let v1 = generate_pq_multisig_vault_with_preimages(&pk_a, pre_a, &pk_b, pre_b, Network::Mainnet)
-            .expect("v1");
-        let v2 = generate_pq_multisig_vault_with_preimages(&pk_b, pre_b, &pk_a, pre_a, Network::Mainnet)
-            .expect("v2");
+        let v1 =
+            generate_pq_multisig_vault_with_preimages(&pk_a, pre_a, &pk_b, pre_b, Network::Mainnet)
+                .expect("v1");
+        let v2 =
+            generate_pq_multisig_vault_with_preimages(&pk_b, pre_b, &pk_a, pre_a, Network::Mainnet)
+                .expect("v2");
         assert_eq!(v1.address, v2.address);
         assert_eq!(v1.redeem_script, v2.redeem_script);
         assert!(v1.address.starts_with("t3"));

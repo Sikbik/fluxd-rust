@@ -115,7 +115,8 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
     let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
     let mut logged_ibd_defer = false;
     loop {
-        if join_set.is_empty() && chainstate_in_ibd_for_tx_relay(chainstate.as_ref(), params.as_ref())
+        if join_set.is_empty()
+            && chainstate_in_ibd_for_tx_relay(chainstate.as_ref(), params.as_ref())
         {
             if !logged_ibd_defer {
                 log_info!(

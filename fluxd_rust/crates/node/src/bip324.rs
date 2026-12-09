@@ -133,7 +133,10 @@ impl FsPacketCipher {
         self.packet_counter = self.packet_counter.saturating_add(1);
         if self.packet_counter >= REKEY_INTERVAL {
             let rekey_nonce = [
-                0xff, 0xff, 0xff, 0xff,
+                0xff,
+                0xff,
+                0xff,
+                0xff,
                 (self.rekey_counter & 0xff) as u8,
                 ((self.rekey_counter >> 8) & 0xff) as u8,
                 ((self.rekey_counter >> 16) & 0xff) as u8,
@@ -400,7 +403,10 @@ mod tests {
             .send
             .encrypt_packet(b"pong-encrypted", b"", false)
             .expect("reply encrypt");
-        let dec_reply = init.recv.decrypt_packet(&reply, b"").expect("reply decrypt");
+        let dec_reply = init
+            .recv
+            .decrypt_packet(&reply, b"")
+            .expect("reply decrypt");
         assert!(!dec_reply.is_decoy);
         assert_eq!(dec_reply.payload, b"pong-encrypted");
 

@@ -50,8 +50,12 @@ fn fjall_smoke_roundtrip() {
         store.get(Column::Meta, b"batch").expect("get"),
         Some(b"ok".to_vec())
     );
-    assert!(store.has_prefix(Column::Meta, b"prefix:").expect("has_prefix"));
-    assert!(!store.has_prefix(Column::Meta, b"missing:").expect("has_prefix"));
+    assert!(store
+        .has_prefix(Column::Meta, b"prefix:")
+        .expect("has_prefix"));
+    assert!(!store
+        .has_prefix(Column::Meta, b"missing:")
+        .expect("has_prefix"));
 
     // Cross-keyspace MVCC ReadSnapshot must stay isolated from subsequent writes.
     let snap = store.snapshot();
@@ -64,10 +68,7 @@ fn fjall_smoke_roundtrip() {
         snap.get(Column::Meta, b"batch").expect("snap meta"),
         Some(b"ok".to_vec())
     );
-    assert_eq!(
-        snap.get(Column::Utxo, b"utxo1").expect("snap utxo"),
-        None
-    );
+    assert_eq!(snap.get(Column::Utxo, b"utxo1").expect("snap utxo"), None);
     assert_eq!(
         store.get(Column::Utxo, b"utxo1").expect("live utxo"),
         Some(b"after_snap".to_vec())
@@ -98,7 +99,10 @@ fn fjall_per_keyspace_memtable_tuning_reduces_cold_budget() {
         memtable_bytes: Some(64 * 1024 * 1024),
         ..Default::default()
     };
-    assert_eq!(opts.memtable_size_for_column(Column::Utxo), 64 * 1024 * 1024);
+    assert_eq!(
+        opts.memtable_size_for_column(Column::Utxo),
+        64 * 1024 * 1024
+    );
     assert_eq!(
         opts.memtable_size_for_column(Column::HeaderIndex),
         8 * 1024 * 1024
@@ -126,7 +130,9 @@ fn fjall_reset_columns_clears_only_requested_keyspaces() {
         store
             .put(Column::TxIndex, b"tx1", b"loc1")
             .expect("put txindex");
-        store.put(Column::Utxo, b"utxo1", b"val1").expect("put utxo");
+        store
+            .put(Column::Utxo, b"utxo1", b"val1")
+            .expect("put utxo");
         store.sync().expect("sync");
     }
 
@@ -240,7 +246,9 @@ fn fjall_survives_sigkill_without_torn_batches() {
 
     let reopened2 = FjallStore::open(&dir).expect("reopen2");
     assert_eq!(
-        reopened2.get(Column::Meta, b"post_crash").expect("post_crash"),
+        reopened2
+            .get(Column::Meta, b"post_crash")
+            .expect("post_crash"),
         Some(b"healthy".to_vec())
     );
     drop(reopened2);

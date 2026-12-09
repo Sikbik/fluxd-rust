@@ -172,8 +172,7 @@ pub fn select_mempool_txs_cpfp(
     // Step 1: Collect candidate transactions that are final and unexpired for `next_height`.
     let mut raw_nodes: HashMap<Hash256, CandidateNode> = HashMap::new();
     for entry in mempool.entries() {
-        if !tx_is_final(&entry.tx, next_height, block_time)
-            || tx_is_expired(&entry.tx, next_height)
+        if !tx_is_final(&entry.tx, next_height, block_time) || tx_is_expired(&entry.tx, next_height)
         {
             continue;
         }
@@ -454,11 +453,9 @@ pub fn build_pon_block<S: KeyValueStore>(
         .checked_sub(payout_sum)
         .ok_or_else(|| "fluxnode payout remainder underflow".to_string())?;
 
-    let dev_script = address_to_script_pubkey(
-        chain_params.funding.dev_fund_address,
-        chain_params.network,
-    )
-    .map_err(|_| "invalid dev fund address in chain params".to_string())?;
+    let dev_script =
+        address_to_script_pubkey(chain_params.funding.dev_fund_address, chain_params.network)
+            .map_err(|_| "invalid dev fund address in chain params".to_string())?;
 
     let exchange_fund = exchange_fund_amount(next_height, &chain_params.funding);
     let foundation_fund = foundation_fund_amount(next_height, &chain_params.funding);
@@ -827,8 +824,7 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
             continue;
         }
 
-        let current_slot =
-            get_slot_number(now, params.consensus.genesis_time, &params.consensus);
+        let current_slot = get_slot_number(now, params.consensus.genesis_time, &params.consensus);
         if last_attempted_slot == Some(current_slot) {
             if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
                 break;
@@ -955,8 +951,8 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
             continue;
         }
 
-        let block_time = u32::try_from(now_after_wait.max(prev_entry.time as i64 + 1))
-            .unwrap_or(u32::MAX);
+        let block_time =
+            u32::try_from(now_after_wait.max(prev_entry.time as i64 + 1)).unwrap_or(u32::MAX);
         // Re-check slot if clamped block_time crossed a slot boundary.
         if get_slot_number(
             block_time as i64,
@@ -1087,7 +1083,9 @@ fn tx_legacy_sigops(tx: &Transaction) -> u32 {
     let input_ops: u32 = tx
         .vin
         .iter()
-        .map(|input| u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX))
+        .map(|input| {
+            u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX)
+        })
         .sum();
     let output_ops: u32 = tx
         .vout
@@ -1357,10 +1355,8 @@ mod tests {
         params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
 
         let store = Arc::new(MemoryStore::new());
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "fluxd-pon-minter-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("fluxd-pon-minter-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let blocks_store =
             FlatFileStore::new(tmp_dir.join("blocks"), 16 * 1024 * 1024).expect("blocks store");

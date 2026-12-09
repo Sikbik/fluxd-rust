@@ -511,10 +511,10 @@ pub fn verify_btc_message(
     if !(27..=34).contains(&header) {
         return Err("invalid recoverable signature header".to_string());
     }
-    let rec_id = RecoveryId::from_i32(((header - 27) & 3) as i32)
-        .map_err(|_| "invalid recovery id")?;
-    let rec_sig =
-        RecoverableSignature::from_compact(&raw[1..65], rec_id).map_err(|_| "invalid compact sig")?;
+    let rec_id =
+        RecoveryId::from_i32(((header - 27) & 3) as i32).map_err(|_| "invalid recovery id")?;
+    let rec_sig = RecoverableSignature::from_compact(&raw[1..65], rec_id)
+        .map_err(|_| "invalid compact sig")?;
     let secp = Secp256k1::new();
     let digest = btc_message_hash(message);
     let msg = Message::from_digest(digest);
@@ -770,8 +770,8 @@ impl SspVaultState {
         }
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let state: Self = serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        let state: Self =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         Ok(Some(state))
     }
 
@@ -788,8 +788,7 @@ impl SspVaultState {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
-        fs::rename(&tmp, &path)
-            .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
         Ok(())
     }
 
@@ -839,7 +838,10 @@ impl SspVaultState {
     }
 
     /// Derives all currently allocated Flux 2-of-2 receive addresses (`0..next_receive_index`).
-    pub fn derive_flux_receive_addresses(&self, network: Network) -> Result<Vec<SspFluxAddress>, String> {
+    pub fn derive_flux_receive_addresses(
+        &self,
+        network: Network,
+    ) -> Result<Vec<SspFluxAddress>, String> {
         let Some(k_str) = self.key_flux_xpub.as_deref() else {
             return Ok(Vec::new());
         };
@@ -948,7 +950,10 @@ mod tests {
             .unwrap()
             .derive_child(1)
             .unwrap();
-        assert_eq!(pub_from_xpub.to_base58(), m_0h_1.to_xpub().unwrap().to_base58());
+        assert_eq!(
+            pub_from_xpub.to_base58(),
+            m_0h_1.to_xpub().unwrap().to_base58()
+        );
     }
 
     #[test]
@@ -974,7 +979,10 @@ mod tests {
             &ExtendedPubKey::from_base58(&wallet_state.wallet_btc_xpub).unwrap(),
         )
         .unwrap();
-        assert_eq!(wk_w, wk_p, "wkIdentity must be symmetric between wallet and phone");
+        assert_eq!(
+            wk_w, wk_p,
+            "wkIdentity must be symmetric between wallet and phone"
+        );
 
         let addr_w = wallet_state
             .pair_flux_key_xpub(&phone_state.wallet_flux_xpub, Network::Mainnet)
@@ -995,7 +1003,8 @@ mod tests {
 
         // Verify RA-4 Bitcoin signed-message auth roundtrip.
         let (id_sk, id_pk) = wallet_state.identity_signing_key().unwrap();
-        let msg = r#"{"timestamp":1700000000000,"action":"read","identity":"bc1qtest","nonce":"ab"}"#;
+        let msg =
+            r#"{"timestamp":1700000000000,"action":"read","identity":"bc1qtest","nonce":"ab"}"#;
         let sig = sign_btc_message(msg, &id_sk);
         verify_btc_message(msg, &sig, &id_pk).expect("valid RA-4 auth signature");
         assert!(verify_btc_message("tampered", &sig, &id_pk).is_err());

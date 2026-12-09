@@ -356,7 +356,11 @@ impl StatsSnapshot {
         json.push_str(",\"process_rss_bytes\":");
         push_json_u64_opt(&mut json, self.process_rss_bytes);
         json.push_str(",\"ibd_overlay_active\":");
-        json.push_str(if self.ibd_overlay_active { "true" } else { "false" });
+        json.push_str(if self.ibd_overlay_active {
+            "true"
+        } else {
+            "false"
+        });
         json.push_str(",\"ibd_overlay_dirty_bytes\":");
         json.push_str(&self.ibd_overlay_dirty_bytes.to_string());
         json.push_str(",\"ibd_overlay_flushes\":");
@@ -574,7 +578,10 @@ impl StatsSnapshot {
             "fluxd_ibd_overlay_active",
             if self.ibd_overlay_active { 1 } else { 0 }
         );
-        gauge!("fluxd_ibd_overlay_dirty_bytes", self.ibd_overlay_dirty_bytes);
+        gauge!(
+            "fluxd_ibd_overlay_dirty_bytes",
+            self.ibd_overlay_dirty_bytes
+        );
         gauge!("fluxd_ibd_overlay_flushes_total", self.ibd_overlay_flushes);
         gauge!(
             "fluxd_ibd_overlay_coalesced_ops_total",
