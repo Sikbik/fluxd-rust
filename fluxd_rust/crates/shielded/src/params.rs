@@ -1,8 +1,10 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use bellman::groth16::{prepare_verifying_key, PreparedVerifyingKey, VerifyingKey};
+use bls12_381::Bls12;
 use fluxd_consensus::params::Network;
 use sha2::{Digest, Sha256};
 
@@ -24,6 +26,14 @@ const SAPLING_OUTPUT_SHA256: &str =
     "2f0ebbcbb9bb0bcffe95a397e7eba89c29eb4dde6191c339db88570e3f3fb0e4";
 const SPROUT_GROTH16_SHA256: &str =
     "b685d700c60328498fbde589c8c7c484c722b788b265b72af448a5bf0ee55b50";
+
+const SAPLING_SPEND_BYTES: u64 = 47_958_396;
+const SAPLING_OUTPUT_BYTES: u64 = 3_592_860;
+const SPROUT_GROTH16_BYTES: u64 = 725_523_612;
+
+const SAPLING_SPEND_IC_LEN: usize = 8;
+const SAPLING_OUTPUT_IC_LEN: usize = 6;
+const SPROUT_GROTH16_IC_LEN: usize = 10;
 
 pub struct ParamPaths {
     pub spend: PathBuf,
@@ -53,21 +63,75 @@ pub fn default_params_dir() -> PathBuf {
 
 pub fn load_params(params_dir: &Path, network: Network) -> Result<ShieldedParams, ShieldedError> {
     let paths = resolve_param_paths(params_dir, network)?;
-    let params = std::panic::catch_unwind(|| {
-        zcash_proofs::load_parameters(&paths.spend, &paths.output, Some(&paths.sprout))
-    })
-    .map_err(|_| {
-        ShieldedError::InvalidParams("failed to parse shielded parameter files".to_string())
-    })?;
-    let sprout_vk = params
-        .sprout_vk
-        .ok_or_else(|| ShieldedError::InvalidParams("missing Sprout verifying key".to_string()))?;
+    let spend_vk = load_verifying_key(
+        &paths.spend,
+        SAPLING_SPEND_BYTES,
+        SAPLING_SPEND_SHA256,
+        SAPLING_SPEND_IC_LEN,
+        "sapling spend",
+    )?;
+    let output_vk = load_verifying_key(
+        &paths.output,
+        SAPLING_OUTPUT_BYTES,
+        SAPLING_OUTPUT_SHA256,
+        SAPLING_OUTPUT_IC_LEN,
+        "sapling output",
+    )?;
+    let sprout_vk = load_verifying_key(
+        &paths.sprout,
+        SPROUT_GROTH16_BYTES,
+        SPROUT_GROTH16_SHA256,
+        SPROUT_GROTH16_IC_LEN,
+        "sprout groth16",
+    )?;
 
     Ok(ShieldedParams {
-        spend_vk: params.spend_vk,
-        output_vk: params.output_vk,
+        spend_vk,
+        output_vk,
         sprout_vk,
     })
+}
+
+fn load_verifying_key(
+    path: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    expected_ic_len: usize,
+    label: &str,
+) -> Result<PreparedVerifyingKey<Bls12>, ShieldedError> {
+    let actual_size = fs::metadata(path)?.len();
+    if actual_size != expected_bytes {
+        return Err(ShieldedError::InvalidParams(format!(
+            "{label} parameter file size mismatch for {} (expected {expected_bytes} bytes, got {actual_size})",
+            path.display()
+        )));
+    }
+    verify_sha256_cached(path, expected_sha256)?;
+
+    // Every Bellman Groth16 parameter file stores its ~1.5 KB VerifyingKey at byte 0.
+    // Reading only the verifying key avoids deserializing ~52 MB of uncompressed
+    // proving-key curve points (~600 MB+ transient heap spike) and avoids hashing
+    // 725 MB of sprout-groth16.params on every startup once verified.
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(8 * 1024, file);
+    read_verifying_key_from_reader(reader, expected_ic_len, label)
+}
+
+fn read_verifying_key_from_reader<R: Read>(
+    mut reader: R,
+    expected_ic_len: usize,
+    label: &str,
+) -> Result<PreparedVerifyingKey<Bls12>, ShieldedError> {
+    let vk = VerifyingKey::<Bls12>::read(&mut reader).map_err(|err| {
+        ShieldedError::InvalidParams(format!("failed to read {label} verifying key: {err}"))
+    })?;
+    if vk.ic.len() != expected_ic_len {
+        return Err(ShieldedError::InvalidParams(format!(
+            "unexpected {label} verifying key input count (expected {expected_ic_len}, got {})",
+            vk.ic.len()
+        )));
+    }
+    Ok(prepare_verifying_key(&vk))
 }
 
 pub fn fetch_params(params_dir: &Path, network: Network) -> Result<(), ShieldedError> {
@@ -269,5 +333,43 @@ fn hex_digit(value: u8) -> char {
     match value {
         0..=9 => (b'0' + value) as char,
         _ => (b'a' + (value - 10)) as char,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bls12_381::{G1Affine, G2Affine};
+
+    #[test]
+    fn read_verifying_key_reads_prefix_without_loading_proving_key_tail() {
+        let vk = VerifyingKey::<Bls12> {
+            alpha_g1: G1Affine::generator(),
+            beta_g1: G1Affine::generator(),
+            beta_g2: G2Affine::generator(),
+            gamma_g2: G2Affine::generator(),
+            delta_g1: G1Affine::generator(),
+            delta_g2: G2Affine::generator(),
+            ic: vec![G1Affine::generator(); SAPLING_SPEND_IC_LEN],
+        };
+        let mut bytes = Vec::new();
+        vk.write(&mut bytes).expect("serialize verifying key");
+        let vk_len = bytes.len();
+        // Append trailing garbage mimicking a multi-megabyte proving key tail.
+        bytes.extend_from_slice(&[0xffu8; 4096]);
+
+        let mut cursor = io::Cursor::new(&bytes);
+        let _prepared =
+            read_verifying_key_from_reader(&mut cursor, SAPLING_SPEND_IC_LEN, "test spend")
+                .expect("read verifying key");
+        assert_eq!(cursor.position() as usize, vk_len);
+
+        // Wrong expected IC count must fail cleanly.
+        let err = read_verifying_key_from_reader(
+            io::Cursor::new(&bytes),
+            SAPLING_OUTPUT_IC_LEN,
+            "test output",
+        );
+        assert!(err.is_err());
     }
 }
