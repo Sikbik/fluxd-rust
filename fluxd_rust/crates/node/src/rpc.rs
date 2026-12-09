@@ -12732,18 +12732,14 @@ fn rpc_getblocktemplate<S: fluxd_storage::KeyValueStore>(
             }
 
             let height = tip.height + 1;
-            return match chainstate.connect_block(
+            return match chainstate.validate_block_proposal(
                 &block,
                 height,
                 chain_params,
                 flags,
-                false,
-                None,
-                None,
                 Some(bytes.as_slice()),
-                None,
             ) {
-                Ok(_) => Ok(Value::Null),
+                Ok(()) => Ok(Value::Null),
                 Err(fluxd_chainstate::state::ChainStateError::Validation(err)) => {
                     Ok(Value::String(err.to_string()))
                 }
@@ -12757,18 +12753,14 @@ fn rpc_getblocktemplate<S: fluxd_storage::KeyValueStore>(
                 return Ok(Value::String("inconclusive-not-best-prevblk".to_string()));
             }
 
-            return match chainstate.connect_block(
+            return match chainstate.validate_block_proposal(
                 &block,
                 0,
                 chain_params,
                 flags,
-                false,
-                None,
-                None,
                 Some(bytes.as_slice()),
-                None,
             ) {
-                Ok(_) => Ok(Value::Null),
+                Ok(()) => Ok(Value::Null),
                 Err(fluxd_chainstate::state::ChainStateError::Validation(err)) => {
                     Ok(Value::String(err.to_string()))
                 }
@@ -13774,7 +13766,8 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
             Ok(txids) => txids,
             Err(err) => {
                 let reason = err.to_string();
-                if block_present {
+                let non_poisoning = ChainStateError::from(err).is_non_poisoning_block_error();
+                if block_present && !non_poisoning {
                     mark_block_failed()?;
                 }
                 return Ok(map_result(Value::String(if reason.is_empty() {
@@ -13809,7 +13802,8 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
             }
             Err(ChainStateError::Validation(err)) => {
                 let reason = err.to_string();
-                if block_present {
+                let non_poisoning = ChainStateError::from(err).is_non_poisoning_block_error();
+                if block_present && !non_poisoning {
                     mark_block_failed()?;
                 }
                 return Ok(map_result(Value::String(if reason.is_empty() {
@@ -20228,11 +20222,16 @@ mod tests {
             fluxnode: None,
         };
 
+        let coinbase_txid = coinbase.txid().expect("coinbase txid");
+        // 1. A mutated body (wrong merkle root) must NOT poison the header hash as STATUS_FAILED
+        // (CVE-2012-2459 / C++ non-poisoning rule), so submitting the real block later still succeeds.
+        let mut bad_coinbase = coinbase.clone();
+        bad_coinbase.vout[0].value = 0; // changes txid -> MerkleMismatch against real header
         let final_sapling_root = chainstate.sapling_root().expect("sapling root");
         let header = BlockHeader {
             version: CURRENT_VERSION,
             prev_block: tip.hash,
-            merkle_root: [0x42u8; 32],
+            merkle_root: coinbase_txid,
             final_sapling_root,
             time,
             bits,
@@ -20242,11 +20241,11 @@ mod tests {
             block_sig: Vec::new(),
         };
         let block_hash = header.hash();
-        let block = Block {
+        let mutated_block = Block {
             header: header.clone(),
-            transactions: vec![coinbase],
+            transactions: vec![bad_coinbase],
         };
-        let block_hex = hex_bytes(&block.consensus_encode().expect("encode block"));
+        let mutated_hex = hex_bytes(&mutated_block.consensus_encode().expect("encode mutated"));
 
         let mut header_batch = WriteBatch::new();
         chainstate
@@ -20266,30 +20265,86 @@ mod tests {
             &write_lock,
             &mempool,
             &fee_estimator,
-            vec![Value::String(block_hex.clone())],
+            vec![Value::String(mutated_hex)],
             &params,
             &flags,
         )
         .expect("rpc");
         assert_eq!(value.as_str(), Some("duplicate"));
+        let entry = chainstate
+            .header_entry(&block_hash)
+            .expect("header entry")
+            .expect("header entry present");
+        assert!(
+            !entry.is_failed(),
+            "MerkleMismatch must not poison valid block hash as STATUS_FAILED"
+        );
+
+        // 2. A hash-committed invalid block (matching merkle_root, negative coinbase output) SHOULD mark STATUS_FAILED.
+        let mut bad_tx = coinbase;
+        bad_tx.vout[0].value = -1;
+        let bad_txid = bad_tx.txid().expect("bad txid");
+        let bad_header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: tip.hash,
+            merkle_root: bad_txid,
+            final_sapling_root,
+            time: time.saturating_add(1),
+            bits,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let bad_hash = bad_header.hash();
+        let bad_block = Block {
+            header: bad_header.clone(),
+            transactions: vec![bad_tx],
+        };
+        let bad_block_hex = hex_bytes(&bad_block.consensus_encode().expect("encode bad block"));
+
+        let mut bad_header_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[bad_header],
+                &params.consensus,
+                &mut bad_header_batch,
+                false,
+            )
+            .expect("insert bad header");
+        chainstate
+            .commit_batch(bad_header_batch)
+            .expect("commit bad header");
+
+        let value2 = rpc_submitblock(
+            &chainstate,
+            &write_lock,
+            &mempool,
+            &fee_estimator,
+            vec![Value::String(bad_block_hex.clone())],
+            &params,
+            &flags,
+        )
+        .expect("rpc");
+        assert_eq!(value2.as_str(), Some("duplicate"));
 
         let dup = rpc_submitblock(
             &chainstate,
             &write_lock,
             &mempool,
             &fee_estimator,
-            vec![Value::String(block_hex)],
+            vec![Value::String(bad_block_hex)],
             &params,
             &flags,
         )
         .expect("rpc");
         assert_eq!(dup.as_str(), Some("duplicate-invalid"));
 
-        let entry = chainstate
-            .header_entry(&block_hash)
+        let bad_entry = chainstate
+            .header_entry(&bad_hash)
             .expect("header entry")
             .expect("header entry present");
-        assert!(entry.is_failed());
+        assert!(bad_entry.is_failed());
     }
 
     #[test]

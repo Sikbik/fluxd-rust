@@ -44,8 +44,8 @@ use crate::filemeta::{
 };
 use crate::flatfiles::{FileLocation, FlatFileError, FlatFileStore};
 use crate::index::{
-    decode_header_entry, has_block as index_has_block, status_with_block, status_with_failed,
-    status_with_header, ChainIndex, ChainTip, HeaderEntry,
+    decode_header_entry, status_with_block, status_with_failed, status_with_header, ChainIndex,
+    ChainTip, HeaderEntry,
 };
 use crate::metrics::{ConnectMetrics, ConnectMetricsDelta};
 use crate::shielded::{
@@ -991,9 +991,6 @@ impl<S: KeyValueStore> ChainState<S> {
                             updated.chainwork = expected_work.to_big_endian();
                             self.index.put_header(batch, &hash, &updated);
                             pending.insert(hash, updated.clone());
-                            if let Ok(mut cache) = self.header_cache.lock() {
-                                cache.insert(hash, updated.clone());
-                            }
                             let should_update_best = match best {
                                 Some((_, best_work)) => expected_work > *best_work,
                                 None => true,
@@ -1199,9 +1196,6 @@ impl<S: KeyValueStore> ChainState<S> {
             );
         }
         pending.insert(hash, entry.clone());
-        if let Ok(mut cache) = self.header_cache.lock() {
-            cache.insert(hash, entry.clone());
-        }
 
         let new_work = primitive_types::U256::from_big_endian(&entry.chainwork);
         let should_update_best = match best {
@@ -2331,6 +2325,7 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(payouts.into_iter().map(|p| p.outpoint).collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn connect_block(
         &self,
         block: &Block,
@@ -2342,6 +2337,59 @@ impl<S: KeyValueStore> ChainState<S> {
         connect_metrics: Option<&ConnectMetrics>,
         block_bytes: Option<&[u8]>,
         block_location: Option<FileLocation>,
+    ) -> Result<WriteBatch, ChainStateError> {
+        self.connect_block_inner(
+            block,
+            height,
+            params,
+            flags,
+            prevalidated,
+            txids,
+            connect_metrics,
+            block_bytes,
+            block_location,
+            false,
+        )
+    }
+
+    /// Fully validates a candidate block proposal (e.g. `getblocktemplate` `proposal` mode)
+    /// without mutating flatfiles, header cache, or persistent storage.
+    pub fn validate_block_proposal(
+        &self,
+        block: &Block,
+        height: i32,
+        params: &ChainParams,
+        flags: &ValidationFlags,
+        block_bytes: Option<&[u8]>,
+    ) -> Result<(), ChainStateError> {
+        self.connect_block_inner(
+            block,
+            height,
+            params,
+            flags,
+            false,
+            None,
+            None,
+            block_bytes,
+            None,
+            true,
+        )
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_block_inner(
+        &self,
+        block: &Block,
+        height: i32,
+        params: &ChainParams,
+        flags: &ValidationFlags,
+        prevalidated: bool,
+        txids: Option<&[Hash256]>,
+        connect_metrics: Option<&ConnectMetrics>,
+        block_bytes: Option<&[u8]>,
+        block_location: Option<FileLocation>,
+        dry_run: bool,
     ) -> Result<WriteBatch, ChainStateError> {
         let consensus = &params.consensus;
         let mut batch = WriteBatch::new();
@@ -3036,6 +3084,56 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         anchor_time += anchor_finalize_start.elapsed();
 
+        // Validate coinbase subsidy, UTXO stats, and shielded value pools BEFORE any flatfile writes
+        // so rejected blocks and dry-run proposals never append orphaned data to disk.
+        let block_value = block_subsidy(height, consensus);
+        let exchange_fund = exchange_fund_amount(height, &params.funding);
+        let foundation_fund = foundation_fund_amount(height, &params.funding);
+        let swap_pool = swap_pool_amount(height as i64, &params.swap_pool);
+        let coinbase_value = tx_value_out(&block.transactions[0])?;
+        let max_reward = block_value
+            .checked_add(total_fees)
+            .and_then(|value| value.checked_add(exchange_fund))
+            .and_then(|value| value.checked_add(foundation_fund))
+            .and_then(|value| value.checked_add(swap_pool))
+            .ok_or(ChainStateError::ValueOutOfRange)?;
+        if height > 2 && coinbase_value > max_reward {
+            return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+                "coinbase pays too much",
+            )));
+        }
+
+        utxo_stats.txouts = utxo_stats
+            .txouts
+            .checked_add(utxos_created)
+            .and_then(|value| value.checked_sub(utxos_spent))
+            .ok_or(ChainStateError::CorruptIndex("utxo stats mismatch"))?;
+        utxo_stats.total_amount = utxo_stats
+            .total_amount
+            .checked_add(value_created)
+            .and_then(|value| value.checked_sub(value_spent))
+            .ok_or(ChainStateError::ValueOutOfRange)?;
+        batch.put(Column::Meta, UTXO_STATS_KEY, utxo_stats.encode());
+
+        value_pools.sprout = value_pools
+            .sprout
+            .checked_add(sprout_pool_delta)
+            .ok_or(ChainStateError::ValueOutOfRange)?;
+        value_pools.sapling = value_pools
+            .sapling
+            .checked_add(sapling_pool_delta)
+            .ok_or(ChainStateError::ValueOutOfRange)?;
+        if value_pools.sprout < 0 || value_pools.sapling < 0 {
+            return Err(ChainStateError::CorruptIndex(
+                "negative shielded value pool",
+            ));
+        }
+        batch.put(Column::Meta, VALUE_POOLS_KEY, value_pools.encode());
+
+        if dry_run {
+            return Ok(batch);
+        }
+
         let (location, block_file_len) = match block_location {
             Some(location) => {
                 if location.len == 0 {
@@ -3148,50 +3246,6 @@ impl<S: KeyValueStore> ChainState<S> {
         header_index_ops = header_index_ops.saturating_add(1);
         self.index.set_height_hash(&mut batch, height, &block_hash);
         index_time += index_start.elapsed();
-
-        let block_value = block_subsidy(height, consensus);
-        let exchange_fund = exchange_fund_amount(height, &params.funding);
-        let foundation_fund = foundation_fund_amount(height, &params.funding);
-        let swap_pool = swap_pool_amount(height as i64, &params.swap_pool);
-        let coinbase_value = tx_value_out(&block.transactions[0])?;
-        let max_reward = block_value
-            .checked_add(total_fees)
-            .and_then(|value| value.checked_add(exchange_fund))
-            .and_then(|value| value.checked_add(foundation_fund))
-            .and_then(|value| value.checked_add(swap_pool))
-            .ok_or(ChainStateError::ValueOutOfRange)?;
-        if height > 2 && coinbase_value > max_reward {
-            return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
-                "coinbase pays too much",
-            )));
-        }
-
-        utxo_stats.txouts = utxo_stats
-            .txouts
-            .checked_add(utxos_created)
-            .and_then(|value| value.checked_sub(utxos_spent))
-            .ok_or(ChainStateError::CorruptIndex("utxo stats mismatch"))?;
-        utxo_stats.total_amount = utxo_stats
-            .total_amount
-            .checked_add(value_created)
-            .and_then(|value| value.checked_sub(value_spent))
-            .ok_or(ChainStateError::ValueOutOfRange)?;
-        batch.put(Column::Meta, UTXO_STATS_KEY, utxo_stats.encode());
-
-        value_pools.sprout = value_pools
-            .sprout
-            .checked_add(sprout_pool_delta)
-            .ok_or(ChainStateError::ValueOutOfRange)?;
-        value_pools.sapling = value_pools
-            .sapling
-            .checked_add(sapling_pool_delta)
-            .ok_or(ChainStateError::ValueOutOfRange)?;
-        if value_pools.sprout < 0 || value_pools.sapling < 0 {
-            return Err(ChainStateError::CorruptIndex(
-                "negative shielded value pool",
-            ));
-        }
-        batch.put(Column::Meta, VALUE_POOLS_KEY, value_pools.encode());
 
         let undo_encode_start = Instant::now();
         let undo_bytes = undo.encode();
@@ -3548,12 +3602,8 @@ impl<S: KeyValueStore> ChainState<S> {
                         }
                     }
                     Column::HeaderIndex => {
-                        const STATUS_OFFSET: usize = 32 + 4 + 4 + 4 + 32;
                         let value_bytes = value.as_slice();
-                        if key.as_slice().len() == 32
-                            && value_bytes.len() > STATUS_OFFSET
-                            && index_has_block(value_bytes[STATUS_OFFSET])
-                        {
+                        if key.as_slice().len() == 32 {
                             let mut hash = [0u8; 32];
                             hash.copy_from_slice(key.as_slice());
                             let entry = decode_header_entry(value_bytes).map_err(|_| {
