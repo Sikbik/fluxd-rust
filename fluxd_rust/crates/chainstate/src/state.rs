@@ -3067,24 +3067,157 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut fluxnode_sig_time = Duration::ZERO;
         // BIP 30: reject blocks containing transactions that would overwrite
         // an older transaction that still has unspent outputs (C++ main.cpp:3870-3875).
-        // Checking each `(txid, vout_index)` via exact point lookup hits the UTXO cache
-        // and LSM bloom filters in O(1) instead of performing a full-SSTable prefix scan
-        // on every transaction during IBD.
-        for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
-            for (out_index, output) in tx.vout.iter().enumerate() {
-                if is_unspendable(&output.script_pubkey) {
-                    continue;
+        // Batch-probe `utxo_cache` under a single lock and parallelize cold store lookups
+        // across CPU cores on larger blocks.
+        {
+            const BIP30_PARALLEL_THRESHOLD: usize = 16;
+            let mut bip30_misses: Vec<OutPointKey> = Vec::new();
+            let mut bip30_hit = false;
+            if let Ok(mut cache) = self.utxo_cache.lock() {
+                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
+                    for (out_index, output) in tx.vout.iter().enumerate() {
+                        if is_unspendable(&output.script_pubkey) {
+                            continue;
+                        }
+                        let outpoint_key = outpoint_key_bytes(&OutPoint {
+                            hash: *txid,
+                            index: out_index as u32,
+                        });
+                        if cache.get(&outpoint_key).is_some() {
+                            bip30_hit = true;
+                            break;
+                        }
+                        bip30_misses.push(outpoint_key);
+                    }
+                    if bip30_hit {
+                        break;
+                    }
                 }
-                let outpoint_key = outpoint_key_bytes(&OutPoint {
-                    hash: *txid,
-                    index: out_index as u32,
-                });
-                if self.utxo_exists_fast(&outpoint_key)? {
-                    return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
-                        "bad-txns-BIP30",
-                    )));
+            } else {
+                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
+                    for (out_index, output) in tx.vout.iter().enumerate() {
+                        if is_unspendable(&output.script_pubkey) {
+                            continue;
+                        }
+                        bip30_misses.push(outpoint_key_bytes(&OutPoint {
+                            hash: *txid,
+                            index: out_index as u32,
+                        }));
+                    }
                 }
             }
+            if bip30_hit {
+                return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "bad-txns-BIP30",
+                )));
+            }
+            if bip30_misses.len() >= BIP30_PARALLEL_THRESHOLD {
+                bip30_misses.par_iter().try_for_each(|key| {
+                    if self.store.get(Column::Utxo, key.as_bytes())?.is_some() {
+                        return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+                            "bad-txns-BIP30",
+                        )));
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for key in &bip30_misses {
+                    if self.store.get(Column::Utxo, key.as_bytes())?.is_some() {
+                        return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+                            "bad-txns-BIP30",
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Batch-prefetch spent transparent UTXOs before the sequential tx-apply loop:
+        // 1. Probe `utxo_cache` under a SINGLE mutex lock (no per-input lock churn).
+        // 2. Never insert soon-to-be-spent UTXOs back into `utxo_cache` (avoids evicting live UTXOs).
+        // 3. Parallelize cold LSM point lookups + UtxoEntry decoding across CPU cores via Rayon.
+        let mut prefetched_utxos: HashMap<OutPointKey, Option<UtxoEntry>, FastKeyBuildHasher> =
+            HashMap::with_capacity_and_hasher(estimated_inputs, FastKeyBuildHasher::default());
+        if estimated_inputs > 0 {
+            const UTXO_PREFETCH_PARALLEL_THRESHOLD: usize = 8;
+            let prefetch_start = Instant::now();
+            let block_txid_set: HashSet<Hash256, FastKeyBuildHasher> = if block.transactions.len() > 2
+            {
+                let mut set = HashSet::with_capacity_and_hasher(
+                    block.transactions.len(),
+                    FastKeyBuildHasher::default(),
+                );
+                for txid in txids {
+                    set.insert(*txid);
+                }
+                set
+            } else {
+                HashSet::with_hasher(FastKeyBuildHasher::default())
+            };
+            let mut db_miss_keys: Vec<OutPointKey> = Vec::new();
+            let mut seen_prefetch: HashSet<OutPointKey, FastKeyBuildHasher> =
+                HashSet::with_capacity_and_hasher(estimated_inputs, FastKeyBuildHasher::default());
+            let mut cache_hits: Vec<(OutPointKey, Box<[u8]>)> = Vec::new();
+            {
+                let mut cache_guard = self.utxo_cache.lock().ok();
+                for tx in block.transactions.iter().skip(1) {
+                    for input in &tx.vin {
+                        if block_txid_set.contains(&input.prevout.hash) {
+                            continue;
+                        }
+                        let key = outpoint_key_bytes(&input.prevout);
+                        if !seen_prefetch.insert(key) {
+                            continue;
+                        }
+                        if let Some(cache) = cache_guard.as_mut() {
+                            if let Some(bytes) = cache.get(&key) {
+                                utxo_cache_stats.hits = utxo_cache_stats.hits.saturating_add(1);
+                                cache_hits.push((key, Box::from(bytes)));
+                                continue;
+                            }
+                        }
+                        utxo_cache_stats.misses = utxo_cache_stats.misses.saturating_add(1);
+                        db_miss_keys.push(key);
+                    }
+                }
+            }
+            for (key, bytes) in cache_hits {
+                let entry =
+                    UtxoEntry::decode(&bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
+                prefetched_utxos.insert(key, Some(entry));
+            }
+            if db_miss_keys.len() >= UTXO_PREFETCH_PARALLEL_THRESHOLD {
+                let fetched: Vec<(OutPointKey, Option<UtxoEntry>)> = db_miss_keys
+                    .par_iter()
+                    .map(|key| -> Result<(OutPointKey, Option<UtxoEntry>), ChainStateError> {
+                        let entry = match self.store.get(Column::Utxo, key.as_bytes())? {
+                            Some(bytes) => Some(
+                                UtxoEntry::decode(&bytes)
+                                    .map_err(|err| StoreError::Backend(err.to_string()))?,
+                            ),
+                            None => None,
+                        };
+                        Ok((*key, entry))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (key, entry) in fetched {
+                    prefetched_utxos.insert(key, entry);
+                }
+            } else {
+                for key in db_miss_keys {
+                    let entry = match self.store.get(Column::Utxo, key.as_bytes())? {
+                        Some(bytes) => Some(
+                            UtxoEntry::decode(&bytes)
+                                .map_err(|err| StoreError::Backend(err.to_string()))?,
+                        ),
+                        None => None,
+                    };
+                    prefetched_utxos.insert(key, entry);
+                }
+            }
+            let elapsed = prefetch_start.elapsed();
+            utxo_time += elapsed;
+            utxo_get_ops = utxo_get_ops.saturating_add(prefetched_utxos.len() as u64);
+            utxo_get_us = utxo_get_us.saturating_add(elapsed.as_micros() as u64);
         }
         let mut block_sigops = 0u32;
         for (index, tx) in block.transactions.iter().enumerate() {
@@ -3218,13 +3351,22 @@ impl<S: KeyValueStore> ChainState<S> {
                     let (entry, address_key) = match created {
                         Some(created) => (created.entry, created.address_key),
                         None => {
-                            let utxo_start = Instant::now();
-                            let entry = self
-                                .utxo_entry_cached_tracked(outpoint_key, &mut utxo_cache_stats)?;
-                            let elapsed = utxo_start.elapsed();
-                            utxo_time += elapsed;
-                            utxo_get_ops = utxo_get_ops.saturating_add(1);
-                            utxo_get_us = utxo_get_us.saturating_add(elapsed.as_micros() as u64);
+                            let entry = match prefetched_utxos.remove(&outpoint_key) {
+                                Some(entry) => entry,
+                                None => {
+                                    let utxo_start = Instant::now();
+                                    let entry = self.utxo_entry_for_spend(
+                                        outpoint_key,
+                                        &mut utxo_cache_stats,
+                                    )?;
+                                    let elapsed = utxo_start.elapsed();
+                                    utxo_time += elapsed;
+                                    utxo_get_ops = utxo_get_ops.saturating_add(1);
+                                    utxo_get_us =
+                                        utxo_get_us.saturating_add(elapsed.as_micros() as u64);
+                                    entry
+                                }
+                            };
                             match entry {
                                 Some(entry) => {
                                     let address_key = if self.options.index_address {
@@ -5355,21 +5497,28 @@ impl<S: KeyValueStore> ChainState<S> {
         self.utxo_entry_cached_inner(key, None)
     }
 
-    fn utxo_exists_fast(&self, key: &OutPointKey) -> Result<bool, ChainStateError> {
-        if let Ok(mut cache) = self.utxo_cache.lock() {
-            if cache.get(key).is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(self.store.get(Column::Utxo, key.as_bytes())?.is_some())
-    }
-
-    fn utxo_entry_cached_tracked(
+    /// Looks up a UTXO that is being spent without polluting `utxo_cache` on a DB miss
+    /// (since the coin is about to be deleted when the block commits).
+    fn utxo_entry_for_spend(
         &self,
         key: OutPointKey,
         cache_stats: &mut UtxoCacheStats,
     ) -> Result<Option<UtxoEntry>, ChainStateError> {
-        self.utxo_entry_cached_inner(key, Some(cache_stats))
+        if let Ok(mut cache) = self.utxo_cache.lock() {
+            if let Some(bytes) = cache.get(&key) {
+                cache_stats.hits = cache_stats.hits.saturating_add(1);
+                let entry =
+                    UtxoEntry::decode(bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
+                return Ok(Some(entry));
+            }
+        }
+        cache_stats.misses = cache_stats.misses.saturating_add(1);
+        let bytes = match self.store.get(Column::Utxo, key.as_bytes())? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+        let entry = UtxoEntry::decode(&bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
+        Ok(Some(entry))
     }
 
     fn utxo_entry_cached_inner(
