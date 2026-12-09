@@ -118,7 +118,42 @@ const HEADER_TABS: &[(Screen, &str)] = &[
     (Screen::Stats, "8:Stats"),
 ];
 
-const WALLET_SUMMARY_HEIGHT: u16 = 8;
+const WALLET_MODE_BAR_HEIGHT: u16 = 3;
+const WALLET_SUMMARY_HEIGHT: u16 = 6;
+const WALLET_ALT_SUMMARY_HEIGHT: u16 = 5;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WalletMode {
+    Standard,
+    SspMultisig,
+    PqVault,
+}
+
+impl WalletMode {
+    fn next(self) -> Self {
+        match self {
+            WalletMode::Standard => WalletMode::SspMultisig,
+            WalletMode::SspMultisig => WalletMode::PqVault,
+            WalletMode::PqVault => WalletMode::Standard,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            WalletMode::Standard => WalletMode::PqVault,
+            WalletMode::SspMultisig => WalletMode::Standard,
+            WalletMode::PqVault => WalletMode::SspMultisig,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            WalletMode::Standard => "● Standard (t/z)",
+            WalletMode::SspMultisig => "⬡ SSP 2-of-2",
+            WalletMode::PqVault => "◈ PQ Vaults",
+        }
+    }
+}
 
 /// Official Flux mark vector geometry (`viewBox="0 0 30.71 30.71"`, brand badge `#2b61d1`).
 const FLUX_SVG_VIEWBOX: f64 = 30.71;
@@ -1480,6 +1515,18 @@ enum UiButtonAction {
     LogsCycleLevel,
     LogsTogglePause,
     LogsClear,
+    WalletSetMode(WalletMode),
+    WalletNewTransparent,
+    WalletNewSapling,
+    WalletOpenSend,
+    WalletOpenWatch,
+    WalletExpandQr,
+    SspInitOrNewAddr,
+    SspPollRelay,
+    SspToggleRelay,
+    SspCycleQr,
+    PqNewSingle,
+    PqNewMultisig,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1554,6 +1601,7 @@ fn execute_ui_button(
     action: UiButtonAction,
     state: &mut TuiState,
     shutdown_tx: &watch::Sender<bool>,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) -> Result<bool, String> {
     match action {
         UiButtonAction::Screen(screen) => {
@@ -1629,7 +1677,464 @@ fn execute_ui_button(
             state.logs_paused = false;
             Ok(false)
         }
+        UiButtonAction::WalletSetMode(mode) => {
+            state.wallet_mode = mode;
+            state.wallet_qr_expanded = false;
+            state.reload_ssp_vault();
+            Ok(false)
+        }
+        UiButtonAction::WalletNewTransparent => {
+            tui_wallet_new_transparent(state, wallet_ops)?;
+            Ok(false)
+        }
+        UiButtonAction::WalletNewSapling => {
+            tui_wallet_new_sapling(state, wallet_ops)?;
+            Ok(false)
+        }
+        UiButtonAction::WalletOpenSend => {
+            if state.is_remote {
+                state.wallet_status = Some("Remote attach mode: wallet send unavailable.".to_string());
+            } else {
+                state.wallet_modal = Some(WalletModal::Send);
+                state.wallet_send_form = WalletSendForm::default();
+            }
+            Ok(false)
+        }
+        UiButtonAction::WalletOpenWatch => {
+            if state.is_remote {
+                state.wallet_status = Some("Remote attach mode: wallet unavailable.".to_string());
+            } else {
+                state.wallet_modal = Some(WalletModal::ImportWatch);
+                state.wallet_import_watch_form = WalletImportWatchForm::default();
+            }
+            Ok(false)
+        }
+        UiButtonAction::WalletExpandQr => {
+            if !state.wallet_show_qr {
+                state.wallet_show_qr = true;
+                state.wallet_qr_expanded = true;
+            } else {
+                state.wallet_qr_expanded = !state.wallet_qr_expanded;
+            }
+            Ok(false)
+        }
+        UiButtonAction::SspInitOrNewAddr => {
+            tui_ssp_init_or_new_addr(state, wallet_ops);
+            Ok(false)
+        }
+        UiButtonAction::SspPollRelay => {
+            tui_ssp_poll_relay(state, wallet_ops);
+            Ok(false)
+        }
+        UiButtonAction::SspToggleRelay => {
+            tui_ssp_toggle_relay(state);
+            Ok(false)
+        }
+        UiButtonAction::SspCycleQr => {
+            tui_ssp_cycle_qr(state);
+            Ok(false)
+        }
+        UiButtonAction::PqNewSingle => {
+            tui_pq_create_single(state, wallet_ops);
+            Ok(false)
+        }
+        UiButtonAction::PqNewMultisig => {
+            tui_pq_create_multisig(state, wallet_ops);
+            Ok(false)
+        }
     }
+}
+
+fn tui_wallet_new_transparent(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) -> Result<(), String> {
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return Ok(());
+    };
+    let address = {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard
+            .generate_new_address(true)
+            .map_err(|err| err.to_string())?
+    };
+    state.wallet_status = Some(format!("Generated {address}"));
+    state.wallet_select_after_refresh = Some(address);
+    state.wallet_force_refresh = true;
+    Ok(())
+}
+
+fn tui_wallet_new_sapling(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) -> Result<(), String> {
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return Ok(());
+    };
+    let address = {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        let had_keys = guard.has_sapling_keys();
+        let bytes = guard
+            .generate_new_sapling_address_bytes()
+            .map_err(|err| err.to_string())?;
+        if !had_keys {
+            guard
+                .ensure_sapling_scan_initialized_to_tip(ops.chainstate)
+                .map_err(|err| err.to_string())?;
+        }
+        let hrp = match ops.chain_params.network {
+            Network::Mainnet => "za",
+            Network::Testnet => "ztestacadia",
+            Network::Regtest => "zregtestsapling",
+        };
+        let hrp = Hrp::parse(hrp).map_err(|_| "invalid sapling address hrp".to_string())?;
+        bech32::encode::<Bech32>(hrp, bytes.as_slice())
+            .map_err(|_| "failed to encode sapling address".to_string())?
+    };
+    state.wallet_status = Some(format!("Generated {address}"));
+    state.wallet_select_after_refresh = Some(address);
+    state.wallet_force_refresh = true;
+    Ok(())
+}
+
+fn tui_ensure_ssp_vault(state: &mut TuiState) -> Result<(), String> {
+    if state.ssp_vault.is_some() {
+        return Ok(());
+    }
+    if let Ok(Some(existing)) = crate::ssp::SspVaultState::load(&state.data_dir) {
+        state.ssp_vault = Some(existing);
+        return Ok(());
+    }
+    let relay = crate::configured_ssp_relay_url();
+    let fresh = crate::ssp::SspVaultState::generate_new(Some(&relay))?;
+    fresh.save(&state.data_dir)?;
+    state.ssp_vault = Some(fresh);
+    Ok(())
+}
+
+fn tui_ssp_init_or_new_addr(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) {
+    if state.is_remote {
+        state.wallet_status = Some("Remote attach mode: SSP vault requires local TUI.".to_string());
+        return;
+    }
+    if state.ssp_vault.is_none() {
+        match tui_ensure_ssp_vault(state) {
+            Ok(()) => {
+                state.ssp_qr_step = 0;
+                state.wallet_status = Some(
+                    "SSP 2-of-2 vault initialized! Scan Step 1 BTC QR in SSP Key mobile app."
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                state.wallet_status = Some(format!("SSP init failed: {err}"));
+            }
+        }
+        return;
+    }
+    let Some(vault) = state.ssp_vault.as_mut() else {
+        return;
+    };
+    if !vault.is_paired_flux() {
+        state.ssp_qr_step = if vault.is_paired_identity() { 1 } else { 0 };
+        state.wallet_status = Some(
+            "Scan pairing QR in SSP Key mobile app, then click Poll Relay (N).".to_string(),
+        );
+        return;
+    }
+    vault.next_receive_index = vault.next_receive_index.saturating_add(1);
+    let idx = vault.next_receive_index.saturating_sub(1);
+    if let Err(err) = vault.save(&state.data_dir) {
+        state.wallet_status = Some(format!("Failed to save SSP vault: {err}"));
+        return;
+    }
+    if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
+        if let Some(latest) = addrs.last() {
+            if let Some(ops) = wallet_ops {
+                if let Ok(mut guard) = ops.wallet.lock() {
+                    let _ = guard.import_redeem_script(latest.redeem_script.clone());
+                }
+            }
+            state.ssp_selected_addr = addrs.len().saturating_sub(1);
+            state.ssp_qr_step = 2;
+            state.wallet_status = Some(format!(
+                "Derived SSP 2-of-2 addr #{idx}: {}",
+                latest.address
+            ));
+            state.wallet_force_refresh = true;
+        }
+    }
+}
+
+fn tui_ssp_poll_relay(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) {
+    if state.is_remote {
+        state.wallet_status = Some("Remote attach mode: SSP relay poll requires local TUI.".to_string());
+        return;
+    }
+    if let Err(err) = tui_ensure_ssp_vault(state) {
+        state.wallet_status = Some(format!("SSP init failed: {err}"));
+        return;
+    }
+    let Some(mut vault) = state.ssp_vault.clone() else {
+        return;
+    };
+    let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
+    match client.poll_sync(&vault) {
+        Ok(records) => {
+            if records.is_empty() {
+                state.wallet_status = Some(format!(
+                    "No sync records yet on {} — scan QR in SSP Key app first.",
+                    vault.relay_url
+                ));
+                return;
+            }
+            let flux_chain = crate::ssp::ssp_flux_chain_id(state.network);
+            let mut paired_any = false;
+            for rec in &records {
+                if rec.chain.eq_ignore_ascii_case("btc") && !rec.key_xpub.is_empty() {
+                    if vault.pair_btc_key_xpub(&rec.key_xpub).is_ok() {
+                        paired_any = true;
+                    }
+                } else if (rec.chain.eq_ignore_ascii_case(flux_chain)
+                    || rec.chain.eq_ignore_ascii_case("flux"))
+                    && !rec.key_xpub.is_empty()
+                {
+                    if vault.pair_flux_key_xpub(&rec.key_xpub, state.network).is_ok() {
+                        paired_any = true;
+                    }
+                }
+            }
+            if paired_any {
+                let _ = vault.save(&state.data_dir);
+                if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
+                    if let Some(ops) = wallet_ops {
+                        if let Ok(mut guard) = ops.wallet.lock() {
+                            for a in &addrs {
+                                let _ = guard.import_redeem_script(a.redeem_script.clone());
+                            }
+                        }
+                    }
+                }
+                state.ssp_qr_step = if vault.is_paired_flux() { 2 } else { 1 };
+                state.ssp_vault = Some(vault);
+                state.wallet_status = Some(format!(
+                    "Synced {} SSP relay record(s) — 2-of-2 keys updated!",
+                    records.len()
+                ));
+                state.wallet_force_refresh = true;
+            } else {
+                state.wallet_status = Some("Relay returned records without new xpubs.".to_string());
+            }
+        }
+        Err(err) => {
+            state.wallet_status = Some(format!("Relay poll error: {err}"));
+        }
+    }
+}
+
+fn tui_ssp_toggle_relay(state: &mut TuiState) {
+    if state.is_remote {
+        state.wallet_status = Some("Remote attach mode: relay toggle requires local TUI.".to_string());
+        return;
+    }
+    if let Err(err) = tui_ensure_ssp_vault(state) {
+        state.wallet_status = Some(format!("SSP init failed: {err}"));
+        return;
+    }
+    let local_url = crate::built_in_ssp_relay_addr()
+        .map(|a| format!("http://{a}"))
+        .unwrap_or_else(|| "http://127.0.0.1:3080".to_string());
+    if let Some(vault) = state.ssp_vault.as_mut() {
+        let is_public = vault.relay_url.contains("relay.sspwallet.io");
+        vault.relay_url = if is_public {
+            local_url
+        } else {
+            crate::ssp::DEFAULT_SSP_RELAY_URL.to_string()
+        };
+        let next = vault.relay_url.clone();
+        match vault.save(&state.data_dir) {
+            Ok(()) => {
+                state.wallet_status = Some(format!("SSP relay switched to {next}"));
+            }
+            Err(err) => {
+                state.wallet_status = Some(format!("Failed to save relay URL: {err}"));
+            }
+        }
+    }
+}
+
+fn tui_ssp_cycle_qr(state: &mut TuiState) {
+    let has_flux = state
+        .ssp_vault
+        .as_ref()
+        .is_some_and(|v| v.is_paired_flux());
+    let max_steps = if has_flux { 3 } else { 2 };
+    state.ssp_qr_step = (state.ssp_qr_step + 1) % max_steps;
+}
+
+fn tui_generate_pubkey_for_pq(
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+    network: Network,
+) -> Result<[u8; 33], String> {
+    if let Some(ops) = wallet_ops {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        let addr = guard
+            .generate_new_address(true)
+            .map_err(|e| e.to_string())?;
+        let spk = address_to_script_pubkey(&addr, network)
+            .map_err(|_| "failed to derive wallet script".to_string())?;
+        let raw = guard
+            .pubkey_bytes_for_p2pkh_script_pubkey(&spk)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "wallet key missing pubkey".to_string())?;
+        return raw
+            .try_into()
+            .map_err(|_| "wallet pubkey not 33 bytes".to_string());
+    }
+    // Fallback when called in headless TUI tests without an attached Wallet instance.
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+    let sk = secp256k1::SecretKey::from_slice(&seed).map_err(|e| e.to_string())?;
+    let secp = secp256k1::Secp256k1::new();
+    Ok(secp256k1::PublicKey::from_secret_key(&secp, &sk).serialize())
+}
+
+fn tui_pq_create_single(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) {
+    if state.is_remote {
+        state.wallet_status = Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
+        return;
+    }
+    let pk = match tui_generate_pubkey_for_pq(wallet_ops, state.network) {
+        Ok(pk) => pk,
+        Err(err) => {
+            state.wallet_status = Some(format!("PQ keygen failed: {err}"));
+            return;
+        }
+    };
+    let vault = match crate::pq_vault::generate_pq_vault(&pk, state.network) {
+        Ok(v) => v,
+        Err(err) => {
+            state.wallet_status = Some(format!("PQ vault failed: {err}"));
+            return;
+        }
+    };
+    if let Some(ops) = wallet_ops {
+        if let Ok(mut guard) = ops.wallet.lock() {
+            let _ = guard.import_redeem_script(vault.redeem_script.clone());
+        }
+    }
+    if let Err(err) = tui_ensure_ssp_vault(state) {
+        state.wallet_status = Some(format!("Failed to persist PQ vault: {err}"));
+        return;
+    }
+    if let Some(store) = state.ssp_vault.as_mut() {
+        store.pq_vaults.push(crate::ssp::PqVaultRecord {
+            kind: "pq_1of1".to_string(),
+            address: vault.address.clone(),
+            redeem_script_hex: crate::ssp::hex_encode(&vault.redeem_script),
+            commits_hex: vec![crate::ssp::hex_encode(&vault.commit_hash)],
+            pubkeys_hex: vec![crate::ssp::hex_encode(&vault.pubkey)],
+            preimages_hex: vec![crate::ssp::hex_encode(&vault.preimage)],
+            created_at: unix_seconds(),
+        });
+        let _ = store.save(&state.data_dir);
+        state.pq_selected = store.pq_vaults.len().saturating_sub(1);
+    }
+    state.wallet_status = Some(format!(
+        "Created 1-of-1 PQ Hash-Vault (70B P2SH): {}",
+        vault.address
+    ));
+    state.wallet_force_refresh = true;
+}
+
+fn tui_pq_create_multisig(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) {
+    if state.is_remote {
+        state.wallet_status = Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
+        return;
+    }
+    let pk_a = match tui_generate_pubkey_for_pq(wallet_ops, state.network) {
+        Ok(pk) => pk,
+        Err(err) => {
+            state.wallet_status = Some(format!("PQ keygen A failed: {err}"));
+            return;
+        }
+    };
+    let pk_b = match tui_generate_pubkey_for_pq(wallet_ops, state.network) {
+        Ok(pk) => pk,
+        Err(err) => {
+            state.wallet_status = Some(format!("PQ keygen B failed: {err}"));
+            return;
+        }
+    };
+    let vault = match crate::pq_vault::generate_pq_multisig_vault(&pk_a, &pk_b, state.network) {
+        Ok(v) => v,
+        Err(err) => {
+            state.wallet_status = Some(format!("PQ 2-of-2 vault failed: {err}"));
+            return;
+        }
+    };
+    if let Some(ops) = wallet_ops {
+        if let Ok(mut guard) = ops.wallet.lock() {
+            let _ = guard.import_redeem_script(vault.redeem_script.clone());
+        }
+    }
+    if let Err(err) = tui_ensure_ssp_vault(state) {
+        state.wallet_status = Some(format!("Failed to persist PQ multisig vault: {err}"));
+        return;
+    }
+    if let Some(store) = state.ssp_vault.as_mut() {
+        store.pq_vaults.push(crate::ssp::PqVaultRecord {
+            kind: "pq_2of2_multisig".to_string(),
+            address: vault.address.clone(),
+            redeem_script_hex: crate::ssp::hex_encode(&vault.redeem_script),
+            commits_hex: vault
+                .commits_sorted
+                .iter()
+                .map(|c| crate::ssp::hex_encode(c))
+                .collect(),
+            pubkeys_hex: vault
+                .pubkeys_sorted
+                .iter()
+                .map(|p| crate::ssp::hex_encode(p))
+                .collect(),
+            preimages_hex: vault
+                .preimages_sorted
+                .iter()
+                .map(|p| crate::ssp::hex_encode(p))
+                .collect(),
+            created_at: unix_seconds(),
+        });
+        let _ = store.save(&state.data_dir);
+        state.pq_selected = store.pq_vaults.len().saturating_sub(1);
+    }
+    state.wallet_status = Some(format!(
+        "Created 2-of-2 Quantum Multisig Vault (141B P2SH): {}",
+        vault.address
+    ));
+    state.wallet_force_refresh = true;
 }
 
 fn header_tab_at(state: &TuiState, area: Rect, column: u16, row: u16) -> Option<Screen> {
@@ -2422,6 +2927,13 @@ struct TuiState {
     wallet_modal: Option<WalletModal>,
     wallet_send_form: WalletSendForm,
     wallet_import_watch_form: WalletImportWatchForm,
+    data_dir: PathBuf,
+    network: Network,
+    wallet_mode: WalletMode,
+    ssp_vault: Option<crate::ssp::SspVaultState>,
+    ssp_selected_addr: usize,
+    ssp_qr_step: u8,
+    pq_selected: usize,
     setup: Option<SetupWizard>,
     bps_history: RateHistory,
     hps_history: RateHistory,
@@ -2488,6 +3000,13 @@ impl TuiState {
             wallet_modal: None,
             wallet_send_form: WalletSendForm::default(),
             wallet_import_watch_form: WalletImportWatchForm::default(),
+            data_dir: PathBuf::from("."),
+            network: Network::Mainnet,
+            wallet_mode: WalletMode::Standard,
+            ssp_vault: None,
+            ssp_selected_addr: 0,
+            ssp_qr_step: 0,
+            pq_selected: 0,
             setup: None,
             bps_history: RateHistory::new(HISTORY_SAMPLES),
             hps_history: RateHistory::new(HISTORY_SAMPLES),
@@ -2509,6 +3028,66 @@ impl TuiState {
 
     fn clear_buttons(&mut self) {
         self.ui_buttons.clear();
+    }
+
+    fn reload_ssp_vault(&mut self) {
+        if self.is_remote {
+            return;
+        }
+        if let Ok(loaded) = crate::ssp::SspVaultState::load(&self.data_dir) {
+            if let Some(ref v) = loaded {
+                if self.pq_selected >= v.pq_vaults.len() && !v.pq_vaults.is_empty() {
+                    self.pq_selected = v.pq_vaults.len() - 1;
+                }
+            }
+            self.ssp_vault = loaded;
+        }
+    }
+
+    fn active_wallet_qr_payload(&self) -> Option<(String, String)> {
+        match self.wallet_mode {
+            WalletMode::Standard => self
+                .wallet_addresses
+                .get(self.wallet_selected_address)
+                .map(|row| ("Receive Address".to_string(), row.address.clone())),
+            WalletMode::SspMultisig => {
+                let vault = self.ssp_vault.as_ref()?;
+                match self.ssp_qr_step {
+                    0 => Some((
+                        "Step 1 · Scan in SSP Key (BTC Identity)".to_string(),
+                        vault.identity_pairing_qr(),
+                    )),
+                    1 => Some((
+                        "Step 2 · Scan in SSP Key (Flux Chain)".to_string(),
+                        vault.flux_pairing_qr(self.network),
+                    )),
+                    _ => {
+                        let addrs = vault.derive_flux_receive_addresses(self.network).ok()?;
+                        let idx = self.ssp_selected_addr.min(addrs.len().saturating_sub(1));
+                        addrs.get(idx).map(|a| {
+                            (
+                                format!("SSP 2-of-2 Receive #{}", a.address_index),
+                                a.address.clone(),
+                            )
+                        })
+                    }
+                }
+            }
+            WalletMode::PqVault => {
+                let vault = self.ssp_vault.as_ref()?;
+                let idx = self
+                    .pq_selected
+                    .min(vault.pq_vaults.len().saturating_sub(1));
+                vault.pq_vaults.get(idx).map(|rec| {
+                    let title = if rec.kind == "pq_2of2_multisig" {
+                        "2-of-2 Quantum Multisig Vault"
+                    } else {
+                        "1-of-1 PQ Hash-Vault"
+                    };
+                    (title.to_string(), rec.address.clone())
+                })
+            }
+        }
     }
 
     fn register_button(&mut self, rect: Rect, action: UiButtonAction) {
@@ -2883,6 +3462,9 @@ pub fn run_tui(
     terminal.clear().map_err(|err| err.to_string())?;
 
     let mut state = TuiState::new();
+    state.data_dir = data_dir.clone();
+    state.network = network;
+    state.reload_ssp_vault();
     state.setup = Some(SetupWizard::new(data_dir, conf_path, network, header_lead));
     if start_in_setup {
         state.screen = Screen::Setup;
@@ -3006,6 +3588,7 @@ pub fn run_tui(
             if matches!(state.screen, Screen::Wallet)
                 && (now >= next_wallet_refresh || state.wallet_force_refresh)
             {
+                state.reload_ssp_vault();
                 let tip_height = state
                     .last_snapshot
                     .as_ref()
@@ -3119,8 +3702,27 @@ pub fn run_tui(
                     } else {
                         let size = terminal.size().map_err(|err| err.to_string())?;
                         let area = Rect::new(0, 0, size.width, size.height);
+                        let wallet_ops = if state.is_remote {
+                            None
+                        } else {
+                            runtime.as_ref().and_then(|runtime| {
+                                mempool_flags.as_ref().map(|flags| InProcessWalletOps {
+                                    chainstate: runtime.chainstate.as_ref(),
+                                    mempool: runtime.mempool.as_ref(),
+                                    mempool_policy: runtime.mempool_policy.as_ref(),
+                                    mempool_metrics: runtime.mempool_metrics.as_ref(),
+                                    fee_estimator: runtime.fee_estimator.as_ref(),
+                                    tx_confirm_target: runtime.tx_confirm_target,
+                                    mempool_flags: flags,
+                                    wallet: runtime.wallet.as_ref(),
+                                    chain_params: chain_params.as_ref(),
+                                    tx_announce: &runtime.tx_announce,
+                                })
+                            })
+                        };
                         needs_redraw = true;
-                        if handle_mouse(event, &mut state, area, &shutdown_tx)? {
+                        if handle_mouse(event, &mut state, area, &shutdown_tx, wallet_ops.as_ref())?
+                        {
                             break;
                         }
                     }
@@ -3260,7 +3862,7 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
                         let size = terminal.size().map_err(|err| err.to_string())?;
                         let area = Rect::new(0, 0, size.width, size.height);
                         needs_redraw = true;
-                        if handle_mouse(event, &mut state, area, &shutdown_tx)? {
+                        if handle_mouse(event, &mut state, area, &shutdown_tx, None)? {
                             break;
                         }
                     }
@@ -4528,6 +5130,48 @@ fn handle_key(
                 state.logs_scroll = 0;
                 state.logs_follow = true;
                 state.logs_paused = false;
+            } else if matches!(state.screen, Screen::Wallet) {
+                if let Some((label, payload)) = state.active_wallet_qr_payload() {
+                    let status = if clipboard_copy(&payload).is_ok() {
+                        format!("Copied {label}")
+                    } else {
+                        format!("Clipboard unavailable ({label})")
+                    };
+                    state.wallet_status = Some(status.clone());
+                    state.command_status = Some(status);
+                }
+            }
+            Ok(false)
+        }
+        (KeyCode::Char('['), _) => {
+            if matches!(state.screen, Screen::Wallet) {
+                state.wallet_mode = state.wallet_mode.prev();
+                state.wallet_qr_expanded = false;
+                state.reload_ssp_vault();
+            }
+            Ok(false)
+        }
+        (KeyCode::Char(']'), _) => {
+            if matches!(state.screen, Screen::Wallet) {
+                state.wallet_mode = state.wallet_mode.next();
+                state.wallet_qr_expanded = false;
+                state.reload_ssp_vault();
+            }
+            Ok(false)
+        }
+        (KeyCode::Char('r'), _) => {
+            if matches!(state.screen, Screen::Wallet)
+                && matches!(state.wallet_mode, WalletMode::SspMultisig)
+            {
+                tui_ssp_toggle_relay(state);
+            }
+            Ok(false)
+        }
+        (KeyCode::Char('k'), _) => {
+            if matches!(state.screen, Screen::Wallet)
+                && matches!(state.wallet_mode, WalletMode::SspMultisig)
+            {
+                tui_ssp_cycle_qr(state);
             }
             Ok(false)
         }
@@ -4544,8 +5188,18 @@ fn handle_key(
         }
         (KeyCode::Char('o'), _) => {
             if matches!(state.screen, Screen::Wallet) {
-                if let Some(selected) = state.wallet_addresses.get(state.wallet_selected_address) {
-                    let target = explorer_address_url(&selected.address);
+                let target_addr = match state.wallet_mode {
+                    WalletMode::Standard => state
+                        .wallet_addresses
+                        .get(state.wallet_selected_address)
+                        .map(|r| r.address.clone()),
+                    WalletMode::SspMultisig | WalletMode::PqVault => state
+                        .active_wallet_qr_payload()
+                        .map(|(_, payload)| payload)
+                        .filter(|p| p.starts_with("t1") || p.starts_with("t3")),
+                };
+                if let Some(addr) = target_addr {
+                    let target = explorer_address_url(&addr);
                     let status = open_or_copy_url(&target)
                         .map(str::to_string)
                         .unwrap_or_else(|| "Explorer open failed".to_string());
@@ -4569,7 +5223,9 @@ fn handle_key(
         }
         (KeyCode::Char('i'), _) => {
             if matches!(state.screen, Screen::Wallet) {
-                if state.is_remote {
+                if matches!(state.wallet_mode, WalletMode::SspMultisig) {
+                    tui_ssp_init_or_new_addr(state, wallet_ops);
+                } else if state.is_remote {
                     state.wallet_status =
                         Some("Remote attach mode: wallet unavailable.".to_string());
                 } else {
@@ -4581,58 +5237,21 @@ fn handle_key(
         }
         (KeyCode::Char('n'), _) => {
             if matches!(state.screen, Screen::Wallet) {
-                let Some(ops) = wallet_ops else {
-                    state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
-                    return Ok(false);
-                };
-                let address = {
-                    let mut guard = ops
-                        .wallet
-                        .lock()
-                        .map_err(|_| "wallet lock poisoned".to_string())?;
-                    guard
-                        .generate_new_address(true)
-                        .map_err(|err| err.to_string())?
-                };
-                state.wallet_status = Some(format!("Generated {address}"));
-                state.wallet_select_after_refresh = Some(address);
-                state.wallet_force_refresh = true;
+                match state.wallet_mode {
+                    WalletMode::Standard => tui_wallet_new_transparent(state, wallet_ops)?,
+                    WalletMode::SspMultisig => tui_ssp_init_or_new_addr(state, wallet_ops),
+                    WalletMode::PqVault => tui_pq_create_single(state, wallet_ops),
+                }
             }
             Ok(false)
         }
         (KeyCode::Char('N'), _) => {
             if matches!(state.screen, Screen::Wallet) {
-                let Some(ops) = wallet_ops else {
-                    state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
-                    return Ok(false);
-                };
-                let address = {
-                    let mut guard = ops
-                        .wallet
-                        .lock()
-                        .map_err(|_| "wallet lock poisoned".to_string())?;
-                    let had_keys = guard.has_sapling_keys();
-                    let bytes = guard
-                        .generate_new_sapling_address_bytes()
-                        .map_err(|err| err.to_string())?;
-                    if !had_keys {
-                        guard
-                            .ensure_sapling_scan_initialized_to_tip(ops.chainstate)
-                            .map_err(|err| err.to_string())?;
-                    }
-                    let hrp = match ops.chain_params.network {
-                        Network::Mainnet => "za",
-                        Network::Testnet => "ztestacadia",
-                        Network::Regtest => "zregtestsapling",
-                    };
-                    let hrp =
-                        Hrp::parse(hrp).map_err(|_| "invalid sapling address hrp".to_string())?;
-                    bech32::encode::<Bech32>(hrp, bytes.as_slice())
-                        .map_err(|_| "failed to encode sapling address".to_string())?
-                };
-                state.wallet_status = Some(format!("Generated {address}"));
-                state.wallet_select_after_refresh = Some(address);
-                state.wallet_force_refresh = true;
+                match state.wallet_mode {
+                    WalletMode::Standard => tui_wallet_new_sapling(state, wallet_ops)?,
+                    WalletMode::SspMultisig => tui_ssp_poll_relay(state, wallet_ops),
+                    WalletMode::PqVault => tui_pq_create_multisig(state, wallet_ops),
+                }
             }
             Ok(false)
         }
@@ -4643,7 +5262,15 @@ fn handle_key(
             } else if matches!(state.screen, Screen::Peers) {
                 state.peers_scroll = state.peers_scroll.saturating_sub(PEER_SCROLL_STEP);
             } else if matches!(state.screen, Screen::Wallet) {
-                state.wallet_move_selection(-1);
+                match state.wallet_mode {
+                    WalletMode::Standard => state.wallet_move_selection(-1),
+                    WalletMode::SspMultisig => {
+                        state.ssp_selected_addr = state.ssp_selected_addr.saturating_sub(1);
+                    }
+                    WalletMode::PqVault => {
+                        state.pq_selected = state.pq_selected.saturating_sub(1);
+                    }
+                }
             }
             Ok(false)
         }
@@ -4654,7 +5281,25 @@ fn handle_key(
             } else if matches!(state.screen, Screen::Peers) {
                 state.peers_scroll = state.peers_scroll.saturating_add(PEER_SCROLL_STEP);
             } else if matches!(state.screen, Screen::Wallet) {
-                state.wallet_move_selection(1);
+                match state.wallet_mode {
+                    WalletMode::Standard => state.wallet_move_selection(1),
+                    WalletMode::SspMultisig => {
+                        let max_idx = state
+                            .ssp_vault
+                            .as_ref()
+                            .map(|v| v.next_receive_index.saturating_sub(1) as usize)
+                            .unwrap_or(0);
+                        state.ssp_selected_addr = (state.ssp_selected_addr + 1).min(max_idx);
+                    }
+                    WalletMode::PqVault => {
+                        let max_idx = state
+                            .ssp_vault
+                            .as_ref()
+                            .map(|v| v.pq_vaults.len().saturating_sub(1))
+                            .unwrap_or(0);
+                        state.pq_selected = (state.pq_selected + 1).min(max_idx);
+                    }
+                }
             }
             Ok(false)
         }
@@ -4779,6 +5424,7 @@ fn handle_mouse(
     state: &mut TuiState,
     area: Rect,
     shutdown_tx: &watch::Sender<bool>,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) -> Result<bool, String> {
     if !state.mouse_capture {
         return Ok(false);
@@ -4835,30 +5481,59 @@ fn handle_mouse(
                 }
                 Screen::Wallet => {
                     if rect_contains(main_area, event.column, event.row) {
-                        let chunks = Layout::default()
-                            .direction(Direction::Vertical)
-                            .constraints([
-                                Constraint::Length(WALLET_SUMMARY_HEIGHT),
-                                Constraint::Min(10),
-                            ])
-                            .split(main_area);
-
-                        let lower_chunks = Layout::default()
-                            .direction(Direction::Horizontal)
-                            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
-                            .split(chunks[1]);
-
-                        let right_chunks = Layout::default()
-                            .direction(Direction::Vertical)
-                            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-                            .split(lower_chunks[1]);
-
-                        let addr_area = right_chunks[0];
-                        if rect_contains(addr_area, event.column, event.row) {
-                            if scroll_up {
-                                state.wallet_move_selection(-1);
-                            } else {
-                                state.wallet_move_selection(1);
+                        match state.wallet_mode {
+                            WalletMode::Standard => {
+                                let outer = Layout::default()
+                                    .direction(Direction::Vertical)
+                                    .constraints([
+                                        Constraint::Length(WALLET_MODE_BAR_HEIGHT),
+                                        Constraint::Length(WALLET_SUMMARY_HEIGHT),
+                                        Constraint::Min(10),
+                                    ])
+                                    .split(main_area);
+                                let lower_chunks = Layout::default()
+                                    .direction(Direction::Horizontal)
+                                    .constraints([
+                                        Constraint::Percentage(56),
+                                        Constraint::Percentage(44),
+                                    ])
+                                    .split(outer[2]);
+                                let right_chunks = Layout::default()
+                                    .direction(Direction::Vertical)
+                                    .constraints([
+                                        Constraint::Percentage(42),
+                                        Constraint::Percentage(58),
+                                    ])
+                                    .split(lower_chunks[1]);
+                                if rect_contains(right_chunks[0], event.column, event.row) {
+                                    state.wallet_move_selection(if scroll_up { -1 } else { 1 });
+                                }
+                            }
+                            WalletMode::SspMultisig => {
+                                if scroll_up {
+                                    state.ssp_selected_addr =
+                                        state.ssp_selected_addr.saturating_sub(1);
+                                } else {
+                                    let max_idx = state
+                                        .ssp_vault
+                                        .as_ref()
+                                        .map(|v| v.next_receive_index.saturating_sub(1) as usize)
+                                        .unwrap_or(0);
+                                    state.ssp_selected_addr =
+                                        (state.ssp_selected_addr + 1).min(max_idx);
+                                }
+                            }
+                            WalletMode::PqVault => {
+                                if scroll_up {
+                                    state.pq_selected = state.pq_selected.saturating_sub(1);
+                                } else {
+                                    let max_idx = state
+                                        .ssp_vault
+                                        .as_ref()
+                                        .map(|v| v.pq_vaults.len().saturating_sub(1))
+                                        .unwrap_or(0);
+                                    state.pq_selected = (state.pq_selected + 1).min(max_idx);
+                                }
                             }
                         }
                     }
@@ -4899,17 +5574,18 @@ fn handle_mouse(
 
     if state.wallet_qr_expanded {
         let modal_area = wallet_qr_modal_area(area);
-        if let Some(selected) = state.wallet_addresses.get(state.wallet_selected_address) {
-            let target = if link_click {
-                explorer_address_url(&selected.address)
+        if let Some((label, payload)) = state.active_wallet_qr_payload() {
+            let target = if link_click && (payload.starts_with("t1") || payload.starts_with("t3")) {
+                explorer_address_url(&payload)
             } else {
-                selected.address.clone()
+                payload.clone()
             };
             if rect_contains(modal_area, event.column, event.row) {
-                let status = if link_click {
+                let status = if link_click && (payload.starts_with("t1") || payload.starts_with("t3"))
+                {
                     open_or_copy_url(&target).map(str::to_string)
                 } else if clipboard_copy(&target).is_ok() {
-                    Some("Address copied".to_string())
+                    Some(format!("{label} copied"))
                 } else {
                     None
                 };
@@ -4925,7 +5601,7 @@ fn handle_mouse(
 
     if allow_navigation {
         if let Some(action) = state.button_at(event.column, event.row) {
-            return execute_ui_button(action, state, shutdown_tx);
+            return execute_ui_button(action, state, shutdown_tx, wallet_ops);
         }
 
         if let Some(screen) = header_tab_at(state, header_area, event.column, event.row) {
@@ -4959,9 +5635,87 @@ fn handle_mouse(
     }
 
     if matches!(state.screen, Screen::Wallet) && rect_contains(main_area, event.column, event.row) {
+        if state.wallet_mode == WalletMode::SspMultisig {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(WALLET_MODE_BAR_HEIGHT),
+                    Constraint::Length(WALLET_ALT_SUMMARY_HEIGHT),
+                    Constraint::Min(10),
+                ])
+                .split(main_area);
+            let lower = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(chunks[2]);
+            let left = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+                .split(lower[0]);
+            if rect_contains(left[1], event.column, event.row) {
+                let inner = panel_block("").inner(left[1]);
+                let row_idx = event.row.saturating_sub(inner.y) as usize;
+                if let Some(vault) = state.ssp_vault.as_ref() {
+                    if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
+                        if row_idx < addrs.len() {
+                            state.ssp_selected_addr = row_idx;
+                            state.ssp_qr_step = 2;
+                            if clipboard_copy(&addrs[row_idx].address).is_ok() {
+                                state.wallet_status = Some("SSP 2-of-2 address copied".to_string());
+                            }
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            if rect_contains(lower[1], event.column, event.row) {
+                state.wallet_qr_expanded = !state.wallet_qr_expanded;
+                return Ok(false);
+            }
+            return Ok(false);
+        }
+
+        if state.wallet_mode == WalletMode::PqVault {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(WALLET_MODE_BAR_HEIGHT),
+                    Constraint::Length(WALLET_ALT_SUMMARY_HEIGHT),
+                    Constraint::Min(10),
+                ])
+                .split(main_area);
+            let lower = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+                .split(chunks[2]);
+            let left = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+                .split(lower[0]);
+            if rect_contains(left[0], event.column, event.row) {
+                let inner = panel_block("").inner(left[0]);
+                let row_idx = event.row.saturating_sub(inner.y) as usize;
+                if let Some(vault) = state.ssp_vault.as_ref() {
+                    if row_idx < vault.pq_vaults.len() {
+                        state.pq_selected = row_idx;
+                        if clipboard_copy(&vault.pq_vaults[row_idx].address).is_ok() {
+                            state.wallet_status = Some("PQ vault address copied".to_string());
+                        }
+                        return Ok(false);
+                    }
+                }
+            }
+            if rect_contains(lower[1], event.column, event.row) {
+                state.wallet_qr_expanded = !state.wallet_qr_expanded;
+                return Ok(false);
+            }
+            return Ok(false);
+        }
+
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(WALLET_MODE_BAR_HEIGHT),
                 Constraint::Length(WALLET_SUMMARY_HEIGHT),
                 Constraint::Min(10),
             ])
@@ -4970,7 +5724,7 @@ fn handle_mouse(
         let lower_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
-            .split(chunks[1]);
+            .split(chunks[2]);
 
         let left_chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -8149,7 +8903,714 @@ fn draw_mempool(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).style(style_panel()), inner);
 }
 
-fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
+fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
+    let mode_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(WALLET_MODE_BAR_HEIGHT),
+            Constraint::Min(10),
+        ])
+        .split(area);
+
+    draw_wallet_mode_bar(frame, state, mode_chunks[0]);
+
+    match state.wallet_mode {
+        WalletMode::Standard => draw_wallet_standard(frame, state, mode_chunks[1]),
+        WalletMode::SspMultisig => draw_wallet_ssp(frame, state, mode_chunks[1]),
+        WalletMode::PqVault => draw_wallet_pq(frame, state, mode_chunks[1]),
+    }
+
+    if state.wallet_modal == Some(WalletModal::Send) {
+        draw_wallet_send_modal(frame, state);
+    } else if state.wallet_modal == Some(WalletModal::ImportWatch) {
+        draw_wallet_import_watch_modal(frame, state);
+    }
+
+    if state.wallet_qr_expanded {
+        draw_wallet_qr_modal(frame, state);
+    }
+}
+
+fn draw_wallet_mode_bar(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
+    let accent = match state.wallet_mode {
+        WalletMode::Standard => THEME.flux_blue,
+        WalletMode::SspMultisig => THEME.accent,
+        WalletMode::PqVault => THEME.accent_alt,
+    };
+    let block = panel_block_accent("Wallet Type", accent);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor_x = inner.x;
+    let max_x = inner.x.saturating_add(inner.width);
+
+    for mode in [
+        WalletMode::Standard,
+        WalletMode::SspMultisig,
+        WalletMode::PqVault,
+    ] {
+        let tone = if state.wallet_mode == mode {
+            PillTone::Accent
+        } else {
+            PillTone::Normal
+        };
+        push_pill_button(
+            &mut spans,
+            state,
+            &mut cursor_x,
+            inner.y,
+            max_x,
+            mode.label(),
+            UiButtonAction::WalletSetMode(mode),
+            tone,
+        );
+    }
+
+    let ssp_paired = state.ssp_vault.as_ref().is_some_and(|v| v.is_paired_flux());
+    let pq_count = state
+        .ssp_vault
+        .as_ref()
+        .map(|v| v.pq_vaults.len())
+        .unwrap_or(0);
+    let right_hint = format!(
+        "  [ / ] switch · SSP:{} · PQ:{}",
+        if ssp_paired { "paired" } else { "ready" },
+        pq_count
+    );
+    if cursor_x.saturating_add(right_hint.chars().count() as u16) <= max_x {
+        spans.push(Span::styled(right_hint, style_muted()));
+    }
+
+    let widget = Paragraph::new(Line::from(spans)).style(style_panel());
+    frame.render_widget(widget, inner);
+}
+
+fn draw_wallet_ssp(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(WALLET_ALT_SUMMARY_HEIGHT),
+            Constraint::Min(10),
+        ])
+        .split(area);
+
+    let vault_opt = state.ssp_vault.clone();
+    let active_relay = vault_opt
+        .as_ref()
+        .map(|v| v.relay_url.clone())
+        .unwrap_or_else(crate::configured_ssp_relay_url);
+    let is_public_relay = active_relay.contains("relay.sspwallet.io");
+    let built_in_relay = crate::built_in_ssp_relay_addr();
+
+    let (badge, badge_color) = match vault_opt.as_ref() {
+        None => ("○ NOT INITIALIZED", THEME.muted),
+        Some(v) if v.is_paired_flux() => ("● PAIRED · 2-of-2 FLUX READY", THEME.success),
+        Some(v) if v.is_paired_identity() => ("◐ BTC PAIRED · AWAITING FLUX", THEME.warning),
+        Some(_) => ("◐ AWAITING PHONE QR SCAN", THEME.warning),
+    };
+
+    let summary_block = panel_block_accent("SSP 2-of-2 Mobile Multisig (RunOnFlux/ssp-wallet)", THEME.accent);
+    let summary_inner = summary_block.inner(chunks[0]);
+    frame.render_widget(summary_block, chunks[0]);
+
+    if summary_inner.width > 0 && summary_inner.height > 0 {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let relay_tag = if is_public_relay {
+            "Public"
+        } else if built_in_relay.is_some() {
+            "Built-in Self-Hosted"
+        } else {
+            "Custom Relay"
+        };
+        lines.push(Line::from(vec![
+            Span::styled("Status  ", style_muted()),
+            Span::styled(
+                badge,
+                Style::default()
+                    .fg(badge_color)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   Relay: ", style_muted()),
+            Span::styled(
+                format!("{active_relay} ({relay_tag})"),
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ),
+        ]));
+
+        // Row 2: Clickable action pill strip
+        let mut btn_spans: Vec<Span<'static>> = Vec::new();
+        let mut cx = summary_inner.x;
+        let max_x = summary_inner.x.saturating_add(summary_inner.width);
+        let btn_y = summary_inner.y.saturating_add(1);
+        let primary_label = match vault_opt.as_ref() {
+            None => "+ Init SSP (n)",
+            Some(v) if v.is_paired_flux() => "+ 2-of-2 Addr (n)",
+            Some(_) => "Show Pairing QR (n)",
+        };
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            primary_label,
+            UiButtonAction::SspInitOrNewAddr,
+            PillTone::Accent,
+        );
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "Poll Relay (N)",
+            UiButtonAction::SspPollRelay,
+            PillTone::Active,
+        );
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            if is_public_relay {
+                "Relay: Public (r)"
+            } else {
+                "Relay: Local (r)"
+            },
+            UiButtonAction::SspToggleRelay,
+            PillTone::Normal,
+        );
+        let qr_btn = match state.ssp_qr_step {
+            0 => "QR: 1·BTC (k)",
+            1 => "QR: 2·Flux (k)",
+            _ => "QR: Receive (k)",
+        };
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            qr_btn,
+            UiButtonAction::SspCycleQr,
+            PillTone::Normal,
+        );
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "Expand QR",
+            UiButtonAction::WalletExpandQr,
+            PillTone::Normal,
+        );
+        lines.push(Line::from(btn_spans));
+
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::from(vec![
+                Span::styled("Notice  ", style_warn()),
+                Span::raw(status.clone()),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("Guide   ", style_muted()),
+                Span::raw(
+                    "Open SSP Key app on phone → scan Step 1 BTC QR → scan Step 2 Flux QR → Poll Relay (N).",
+                ),
+            ]));
+        }
+
+        frame.render_widget(Paragraph::new(lines).style(style_panel()), summary_inner);
+    }
+
+    let lower = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(chunks[1]);
+
+    let left = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(lower[0]);
+
+    // Left Top: Identity & Pairing Checklist
+    let mut id_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(vault) = vault_opt.as_ref() {
+        let id_w = left[0].width.saturating_sub(16).max(16) as usize;
+        id_lines.push(Line::from(vec![
+            Span::styled("Path       ", style_muted()),
+            Span::styled("m/48'/19167'/0'/0'  (71B sorted 2-of-2 P2SH)", style_panel()),
+        ]));
+        id_lines.push(Line::from(vec![
+            Span::styled("Wallet ID  ", style_muted()),
+            Span::styled(shorten(&vault.wallet_identity, id_w), Style::default().fg(THEME.accent).bg(THEME.panel)),
+        ]));
+        let wk_display = vault
+            .wk_identity
+            .as_deref()
+            .map(|s| shorten(s, id_w))
+            .unwrap_or_else(|| "Pending phone scan →".to_string());
+        id_lines.push(Line::from(vec![
+            Span::styled("Paired wk  ", style_muted()),
+            Span::styled(
+                wk_display,
+                if vault.wk_identity.is_some() {
+                    Style::default().fg(THEME.success).bg(THEME.panel).add_modifier(Modifier::BOLD)
+                } else {
+                    style_warn()
+                },
+            ),
+        ]));
+        let s1_ok = vault.is_paired_identity();
+        let s2_ok = vault.is_paired_flux();
+        id_lines.push(Line::from(vec![
+            Span::styled("Step 1     ", style_muted()),
+            Span::styled(
+                if s1_ok { "✓ BTC identity paired" } else { "○ Scan btc:xpub in SSP Key" },
+                if s1_ok { Style::default().fg(THEME.success).bg(THEME.panel) } else { style_panel() },
+            ),
+        ]));
+        id_lines.push(Line::from(vec![
+            Span::styled("Step 2     ", style_muted()),
+            Span::styled(
+                if s2_ok { "✓ Flux 2-of-2 chain synced" } else { "○ Scan flux:xpub or Poll Relay" },
+                if s2_ok { Style::default().fg(THEME.success).bg(THEME.panel) } else { style_panel() },
+            ),
+        ]));
+        if let Some(local) = built_in_relay {
+            id_lines.push(Line::from(vec![
+                Span::styled("Self-Host  ", style_muted()),
+                Span::styled(
+                    format!("Built-in relay live at http://{local}"),
+                    Style::default().fg(THEME.success).bg(THEME.panel),
+                ),
+            ]));
+        } else {
+            id_lines.push(Line::from(vec![
+                Span::styled("Self-Host  ", style_muted()),
+                Span::styled(
+                    "Tip: --ssp-relay-server 0.0.0.0:3080 runs your own relay",
+                    style_muted(),
+                ),
+            ]));
+        }
+    } else {
+        id_lines.push(Line::styled(
+            "SSP 2-of-2 Multisig protects your Flux with phone 2FA.",
+            Style::default().fg(THEME.accent).bg(THEME.panel).add_modifier(Modifier::BOLD),
+        ));
+        id_lines.push(Line::raw(""));
+        id_lines.push(Line::raw("• Uses standard BIP 48 m/48'/19167'/0'/0' 2-of-2 P2SH"));
+        id_lines.push(Line::raw("• Compatible with official RunOnFlux SSP Key phone app"));
+        id_lines.push(Line::raw("• Works over relay.sspwallet.io OR your own built-in relay"));
+        id_lines.push(Line::raw(""));
+        id_lines.push(Line::from(vec![
+            Span::styled("Press ", style_muted()),
+            Span::styled("n", style_key()),
+            Span::styled(" or click ", style_muted()),
+            Span::styled("+ Init SSP", style_key()),
+            Span::styled(" above to generate keys & QR.", style_muted()),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(id_lines)
+            .block(panel_block("SSP Identity & Pairing"))
+            .style(style_panel())
+            .wrap(Wrap { trim: false }),
+        left[0],
+    );
+
+    // Left Bottom: Derived 2-of-2 Flux Addresses
+    let mut addr_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(vault) = vault_opt.as_ref() {
+        let derived = vault
+            .derive_flux_receive_addresses(state.network)
+            .unwrap_or_default();
+        if derived.is_empty() {
+            addr_lines.push(Line::styled(
+                "No 2-of-2 Flux addresses derived yet.",
+                style_muted(),
+            ));
+            addr_lines.push(Line::raw(
+                "After scanning the QR in SSP Key, press N (Poll Relay) or run:",
+            ));
+            addr_lines.push(Line::styled(
+                "  fluxd-rust ssp pair <key_btc_xpub> <key_flux_xpub>",
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ));
+        } else {
+            let max_w = left[1].width.saturating_sub(14).max(16) as usize;
+            let sel = state.ssp_selected_addr.min(derived.len().saturating_sub(1));
+            for (idx, item) in derived.iter().enumerate() {
+                let selected = idx == sel;
+                let style = if selected {
+                    Style::default()
+                        .fg(THEME.accent)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    style_panel()
+                };
+                addr_lines.push(Line::from(vec![
+                    Span::styled(if selected { "▶ " } else { "  " }, style),
+                    Span::styled(format!("[{}] ", item.address_index), style_muted()),
+                    Span::styled(shorten(&item.address, max_w), style),
+                ]));
+            }
+        }
+    } else {
+        addr_lines.push(Line::styled("Initialize SSP vault first.", style_muted()));
+    }
+    frame.render_widget(
+        Paragraph::new(addr_lines)
+            .block(panel_block("2-of-2 Flux Addresses (t3…)"))
+            .style(style_panel()),
+        left[1],
+    );
+
+    // Right Full Height: Scannable Pairing / Receive QR
+    let qr_payload = state.active_wallet_qr_payload();
+    let qr_title = qr_payload
+        .as_ref()
+        .map(|(t, _)| t.as_str())
+        .unwrap_or("SSP Key Pairing QR");
+    let qr_block = panel_block_accent(qr_title, THEME.accent);
+    let qr_inner = qr_block.inner(lower[1]);
+    frame.render_widget(qr_block, lower[1]);
+
+    if qr_inner.width > 0 && qr_inner.height > 0 {
+        let mut qr_lines: Vec<Line<'static>> = Vec::new();
+        if let Some((_, payload)) = qr_payload {
+            let rendered = build_qr_lines(&payload, qr_inner.width as usize, qr_inner.height as usize);
+            if !rendered.is_empty() {
+                qr_lines.extend(rendered);
+            } else {
+                // Terminal too small for inline Version 6 xpub QR — show crisp preview + Enter modal prompt.
+                let w = qr_inner.width.saturating_sub(2).max(16) as usize;
+                qr_lines.push(Line::styled(
+                    shorten(&payload, w),
+                    Style::default().fg(THEME.accent).bg(THEME.panel).add_modifier(Modifier::BOLD),
+                ));
+                qr_lines.push(Line::raw(""));
+                qr_lines.push(Line::from(vec![
+                    Span::styled("Press ", style_muted()),
+                    Span::styled("Enter", style_key()),
+                    Span::styled(" or click here to open full-size QR", style_muted()),
+                ]));
+                qr_lines.push(Line::from(vec![
+                    Span::styled("Press ", style_muted()),
+                    Span::styled("c", style_key()),
+                    Span::styled(" to copy full payload", style_muted()),
+                ]));
+            }
+        } else {
+            qr_lines.push(Line::raw(""));
+            qr_lines.push(Line::styled(
+                "  Click '+ Init SSP (n)' to generate",
+                Style::default().fg(THEME.accent).bg(THEME.panel),
+            ));
+            qr_lines.push(Line::styled(
+                "  your scannable SSP Key pairing QR.",
+                style_muted(),
+            ));
+        }
+        frame.render_widget(Paragraph::new(qr_lines).style(style_panel()), qr_inner);
+    }
+}
+
+fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(WALLET_ALT_SUMMARY_HEIGHT),
+            Constraint::Min(10),
+        ])
+        .split(area);
+
+    let vault_list = state
+        .ssp_vault
+        .as_ref()
+        .map(|v| v.pq_vaults.clone())
+        .unwrap_or_default();
+    let multi_count = vault_list
+        .iter()
+        .filter(|v| v.kind == "pq_2of2_multisig")
+        .count();
+    let single_count = vault_list.len().saturating_sub(multi_count);
+
+    let summary_block =
+        panel_block_accent("Zero-Fork Post-Quantum Vaults (128-bit SHA-256 + ECDSA)", THEME.accent_alt);
+    let summary_inner = summary_block.inner(chunks[0]);
+    frame.render_widget(summary_block, chunks[0]);
+
+    if summary_inner.width > 0 && summary_inner.height > 0 {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled("Security  ", style_muted()),
+            Span::styled(
+                "● ZERO-FORK QUANTUM SAFE",
+                Style::default()
+                    .fg(THEME.accent_alt)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "   1-of-1: {single_count} (70B) · 2-of-2 Multisig: {multi_count} (141B) · C++ fluxd v9.1.0 Standard"
+                ),
+                style_muted(),
+            ),
+        ]));
+
+        let mut btn_spans: Vec<Span<'static>> = Vec::new();
+        let mut cx = summary_inner.x;
+        let max_x = summary_inner.x.saturating_add(summary_inner.width);
+        let btn_y = summary_inner.y.saturating_add(1);
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "+ 1-of-1 PQ Vault (n)",
+            UiButtonAction::PqNewSingle,
+            PillTone::Active,
+        );
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "+ 2-of-2 Quantum Multisig (N)",
+            UiButtonAction::PqNewMultisig,
+            PillTone::Accent,
+        );
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "Expand QR (Enter)",
+            UiButtonAction::WalletExpandQr,
+            PillTone::Normal,
+        );
+        lines.push(Line::from(btn_spans));
+
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::from(vec![
+                Span::styled("Status    ", style_warn()),
+                Span::raw(status.clone()),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("Policy    ", style_muted()),
+                Span::raw(
+                    "Single-use vaults: SHA-256 preimage commitment hides pubkey & resists Grover/Shor until spend.",
+                ),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines).style(style_panel()), summary_inner);
+    }
+
+    let lower = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+        .split(chunks[1]);
+
+    let left = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(lower[0]);
+
+    // Left Top: Quantum Vault Inventory
+    let mut inv_lines: Vec<Line<'static>> = Vec::new();
+    let sel_idx = state.pq_selected.min(vault_list.len().saturating_sub(1));
+    if vault_list.is_empty() {
+        inv_lines.push(Line::styled(
+            "No Post-Quantum Vaults created yet.",
+            style_muted(),
+        ));
+        inv_lines.push(Line::raw(""));
+        inv_lines.push(Line::from(vec![
+            Span::styled("• Press ", style_muted()),
+            Span::styled("n", style_key()),
+            Span::raw(" for a 1-of-1 PQ Hash-Vault (70B P2SH)"),
+        ]));
+        inv_lines.push(Line::from(vec![
+            Span::styled("• Press ", style_muted()),
+            Span::styled("N", style_key()),
+            Span::raw(" for a 2-of-2 Quantum Multisig Vault (141B P2SH)"),
+        ]));
+    } else {
+        let max_addr_w = left[0].width.saturating_sub(22).max(16) as usize;
+        for (idx, rec) in vault_list.iter().enumerate() {
+            let selected = idx == sel_idx;
+            let is_ms = rec.kind == "pq_2of2_multisig";
+            let badge = if is_ms { "[2-of-2 141B]" } else { "[1-of-1  70B]" };
+            let badge_style = if is_ms {
+                Style::default()
+                    .fg(THEME.accent_alt)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(THEME.accent)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let addr_style = if selected {
+                Style::default()
+                    .fg(THEME.text)
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                style_panel()
+            };
+            inv_lines.push(Line::from(vec![
+                Span::styled(if selected { "▶ " } else { "  " }, badge_style),
+                Span::styled(badge, badge_style),
+                Span::raw(" "),
+                Span::styled(shorten(&rec.address, max_addr_w), addr_style),
+            ]));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(inv_lines)
+            .block(panel_block("Quantum Vault Inventory"))
+            .style(style_panel()),
+        left[0],
+    );
+
+    // Left Bottom: Selected Vault Cryptographic Specification
+    let mut spec_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(rec) = vault_list.get(sel_idx) {
+        let is_ms = rec.kind == "pq_2of2_multisig";
+        let field_w = left[1].width.saturating_sub(15).max(16) as usize;
+        spec_lines.push(Line::from(vec![
+            Span::styled("Vault Type  ", style_muted()),
+            Span::styled(
+                if is_ms {
+                    "2-of-2 Quantum Multisig (dual SHA-256 + 2-of-2 ECDSA)"
+                } else {
+                    "1-of-1 PQ Hash-Vault (SHA-256 + ECDSA)"
+                },
+                Style::default()
+                    .fg(if is_ms { THEME.accent_alt } else { THEME.accent })
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        spec_lines.push(Line::from(vec![
+            Span::styled("P2SH Spec   ", style_muted()),
+            Span::raw(if is_ms {
+                "141 bytes redeemScript · 2 sigops · ~357B scriptSig"
+            } else {
+                "70 bytes redeemScript · 1 sigop · ~180B scriptSig"
+            }),
+        ]));
+        for (i, c) in rec.commits_hex.iter().enumerate() {
+            spec_lines.push(Line::from(vec![
+                Span::styled(format!("Commit [{i}]  "), style_muted()),
+                Span::styled(shorten(c, field_w), style_panel()),
+            ]));
+        }
+        for (i, pk) in rec.pubkeys_hex.iter().enumerate() {
+            spec_lines.push(Line::from(vec![
+                Span::styled(format!("Pubkey [{i}]  "), style_muted()),
+                Span::styled(shorten(pk, field_w), style_muted()),
+            ]));
+        }
+        spec_lines.push(Line::from(vec![
+            Span::styled("Spend RPC   ", style_muted()),
+            Span::styled(
+                if is_ms {
+                    "spendpqmultisigvault (stored in ssp_vault.json 0600)"
+                } else {
+                    "spendpqvault (stored in ssp_vault.json 0600)"
+                },
+                Style::default().fg(THEME.success).bg(THEME.panel),
+            ),
+        ]));
+    } else {
+        spec_lines.push(Line::styled(
+            "How 2-of-2 Quantum Multisig works (Zero Hard Fork):",
+            Style::default().fg(THEME.accent_alt).bg(THEME.panel).add_modifier(Modifier::BOLD),
+        ));
+        spec_lines.push(Line::raw("  OP_SHA256 <commit_1> OP_EQUALVERIFY"));
+        spec_lines.push(Line::raw("  OP_SHA256 <commit_2> OP_EQUALVERIFY"));
+        spec_lines.push(Line::raw("  OP_2 <sorted_pk1> <sorted_pk2> OP_2 OP_CHECKMULTISIG"));
+        spec_lines.push(Line::raw(""));
+        spec_lines.push(Line::styled(
+            "Both 256-bit secret preimages AND both ECDSA signatures are required to spend.",
+            style_muted(),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(spec_lines)
+            .block(panel_block("Cryptographic Specification"))
+            .style(style_panel())
+            .wrap(Wrap { trim: false }),
+        left[1],
+    );
+
+    // Right Full Height: Selected PQ Vault Receive QR
+    let qr_block = panel_block_accent("Vault Receive QR", THEME.accent_alt);
+    let qr_inner = qr_block.inner(lower[1]);
+    frame.render_widget(qr_block, lower[1]);
+
+    if qr_inner.width > 0 && qr_inner.height > 0 {
+        let mut qr_lines: Vec<Line<'static>> = Vec::new();
+        if let Some(rec) = vault_list.get(sel_idx) {
+            let is_ms = rec.kind == "pq_2of2_multisig";
+            let w = qr_inner.width.saturating_sub(2).max(16) as usize;
+            qr_lines.push(Line::from(vec![
+                Span::styled(
+                    if is_ms { "◈ 2-of-2 PQ  " } else { "◈ 1-of-1 PQ  " },
+                    Style::default()
+                        .fg(THEME.accent_alt)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    shorten(&rec.address, w.saturating_sub(13).max(12)),
+                    Style::default()
+                        .fg(THEME.accent)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            let budget_h = (qr_inner.height as usize).saturating_sub(qr_lines.len()).max(1);
+            let rendered = build_qr_lines(&rec.address, qr_inner.width as usize, budget_h);
+            if rendered.is_empty() {
+                qr_lines.push(Line::styled("Press Enter to open full-size QR.", style_muted()));
+            } else {
+                qr_lines.extend(rendered);
+            }
+        } else {
+            qr_lines.push(Line::raw(""));
+            qr_lines.push(Line::styled(
+                "  Create a 1-of-1 or 2-of-2 PQ Vault",
+                Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+            ));
+            qr_lines.push(Line::styled(
+                "  to display its scannable t3… QR code.",
+                style_muted(),
+            ));
+        }
+        frame.render_widget(Paragraph::new(qr_lines).style(style_panel()), qr_inner);
+    }
+}
+
+fn draw_wallet_standard(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -8262,15 +9723,19 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         )),
     ]));
 
+    let summary_block = panel_block_accent("Standard Wallet & Balances", THEME.flux_blue);
+    let summary_inner = summary_block.inner(chunks[0]);
+    frame.render_widget(summary_block, chunks[0]);
+
     if let Some(status) = state.wallet_status.as_ref() {
         lines.push(Line::from(vec![
             Span::styled("Status     ", style_warn()),
-            Span::raw(status),
+            Span::raw(status.clone()),
         ]));
     } else if let Some(err) = state.wallet_detail_error.as_ref() {
         lines.push(Line::from(vec![
             Span::styled("Wallet     ", style_error()),
-            Span::raw(err),
+            Span::raw(err.clone()),
         ]));
     } else if state.is_remote {
         lines.push(Line::from(vec![
@@ -8278,27 +9743,65 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
             Span::raw("wallet controls require local in-process TUI"),
         ]));
     } else {
-        lines.push(Line::from(vec![
-            Span::styled("Actions    ", style_muted()),
-            Span::styled("n", style_key()),
-            Span::raw(" new t-addr  "),
-            Span::styled("N", style_key()),
-            Span::raw(" new z-addr  "),
-            Span::styled("x", style_key()),
-            Span::raw(" send  "),
-            Span::styled("i", style_key()),
-            Span::raw(" watch  "),
-            Span::styled("Enter", style_key()),
-            Span::raw(" expand QR  "),
-            Span::styled("o", style_key()),
-            Span::raw(" explorer"),
-        ]));
+        let mut action_spans = vec![Span::styled("Actions    ", style_muted())];
+        let mut cx = summary_inner.x.saturating_add(11);
+        let max_x = summary_inner.x.saturating_add(summary_inner.width);
+        let btn_y = summary_inner.y.saturating_add(3);
+        push_pill_button(
+            &mut action_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "+ t-addr (n)",
+            UiButtonAction::WalletNewTransparent,
+            PillTone::Accent,
+        );
+        push_pill_button(
+            &mut action_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "+ z-addr (N)",
+            UiButtonAction::WalletNewSapling,
+            PillTone::Active,
+        );
+        push_pill_button(
+            &mut action_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "Send (x)",
+            UiButtonAction::WalletOpenSend,
+            PillTone::Normal,
+        );
+        push_pill_button(
+            &mut action_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "Watch (i)",
+            UiButtonAction::WalletOpenWatch,
+            PillTone::Normal,
+        );
+        push_pill_button(
+            &mut action_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "QR (Enter)",
+            UiButtonAction::WalletExpandQr,
+            PillTone::Normal,
+        );
+        lines.push(Line::from(action_spans));
     }
 
-    let summary_widget = Paragraph::new(lines)
-        .block(panel_block_accent("Wallet & Balances", THEME.flux_blue))
-        .style(style_panel());
-    frame.render_widget(summary_widget, chunks[0]);
+    let summary_widget = Paragraph::new(lines).style(style_panel());
+    frame.render_widget(summary_widget, summary_inner);
 
     let lower_chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -8571,16 +10074,6 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         .block(panel_block_accent("Receive QR", THEME.accent))
         .style(style_panel());
     frame.render_widget(qr_widget, right_chunks[1]);
-
-    if state.wallet_modal == Some(WalletModal::Send) {
-        draw_wallet_send_modal(frame, state);
-    } else if state.wallet_modal == Some(WalletModal::ImportWatch) {
-        draw_wallet_import_watch_modal(frame, state);
-    }
-
-    if state.wallet_qr_expanded {
-        draw_wallet_qr_modal(frame, state);
-    }
 }
 
 fn build_qr_lines(address: &str, max_width: usize, max_height: usize) -> Vec<Line<'static>> {
@@ -8641,29 +10134,34 @@ fn build_qr_lines(address: &str, max_width: usize, max_height: usize) -> Vec<Lin
 fn draw_wallet_qr_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
     let area = wallet_qr_modal_area(frame.area());
     frame.render_widget(Clear, area);
-    let block = panel_block("Receive QR");
+    let qr_payload = state.active_wallet_qr_payload();
+    let title = qr_payload
+        .as_ref()
+        .map(|(t, _)| t.as_str())
+        .unwrap_or("Receive QR");
+    let block = panel_block_accent(title, THEME.accent);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let mut lines = Vec::new();
     if state.is_remote {
         lines.push(Line::raw("Remote attach mode: wallet unavailable."));
-    } else if let Some(selected) = state.wallet_addresses.get(state.wallet_selected_address) {
+    } else if let Some((_, payload)) = qr_payload {
         let address_width = inner.width.saturating_sub(10).max(24) as usize;
         lines.push(Line::from(vec![
-            Span::styled("Address:", style_muted()),
+            Span::styled("Payload:", style_muted()),
             Span::raw(" "),
-            Span::raw(shorten(selected.address.as_str(), address_width)),
+            Span::raw(shorten(payload.as_str(), address_width)),
         ]));
         lines.push(Line::from(vec![
             Span::styled("Actions:", style_muted()),
-            Span::raw(" Click copy  Right-click / o open  Enter close"),
+            Span::raw(" Click / c copy  Right-click / o explorer  Enter close"),
         ]));
         lines.push(Line::raw(""));
         let reserved = lines.len();
         let qr_budget_height = inner.height.saturating_sub(reserved as u16) as usize;
         let qr_lines = build_qr_lines(
-            selected.address.as_str(),
+            payload.as_str(),
             inner.width as usize,
             qr_budget_height,
         );
@@ -8673,7 +10171,7 @@ fn draw_wallet_qr_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
             lines.extend(qr_lines);
         }
     } else {
-        lines.push(Line::raw("No wallet addresses yet."));
+        lines.push(Line::raw("No wallet addresses or pairing QR yet."));
     }
 
     let widget = Paragraph::new(lines)
@@ -9350,16 +10848,91 @@ mod tests {
         assert_eq!(state.button_at(25, 10), Some(UiButtonAction::CancelQuit));
         assert!(state.update_hover(25, 10));
         assert!(!state.update_hover(26, 10), "hover within same button must not redraw");
-        let quit = execute_ui_button(UiButtonAction::CancelQuit, &mut state, &shutdown_tx)
+        let quit = execute_ui_button(UiButtonAction::CancelQuit, &mut state, &shutdown_tx, None)
             .expect("cancel quit");
         assert!(!quit);
         assert!(!state.quit_confirm_active());
 
         // Clicking ConfirmQuit shuts down cleanly.
-        let quit = execute_ui_button(UiButtonAction::ConfirmQuit, &mut state, &shutdown_tx)
+        let quit = execute_ui_button(UiButtonAction::ConfirmQuit, &mut state, &shutdown_tx, None)
             .expect("confirm quit");
         assert!(quit);
         assert!(*shutdown_rx.borrow());
+    }
+
+    #[test]
+    fn tui_wallet_mode_selector_ssp_and_pq_multisig_vaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-tui-wallet-modes-{}-{}",
+            std::process::id(),
+            unix_seconds()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut state = TuiState::new();
+        state.data_dir = dir.clone();
+        state.network = Network::Mainnet;
+        state.screen = Screen::Wallet;
+        let (shutdown_tx, _) = watch::channel(false);
+
+        assert_eq!(state.wallet_mode, WalletMode::Standard);
+
+        // Cycle mode with `]` -> SSP 2-of-2
+        handle_key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("switch to ssp");
+        assert_eq!(state.wallet_mode, WalletMode::SspMultisig);
+
+        // Init SSP vault via button action, verify pairing QR and relay toggle.
+        execute_ui_button(UiButtonAction::SspInitOrNewAddr, &mut state, &shutdown_tx, None)
+            .expect("init ssp");
+        let (_, qr0) = state.active_wallet_qr_payload().expect("btc pairing qr");
+        assert!(qr0.starts_with("btc:xpub"));
+
+        execute_ui_button(UiButtonAction::SspCycleQr, &mut state, &shutdown_tx, None)
+            .expect("cycle qr");
+        let (_, qr1) = state.active_wallet_qr_payload().expect("flux pairing qr");
+        assert!(qr1.starts_with("flux:xpub"));
+
+        execute_ui_button(UiButtonAction::SspToggleRelay, &mut state, &shutdown_tx, None)
+            .expect("toggle relay");
+        assert!(state
+            .ssp_vault
+            .as_ref()
+            .unwrap()
+            .relay_url
+            .starts_with("http://127.0.0.1"));
+
+        // Switch to PQ Vaults via `]`, create 1-of-1 and 2-of-2 Quantum Multisig Vault.
+        handle_key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("switch to pq");
+        assert_eq!(state.wallet_mode, WalletMode::PqVault);
+
+        execute_ui_button(UiButtonAction::PqNewSingle, &mut state, &shutdown_tx, None)
+            .expect("pq 1of1");
+        execute_ui_button(UiButtonAction::PqNewMultisig, &mut state, &shutdown_tx, None)
+            .expect("pq 2of2");
+
+        let vaults = &state.ssp_vault.as_ref().unwrap().pq_vaults;
+        assert_eq!(vaults.len(), 2);
+        assert_eq!(vaults[0].kind, "pq_1of1");
+        assert_eq!(vaults[1].kind, "pq_2of2_multisig");
+        assert!(vaults[1].address.starts_with("t3"));
+        let (label, qr_pq) = state.active_wallet_qr_payload().expect("pq qr");
+        assert!(label.contains("2-of-2"));
+        assert_eq!(qr_pq, vaults[1].address);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
