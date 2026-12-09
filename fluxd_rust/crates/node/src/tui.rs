@@ -61,7 +61,10 @@ use crate::{Backend, Store};
 
 const HISTORY_SAMPLES: usize = 900;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const UI_TICK: Duration = Duration::from_millis(100);
+const UI_TICK: Duration = Duration::from_millis(250);
+const SPLASH_DURATION: Duration = Duration::from_millis(1650);
+const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(55);
+const QUIT_CONFIRM_TTL: Duration = Duration::from_secs(5);
 const LOG_SNAPSHOT_LIMIT: usize = 4096;
 const WALLET_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const WALLET_RECENT_TXS: usize = 12;
@@ -100,17 +103,43 @@ struct Theme {
     success: Color,
 }
 
+const HEADER_TABS: &[(Screen, &str)] = &[
+    (Screen::Monitor, "1:Monitor"),
+    (Screen::Peers, "2:Peers"),
+    (Screen::Db, "3:DB"),
+    (Screen::Mempool, "4:Mempool"),
+    (Screen::Wallet, "5:Wallet"),
+    (Screen::Logs, "6:Logs"),
+    (Screen::Stats, "7:Stats"),
+];
+
+const FLUX_LOGO_ART: &[&str] = &[
+    "              ▄████████▄              ",
+    "          ▄▄███▀▀    ▀▀███▄▄          ",
+    "       ▄███▀     ▄▄▄▄     ▀███▄       ",
+    "     ▄██▀     ▄████████▄     ▀██▄     ",
+    "    ███     ▄██▀      ▀██▄     ███    ",
+    "    ███    ███   ▄██▄   ███    ███    ",
+    "    ███    ███  ██████  ███    ███    ",
+    "    ███    ███   ▀██▀   ███    ███    ",
+    "    ███     ▀██▄      ▄██▀     ███    ",
+    "     ▀██▄     ▀████████▀     ▄██▀     ",
+    "       ▀███▄     ▀▀▀▀     ▄███▀       ",
+    "          ▀▀███▄▄    ▄▄███▀▀          ",
+    "              ▀████████▀              ",
+];
+
 const THEME: Theme = Theme {
-    bg: Color::Rgb(0, 0, 0),
-    panel: Color::Rgb(10, 10, 10),
-    border: Color::Rgb(40, 40, 40),
-    text: Color::Rgb(230, 230, 230),
-    muted: Color::Rgb(100, 100, 100),
-    accent: Color::Rgb(0, 122, 204),
-    accent_alt: Color::Rgb(50, 168, 82),
-    warning: Color::Rgb(255, 180, 0),
-    danger: Color::Rgb(255, 60, 60),
-    success: Color::Rgb(80, 200, 80),
+    bg: Color::Rgb(11, 15, 22),
+    panel: Color::Rgb(17, 23, 34),
+    border: Color::Rgb(45, 58, 78),
+    text: Color::Rgb(232, 238, 247),
+    muted: Color::Rgb(125, 140, 162),
+    accent: Color::Rgb(56, 189, 248),
+    accent_alt: Color::Rgb(52, 211, 153),
+    warning: Color::Rgb(251, 191, 36),
+    danger: Color::Rgb(248, 113, 113),
+    success: Color::Rgb(74, 222, 128),
 };
 
 fn style_base() -> Style {
@@ -164,12 +193,18 @@ fn style_warn() -> Style {
 }
 
 fn panel_block(title: impl Into<String>) -> Block<'static> {
+    let title_str = title.into();
+    let label = if title_str.is_empty() {
+        String::new()
+    } else {
+        format!(" {title_str} ")
+    };
     Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Plain)
+        .border_type(BorderType::Rounded)
         .border_style(style_border())
         .style(Style::default().bg(THEME.panel))
-        .title(Span::styled(title.into(), style_title()))
+        .title(Span::styled(label, style_title()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -531,7 +566,7 @@ const COMMANDS: &[CommandSpec] = &[
         description: "Launch TUI mode",
         category: "Configuration",
         quick: false,
-        action: CommandAction::Hint("Start: fluxd --tui"),
+        action: CommandAction::Hint("Start: fluxd-rust start  (or fluxd-rust lite)"),
     },
     CommandSpec {
         command: "/tui-attach",
@@ -539,7 +574,7 @@ const COMMANDS: &[CommandSpec] = &[
         description: "Launch TUI attach mode",
         category: "Configuration",
         quick: false,
-        action: CommandAction::Hint("Start: fluxd --tui-attach http://HOST:PORT/stats"),
+        action: CommandAction::Hint("Attach: fluxd-rust tui --attach http://HOST:PORT/stats"),
     },
     CommandSpec {
         command: "/dashboard-addr",
@@ -2059,6 +2094,8 @@ struct TuiState {
     command_status: Option<String>,
     mouse_capture: bool,
     last_ctrl_c: Option<Instant>,
+    confirm_quit_until: Option<Instant>,
+    splash_started_at: Option<Instant>,
 }
 
 impl TuiState {
@@ -2119,9 +2156,55 @@ impl TuiState {
             command_input: String::new(),
             command_selected: 0,
             command_status: None,
-            mouse_capture: false,
+            mouse_capture: true,
             last_ctrl_c: None,
+            confirm_quit_until: None,
+            splash_started_at: Some(Instant::now()),
         }
+    }
+
+    fn splash_progress(&self) -> Option<f64> {
+        let started = self.splash_started_at?;
+        let elapsed = started.elapsed();
+        if elapsed >= SPLASH_DURATION {
+            None
+        } else {
+            Some((elapsed.as_secs_f64() / SPLASH_DURATION.as_secs_f64()).clamp(0.0, 1.0))
+        }
+    }
+
+    fn splash_active(&self) -> bool {
+        self.splash_progress().is_some()
+    }
+
+    fn finish_splash_if_elapsed(&mut self) -> bool {
+        if self.splash_started_at.is_some() && !self.splash_active() {
+            self.splash_started_at = None;
+            return true;
+        }
+        false
+    }
+
+    fn dismiss_splash(&mut self) -> bool {
+        if self.splash_started_at.take().is_some() {
+            return true;
+        }
+        false
+    }
+
+    fn quit_confirm_active(&self) -> bool {
+        self.confirm_quit_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    fn clear_expired_quit_confirm(&mut self) -> bool {
+        if let Some(deadline) = self.confirm_quit_until {
+            if Instant::now() >= deadline {
+                self.confirm_quit_until = None;
+                return true;
+            }
+        }
+        false
     }
 
     fn toggle_help(&mut self) {
@@ -2153,13 +2236,13 @@ impl TuiState {
 
     fn cycle_screen(&mut self) {
         self.screen = match self.screen {
-            Screen::Monitor => Screen::Stats,
-            Screen::Stats => Screen::Peers,
+            Screen::Monitor => Screen::Peers,
             Screen::Peers => Screen::Db,
             Screen::Db => Screen::Mempool,
             Screen::Mempool => Screen::Wallet,
             Screen::Wallet => Screen::Logs,
-            Screen::Logs => Screen::Monitor,
+            Screen::Logs => Screen::Stats,
+            Screen::Stats => Screen::Monitor,
             Screen::Setup => self.setup_return,
             Screen::Help => self.help_return,
         };
@@ -2167,13 +2250,13 @@ impl TuiState {
 
     fn cycle_screen_reverse(&mut self) {
         self.screen = match self.screen {
-            Screen::Monitor => Screen::Logs,
-            Screen::Stats => Screen::Monitor,
-            Screen::Peers => Screen::Stats,
+            Screen::Monitor => Screen::Stats,
+            Screen::Peers => Screen::Monitor,
             Screen::Db => Screen::Peers,
             Screen::Mempool => Screen::Db,
             Screen::Wallet => Screen::Mempool,
             Screen::Logs => Screen::Wallet,
+            Screen::Stats => Screen::Logs,
             Screen::Setup => self.setup_return,
             Screen::Help => self.help_return,
         };
@@ -2436,9 +2519,11 @@ pub fn run_tui(
     set_mouse_capture(state.mouse_capture)?;
     let mut next_sample = Instant::now();
     let mut next_wallet_refresh = Instant::now();
+    let mut next_splash_frame = Instant::now();
+    let mut needs_redraw = true;
     let mut runtime: Option<TuiInit> = None;
     let mut mempool_flags: Option<ValidationFlags> = None;
-    state.startup_status = Some("Startup: opening database...".to_string());
+    state.startup_status = Some("Opening database...".to_string());
 
     loop {
         if *shutdown_rx.borrow() {
@@ -2449,10 +2534,12 @@ pub fn run_tui(
             match init_rx.try_recv() {
                 Ok(init) => {
                     runtime = Some(init);
-                    state.startup_status = Some("Startup: loading shielded params...".to_string());
+                    state.startup_status = Some("Loading shielded params...".to_string());
+                    needs_redraw = true;
                 }
                 Err(TryRecvError::Disconnected) => {
                     state.update_error("Startup: init channel disconnected".to_string());
+                    needs_redraw = true;
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -2463,12 +2550,22 @@ pub fn run_tui(
                 if let Ok(flags) = runtime.mempool_flags_rx.try_recv() {
                     mempool_flags = Some(flags);
                     state.startup_status = None;
+                    needs_redraw = true;
                 }
             }
         }
 
+        if state.clear_expired_quit_confirm() || state.finish_splash_if_elapsed() {
+            needs_redraw = true;
+        }
+
         let now = Instant::now();
+        if state.splash_active() && now >= next_splash_frame {
+            next_splash_frame = now + SPLASH_FRAME_INTERVAL;
+            needs_redraw = true;
+        }
         if now >= next_sample {
+            needs_redraw = true;
             if let Some(runtime) = runtime.as_ref() {
                 match stats::snapshot_stats(
                     runtime.chainstate.as_ref(),
@@ -2578,14 +2675,33 @@ pub fn run_tui(
             next_sample = now + SAMPLE_INTERVAL;
         }
 
-        terminal
-            .draw(|frame| draw(frame, &state, peer_registry.as_ref(), net_totals.as_ref()))
-            .map_err(|err| err.to_string())?;
+        if needs_redraw {
+            terminal
+                .draw(|frame| draw(frame, &state, peer_registry.as_ref(), net_totals.as_ref()))
+                .map_err(|err| err.to_string())?;
+            needs_redraw = false;
+        }
 
-        if event::poll(UI_TICK).map_err(|err| err.to_string())? {
+        let next_wake = if state.splash_active() {
+            next_splash_frame.min(next_sample)
+        } else {
+            next_sample
+        };
+        let poll_timeout = next_wake
+            .saturating_duration_since(Instant::now())
+            .min(if state.splash_active() {
+                SPLASH_FRAME_INTERVAL
+            } else {
+                UI_TICK
+            });
+        if event::poll(poll_timeout).map_err(|err| err.to_string())? {
             match event::read().map_err(|err| err.to_string())? {
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Press {
+                        if state.dismiss_splash() {
+                            needs_redraw = true;
+                            continue;
+                        }
                         let wallet_ops = if state.is_remote {
                             None
                         } else {
@@ -2604,20 +2720,33 @@ pub fn run_tui(
                                 })
                             })
                         };
+                        needs_redraw = true;
                         if handle_key(key, &mut state, &shutdown_tx, wallet_ops.as_ref())? {
                             break;
                         }
                     }
                 }
                 Event::Mouse(event) => {
-                    let size = terminal.size().map_err(|err| err.to_string())?;
-                    let area = Rect::new(0, 0, size.width, size.height);
-                    if handle_mouse(event, &mut state, area)? {
-                        break;
+                    if state.splash_active() {
+                        if matches!(
+                            event.kind,
+                            MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                        ) {
+                            state.dismiss_splash();
+                            needs_redraw = true;
+                        }
+                    } else if !matches!(event.kind, MouseEventKind::Moved) {
+                        let size = terminal.size().map_err(|err| err.to_string())?;
+                        let area = Rect::new(0, 0, size.width, size.height);
+                        needs_redraw = true;
+                        if handle_mouse(event, &mut state, area)? {
+                            break;
+                        }
                     }
                 }
                 Event::Resize(_, _) => {
                     terminal.clear().map_err(|err| err.to_string())?;
+                    needs_redraw = true;
                 }
                 _ => {}
             }
@@ -2649,15 +2778,26 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
     let mut state = TuiState::new();
     state.is_remote = true;
     state.logs_min_level = logging::Level::Warn;
+    set_mouse_capture(state.mouse_capture)?;
     let mut next_sample = Instant::now();
     let mut next_peers_refresh = Instant::now();
+    let mut next_splash_frame = Instant::now();
+    let mut needs_redraw = true;
 
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
 
+        if state.clear_expired_quit_confirm() || state.finish_splash_if_elapsed() {
+            needs_redraw = true;
+        }
+
         let now = Instant::now();
+        if state.splash_active() && now >= next_splash_frame {
+            next_splash_frame = now + SPLASH_FRAME_INTERVAL;
+            needs_redraw = true;
+        }
         if now >= next_sample {
             match fetch_remote_stats_snapshot(&endpoint) {
                 Ok(snapshot) => {
@@ -2668,6 +2808,7 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
                 }
             }
             next_sample = now + SAMPLE_INTERVAL;
+            needs_redraw = true;
         }
 
         if now >= next_peers_refresh {
@@ -2685,30 +2826,63 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
                 state.mempool_detail = None;
             }
             next_peers_refresh = now + Duration::from_secs(2);
+            needs_redraw = true;
         }
 
-        terminal
-            .draw(|frame| draw(frame, &state, &peer_registry, &net_totals))
-            .map_err(|err| err.to_string())?;
+        if needs_redraw {
+            terminal
+                .draw(|frame| draw(frame, &state, &peer_registry, &net_totals))
+                .map_err(|err| err.to_string())?;
+            needs_redraw = false;
+        }
 
-        if event::poll(UI_TICK).map_err(|err| err.to_string())? {
+        let next_wake = if state.splash_active() {
+            next_splash_frame.min(next_sample)
+        } else {
+            next_sample.min(next_peers_refresh)
+        };
+        let poll_timeout = next_wake
+            .saturating_duration_since(Instant::now())
+            .min(if state.splash_active() {
+                SPLASH_FRAME_INTERVAL
+            } else {
+                UI_TICK
+            });
+        if event::poll(poll_timeout).map_err(|err| err.to_string())? {
             match event::read().map_err(|err| err.to_string())? {
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Press {
+                        if state.dismiss_splash() {
+                            needs_redraw = true;
+                            continue;
+                        }
+                        needs_redraw = true;
                         if handle_key(key, &mut state, &shutdown_tx, None)? {
                             break;
                         }
                     }
                 }
                 Event::Mouse(event) => {
-                    let size = terminal.size().map_err(|err| err.to_string())?;
-                    let area = Rect::new(0, 0, size.width, size.height);
-                    if handle_mouse(event, &mut state, area)? {
-                        break;
+                    if state.splash_active() {
+                        if matches!(
+                            event.kind,
+                            MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                        ) {
+                            state.dismiss_splash();
+                            needs_redraw = true;
+                        }
+                    } else if !matches!(event.kind, MouseEventKind::Moved) {
+                        let size = terminal.size().map_err(|err| err.to_string())?;
+                        let area = Rect::new(0, 0, size.width, size.height);
+                        needs_redraw = true;
+                        if handle_mouse(event, &mut state, area)? {
+                            break;
+                        }
                     }
                 }
                 Event::Resize(_, _) => {
                     terminal.clear().map_err(|err| err.to_string())?;
+                    needs_redraw = true;
                 }
                 _ => {}
             }
@@ -3872,10 +4046,46 @@ fn handle_key(
         return Ok(false);
     }
 
+    if state.quit_confirm_active() {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('q'), _)
+            | (KeyCode::Char('y'), _)
+            | (KeyCode::Enter, _) => {
+                state.confirm_quit_until = None;
+                let _ = shutdown_tx.send(true);
+                return Ok(true);
+            }
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                return ctrl_c_exit(state, shutdown_tx);
+            }
+            _ => {
+                state.confirm_quit_until = None;
+                state.command_status = Some("Quit cancelled".to_string());
+                return Ok(false);
+            }
+        }
+    }
+
     match (key.code, key.modifiers) {
-        (KeyCode::Char('q'), _) | (KeyCode::Esc, _) => {
-            let _ = shutdown_tx.send(true);
-            Ok(true)
+        (KeyCode::Esc, _) => {
+            if state.screen != Screen::Monitor {
+                state.screen = Screen::Monitor;
+                return Ok(false);
+            }
+            if state.is_remote {
+                let _ = shutdown_tx.send(true);
+                return Ok(true);
+            }
+            state.confirm_quit_until = Some(Instant::now() + QUIT_CONFIRM_TTL);
+            Ok(false)
+        }
+        (KeyCode::Char('q'), _) => {
+            if state.is_remote {
+                let _ = shutdown_tx.send(true);
+                return Ok(true);
+            }
+            state.confirm_quit_until = Some(Instant::now() + QUIT_CONFIRM_TTL);
+            Ok(false)
         }
         (KeyCode::Char('/'), _) => {
             state.command_mode = true;
@@ -4526,6 +4736,11 @@ fn draw(
     frame.render_widget(Clear, frame.area());
     frame.render_widget(Block::default().style(style_base()), frame.area());
 
+    if let Some(progress) = state.splash_progress() {
+        draw_startup_splash(frame, state, progress);
+        return;
+    }
+
     let (header_area, main_area, sidebar_area, cmd_area) = layout_areas(state, frame.area());
 
     draw_header(frame, state, header_area);
@@ -4543,6 +4758,135 @@ fn draw(
         Screen::Setup => draw_setup(frame, state, main_area),
         Screen::Help => draw_help(frame, state, main_area),
     }
+}
+
+fn draw_startup_splash(frame: &mut ratatui::Frame<'_>, state: &TuiState, progress: f64) {
+    let area = frame.area();
+    if area.width < 20 || area.height < 10 {
+        let fallback = Paragraph::new(Line::styled(
+            "⬡ fluxd-rust starting...",
+            Style::default()
+                .fg(THEME.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .alignment(ratatui::layout::Alignment::Center);
+        frame.render_widget(fallback, area);
+        return;
+    }
+
+    let logo_h = FLUX_LOGO_ART.len() as u16;
+    let total_h = logo_h + 7;
+    let top_pad = area.height.saturating_sub(total_h) / 2;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(top_pad),
+            Constraint::Length(logo_h),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .split(area);
+
+    // Animated diagonal cyan -> sky -> emerald shimmer sweep across the Flux hexagon logo.
+    let sweep_pos = progress * 1.65 - 0.25;
+    let reveal_rows = ((progress * 2.4).clamp(0.0, 1.0) * FLUX_LOGO_ART.len() as f64).ceil() as usize;
+    let mut logo_lines: Vec<Line<'static>> = Vec::with_capacity(FLUX_LOGO_ART.len());
+    for (row_idx, row_str) in FLUX_LOGO_ART.iter().enumerate() {
+        if row_idx >= reveal_rows {
+            logo_lines.push(Line::raw(""));
+            continue;
+        }
+        let row_norm = row_idx as f64 / FLUX_LOGO_ART.len().max(1) as f64;
+        let chars: Vec<char> = row_str.chars().collect();
+        let width = chars.len().max(1) as f64;
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(chars.len());
+        for (col_idx, ch) in chars.into_iter().enumerate() {
+            if ch == ' ' {
+                spans.push(Span::raw(" "));
+                continue;
+            }
+            let diag = (col_idx as f64 / width) * 0.55 + row_norm * 0.45;
+            let dist = (diag - sweep_pos).abs();
+            let color = if dist < 0.08 {
+                Color::Rgb(240, 252, 255) // crisp specular highlight
+            } else if dist < 0.20 {
+                Color::Rgb(96, 224, 255) // electric Flux cyan
+            } else {
+                // Smooth cyan (56,189,248) -> emerald (52,211,153) base gradient
+                let t = row_norm.clamp(0.0, 1.0);
+                let r = (56.0 + (52.0 - 56.0) * t) as u8;
+                let g = (189.0 + (211.0 - 189.0) * t) as u8;
+                let b = (248.0 + (153.0 - 248.0) * t) as u8;
+                Color::Rgb(r, g, b)
+            };
+            spans.push(Span::styled(
+                ch.to_string(),
+                Style::default().fg(color).bg(THEME.bg),
+            ));
+        }
+        logo_lines.push(Line::from(spans));
+    }
+
+    let logo = Paragraph::new(logo_lines)
+        .alignment(ratatui::layout::Alignment::Center)
+        .style(style_base());
+    frame.render_widget(logo, chunks[1]);
+
+    // Animated brand reveal.
+    let full_title = "F L U X D - R U S T";
+    let reveal_chars = ((progress * 1.9).clamp(0.0, 1.0) * full_title.len() as f64).round() as usize;
+    let visible_title: String = full_title.chars().take(reveal_chars).collect();
+    let title = Paragraph::new(Line::from(vec![
+        Span::styled(
+            visible_title,
+            Style::default()
+                .fg(THEME.text)
+                .bg(THEME.bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]))
+    .alignment(ratatui::layout::Alignment::Center);
+    frame.render_widget(title, chunks[3]);
+
+    let subtitle = Paragraph::new(Line::styled(
+        format!(
+            "Next-Gen Pure-Rust Flux Node  ·  v{}  ·  Protocol 170021",
+            env!("CARGO_PKG_VERSION")
+        ),
+        Style::default().fg(THEME.accent).bg(THEME.bg),
+    ))
+    .alignment(ratatui::layout::Alignment::Center);
+    frame.render_widget(subtitle, chunks[4]);
+
+    // Centered sleek animated progress bar.
+    let bar_width = area.width.min(44).saturating_sub(4) as usize;
+    let filled = ((progress * bar_width as f64).round() as usize).min(bar_width);
+    let empty = bar_width.saturating_sub(filled);
+    let bar = Paragraph::new(Line::from(vec![
+        Span::styled("━".repeat(filled), Style::default().fg(THEME.accent_alt).bg(THEME.bg)),
+        Span::styled("─".repeat(empty), Style::default().fg(THEME.border).bg(THEME.bg)),
+    ]))
+    .alignment(ratatui::layout::Alignment::Center);
+    frame.render_widget(bar, chunks[6]);
+
+    let status_text = state
+        .startup_status
+        .as_deref()
+        .unwrap_or("Ready — launching dashboard...");
+    let footer = Paragraph::new(Line::from(vec![
+        Span::styled(status_text, Style::default().fg(THEME.muted).bg(THEME.bg)),
+        Span::styled(
+            "   ·   Press any key or click to skip",
+            Style::default().fg(THEME.border).bg(THEME.bg),
+        ),
+    ]))
+    .alignment(ratatui::layout::Alignment::Center);
+    frame.render_widget(footer, chunks[7]);
 }
 
 fn draw_header(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
