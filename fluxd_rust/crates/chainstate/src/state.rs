@@ -1096,7 +1096,9 @@ impl<S: KeyValueStore> ChainState<S> {
                 primitive_types::U256::from_big_endian(&tip.chainwork),
             )
         });
+        let reorg_guard = self.reorg_guard_snapshot(params)?;
         let mut difficulty_window = None;
+        let mut mtp_window = None;
         self.insert_header_with_pending(
             header,
             params,
@@ -1104,8 +1106,53 @@ impl<S: KeyValueStore> ChainState<S> {
             &mut pending,
             &mut best,
             true,
+            reorg_guard,
             &mut difficulty_window,
+            &mut mtp_window,
         )
+    }
+
+    fn reorg_guard_snapshot(
+        &self,
+        params: &ConsensusParams,
+    ) -> Result<Option<(i32, Option<i32>)>, ChainStateError> {
+        let Some(best_block) = self.index.best_block()? else {
+            return Ok(None);
+        };
+        let last_cp = last_checkpoint_on_chain(self, params, best_block.height).map(|cp| cp.height);
+        Ok(Some((best_block.height, last_cp)))
+    }
+
+    fn resolve_skip_hash(
+        &self,
+        prev_hash: Hash256,
+        height: i32,
+        pending: Option<&HashMap<Hash256, HeaderEntry>>,
+    ) -> Result<Hash256, ChainStateError> {
+        if height <= 0 {
+            return Ok([0u8; 32]);
+        }
+        let skip_height = get_skip_height(height);
+        let mut cur_hash = prev_hash;
+        while let Some(map) = pending {
+            let Some(ent) = map.get(&cur_hash) else {
+                break;
+            };
+            if ent.height == skip_height {
+                return Ok(cur_hash);
+            }
+            if ent.height < skip_height {
+                break;
+            }
+            if ent.skip_hash != [0u8; 32] && get_skip_height(ent.height) >= skip_height {
+                cur_hash = ent.skip_hash;
+            } else {
+                cur_hash = ent.prev_hash;
+            }
+        }
+        Ok(self
+            .header_ancestor_hash(&cur_hash, skip_height)?
+            .unwrap_or([0u8; 32]))
     }
 
     pub fn insert_headers_batch(
@@ -1143,7 +1190,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 results.push((hash, existing.clone()));
                 continue;
             }
-            if let Some(existing) = self.index.get_header(&hash)? {
+            if let Some(existing) = self.header_entry(&hash)? {
                 pending.insert(hash, existing.clone());
                 results.push((hash, existing));
                 continue;
@@ -1180,7 +1227,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 results.push((hash, existing.clone()));
                 continue;
             }
-            if let Some(existing) = self.index.get_header(&hash)? {
+            if let Some(existing) = self.header_entry(&hash)? {
                 pending.insert(hash, existing.clone());
                 results.push((hash, existing));
                 continue;
@@ -1224,9 +1271,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let (height, prev_chainwork) = if is_genesis {
             (0, primitive_types::U256::zero())
         } else {
-            let prev_entry = pending
-                .and_then(|map| map.get(&prev_hash).cloned())
-                .or(self.index.get_header(&prev_hash)?)
+            let prev_entry = header_entry_with_pending(self, pending, &prev_hash)?
                 .ok_or(ChainStateError::MissingHeader)?;
             (prev_entry.height + 1, prev_entry.chainwork_value())
         };
@@ -1270,36 +1315,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 .map_err(|_| ChainStateError::InvalidHeader("invalid difficulty target"))?
         };
         let chainwork = (prev_chainwork + work).to_big_endian();
-        let skip_hash = if height <= 0 {
-            [0u8; 32]
-        } else {
-            let skip_height = get_skip_height(height);
-            let mut cur_hash = prev_hash;
-            let mut resolved = None;
-            while let Some(map) = pending {
-                let Some(ent) = map.get(&cur_hash) else {
-                    break;
-                };
-                if ent.height == skip_height {
-                    resolved = Some(cur_hash);
-                    break;
-                }
-                if ent.height < skip_height {
-                    break;
-                }
-                if ent.skip_hash != [0u8; 32] && get_skip_height(ent.height) >= skip_height {
-                    cur_hash = ent.skip_hash;
-                } else {
-                    cur_hash = ent.prev_hash;
-                }
-            }
-            match resolved {
-                Some(h) => h,
-                None => self
-                    .header_ancestor_hash(&cur_hash, skip_height)?
-                    .unwrap_or([0u8; 32]),
-            }
-        };
+        let skip_hash = self.resolve_skip_hash(prev_hash, height, pending)?;
         Ok(HeaderEntry {
             prev_hash,
             skip_hash,
@@ -1318,28 +1334,34 @@ impl<S: KeyValueStore> ChainState<S> {
         batch: &mut WriteBatch,
         check_pow: bool,
     ) -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
-        let mut pending = HashMap::new();
+        let mut pending = HashMap::with_capacity(headers.len());
         let mut best = self.index.best_header()?.map(|tip| {
             (
                 tip.hash,
                 primitive_types::U256::from_big_endian(&tip.chainwork),
             )
         });
+        let reorg_guard = self.reorg_guard_snapshot(params)?;
         let mut difficulty_window = headers
             .first()
             .and_then(|header| DifficultyWindow::bootstrap(self, header.prev_block, params, None));
+        let mut mtp_window = headers
+            .first()
+            .and_then(|header| MtpWindow::bootstrap(self, header.prev_block, None));
         let mut results = Vec::with_capacity(headers.len());
         for header in headers {
-            let entry = self.insert_header_with_pending(
+            let (hash, entry) = self.insert_header_with_pending_and_hash(
                 header,
                 params,
                 batch,
                 &mut pending,
                 &mut best,
                 check_pow,
+                reorg_guard,
                 &mut difficulty_window,
+                &mut mtp_window,
             )?;
-            results.push((header.hash(), entry));
+            results.push((hash, entry));
         }
         Ok(results)
     }
@@ -1355,6 +1377,7 @@ impl<S: KeyValueStore> ChainState<S> {
         if headers.is_empty() {
             return Ok(Vec::new());
         }
+        let reorg_guard = self.reorg_guard_snapshot(params)?;
         if cache.difficulty_window.is_none() {
             cache.difficulty_window = headers.first().and_then(|header| {
                 DifficultyWindow::bootstrap(self, header.prev_block, params, Some(pending))
@@ -1367,15 +1390,16 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         let mut results = Vec::with_capacity(headers.len());
         for header in headers {
-            let entry = self.validate_header_with_pending(
+            let (hash, entry) = self.validate_header_with_pending(
                 header,
                 params,
                 pending,
                 check_pow,
+                reorg_guard,
                 &mut cache.difficulty_window,
                 &mut cache.mtp_window,
             )?;
-            results.push((header.hash(), entry));
+            results.push((hash, entry));
         }
         Ok(results)
     }
@@ -1389,13 +1413,42 @@ impl<S: KeyValueStore> ChainState<S> {
         pending: &mut HashMap<Hash256, HeaderEntry>,
         best: &mut Option<(Hash256, primitive_types::U256)>,
         check_pow: bool,
+        reorg_guard: Option<(i32, Option<i32>)>,
         difficulty_window: &mut Option<DifficultyWindow>,
+        mtp_window: &mut Option<MtpWindow>,
     ) -> Result<HeaderEntry, ChainStateError> {
+        self.insert_header_with_pending_and_hash(
+            header,
+            params,
+            batch,
+            pending,
+            best,
+            check_pow,
+            reorg_guard,
+            difficulty_window,
+            mtp_window,
+        )
+        .map(|(_, entry)| entry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_header_with_pending_and_hash(
+        &self,
+        header: &fluxd_primitives::block::BlockHeader,
+        params: &ConsensusParams,
+        batch: &mut WriteBatch,
+        pending: &mut HashMap<Hash256, HeaderEntry>,
+        best: &mut Option<(Hash256, primitive_types::U256)>,
+        check_pow: bool,
+        reorg_guard: Option<(i32, Option<i32>)>,
+        difficulty_window: &mut Option<DifficultyWindow>,
+        mtp_window: &mut Option<MtpWindow>,
+    ) -> Result<(Hash256, HeaderEntry), ChainStateError> {
         let hash = header.hash();
         if let Some(existing) = pending.get(&hash) {
-            return Ok(existing.clone());
+            return Ok((hash, existing.clone()));
         }
-        if let Some(existing) = self.index.get_header(&hash)? {
+        if let Some(existing) = self.header_entry(&hash)? {
             if self.options.store_block_headers
                 && self.store.get(Column::BlockHeader, &hash)?.is_none()
             {
@@ -1409,11 +1462,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 let prev_hash = header.prev_block;
                 let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
                 if !is_genesis {
-                    if let Some(prev_entry) = pending
-                        .get(&prev_hash)
-                        .cloned()
-                        .or_else(|| self.index.get_header(&prev_hash).ok().flatten())
-                    {
+                    if let Some(prev_entry) = header_entry_with_pending(self, Some(pending), &prev_hash)? {
                         let prev_chainwork = prev_entry.chainwork_value();
                         let work = primitive_types::U256::from(1u64 << 40);
                         let expected_work = prev_chainwork + work;
@@ -1430,7 +1479,7 @@ impl<S: KeyValueStore> ChainState<S> {
                                 *best = Some((hash, expected_work));
                                 self.index.set_best_header(batch, &hash);
                             }
-                            return Ok(updated);
+                            return Ok((hash, updated));
                         }
                     }
                 }
@@ -1444,7 +1493,8 @@ impl<S: KeyValueStore> ChainState<S> {
                 *best = Some((hash, existing_work));
                 self.index.set_best_header(batch, &hash);
             }
-            return Ok(existing);
+            pending.insert(hash, existing.clone());
+            return Ok((hash, existing));
         }
 
         let prev_hash = header.prev_block;
@@ -1452,13 +1502,10 @@ impl<S: KeyValueStore> ChainState<S> {
         let prev_entry = if is_genesis {
             None
         } else {
-            Some(match pending.get(&prev_hash) {
-                Some(entry) => entry.clone(),
-                None => self
-                    .index
-                    .get_header(&prev_hash)?
+            Some(
+                header_entry_with_pending(self, Some(pending), &prev_hash)?
                     .ok_or(ChainStateError::MissingHeader)?,
-            })
+            )
         };
         let (height, prev_chainwork) = match prev_entry.as_ref() {
             Some(entry) => (entry.height + 1, entry.chainwork_value()),
@@ -1475,16 +1522,16 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        if let Some(best_block) = self.index.best_block()? {
-            let reorg_depth = best_block.height as i64 - (height as i64 - 1);
-            if reorg_depth >= max_reorg_depth(best_block.height as i64) {
+        if let Some((best_block_height, last_checkpoint_height)) = reorg_guard {
+            let reorg_depth = best_block_height as i64 - (height as i64 - 1);
+            if reorg_depth >= max_reorg_depth(best_block_height as i64) {
                 return Err(ChainStateError::InvalidHeader(
                     "forked chain older than max reorganization depth",
                 ));
             }
 
-            if let Some(checkpoint) = last_checkpoint_on_chain(self, params, best_block.height) {
-                if height < checkpoint.height {
+            if let Some(cp_height) = last_checkpoint_height {
+                if height < cp_height {
                     return Err(ChainStateError::InvalidHeader(
                         "forked chain older than last checkpoint",
                     ));
@@ -1542,8 +1589,15 @@ impl<S: KeyValueStore> ChainState<S> {
                     ));
                 }
             } else {
-                let mtp_headers = collect_headers(self, &prev_hash, 11, Some(pending))?;
-                let mtp = median_time_past(&mtp_headers);
+                let mtp = match mtp_window.as_mut() {
+                    Some(window) if window.tip_hash == prev_hash => window.median_time_past(),
+                    _ => {
+                        *mtp_window = None;
+                        let mtp_headers =
+                            collect_headers(self, &prev_hash, MTP_WINDOW_SIZE, Some(pending))?;
+                        median_time_past(&mtp_headers)
+                    }
+                };
                 if header.time as i64 <= mtp {
                     return Err(ChainStateError::InvalidHeader("block timestamp too early"));
                 }
@@ -1601,13 +1655,7 @@ impl<S: KeyValueStore> ChainState<S> {
             work.to_big_endian()
         };
 
-        let skip_hash = if height <= 0 {
-            [0u8; 32]
-        } else {
-            let skip_height = get_skip_height(height);
-            self.header_ancestor_hash(&prev_hash, skip_height)?
-                .unwrap_or([0u8; 32])
-        };
+        let skip_hash = self.resolve_skip_hash(prev_hash, height, Some(pending))?;
         let entry = HeaderEntry {
             prev_hash,
             skip_hash,
@@ -1646,48 +1694,54 @@ impl<S: KeyValueStore> ChainState<S> {
                     *difficulty_window = None;
                 }
             }
+            if let Some(window) = mtp_window.as_mut() {
+                if window.tip_hash == prev_hash {
+                    window.advance(hash, height, header.time, header.bits);
+                } else {
+                    *mtp_window = None;
+                }
+            }
         } else {
             *difficulty_window = None;
+            *mtp_window = None;
         }
 
-        Ok(entry)
+        Ok((hash, entry))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_header_with_pending(
         &self,
         header: &fluxd_primitives::block::BlockHeader,
         params: &ConsensusParams,
         pending: &mut HashMap<Hash256, HeaderEntry>,
         check_pow: bool,
+        reorg_guard: Option<(i32, Option<i32>)>,
         difficulty_window: &mut Option<DifficultyWindow>,
         mtp_window: &mut Option<MtpWindow>,
-    ) -> Result<HeaderEntry, ChainStateError> {
+    ) -> Result<(Hash256, HeaderEntry), ChainStateError> {
         let hash = header.hash();
         if let Some(existing) = pending.get(&hash) {
-            return Ok(existing.clone());
+            return Ok((hash, existing.clone()));
         }
-        if let Some(existing) = self.index.get_header(&hash)? {
+        if let Some(existing) = self.header_entry(&hash)? {
             if header.is_pon() {
                 let prev_hash = header.prev_block;
                 let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
                 if !is_genesis {
-                    if let Some(prev_entry) = pending
-                        .get(&prev_hash)
-                        .cloned()
-                        .or_else(|| self.index.get_header(&prev_hash).ok().flatten())
-                    {
+                    if let Some(prev_entry) = header_entry_with_pending(self, Some(pending), &prev_hash)? {
                         let prev_chainwork = prev_entry.chainwork_value();
                         let work = primitive_types::U256::from(1u64 << 40);
                         let expected_work = prev_chainwork + work;
                         if existing.chainwork_value() != expected_work {
                             let mut updated = existing.clone();
                             updated.chainwork = expected_work.to_big_endian();
-                            return Ok(updated);
+                            return Ok((hash, updated));
                         }
                     }
                 }
             }
-            return Ok(existing);
+            return Ok((hash, existing));
         }
 
         let prev_hash = header.prev_block;
@@ -1695,13 +1749,10 @@ impl<S: KeyValueStore> ChainState<S> {
         let prev_entry = if is_genesis {
             None
         } else {
-            Some(match pending.get(&prev_hash) {
-                Some(entry) => entry.clone(),
-                None => self
-                    .index
-                    .get_header(&prev_hash)?
+            Some(
+                header_entry_with_pending(self, Some(pending), &prev_hash)?
                     .ok_or(ChainStateError::MissingHeader)?,
-            })
+            )
         };
         let (height, prev_chainwork) = match prev_entry.as_ref() {
             Some(entry) => (entry.height + 1, entry.chainwork_value()),
@@ -1718,13 +1769,13 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        if let Some(best_block) = self.index.best_block()? {
-            let reorg_depth = best_block.height as i64 - (height as i64 - 1);
-            if reorg_depth >= max_reorg_depth(best_block.height as i64) {
+        if let Some((best_block_height, last_checkpoint_height)) = reorg_guard {
+            let reorg_depth = best_block_height as i64 - (height as i64 - 1);
+            if reorg_depth >= max_reorg_depth(best_block_height as i64) {
                 return Err(ChainStateError::InvalidHeader("reorg too deep"));
             }
-            if let Some(checkpoint) = last_checkpoint_on_chain(self, params, best_block.height) {
-                if height < checkpoint.height {
+            if let Some(cp_height) = last_checkpoint_height {
+                if height < cp_height {
                     return Err(ChainStateError::InvalidHeader(
                         "forked chain older than last checkpoint",
                     ));
@@ -1857,7 +1908,7 @@ impl<S: KeyValueStore> ChainState<S> {
             *mtp_window = None;
         }
 
-        Ok(entry)
+        Ok((hash, entry))
     }
 
     fn expected_bits(
@@ -10419,5 +10470,62 @@ mod tests {
         assert!(!chainstate
             .is_checkpoint_ancestor(&hash3, 3, &params.consensus)
             .unwrap());
+    }
+
+    #[test]
+    fn insert_headers_batch_populates_skip_pointers_for_all_headers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 1024 * 1024).unwrap();
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 1024 * 1024).unwrap();
+        let chainstate = ChainState::new(store, blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        let bits = block_bits_from_params(&params.consensus);
+
+        let mut headers = Vec::with_capacity(32);
+        let mut prev = [0u8; 32];
+        for h in 0..32i32 {
+            let header = BlockHeader {
+                version: fluxd_primitives::block::CURRENT_VERSION,
+                prev_block: prev,
+                merkle_root: [h as u8; 32],
+                final_sapling_root: [0u8; 32],
+                time: 1_700_000_000 + (h as u32) * 120,
+                bits,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            if h == 0 {
+                params.consensus.hash_genesis_block = header.hash();
+            }
+            prev = header.hash();
+            headers.push(header);
+        }
+
+        let mut batch = WriteBatch::new();
+        let inserted = chainstate
+            .insert_headers_batch_with_pow(&headers, &params.consensus, &mut batch, false)
+            .expect("insert 32 full headers in one batch");
+        chainstate.commit_batch(batch).expect("commit headers");
+
+        for (height, (hash, entry)) in inserted.iter().enumerate() {
+            if height == 0 {
+                assert_eq!(entry.skip_hash, [0u8; 32]);
+            } else {
+                let expected_skip_height = get_skip_height(height as i32) as usize;
+                assert_eq!(
+                    entry.skip_hash,
+                    inserted[expected_skip_height].0,
+                    "skip_hash mismatch at height {height}"
+                );
+            }
+            assert_eq!(
+                chainstate.header_ancestor_hash(hash, 0).unwrap(),
+                Some(inserted[0].0)
+            );
+        }
     }
 }

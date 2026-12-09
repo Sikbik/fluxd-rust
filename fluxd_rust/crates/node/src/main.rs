@@ -5691,6 +5691,32 @@ impl HeaderBatch {
             HeaderBatch::Compact(_) => HeaderBatch::Compact(Vec::new()),
         }
     }
+
+    /// Merges `other` onto the end of `self` when both batches have the same wire kind
+    /// and form a contiguous header chain (`other.first_prev_block() == self.last_hash()`).
+    fn try_extend(&mut self, other: HeaderBatch) -> Result<(), HeaderBatch> {
+        if other.is_empty() {
+            return Ok(());
+        }
+        if self.is_empty() {
+            *self = other;
+            return Ok(());
+        }
+        if self.last_hash() != other.first_prev_block() {
+            return Err(other);
+        }
+        match (self, other) {
+            (HeaderBatch::Full(dst), HeaderBatch::Full(src)) => {
+                dst.extend(src);
+                Ok(())
+            }
+            (HeaderBatch::Compact(dst), HeaderBatch::Compact(src)) => {
+                dst.extend(src);
+                Ok(())
+            }
+            (_, other) => Err(other),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6468,20 +6494,20 @@ fn prevalidate_pow_headers<S: KeyValueStore>(
 
     let threads = workers.min(jobs.len());
     let next = AtomicUsize::new(0);
-    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let error: Mutex<Option<String>> = Mutex::new(None);
 
     thread::scope(|scope| {
         for _ in 0..threads {
-            let error = Arc::clone(&error);
+            let error = &error;
+            let failed = &failed;
             let next = &next;
             let jobs = &jobs;
             scope.spawn(move || loop {
-                if let Ok(guard) = error.lock() {
-                    if guard.is_some() {
-                        break;
-                    }
+                if failed.load(AtomicOrdering::Relaxed) {
+                    break;
                 }
-                let index = next.fetch_add(1, AtomicOrdering::SeqCst);
+                let index = next.fetch_add(1, AtomicOrdering::Relaxed);
                 if index >= jobs.len() {
                     break;
                 }
@@ -6494,6 +6520,7 @@ fn prevalidate_pow_headers<S: KeyValueStore>(
                             *guard = Some(err.to_string());
                         }
                     }
+                    failed.store(true, AtomicOrdering::Release);
                     break;
                 }
             });
@@ -6521,10 +6548,41 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
     header_metrics: Arc<HeaderMetrics>,
 ) -> Result<(), String> {
     const MAX_PENDING_HEADER_BATCHES: usize = 64;
+    const MAX_COALESCED_HEADER_BATCHES: usize = 8;
     let mut pending: HashMap<Hash256, HeaderBatch> = HashMap::new();
-    while let Some(headers) = header_rx.recv().await {
+    let mut lookahead: VecDeque<HeaderBatch> = VecDeque::new();
+    loop {
+        let mut headers = match lookahead.pop_front() {
+            Some(batch) => batch,
+            None => match header_rx.recv().await {
+                Some(batch) => batch,
+                None => break,
+            },
+        };
         if headers.is_empty() {
             continue;
+        }
+        // Coalesce contiguous queued header batches (up to 8x = 16,000 compact headers or
+        // 1,280 full headers) into a single WriteBatch and parallel PoW sweep.
+        let mut coalesced = 1usize;
+        while coalesced < MAX_COALESCED_HEADER_BATCHES {
+            let next = match lookahead.pop_front() {
+                Some(batch) => batch,
+                None => match header_rx.try_recv() {
+                    Ok(batch) => batch,
+                    Err(_) => break,
+                },
+            };
+            if next.is_empty() {
+                continue;
+            }
+            match headers.try_extend(next) {
+                Ok(()) => coalesced = coalesced.saturating_add(1),
+                Err(non_contiguous) => {
+                    lookahead.push_front(non_contiguous);
+                    break;
+                }
+            }
         }
         if let Err(err) = queue_or_commit_headers(
             chainstate.as_ref(),
@@ -12496,5 +12554,41 @@ mod tests {
         let mut old_hash = [0u8; 32];
         old_hash[..4].copy_from_slice(&100i32.to_le_bytes());
         assert!(!state.pending.contains_key(&old_hash));
+    }
+
+    #[test]
+    fn header_batch_try_extend_merges_only_contiguous_matching_kind() {
+        let h1 = BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: [1u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 100,
+            bits: 0x1d00ffff,
+            nonce: [0u8; 32],
+            solution: vec![1, 2, 3],
+            nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let h2 = BlockHeader {
+            prev_block: h1.hash(),
+            time: 200,
+            ..h1.clone()
+        };
+        let h3_fork = BlockHeader {
+            prev_block: [9u8; 32],
+            time: 300,
+            ..h1.clone()
+        };
+
+        let mut b1 = HeaderBatch::Full(vec![h1]);
+        assert!(b1.try_extend(HeaderBatch::Full(vec![h2])).is_ok());
+        assert_eq!(b1.len(), 2);
+        // Fork batch must be rejected and returned intact.
+        let rejected = b1
+            .try_extend(HeaderBatch::Full(vec![h3_fork]))
+            .expect_err("non-contiguous batch must not coalesce");
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(b1.len(), 2);
     }
 }
