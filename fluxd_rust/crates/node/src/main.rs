@@ -332,6 +332,7 @@ struct Config {
     debug_fluxnode_payout_height: Option<i32>,
     debug_fluxnode_payee_candidates: Option<DebugFluxnodePayeeCandidates>,
     check_script: bool,
+    assume_valid_checkpoints: bool,
     log_level: logging::Level,
     log_format: logging::Format,
     log_timestamps: bool,
@@ -1879,6 +1880,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let flags = validation_flags(
         Arc::new(shielded_params),
         config.check_script,
+        config.assume_valid_checkpoints,
         Some(Arc::clone(&validation_metrics)),
     );
     if let Some(tx) = mempool_flags_tx.as_ref() {
@@ -4367,6 +4369,7 @@ fn parse_peer_addrs(values: &[String], default_port: u16) -> Result<Vec<SocketAd
 fn validation_flags(
     shielded_params: Arc<ShieldedParams>,
     check_script: bool,
+    assume_valid_checkpoints: bool,
     metrics: Option<Arc<ValidationMetrics>>,
 ) -> ValidationFlags {
     ValidationFlags {
@@ -4374,6 +4377,7 @@ fn validation_flags(
         check_pon: true,
         check_script,
         check_shielded: true,
+        assume_valid_checkpoints,
         shielded_params: Some(shielded_params),
         metrics,
     }
@@ -8454,6 +8458,10 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 }
             }
         };
+        let skip_expensive_checks = flags.assume_valid_checkpoints
+            && chainstate
+                .is_checkpoint_ancestor(&hash, height, &params.consensus)
+                .unwrap_or(false);
         let bytes = Arc::new(received_block.bytes);
         let job = VerifyJob {
             hash,
@@ -8462,7 +8470,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             bytes,
             pre_flags: Arc::clone(&pre_flags),
             consensus: Arc::clone(&consensus),
-            shielded_enabled,
+            shielded_enabled: shielded_enabled && !skip_expensive_checks,
             shielded_params: shielded_params.clone(),
             validation_metrics: validation_metrics.clone(),
             event_tx: event_tx.clone(),
@@ -8951,6 +8959,7 @@ where
     let mut debug_fluxnode_payout_height: Option<i32> = None;
     let mut debug_fluxnode_payee_candidates: Option<DebugFluxnodePayeeCandidates> = None;
     let mut check_script = true;
+    let mut assume_valid_checkpoints = true;
     let mut log_level = logging::Level::Info;
     let mut log_level_set = false;
     let mut log_level_explicit = false;
@@ -9298,6 +9307,9 @@ where
             }
             "--skip-script" => {
                 check_script = false;
+            }
+            "--verify-all-scripts" | "--no-assumevalid" => {
+                assume_valid_checkpoints = false;
             }
             "--miner-address" | "--mineraddress" => {
                 let value = args
@@ -10325,6 +10337,7 @@ where
         debug_fluxnode_payout_height,
         debug_fluxnode_payee_candidates,
         check_script,
+        assume_valid_checkpoints,
         log_level,
         log_format,
         log_timestamps,
@@ -10683,6 +10696,7 @@ fn usage() -> String {
         "  --debug-fluxnode-payouts  Print expected deterministic fluxnode payouts at a height, then exit",
         "  --debug-fluxnode-payee-candidates  Print ordered deterministic payee candidates for a tier+height, then exit",
         "  --skip-script  Disable script validation (testing only)",
+        "  --verify-all-scripts  Verify scripts/proofs even below checkpoints (disables C++-style assumevalid fast-path)",
         "  --network   Network selection (default: mainnet)",
         "  --miner-address  Default miner address for getblocktemplate when wallet is not available",
         "  --txconfirmtarget  Fee estimation target in blocks when paytxfee is unset (default: 2)",

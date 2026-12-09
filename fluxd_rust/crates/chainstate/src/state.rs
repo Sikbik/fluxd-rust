@@ -1032,6 +1032,40 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(Some(current_hash))
     }
 
+    /// Returns `true` if `(hash, height)` is a verified ancestor of the highest
+    /// hardcoded consensus checkpoint currently present in our header index,
+    /// matching C++ `fluxd` `ConnectBlock`'s `fExpensiveChecks` gate
+    /// (`src/main.cpp:3796-3803` + `src/checkpoints.cpp:67-80`).
+    pub fn is_checkpoint_ancestor(
+        &self,
+        hash: &Hash256,
+        height: i32,
+        consensus: &ConsensusParams,
+    ) -> Result<bool, ChainStateError> {
+        if height < 0 || consensus.checkpoints.is_empty() {
+            return Ok(false);
+        }
+        let mut last_cp: Option<(i32, Hash256)> = None;
+        for cp in consensus.checkpoints.iter().rev() {
+            if let Some(entry) = self.header_entry(&cp.hash)? {
+                if entry.height == cp.height {
+                    last_cp = Some((cp.height, cp.hash));
+                    break;
+                }
+            }
+        }
+        let Some((cp_height, cp_hash)) = last_cp else {
+            return Ok(false);
+        };
+        if height > cp_height {
+            return Ok(false);
+        }
+        if height == cp_height {
+            return Ok(*hash == cp_hash);
+        }
+        Ok(self.header_ancestor_hash(&cp_hash, height)? == Some(*hash))
+    }
+
     pub fn insert_header(
         &self,
         header: &fluxd_primitives::block::BlockHeader,
@@ -2791,8 +2825,25 @@ impl<S: KeyValueStore> ChainState<S> {
             ));
         }
 
+        let block_hash = block.header.hash();
+        let skip_expensive_checks = flags.assume_valid_checkpoints
+            && !dry_run
+            && self.is_checkpoint_ancestor(&block_hash, height, consensus)?;
+        let run_script_checks = flags.check_script && !skip_expensive_checks;
+
         let txids_owned = if !prevalidated {
-            Some(validate_block_with_txids(block, height, consensus, flags)?)
+            if skip_expensive_checks && flags.check_shielded {
+                let mut effective_flags = flags.clone();
+                effective_flags.check_shielded = false;
+                Some(validate_block_with_txids(
+                    block,
+                    height,
+                    consensus,
+                    &effective_flags,
+                )?)
+            } else {
+                Some(validate_block_with_txids(block, height, consensus, flags)?)
+            }
         } else if txids.is_some() {
             None
         } else {
@@ -3165,7 +3216,7 @@ impl<S: KeyValueStore> ChainState<S> {
                             )));
                         }
                     }
-                    if flags.check_script {
+                    if run_script_checks {
                         let spent_index = undo.spent.len();
                         block_script_checks.push(ScriptCheck {
                             tx_index: index,
@@ -3408,7 +3459,7 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        if flags.check_script && !block_script_checks.is_empty() {
+        if run_script_checks && !block_script_checks.is_empty() {
             let script_start = Instant::now();
             let result = block_script_checks.par_iter().try_for_each(|check| {
                 let tx = &block.transactions[check.tx_index];
@@ -10203,5 +10254,109 @@ mod tests {
         zero.insert(1, 1);
         assert_eq!(zero.get(&1), None);
         assert!(zero.nodes.is_empty());
+    }
+
+    #[test]
+    fn assume_valid_checkpoints_only_skips_scripts_on_verified_checkpoint_ancestors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(store, blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+
+        let h0 = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0x10; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: vec![0xaa; 32],
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = h0.hash();
+        params.consensus.hash_genesis_block = hash0;
+
+        let h1 = BlockHeader {
+            prev_block: hash0,
+            time: h0.time + 120,
+            nonce: [1u8; 32],
+            ..h0.clone()
+        };
+        let hash1 = h1.hash();
+
+        let h2 = BlockHeader {
+            prev_block: hash1,
+            time: h1.time + 120,
+            nonce: [2u8; 32],
+            ..h0.clone()
+        };
+        let hash2 = h2.hash();
+
+        // Competing side fork at height 1 (same height as h1, NOT an ancestor of checkpoint h2).
+        let h1_fork = BlockHeader {
+            prev_block: hash0,
+            time: h0.time + 121,
+            nonce: [9u8; 32],
+            ..h0.clone()
+        };
+        let hash1_fork = h1_fork.hash();
+
+        // Post-checkpoint block at height 3 (above checkpoint h2).
+        let h3 = BlockHeader {
+            prev_block: hash2,
+            time: h2.time + 120,
+            nonce: [3u8; 32],
+            ..h0.clone()
+        };
+        let hash3 = h3.hash();
+
+        params.consensus.checkpoints = vec![
+            fluxd_consensus::params::Checkpoint {
+                height: 0,
+                hash: hash0,
+            },
+            fluxd_consensus::params::Checkpoint {
+                height: 2,
+                hash: hash2,
+            },
+        ];
+
+        let mut batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[h0, h1, h2, h3], &params.consensus, &mut batch, false)
+            .expect("insert main chain headers");
+        chainstate.commit_batch(batch).expect("commit main headers");
+        let mut fork_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[h1_fork], &params.consensus, &mut fork_batch, false)
+            .expect("insert side fork header");
+        chainstate
+            .commit_batch(fork_batch)
+            .expect("commit side fork header");
+
+        // Verified ancestors of checkpoint h2 (heights 0, 1, 2) return true.
+        assert!(chainstate
+            .is_checkpoint_ancestor(&hash0, 0, &params.consensus)
+            .unwrap());
+        assert!(chainstate
+            .is_checkpoint_ancestor(&hash1, 1, &params.consensus)
+            .unwrap());
+        assert!(chainstate
+            .is_checkpoint_ancestor(&hash2, 2, &params.consensus)
+            .unwrap());
+
+        // Side fork at height 1 is NOT an ancestor of checkpoint h2.
+        assert!(!chainstate
+            .is_checkpoint_ancestor(&hash1_fork, 1, &params.consensus)
+            .unwrap());
+
+        // Block above latest checkpoint is NOT an ancestor of checkpoint h2.
+        assert!(!chainstate
+            .is_checkpoint_ancestor(&hash3, 3, &params.consensus)
+            .unwrap());
     }
 }
