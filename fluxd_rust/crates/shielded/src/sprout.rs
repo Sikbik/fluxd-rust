@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
+#[allow(dead_code)]
 pub const NOTEENCRYPTION_AUTH_BYTES: usize = 16;
 pub const ZC_NOTEPLAINTEXT_SIZE: usize = 1 + 8 + 32 + 32 + 512;
 pub const SPROUT_ENCRYPTED_NOTE_SIZE: usize = 1 + 32 + ZC_NOTE_CIPHERTEXT_SIZE + 32;

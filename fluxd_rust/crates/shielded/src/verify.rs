@@ -1,10 +1,10 @@
 use bellman::groth16::{PreparedVerifyingKey, Proof};
 use bls12_381::Bls12;
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fluxd_consensus::Hash256;
 use fluxd_primitives::transaction::{JoinSplit, SproutProof, Transaction};
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
-use group::{ff::PrimeField, GroupEncoding};
+use group::{ff::Field, ff::PrimeField, GroupEncoding};
 use sapling_crypto::{
     note::ExtractedNoteCommitment, value::ValueCommitment, SaplingVerificationContext,
 };
@@ -60,10 +60,17 @@ fn verify_joinsplit_signature(
     sig: &[u8; 64],
     sighash: &[u8; 32],
 ) -> Result<(), ShieldedError> {
+    // Matches C++ libsodium 1.0.15 `crypto_sign_ed25519_verify_detached` (`main.cpp:1434`):
+    // rejects all-zero pubkeys and non-canonical S (>= L), checks `[S]B == R + [k]A`
+    // against canonical R bytes, and does NOT reject non-zero small-order keys/R
+    // (which `ed25519_dalek::VerifyingKey::verify_strict` would reject).
+    if pubkey.iter().all(|&b| b == 0) {
+        return Err(ShieldedError::InvalidTransaction("invalid joinsplit pubkey"));
+    }
     let key = VerifyingKey::from_bytes(pubkey)
         .map_err(|_| ShieldedError::InvalidTransaction("invalid joinsplit pubkey"))?;
     let signature = Signature::from_bytes(sig);
-    key.verify_strict(sighash, &signature)
+    key.verify(sighash, &signature)
         .map_err(|_| ShieldedError::InvalidTransaction("invalid joinsplit signature"))?;
     Ok(())
 }
@@ -219,7 +226,70 @@ fn parse_cmu(bytes: &[u8; 32]) -> Result<ExtractedNoteCommitment, ShieldedError>
     )
 }
 
+fn canonicalize_pre_zip216_jubjub(bytes: &[u8; 32]) -> [u8; 32] {
+    // C++ fluxd links pre-ZIP-216 librustzcash (`06da3b9a`), which ignores the
+    // sign bit when `u == 0` (the two points `(0, +1)` and `(0, -1)`).
+    if (bytes[31] & 0x80) == 0 {
+        return *bytes;
+    }
+    let mut cleared = *bytes;
+    cleared[31] &= 0x7f;
+    let one = jubjub::Base::ONE.to_repr();
+    let neg_one = (-jubjub::Base::ONE).to_repr();
+    if cleared == one || cleared == neg_one {
+        cleared
+    } else {
+        *bytes
+    }
+}
+
 fn parse_epk(bytes: &[u8; 32]) -> Result<jubjub::ExtendedPoint, ShieldedError> {
-    Option::from(jubjub::ExtendedPoint::from_bytes(bytes))
+    let canonical = canonicalize_pre_zip216_jubjub(bytes);
+    Option::from(jubjub::ExtendedPoint::from_bytes(&canonical))
         .ok_or(ShieldedError::InvalidTransaction("sapling epk invalid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn joinsplit_ed25519_matches_libsodium_1_0_15() {
+        let sighash = [0x42u8; 32];
+
+        // Standard signature passes.
+        let sk = SigningKey::from_bytes(&[0x11; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let sig = sk.sign(&sighash).to_bytes();
+        assert!(verify_joinsplit_signature(&pk, &sig, &sighash).is_ok());
+
+        // All-zero pubkey MUST be rejected (libsodium `_crypto_sign_ed25519_is_zero`).
+        let zero_pk = [0u8; 32];
+        assert!(verify_joinsplit_signature(&zero_pk, &[0u8; 64], &sighash).is_err());
+
+        // Small-order identity pubkey (1, 0) = [1, 0, ..., 0] with R = identity, S = 0:
+        // [0]B - [k]Identity = Identity == R, so libsodium 1.0.15 accepts it while
+        // `verify_strict` would reject it.
+        let mut identity_pk = [0u8; 32];
+        identity_pk[0] = 1;
+        let mut small_order_sig = [0u8; 64];
+        small_order_sig[0] = 1; // R = identity, S = 0
+        assert!(verify_joinsplit_signature(&identity_pk, &small_order_sig, &sighash).is_ok());
+    }
+
+    #[test]
+    fn sapling_epk_accepts_pre_zip216_non_canonical_u_zero_encodings() {
+        let mut non_canon_pos_one = jubjub::Base::ONE.to_repr();
+        non_canon_pos_one[31] |= 0x80;
+        let p_pos = parse_epk(&non_canon_pos_one).expect("pre-ZIP-216 (0, +1)");
+        assert_eq!(p_pos, jubjub::ExtendedPoint::identity());
+
+        let mut non_canon_neg_one = (-jubjub::Base::ONE).to_repr();
+        non_canon_neg_one[31] |= 0x80;
+        let p_neg = parse_epk(&non_canon_neg_one).expect("pre-ZIP-216 (0, -1)");
+        let expected_neg =
+            jubjub::ExtendedPoint::from_bytes(&(-jubjub::Base::ONE).to_repr()).unwrap();
+        assert_eq!(p_neg, expected_neg);
+    }
 }
