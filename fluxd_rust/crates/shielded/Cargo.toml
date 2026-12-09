@@ -17,6 +17,7 @@ ed25519-dalek = { version = "2", features = ["std"] }
 jubjub = "0.10"
 minreq = { version = "3.0.0", default-features = false, features = ["https"] }
 rand_core = "0.6"
+rayon = "1.10"
 redjubjub = "0.8"
 sapling-crypto = "0.5"
 group = "0.13"

@@ -31,6 +31,7 @@ fluxd-script = { path = "../script" }
 fluxd-shielded = { path = "../shielded" }
 fluxd-storage = { path = "../storage", features = ["fjall"] }
 rand = "0.8"
+rayon = "1.10"
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
 zeroize = "1"

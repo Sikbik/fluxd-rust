@@ -3,9 +3,12 @@ use bellman::groth16::{verify_proof, PreparedVerifyingKey, Proof};
 use bls12_381::Bls12;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fluxd_consensus::Hash256;
-use fluxd_primitives::transaction::{JoinSplit, SproutProof, Transaction};
+use fluxd_primitives::transaction::{
+    JoinSplit, OutputDescription, SpendDescription, SproutProof, Transaction,
+};
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
 use group::{ff::Field, ff::PrimeField, Curve, GroupEncoding};
+use rayon::prelude::*;
 use sapling_crypto::{
     note::ExtractedNoteCommitment,
     value::{CommitmentSum, ValueCommitment},
@@ -41,8 +44,14 @@ pub fn verify_transaction(
 
     if has_joinsplit {
         verify_joinsplit_signature(&tx.join_split_pub_key, &tx.join_split_sig, &sighash)?;
-        for joinsplit in &tx.join_splits {
-            verify_joinsplit_proof(joinsplit, &tx.join_split_pub_key, &params.sprout_vk)?;
+        if tx.join_splits.len() >= 2 {
+            tx.join_splits.par_iter().try_for_each(|joinsplit| {
+                verify_joinsplit_proof(joinsplit, &tx.join_split_pub_key, &params.sprout_vk)
+            })?;
+        } else {
+            for joinsplit in &tx.join_splits {
+                verify_joinsplit_proof(joinsplit, &tx.join_split_pub_key, &params.sprout_vk)?;
+            }
         }
     }
 
@@ -145,95 +154,133 @@ fn joinsplit_hsig(
     out
 }
 
+fn verify_sapling_spend(
+    spend: &SpendDescription,
+    sighash: &[u8; 32],
+    spend_vk: &PreparedVerifyingKey<Bls12>,
+) -> Result<ValueCommitment, ShieldedError> {
+    let cv = parse_value_commitment(&hash256_le_bytes(&spend.cv))?;
+    let anchor = parse_anchor(&hash256_le_bytes(&spend.anchor))?;
+    let rk = parse_rk(&hash256_le_bytes(&spend.rk))?;
+    let spend_auth_sig = redjubjub::Signature::from(spend.spend_auth_sig);
+    let proof = Proof::<Bls12>::read(&spend.zkproof[..])
+        .map_err(|_| ShieldedError::InvalidTransaction("invalid sapling spend proof"))?;
+
+    let rk_affine: jubjub::AffinePoint =
+        Option::from(jubjub::AffinePoint::from_bytes(rk.into())).ok_or(
+            ShieldedError::InvalidTransaction("sapling spend auth key invalid"),
+        )?;
+    if bool::from(rk_affine.is_small_order()) {
+        return Err(ShieldedError::InvalidTransaction(
+            "sapling spend description invalid",
+        ));
+    }
+
+    if rk.verify(sighash, &spend_auth_sig).is_err() {
+        return Err(ShieldedError::InvalidTransaction(
+            "sapling spend description invalid",
+        ));
+    }
+
+    let cv_affine = cv.as_inner().to_affine();
+    let nf_bits = multipack::bytes_to_bits_le(&hash256_le_bytes(&spend.nullifier));
+    let nf_packed: Vec<bls12_381::Scalar> = multipack::compute_multipacking(&nf_bits);
+    if nf_packed.len() != 2 {
+        return Err(ShieldedError::InvalidTransaction(
+            "sapling spend description invalid",
+        ));
+    }
+    let public_input = [
+        rk_affine.get_u(),
+        rk_affine.get_v(),
+        cv_affine.get_u(),
+        cv_affine.get_v(),
+        anchor,
+        nf_packed[0],
+        nf_packed[1],
+    ];
+    if verify_proof(spend_vk, &proof, &public_input[..]).is_err() {
+        return Err(ShieldedError::InvalidTransaction(
+            "sapling spend description invalid",
+        ));
+    }
+    Ok(cv)
+}
+
+fn verify_sapling_output(
+    output: &OutputDescription,
+    output_vk: &PreparedVerifyingKey<Bls12>,
+) -> Result<ValueCommitment, ShieldedError> {
+    let cv = parse_value_commitment(&hash256_le_bytes(&output.cv))?;
+    let cmu = parse_cmu(&hash256_le_bytes(&output.cm))?;
+    let epk = parse_epk(&hash256_le_bytes(&output.ephemeral_key))?;
+    let proof = Proof::<Bls12>::read(&output.zkproof[..])
+        .map_err(|_| ShieldedError::InvalidTransaction("invalid sapling output proof"))?;
+
+    if bool::from(epk.is_small_order()) {
+        return Err(ShieldedError::InvalidTransaction(
+            "sapling output description invalid",
+        ));
+    }
+
+    let cv_affine = cv.as_inner().to_affine();
+    let epk_affine = epk.to_affine();
+    let cmu_scalar: bls12_381::Scalar =
+        Option::from(bls12_381::Scalar::from_repr(cmu.to_bytes())).ok_or(
+            ShieldedError::InvalidTransaction("sapling note commitment invalid"),
+        )?;
+    let public_input = [
+        cv_affine.get_u(),
+        cv_affine.get_v(),
+        epk_affine.get_u(),
+        epk_affine.get_v(),
+        cmu_scalar,
+    ];
+    if verify_proof(output_vk, &proof, &public_input[..]).is_err() {
+        return Err(ShieldedError::InvalidTransaction(
+            "sapling output description invalid",
+        ));
+    }
+    Ok(cv)
+}
+
 fn verify_sapling(
     tx: &Transaction,
     sighash: &[u8; 32],
     params: &ShieldedParams,
 ) -> Result<(), ShieldedError> {
     let mut cv_sum = CommitmentSum::zero();
+    let total_proofs = tx.shielded_spends.len() + tx.shielded_outputs.len();
 
-    for spend in &tx.shielded_spends {
-        let cv = parse_value_commitment(&hash256_le_bytes(&spend.cv))?;
-        let anchor = parse_anchor(&hash256_le_bytes(&spend.anchor))?;
-        let rk = parse_rk(&hash256_le_bytes(&spend.rk))?;
-        let spend_auth_sig = redjubjub::Signature::from(spend.spend_auth_sig);
-        let proof = Proof::<Bls12>::read(&spend.zkproof[..])
-            .map_err(|_| ShieldedError::InvalidTransaction("invalid sapling spend proof"))?;
-
-        let rk_affine: jubjub::AffinePoint =
-            Option::from(jubjub::AffinePoint::from_bytes(rk.into())).ok_or(
-                ShieldedError::InvalidTransaction("sapling spend auth key invalid"),
-            )?;
-        if bool::from(rk_affine.is_small_order()) {
-            return Err(ShieldedError::InvalidTransaction(
-                "sapling spend description invalid",
-            ));
+    if total_proofs >= 2 {
+        let (spend_res, output_res) = rayon::join(
+            || {
+                tx.shielded_spends
+                    .par_iter()
+                    .map(|spend| verify_sapling_spend(spend, sighash, &params.spend_vk))
+                    .collect::<Result<Vec<_>, _>>()
+            },
+            || {
+                tx.shielded_outputs
+                    .par_iter()
+                    .map(|output| verify_sapling_output(output, &params.output_vk))
+                    .collect::<Result<Vec<_>, _>>()
+            },
+        );
+        for cv in spend_res? {
+            cv_sum += &cv;
         }
-
-        cv_sum += &cv;
-
-        if rk.verify(sighash, &spend_auth_sig).is_err() {
-            return Err(ShieldedError::InvalidTransaction(
-                "sapling spend description invalid",
-            ));
+        for cv in output_res? {
+            cv_sum -= &cv;
         }
-
-        let cv_affine = cv.as_inner().to_affine();
-        let nf_bits = multipack::bytes_to_bits_le(&hash256_le_bytes(&spend.nullifier));
-        let nf_packed: Vec<bls12_381::Scalar> = multipack::compute_multipacking(&nf_bits);
-        if nf_packed.len() != 2 {
-            return Err(ShieldedError::InvalidTransaction(
-                "sapling spend description invalid",
-            ));
+    } else {
+        for spend in &tx.shielded_spends {
+            let cv = verify_sapling_spend(spend, sighash, &params.spend_vk)?;
+            cv_sum += &cv;
         }
-        let public_input = [
-            rk_affine.get_u(),
-            rk_affine.get_v(),
-            cv_affine.get_u(),
-            cv_affine.get_v(),
-            anchor,
-            nf_packed[0],
-            nf_packed[1],
-        ];
-        if verify_proof(&params.spend_vk, &proof, &public_input[..]).is_err() {
-            return Err(ShieldedError::InvalidTransaction(
-                "sapling spend description invalid",
-            ));
-        }
-    }
-
-    for output in &tx.shielded_outputs {
-        let cv = parse_value_commitment(&hash256_le_bytes(&output.cv))?;
-        let cmu = parse_cmu(&hash256_le_bytes(&output.cm))?;
-        let epk = parse_epk(&hash256_le_bytes(&output.ephemeral_key))?;
-        let proof = Proof::<Bls12>::read(&output.zkproof[..])
-            .map_err(|_| ShieldedError::InvalidTransaction("invalid sapling output proof"))?;
-
-        if bool::from(epk.is_small_order()) {
-            return Err(ShieldedError::InvalidTransaction(
-                "sapling output description invalid",
-            ));
-        }
-
-        cv_sum -= &cv;
-
-        let cv_affine = cv.as_inner().to_affine();
-        let epk_affine = epk.to_affine();
-        let cmu_scalar: bls12_381::Scalar =
-            Option::from(bls12_381::Scalar::from_repr(cmu.to_bytes())).ok_or(
-                ShieldedError::InvalidTransaction("sapling note commitment invalid"),
-            )?;
-        let public_input = [
-            cv_affine.get_u(),
-            cv_affine.get_v(),
-            epk_affine.get_u(),
-            epk_affine.get_v(),
-            cmu_scalar,
-        ];
-        if verify_proof(&params.output_vk, &proof, &public_input[..]).is_err() {
-            return Err(ShieldedError::InvalidTransaction(
-                "sapling output description invalid",
-            ));
+        for output in &tx.shielded_outputs {
+            let cv = verify_sapling_output(output, &params.output_vk)?;
+            cv_sum -= &cv;
         }
     }
 

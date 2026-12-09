@@ -7579,15 +7579,33 @@ fn verify_shielded_block(
     shielded_params: &ShieldedParams,
     metrics: Option<&ValidationMetrics>,
 ) -> Result<(), String> {
+    use rayon::prelude::*;
+
     let branch_id = current_epoch_branch_id(height, &consensus.upgrades);
-    for tx in &block.transactions {
-        if !tx_needs_shielded(tx) {
-            continue;
-        }
-        let start = Instant::now();
-        verify_transaction(tx, branch_id, shielded_params).map_err(|err| err.to_string())?;
-        if let Some(metrics) = metrics {
-            metrics.record_shielded(start.elapsed());
+    let shielded_txs: Vec<&Transaction> = block
+        .transactions
+        .iter()
+        .filter(|tx| tx_needs_shielded(tx))
+        .collect();
+    if shielded_txs.len() >= 2 {
+        shielded_txs
+            .par_iter()
+            .try_for_each(|tx| -> Result<(), String> {
+                let start = Instant::now();
+                verify_transaction(tx, branch_id, shielded_params)
+                    .map_err(|err| err.to_string())?;
+                if let Some(metrics) = metrics {
+                    metrics.record_shielded(start.elapsed());
+                }
+                Ok(())
+            })?;
+    } else {
+        for tx in shielded_txs {
+            let start = Instant::now();
+            verify_transaction(tx, branch_id, shielded_params).map_err(|err| err.to_string())?;
+            if let Some(metrics) = metrics {
+                metrics.record_shielded(start.elapsed());
+            }
         }
     }
     Ok(())
