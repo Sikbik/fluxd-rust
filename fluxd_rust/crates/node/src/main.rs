@@ -40,6 +40,7 @@ macro_rules! log_trace {
 }
 
 mod active_fluxnode;
+pub mod bip324;
 mod cli;
 mod dashboard;
 mod db_info;
@@ -652,21 +653,35 @@ impl AddrBook {
     }
 
     fn insert_many(&self, addrs: Vec<SocketAddr>) -> usize {
+        const MAX_ADDRS_PER_NETGROUP: usize = 64;
         if addrs.is_empty() {
             return 0;
         }
         let now = unix_now_secs();
         let mut inserted = 0;
         if let Ok(mut book) = self.entries.lock() {
+            let mut netgroup_counts: HashMap<u64, usize> = HashMap::new();
+            for existing in book.keys() {
+                *netgroup_counts.entry(addr_bucket_key(existing)).or_insert(0) += 1;
+            }
             for addr in addrs {
                 if addr.port() == 0 {
                     continue;
                 }
-                if !book.contains_key(&addr) && book.len() >= ADDR_BOOK_MAX {
-                    prune_addr_book(&mut book, now);
-                    if book.len() >= ADDR_BOOK_MAX {
-                        break;
+                let is_new = !book.contains_key(&addr);
+                if is_new {
+                    let group = addr_bucket_key(&addr);
+                    let group_count = netgroup_counts.get(&group).copied().unwrap_or(0);
+                    if group_count >= MAX_ADDRS_PER_NETGROUP {
+                        continue;
                     }
+                    if book.len() >= ADDR_BOOK_MAX {
+                        prune_addr_book(&mut book, now);
+                        if book.len() >= ADDR_BOOK_MAX {
+                            break;
+                        }
+                    }
+                    *netgroup_counts.entry(group).or_insert(0) += 1;
                 }
                 let entry = book.entry(addr).or_default();
                 if entry.last_seen == 0 {
@@ -682,22 +697,34 @@ impl AddrBook {
     }
 
     fn load_entries(&self, entries: Vec<(SocketAddr, AddrBookEntry)>) -> usize {
+        const MAX_ADDRS_PER_NETGROUP: usize = 64;
         if entries.is_empty() {
             return 0;
         }
         let now = unix_now_secs();
         let mut inserted = 0;
         if let Ok(mut book) = self.entries.lock() {
+            let mut netgroup_counts: HashMap<u64, usize> = HashMap::new();
+            for existing in book.keys() {
+                *netgroup_counts.entry(addr_bucket_key(existing)).or_insert(0) += 1;
+            }
             for (addr, mut entry) in entries {
                 if addr.port() == 0 {
                     continue;
                 }
                 entry.last_attempt = 0;
-                if !book.contains_key(&addr) && book.len() >= ADDR_BOOK_MAX {
-                    prune_addr_book(&mut book, now);
-                    if book.len() >= ADDR_BOOK_MAX {
-                        break;
+                if !book.contains_key(&addr) {
+                    let group = addr_bucket_key(&addr);
+                    if netgroup_counts.get(&group).copied().unwrap_or(0) >= MAX_ADDRS_PER_NETGROUP {
+                        continue;
                     }
+                    if book.len() >= ADDR_BOOK_MAX {
+                        prune_addr_book(&mut book, now);
+                        if book.len() >= ADDR_BOOK_MAX {
+                            break;
+                        }
+                    }
+                    *netgroup_counts.entry(group).or_insert(0) += 1;
                 }
                 match book.get_mut(&addr) {
                     Some(existing) => merge_addr_entry(existing, &entry),
@@ -767,23 +794,38 @@ impl AddrBook {
         let mut tried_lists = to_bucket_lists(tried_buckets);
         let mut new_lists = to_bucket_lists(new_buckets);
 
-        fn take_round_robin(
+        fn take_round_robin_diverse(
             buckets: &mut Vec<Vec<SocketAddr>>,
             count: usize,
+            seen_groups: &mut HashSet<u64>,
+            strict_unique: bool,
             out: &mut Vec<SocketAddr>,
         ) {
-            if count == 0 {
+            if count == 0 || buckets.is_empty() {
                 return;
             }
             buckets.shuffle(&mut rand::thread_rng());
             let target_len = out.len().saturating_add(count);
             let mut idx = 0usize;
+            let mut skipped_all = 0usize;
             while out.len() < target_len && !buckets.is_empty() {
                 if idx >= buckets.len() {
                     idx = 0;
                 }
-                if let Some(addr) = buckets[idx].pop() {
-                    out.push(addr);
+                if let Some(last) = buckets[idx].last().copied() {
+                    let group = addr_bucket_key(&last);
+                    if strict_unique && seen_groups.contains(&group) {
+                        skipped_all += 1;
+                        if skipped_all >= buckets.len() {
+                            break;
+                        }
+                        idx = idx.saturating_add(1);
+                        continue;
+                    }
+                    skipped_all = 0;
+                    buckets[idx].pop();
+                    seen_groups.insert(group);
+                    out.push(last);
                     idx = idx.saturating_add(1);
                 } else {
                     buckets.swap_remove(idx);
@@ -792,12 +834,19 @@ impl AddrBook {
         }
 
         let mut addrs = Vec::with_capacity(limit);
+        let mut seen_groups: HashSet<u64> = HashSet::new();
         let tried_target = limit.saturating_mul(3).saturating_div(4);
-        take_round_robin(&mut tried_lists, tried_target, &mut addrs);
+        // Pass 1: strictly distinct /16 IPv4 and /32 IPv6 netgroups across tried + new (eclipse resistance).
+        take_round_robin_diverse(&mut tried_lists, tried_target, &mut seen_groups, true, &mut addrs);
         let remaining = limit.saturating_sub(addrs.len());
-        take_round_robin(&mut new_lists, remaining, &mut addrs);
+        take_round_robin_diverse(&mut new_lists, remaining, &mut seen_groups, true, &mut addrs);
         let remaining = limit.saturating_sub(addrs.len());
-        take_round_robin(&mut tried_lists, remaining, &mut addrs);
+        take_round_robin_diverse(&mut tried_lists, remaining, &mut seen_groups, true, &mut addrs);
+        // Pass 2: if fewer unique subnets exist than requested `limit`, fill remaining slots round-robin.
+        let remaining = limit.saturating_sub(addrs.len());
+        take_round_robin_diverse(&mut tried_lists, remaining, &mut seen_groups, false, &mut addrs);
+        let remaining = limit.saturating_sub(addrs.len());
+        take_round_robin_diverse(&mut new_lists, remaining, &mut seen_groups, false, &mut addrs);
         addrs.truncate(limit);
         addrs
     }
@@ -13129,6 +13178,41 @@ mod tests {
         // When peer_a itself succeeds, its failures reset to 0.
         book.record_success_raw(peer_a, 2_000_000, 170020);
         assert_eq!(book.entries.lock().unwrap()[&peer_a].failures, 0);
+    }
+
+    #[test]
+    fn addr_book_eclipse_hardening_caps_subnet_flood_and_diversifies_sample() {
+        let book = AddrBook::default();
+        // Attacker attempts to flood 120 addresses from one /16 subnet (10.42.x.y).
+        let flood: Vec<SocketAddr> = (0u16..120)
+            .map(|i| {
+                format!("10.42.{}.{}:16125", (i / 250) + 1, (i % 250) + 1)
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        let inserted = book.insert_many(flood);
+        assert_eq!(inserted, 64, "per-/16 cap must block single-subnet table flood");
+
+        // Add 5 honest peers on distinct /16 subnets.
+        let honest: Vec<SocketAddr> = vec![
+            "20.1.0.1:16125".parse().unwrap(),
+            "30.2.0.1:16125".parse().unwrap(),
+            "40.3.0.1:16125".parse().unwrap(),
+            "50.4.0.1:16125".parse().unwrap(),
+            "60.5.0.1:16125".parse().unwrap(),
+        ];
+        book.insert_many(honest);
+
+        // Sampling 6 peers must return all 6 distinct /16 netgroups (never 2 from 10.42.0.0/16).
+        let sampled = book.sample(6);
+        assert_eq!(sampled.len(), 6);
+        let distinct_groups: HashSet<u64> = sampled.iter().map(addr_bucket_key).collect();
+        assert_eq!(
+            distinct_groups.len(),
+            6,
+            "pass 1 sampling must enforce strict /16 netgroup diversity"
+        );
     }
 
     #[test]
