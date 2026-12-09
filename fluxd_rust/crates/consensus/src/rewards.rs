@@ -92,12 +92,7 @@ pub fn fluxnode_tier_from_collateral(
     amount: Amount,
     params: &FluxnodeParams,
 ) -> Option<u8> {
-    for tier in 1u8..=3u8 {
-        if fluxnode_collateral_matches_tier(height, amount, tier, params) {
-            return Some(tier);
-        }
-    }
-    None
+    (1u8..=3u8).find(|&tier| fluxnode_collateral_matches_tier(height, amount, tier, params))
 }
 
 pub fn fluxnode_collateral_matches_tier(

@@ -23,6 +23,7 @@ pub struct FjallStore {
     max_journal_bytes: Option<u64>,
     fsync_interval_ms: Option<u64>,
     last_fsync_ms: AtomicU64,
+    flushes_completed: AtomicU64,
 }
 
 struct FjallSnapshot {
@@ -220,6 +221,7 @@ impl FjallStore {
             max_journal_bytes: options.journal_bytes,
             fsync_interval_ms: options.fsync_ms.map(u64::from),
             last_fsync_ms: AtomicU64::new(now_millis()),
+            flushes_completed: AtomicU64::new(0),
         })
     }
 
@@ -248,7 +250,7 @@ impl FjallStore {
             journal_count: self.db.journal_count() as u64,
             journal_disk_space_bytes: self.db.journal_disk_space().unwrap_or(0),
             max_journal_bytes: self.max_journal_bytes,
-            flushes_completed: self.db.outstanding_flushes() as u64,
+            flushes_completed: self.flushes_completed.load(Ordering::Relaxed),
             active_compactions: self.db.active_compactions() as u64,
             compactions_completed: self.db.compactions_completed() as u64,
             time_compacting_us: self.db.time_compacting().as_micros() as u64,
@@ -347,6 +349,7 @@ impl KeyValueStore for FjallStore {
     fn sync(&self) -> Result<(), StoreError> {
         self.db.persist(PersistMode::SyncData).map_err(map_err)?;
         self.last_fsync_ms.store(now_millis(), Ordering::Relaxed);
+        self.flushes_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -383,6 +386,7 @@ impl KeyValueStore for FjallStore {
         fjall_batch.commit().map_err(map_err)?;
         if let Some(now) = sync_now_ms {
             self.last_fsync_ms.store(now, Ordering::Relaxed);
+            self.flushes_completed.fetch_add(1, Ordering::Relaxed);
         }
         let elapsed = commit_start.elapsed();
         if elapsed >= SLOW_COMMIT_THRESHOLD {

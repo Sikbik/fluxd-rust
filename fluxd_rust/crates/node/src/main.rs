@@ -7386,6 +7386,11 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             last_progress_at = Instant::now();
         }
         let (gap, best_header_height) = header_gap(chainstate.as_ref())?;
+        if gap == 0 {
+            // While synced at tip waiting for the next 30s PoN block, idle wait time must
+            // not trip the block-download stall timer the instant the next header arrives.
+            last_progress_at = Instant::now();
+        }
 
         if peer_ctx.registry.take_disconnect_request(block_peer.addr()) {
             let addr = block_peer.addr();

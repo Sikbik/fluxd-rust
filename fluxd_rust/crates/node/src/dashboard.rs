@@ -194,6 +194,8 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 version: i32,
                 start_height: i32,
                 user_agent: String,
+                bytes_recv: u64,
+                bytes_sent: u64,
             }
             let peers = peer_registry.snapshot();
             let view = peers
@@ -210,6 +212,8 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                     version: peer.version,
                     start_height: peer.start_height,
                     user_agent: peer.user_agent,
+                    bytes_recv: peer.bytes_recv,
+                    bytes_sent: peer.bytes_sent,
                 })
                 .collect::<Vec<_>>();
             match serde_json::to_string(&view) {
