@@ -145,6 +145,21 @@ impl std::fmt::Display for ChainStateError {
 
 impl std::error::Error for ChainStateError {}
 
+impl ChainStateError {
+    /// Returns true for block-rejection errors that are NOT committed to the block header hash
+    /// (PON/emergency signature failures per C++ commit 4e9368147, and CVE-2012-2459 merkle/tx
+    /// malleability errors). Callers must never permanently mark the block hash as STATUS_FAILED.
+    pub fn is_non_poisoning_block_error(&self) -> bool {
+        match self {
+            ChainStateError::Validation(ValidationError::Pon(err)) => err.is_signature_failure(),
+            ChainStateError::Validation(
+                ValidationError::MerkleMismatch | ValidationError::DuplicateTransaction,
+            ) => true,
+            _ => false,
+        }
+    }
+}
+
 impl From<ValidationError> for ChainStateError {
     fn from(err: ValidationError) -> Self {
         ChainStateError::Validation(err)
@@ -950,7 +965,9 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(existing.clone());
         }
         if let Some(existing) = self.index.get_header(&hash)? {
-            if self.options.store_block_headers {
+            if self.options.store_block_headers
+                && self.store.get(Column::BlockHeader, &hash)?.is_none()
+            {
                 batch.put(
                     Column::BlockHeader,
                     hash.to_vec(),
@@ -1280,6 +1297,13 @@ impl<S: KeyValueStore> ChainState<S> {
             let reorg_depth = best_block.height as i64 - (height as i64 - 1);
             if reorg_depth >= max_reorg_depth(best_block.height as i64) {
                 return Err(ChainStateError::InvalidHeader("reorg too deep"));
+            }
+            if let Some(checkpoint) = last_checkpoint_on_chain(self, params, best_block.height) {
+                if height < checkpoint.height {
+                    return Err(ChainStateError::InvalidHeader(
+                        "forked chain older than last checkpoint",
+                    ));
+                }
             }
         }
 
@@ -2381,16 +2405,20 @@ impl<S: KeyValueStore> ChainState<S> {
             && network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon)
         {
             let pon_sig_start = Instant::now();
-            let operator_pubkey = self
-                .operator_pubkey_bytes(&block.header.nodes_collateral)?
-                .ok_or(ChainStateError::InvalidHeader(
-                    "missing fluxnode entry for pon signature",
-                ))?;
-            pon_validation::validate_pon_signature(
-                &block.header,
-                consensus,
-                operator_pubkey.as_ref(),
-            )?;
+            if pon_validation::is_pon_signature_bypass(&block.header, consensus) {
+                pon_validation::validate_pon_signature(&block.header, consensus, &[])?;
+            } else {
+                let operator_pubkey = self
+                    .operator_pubkey_bytes(&block.header.nodes_collateral)?
+                    .ok_or(ChainStateError::InvalidHeader(
+                        "missing fluxnode entry for pon signature",
+                    ))?;
+                pon_validation::validate_pon_signature(
+                    &block.header,
+                    consensus,
+                    operator_pubkey.as_ref(),
+                )?;
+            }
             pon_sig_time = pon_sig_start.elapsed();
             pon_sig_blocks = 1;
         }
@@ -7410,5 +7438,103 @@ mod tests {
                 &mut start_meta,
             )
             .expect("confirm valid");
+    }
+
+    #[test]
+    fn duplicate_pon_header_does_not_overwrite_stored_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 1024 * 1024).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 1024 * 1024).expect("undo");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+
+        let genesis_header = fluxd_primitives::block::BlockHeader {
+            version: 4,
+            prev_block: [0u8; 32],
+            merkle_root: [0x01; 32],
+            final_sapling_root: [0u8; 32],
+            time: params.consensus.genesis_time as u32,
+            bits: 0x207fffff,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let genesis_hash = genesis_header.hash();
+        params.consensus.hash_genesis_block = genesis_hash;
+        params.consensus.checkpoints.clear();
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+
+        let mut batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[genesis_header.clone()],
+                &params.consensus,
+                &mut batch,
+                false,
+            )
+            .expect("insert genesis");
+        store.write_batch(&batch).expect("commit genesis");
+
+        let original_sig = vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+        let header1 = fluxd_primitives::block::BlockHeader {
+            version: fluxd_primitives::block::PON_VERSION,
+            prev_block: genesis_hash,
+            merkle_root: [0x11; 32],
+            final_sapling_root: [0u8; 32],
+            time: genesis_header.time + 30,
+            bits: 0x207fffff,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint {
+                hash: [0x22; 32],
+                index: 0,
+            },
+            block_sig: original_sig.clone(),
+        };
+        let hash = header1.hash();
+        let mut batch1 = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[header1.clone()], &params.consensus, &mut batch1, false)
+            .expect("insert pon header");
+        store.write_batch(&batch1).expect("commit pon header");
+
+        // Same header hash with tampered block_sig must NOT overwrite stored BlockHeader.
+        let mut header2 = header1;
+        header2.block_sig = vec![0xde, 0xad, 0xbe, 0xef];
+        assert_eq!(header2.hash(), hash);
+        let mut batch2 = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[header2], &params.consensus, &mut batch2, false)
+            .expect("duplicate header");
+        store.write_batch(&batch2).expect("commit duplicate");
+
+        let stored_raw = store
+            .get(Column::BlockHeader, &hash)
+            .expect("get header")
+            .expect("header present");
+        let decoded =
+            fluxd_primitives::block::BlockHeader::consensus_decode(&stored_raw).expect("decode");
+        assert_eq!(decoded.block_sig, original_sig);
+    }
+
+    #[test]
+    fn non_poisoning_error_classification_matches_cpp() {
+        let sig_err = ChainStateError::from(pon_validation::PonError::SignatureFailure(
+            "pon signature verification failed",
+        ));
+        assert!(sig_err.is_non_poisoning_block_error());
+
+        let merkle_err = ChainStateError::from(ValidationError::MerkleMismatch);
+        assert!(merkle_err.is_non_poisoning_block_error());
+
+        let dup_tx_err = ChainStateError::from(ValidationError::DuplicateTransaction);
+        assert!(dup_tx_err.is_non_poisoning_block_error());
+
+        let hdr_err = ChainStateError::from(pon_validation::PonError::InvalidHeader(
+            "pon hash does not meet target",
+        ));
+        assert!(!hdr_err.is_non_poisoning_block_error());
     }
 }
