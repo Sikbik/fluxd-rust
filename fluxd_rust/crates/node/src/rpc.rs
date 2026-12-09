@@ -13957,7 +13957,7 @@ fn rpc_getfluxnodecount<S: fluxd_storage::KeyValueStore>(
     let mut onion = 0i64;
 
     for record in records {
-        if record.confirmed_height == 0 {
+        if record.status != FluxnodeStatus::Confirmed {
             continue;
         }
         match record.tier {
@@ -14016,7 +14016,7 @@ fn rpc_viewdeterministicfluxnodelist<S: fluxd_storage::KeyValueStore>(
     for tier_id in [1u8, 2u8, 3u8] {
         let mut tier_records: Vec<&FluxnodeRecord> = records
             .iter()
-            .filter(|record| record.confirmed_height != 0 && record.tier == tier_id)
+            .filter(|record| record.status == FluxnodeStatus::Confirmed && record.tier == tier_id)
             .collect();
         tier_records.sort_by(|a, b| {
             let a_cmp = if a.last_paid_height > 0 {
@@ -18231,7 +18231,11 @@ mod tests {
                 version_group_id: 0,
                 vin: vec![TxIn {
                     prevout: OutPoint::null(),
-                    script_sig: Vec::new(),
+                    script_sig: {
+                        let mut sig = vec![0x04];
+                        sig.extend_from_slice(&height.to_le_bytes());
+                        sig
+                    },
                     sequence: u32::MAX,
                 }],
                 vout,
@@ -21902,7 +21906,11 @@ mod tests {
             version_group_id: 0,
             vin: vec![TxIn {
                 prevout: OutPoint::null(),
-                script_sig: Vec::new(),
+                script_sig: {
+                    let mut sig = vec![0x04];
+                    sig.extend_from_slice(&height.to_le_bytes());
+                    sig
+                },
                 sequence: u32::MAX,
             }],
             vout,

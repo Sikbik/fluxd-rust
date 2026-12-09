@@ -9918,7 +9918,11 @@ mod tests {
             version_group_id: 0,
             vin: vec![TxIn {
                 prevout: OutPoint::null(),
-                script_sig: Vec::new(),
+                script_sig: {
+                    let mut sig = vec![0x04];
+                    sig.extend_from_slice(&height.to_le_bytes());
+                    sig
+                },
                 sequence: u32::MAX,
             }],
             vout,
