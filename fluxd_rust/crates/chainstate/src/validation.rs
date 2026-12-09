@@ -354,6 +354,16 @@ fn validate_merkle_root(block: &Block, txids: &[Hash256]) -> Result<(), Validati
     Ok(())
 }
 
+pub fn check_transaction(
+    tx: &Transaction,
+    height: i32,
+    params: &ConsensusParams,
+    branch_id: u32,
+    flags: &ValidationFlags,
+) -> Result<(), ValidationError> {
+    validate_transaction(tx, is_coinbase_tx(tx), height, params, branch_id, flags)
+}
+
 fn validate_transaction(
     tx: &Transaction,
     is_coinbase: bool,
