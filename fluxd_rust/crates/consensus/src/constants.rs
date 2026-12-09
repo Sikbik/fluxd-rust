@@ -66,8 +66,16 @@ pub const LOCKTIME_MEDIAN_TIME_PAST: u32 = 1 << 1;
 /// Standard locktime verify flags used by non-consensus code.
 pub const STANDARD_LOCKTIME_VERIFY_FLAGS: u32 = LOCKTIME_MEDIAN_TIME_PAST;
 
-/// Current network protocol version for P2P messages.
-pub const PROTOCOL_VERSION: i32 = 170_020;
+/// Current network protocol version for P2P messages (Flux v9.1.0).
+pub const PROTOCOL_VERSION: i32 = 170_021;
+/// Minimum peer protocol version supporting BIP 130 `sendheaders`.
+pub const SENDHEADERS_VERSION: i32 = 170_021;
+/// Minimum peer protocol version supporting BIP 152 `sendcmpct` / `cmpctblock`.
+pub const SENDCMPCT_VERSION: i32 = 170_021;
+/// Minimum peer protocol version supporting `cmpheaders` checkpointed header sync.
+pub const CMPHEADERS_VERSION: i32 = 170_021;
+/// Maximum depth from tip for serving/accepting BIP 152 compact blocks (~50m on 30s PON).
+pub const MAX_CMPCTBLOCK_DEPTH: i32 = 100;
 
 /// Message magic used for `SignMessage`/`VerifyMessage` style signatures.
 ///

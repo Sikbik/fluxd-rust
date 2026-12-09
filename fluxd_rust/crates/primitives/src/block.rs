@@ -130,6 +130,105 @@ impl BlockHeader {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactBlockHeader {
+    pub header: BlockHeader,
+    /// Actual block hash. For PoW blocks (`version < PON_VERSION`), `header.solution`
+    /// is omitted on the wire so the sender provides `hash_block` (verified against checkpoints).
+    /// For PON blocks (`version >= PON_VERSION`), `hash_block == header.hash()`.
+    pub hash_block: Hash256,
+}
+
+impl CompactBlockHeader {
+    pub fn from_header(header: BlockHeader) -> Self {
+        let hash_block = header.hash();
+        Self { header, hash_block }
+    }
+
+    pub fn block_hash(&self) -> Hash256 {
+        if self.header.is_pon() {
+            self.header.hash()
+        } else {
+            self.hash_block
+        }
+    }
+
+    pub fn consensus_encode_into(&self, encoder: &mut Encoder) {
+        encoder.write_i32_le(self.header.version);
+        encoder.write_hash_le(&self.header.prev_block);
+        encoder.write_hash_le(&self.header.merkle_root);
+        encoder.write_hash_le(&self.header.final_sapling_root);
+        encoder.write_u32_le(self.header.time);
+        encoder.write_u32_le(self.header.bits);
+        if self.header.is_pon() {
+            self.header.nodes_collateral.consensus_encode(encoder);
+            encoder.write_var_bytes(&self.header.block_sig);
+        } else {
+            encoder.write_hash_le(&self.header.nonce);
+            encoder.write_hash_le(&self.hash_block);
+        }
+    }
+
+    pub fn consensus_encode(&self) -> Vec<u8> {
+        let mut encoder = Encoder::new();
+        self.consensus_encode_into(&mut encoder);
+        encoder.into_inner()
+    }
+
+    pub fn consensus_decode_from(decoder: &mut Decoder) -> Result<Self, DecodeError> {
+        let version = decoder.read_i32_le()?;
+        let prev_block = decoder.read_hash_le()?;
+        let merkle_root = decoder.read_hash_le()?;
+        let final_sapling_root = decoder.read_hash_le()?;
+        let time = decoder.read_u32_le()?;
+        let bits = decoder.read_u32_le()?;
+
+        if version >= PON_VERSION {
+            let nodes_collateral = OutPoint::consensus_decode(decoder)?;
+            let block_sig = decoder.read_var_bytes()?;
+            let header = BlockHeader {
+                version,
+                prev_block,
+                merkle_root,
+                final_sapling_root,
+                time,
+                bits,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral,
+                block_sig,
+            };
+            let hash_block = header.hash();
+            Ok(Self { header, hash_block })
+        } else {
+            let nonce = decoder.read_hash_le()?;
+            let hash_block = decoder.read_hash_le()?;
+            let header = BlockHeader {
+                version,
+                prev_block,
+                merkle_root,
+                final_sapling_root,
+                time,
+                bits,
+                nonce,
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            Ok(Self { header, hash_block })
+        }
+    }
+
+    pub fn consensus_decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut decoder = Decoder::new(bytes);
+        let item = Self::consensus_decode_from(&mut decoder)?;
+        if !decoder.is_empty() {
+            return Err(DecodeError::TrailingBytes);
+        }
+        Ok(item)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Block {
     pub header: BlockHeader,
