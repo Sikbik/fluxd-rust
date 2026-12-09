@@ -5,26 +5,26 @@ services:
       dockerfile: Dockerfile
     image: fluxd-rust:local
     restart: unless-stopped
+    stop_grace_period: 45s
     volumes:
       - ./data:/data
+    # Hardware profile auto-scales dynamically to available CPU cores and RAM.
+    # Add --txindex for FluxNode operation or --explorer for full Insight APIs.
     command:
+      - --headless
       - --network
       - mainnet
-      - --backend
-      - fjall
       - --data-dir
       - /data
       - --params-dir
       - /data/params
       - --fetch-params
-      - --profile
-      - high
       - --rpc-addr
       - 0.0.0.0:16124
       - --dashboard-addr
       - 0.0.0.0:8080
     ports:
-      # P2P is public; RPC + dashboard are localhost-only by default.
+      # P2P is public; RPC + dashboard stay localhost-only by default.
       - "16125:16125"
       - "127.0.0.1:16124:16124"
       - "127.0.0.1:8080:8080"

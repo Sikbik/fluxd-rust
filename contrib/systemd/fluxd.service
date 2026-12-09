@@ -1,5 +1,5 @@
 [Unit]
-Description=fluxd-rust daemon
+Description=fluxd-rust Flux Full Node
 After=network-online.target
 Wants=network-online.target
 
@@ -11,7 +11,9 @@ Group=fluxd
 StateDirectory=fluxd
 WorkingDirectory=/var/lib/fluxd
 
-ExecStart=/usr/local/bin/fluxd --network mainnet --backend fjall --data-dir /var/lib/fluxd --params-dir /var/lib/fluxd/params --fetch-params --rpc-addr 127.0.0.1:16124 --dashboard-addr 127.0.0.1:8080
+# Auto-scales CPU workers and memory caches to host hardware.
+# Append --txindex for FluxNode setups or --explorer for Insight explorer APIs.
+ExecStart=/usr/local/bin/fluxd-rust --headless --network mainnet --data-dir /var/lib/fluxd --params-dir /var/lib/fluxd/params --fetch-params --rpc-addr 127.0.0.1:16124 --dashboard-addr 127.0.0.1:8080
 
 Restart=on-failure
 RestartSec=5
