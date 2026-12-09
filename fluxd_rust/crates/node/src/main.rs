@@ -831,7 +831,7 @@ struct VerifyResult {
     bytes: Arc<Vec<u8>>,
     txids: Vec<fluxd_consensus::Hash256>,
     needs_shielded: bool,
-    error: Option<String>,
+    error: Option<(String, bool)>,
 }
 
 struct ShieldedJob {
@@ -5698,22 +5698,30 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
     header_cursor: Arc<Mutex<HeaderCursor>>,
     header_metrics: Arc<HeaderMetrics>,
 ) -> Result<(), String> {
+    const MAX_PENDING_HEADER_BATCHES: usize = 64;
     let mut pending: HashMap<Hash256, Vec<BlockHeader>> = HashMap::new();
     while let Some(headers) = header_rx.recv().await {
         if headers.is_empty() {
             continue;
         }
-        queue_or_commit_headers(
+        if let Err(err) = queue_or_commit_headers(
             chainstate.as_ref(),
             params.as_ref(),
             &write_lock,
             &mut pending,
+            MAX_PENDING_HEADER_BATCHES,
             header_lead,
             header_verify_workers,
             &header_metrics,
             headers,
-        )?;
-        drain_ready_header_batches(
+        ) {
+            if err.contains("write lock poisoned") {
+                return Err(err);
+            }
+            log_warn!("header commit rejected peer batch (continuing): {err}");
+            continue;
+        }
+        if let Err(err) = drain_ready_header_batches(
             chainstate.as_ref(),
             params.as_ref(),
             &write_lock,
@@ -5721,8 +5729,15 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
             header_lead,
             header_verify_workers,
             &header_metrics,
-        )?;
-        refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
+        ) {
+            if err.contains("write lock poisoned") {
+                return Err(err);
+            }
+            log_warn!("header drain rejected peer batch (continuing): {err}");
+        }
+        if let Err(err) = refresh_header_cursor(chainstate.as_ref(), &header_cursor) {
+            log_warn!("header cursor refresh failed (continuing): {err}");
+        }
     }
     Ok(())
 }
@@ -5733,6 +5748,7 @@ fn queue_or_commit_headers<S: KeyValueStore>(
     params: &ChainParams,
     write_lock: &Mutex<()>,
     pending: &mut HashMap<Hash256, Vec<BlockHeader>>,
+    max_pending_batches: usize,
     header_lead: i32,
     header_verify_workers: usize,
     header_metrics: &HeaderMetrics,
@@ -5751,6 +5767,10 @@ fn queue_or_commit_headers<S: KeyValueStore>(
             .is_some()
     };
     if !prev_exists {
+        if pending.len() >= max_pending_batches {
+            log_debug!("header batch dropped (pending orphan queue full)");
+            return Ok(());
+        }
         if pending.is_empty() {
             log_debug!("header batch queued (prev missing)");
         }
@@ -6206,6 +6226,7 @@ fn is_transient_block_error(err: &str) -> bool {
         "broken pipe",
         "reset by peer",
         "invalid magic",
+        "invalid block",
         "payload",
         "eof",
     ]
@@ -6218,7 +6239,7 @@ fn block_peer_ban_secs(err: &str) -> Option<u64> {
     if err.contains("notfound") {
         return Some(BLOCK_PEER_BAN_SECS_NOTFOUND);
     }
-    if err.contains("reject") {
+    if err.contains("reject") || err.contains("invalid block") || err.contains("invalid magic") {
         return Some(BLOCK_PEER_BAN_SECS_PROTOCOL);
     }
     if err.contains("stalled") || err.contains("timeout") || err.contains("timed out") {
@@ -7172,7 +7193,7 @@ async fn fetch_blocks_on_peer_queue_inner(
                     Err(err) => {
                         return BlockPeerFetchOutcome {
                             received,
-                            error: Some(err.to_string()),
+                            error: Some(format!("peer invalid block decode: {err}")),
                         };
                     }
                 };
@@ -7296,7 +7317,8 @@ async fn fetch_blocks_on_peer_inner(
         match command.as_str() {
             "block" => {
                 let bytes = payload;
-                let block = Block::consensus_decode(&bytes).map_err(|err| err.to_string())?;
+                let block = Block::consensus_decode(&bytes)
+                    .map_err(|err| format!("peer invalid block decode: {err}"))?;
                 let hash = block.header.hash();
                 let mut matched = false;
                 if let Some(pos) = inflight.iter_mut().position(|set| set.contains(&hash)) {
@@ -7409,7 +7431,13 @@ fn connect_pending<S: KeyValueStore>(
                     Some(block_size),
                 ) {
                     Ok(txids) => (txids, None),
-                    Err(err) => (Vec::new(), Some(err.to_string())),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let non_poisoning =
+                            fluxd_chainstate::state::ChainStateError::from(err)
+                                .is_non_poisoning_block_error();
+                        (Vec::new(), Some((msg, non_poisoning)))
+                    }
                 };
                 let mut needs_shielded = false;
                 if error.is_none() && shielded_enabled && block_needs_shielded(job.block.as_ref()) {
@@ -7427,7 +7455,7 @@ fn connect_pending<S: KeyValueStore>(
                             bytes: job.bytes,
                             txids,
                             needs_shielded,
-                            error: Some("shielded queue closed".to_string()),
+                            error: Some(("shielded queue closed".to_string(), true)),
                         }));
                         continue;
                     }
@@ -7548,7 +7576,39 @@ fn connect_pending<S: KeyValueStore>(
                     reorg_to_best_header(chainstate, write_lock)?;
                     return Ok(());
                 }
-                Err(err) => return Err(err.to_string()),
+                Err(err) => {
+                    let is_local_fatal = matches!(
+                        err,
+                        fluxd_chainstate::state::ChainStateError::Store(_)
+                            | fluxd_chainstate::state::ChainStateError::FlatFile(_)
+                            | fluxd_chainstate::state::ChainStateError::CorruptIndex(_)
+                    );
+                    if is_local_fatal {
+                        return Err(err.to_string());
+                    }
+                    let non_poisoning = err.is_non_poisoning_block_error();
+                    if !non_poisoning {
+                        if let Ok(_guard) = write_lock.lock() {
+                            let mut fail_batch = WriteBatch::new();
+                            if chainstate.mark_header_failed(&mut fail_batch, &hash).is_ok() {
+                                let _ = chainstate.commit_batch(fail_batch);
+                            }
+                        }
+                    }
+                    log_warn!(
+                        "rejecting peer invalid block at height {} ({}, non_poisoning={}): {}",
+                        verified_block.height,
+                        hash256_to_hex(&hash),
+                        non_poisoning,
+                        err
+                    );
+                    return Err(format!(
+                        "peer invalid block at height {} ({}): {}",
+                        verified_block.height,
+                        hash256_to_hex(&hash),
+                        err
+                    ));
+                }
             };
             metrics.record_verify(1, verify_start.elapsed());
 
@@ -7636,9 +7696,27 @@ fn connect_pending<S: KeyValueStore>(
         match event {
             PipelineEvent::Verify(result) => {
                 pending_verify = pending_verify.saturating_sub(1);
-                if let Some(error) = result.error {
+                if let Some((error, non_poisoning)) = result.error {
+                    if !non_poisoning {
+                        if let Ok(_guard) = write_lock.lock() {
+                            let mut fail_batch = WriteBatch::new();
+                            if chainstate
+                                .mark_header_failed(&mut fail_batch, &result.hash)
+                                .is_ok()
+                            {
+                                let _ = chainstate.commit_batch(fail_batch);
+                            }
+                        }
+                    }
+                    log_warn!(
+                        "rejecting peer invalid block during pre-validation at height {} ({}, non_poisoning={}): {}",
+                        result.height,
+                        hash256_to_hex(&result.hash),
+                        non_poisoning,
+                        error
+                    );
                     return Err(format!(
-                        "pre-validation failed at height {} ({}) : {}",
+                        "peer invalid block at height {} ({}): {}",
                         result.height,
                         hash256_to_hex(&result.hash),
                         error
@@ -7663,8 +7741,22 @@ fn connect_pending<S: KeyValueStore>(
             }
             PipelineEvent::Shielded(result) => {
                 if let Some(error) = result.error {
+                    if let Ok(_guard) = write_lock.lock() {
+                        let mut fail_batch = WriteBatch::new();
+                        if chainstate
+                            .mark_header_failed(&mut fail_batch, &result.hash)
+                            .is_ok()
+                        {
+                            let _ = chainstate.commit_batch(fail_batch);
+                        }
+                    }
+                    log_warn!(
+                        "rejecting peer invalid block (shielded verification failed for {}): {}",
+                        hash256_to_hex(&result.hash),
+                        error
+                    );
                     return Err(format!(
-                        "shielded verification failed for {}: {}",
+                        "peer invalid block (shielded verification failed for {}): {}",
                         hash256_to_hex(&result.hash),
                         error
                     ));
