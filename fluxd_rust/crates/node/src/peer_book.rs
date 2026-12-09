@@ -28,9 +28,62 @@ struct BanListEntry {
 
 const BANLIST_VERSION: u32 = 1;
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerPerf {
+    ewma_bps: f64,
+    ewma_rtt_ms: f64,
+    throughput_samples: u32,
+    rtt_samples: u32,
+}
+
+impl PeerPerf {
+    fn update_rtt(&mut self, rtt_ms: u32) {
+        let sample = rtt_ms.max(1) as f64;
+        if self.rtt_samples == 0 {
+            self.ewma_rtt_ms = sample;
+        } else {
+            self.ewma_rtt_ms = self.ewma_rtt_ms * 0.7 + sample * 0.3;
+        }
+        self.rtt_samples = self.rtt_samples.saturating_add(1);
+    }
+
+    fn update_throughput(&mut self, bytes: u64, elapsed: Duration) {
+        let secs = elapsed.as_secs_f64();
+        if bytes == 0 || secs <= 0.000_1 {
+            return;
+        }
+        let sample = (bytes as f64) / secs;
+        if self.throughput_samples == 0 {
+            self.ewma_bps = sample;
+        } else {
+            self.ewma_bps = self.ewma_bps * 0.7 + sample * 0.3;
+        }
+        self.throughput_samples = self.throughput_samples.saturating_add(1);
+    }
+
+    /// Composite ranking bonus combining throughput (MB/s) and low latency (ms).
+    fn rank_bonus(&self) -> i64 {
+        let speed_bonus = if self.throughput_samples > 0 {
+            // Up to +400 points for fast multi-MB/s peers (~40 pts per MB/s).
+            ((self.ewma_bps / (1024.0 * 1024.0)) * 40.0).min(400.0) as i64
+        } else {
+            0
+        };
+        let rtt_bonus = if self.rtt_samples > 0 {
+            // Fast (<25ms) peers get up to +60; very slow (>400ms) get penalized.
+            let clamped = self.ewma_rtt_ms.clamp(5.0, 2000.0);
+            ((120.0 - (clamped / 3.0)).clamp(-80.0, 60.0)) as i64
+        } else {
+            0
+        };
+        speed_bonus + rtt_bonus
+    }
+}
+
 #[derive(Default)]
 pub struct HeaderPeerBook {
     scores: Mutex<HashMap<SocketAddr, i32>>,
+    perf: Mutex<HashMap<SocketAddr, PeerPerf>>,
     banned: Mutex<HashMap<SocketAddr, SystemTime>>,
     revision: AtomicU64,
 }
@@ -48,6 +101,26 @@ impl HeaderPeerBook {
             let entry = scores.entry(addr).or_insert(0);
             *entry = entry.saturating_sub(1);
         }
+    }
+
+    pub fn record_rtt(&self, addr: SocketAddr, rtt_ms: u32) {
+        if let Ok(mut perf) = self.perf.lock() {
+            perf.entry(addr).or_default().update_rtt(rtt_ms);
+        }
+    }
+
+    pub fn record_throughput(&self, addr: SocketAddr, bytes: u64, elapsed: Duration) {
+        if let Ok(mut perf) = self.perf.lock() {
+            perf.entry(addr)
+                .or_default()
+                .update_throughput(bytes, elapsed);
+        }
+    }
+
+    pub fn throughput_bps(&self, addr: SocketAddr) -> Option<f64> {
+        let perf = self.perf.lock().ok()?;
+        let entry = perf.get(&addr)?;
+        (entry.throughput_samples > 0).then_some(entry.ewma_bps)
     }
 
     pub fn record_bad_chain(&self, addr: SocketAddr, ban_secs: u64) {
@@ -108,10 +181,18 @@ impl HeaderPeerBook {
             Ok(scores) => scores,
             Err(_) => return Vec::new(),
         };
-        let mut entries: Vec<(SocketAddr, i32)> = scores
+        let perf = self.perf.lock().ok();
+        let mut entries: Vec<(SocketAddr, i64)> = scores
             .iter()
             .filter(|(addr, score)| **score > 0 && !self.is_banned(**addr))
-            .map(|(addr, score)| (*addr, *score))
+            .map(|(addr, score)| {
+                let perf_bonus = perf
+                    .as_ref()
+                    .and_then(|map| map.get(addr))
+                    .map_or(0, PeerPerf::rank_bonus);
+                let composite = i64::from(*score).saturating_mul(10).saturating_add(perf_bonus);
+                (*addr, composite)
+            })
             .collect();
         entries.sort_by(|a, b| b.1.cmp(&a.1));
         entries.truncate(limit);
@@ -214,5 +295,30 @@ impl HeaderPeerBook {
             fs::rename(&tmp, path).map_err(|err| err.to_string())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferred_ranks_fast_low_rtt_peers_ahead_of_slow_peers() {
+        let book = HeaderPeerBook::default();
+        let fast: SocketAddr = "10.0.0.1:16125".parse().unwrap();
+        let slow: SocketAddr = "10.0.0.2:16125".parse().unwrap();
+
+        book.record_success(fast);
+        book.record_success(slow);
+
+        book.record_rtt(fast, 15);
+        book.record_throughput(fast, 8 * 1024 * 1024, Duration::from_secs(1));
+
+        book.record_rtt(slow, 450);
+        book.record_throughput(slow, 64 * 1024, Duration::from_secs(1));
+
+        let ranked = book.preferred(2);
+        assert_eq!(ranked, vec![fast, slow]);
+        assert!(book.throughput_bps(fast).unwrap() > 1_000_000.0);
     }
 }
