@@ -117,6 +117,7 @@ impl HeaderPeerBook {
         }
     }
 
+    #[cfg(test)]
     pub fn throughput_bps(&self, addr: SocketAddr) -> Option<f64> {
         let perf = self.perf.lock().ok()?;
         let entry = perf.get(&addr)?;

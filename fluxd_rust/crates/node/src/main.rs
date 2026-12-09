@@ -8890,7 +8890,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     let validation_metrics = flags.metrics.clone();
     let consensus = Arc::new(params.consensus.clone());
 
-    let mut received_heights = HashMap::new();
+    let mut batch_blocks: Vec<(Hash256, i32, ReceivedBlock)> = Vec::with_capacity(received.len());
     for hash in pending.iter().copied() {
         let Some(received_block) = received.remove(&hash) else {
             break;
@@ -8908,10 +8908,35 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 }
             }
         };
-        let skip_expensive_checks = flags.assume_valid_checkpoints
-            && chainstate
-                .is_checkpoint_ancestor(&hash, height, &params.consensus)
-                .unwrap_or(false);
+        batch_blocks.push((hash, height, received_block));
+    }
+    received.clear();
+
+    // O(1) batch checkpoint-ancestor fast check: if the batch forms a cryptographically
+    // contiguous prev_block chain and its tail block is a verified ancestor of a hardcoded
+    // consensus checkpoint, every block in the batch is guaranteed to be a checkpoint ancestor.
+    let batch_all_checkpoint_ancestors = flags.assume_valid_checkpoints
+        && !batch_blocks.is_empty()
+        && batch_blocks
+            .windows(2)
+            .all(|pair| pair[1].2.block.header.prev_block == pair[0].0)
+        && {
+            let (tail_hash, tail_height, _) = batch_blocks.last().expect("non-empty batch");
+            chainstate
+                .is_checkpoint_ancestor(tail_hash, *tail_height, &params.consensus)
+                .unwrap_or(false)
+        };
+
+    let mut received_heights = HashMap::with_capacity(batch_blocks.len());
+    for (hash, height, received_block) in batch_blocks {
+        let skip_expensive_checks = if batch_all_checkpoint_ancestors {
+            true
+        } else {
+            flags.assume_valid_checkpoints
+                && chainstate
+                    .is_checkpoint_ancestor(&hash, height, &params.consensus)
+                    .unwrap_or(false)
+        };
         let bytes = Arc::new(received_block.bytes);
         let job = VerifyJob {
             hash,
@@ -8928,7 +8953,6 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         verify_pool.submit(job)?;
         received_heights.insert(hash, height);
     }
-    received.clear();
     drop(event_tx);
 
     let batch_len = received_heights.len();
@@ -8949,6 +8973,12 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     let mut connect_flags = flags.clone();
     if shielded_enabled {
         connect_flags.check_shielded = false;
+    }
+    if batch_all_checkpoint_ancestors {
+        // Already proved the entire contiguous batch sits below a verified checkpoint;
+        // avoid repeating per-block skip-pointer walks inside connect_block.
+        connect_flags.check_script = false;
+        connect_flags.assume_valid_checkpoints = false;
     }
 
     while let Some(hash) = pending.front().copied() {
