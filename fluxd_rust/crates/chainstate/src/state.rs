@@ -3538,7 +3538,7 @@ impl<S: KeyValueStore> ChainState<S> {
         index_time += index_start.elapsed();
 
         let undo_encode_start = Instant::now();
-        let undo_bytes = undo.encode();
+        let undo_bytes = undo.encode_with_checksum(&block.header.prev_block);
         undo_encode_us =
             undo_encode_us.saturating_add(undo_encode_start.elapsed().as_micros() as u64);
         undo_bytes_total = undo_bytes_total.saturating_add(undo_bytes.len() as u64);
@@ -3641,9 +3641,11 @@ impl<S: KeyValueStore> ChainState<S> {
         let bytes = self.read_block(location)?;
         let block = Block::consensus_decode(&bytes)
             .map_err(|_| ChainStateError::CorruptIndex("invalid block bytes"))?;
-        let mut undo = self.block_undo(hash)?.ok_or(ChainStateError::CorruptIndex(
-            "missing block undo entry; resync required",
-        ))?;
+        let mut undo = self
+            .block_undo(hash, &block.header.prev_block)?
+            .ok_or(ChainStateError::CorruptIndex(
+                "missing block undo entry; resync required",
+            ))?;
 
         let mut batch = WriteBatch::new();
         let mut utxo_stats = self.utxo_stats_or_compute()?;
@@ -4520,10 +4522,23 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn has_block_undo(&self, hash: &Hash256) -> Result<bool, ChainStateError> {
-        Ok(self.store.get(Column::BlockUndo, hash)?.is_some())
+        let Some(bytes) = self.store.get(Column::BlockUndo, hash)? else {
+            return Ok(false);
+        };
+        if bytes.len() == 16 {
+            let Some(location) = FileLocation::decode(&bytes) else {
+                return Ok(false);
+            };
+            return Ok(self.undo.location_fits(location)?);
+        }
+        Ok(!bytes.is_empty())
     }
 
-    fn block_undo(&self, hash: &Hash256) -> Result<Option<BlockUndo>, ChainStateError> {
+    fn block_undo(
+        &self,
+        hash: &Hash256,
+        prev_block_hash: &Hash256,
+    ) -> Result<Option<BlockUndo>, ChainStateError> {
         let bytes = match self.store.get(Column::BlockUndo, hash)? {
             Some(bytes) => bytes,
             None => return Ok(None),
@@ -4532,13 +4547,13 @@ impl<S: KeyValueStore> ChainState<S> {
             let location = FileLocation::decode(&bytes)
                 .ok_or(ChainStateError::CorruptIndex("invalid block undo entry"))?;
             let undo_bytes = self.undo.read(location)?;
-            return BlockUndo::decode(&undo_bytes)
+            return BlockUndo::decode_with_checksum(&undo_bytes, prev_block_hash)
                 .map(Some)
-                .map_err(|_| ChainStateError::CorruptIndex("invalid block undo entry"));
+                .map_err(|_| ChainStateError::CorruptIndex("corrupt or mismatched block undo entry"));
         }
-        BlockUndo::decode(&bytes)
+        BlockUndo::decode_with_checksum(&bytes, prev_block_hash)
             .map(Some)
-            .map_err(|_| ChainStateError::CorruptIndex("invalid block undo entry"))
+            .map_err(|_| ChainStateError::CorruptIndex("corrupt or mismatched block undo entry"))
     }
 
     fn prune_block_undo(&self, height: i32, batch: &mut WriteBatch) -> Result<(), ChainStateError> {
@@ -9425,6 +9440,78 @@ mod tests {
         assert!(matches!(
             chainstate.recover_flatfiles_on_startup(),
             Err(ChainStateError::CorruptIndex(_))
+        ));
+    }
+
+    #[test]
+    fn disconnect_block_rejects_corrupt_undo_checksum() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        let flags = ValidationFlags::default();
+
+        let coinbase = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let genesis_hash = header.hash();
+        params.consensus.hash_genesis_block = genesis_hash;
+        let genesis = Block {
+            header: header.clone(),
+            transactions: vec![coinbase],
+        };
+        let mut hbatch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header),
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate
+            .commit_batch(hbatch)
+            .expect("commit genesis header");
+        let batch = chainstate
+            .connect_block(&genesis, 0, &params, &flags, true, None, None, None, None)
+            .expect("connect genesis");
+        chainstate.commit_batch(batch).expect("commit genesis");
+
+        // Corrupt one byte inside undo00000.dat payload (after the 4-byte record length).
+        let undo_path = dir.path().join("undo00000.dat");
+        let mut undo_bytes = std::fs::read(&undo_path).expect("read undo file");
+        assert!(undo_bytes.len() > 8);
+        undo_bytes[5] ^= 0xff;
+        std::fs::write(&undo_path, &undo_bytes).expect("write corrupt undo");
+
+        assert!(matches!(
+            chainstate.disconnect_block(&genesis_hash),
+            Err(ChainStateError::CorruptIndex(
+                "corrupt or mismatched block undo entry"
+            ))
         ));
     }
 }

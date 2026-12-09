@@ -1,10 +1,13 @@
+use fluxd_consensus::Hash256;
 use fluxd_fluxnode::storage::FluxnodeRecord;
 use fluxd_primitives::encoding::{Decodable, DecodeError, Decoder, Encodable, Encoder};
 use fluxd_primitives::outpoint::OutPoint;
+use sha2::{Digest, Sha256};
 
 use crate::utxo::UtxoEntry;
 
 const BLOCK_UNDO_VERSION: u8 = 3;
+const UNDO_CHECKSUM_LEN: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct SpentOutput {
@@ -155,6 +158,44 @@ impl BlockUndo {
             fluxnode_delegates,
         })
     }
+
+    /// Encodes the undo payload followed by a 32-byte double-SHA256 checksum bound
+    /// to `prev_block_hash` (matching C++ `UndoWriteToDisk`).
+    pub fn encode_with_checksum(&self, prev_block_hash: &Hash256) -> Vec<u8> {
+        let mut out = self.encode();
+        let checksum = undo_checksum(prev_block_hash, &out);
+        out.extend_from_slice(&checksum);
+        out
+    }
+
+    /// Verifies the trailing 32-byte double-SHA256 checksum bound to `prev_block_hash`
+    /// and decodes the undo payload (matching C++ `UndoReadFromDisk`).
+    pub fn decode_with_checksum(
+        bytes: &[u8],
+        prev_block_hash: &Hash256,
+    ) -> Result<Self, DecodeError> {
+        if bytes.len() < UNDO_CHECKSUM_LEN {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let split = bytes.len() - UNDO_CHECKSUM_LEN;
+        let (payload, checksum) = bytes.split_at(split);
+        let expected = undo_checksum(prev_block_hash, payload);
+        if checksum != expected {
+            return Err(DecodeError::InvalidData("block undo checksum mismatch"));
+        }
+        Self::decode(payload)
+    }
+}
+
+fn undo_checksum(prev_block_hash: &Hash256, payload: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_block_hash);
+    hasher.update(payload);
+    let first = hasher.finalize();
+    let second = Sha256::digest(first);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&second);
+    out
 }
 
 #[cfg(test)]
@@ -256,5 +297,32 @@ mod tests {
         let encoded = undo.encode();
         let decoded = BlockUndo::decode(&encoded).expect("decode v3");
         assert_eq!(decoded.fluxnode_delegates, undo.fluxnode_delegates);
+    }
+
+    #[test]
+    fn undo_checksum_detects_corruption_and_wrong_parent() {
+        let undo = BlockUndo {
+            prev_sprout_tree: vec![1, 2, 3],
+            prev_sapling_tree: vec![4, 5, 6],
+            spent: Vec::new(),
+            fluxnode: Vec::new(),
+            fluxnode_extra: Vec::new(),
+            fluxnode_delegates: Vec::new(),
+        };
+        let parent_a = [0x11; 32];
+        let parent_b = [0x22; 32];
+        let mut encoded = undo.encode_with_checksum(&parent_a);
+        let decoded = BlockUndo::decode_with_checksum(&encoded, &parent_a).expect("valid");
+        assert_eq!(decoded.prev_sprout_tree, vec![1, 2, 3]);
+
+        // Wrong parent hash must fail checksum verification.
+        assert!(BlockUndo::decode_with_checksum(&encoded, &parent_b).is_err());
+
+        // Single bit flip in payload must fail checksum verification.
+        encoded[0] ^= 0x01;
+        assert!(BlockUndo::decode_with_checksum(&encoded, &parent_a).is_err());
+
+        // Truncated record shorter than checksum must fail.
+        assert!(BlockUndo::decode_with_checksum(&[0u8; 16], &parent_a).is_err());
     }
 }
