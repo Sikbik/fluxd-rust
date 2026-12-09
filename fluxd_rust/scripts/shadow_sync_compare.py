@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Shadow-sync differential parity verifier between fluxd-rust and C++ fluxd v9.1.0.
+
+Compares consensus and FluxNode state over JSON-RPC at a shared block height:
+  - Block hash & tip parity (getblockhash, getblockheader)
+  - Shielded valuePools (Sprout / Sapling) via getblockchaininfo
+  - FluxNode counts (getfluxnodecount)
+  - Confirmed FluxNode set, tiers, payment heights, and ranks (viewdeterministicfluxnodelist)
+  - Next FluxNode payment winners per tier (fluxnodecurrentwinner)
+  - Pending start list and DoS protection list (getstartlist, getdoslist)
+  - Optional sampled delegate state (listfluxnodedelegates)
+  - Optional full UTXO set parity (gettxoutsetinfo)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+
+class RpcClient:
+    def __init__(self, url: str, user: str, password: str, timeout: float = 30.0) -> None:
+        self.url = url
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        self.auth_header = f"Basic {token}"
+        self.timeout = timeout
+        self._id = 0
+
+    def call(self, method: str, params: list[Any] | None = None) -> Any:
+        self._id += 1
+        payload = json.dumps(
+            {
+                "jsonrpc": "1.0",
+                "id": self._id,
+                "method": method,
+                "params": params or [],
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            self.url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": self.auth_header,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"RPC {method} HTTP {exc.code}: {body}") from exc
+        if data.get("error") is not None:
+            raise RuntimeError(f"RPC {method} error: {data['error']}")
+        return data.get("result")
+
+
+def normalize_fluxnode_list(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Index confirmed FluxNodes by txhash:outidx with consensus-relevant fields."""
+    out: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        txhash = str(entry.get("txhash", ""))
+        outidx = int(entry.get("outidx", -1))
+        key = f"{txhash}:{outidx}" if txhash else str(entry.get("collateral", ""))
+        out[key] = {
+            "tier": str(entry.get("tier", "")).upper(),
+            "added_height": int(entry.get("added_height", 0)),
+            "confirmed_height": int(entry.get("confirmed_height", 0)),
+            "last_confirmed_height": int(entry.get("last_confirmed_height", 0)),
+            "last_paid_height": int(entry.get("last_paid_height", 0)),
+            "payment_address": str(entry.get("payment_address", "")),
+            "rank": int(entry.get("rank", 0)),
+        }
+    return out
+
+
+def normalize_outpoint_set(entries: list[dict[str, Any]]) -> set[str]:
+    result: set[str] = set()
+    for entry in entries:
+        col = str(entry.get("collateral", ""))
+        # Normalize both "COutPoint(hash, idx)" and "hash:idx"
+        if col.startswith("COutPoint(") and col.endswith(")"):
+            inner = col[len("COutPoint(") : -1]
+            parts = [p.strip() for p in inner.split(",")]
+            if len(parts) == 2:
+                col = f"{parts[0]}:{parts[1]}"
+        result.add(col)
+    return result
+
+
+def diff_snapshots(
+    cpp: dict[str, Any],
+    rust: dict[str, Any],
+) -> list[str]:
+    """Compare two collected state snapshots and return human-readable divergences."""
+    diffs: list[str] = []
+
+    if cpp["tip_hash"] != rust["tip_hash"]:
+        diffs.append(
+            f"tip_hash mismatch at height {cpp['height']}: cpp={cpp['tip_hash']} rust={rust['tip_hash']}"
+        )
+
+    if cpp.get("value_pools") != rust.get("value_pools"):
+        diffs.append(
+            f"valuePools mismatch: cpp={cpp.get('value_pools')} rust={rust.get('value_pools')}"
+        )
+
+    for key in ("total", "stable", "cumulus-enabled", "nimbus-enabled", "stratus-enabled"):
+        if cpp["fluxnode_count"].get(key) != rust["fluxnode_count"].get(key):
+            diffs.append(
+                f"getfluxnodecount[{key}] mismatch: cpp={cpp['fluxnode_count'].get(key)} "
+                f"rust={rust['fluxnode_count'].get(key)}"
+            )
+
+    cpp_nodes = normalize_fluxnode_list(cpp["fluxnode_list"])
+    rust_nodes = normalize_fluxnode_list(rust["fluxnode_list"])
+    only_cpp = sorted(set(cpp_nodes) - set(rust_nodes))
+    only_rust = sorted(set(rust_nodes) - set(cpp_nodes))
+    if only_cpp:
+        diffs.append(f"confirmed fluxnodes only in C++ ({len(only_cpp)}): {only_cpp[:5]}")
+    if only_rust:
+        diffs.append(f"confirmed fluxnodes only in Rust ({len(only_rust)}): {only_rust[:5]}")
+    for col in sorted(set(cpp_nodes) & set(rust_nodes)):
+        if cpp_nodes[col] != rust_nodes[col]:
+            diffs.append(
+                f"fluxnode {col} field mismatch: cpp={cpp_nodes[col]} rust={rust_nodes[col]}"
+            )
+            if len(diffs) >= 20:
+                break
+
+    cpp_winners = {
+        k: (v.get("collateral") if isinstance(v, dict) else v)
+        for k, v in cpp["winners"].items()
+    }
+    rust_winners = {
+        k: (v.get("collateral") if isinstance(v, dict) else v)
+        for k, v in rust["winners"].items()
+    }
+    if cpp_winners != rust_winners:
+        diffs.append(f"fluxnodecurrentwinner mismatch: cpp={cpp_winners} rust={rust_winners}")
+
+    cpp_starts = normalize_outpoint_set(cpp["start_list"])
+    rust_starts = normalize_outpoint_set(rust["start_list"])
+    if cpp_starts != rust_starts:
+        diffs.append(
+            f"getstartlist mismatch: only_cpp={len(cpp_starts - rust_starts)} "
+            f"only_rust={len(rust_starts - cpp_starts)}"
+        )
+
+    cpp_dos = normalize_outpoint_set(cpp["dos_list"])
+    rust_dos = normalize_outpoint_set(rust["dos_list"])
+    if cpp_dos != rust_dos:
+        diffs.append(
+            f"getdoslist mismatch: only_cpp={len(cpp_dos - rust_dos)} "
+            f"only_rust={len(rust_dos - cpp_dos)}"
+        )
+
+    if "utxo" in cpp and "utxo" in rust:
+        for field in ("txouts", "total_amount", "hash_serialized"):
+            if cpp["utxo"].get(field) != rust["utxo"].get(field):
+                diffs.append(
+                    f"gettxoutsetinfo[{field}] mismatch: cpp={cpp['utxo'].get(field)} "
+                    f"rust={rust['utxo'].get(field)}"
+                )
+
+    if "delegates" in cpp and "delegates" in rust:
+        for col, cpp_del in cpp["delegates"].items():
+            rust_del = rust["delegates"].get(col)
+            if cpp_del != rust_del:
+                diffs.append(f"listfluxnodedelegates[{col}] mismatch: cpp={cpp_del} rust={rust_del}")
+
+    return diffs
+
+
+def extract_value_pools(blockchain_info: dict[str, Any]) -> dict[str, int]:
+    pools: dict[str, int] = {}
+    for entry in blockchain_info.get("valuePools", []):
+        pool_id = entry.get("id")
+        if pool_id in ("sprout", "sapling") and "chainValueZat" in entry:
+            pools[pool_id] = int(entry["chainValueZat"])
+    return pools
+
+
+def collect_snapshot(
+    client: RpcClient,
+    check_utxo: bool,
+    delegate_sample: list[tuple[str, str]],
+) -> dict[str, Any]:
+    info = client.call("getblockchaininfo")
+    height = int(info["blocks"])
+    tip_hash = str(info["bestblockhash"])
+    snap: dict[str, Any] = {
+        "height": height,
+        "tip_hash": tip_hash,
+        "value_pools": extract_value_pools(info),
+        "fluxnode_count": client.call("getfluxnodecount"),
+        "fluxnode_list": client.call("viewdeterministicfluxnodelist"),
+        "winners": client.call("fluxnodecurrentwinner"),
+        "start_list": client.call("getstartlist"),
+        "dos_list": client.call("getdoslist"),
+    }
+    if check_utxo:
+        snap["utxo"] = client.call("gettxoutsetinfo")
+    if delegate_sample:
+        snap["delegates"] = {
+            f"{txh}:{idx}": client.call("listfluxnodedelegates", [txh, idx])
+            for txh, idx in delegate_sample
+        }
+    return snap
+
+
+def compare_once(
+    cpp_rpc: RpcClient,
+    rust_rpc: RpcClient,
+    check_utxo: bool,
+    delegate_samples: int,
+) -> tuple[bool, int]:
+    cpp_height = int(cpp_rpc.call("getblockcount"))
+    rust_height = int(rust_rpc.call("getblockcount"))
+    common = min(cpp_height, rust_height)
+
+    # First verify shared block hash at the minimum height even if tips differ slightly.
+    cpp_hash = str(cpp_rpc.call("getblockhash", [common]))
+    rust_hash = str(rust_rpc.call("getblockhash", [common]))
+    if cpp_hash != rust_hash:
+        print(
+            f"[DIVERGENCE] height={common} blockhash mismatch: cpp={cpp_hash} rust={rust_hash}",
+            file=sys.stderr,
+        )
+        return False, common
+
+    if cpp_height != rust_height:
+        print(
+            f"[WAIT] tips not aligned yet (cpp={cpp_height}, rust={rust_height}); "
+            f"common height {common} hash matches ({cpp_hash[:16]}...)"
+        )
+        return True, common
+
+    sample_outpoints: list[tuple[str, str]] = []
+    if delegate_samples > 0:
+        nodes = cpp_rpc.call("viewdeterministicfluxnodelist")
+        for node in nodes[:delegate_samples]:
+            txh = str(node.get("txhash", ""))
+            idx = str(node.get("outidx", ""))
+            if len(txh) == 64 and idx.isdigit():
+                sample_outpoints.append((txh, idx))
+
+    cpp_snap = collect_snapshot(cpp_rpc, check_utxo, sample_outpoints)
+    rust_snap = collect_snapshot(rust_rpc, check_utxo, sample_outpoints)
+
+    # Re-check heights in case a block arrived mid-snapshot.
+    if cpp_snap["height"] != rust_snap["height"]:
+        print(
+            f"[RETRY] block arrived mid-snapshot (cpp={cpp_snap['height']}, rust={rust_snap['height']})"
+        )
+        return True, min(cpp_snap["height"], rust_snap["height"])
+
+    diffs = diff_snapshots(cpp_snap, rust_snap)
+    if diffs:
+        print(f"[DIVERGENCE] height={cpp_snap['height']} ({len(diffs)} diffs):", file=sys.stderr)
+        for line in diffs:
+            print(f"  - {line}", file=sys.stderr)
+        return False, cpp_snap["height"]
+
+    print(
+        f"[OK] height={cpp_snap['height']} hash={cpp_snap['tip_hash'][:16]}... "
+        f"confirmed={len(cpp_snap['fluxnode_list'])} "
+        f"starts={len(cpp_snap['start_list'])} dos={len(cpp_snap['dos_list'])} "
+        f"pools={cpp_snap['value_pools']}"
+    )
+    return True, cpp_snap["height"]
+
+
+def run_self_test() -> int:
+    base = {
+        "height": 2_050_000,
+        "tip_hash": "a" * 64,
+        "value_pools": {"sprout": 100, "sapling": 200},
+        "fluxnode_count": {
+            "total": 1,
+            "stable": 1,
+            "cumulus-enabled": 1,
+            "nimbus-enabled": 0,
+            "stratus-enabled": 0,
+        },
+        "fluxnode_list": [
+            {
+                "txhash": "b" * 64,
+                "outidx": 0,
+                "tier": "CUMULUS",
+                "added_height": 2_000_000,
+                "confirmed_height": 2_000_001,
+                "last_confirmed_height": 2_049_900,
+                "last_paid_height": 2_049_500,
+                "payment_address": "t1abc",
+                "rank": 1,
+            }
+        ],
+        "winners": {"Cumulus Winner": {"collateral": f"COutPoint({'b'*64}, 0)"}},
+        "start_list": [{"collateral": f"COutPoint({'c'*64}, 1)"}],
+        "dos_list": [],
+        "utxo": {"txouts": 10, "total_amount": 500.0, "hash_serialized": "d" * 64},
+    }
+    rust_same = json.loads(json.dumps(base))
+    rust_same["start_list"] = [{"collateral": f"{'c'*64}:1"}]
+    assert diff_snapshots(base, rust_same) == [], "expected zero diffs for equivalent snapshots"
+
+    rust_bad = json.loads(json.dumps(base))
+    rust_bad["fluxnode_list"][0]["last_paid_height"] = 2_049_501
+    rust_bad["utxo"]["txouts"] = 11
+    diffs = diff_snapshots(base, rust_bad)
+    assert len(diffs) == 2, f"expected 2 diffs, got {diffs}"
+    print("shadow_sync_compare.py self-test passed")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cpp-url", default="http://127.0.0.1:16124")
+    parser.add_argument("--cpp-user", default="flux")
+    parser.add_argument("--cpp-pass", default="")
+    parser.add_argument("--rust-url", default="http://127.0.0.1:26124")
+    parser.add_argument("--rust-user", default="flux")
+    parser.add_argument("--rust-pass", default="")
+    parser.add_argument("--check-utxo", action="store_true", help="Also compare gettxoutsetinfo")
+    parser.add_argument(
+        "--delegate-samples",
+        type=int,
+        default=0,
+        help="Number of confirmed collaterals to cross-check via listfluxnodedelegates",
+    )
+    parser.add_argument(
+        "--watch",
+        type=float,
+        default=0.0,
+        help="Repeat comparison every N seconds (0 = run once)",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    cpp_rpc = RpcClient(args.cpp_url, args.cpp_user, args.cpp_pass)
+    rust_rpc = RpcClient(args.rust_url, args.rust_user, args.rust_pass)
+
+    while True:
+        ok, _ = compare_once(cpp_rpc, rust_rpc, args.check_utxo, args.delegate_samples)
+        if not ok:
+            return 1
+        if args.watch <= 0.0:
+            return 0
+        time.sleep(args.watch)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
