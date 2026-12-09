@@ -117,7 +117,7 @@ pub fn validate_pon_signature(
         .map_err(|_| PonError::SignatureFailure("pon signature verification failed"))
 }
 
-fn check_proof_of_node(
+pub fn check_proof_of_node(
     hash: &fluxd_consensus::Hash256,
     bits: u32,
     height: i32,

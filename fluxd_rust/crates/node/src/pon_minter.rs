@@ -1,0 +1,1498 @@
+//! Proof of Node (PON) block production loop (`PONMinter`) and CPFP block transaction selector.
+//!
+//! Mirrors C++ `fluxd` `src/pon/pon-minter.cpp`, `src/pon/pon.cpp` (`GetEligibleNodes`, `GetNodeRank`),
+//! and `src/miner.cpp` (`CreateNewBlock` for PON blocks):
+//! - Computes deterministic slot eligibility across all `Confirmed` FluxNodes.
+//! - Orders eligible nodes by ascending `pon_hash` (`memcmp` byte order, matching C++ `uint256::operator<`).
+//! - Waits `rank * 4s` (interruptible immediately when a peer delivers a block or on shutdown) to avoid
+//!   unnecessary orphans when multiple nodes win the same 30-second slot.
+//! - Assembles PON blocks with CPFP ancestor-package transaction selection, exact dev-fund + deterministic
+//!   FluxNode coinbase payouts, Sapling root update, and low-S DER operator block signature.
+//! - Connects locally under the chainstate `write_lock` and broadcasts the minted block immediately to peers.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fluxd_chainstate::state::ChainState;
+use fluxd_chainstate::validation::{validate_block_with_txids, ValidationFlags};
+use fluxd_consensus::constants::{MAX_BLOCK_SIGOPS, MAX_BLOCK_SIZE};
+use fluxd_consensus::money::CENT;
+use fluxd_consensus::params::{ChainParams, ConsensusParams, Network};
+use fluxd_consensus::upgrades::{network_upgrade_active, UpgradeIndex};
+use fluxd_consensus::{
+    block_subsidy, exchange_fund_amount, foundation_fund_amount, swap_pool_amount, Hash256,
+};
+use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus};
+use fluxd_pon::slot::{get_slot_number, pon_hash};
+use fluxd_pon::validation::check_proof_of_node;
+use fluxd_primitives::address::address_to_script_pubkey;
+use fluxd_primitives::block::{Block, BlockHeader, PON_VERSION};
+use fluxd_primitives::hash::sha256d;
+use fluxd_primitives::outpoint::OutPoint;
+use fluxd_primitives::transaction::{Transaction, TxIn, TxOut, SAPLING_VERSION_GROUP_ID};
+use fluxd_script::interpreter::script_sigop_count;
+use fluxd_storage::KeyValueStore;
+use tokio::sync::{broadcast, watch, Notify};
+
+use crate::active_fluxnode::ActiveFluxnodeIdentity;
+use crate::fee_estimator::FeeEstimator;
+use crate::mempool::{Mempool, MempoolPolicy};
+use crate::p2p::PeerRegistry;
+use crate::stats::hash256_to_hex;
+
+/// Delay multiplier per 1-based eligibility rank, matching C++ `PONMinter` (`rank * 4` seconds).
+const RANK_DELAY_SECS: u64 = 4;
+/// Minimum seconds since the previous block's timestamp before attempting to mint (`now - prev_time < 5`).
+const MIN_BLOCK_GAP_SECS: i64 = 5;
+/// Polling interval for the PON minter loop when idle or waiting for the next slot.
+const MINTER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum tip age (seconds) before considering the node out-of-sync (IBD) for mainnet/testnet minting.
+const MAX_TIP_AGE_FOR_MINTING_SECS: i64 = 24 * 60 * 60;
+/// Coinbase headroom reserved when budgeting block bytes for mempool transactions.
+const COINBASE_SIZE_OVERHEAD: usize = 1024;
+/// Conservative sigop budget reserved for the coinbase transaction.
+const COINBASE_SIGOP_RESERVE: u32 = 100;
+/// Maximum number of package selection passes (bounds worst-case work on huge mempools).
+const MAX_CPFP_ITERATIONS: usize = 50_000;
+
+/// Eligible FluxNode for a specific PON slot, mirroring C++ `EligibleNodeInfo`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EligibleNodeInfo {
+    pub collateral: OutPoint,
+    pub pon_hash: Hash256,
+}
+
+impl Ord for EligibleNodeInfo {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Mirror C++ `base_blob::operator<` (`memcmp(a.data, b.data, 32) < 0`) used by
+        // `EligibleNodeInfo::operator<` in `src/pon/pon.h:60-62`.
+        match self.pon_hash.cmp(&other.pon_hash) {
+            Ordering::Equal => match self.collateral.hash.cmp(&other.collateral.hash) {
+                Ordering::Equal => self.collateral.index.cmp(&other.collateral.index),
+                ord => ord,
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for EligibleNodeInfo {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Computes all confirmed FluxNodes eligible to produce a PON block at `slot`, sorted ascending
+/// by `pon_hash` (rank 1 = lowest hash = highest priority).
+pub fn eligible_nodes_for_slot(
+    records: &[FluxnodeRecord],
+    prev_hash: &Hash256,
+    slot: u32,
+    bits: u32,
+    next_height: i32,
+    consensus: &ConsensusParams,
+) -> Vec<EligibleNodeInfo> {
+    let mut eligible = Vec::new();
+    for record in records {
+        if record.status != FluxnodeStatus::Confirmed {
+            continue;
+        }
+        let hash = pon_hash(&record.collateral, prev_hash, slot);
+        if check_proof_of_node(&hash, bits, next_height, consensus).is_ok() {
+            eligible.push(EligibleNodeInfo {
+                collateral: record.collateral.clone(),
+                pon_hash: hash,
+            });
+        }
+    }
+    eligible.sort();
+    eligible
+}
+
+/// Returns the 1-based rank of `collateral` in `eligible`, or `None` if not eligible.
+pub fn node_rank(eligible: &[EligibleNodeInfo], collateral: &OutPoint) -> Option<usize> {
+    eligible
+        .iter()
+        .position(|info| &info.collateral == collateral)
+        .map(|idx| idx + 1)
+}
+
+/// A selected transaction ready for inclusion in a block template or minted PON block.
+#[derive(Clone, Debug)]
+pub struct SelectedTemplateTx {
+    pub txid: Hash256,
+    pub tx: Transaction,
+    pub raw: Vec<u8>,
+    pub fee: i64,
+    pub sigops: u32,
+    pub parents: Vec<Hash256>,
+}
+
+/// Result of CPFP ancestor-package transaction selection from the mempool.
+#[derive(Clone, Debug)]
+pub struct CpfpSelection {
+    pub mempool_revision: u64,
+    pub transactions: Vec<SelectedTemplateTx>,
+    pub total_fees: i64,
+    pub total_bytes: usize,
+    pub total_sigops: u32,
+}
+
+#[derive(Clone)]
+struct CandidateNode {
+    fee: i64,
+    modified_fee: i64,
+    size: usize,
+    sigops: u32,
+    fee_delta: i64,
+    priority_delta: f64,
+    in_mempool_parents: Vec<Hash256>,
+}
+
+/// Selects transactions from `mempool` in topological order using **CPFP ancestor-package fee rate**
+/// (each candidate is scored by the aggregate `(fee, size)` of itself plus all of its unselected
+/// in-mempool ancestors). FluxNode transactions retain the C++ `CENT` minimum effective fee bump.
+pub fn select_mempool_txs_cpfp(
+    mempool: &Mempool,
+    policy: &MempoolPolicy,
+    next_height: i32,
+    block_time: i64,
+    max_block_bytes: usize,
+    max_block_sigops: u32,
+) -> Result<CpfpSelection, String> {
+    let mempool_revision = mempool.revision();
+
+    // Step 1: Collect candidate transactions that are final and unexpired for `next_height`.
+    let mut raw_nodes: HashMap<Hash256, CandidateNode> = HashMap::new();
+    for entry in mempool.entries() {
+        if !tx_is_final(&entry.tx, next_height, block_time)
+            || tx_is_expired(&entry.tx, next_height)
+        {
+            continue;
+        }
+        let mut modified_fee = entry.modified_fee();
+        if entry.tx.fluxnode.is_some() {
+            modified_fee = modified_fee.max(CENT);
+        }
+        let sigops = tx_legacy_sigops(&entry.tx);
+        raw_nodes.insert(
+            entry.txid,
+            CandidateNode {
+                fee: entry.fee,
+                modified_fee,
+                size: entry.size().max(1),
+                sigops,
+                fee_delta: entry.fee_delta,
+                priority_delta: entry.priority_delta,
+                in_mempool_parents: entry.parents.clone(),
+            },
+        );
+    }
+
+    // Prune candidates whose in-mempool parent was filtered out (e.g. parent expired/non-final).
+    loop {
+        let mut removed = Vec::new();
+        for (txid, node) in &raw_nodes {
+            for parent in &node.in_mempool_parents {
+                if mempool.contains(parent) && !raw_nodes.contains_key(parent) {
+                    removed.push(*txid);
+                    break;
+                }
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for txid in removed {
+            raw_nodes.remove(&txid);
+        }
+    }
+
+    // Keep only parents that are actually in `raw_nodes`.
+    let valid_ids: HashSet<Hash256> = raw_nodes.keys().copied().collect();
+    for node in raw_nodes.values_mut() {
+        node.in_mempool_parents
+            .retain(|parent| valid_ids.contains(parent));
+    }
+
+    // Step 2: Precompute transitive ancestor set for each candidate (DAG walk with cycle guard).
+    let mut ancestors_map: HashMap<Hash256, Vec<Hash256>> = HashMap::with_capacity(raw_nodes.len());
+    for &txid in &valid_ids {
+        let mut visited: HashSet<Hash256> = HashSet::new();
+        let mut ordered: Vec<Hash256> = Vec::new();
+        collect_ancestors_topo(txid, &raw_nodes, &mut visited, &mut ordered);
+        ancestors_map.insert(txid, ordered);
+    }
+
+    // Step 3: Iteratively pick the unselected candidate with the highest unselected-package fee rate
+    // that fits within the remaining block byte and sigop budgets.
+    let mut selected_ids: Vec<Hash256> = Vec::new();
+    let mut selected_set: HashSet<Hash256> = HashSet::new();
+    let mut rejected_set: HashSet<Hash256> = HashSet::new();
+    let mut remaining_ids: Vec<Hash256> = valid_ids.into_iter().collect();
+    let mut total_fees: i64 = 0;
+    let mut total_bytes: usize = 0;
+    let mut total_sigops: u32 = 0;
+
+    for _ in 0..MAX_CPFP_ITERATIONS {
+        let mut best: Option<(Hash256, i128, i128)> = None; // (txid, pkg_fee, pkg_size)
+
+        for &txid in &remaining_ids {
+            if selected_set.contains(&txid) || rejected_set.contains(&txid) {
+                continue;
+            }
+            let Some(pkg) = ancestors_map.get(&txid) else {
+                continue;
+            };
+
+            let mut pkg_mod_fee: i64 = 0;
+            let mut pkg_size: usize = 0;
+            let mut pkg_sigops: u32 = 0;
+            let mut has_positive_delta = false;
+            let mut valid_pkg = true;
+
+            for anc_id in pkg {
+                if selected_set.contains(anc_id) {
+                    continue;
+                }
+                let Some(node) = raw_nodes.get(anc_id) else {
+                    valid_pkg = false;
+                    break;
+                };
+                pkg_mod_fee = pkg_mod_fee.saturating_add(node.modified_fee);
+                pkg_size = pkg_size.saturating_add(node.size);
+                pkg_sigops = pkg_sigops.saturating_add(node.sigops);
+                if node.fee_delta > 0 || node.priority_delta > 0.0 {
+                    has_positive_delta = true;
+                }
+            }
+            if !valid_pkg || pkg_size == 0 {
+                rejected_set.insert(txid);
+                continue;
+            }
+            if total_bytes.saturating_add(pkg_size) > max_block_bytes
+                || total_sigops.saturating_add(pkg_sigops) > max_block_sigops
+            {
+                continue;
+            }
+            if !has_positive_delta && pkg_mod_fee < policy.min_relay_fee_for_size(pkg_size) {
+                continue;
+            }
+
+            let cand_fee = i128::from(pkg_mod_fee);
+            let cand_size = i128::try_from(pkg_size).unwrap_or(i128::MAX);
+            let is_better = match best {
+                None => true,
+                Some((best_txid, best_fee, best_size)) => {
+                    let lhs = cand_fee.saturating_mul(best_size);
+                    let rhs = best_fee.saturating_mul(cand_size);
+                    match lhs.cmp(&rhs) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => txid > best_txid,
+                    }
+                }
+            };
+            if is_better {
+                best = Some((txid, cand_fee, cand_size));
+            }
+        }
+
+        let Some((chosen_txid, _, _)) = best else {
+            break;
+        };
+
+        let Some(pkg) = ancestors_map.get(&chosen_txid) else {
+            break;
+        };
+        for &anc_id in pkg {
+            if !selected_set.insert(anc_id) {
+                continue;
+            }
+            let Some(node) = raw_nodes.get(&anc_id) else {
+                continue;
+            };
+            total_fees = total_fees
+                .checked_add(node.fee)
+                .ok_or_else(|| "block template fee overflow".to_string())?;
+            total_bytes = total_bytes.saturating_add(node.size);
+            total_sigops = total_sigops.saturating_add(node.sigops);
+            selected_ids.push(anc_id);
+        }
+
+        // Compact `remaining_ids` periodically so large mempools stay fast.
+        if selected_set.len() % 64 == 0 {
+            remaining_ids.retain(|id| !selected_set.contains(id) && !rejected_set.contains(id));
+        }
+    }
+
+    let mut transactions = Vec::with_capacity(selected_ids.len());
+    for txid in selected_ids {
+        if let Some(entry) = mempool.get(&txid) {
+            let sigops = raw_nodes.get(&txid).map(|n| n.sigops).unwrap_or(0);
+            transactions.push(SelectedTemplateTx {
+                txid,
+                tx: entry.tx.clone(),
+                raw: entry.raw.clone(),
+                fee: entry.fee,
+                sigops,
+                parents: entry.parents.clone(),
+            });
+        }
+    }
+
+    Ok(CpfpSelection {
+        mempool_revision,
+        transactions,
+        total_fees,
+        total_bytes,
+        total_sigops,
+    })
+}
+
+fn collect_ancestors_topo(
+    txid: Hash256,
+    nodes: &HashMap<Hash256, CandidateNode>,
+    visited: &mut HashSet<Hash256>,
+    ordered: &mut Vec<Hash256>,
+) {
+    if !visited.insert(txid) {
+        return;
+    }
+    if let Some(node) = nodes.get(&txid) {
+        for &parent in &node.in_mempool_parents {
+            collect_ancestors_topo(parent, nodes, visited, ordered);
+        }
+        ordered.push(txid);
+    }
+}
+
+/// Builds a complete, operator-signed PON block extending `prev_hash` at `next_height`.
+///
+/// Mirrors C++ `CreateNewBlock` + `PONMinter` coinbase layout:
+/// - `vout[0]` = `dev_fund_address` receiving `(block_subsidy - sum(fluxnode_payouts)) + total_fees`
+/// - `vout[1..]` = deterministic FluxNode tier payouts (Cumulus, Nimbus, Stratus), followed by
+///   exchange / foundation / swap-pool outputs if active at `next_height`.
+pub fn build_pon_block<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    chain_params: &ChainParams,
+    identity: &ActiveFluxnodeIdentity,
+    prev_hash: Hash256,
+    next_height: i32,
+    block_time: u32,
+    bits: u32,
+) -> Result<(Block, Vec<Hash256>, i64), String> {
+    let sapling_active = network_upgrade_active(
+        next_height,
+        &chain_params.consensus.upgrades,
+        UpgradeIndex::Acadia,
+    );
+
+    let payouts = chainstate
+        .deterministic_fluxnode_payouts(next_height, chain_params)
+        .map_err(|err| format!("deterministic payouts failed: {err}"))?;
+
+    let subsidy = block_subsidy(next_height, &chain_params.consensus);
+    let payout_sum = payouts
+        .iter()
+        .try_fold(0i64, |acc, (_, _, _, amount)| acc.checked_add(*amount))
+        .ok_or_else(|| "fluxnode payout sum overflow".to_string())?;
+    let remainder = subsidy
+        .checked_sub(payout_sum)
+        .ok_or_else(|| "fluxnode payout remainder underflow".to_string())?;
+
+    let dev_script = address_to_script_pubkey(
+        chain_params.funding.dev_fund_address,
+        chain_params.network,
+    )
+    .map_err(|_| "invalid dev fund address in chain params".to_string())?;
+
+    let exchange_fund = exchange_fund_amount(next_height, &chain_params.funding);
+    let foundation_fund = foundation_fund_amount(next_height, &chain_params.funding);
+    let swap_pool = swap_pool_amount(next_height as i64, &chain_params.swap_pool);
+
+    let build_coinbase = |fees: i64| -> Result<Transaction, String> {
+        let dev_value = remainder
+            .checked_add(fees)
+            .ok_or_else(|| "coinbase dev+fees overflow".to_string())?;
+        let mut outputs = Vec::with_capacity(1 + payouts.len() + 3);
+        outputs.push(TxOut {
+            value: dev_value,
+            script_pubkey: dev_script.clone(),
+        });
+        for (_, _, script_pubkey, amount) in &payouts {
+            outputs.push(TxOut {
+                value: *amount,
+                script_pubkey: script_pubkey.clone(),
+            });
+        }
+        if exchange_fund > 0 {
+            let script = address_to_script_pubkey(
+                chain_params.funding.exchange_address,
+                chain_params.network,
+            )
+            .map_err(|_| "invalid exchange fund address".to_string())?;
+            outputs.push(TxOut {
+                value: exchange_fund,
+                script_pubkey: script,
+            });
+        }
+        if foundation_fund > 0 {
+            let script = address_to_script_pubkey(
+                chain_params.funding.foundation_address,
+                chain_params.network,
+            )
+            .map_err(|_| "invalid foundation fund address".to_string())?;
+            outputs.push(TxOut {
+                value: foundation_fund,
+                script_pubkey: script,
+            });
+        }
+        if swap_pool > 0 {
+            let script =
+                address_to_script_pubkey(chain_params.swap_pool.address, chain_params.network)
+                    .map_err(|_| "invalid swap pool address".to_string())?;
+            outputs.push(TxOut {
+                value: swap_pool,
+                script_pubkey: script,
+            });
+        }
+
+        // Mirror C++ `miner.cpp:533`: `CScript() << nHeight << OP_0`
+        let mut script_sig = script_push_int(next_height as i64);
+        script_sig.push(0x00); // OP_0
+
+        Ok(Transaction {
+            f_overwintered: sapling_active,
+            version: if sapling_active { 4 } else { 1 },
+            version_group_id: if sapling_active {
+                SAPLING_VERSION_GROUP_ID
+            } else {
+                0
+            },
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig,
+                sequence: u32::MAX,
+            }],
+            vout: outputs,
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        })
+    };
+
+    let dummy_coinbase = build_coinbase(0)?;
+    let coinbase_size = dummy_coinbase
+        .consensus_encode()
+        .map_err(|err| format!("coinbase encode failed: {err}"))?
+        .len();
+    let max_tx_bytes = usize::try_from(MAX_BLOCK_SIZE)
+        .unwrap_or(0)
+        .saturating_sub(coinbase_size)
+        .saturating_sub(COINBASE_SIZE_OVERHEAD);
+    let max_tx_sigops = MAX_BLOCK_SIGOPS.saturating_sub(COINBASE_SIGOP_RESERVE);
+
+    let selection = {
+        let guard = mempool
+            .lock()
+            .map_err(|_| "mempool lock poisoned".to_string())?;
+        select_mempool_txs_cpfp(
+            &guard,
+            mempool_policy,
+            next_height,
+            block_time as i64,
+            max_tx_bytes,
+            max_tx_sigops,
+        )?
+    };
+
+    let coinbase = build_coinbase(selection.total_fees)?;
+    let coinbase_txid = coinbase
+        .txid()
+        .map_err(|err| format!("coinbase txid failed: {err}"))?;
+
+    let mut sapling_commitments = Vec::new();
+    let mut transactions = Vec::with_capacity(1 + selection.transactions.len());
+    let mut txids = Vec::with_capacity(1 + selection.transactions.len());
+    transactions.push(coinbase);
+    txids.push(coinbase_txid);
+    for selected in selection.transactions {
+        for output in &selected.tx.shielded_outputs {
+            sapling_commitments.push(output.cm);
+        }
+        txids.push(selected.txid);
+        transactions.push(selected.tx);
+    }
+
+    let final_sapling_root = chainstate
+        .sapling_root_after_commitments(&sapling_commitments)
+        .map_err(|err| format!("sapling root computation failed: {err}"))?;
+    let merkle_root = compute_merkle_root(&txids);
+
+    let mut header = BlockHeader {
+        version: PON_VERSION,
+        prev_block: prev_hash,
+        merkle_root,
+        final_sapling_root,
+        time: block_time,
+        bits,
+        nonce: [0u8; 32],
+        solution: Vec::new(),
+        nodes_collateral: identity.collateral.clone(),
+        block_sig: Vec::new(),
+    };
+
+    // Note: PON block header hash excludes `block_sig` (mirroring C++ `CBlockHeader::GetHash()`).
+    let block_hash = header.hash();
+    header.block_sig = identity.sign_pon_block_hash(&block_hash)?;
+
+    let block = Block {
+        header,
+        transactions,
+    };
+    Ok((block, txids, selection.total_fees))
+}
+
+/// Validates, connects, commits, purges mempool, updates fee estimator, emits ZMQ, and announces
+/// a newly minted PON block to connected P2P peers.
+#[allow(clippy::too_many_arguments)]
+pub fn mint_and_connect_pon_block<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    fee_estimator: &Mutex<FeeEstimator>,
+    chain_params: &ChainParams,
+    flags: &ValidationFlags,
+    identity: &ActiveFluxnodeIdentity,
+    block_announce: &broadcast::Sender<Hash256>,
+    prev_hash: Hash256,
+    next_height: i32,
+    block_time: u32,
+    bits: u32,
+) -> Result<Hash256, String> {
+    let (block, txids, total_fees) = build_pon_block(
+        chainstate,
+        mempool,
+        mempool_policy,
+        chain_params,
+        identity,
+        prev_hash,
+        next_height,
+        block_time,
+        bits,
+    )?;
+
+    let block_hash = block.header.hash();
+    let block_bytes = block
+        .consensus_encode()
+        .map_err(|err| format!("pon block encode failed: {err}"))?;
+
+    // Full structural validation before taking write lock.
+    let validated_txids =
+        validate_block_with_txids(&block, next_height, &chain_params.consensus, flags)
+            .map_err(|err| format!("pon block self-validation failed: {err}"))?;
+
+    // Hold write_lock across connect + tip re-check + commit so sync_chain and PONMinter never race.
+    {
+        let _guard = write_lock
+            .lock()
+            .map_err(|_| "chainstate write lock poisoned".to_string())?;
+        let current_tip = chainstate
+            .best_block()
+            .map_err(|err| format!("best_block read failed: {err}"))?;
+        if let Some(tip) = current_tip {
+            if tip.hash != prev_hash {
+                return Err(format!(
+                    "tip moved before commit (expected {}, now {})",
+                    hash256_to_hex(&prev_hash),
+                    hash256_to_hex(&tip.hash)
+                ));
+            }
+        } else if next_height != 0 {
+            return Err("missing best block tip for non-genesis PON block".to_string());
+        }
+
+        let mut batch = chainstate
+            .connect_block(
+                &block,
+                next_height,
+                chain_params,
+                flags,
+                true,
+                Some(validated_txids.as_slice()),
+                None,
+                Some(block_bytes.as_slice()),
+                None,
+            )
+            .map_err(|err| format!("pon connect_block failed: {err}"))?;
+        chainstate.delete_unconnected_block(&mut batch, &block_hash);
+        chainstate
+            .commit_batch(batch)
+            .map_err(|err| format!("pon commit_batch failed: {err}"))?;
+    }
+
+    // Purge mined txs from mempool and feed fee estimator.
+    if let Ok(purge) =
+        crate::purge_mempool_for_connected_block(mempool, next_height, &block, txids.as_slice())
+    {
+        if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
+            let current_estimate = crate::current_fee_estimate(chainstate);
+            if let Ok(mut estimator) = fee_estimator.lock() {
+                for txid in &purge.removed_txids {
+                    estimator.remove_transaction(txid);
+                }
+                estimator.process_block(
+                    u32::try_from(next_height.max(0)).unwrap_or(0),
+                    purge.mined_entries.as_slice(),
+                    current_estimate,
+                );
+            }
+        }
+    }
+
+    // Emit ZMQ notifications, wake ActiveFluxnode/sync loops, and push to all P2P peers immediately.
+    if let Some(zmq_pub) = crate::zmq_publisher() {
+        zmq_pub.notify_block_committed(&block_hash, next_height, Some(&block_bytes));
+    }
+    identity.record_pon_block_minted();
+    crate::notify_new_block();
+    let _ = block_announce.send(block_hash);
+
+    log_info!(
+        "PONMinter: minted block {} at height {} (txs={}, fees={} zat, total_minted={})",
+        hash256_to_hex(&block_hash),
+        next_height,
+        block.transactions.len(),
+        total_fees,
+        identity.pon_blocks_minted()
+    );
+    Ok(block_hash)
+}
+
+/// Long-running Proof-of-Node block production task (`PONMinter`).
+#[allow(clippy::too_many_arguments)]
+pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
+    identity: Arc<ActiveFluxnodeIdentity>,
+    chainstate: Arc<ChainState<S>>,
+    write_lock: Arc<Mutex<()>>,
+    mempool: Arc<Mutex<Mempool>>,
+    mempool_policy: Arc<MempoolPolicy>,
+    fee_estimator: Arc<Mutex<FeeEstimator>>,
+    peer_registry: Arc<PeerRegistry>,
+    params: Arc<ChainParams>,
+    flags: ValidationFlags,
+    block_announce: broadcast::Sender<Hash256>,
+    block_notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    identity.set_pon_minter_running(true);
+    log_info!(
+        "PONMinter started for collateral {}:{}",
+        hash256_to_hex(&identity.collateral.hash),
+        identity.collateral.index
+    );
+
+    let mut last_attempted_slot: Option<u32> = None;
+    let is_regtest = params.network == Network::Regtest;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        // Wait until we have peers (except regtest) and a synced tip.
+        if !is_regtest && peer_registry.count() == 0 {
+            if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                break;
+            }
+            continue;
+        }
+
+        let tip = match chainstate.best_block() {
+            Ok(Some(tip)) => tip,
+            _ => {
+                if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let next_height = tip.height.saturating_add(1);
+        if !network_upgrade_active(next_height, &params.consensus.upgrades, UpgradeIndex::Pon) {
+            if wait_interruptible(Duration::from_secs(5), &block_notify, &mut shutdown_rx).await {
+                break;
+            }
+            continue;
+        }
+
+        let prev_entry = match chainstate.header_entry(&tip.hash) {
+            Ok(Some(entry)) => entry,
+            _ => {
+                if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let now = unix_now_secs();
+        // IBD check: skip minting if best block lags behind best header or tip is stale (>24h).
+        if !is_regtest {
+            let header_height = chainstate
+                .best_header()
+                .ok()
+                .flatten()
+                .map(|h| h.height)
+                .unwrap_or(tip.height);
+            if header_height > tip.height + 1
+                || now.saturating_sub(prev_entry.time as i64) > MAX_TIP_AGE_FOR_MINTING_SECS
+            {
+                if wait_interruptible(Duration::from_secs(2), &block_notify, &mut shutdown_rx).await
+                {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        // 5-second burst guard matching C++ `pon-minter.cpp:178`.
+        if now.saturating_sub(prev_entry.time as i64) < MIN_BLOCK_GAP_SECS {
+            if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                break;
+            }
+            continue;
+        }
+
+        let current_slot =
+            get_slot_number(now, params.consensus.genesis_time, &params.consensus);
+        if last_attempted_slot == Some(current_slot) {
+            if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                break;
+            }
+            continue;
+        }
+
+        // Verify our node is confirmed in the deterministic list (required on mainnet).
+        let is_confirmed = match chainstate.fluxnode_record(&identity.collateral) {
+            Ok(Some(rec)) => rec.status == FluxnodeStatus::Confirmed,
+            _ => false,
+        };
+        if !is_confirmed && params.network == Network::Mainnet {
+            identity.update_slot_status(current_slot, None);
+            if wait_interruptible(Duration::from_secs(5), &block_notify, &mut shutdown_rx).await {
+                break;
+            }
+            continue;
+        }
+
+        // Compute difficulty bits and evaluate rank across all confirmed FluxNodes.
+        let bits = match chainstate.next_work_required_bits(
+            &tip.hash,
+            next_height,
+            now,
+            &params.consensus,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                log_warn!("PONMinter: next_work_required_bits failed: {err}");
+                if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let rank = match chainstate.fluxnode_records() {
+            Ok(records) => {
+                let eligible = eligible_nodes_for_slot(
+                    &records,
+                    &tip.hash,
+                    current_slot,
+                    bits,
+                    next_height,
+                    &params.consensus,
+                );
+                node_rank(&eligible, &identity.collateral)
+            }
+            Err(err) => {
+                log_warn!("PONMinter: failed to read fluxnode records: {err}");
+                None
+            }
+        };
+
+        identity.update_slot_status(current_slot, rank);
+        let Some(my_rank) = rank else {
+            last_attempted_slot = Some(current_slot);
+            if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                break;
+            }
+            continue;
+        };
+
+        // Mark slot attempted so we never mint twice in the same slot.
+        last_attempted_slot = Some(current_slot);
+
+        // Rank-based coordination delay: wait `my_rank * 4s` (interruptible immediately if a
+        // higher-ranked producer's block arrives first!).
+        let delay = Duration::from_secs((my_rank as u64).saturating_mul(RANK_DELAY_SECS));
+        log_debug!(
+            "PONMinter: eligible at slot {} height {} with rank {} (waiting {}s)",
+            current_slot,
+            next_height,
+            my_rank,
+            delay.as_secs()
+        );
+        if !delay.is_zero() {
+            let interrupted = wait_for_rank_delay(delay, &block_notify, &mut shutdown_rx).await;
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if interrupted {
+                // Re-check whether the tip actually advanced; if so, abort this slot cleanly.
+                let tip_moved = chainstate
+                    .best_block()
+                    .ok()
+                    .flatten()
+                    .map(|t| t.hash != tip.hash)
+                    .unwrap_or(true);
+                if tip_moved {
+                    log_debug!(
+                        "PONMinter: higher-ranked block arrived during rank-{} wait for slot {}",
+                        my_rank,
+                        current_slot
+                    );
+                    continue;
+                }
+            }
+        }
+
+        // Post-wait re-verification: slot must still match and tip must still be `tip.hash`.
+        let now_after_wait = unix_now_secs();
+        let slot_after_wait = get_slot_number(
+            now_after_wait,
+            params.consensus.genesis_time,
+            &params.consensus,
+        );
+        if slot_after_wait != current_slot {
+            log_debug!(
+                "PONMinter: slot advanced during rank-{} wait ({} -> {}), skipping",
+                my_rank,
+                current_slot,
+                slot_after_wait
+            );
+            continue;
+        }
+
+        let current_tip = match chainstate.best_block() {
+            Ok(Some(t)) => t,
+            _ => continue,
+        };
+        if current_tip.hash != tip.hash {
+            continue;
+        }
+
+        let block_time = u32::try_from(now_after_wait.max(prev_entry.time as i64 + 1))
+            .unwrap_or(u32::MAX);
+        // Re-check slot if clamped block_time crossed a slot boundary.
+        if get_slot_number(
+            block_time as i64,
+            params.consensus.genesis_time,
+            &params.consensus,
+        ) != current_slot
+        {
+            continue;
+        }
+
+        let mint_bits = match chainstate.next_work_required_bits(
+            &tip.hash,
+            next_height,
+            block_time as i64,
+            &params.consensus,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                log_warn!("PONMinter: next_work_required_bits re-check failed: {err}");
+                continue;
+            }
+        };
+
+        let cs = Arc::clone(&chainstate);
+        let wl = Arc::clone(&write_lock);
+        let mp = Arc::clone(&mempool);
+        let policy = Arc::clone(&mempool_policy);
+        let fe = Arc::clone(&fee_estimator);
+        let cp = Arc::clone(&params);
+        let fl = flags.clone();
+        let id = Arc::clone(&identity);
+        let ba = block_announce.clone();
+        let prev_hash = tip.hash;
+
+        let res = tokio::task::spawn_blocking(move || {
+            mint_and_connect_pon_block(
+                cs.as_ref(),
+                wl.as_ref(),
+                mp.as_ref(),
+                policy.as_ref(),
+                fe.as_ref(),
+                cp.as_ref(),
+                &fl,
+                id.as_ref(),
+                &ba,
+                prev_hash,
+                next_height,
+                block_time,
+                mint_bits,
+            )
+        })
+        .await;
+
+        match res {
+            Ok(Ok(_hash)) => {}
+            Ok(Err(err)) => {
+                log_warn!("PONMinter: failed to mint block at height {next_height}: {err}");
+            }
+            Err(err) => {
+                log_warn!("PONMinter: mint task join error: {err}");
+            }
+        }
+    }
+
+    identity.set_pon_minter_running(false);
+    log_info!("PONMinter stopped");
+}
+
+/// Waits for `duration`, returning `true` if shutdown was signaled.
+async fn wait_interruptible(
+    duration: Duration,
+    block_notify: &Notify,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => false,
+        _ = block_notify.notified() => false,
+        _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
+    }
+}
+
+/// Waits for rank-coordination `duration`, returning `true` if interrupted early by a new block
+/// or shutdown.
+async fn wait_for_rank_delay(
+    duration: Duration,
+    block_notify: &Notify,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => false,
+        _ = block_notify.notified() => true,
+        _ = shutdown_rx.changed() => true,
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn tx_is_final(tx: &Transaction, height: i32, block_time: i64) -> bool {
+    const LOCKTIME_THRESHOLD: i64 = 500_000_000;
+    if tx.lock_time == 0 {
+        return true;
+    }
+    let lock_time = tx.lock_time as i64;
+    let compare = if lock_time < LOCKTIME_THRESHOLD {
+        height as i64
+    } else {
+        block_time
+    };
+    if lock_time < compare {
+        return true;
+    }
+    tx.vin.iter().all(|input| input.sequence == u32::MAX)
+}
+
+fn tx_is_expired(tx: &Transaction, height: i32) -> bool {
+    if tx.expiry_height == 0 || height < 0 {
+        return false;
+    }
+    (height as u32) > tx.expiry_height
+}
+
+fn tx_legacy_sigops(tx: &Transaction) -> u32 {
+    let input_ops: u32 = tx
+        .vin
+        .iter()
+        .map(|input| u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX))
+        .sum();
+    let output_ops: u32 = tx
+        .vout
+        .iter()
+        .map(|output| {
+            u32::try_from(script_sigop_count(&output.script_pubkey, false)).unwrap_or(u32::MAX)
+        })
+        .sum();
+    input_ops.saturating_add(output_ops)
+}
+
+fn compute_merkle_root(txids: &[Hash256]) -> Hash256 {
+    if txids.is_empty() {
+        return [0u8; 32];
+    }
+    let mut layer = txids.to_vec();
+    while layer.len() > 1 {
+        let size = layer.len();
+        let mut next = Vec::with_capacity(size.div_ceil(2));
+        let mut i = 0usize;
+        while i < size {
+            let i2 = if i + 1 < size { i + 1 } else { i };
+            let mut buf = [0u8; 64];
+            buf[..32].copy_from_slice(&layer[i]);
+            buf[32..].copy_from_slice(&layer[i2]);
+            next.push(sha256d(&buf));
+            i += 2;
+        }
+        layer = next;
+    }
+    layer[0]
+}
+
+fn script_push_int(value: i64) -> Vec<u8> {
+    const OP_0: u8 = 0x00;
+    const OP_1NEGATE: u8 = 0x4f;
+    const OP_1: u8 = 0x51;
+    if value == 0 {
+        return vec![OP_0];
+    }
+    if value == -1 {
+        return vec![OP_1NEGATE];
+    }
+    if (1..=16).contains(&value) {
+        return vec![OP_1 + (value as u8 - 1)];
+    }
+    let mut abs = value.unsigned_abs();
+    let mut data = Vec::new();
+    while abs > 0 {
+        data.push((abs & 0xff) as u8);
+        abs >>= 8;
+    }
+    if let Some(last) = data.last_mut() {
+        if (*last & 0x80) != 0 {
+            data.push(if value < 0 { 0x80 } else { 0x00 });
+        } else if value < 0 {
+            *last |= 0x80;
+        }
+    }
+    let mut script = Vec::with_capacity(1 + data.len());
+    script.push(data.len() as u8);
+    script.extend_from_slice(&data);
+    script
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::active_fluxnode::ActiveFluxnodeConfig;
+    use crate::mempool::MempoolEntry;
+    use fluxd_chainstate::flatfiles::FlatFileStore;
+    use fluxd_chainstate::utxo::OutPointKey;
+    use fluxd_consensus::params::chain_params;
+    use fluxd_fluxnode::storage::{dedupe_key, FluxnodeRecord};
+    use fluxd_pon::validation::{validate_pon_header, validate_pon_signature};
+    use fluxd_primitives::secret_key_to_wif;
+    use fluxd_storage::memory::MemoryStore;
+    use fluxd_storage::{Column, WriteBatch};
+
+    fn make_record(collateral: OutPoint, pubkey: &[u8], status: FluxnodeStatus) -> FluxnodeRecord {
+        let key_id = dedupe_key(pubkey);
+        FluxnodeRecord {
+            collateral,
+            status,
+            tier: 1,
+            start_height: 1,
+            confirmed_height: 1,
+            last_confirmed_height: 1,
+            last_paid_height: 0,
+            collateral_value: 1_000 * 100_000_000,
+            operator_pubkey: key_id,
+            collateral_pubkey: Some(key_id),
+            p2sh_script: None,
+            delegates: None,
+            ip: "127.0.0.1:16125".to_string(),
+        }
+    }
+
+    #[test]
+    fn eligible_node_sorting_matches_cpp_uint256_memcmp() {
+        // In C++, `base_blob::operator<` compares raw bytes lexicographically (`memcmp`).
+        // Ensure `[0x00, ..., 0xff]` sorts BEFORE `[0x01, ..., 0x00]` (matching C++, NOT U256 LE).
+        let mut h_low = [0u8; 32];
+        h_low[0] = 0x00;
+        h_low[31] = 0xff;
+        let mut h_high = [0u8; 32];
+        h_high[0] = 0x01;
+        h_high[31] = 0x00;
+
+        let a = EligibleNodeInfo {
+            collateral: OutPoint {
+                hash: [1u8; 32],
+                index: 0,
+            },
+            pon_hash: h_low,
+        };
+        let b = EligibleNodeInfo {
+            collateral: OutPoint {
+                hash: [2u8; 32],
+                index: 0,
+            },
+            pon_hash: h_high,
+        };
+        let mut list = vec![b.clone(), a.clone()];
+        list.sort();
+        assert_eq!(list[0], a);
+        assert_eq!(list[1], b);
+        assert_eq!(node_rank(&list, &a.collateral), Some(1));
+        assert_eq!(node_rank(&list, &b.collateral), Some(2));
+    }
+
+    #[test]
+    fn cpfp_selector_pulls_zero_fee_parent_with_high_fee_child() {
+        let policy = MempoolPolicy::standard(1_000, false);
+        let mut mempool = Mempool::new(10 * 1024 * 1024);
+
+        // Low-fee independent tx: 500 zat / 250 bytes = 2 zat/B
+        let mut low_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x11; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 100_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let low_txid = low_tx.txid().expect("txid");
+
+        // Parent tx: 0 fee / 200 bytes (would be skipped alone by min_relay_fee!)
+        let mut parent_tx = low_tx.clone();
+        parent_tx.vin[0].prevout.hash = [0x22; 32];
+        let parent_txid = parent_tx.txid().expect("txid");
+
+        // High-fee CPFP child spending parent: 10_000 zat / 200 bytes -> package rate = 25 zat/B!
+        let mut child_tx = low_tx.clone();
+        child_tx.vin[0].prevout.hash = parent_txid;
+        child_tx.vout[0].value = 90_000;
+        let child_txid = child_tx.txid().expect("txid");
+        let _ = (&mut low_tx, &mut parent_tx, &mut child_tx);
+
+        mempool
+            .insert(MempoolEntry {
+                txid: low_txid,
+                tx: low_tx,
+                raw: vec![0u8; 250],
+                fee: 500,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                height: 100,
+                time: 1_700_000_000,
+                value_in: 100_500,
+                modified_size: 250,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                parents: vec![],
+                spent_outpoints: vec![OutPoint {
+                    hash: [0x11; 32],
+                    index: 0,
+                }],
+            })
+            .expect("insert low");
+        mempool
+            .insert(MempoolEntry {
+                txid: parent_txid,
+                tx: parent_tx,
+                raw: vec![0u8; 200],
+                fee: 0,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                height: 100,
+                time: 1_700_000_000,
+                value_in: 100_000,
+                modified_size: 200,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                parents: vec![],
+                spent_outpoints: vec![OutPoint {
+                    hash: [0x22; 32],
+                    index: 0,
+                }],
+            })
+            .expect("insert parent");
+        mempool
+            .insert(MempoolEntry {
+                txid: child_txid,
+                tx: child_tx,
+                raw: vec![0u8; 200],
+                fee: 10_000,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                height: 100,
+                time: 1_700_000_000,
+                value_in: 100_000,
+                modified_size: 200,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                parents: vec![parent_txid],
+                spent_outpoints: vec![OutPoint {
+                    hash: parent_txid,
+                    index: 0,
+                }],
+            })
+            .expect("insert child");
+
+        let selection = select_mempool_txs_cpfp(
+            &mempool,
+            &policy,
+            101,
+            1_700_000_100,
+            1_000_000,
+            MAX_BLOCK_SIGOPS,
+        )
+        .expect("cpfp selection");
+
+        // Parent + child package (25 zat/B) MUST be selected BEFORE standalone low_tx (2 zat/B),
+        // and parent MUST precede child in topological order!
+        assert_eq!(selection.transactions.len(), 3);
+        assert_eq!(selection.transactions[0].txid, parent_txid);
+        assert_eq!(selection.transactions[1].txid, child_txid);
+        assert_eq!(selection.transactions[2].txid, low_txid);
+        assert_eq!(selection.total_fees, 10_500);
+    }
+
+    #[test]
+    fn build_and_connect_signed_pon_block_on_regtest() {
+        let mut params = chain_params(Network::Regtest);
+        // Activate PON starting at height 1 for this unit test.
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+
+        let store = Arc::new(MemoryStore::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fluxd-pon-minter-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let blocks_store =
+            FlatFileStore::new(tmp_dir.join("blocks"), 16 * 1024 * 1024).expect("blocks store");
+        let undo_store =
+            FlatFileStore::new(tmp_dir.join("undo"), 16 * 1024 * 1024).expect("undo store");
+        let chainstate = ChainState::new(store, blocks_store, undo_store);
+
+        // Build & connect a regtest genesis block.
+        let genesis_coinbase = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let genesis_txid = genesis_coinbase.txid().expect("genesis txid");
+        let genesis_time = params.consensus.genesis_time as u32;
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: genesis_txid,
+                final_sapling_root: [0u8; 32],
+                time: genesis_time,
+                bits: 0x200f_0f0f,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![genesis_coinbase],
+        };
+        let genesis_hash = genesis.header.hash();
+        let genesis_bytes = genesis.consensus_encode().expect("encode genesis");
+        params.consensus.hash_genesis_block = genesis_hash;
+        params.consensus.checkpoints.clear();
+
+        let mut flags = ValidationFlags::default();
+        flags.check_pow = false;
+        let mut genesis_hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[genesis.header.clone()],
+                &params.consensus,
+                &mut genesis_hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate
+            .commit_batch(genesis_hdr_batch)
+            .expect("commit genesis header");
+        let batch = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&genesis_bytes),
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(batch).expect("commit genesis");
+
+        // Create an active FluxNode identity and register it as Confirmed in chainstate.
+        let secret = [0x42u8; 32];
+        let wif = secret_key_to_wif(&secret, Network::Regtest, true);
+        let collateral = OutPoint {
+            hash: [0x99u8; 32],
+            index: 0,
+        };
+        let cfg = ActiveFluxnodeConfig {
+            enabled: true,
+            privkey_wif: Some(wif),
+            outpoint_hash: Some(hash256_to_hex(&collateral.hash)),
+            outpoint_index: Some(collateral.index),
+            arcane: false,
+            pon_minter: true,
+        };
+        let identity =
+            ActiveFluxnodeIdentity::from_config(&cfg, Network::Regtest).expect("active identity");
+
+        // Persist confirmed FluxNode record + operator pubkey into chainstate so validate_pon_signature finds it.
+        let rec = make_record(
+            collateral.clone(),
+            &identity.public_key_bytes,
+            FluxnodeStatus::Confirmed,
+        );
+        let mut fn_batch = WriteBatch::new();
+        fn_batch.put(
+            Column::FluxnodeKey,
+            rec.operator_pubkey.0,
+            identity.public_key_bytes.clone(),
+        );
+        fn_batch.put(
+            Column::Fluxnode,
+            OutPointKey::new(&collateral).as_bytes(),
+            rec.encode(),
+        );
+        chainstate.commit_batch(fn_batch).expect("commit fluxnode");
+
+        let block_time = genesis.header.time.saturating_add(30);
+        let bits = chainstate
+            .next_work_required_bits(&genesis_hash, 1, block_time as i64, &params.consensus)
+            .expect("bits");
+
+        // Verify eligibility list includes our node at rank 1.
+        let records = chainstate.fluxnode_records().expect("records");
+        let slot = get_slot_number(
+            block_time as i64,
+            params.consensus.genesis_time,
+            &params.consensus,
+        );
+        let eligible =
+            eligible_nodes_for_slot(&records, &genesis_hash, slot, bits, 1, &params.consensus);
+        assert_eq!(node_rank(&eligible, &collateral), Some(1));
+
+        // Mint and connect the PON block end-to-end!
+        let write_lock = Mutex::new(());
+        let policy = MempoolPolicy::standard(1_000, false);
+        let mempool = Mutex::new(Mempool::new(10 * 1024 * 1024));
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let (block_announce, mut rx) = broadcast::channel(8);
+
+        let minted_hash = mint_and_connect_pon_block(
+            &chainstate,
+            &write_lock,
+            &mempool,
+            &policy,
+            &fee_estimator,
+            &params,
+            &flags,
+            &identity,
+            &block_announce,
+            genesis_hash,
+            1,
+            block_time,
+            bits,
+        )
+        .expect("mint and connect PON block");
+
+        assert_eq!(identity.pon_blocks_minted(), 1);
+        assert_eq!(rx.try_recv().ok(), Some(minted_hash));
+
+        // Verify best tip advanced to height 1 with our minted PON block and passes standalone PON checks.
+        let tip = chainstate.best_block().expect("best").expect("tip");
+        assert_eq!(tip.height, 1);
+        assert_eq!(tip.hash, minted_hash);
+
+        let loc = chainstate
+            .block_location(&minted_hash)
+            .expect("loc")
+            .expect("some loc");
+        let raw = chainstate.read_block(loc).expect("read block");
+        let decoded = Block::consensus_decode(&raw).expect("decode minted block");
+        assert!(decoded.header.is_pon());
+        validate_pon_header(&decoded.header, 1, &params.consensus).expect("pon header valid");
+        validate_pon_signature(
+            &decoded.header,
+            &params.consensus,
+            &identity.public_key_bytes,
+        )
+        .expect("pon sig valid");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
