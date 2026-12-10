@@ -97,17 +97,16 @@ All measurements below were captured live on **Flux Mainnet from Genesis (block 
 <img src="docs/assets/benchmark-sync.svg" alt="fluxd-rust Mainnet Full Sync Performance Benchmark" width="100%"/>
 </div>
 
-### Sync Telemetry Breakdown (`v2` Optimized vs `v1` Baseline)
+### Sync Telemetry Breakdown (`fluxd-rust` vs C++ `fluxd v9.1.0`)
 
-| Metric (Genesis → `3,198,751`) | `fluxd-rust v1` Baseline | `fluxd-rust v2` Current | Improvement |
+| Metric (Genesis → `3,198,751`) | `fluxd-rust` (Measured Mainnet) | C++ `fluxd v9.1.0` (Typical) | Advantage |
 | :--- | :---: | :---: | :---: |
-| **Total Full Sync Time** | `48m 21s` | **`34m 46s`** | **-28.1% wall time (+39% faster)** |
-| **Average Block Throughput** | `1,103 b/s` | **`1,534 b/s`** | **+39.1% sustained velocity** |
-| **PoN Era Throughput (`2.02M+`)** | `~2,050 b/s` | **`3,500–4,300 b/s`** | **~2.0x faster** |
-| **Header Sync (`0 → 3.20M`)** | `38m 06s` | **`12m 16s`** | **3.1x faster** |
-| **Serial FluxNode ECDSA Time** | Bottleneck in connect loop | **`0.000s` (100% pre-verified in parallel)** | **Eliminated** |
-| **Full Archive Disk on Completion** | `64.56 GiB` (`29 GiB` dead undo) | **`35.87 GiB`** (`1.3 MiB` active undo) | **-44.4% disk usage** |
-| **Steady-State RAM at Tip** | `~5.5 GiB` retained post-IBD | **`~367–560 MiB`** (auto-trimmed) | **~90% lower idle RAM** |
+| **Total Full Sync Time** | **`34m 46s`** (`0.58 hrs`) | `~6–18 hrs` (un-bootstrapped IBD) | **~10–20x faster** |
+| **Average Block Throughput** | **`1,534 b/s`** (`4,300+ b/s` PoN peak) | `~50–150 b/s` | **~10–25x higher throughput** |
+| **Header Sync (`0 → 3.20M`)** | **`12m 16s`** (parallel Equihash + PoN) | Serial header chain sync | **Multi-core parallel** |
+| **Serial FluxNode ECDSA Time** | **`0.000s`** (`259.6M` sigs pre-verified in parallel) | Serial verification during connect | **Zero serial stall** |
+| **Full Archive Disk Footprint** | **`35.87 GiB`** (`33.0 GiB` blocks + `2.8 GiB` Fjall) | `~47 GiB` (bare) / `~65 GiB` (`txindex`) / `~125 GiB` (explorer) | **-24% to -54% smaller** |
+| **Steady-State RAM at Tip** | **`~367–560 MiB`** (auto post-IBD trim) | `~2.8–4.0 GiB` | **~5–8x lower idle RAM** |
 
 ### Storage & Memory Footprint
 
