@@ -285,7 +285,9 @@ impl ChainStateError {
             // limits without altering the block header hash.
             ChainStateError::Validation(ValidationError::InvalidBlock(msg)) => matches!(
                 *msg,
-                "block size too large" | "block transaction count too large"
+                "block size too large"
+                    | "block transaction count too large"
+                    | "block must contain at least one transaction"
             ),
             ChainStateError::Validation(ValidationError::InvalidTransaction(msg)) => {
                 *msg == "transaction too large"
@@ -1258,12 +1260,12 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(())
     }
 
-    /// Clears the validation-failure flag on `hash` and all failed descendants in
-    /// `Column::HeaderIndex` (updating the in-memory header cache and promoting `best_header`
-    /// if a reconsidered branch has strictly more chainwork).
+    /// Clears the validation-failure flag on `hash`, all failed ancestors back to genesis,
+    /// and all failed descendants in `Column::HeaderIndex` (updating the in-memory header
+    /// cache and promoting `best_header` if a reconsidered branch has strictly more chainwork).
     ///
     /// Returns `Ok(true)` if at least one failed header entry was cleared, or `Ok(false)` if
-    /// `hash` is unknown or neither `hash` nor any descendant was marked failed.
+    /// `hash` is unknown or neither `hash`, any ancestor, nor any descendant was marked failed.
     pub fn reconsider_block(&self, hash: &Hash256) -> Result<bool, ChainStateError> {
         let Some(mut target) = self.header_entry(hash)? else {
             return Ok(false);
@@ -1275,6 +1277,29 @@ impl<S: KeyValueStore> ChainState<S> {
         if target.is_failed() {
             target.status &= !failed_mask;
             to_clear.push((*hash, target.clone()));
+        }
+
+        // Walk `prev_hash` ancestors from `target` back to genesis, collecting and clearing
+        // the failed flag on every failed ancestor (matching C++ `ReconsiderBlock`).
+        let mut chain_complete = true;
+        let mut cursor_hash = target.prev_hash;
+        let mut cursor_child_height = target.height;
+        while cursor_hash != [0u8; 32] {
+            let Some(mut ancestor) = self.header_entry(&cursor_hash)? else {
+                chain_complete = false;
+                break;
+            };
+            if ancestor.height >= cursor_child_height {
+                chain_complete = false;
+                break;
+            }
+            let next_prev = ancestor.prev_hash;
+            cursor_child_height = ancestor.height;
+            if ancestor.is_failed() {
+                ancestor.status &= !failed_mask;
+                to_clear.push((cursor_hash, ancestor));
+            }
+            cursor_hash = next_prev;
         }
 
         // Collect only failed headers strictly above `target_height` so memory stays O(failed)
@@ -1298,13 +1323,6 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(false);
         }
 
-        let parent_failed = if target.prev_hash == [0u8; 32] {
-            false
-        } else {
-            self.header_entry(&target.prev_hash)?
-                .is_some_and(|parent| parent.is_failed())
-        };
-
         let mut best = self.index.best_header()?.map(|tip| {
             (
                 tip.hash,
@@ -1315,7 +1333,16 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut batch = WriteBatch::new();
         for (entry_hash, entry) in &to_clear {
             self.index.put_header(&mut batch, entry_hash, entry);
-            if !parent_failed {
+        }
+        if chain_complete {
+            // Every failed ancestor back to genesis and every failed descendant of `target`
+            // has been cleared in this batch, so the reconsidered branch has no remaining
+            // failed ancestors. Promote `best_header` to the highest-work entry among `target`
+            // and `to_clear` (covering cleared descendants as well as `target` itself).
+            let mut promoted: Option<(Hash256, primitive_types::U256)> = None;
+            for (entry_hash, entry) in
+                std::iter::once((hash, &target)).chain(to_clear.iter().map(|(h, e)| (h, e)))
+            {
                 let work = entry.chainwork_value();
                 let should_promote = match best {
                     Some((_, best_work)) => work > best_work,
@@ -1323,8 +1350,11 @@ impl<S: KeyValueStore> ChainState<S> {
                 };
                 if should_promote {
                     best = Some((*entry_hash, work));
-                    self.index.set_best_header(&mut batch, entry_hash);
+                    promoted = Some((*entry_hash, work));
                 }
+            }
+            if let Some((best_hash, _)) = promoted {
+                self.index.set_best_header(&mut batch, &best_hash);
             }
         }
         self.commit_batch(batch)?;
@@ -2974,7 +3004,7 @@ impl<S: KeyValueStore> ChainState<S> {
                             height,
                             &params.consensus.upgrades,
                             UpgradeIndex::Flux,
-                        ) && confirm.ip_bytes() != record.ip.as_bytes()
+                        ) && confirm.ip_bytes() != record.ip_bytes()
                             && distance
                                 >= i64::from(FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1);
                         if !ip_change_ok {
@@ -7960,6 +7990,7 @@ mod tests {
                 p2sh_script: None,
                 delegates: None,
                 ip: String::new(),
+                ip_raw: None,
             }
         }
 
@@ -9227,6 +9258,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
+            ip_raw: None,
         };
         store
             .put(
@@ -9466,6 +9498,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
+            ip_raw: None,
         };
         store
             .put(
@@ -9581,6 +9614,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
+            ip_raw: None,
         };
         let mut seed = WriteBatch::new();
         seed.put(
@@ -9860,6 +9894,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
+            ip_raw: None,
         };
         store
             .put(
@@ -10102,6 +10137,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
+            ip_raw: None,
         };
         store
             .put(
@@ -10231,6 +10267,192 @@ mod tests {
     }
 
     #[test]
+    fn fluxnode_update_confirm_non_utf8_ip_raw_byte_parity() {
+        const BENCH_KEYS: [TimedPublicKey; 1] = [TimedPublicKey {
+            key: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            valid_from: 0,
+        }];
+
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+
+        let operator_secret = make_test_secret_key(2);
+        let benchmark_secret = make_test_secret_key(1);
+        let secp = Secp256k1::signing_only();
+        let operator_pubkey = secp256k1::PublicKey::from_secret_key(&secp, &operator_secret);
+        let collateral_outpoint = OutPoint {
+            hash: [0x78; 32],
+            index: 0,
+        };
+        store
+            .put(
+                Column::Utxo,
+                outpoint_key_bytes(&collateral_outpoint).as_bytes(),
+                &UtxoEntry {
+                    value: 40_000 * COIN,
+                    script_pubkey: vec![0x51],
+                    height: 0,
+                    is_coinbase: false,
+                }
+                .encode(),
+            )
+            .expect("store collateral utxo");
+
+        let mut params = chain_params(Network::Regtest);
+        params.fluxnode.benchmarking_public_keys = &BENCH_KEYS;
+        params.consensus.upgrades[UpgradeIndex::Flux as usize].activation_height = 1;
+        let mut operator_pubkeys = HashMap::new();
+        operator_pubkeys.insert(
+            collateral_outpoint.clone(),
+            operator_pubkey.serialize().to_vec(),
+        );
+
+        let sign_confirm_raw = |update_type: u8, raw_ip: &[u8]| -> (Transaction, Hash256) {
+            let (ip, ip_raw) = match std::str::from_utf8(raw_ip) {
+                Ok(valid) => (valid.to_string(), None),
+                Err(_) => (
+                    String::from_utf8_lossy(raw_ip).into_owned(),
+                    Some(raw_ip.to_vec()),
+                ),
+            };
+            let mut tx = Transaction {
+                f_overwintered: false,
+                version: FLUXNODE_TX_VERSION,
+                version_group_id: 0,
+                vin: Vec::new(),
+                vout: Vec::new(),
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(FluxnodeConfirmTx {
+                    collateral: collateral_outpoint.clone(),
+                    sig_time: 10,
+                    benchmark_tier: 3,
+                    benchmark_sig_time: 10,
+                    update_type,
+                    ip,
+                    ip_raw,
+                    sig: Vec::new(),
+                    benchmark_sig: Vec::new(),
+                }))),
+            };
+            let confirm = match tx.fluxnode.as_mut() {
+                Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm))) => confirm,
+                _ => unreachable!(),
+            };
+            let op_msg = fluxnode_confirm_message(confirm);
+            let op_sig = secp.sign_ecdsa_recoverable(
+                &Message::from_digest_slice(&signed_message_hash(&op_msg)).unwrap(),
+                &operator_secret,
+            );
+            confirm.sig = encode_compact(&op_sig, true).to_vec();
+            let b_msg = fluxnode_benchmark_message(confirm);
+            let b_sig = secp.sign_ecdsa_recoverable(
+                &Message::from_digest_slice(&signed_message_hash(&b_msg)).unwrap(),
+                &benchmark_secret,
+            );
+            confirm.benchmark_sig = encode_compact(&b_sig, true).to_vec();
+            let txid = tx.txid().unwrap();
+            (tx, txid)
+        };
+
+        // Seed a Started record, then apply INITIAL_CONFIRM with non-UTF-8 raw IP `R = b"1.2.3.4:\xff"`
+        // through `apply_fluxnode_tx` so raw IP storage, encode, and decode are exercised end-to-end.
+        let started = FluxnodeRecord {
+            collateral: collateral_outpoint.clone(),
+            status: FluxnodeStatus::Started,
+            tier: 3,
+            start_height: 100,
+            confirmed_height: 0,
+            last_confirmed_height: 0,
+            last_paid_height: 0,
+            collateral_value: 40_000 * COIN,
+            operator_pubkey: KeyId([0x11; 32]),
+            collateral_pubkey: None,
+            p2sh_script: None,
+            delegates: None,
+            ip: String::new(),
+            ip_raw: None,
+        };
+        store
+            .put(
+                Column::Fluxnode,
+                outpoint_key_bytes(&collateral_outpoint).as_bytes(),
+                &started.encode(),
+            )
+            .expect("store started");
+
+        let raw_ip = b"1.2.3.4:\xff";
+        let lossy_ip = "1.2.3.4:\u{FFFD}";
+        let (init_tx, _) = sign_confirm_raw(0, raw_ip);
+        let mut init_batch = WriteBatch::new();
+        apply_fluxnode_tx(store.as_ref(), &mut init_batch, &init_tx, 200, None)
+            .expect("apply initial confirm with raw ip");
+        chainstate
+            .commit_batch(init_batch)
+            .expect("commit initial confirm");
+
+        let stored = chainstate
+            .fluxnode_record(&collateral_outpoint)
+            .expect("load record")
+            .expect("record present");
+        assert_eq!(stored.ip_bytes(), raw_ip.as_slice());
+        assert_eq!(stored.ip_raw.as_deref(), Some(raw_ip.as_slice()));
+        assert_eq!(stored.ip, lossy_ip);
+
+        // (a) UPDATE_CONFIRM at distance 10 blocks with the SAME raw IP `R` must be REJECTED
+        //     as too soon (not an IP change).
+        let (same_raw_tx, same_raw_txid) = sign_confirm_raw(1, raw_ip);
+        let mut start_meta = HashMap::new();
+        let err = chainstate
+            .validate_fluxnode_tx(
+                &same_raw_tx,
+                &same_raw_txid,
+                210,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .expect_err("same non-UTF-8 raw IP at distance 10 must be rejected");
+        assert!(matches!(
+            err,
+            ChainStateError::Validation(ValidationError::Fluxnode(
+                "fluxnode update confirm too soon"
+            ))
+        ));
+
+        // (b) UPDATE_CONFIRM at distance 10 blocks with the lossy UTF-8 string `L` has distinct
+        //     wire bytes (`0xef 0xbf 0xbd` != `0xff`), so it is an IP change and must be ACCEPTED.
+        let (lossy_tx, lossy_txid) = sign_confirm_raw(1, lossy_ip.as_bytes());
+        chainstate
+            .validate_fluxnode_tx(
+                &lossy_tx,
+                &lossy_txid,
+                210,
+                &params,
+                &HashMap::new(),
+                &HashSet::new(),
+                &operator_pubkeys,
+                None,
+                &mut start_meta,
+            )
+            .expect("lossy UTF-8 string differs from raw non-UTF-8 bytes and passes as IP change");
+    }
+
+    #[test]
     fn duplicate_pon_header_does_not_overwrite_stored_header() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Arc::new(MemoryStore::new());
@@ -10336,6 +10558,11 @@ mod tests {
         ));
         assert!(block_tx_count_err.is_non_poisoning_block_error());
 
+        let block_empty_err = ChainStateError::from(ValidationError::InvalidBlock(
+            "block must contain at least one transaction",
+        ));
+        assert!(block_empty_err.is_non_poisoning_block_error());
+
         let tx_size_err =
             ChainStateError::from(ValidationError::InvalidTransaction("transaction too large"));
         assert!(tx_size_err.is_non_poisoning_block_error());
@@ -10353,6 +10580,151 @@ mod tests {
         let coinbase_err =
             ChainStateError::from(ValidationError::InvalidBlock("coinbase height mismatch"));
         assert!(!coinbase_err.is_non_poisoning_block_error());
+    }
+
+    #[test]
+    fn connect_block_stripped_zero_tx_block_is_non_poisoning_and_allows_genuine_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 100_000;
+
+        let cb0 = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let txid0 = cb0.txid().expect("txid0");
+        let genesis = Block {
+            header: BlockHeader {
+                version: CURRENT_VERSION,
+                prev_block: [0u8; 32],
+                merkle_root: txid0,
+                final_sapling_root: [0u8; 32],
+                time: params.consensus.genesis_time,
+                bits: 0x207f_ffff,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb0],
+        };
+        let hash0 = genesis.header.hash();
+        params.consensus.hash_genesis_block = hash0;
+
+        let cb1 = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x51, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: block_subsidy(1, &params.consensus),
+                script_pubkey: vec![0x52],
+            }],
+        );
+        let txid1 = cb1.txid().expect("txid1");
+        let time1 = genesis.header.time + 150;
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate
+            .commit_batch(hdr_batch)
+            .expect("commit genesis header");
+
+        let flags = ValidationFlags::default();
+        let b0 = chainstate
+            .connect_block(&genesis, 0, &params, &flags, false, None, None, None, None)
+            .expect("connect genesis");
+        chainstate.commit_batch(b0).expect("commit genesis");
+
+        let bits1 = chainstate
+            .next_work_required_bits(&hash0, 1, time1 as i64, &params.consensus)
+            .expect("bits1");
+        let block1 = Block {
+            header: BlockHeader {
+                version: CURRENT_VERSION,
+                prev_block: hash0,
+                merkle_root: txid1,
+                final_sapling_root: [0u8; 32],
+                time: time1,
+                bits: bits1,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb1],
+        };
+        let hash1 = block1.header.hash();
+        let mut hdr1_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&block1.header),
+                &params.consensus,
+                &mut hdr1_batch,
+                false,
+            )
+            .expect("insert block1 header");
+        chainstate
+            .commit_batch(hdr1_batch)
+            .expect("commit block1 header");
+
+        // Stripped 0-tx block must fail with non-poisoning MerkleMismatch.
+        let stripped_block1 = Block {
+            header: block1.header.clone(),
+            transactions: Vec::new(),
+        };
+        let err = chainstate
+            .connect_block(
+                &stripped_block1,
+                1,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect_err("stripped 0-tx block must be rejected");
+        assert!(
+            matches!(
+                err,
+                ChainStateError::Validation(ValidationError::MerkleMismatch)
+            ),
+            "expected MerkleMismatch for stripped 0-tx block, got {err:?}"
+        );
+        assert!(err.is_non_poisoning_block_error());
+
+        // Connecting the genuine block immediately afterward must succeed.
+        let b1 = chainstate
+            .connect_block(&block1, 1, &params, &flags, false, None, None, None, None)
+            .expect("genuine block1 must connect after stripped attempt");
+        chainstate.commit_batch(b1).expect("commit block1");
+        let tip = chainstate.best_block().expect("tip").expect("tip present");
+        assert_eq!(tip.height, 1);
+        assert_eq!(tip.hash, hash1);
     }
 
     #[test]
@@ -10484,6 +10856,144 @@ mod tests {
             .unwrap()
             .unwrap()
             .is_failed());
+    }
+
+    #[test]
+    fn reconsider_block_descendant_clears_failed_ancestors_and_promotes_best_header() {
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+
+        let h0 = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = h0.hash();
+        params.consensus.hash_genesis_block = hash0;
+
+        let h1 = BlockHeader {
+            prev_block: hash0,
+            time: h0.time + 150,
+            merkle_root: [1u8; 32],
+            ..h0.clone()
+        };
+        let hash1 = h1.hash();
+
+        let h2 = BlockHeader {
+            prev_block: hash1,
+            time: h1.time + 150,
+            merkle_root: [2u8; 32],
+            ..h0.clone()
+        };
+        let hash2 = h2.hash();
+
+        let h3 = BlockHeader {
+            prev_block: hash2,
+            time: h2.time + 150,
+            merkle_root: [3u8; 32],
+            ..h0.clone()
+        };
+        let hash3 = h3.hash();
+
+        let h_fork = BlockHeader {
+            prev_block: hash0,
+            time: h0.time + 151,
+            merkle_root: [4u8; 32],
+            ..h0.clone()
+        };
+        let hash_fork = h_fork.hash();
+
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[h0, h1, h2, h3, h_fork],
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert headers");
+        chainstate.commit_batch(hdr_batch).expect("commit headers");
+
+        // Mark h1 (ancestor), h2 (target), h3 (descendant), and unrelated sibling h_fork as
+        // failed, and reset best_header to genesis h0.
+        let mut fail_batch = WriteBatch::new();
+        chainstate
+            .mark_header_failed(&mut fail_batch, &hash1)
+            .expect("mark h1 failed");
+        chainstate
+            .mark_header_failed(&mut fail_batch, &hash2)
+            .expect("mark h2 failed");
+        chainstate
+            .mark_header_failed(&mut fail_batch, &hash3)
+            .expect("mark h3 failed");
+        chainstate
+            .mark_header_failed(&mut fail_batch, &hash_fork)
+            .expect("mark fork failed");
+        chainstate.index.set_best_header(&mut fail_batch, &hash0);
+        chainstate
+            .commit_batch(fail_batch)
+            .expect("commit failures");
+        assert_eq!(chainstate.best_header().unwrap().unwrap().hash, hash0);
+
+        // Reconsidering middle descendant h2 must clear failed ancestor h1, h2 itself, AND
+        // failed descendant h3, promote best_header to h3, and leave unrelated h_fork failed.
+        assert!(chainstate.reconsider_block(&hash2).unwrap());
+        assert!(!chainstate
+            .header_entry(&hash1)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(!chainstate
+            .header_entry(&hash2)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(!chainstate
+            .header_entry(&hash3)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(chainstate
+            .header_entry(&hash_fork)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert_eq!(chainstate.best_header().unwrap().unwrap().hash, hash3);
+
+        // Also verify reconsidering an unfailed descendant whose ancestor is failed clears the
+        // ancestor and promotes best_header to the descendant.
+        let mut fail_anc_batch = WriteBatch::new();
+        chainstate
+            .mark_header_failed(&mut fail_anc_batch, &hash1)
+            .expect("mark h1 failed again");
+        chainstate
+            .index
+            .set_best_header(&mut fail_anc_batch, &hash0);
+        chainstate
+            .commit_batch(fail_anc_batch)
+            .expect("commit ancestor failure");
+        assert_eq!(chainstate.best_header().unwrap().unwrap().hash, hash0);
+
+        assert!(chainstate.reconsider_block(&hash2).unwrap());
+        assert!(!chainstate
+            .header_entry(&hash1)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert_eq!(chainstate.best_header().unwrap().unwrap().hash, hash2);
     }
 
     #[test]
@@ -10925,6 +11435,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: "127.0.0.1".to_string(),
+            ip_raw: None,
         };
         let mut batch = WriteBatch::new();
         batch.put(Column::FluxnodeKey, key_id.0, pk.as_slice());
@@ -10996,6 +11507,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: "127.0.0.1".to_string(),
+            ip_raw: None,
         };
         let prev = [0x95; 32];
         let mut seed = WriteBatch::new();

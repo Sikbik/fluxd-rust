@@ -73,7 +73,7 @@ jobs:
 
   build:
     name: Release Build Check
-    needs: [fmt, clippy]
+    needs: [fmt, clippy, audit]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

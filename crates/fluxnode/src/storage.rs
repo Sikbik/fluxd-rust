@@ -44,9 +44,27 @@ pub struct FluxnodeRecord {
     pub p2sh_script: Option<KeyId>,
     pub delegates: Option<KeyId>,
     pub ip: String,
+    pub ip_raw: Option<Vec<u8>>,
 }
 
 impl FluxnodeRecord {
+    pub fn ip_bytes(&self) -> &[u8] {
+        self.ip_raw.as_deref().unwrap_or(self.ip.as_bytes())
+    }
+
+    pub fn set_ip_bytes(&mut self, raw: &[u8]) {
+        match std::str::from_utf8(raw) {
+            Ok(valid) => {
+                self.ip = valid.to_string();
+                self.ip_raw = None;
+            }
+            Err(_) => {
+                self.ip = String::from_utf8_lossy(raw).into_owned();
+                self.ip_raw = Some(raw.to_vec());
+            }
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut encoder = Encoder::new();
         self.collateral.consensus_encode(&mut encoder);
@@ -59,7 +77,7 @@ impl FluxnodeRecord {
         write_optional_key(&mut encoder, self.p2sh_script);
         encoder.write_u32_le(self.confirmed_height);
         encoder.write_i64_le(self.collateral_value);
-        encoder.write_var_str(&self.ip);
+        encoder.write_var_bytes(self.ip_bytes());
         write_optional_key(&mut encoder, self.delegates);
         encoder.write_u8(self.status as u8);
         encoder.into_inner()
@@ -89,10 +107,18 @@ impl FluxnodeRecord {
             let collateral_value = decoder.read_i64_le()?;
             (confirmed_height, collateral_value)
         };
-        let ip = if decoder.is_empty() {
-            String::new()
+        let (ip, ip_raw) = if decoder.is_empty() {
+            (String::new(), None)
         } else {
-            decoder.read_var_str()?
+            let raw_ip = decoder.read_var_bytes()?;
+            match String::from_utf8(raw_ip) {
+                Ok(valid) => (valid, None),
+                Err(err) => {
+                    let raw = err.into_bytes();
+                    let lossy = String::from_utf8_lossy(&raw).into_owned();
+                    (lossy, Some(raw))
+                }
+            }
         };
         let delegates = if decoder.is_empty() {
             None
@@ -125,6 +151,7 @@ impl FluxnodeRecord {
             p2sh_script,
             delegates,
             ip,
+            ip_raw,
         })
     }
 }
@@ -184,10 +211,54 @@ mod tests {
                 p2sh_script: None,
                 delegates: None,
                 ip: "1.2.3.4:16125".to_string(),
+                ip_raw: None,
             };
             let encoded = record.encode();
             let decoded = FluxnodeRecord::decode(&encoded).expect("decode");
             assert_eq!(decoded, record);
         }
+    }
+
+    #[test]
+    fn fluxnode_record_round_trips_non_utf8_ip_raw_losslessly() {
+        let raw_ip = b"1.2.3.4:\xff\xfe".to_vec();
+        let mut record = FluxnodeRecord {
+            collateral: OutPoint {
+                hash: [0xbb; 32],
+                index: 1,
+            },
+            status: FluxnodeStatus::Confirmed,
+            tier: 1,
+            start_height: 100,
+            confirmed_height: 105,
+            last_confirmed_height: 105,
+            last_paid_height: 0,
+            collateral_value: 100_000_000_000,
+            operator_pubkey: KeyId([0x33; 32]),
+            collateral_pubkey: Some(KeyId([0x44; 32])),
+            p2sh_script: None,
+            delegates: None,
+            ip: String::new(),
+            ip_raw: None,
+        };
+        record.set_ip_bytes(&raw_ip);
+        assert_eq!(record.ip_bytes(), raw_ip.as_slice());
+        assert_eq!(record.ip_raw.as_deref(), Some(raw_ip.as_slice()));
+        assert_eq!(record.ip, "1.2.3.4:\u{FFFD}\u{FFFD}");
+
+        let encoded = record.encode();
+        let decoded = FluxnodeRecord::decode(&encoded).expect("decode non-utf8 ip");
+        assert_eq!(decoded, record);
+        assert_eq!(decoded.ip_bytes(), raw_ip.as_slice());
+        assert_eq!(decoded.ip_raw.as_deref(), Some(raw_ip.as_slice()));
+
+        // Valid UTF-8 clears `ip_raw` and round-trips identically.
+        let mut utf8_record = decoded;
+        utf8_record.set_ip_bytes(b"1.2.3.4:16125");
+        assert_eq!(utf8_record.ip, "1.2.3.4:16125");
+        assert_eq!(utf8_record.ip_raw, None);
+        assert_eq!(utf8_record.ip_bytes(), b"1.2.3.4:16125");
+        let redecoded = FluxnodeRecord::decode(&utf8_record.encode()).expect("decode utf8 ip");
+        assert_eq!(redecoded, utf8_record);
     }
 }

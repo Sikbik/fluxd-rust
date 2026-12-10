@@ -2642,7 +2642,7 @@ fn rpc_walletpassphrase(
     let timeout_u64 = u64::try_from(timeout)
         .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "timeout out of range"))?;
 
-    let generation = {
+    let (generation, data_dir) = {
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -2655,8 +2655,22 @@ fn rpc_walletpassphrase(
         let (_unlocked_until, generation) = guard
             .walletpassphrase(passphrase, timeout_u64)
             .map_err(map_wallet_error)?;
-        generation
+        (generation, guard.data_dir())
     };
+
+    // Upgrade legacy encrypted wallets that may still have plaintext `ssp.pq_vaults[*].preimages_hex`
+    // on disk, strictly respecting the global lock order (`ssp_vault_lock -> wallet`).
+    if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
+        if let Ok(guard) = wallet.lock() {
+            if guard.is_encrypted() && guard.require_unlocked_ref().is_ok() {
+                if let Ok(Some(mut ssp)) = crate::ssp::SspVaultState::load(&data_dir) {
+                    if ssp.has_unsealed_secrets() && ssp.unseal_with_wallet(&guard).is_ok() {
+                        let _ = ssp.save_with_wallet(&data_dir, &guard);
+                    }
+                }
+            }
+        }
+    }
 
     let wallet_ref = Arc::clone(wallet);
     tokio::spawn(async move {
@@ -12259,11 +12273,26 @@ fn rpc_ssppair(
 
     let mut requested_flux_one_tap = false;
     if first.eq_ignore_ascii_case("poll") {
+        let auto_req = vault.wk_identity_confirmed;
         let outcome =
-            crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, chain_params.network, true)
+            crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, chain_params.network, auto_req)
                 .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         synced_records = outcome.fetched_records;
         requested_flux_one_tap = outcome.requested_flux_one_tap;
+    } else if first.eq_ignore_ascii_case("confirm") {
+        let expected_wk = params.get(1).and_then(|v| v.as_str()).map(str::trim);
+        vault
+            .confirm_wk_identity(expected_wk)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+        if !vault.is_paired_flux() {
+            let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
+            if client
+                .request_flux_chain_sync(&vault, chain_params.network)
+                .is_ok()
+            {
+                requested_flux_one_tap = true;
+            }
+        }
     } else {
         let cleaned_btc = first.strip_prefix("btc:").unwrap_or(first);
         vault
@@ -12295,8 +12324,21 @@ fn rpc_ssppair(
         for addr in &derived {
             let _ = guard.import_redeem_script(addr.redeem_script.clone());
         }
+        let requires_confirm = vault.is_paired_identity() && !vault.wk_identity_confirmed;
+        let confirmation_prompt = if requires_confirm {
+            vault.wk_identity.as_deref().map(|wk| {
+                format!(
+                    "Verify wkIdentity {wk} matches your SSP Key phone, then call ssppair [\"confirm\", \"{wk}\"]"
+                )
+            })
+        } else {
+            None
+        };
         Ok(json!({
             "pairedIdentity": vault.is_paired_identity(),
+            "wkIdentityConfirmed": vault.wk_identity_confirmed,
+            "requiresFingerprintConfirmation": requires_confirm,
+            "confirmationPrompt": confirmation_prompt,
             "pairedFlux": vault.is_paired_flux(),
             "syncedRecords": synced_records,
             "requestedFluxOneTap": requested_flux_one_tap,
@@ -12616,6 +12658,8 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
         "walletIdentity": vault.wallet_identity,
         "wkIdentity": vault.wk_identity,
         "pairedIdentity": vault.is_paired_identity(),
+        "wkIdentityConfirmed": vault.wk_identity_confirmed,
+        "requiresFingerprintConfirmation": vault.is_paired_identity() && !vault.wk_identity_confirmed,
         "pairedFlux": vault.is_paired_flux(),
         "balance": balance_zat as f64 / COIN as f64,
         "identityPairingQr": vault.identity_pairing_qr(),
@@ -22986,6 +23030,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
+            ip_raw: None,
         };
         let key = fluxd_chainstate::utxo::outpoint_key_bytes(&outpoint);
         batch.put(Column::Fluxnode, key.as_bytes(), record.encode());

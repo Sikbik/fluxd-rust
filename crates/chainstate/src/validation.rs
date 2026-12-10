@@ -181,11 +181,6 @@ pub fn validate_block_with_txids_and_size(
     flags: &ValidationFlags,
     block_size: Option<u32>,
 ) -> Result<Vec<Hash256>, ValidationError> {
-    if block.transactions.is_empty() {
-        return Err(ValidationError::InvalidBlock(
-            "block must contain at least one transaction",
-        ));
-    }
     if block.transactions.len() as u32 > MAX_BLOCK_SIZE {
         return Err(ValidationError::InvalidBlock(
             "block transaction count too large",
@@ -217,6 +212,11 @@ pub fn validate_block_with_txids_and_size(
             .collect::<Result<Vec<_>, _>>()?
     };
     validate_merkle_root(block, &txids)?;
+    if block.transactions.is_empty() {
+        return Err(ValidationError::InvalidBlock(
+            "block must contain at least one transaction",
+        ));
+    }
     if height > 20 && !coinbase_height_matches(&block.transactions[0], height) {
         return Err(ValidationError::InvalidBlock("coinbase height mismatch"));
     }

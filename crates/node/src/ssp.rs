@@ -771,6 +771,11 @@ pub struct SspVaultState {
     pub wk_identity: Option<String>,
     /// 71-byte `wkIdentity` witness script hex (for RA-4 relay auth headers).
     pub wk_witness_script_hex: Option<String>,
+    /// Whether the operator has verified `wk_identity` out-of-band against their SSP Key phone
+    /// (true for manual xpub pairing or explicitly confirmed relay TOFU pairing; false until
+    /// confirmed after initial relay TOFU pairing).
+    #[serde(default)]
+    pub wk_identity_confirmed: bool,
     /// Next Flux receive address index (`m/48'/19167'/0'/0'/0/{idx}`).
     pub next_receive_index: u32,
     /// Next Flux change address index (`m/48'/19167'/0'/0'/1/{idx}`).
@@ -834,6 +839,7 @@ impl SspVaultState {
             key_flux_xpub: None,
             wk_identity: None,
             wk_witness_script_hex: None,
+            wk_identity_confirmed: false,
             next_receive_index: 1,
             next_change_index: 0,
             next_pq_single_index: 0,
@@ -861,8 +867,17 @@ impl SspVaultState {
         }
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let state: Self =
+        let raw_val: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        let has_confirmed_field = raw_val
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("wk_identity_confirmed"));
+        let mut state: Self = serde_json::from_value(raw_val)
+            .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        // Preserve already-completed Flux pairings saved prior to explicit TOFU confirmation.
+        if !has_confirmed_field && state.key_flux_xpub.is_some() {
+            state.wk_identity_confirmed = true;
+        }
         Ok(Some(state))
     }
 
@@ -872,6 +887,14 @@ impl SspVaultState {
                 .pq_vaults
                 .iter()
                 .any(|v| v.preimages_hex.iter().any(|p| p.starts_with("enc:v1:")))
+    }
+
+    pub fn has_unsealed_secrets(&self) -> bool {
+        !self.master_seed_hex.starts_with("enc:v1:")
+            || self
+                .pq_vaults
+                .iter()
+                .any(|v| v.preimages_hex.iter().any(|p| !p.starts_with("enc:v1:")))
     }
 
     pub fn seal_secrets_with_key(
@@ -1053,8 +1076,12 @@ impl SspVaultState {
         self.key_btc_xpub.is_some() && self.wk_identity.is_some()
     }
 
+    pub fn is_wk_identity_confirmed(&self) -> bool {
+        self.is_paired_identity() && self.wk_identity_confirmed
+    }
+
     pub fn is_paired_flux(&self) -> bool {
-        self.key_flux_xpub.is_some()
+        self.key_flux_xpub.is_some() && (!self.is_paired_identity() || self.wk_identity_confirmed)
     }
 
     /// QR payload for SSP Key mobile app initial identity pairing (`btc:<wallet_btc_xpub>`).
@@ -1067,15 +1094,43 @@ impl SspVaultState {
         format!("{}:{}", ssp_flux_chain_id(network), self.wallet_flux_xpub)
     }
 
-    /// Records the mobile SSP Key's identity `xpub` and derives `wkIdentity` (`bc1q...`).
+    /// Records a directly provided/verified mobile SSP Key BTC identity `xpub` and marks
+    /// `wk_identity_confirmed = true`.
     pub fn pair_btc_key_xpub(&mut self, key_btc_xpub_str: &str) -> Result<String, String> {
+        let wk_id = self.pair_btc_key_xpub_tofu(key_btc_xpub_str)?;
+        self.wk_identity_confirmed = true;
+        Ok(wk_id)
+    }
+
+    /// Records a relay-learned mobile SSP Key BTC identity `xpub` (TOFU) without marking it
+    /// confirmed; the operator must verify `wkIdentity` out-of-band before Flux cosigner pairing
+    /// or receive-address derivation proceeds.
+    pub fn pair_btc_key_xpub_tofu(&mut self, key_btc_xpub_str: &str) -> Result<String, String> {
         let w_xpub = ExtendedPubKey::from_base58(&self.wallet_btc_xpub)?;
         let k_xpub = ExtendedPubKey::from_base58(key_btc_xpub_str)?;
         let (wk_id, witness_script) = derive_ssp_wk_identity(&w_xpub, &k_xpub)?;
         self.key_btc_xpub = Some(k_xpub.to_base58());
         self.wk_identity = Some(wk_id.clone());
         self.wk_witness_script_hex = Some(hex_encode(&witness_script));
+        self.wk_identity_confirmed = false;
         Ok(wk_id)
+    }
+
+    /// Marks the currently paired `wkIdentity` fingerprint as verified by the operator.
+    /// If `expected_wk` is provided, requires exact match before confirming.
+    pub fn confirm_wk_identity(&mut self, expected_wk: Option<&str>) -> Result<String, String> {
+        let Some(actual) = self.wk_identity.clone() else {
+            return Err("SSP identity is not paired yet".to_string());
+        };
+        if let Some(expected) = expected_wk.map(str::trim).filter(|s| !s.is_empty()) {
+            if expected != actual {
+                return Err(format!(
+                    "wkIdentity fingerprint mismatch (expected {actual}, got {expected})"
+                ));
+            }
+        }
+        self.wk_identity_confirmed = true;
+        Ok(actual)
     }
 
     /// Records the mobile SSP Key's Flux `xpub` and returns address #0 (`t3...`).
@@ -1095,10 +1150,14 @@ impl SspVaultState {
     }
 
     /// Derives all currently allocated Flux 2-of-2 receive addresses (`0..next_receive_index`).
+    /// Returns empty until `wk_identity_confirmed` is verified when a BTC identity is paired.
     pub fn derive_flux_receive_addresses(
         &self,
         network: Network,
     ) -> Result<Vec<SspFluxAddress>, String> {
+        if self.is_paired_identity() && !self.wk_identity_confirmed {
+            return Ok(Vec::new());
+        }
         let Some(k_str) = self.key_flux_xpub.as_deref() else {
             return Ok(Vec::new());
         };

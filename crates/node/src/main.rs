@@ -1921,8 +1921,6 @@ fn set_restrictive_umask() {
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
         target_os = "dragonfly"
     ))]
     type ModeT = u16;
@@ -1930,8 +1928,6 @@ fn set_restrictive_umask() {
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
         target_os = "dragonfly"
     )))]
     type ModeT = u32;
@@ -2358,6 +2354,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                         "fluxnode_records": summary.fluxnode_records,
                         "header_records": summary.header_records,
                         "checksum": hash256_to_hex(&summary.checksum),
+                        "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
                         "size_bytes": bytes,
                         "elapsed_secs": elapsed,
                     }))
@@ -2366,6 +2363,12 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 return Ok(());
             }
             SnapshotAction::Import(in_path) => {
+                if config.snapshot_expected_checksum.is_none() {
+                    log_warn!(
+                        "Importing snapshot {} WITHOUT --expected-checksum: headers and consensus checkpoints are verified, but UTXO and FluxNode state is NOT authenticated against a trusted SHA-256 digest. Pass --expected-checksum <file_sha256> from a trusted source.",
+                        in_path.display()
+                    );
+                }
                 let file = fs::File::open(in_path).map_err(|err| {
                     format!("failed to open snapshot {}: {err}", in_path.display())
                 })?;
@@ -2398,6 +2401,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                         "fluxnode_records": summary.fluxnode_records,
                         "header_records": summary.header_records,
                         "checksum": hash256_to_hex(&summary.checksum),
+                        "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
+                        "checksum_verified": config.snapshot_expected_checksum.is_some(),
                         "elapsed_secs": elapsed,
                     }))
                     .map_err(|err| err.to_string())?
@@ -11932,7 +11937,7 @@ where
                 snapshot_expected_checksum = Some(value);
             }
             arg if arg.starts_with("--expected-checksum=") => {
-                let value = arg.trim_start_matches("--expected-checksum=");
+                let value = arg.strip_prefix("--expected-checksum=").unwrap_or("");
                 if value.is_empty() {
                     return Err(format!(
                         "missing value for --expected-checksum\n{}",
@@ -14190,6 +14195,9 @@ fn usage() -> String {
         "  scan-flatfiles  Alias for --scan-flatfiles",
         "  scan-supply     Alias for --scan-supply",
         "  scan-fluxnodes  Alias for --scan-fluxnodes",
+        "  snapshot export <file>   Export a consensus snapshot (prints file_sha256 for verification)",
+        "  snapshot import <file> [--expected-checksum <sha256>]  Import a snapshot into an empty DB",
+        "  snapshot inspect <file>  Inspect snapshot header metadata without modifying DB",
         "",
         "Options:",
         "  --help, -h  Print this help and exit",
@@ -14200,6 +14208,7 @@ fn usage() -> String {
         "  --data-dir  Base data directory (default: ./data)",
         "  --conf  Config file path (default: <data-dir>/flux.conf)",
         "  --params-dir    Shielded params directory (default: ~/.zcash-params)",
+        "  --expected-checksum <sha256>  Verify full-file SHA-256 (file_sha256 / sha256sum) during `snapshot import`",
         "  --profile  Apply a preset for sync/DB/worker tuning (low|default|high)",
         "  --log-level  Log verbosity (error|warn|info|debug|trace) (default: info)",
         "  --log-format  Log output format (text|json) (default: text)",

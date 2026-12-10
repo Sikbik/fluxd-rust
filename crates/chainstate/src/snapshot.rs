@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 
 use fluxd_consensus::params::{chain_params, ChainParams, Network};
 use fluxd_consensus::upgrades::{network_upgrade_active, UpgradeIndex};
@@ -75,6 +75,7 @@ pub struct SnapshotSummary {
     pub fluxnode_records: u64,
     pub header_records: u64,
     pub checksum: Hash256,
+    pub file_sha256: Hash256,
 }
 
 #[derive(Debug)]
@@ -206,6 +207,7 @@ fn column_for_tag(tag: u8) -> Result<Column, SnapshotError> {
 struct HashingWriter<W: Write> {
     inner: BufWriter<W>,
     hasher: Sha256,
+    file_hasher: Sha256,
 }
 
 impl<W: Write> HashingWriter<W> {
@@ -213,11 +215,13 @@ impl<W: Write> HashingWriter<W> {
         Self {
             inner: BufWriter::with_capacity(IO_BUF_CAPACITY, writer),
             hasher: Sha256::new(),
+            file_hasher: Sha256::new(),
         }
     }
 
     fn write_hashed(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
         self.hasher.update(bytes);
+        self.file_hasher.update(bytes);
         self.inner.write_all(bytes)?;
         Ok(())
     }
@@ -238,20 +242,25 @@ impl<W: Write> HashingWriter<W> {
         self.write_hashed(&v.to_le_bytes())
     }
 
-    fn finalize_and_write_checksum(mut self) -> Result<Hash256, SnapshotError> {
+    fn finalize_and_write_checksum(mut self) -> Result<(Hash256, Hash256), SnapshotError> {
         let first = self.hasher.finalize();
         let second = Sha256::digest(first);
         let mut checksum = [0u8; 32];
         checksum.copy_from_slice(&second);
+        self.file_hasher.update(checksum);
         self.inner.write_all(&checksum)?;
         self.inner.flush()?;
-        Ok(checksum)
+        let file_digest = self.file_hasher.finalize();
+        let mut file_sha256 = [0u8; 32];
+        file_sha256.copy_from_slice(&file_digest);
+        Ok((checksum, file_sha256))
     }
 }
 
 struct HashingReader<R: Read> {
     inner: BufReader<R>,
     hasher: Sha256,
+    file_hasher: Sha256,
 }
 
 impl<R: Read> HashingReader<R> {
@@ -259,12 +268,14 @@ impl<R: Read> HashingReader<R> {
         Self {
             inner: BufReader::with_capacity(IO_BUF_CAPACITY, reader),
             hasher: Sha256::new(),
+            file_hasher: Sha256::new(),
         }
     }
 
     fn read_hashed(&mut self, buf: &mut [u8]) -> Result<(), SnapshotError> {
         self.inner.read_exact(buf)?;
-        self.hasher.update(buf);
+        self.hasher.update(&*buf);
+        self.file_hasher.update(&*buf);
         Ok(())
     }
 
@@ -292,7 +303,7 @@ impl<R: Read> HashingReader<R> {
         Ok(u64::from_le_bytes(b))
     }
 
-    fn verify_trailing_checksum(mut self) -> Result<Hash256, SnapshotError> {
+    fn verify_trailing_checksum(mut self) -> Result<(Hash256, Hash256), SnapshotError> {
         let first = self.hasher.finalize();
         let second = Sha256::digest(first);
         let mut expected = [0u8; 32];
@@ -300,7 +311,8 @@ impl<R: Read> HashingReader<R> {
 
         let mut actual = [0u8; 32];
         self.inner.read_exact(&mut actual)?;
-        if actual != expected {
+        self.file_hasher.update(actual);
+        if !constant_time_eq_32(&actual, &expected) {
             return Err(SnapshotError::ChecksumMismatch { expected, actual });
         }
         // Reject trailing garbage after the checksum.
@@ -310,7 +322,10 @@ impl<R: Read> HashingReader<R> {
                 "unexpected trailing bytes after snapshot checksum".to_string(),
             ));
         }
-        Ok(expected)
+        let file_digest = self.file_hasher.finalize();
+        let mut file_sha256 = [0u8; 32];
+        file_sha256.copy_from_slice(&file_digest);
+        Ok((expected, file_sha256))
     }
 }
 
@@ -323,12 +338,23 @@ fn format_display_hash(hash: &Hash256) -> String {
     out
 }
 
+/// Formats a 32-byte SHA-256 digest in natural forward byte order (matching `sha256sum` and
+/// `parse_sha256_hex`).
+pub fn format_sha256_hex(hash: &Hash256) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for byte in hash {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 fn parse_sha256_hex(input: &str) -> Result<Hash256, SnapshotError> {
     let mut hex = input.trim();
     if let Some(stripped) = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")) {
         hex = stripped;
     }
-    if hex.len() != 64 || !hex.is_ascii() {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(SnapshotError::InvalidFormat(
             "invalid expected SHA-256 checksum (expected 64 hex characters)".to_string(),
         ));
@@ -352,22 +378,6 @@ fn constant_time_eq_32(a: &Hash256, b: &Hash256) -> bool {
         diff |= a[i] ^ b[i];
     }
     std::hint::black_box(diff) == 0
-}
-
-fn streaming_sha256<R: Read>(reader: &mut R) -> Result<Hash256, SnapshotError> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; IO_BUF_CAPACITY];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    Ok(out)
 }
 
 /// Verifies the imported header chain by walking strictly along `prev_hash` (never trusting
@@ -614,9 +624,10 @@ fn verify_imported_header_chain<S: KeyValueStore>(
     Ok(())
 }
 
-/// Imports a consensus snapshot into an empty `ChainState`, optionally verifying a streaming
-/// SHA-256 file checksum in constant time BEFORE applying any database writes.
-pub fn import_snapshot_with_checksum<S: KeyValueStore, R: Read + Seek>(
+/// Imports a consensus snapshot into an empty `ChainState`, optionally verifying the full-file
+/// streaming SHA-256 checksum in a single pass in constant time before verifying headers or
+/// publishing tip pointers.
+pub fn import_snapshot_with_checksum<S: KeyValueStore, R: Read>(
     chainstate: &ChainState<S>,
     params: &ChainParams,
     reader: R,
@@ -744,7 +755,7 @@ impl<S: KeyValueStore> ChainState<S> {
         hw.write_u32(0)?;
 
         hw.write_u64(total_records)?;
-        let checksum = hw.finalize_and_write_checksum()?;
+        let (checksum, file_sha256) = hw.finalize_and_write_checksum()?;
 
         Ok(SnapshotSummary {
             network,
@@ -756,6 +767,7 @@ impl<S: KeyValueStore> ChainState<S> {
             fluxnode_records,
             header_records,
             checksum,
+            file_sha256,
         })
     }
 
@@ -779,39 +791,30 @@ impl<S: KeyValueStore> ChainState<S> {
         params: &ChainParams,
         reader: R,
     ) -> Result<SnapshotSummary, SnapshotError> {
-        self.import_snapshot_stream(params, reader)
+        self.import_snapshot_stream(params, reader, None)
     }
 
-    /// Streams a consensus snapshot from a seekable `reader` into an empty `ChainState`,
+    /// Streams a consensus snapshot from `reader` into an empty `ChainState` in a single pass,
     /// validating against `params.network` and `params.consensus.checkpoints`. When
-    /// `expected_checksum` is `Some(hex)`, computes the streaming SHA-256 of the entire snapshot
-    /// payload and verifies constant-time equality BEFORE applying any database writes.
-    pub fn import_snapshot_with_checksum<R: Read + Seek>(
+    /// `expected_checksum` is `Some(hex)`, parses the expected SHA-256 up front and verifies
+    /// constant-time equality against the full-file streaming SHA-256 computed during the same
+    /// read pass before header-chain verification, clearing `IN_PROGRESS`, or publishing tip
+    /// pointers.
+    pub fn import_snapshot_with_checksum<R: Read>(
         &self,
         params: &ChainParams,
-        mut reader: R,
+        reader: R,
         expected_checksum: Option<&str>,
     ) -> Result<SnapshotSummary, SnapshotError> {
-        check_snapshot_import_complete(self.store())?;
-        if self.best_block()?.is_some() || self.best_header()?.is_some() {
-            return Err(SnapshotError::NonEmptyDatabase);
-        }
-        if let Some(expected_hex) = expected_checksum {
-            let expected = parse_sha256_hex(expected_hex)?;
-            let start_pos = reader.stream_position()?;
-            let actual = streaming_sha256(&mut reader)?;
-            if !constant_time_eq_32(&actual, &expected) {
-                return Err(SnapshotError::ChecksumMismatch { expected, actual });
-            }
-            reader.seek(SeekFrom::Start(start_pos))?;
-        }
-        self.import_snapshot_stream(params, reader)
+        let expected_file_sha256 = expected_checksum.map(parse_sha256_hex).transpose()?;
+        self.import_snapshot_stream(params, reader, expected_file_sha256)
     }
 
     fn import_snapshot_stream<R: Read>(
         &self,
         params: &ChainParams,
         reader: R,
+        expected_file_sha256: Option<Hash256>,
     ) -> Result<SnapshotSummary, SnapshotError> {
         let expected_network = params.network;
         check_snapshot_import_complete(self.store())?;
@@ -962,8 +965,17 @@ impl<S: KeyValueStore> ChainState<S> {
             )));
         }
 
-        // Verify full streaming SHA-256d checksum BEFORE flushing final tip state or clearing IN_PROGRESS.
-        let checksum = hr.verify_trailing_checksum()?;
+        // Verify full streaming SHA-256d trailing checksum and optional single-pass full-file
+        // SHA-256 BEFORE verifying headers, flushing final tip state, or clearing IN_PROGRESS.
+        let (checksum, file_sha256) = hr.verify_trailing_checksum()?;
+        if let Some(expected) = expected_file_sha256 {
+            if !constant_time_eq_32(&file_sha256, &expected) {
+                return Err(SnapshotError::ChecksumMismatch {
+                    expected,
+                    actual: file_sha256,
+                });
+            }
+        }
 
         // Verify every mandatory v1 consensus section appeared exactly once before finalizing
         // or clearing IN_PROGRESS.
@@ -1011,6 +1023,7 @@ impl<S: KeyValueStore> ChainState<S> {
             fluxnode_records,
             header_records,
             checksum,
+            file_sha256,
         })
     }
 
@@ -1243,6 +1256,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: "203.0.113.10:16125".to_string(),
+            ip_raw: None,
         };
         let mut fn_batch = WriteBatch::new();
         fn_batch.put(Column::FluxnodeKey, key_id.0, pubkey);
@@ -2053,22 +2067,99 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_import_with_checksum_verifies_sha256_before_writes() {
+    fn parse_sha256_hex_rejects_sign_characters_and_non_hex() {
+        // `+0` previously slipped through `u8::from_str_radix` as `0`.
+        let plus_zero_pairs = "+0".repeat(32);
+        assert!(matches!(
+            parse_sha256_hex(&plus_zero_pairs),
+            Err(SnapshotError::InvalidFormat(_))
+        ));
+
+        let mut single_plus = "0".repeat(64);
+        single_plus.replace_range(0..1, "+");
+        assert!(matches!(
+            parse_sha256_hex(&single_plus),
+            Err(SnapshotError::InvalidFormat(_))
+        ));
+
+        let mut mid_plus = "a".repeat(64);
+        mid_plus.replace_range(10..11, "+");
+        assert!(matches!(
+            parse_sha256_hex(&mid_plus),
+            Err(SnapshotError::InvalidFormat(_))
+        ));
+
+        let mut minus = "f".repeat(64);
+        minus.replace_range(0..1, "-");
+        assert!(matches!(
+            parse_sha256_hex(&minus),
+            Err(SnapshotError::InvalidFormat(_))
+        ));
+
+        // Valid lowercase and 0x-prefixed uppercase round-trip through format_sha256_hex.
+        let mut expected = [0u8; 32];
+        for (i, slot) in expected.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        let formatted = format_sha256_hex(&expected);
+        assert_eq!(formatted.len(), 64);
+        assert_eq!(parse_sha256_hex(&formatted).expect("parse lower"), expected);
+        assert_eq!(
+            parse_sha256_hex(&format!("0x{}", formatted.to_ascii_uppercase()))
+                .expect("parse upper"),
+            expected
+        );
+    }
+
+    #[test]
+    fn snapshot_import_with_checksum_verifies_sha256_single_pass() {
+        struct NonSeekReader<'a>(&'a [u8]);
+        impl Read for NonSeekReader<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(out.len());
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+
         let (src, params, _block1, _src_dir) = setup_chain_with_blocks();
         let mut buf = Vec::new();
         let exported = src
             .export_snapshot(Network::Regtest, &mut buf)
             .expect("export");
 
+        // `summary.file_sha256` must match plain SHA-256 (`sha256sum`) of the entire exported file.
         let digest = Sha256::digest(&buf);
-        let mut hex_lower = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex_lower, "{b:02x}");
-        }
+        let mut expected_sha256 = [0u8; 32];
+        expected_sha256.copy_from_slice(&digest);
+        assert_eq!(exported.file_sha256, expected_sha256);
+
+        let hex_lower = format_sha256_hex(&exported.file_sha256);
         let hex_upper_prefixed = format!("0x{}", hex_lower.to_ascii_uppercase());
 
-        // 1. Mismatching expected checksum must fail BEFORE writing IN_PROGRESS or any data.
+        // 1. Malformed expected checksum hex (including `+0`) must fail UP FRONT before any writes.
+        let malformed_dir = tempfile::tempdir().expect("malformed sha dst");
+        let malformed_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(malformed_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(malformed_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        for bad_hex in ["not-valid-hex", &"+0".repeat(32)] {
+            let err = malformed_dst
+                .import_snapshot_with_checksum(&params, NonSeekReader(&buf), Some(bad_hex))
+                .unwrap_err();
+            assert!(matches!(err, SnapshotError::InvalidFormat(_)));
+            assert!(check_snapshot_import_complete(malformed_dst.store()).is_ok());
+            assert!(malformed_dst
+                .store()
+                .scan_prefix(Column::HeaderIndex, &[])
+                .unwrap()
+                .is_empty());
+        }
+
+        // 2. Single-pass mismatching expected SHA-256 fails without publishing best_block /
+        //    best_header and leaves IN_PROGRESS set so the partial store cannot be opened.
         let wrong_hex = "00".repeat(32);
         let bad_dir = tempfile::tempdir().expect("bad sha dst");
         let bad_dst = ChainState::new(
@@ -2077,36 +2168,27 @@ mod tests {
             FlatFileStore::new(bad_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err =
-            import_snapshot_with_checksum(&bad_dst, &params, Cursor::new(&buf), Some(&wrong_hex))
+            import_snapshot_with_checksum(&bad_dst, &params, NonSeekReader(&buf), Some(&wrong_hex))
                 .unwrap_err();
-        assert!(matches!(err, SnapshotError::ChecksumMismatch { .. }));
+        assert!(matches!(
+            err,
+            SnapshotError::ChecksumMismatch { expected, actual }
+                if expected == [0u8; 32] && actual == exported.file_sha256
+        ));
         assert!(bad_dst.best_block().unwrap().is_none());
-        assert!(
-            check_snapshot_import_complete(bad_dst.store()).is_ok(),
-            "checksum mismatch must abort BEFORE setting IN_PROGRESS"
-        );
-        assert!(
-            bad_dst
-                .store()
-                .scan_prefix(Column::HeaderIndex, &[])
-                .unwrap()
-                .is_empty(),
-            "checksum mismatch must perform zero database writes"
-        );
+        assert!(bad_dst.best_header().unwrap().is_none());
+        assert!(matches!(
+            check_snapshot_import_complete(bad_dst.store()),
+            Err(SnapshotError::IncompleteImport)
+        ));
 
-        // 2. Malformed expected checksum hex must fail BEFORE writes.
-        let err = bad_dst
-            .import_snapshot_with_checksum(&params, Cursor::new(&buf), Some("not-valid-hex"))
-            .unwrap_err();
-        assert!(matches!(err, SnapshotError::InvalidFormat(_)));
-        assert!(check_snapshot_import_complete(bad_dst.store()).is_ok());
-
-        // 3. Matching expected checksum (both lowercase and 0x-prefixed uppercase) succeeds.
-        let imported = bad_dst
-            .import_snapshot_with_checksum(&params, Cursor::new(&buf), Some(&hex_lower))
+        // 3. Matching expected checksum (both `format_sha256_hex` and 0x-prefixed uppercase)
+        //    succeeds in a single non-Seek streaming pass.
+        let imported = malformed_dst
+            .import_snapshot_with_checksum(&params, NonSeekReader(&buf), Some(&hex_lower))
             .expect("matching lowercase checksum succeeds");
         assert_eq!(imported, exported);
-        assert!(check_snapshot_import_complete(bad_dst.store()).is_ok());
+        assert!(check_snapshot_import_complete(malformed_dst.store()).is_ok());
 
         let upper_dir = tempfile::tempdir().expect("upper sha dst");
         let upper_dst = ChainState::new(

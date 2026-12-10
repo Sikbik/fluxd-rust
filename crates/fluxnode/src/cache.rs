@@ -145,6 +145,7 @@ fn store_fluxnode_start(
         p2sh_script: p2sh_key,
         delegates,
         ip: String::new(),
+        ip_raw: None,
     };
 
     batch.put(Column::Fluxnode, outpoint_key(collateral), record.encode());
@@ -248,7 +249,7 @@ fn update_fluxnode_confirm<S: KeyValueStore>(
             ));
         }
     }
-    record.ip = confirm.ip.clone();
+    record.set_ip_bytes(confirm.ip_bytes());
     batch.put(Column::Fluxnode, outpoint_key(collateral), record.encode());
     Ok(Some(record))
 }

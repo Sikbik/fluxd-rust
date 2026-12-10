@@ -43,10 +43,25 @@ const MAX_RELAY_SYNC_RECORDS_PER_WALLET: usize = 16;
 const MAX_RELAY_NONCES: usize = 8192;
 const MAX_SYNC_ENTRIES_PER_IP: usize = 32;
 const MAX_ACTION_ENTRIES_PER_IP: usize = 32;
-const MAX_NONCES_PER_IP: usize = 256;
+// TUI polls every 2s across a 10-minute nonce retention window (~300 nonces + action polls),
+// so size per-IP nonce quota with >3x headroom for normal operation while bounding abuse.
+const MAX_NONCES_PER_IP: usize = 1024;
 const MAX_SYNC_ENTRIES_LOOPBACK: usize = 256;
 const MAX_ACTION_ENTRIES_LOOPBACK: usize = 256;
-const MAX_NONCES_LOOPBACK: usize = 1024;
+const MAX_NONCES_LOOPBACK: usize = 2048;
+const MAX_RELAY_ERROR_BODY_CHARS: usize = 256;
+
+fn format_relay_error_body(body: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(body);
+    let sanitized = crate::p2p::sanitize_terminal_text(&raw);
+    let mut chars = sanitized.chars();
+    let head: String = chars.by_ref().take(MAX_RELAY_ERROR_BODY_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
 const RELAY_TIMESTAMP_SKEW_MS: u64 = 10 * 60 * 1000;
 const RELAY_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -487,7 +502,7 @@ impl SspRelayClient {
         if !(200..300).contains(&status_code) {
             return Err(format!(
                 "SSP relay GET {path} returned HTTP {status_code}: {}",
-                String::from_utf8_lossy(&body)
+                format_relay_error_body(&body)
             ));
         }
         let text = std::str::from_utf8(&body)
@@ -553,7 +568,7 @@ impl SspRelayClient {
         if !(200..300).contains(&status_code) {
             return Err(format!(
                 "SSP relay POST /v1/sync returned HTTP {status_code}: {}",
-                String::from_utf8_lossy(&body)
+                format_relay_error_body(&body)
             ));
         }
         Ok(())
@@ -584,7 +599,7 @@ impl SspRelayClient {
         if !(200..300).contains(&status_code) {
             return Err(format!(
                 "SSP relay POST /v1/action returned HTTP {status_code}: {}",
-                String::from_utf8_lossy(&body)
+                format_relay_error_body(&body)
             ));
         }
         Ok(())
@@ -650,7 +665,7 @@ impl SspRelayClient {
         if !(200..300).contains(&status_code) {
             return Err(format!(
                 "SSP relay GET {path} returned HTTP {status_code}: {}",
-                String::from_utf8_lossy(&body)
+                format_relay_error_body(&body)
             ));
         }
         let text = std::str::from_utf8(&body)
@@ -744,6 +759,9 @@ pub struct SspSyncPollOutcome {
     /// this poll. Initial BTC relay pairing is trust-on-first-use (TOFU); operators should verify
     /// this fingerprint out-of-band against their SSP Key phone before funding addresses.
     pub paired_wk_identity: Option<String>,
+    /// True when BTC identity is paired via relay TOFU and awaits explicit operator verification
+    /// of `wkIdentity` before Flux cosigner pairing or receive address derivation can proceed.
+    pub awaiting_wk_confirmation: bool,
 }
 
 /// Polls `GET /v1/sync/<walletIdentity>`, applies any newly paired BTC/Flux xpubs,
@@ -825,18 +843,19 @@ pub fn poll_and_apply_ssp_sync(
                     continue;
                 }
             }
-            if let Ok(paired_wk) = vault.pair_btc_key_xpub(&rec.key_xpub) {
+            if let Ok(paired_wk) = vault.pair_btc_key_xpub_tofu(&rec.key_xpub) {
                 log_info!(
-                    "SSP BTC identity paired via relay (TOFU): verify wkIdentity fingerprint {paired_wk} matches your SSP Key phone"
+                    "SSP BTC identity paired via relay (TOFU): verify wkIdentity fingerprint {paired_wk} matches your SSP Key phone before confirming Flux pairing"
                 );
                 out.changed = true;
             }
         }
     }
 
-    // Pass 2: apply Flux cosigner pairing ONLY after BTC identity pairing is established,
-    // strictly verifying `walletIdentity`, `wkIdentity`, optional `witnessScript`, and a valid
-    // `keyXpubSignature` signed by the paired BTC key identity.
+    // Pass 2: apply Flux cosigner pairing ONLY after BTC identity pairing is established AND
+    // the operator has confirmed the TOFU `wkIdentity` fingerprint, strictly verifying
+    // `walletIdentity`, `wkIdentity`, optional `witnessScript`, cross-chain xpub separation,
+    // and a valid `keyXpubSignature` signed by the paired BTC key identity.
     for rec in &records {
         if (rec.chain.eq_ignore_ascii_case(flux_chain) || rec.chain.eq_ignore_ascii_case("flux"))
             && !rec.key_xpub.is_empty()
@@ -851,6 +870,18 @@ pub fn poll_and_apply_ssp_sync(
                 );
                 continue;
             };
+            if !vault.wk_identity_confirmed {
+                log_info!(
+                    "SSP relay Flux sync record waiting: operator must confirm TOFU wkIdentity fingerprint before accepting Flux cosigner"
+                );
+                continue;
+            }
+            if rec.key_xpub.trim() == key_btc_str.trim() {
+                log_warn!(
+                    "SSP relay Flux sync record rejected: Flux keyXpub must not match paired BTC identity xpub"
+                );
+                continue;
+            }
             let Some(expected_wk) = vault.wk_identity.as_deref() else {
                 continue;
             };
@@ -905,12 +936,13 @@ pub fn poll_and_apply_ssp_sync(
 
     out.paired_btc_now = !had_btc && vault.is_paired_identity();
     out.paired_flux_now = !had_flux && vault.is_paired_flux();
+    out.awaiting_wk_confirmation = vault.is_paired_identity() && !vault.wk_identity_confirmed;
     if out.paired_btc_now {
         out.paired_wk_identity = vault.wk_identity.clone();
     }
 
     if auto_request_flux
-        && out.paired_btc_now
+        && vault.wk_identity_confirmed
         && !vault.is_paired_flux()
         && client.request_flux_chain_sync(vault, network).is_ok()
     {
@@ -926,10 +958,20 @@ pub fn poll_and_apply_ssp_sync(
 
 fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            if v6.is_loopback() {
+                return IpAddr::V6(v6);
+            }
+            // Group remote IPv6 clients by /64 prefix so a single /64 allocation cannot
+            // bypass per-IP quotas and exhaust the global nonce/entry caches.
+            let segs = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
+            ))
+        }
         IpAddr::V4(v4) => IpAddr::V4(v4),
     }
 }
@@ -1904,11 +1946,23 @@ mod tests {
         let outcome =
             poll_and_apply_ssp_sync(&mut fresh_wallet, Network::Mainnet, true).expect("poll sync");
         assert!(outcome.paired_btc_now);
+        assert!(outcome.awaiting_wk_confirmation);
         assert_eq!(outcome.paired_wk_identity, fresh_wallet.wk_identity);
         assert!(!outcome.paired_flux_now);
         assert!(
-            outcome.requested_flux_one_tap,
-            "should auto-send one-tap chainsyncrequest for Flux"
+            !outcome.requested_flux_one_tap,
+            "must NOT auto-send Flux chainsyncrequest before operator confirms TOFU wkIdentity"
+        );
+        // Once the operator confirms the wkIdentity fingerprint, auto_request_flux dispatches.
+        fresh_wallet
+            .confirm_wk_identity(outcome.paired_wk_identity.as_deref())
+            .expect("confirm fingerprint");
+        let confirmed_outcome = poll_and_apply_ssp_sync(&mut fresh_wallet, Network::Mainnet, true)
+            .expect("poll after confirm");
+        assert!(!confirmed_outcome.awaiting_wk_confirmation);
+        assert!(
+            confirmed_outcome.requested_flux_one_tap,
+            "should send one-tap chainsyncrequest for Flux once TOFU wkIdentity is confirmed"
         );
         let chain_req = client
             .poll_action(&fresh_wallet)
@@ -2440,13 +2494,56 @@ mod tests {
             poll_and_apply_ssp_sync(&mut wallet, Network::Mainnet, false).expect("poll valid btc");
         assert!(outcome.changed);
         assert!(outcome.paired_btc_now);
+        assert!(outcome.awaiting_wk_confirmation);
         assert_eq!(
             outcome.paired_wk_identity.as_deref(),
             Some(expected_wk.as_str())
         );
 
-        // 6. Pass 2 Flux sync with mismatched walletIdentity MUST be rejected even with valid signature.
+        // 5b. Pass 2 Flux sync MUST wait until operator confirms TOFU wkIdentity fingerprint.
         let (phone_sk, _) = phone.identity_signing_key().unwrap();
+        let valid_flux = SspSyncRecord {
+            chain: "flux".to_string(),
+            wallet_identity: wallet.wallet_identity.clone(),
+            key_xpub: phone.wallet_flux_xpub.clone(),
+            wk_identity: expected_wk.clone(),
+            generated_address: None,
+            wallet_xpub: None,
+            redeem_script: None,
+            witness_script: Some(expected_ws.clone()),
+            key_xpub_signature: Some(sign_btc_message(&phone.wallet_flux_xpub, &phone_sk)),
+        };
+        wallet.relay_url = serve_records_once(vec![valid_flux.clone()]);
+        let blocked = poll_and_apply_ssp_sync(&mut wallet, Network::Mainnet, true)
+            .expect("poll unconfirmed flux");
+        assert!(!blocked.changed);
+        assert!(!wallet.is_paired_flux());
+        assert!(!blocked.requested_flux_one_tap);
+
+        // Confirm the TOFU fingerprint.
+        wallet
+            .confirm_wk_identity(Some(&expected_wk))
+            .expect("confirm wkIdentity");
+
+        // 5c. Pass 2 MUST reject cross-chain BTC xpub replay (Flux key_xpub == paired BTC xpub).
+        let replayed_btc_as_flux = SspSyncRecord {
+            chain: "flux".to_string(),
+            wallet_identity: wallet.wallet_identity.clone(),
+            key_xpub: phone.wallet_btc_xpub.clone(),
+            wk_identity: expected_wk.clone(),
+            generated_address: None,
+            wallet_xpub: None,
+            redeem_script: None,
+            witness_script: Some(expected_ws.clone()),
+            key_xpub_signature: Some(sign_btc_message(&phone.wallet_btc_xpub, &phone_sk)),
+        };
+        wallet.relay_url = serve_records_once(vec![replayed_btc_as_flux]);
+        let replayed = poll_and_apply_ssp_sync(&mut wallet, Network::Mainnet, false)
+            .expect("poll replayed btc xpub as flux");
+        assert!(!replayed.changed);
+        assert!(!wallet.is_paired_flux());
+
+        // 6. Pass 2 Flux sync with mismatched walletIdentity MUST be rejected even with valid signature.
         let wrong_wallet_id_flux = SspSyncRecord {
             chain: "flux".to_string(),
             wallet_identity: attacker.wallet_identity.clone(),
@@ -2463,6 +2560,20 @@ mod tests {
             .expect("poll wrong walletIdentity flux");
         assert!(!outcome.changed);
         assert!(!wallet.is_paired_flux());
+
+        // 7. IPv6 /64 prefix bucketing groups addresses in the same /64 and error body formatter
+        //    strips control/BiDi characters and truncates oversized bodies.
+        let v6_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
+        let v6_c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(normalize_peer_ip(v6_a), normalize_peer_ip(v6_b));
+        assert_ne!(normalize_peer_ip(v6_a), normalize_peer_ip(v6_c));
+        let huge_dirty = format!("\x1b[31m\u{202E}{}", "x".repeat(512));
+        let cleaned = format_relay_error_body(huge_dirty.as_bytes());
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(cleaned.ends_with("..."));
+        assert!(cleaned.len() <= MAX_RELAY_ERROR_BODY_CHARS + 3);
     }
 
     #[test]

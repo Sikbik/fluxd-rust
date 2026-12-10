@@ -1355,6 +1355,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
+            ip_raw: None,
         };
         let consensus = consensus_params(Network::Mainnet);
         assert_eq!(
@@ -1411,6 +1412,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: "1.2.3.4:16125".to_string(),
+            ip_raw: None,
         };
         // Below V3 update interval under PON: no confirm needed yet.
         assert_eq!(
@@ -1559,6 +1561,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
+            ip_raw: None,
         };
         let consensus = consensus_params(Network::Mainnet);
         let expected = build_operator_signed_confirm_tx(

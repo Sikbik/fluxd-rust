@@ -1590,6 +1590,12 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
             "bad-txns-too-many-sigops",
         ));
     }
+    if sigops > policy.max_standard_tx_sigops {
+        return Err(MempoolError::new(
+            MempoolErrorKind::NonStandard,
+            "bad-txns-too-many-sigops",
+        ));
+    }
 
     let value_out = tx_value_out(&tx)?;
     let shielded_value_in = tx_shielded_value_in(&tx)?;
@@ -1627,6 +1633,7 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         (inputs_priority / (modified_size as f64)).min(MAX_PRIORITY)
     };
 
+    let mut needs_free_relay_budget = false;
     if limit_free {
         let size = raw.len();
         let min_relay_fee = policy.min_relay_fee_for_size(size);
@@ -1645,7 +1652,7 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         }
 
         if fee < min_relay_fee {
-            apply_free_relay_rate_limit(policy.limit_free_relay_kb_per_minute, size)?;
+            needs_free_relay_budget = true;
         }
     }
 
@@ -1718,6 +1725,12 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         })?;
         verify_transaction(&tx, branch_id, params)
             .map_err(|err| MempoolError::new(MempoolErrorKind::InvalidShielded, err.to_string()))?;
+    }
+
+    // Charge the shared free-relay rate limiter ONLY after script and shielded verification pass
+    // so invalid zero-fee transactions cannot drain the budget for legitimate transactions.
+    if needs_free_relay_budget {
+        apply_free_relay_rate_limit(policy.limit_free_relay_kb_per_minute, raw.len())?;
     }
 
     let mut parents: Vec<Hash256> = parents.into_iter().collect();
@@ -3505,6 +3518,90 @@ mod security_tests {
         .err()
         .expect("must reject CLEANSTACK under standard policy");
         assert_eq!(err.kind, MempoolErrorKind::NonStandard);
+
+        // 5. L-5: An invalid-script zero-fee transaction must NOT drain the shared free-relay
+        //    rate limiter budget (which is charged only after script verification succeeds).
+        let free_bad_op = OutPoint {
+            hash: [0x33; 32],
+            index: 0,
+        };
+        seed_utxo(&chainstate, &free_bad_op, 50_000, vec![0x00]); // OP_FALSE
+        let free_bad_tx = make_base_tx(
+            vec![TxIn {
+                prevout: free_bad_op,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 50_000, // 0 fee
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let free_bad_raw = free_bad_tx.consensus_encode().expect("encode");
+        let tight_policy = MempoolPolicy {
+            limit_free_relay_kb_per_minute: 1, // tiny budget: 1 KB/min
+            ..MempoolPolicy::standard(1_000, false)
+        };
+        for _ in 0..8 {
+            let err = build_mempool_entry(
+                &chainstate,
+                &HashMap::new(),
+                &params,
+                &flags,
+                &tight_policy,
+                free_bad_tx.clone(),
+                free_bad_raw.clone(),
+                true,
+            )
+            .err()
+            .expect("invalid script zero-fee tx must fail");
+            assert_eq!(
+                err.kind,
+                MempoolErrorKind::InvalidScript,
+                "invalid script zero-fee tx must fail script verify without hitting free-relay rate limit"
+            );
+        }
+
+        // 6. L-6: Unconditional MAX_STANDARD_TX_SIGOPS (4,000) cap applies even when
+        //    require_standard == false (matching C++ main.cpp:2256-2264).
+        let huge_sigop_op = OutPoint {
+            hash: [0x34; 32],
+            index: 0,
+        };
+        seed_utxo(&chainstate, &huge_sigop_op, 50_000, vec![0x51]);
+        let mut huge_outputs = Vec::new();
+        // 205 outputs * 20 OP_CHECKMULTISIG sigops = 4,100 > 4,000 (yet < MAX_BLOCK_SIGOPS 20,000).
+        for _ in 0..205 {
+            huge_outputs.push(TxOut {
+                value: 100,
+                script_pubkey: vec![0xae], // OP_CHECKMULTISIG => 20 legacy sigops
+            });
+        }
+        let huge_sigop_tx = make_base_tx(
+            vec![TxIn {
+                prevout: huge_sigop_op,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            huge_outputs,
+            0,
+        );
+        let huge_sigop_raw = huge_sigop_tx.consensus_encode().expect("encode");
+        let err = build_mempool_entry(
+            &chainstate,
+            &HashMap::new(),
+            &params,
+            &flags,
+            &policy,
+            huge_sigop_tx,
+            huge_sigop_raw,
+            false,
+        )
+        .err()
+        .expect("tx exceeding 4000 sigops must be rejected even with require_standard=false");
+        assert_eq!(err.kind, MempoolErrorKind::NonStandard);
+        assert!(err.message.contains("bad-txns-too-many-sigops"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

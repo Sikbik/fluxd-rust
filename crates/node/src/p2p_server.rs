@@ -141,6 +141,16 @@ async fn send_inv_tx_limited(
     send_message_limited(peer, limiter, "inv", &payload).await
 }
 
+fn canonical_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 struct InboundIpPermit {
     ip: IpAddr,
     counts: Option<Arc<Mutex<HashMap<IpAddr, usize>>>>,
@@ -148,6 +158,7 @@ struct InboundIpPermit {
 
 impl InboundIpPermit {
     fn try_acquire(ip: IpAddr, counts: Arc<Mutex<HashMap<IpAddr, usize>>>) -> Option<Self> {
+        let ip = canonical_peer_ip(ip);
         if ip.is_loopback() {
             return Some(Self { ip, counts: None });
         }
@@ -193,7 +204,7 @@ impl InboundMisbehavior {
         Self {
             score: 0,
             last_decay: Instant::now(),
-            remote_ip,
+            remote_ip: canonical_peer_ip(remote_ip),
             peer_book,
         }
     }
@@ -298,7 +309,8 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
             }
         };
 
-        if peer_book.is_ip_banned(remote_addr.ip()) {
+        let canonical_ip = canonical_peer_ip(remote_addr.ip());
+        if peer_book.is_ip_banned(canonical_ip) {
             log_debug!("Refusing banned inbound peer {}", remote_addr);
             drop(stream);
             continue;
@@ -328,7 +340,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         }
 
         let Some(ip_permit) =
-            InboundIpPermit::try_acquire(remote_addr.ip(), Arc::clone(&per_ip_counts))
+            InboundIpPermit::try_acquire(canonical_ip, Arc::clone(&per_ip_counts))
         else {
             log_debug!(
                 "Refusing inbound peer {}: per-IP limit ({}) reached",
@@ -1492,6 +1504,27 @@ mod tests {
             !book.is_ip_banned(loopback),
             "loopback proxy/Tor endpoint must never be IP-banned"
         );
+
+        // Dual-stack IPv4-mapped loopback (`::ffff:127.0.0.1`) must also never be IP-banned
+        // and must be exempt from per-IP connection limits.
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let mut mapped_misbehavior = InboundMisbehavior::new(mapped_loopback, Arc::clone(&book));
+        let err = mapped_misbehavior
+            .record_at(120, "dual-stack tor hidden service abuse", now)
+            .expect_err("IPv4-mapped loopback peer must still disconnect");
+        assert!(err.contains("disconnected"));
+        assert!(!book.is_ip_banned(loopback));
+        assert!(!book.is_ip_banned(mapped_loopback));
+
+        let counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut mapped_permits = Vec::new();
+        for _ in 0..(MAX_INBOUND_PER_IP + 4) {
+            mapped_permits.push(
+                InboundIpPermit::try_acquire(mapped_loopback, Arc::clone(&counts))
+                    .expect("IPv4-mapped loopback exempt from per-IP cap"),
+            );
+        }
+        assert!(counts.lock().unwrap().is_empty());
     }
 
     #[test]

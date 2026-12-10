@@ -1729,6 +1729,7 @@ mod tests {
             p2sh_script: None,
             delegates: None,
             ip: "127.0.0.1:16125".to_string(),
+            ip_raw: None,
         }
     }
 
@@ -2653,12 +2654,13 @@ mod tests {
         let policy = MempoolPolicy::standard(1_000, false);
         let mut mempool = Mempool::new(10 * 1024 * 1024);
 
-        // Insert 3 transactions, each spending 3 P2SH inputs = 9,000 P2SH sigops (0 legacy sigops).
-        // Total across all 3 = 27,000 > MAX_BLOCK_SIGOPS (20,000).
-        for tx_idx in 0u8..3u8 {
+        // Insert 7 transactions, each spending 1 P2SH input = 3,000 P2SH sigops (0 legacy sigops,
+        // within the unconditional 4,000 per-tx standard sigop cap).
+        // Total across all 7 = 21,000 > MAX_BLOCK_SIGOPS (20,000).
+        for tx_idx in 0u8..7u8 {
             let mut vin = Vec::new();
             let mut utxo_batch = WriteBatch::new();
-            for inp_idx in 0u32..3u32 {
+            for inp_idx in 0u32..1u32 {
                 let outpoint = OutPoint {
                     hash: [0x40 + tx_idx; 32],
                     index: inp_idx,
@@ -2688,7 +2690,7 @@ mod tests {
                 version_group_id: 0,
                 vin,
                 vout: vec![TxOut {
-                    value: 140_000 - i64::from(tx_idx) * 1_000,
+                    value: 40_000 - i64::from(tx_idx) * 1_000,
                     script_pubkey: vec![0x51], // 0 legacy sigops
                 }],
                 lock_time: 0,
@@ -2714,7 +2716,7 @@ mod tests {
                 false,
             )
             .expect("build P2SH mempool entry");
-            assert_eq!(entry.sigops, 9_000);
+            assert_eq!(entry.sigops, 3_000);
             mempool.insert(entry).expect("insert into mempool");
         }
 
@@ -2729,8 +2731,8 @@ mod tests {
         )
         .expect("cpfp selection");
 
-        // Must select at most 2 txs (18,000 <= 20,000), NEVER all 3 (27,000 > 20,000).
-        assert_eq!(selection.transactions.len(), 2);
+        // Must select at most 6 txs (18,000 <= 20,000), NEVER all 7 (21,000 > 20,000).
+        assert_eq!(selection.transactions.len(), 6);
         let total_selected_sigops: u32 = selection.transactions.iter().map(|t| t.sigops).sum();
         assert_eq!(total_selected_sigops, 18_000);
         assert!(total_selected_sigops <= MAX_BLOCK_SIGOPS);

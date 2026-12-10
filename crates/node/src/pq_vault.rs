@@ -1000,6 +1000,12 @@ impl PqVaultStore {
         if ssp.pq_vaults.is_empty() {
             return Ok(None);
         }
+        if ssp.is_sealed() {
+            return Err(
+                "ssp_vault.json contains encrypted secrets; unlock wallet and use wallet-aware migration"
+                    .to_string(),
+            );
+        }
 
         let has_det = ssp.pq_vaults.iter().any(|v| v.derivation_index.is_some());
         let mut store = if has_det {

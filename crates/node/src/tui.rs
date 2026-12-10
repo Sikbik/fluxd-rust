@@ -2085,6 +2085,7 @@ enum UiButtonAction {
     WalletFocusPane(WalletPane),
     SspInitOrNewAddr,
     SspPollRelay,
+    SspConfirmFingerprint,
     SspOpenSend,
     SspToggleRelay,
     SspCycleQr,
@@ -2704,6 +2705,7 @@ fn execute_ui_click(
         UiButtonAction::WalletFocusPane(pane) => state.wallet_pane = pane,
         UiButtonAction::SspInitOrNewAddr => tui_ssp_init_or_new_addr(state, wallet_ops),
         UiButtonAction::SspPollRelay => tui_ssp_poll_relay(state, wallet_ops),
+        UiButtonAction::SspConfirmFingerprint => tui_ssp_confirm_fingerprint(state, wallet_ops),
         UiButtonAction::SspOpenSend => tui_ssp_open_send_modal(state),
         UiButtonAction::SspToggleRelay => tui_ssp_toggle_relay(state, wallet_ops),
         UiButtonAction::SspCycleQr => tui_ssp_cycle_qr(state),
@@ -3907,7 +3909,8 @@ fn spawn_ssp_sync_poll(state: &mut TuiState, silent: bool) {
     state.ssp_poll_inflight = true;
     state.ssp_last_auto_poll = Some(Instant::now());
     std::thread::spawn(move || {
-        let evt = match crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, network, true) {
+        let auto_req = vault.wk_identity_confirmed;
+        let evt = match crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, network, auto_req) {
             Ok(outcome) => SspAsyncEvent::SyncPolled {
                 updated_vault: vault,
                 outcome,
@@ -4056,16 +4059,23 @@ fn drain_ssp_async_events(
                                 0
                             };
                             let msg = if outcome.paired_flux_now {
-                                "✓ Paired! 2-of-2 Flux addresses are ready."
+                                "✓ Paired! 2-of-2 Flux addresses are ready.".to_string()
+                            } else if outcome.awaiting_wk_confirmation {
+                                format!(
+                                    "⚠ Verify wkIdentity {} on your SSP Key phone, then press v to confirm.",
+                                    persisted.wk_identity.as_deref().unwrap_or("-")
+                                )
                             } else if outcome.requested_flux_one_tap {
-                                "✓ Identity paired! Sent a one-tap Flux sync request to your phone."
+                                "✓ Identity confirmed! Sent a one-tap Flux sync request to your phone."
+                                    .to_string()
                             } else if outcome.paired_btc_now {
                                 "✓ Identity paired! Scan the Step 2 Flux QR in your SSP Key app."
+                                    .to_string()
                             } else {
-                                "2-of-2 keys synced from relay."
+                                "2-of-2 keys synced from relay.".to_string()
                             };
                             state.ssp_vault = Some(persisted);
-                            state.wallet_status = Some(msg.to_string());
+                            state.wallet_status = Some(msg);
                             state.wallet_force_refresh = true;
                         }
                         Err(err) => {
@@ -4167,6 +4177,52 @@ fn drain_ssp_async_events(
         }
     }
     changed
+}
+
+fn tui_ssp_confirm_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if state.is_remote {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    }
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    let res = (|| -> Result<crate::ssp::SspVaultState, String> {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| "ssp vault lock poisoned".to_string())?;
+        ssp_vault_write_guard(state)?;
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        let mut latest =
+            crate::ssp::SspVaultState::load_unsealed_with_wallet(&state.data_dir, &guard)?
+                .ok_or_else(|| "2-of-2 vault not initialized yet".to_string())?;
+        latest.confirm_wk_identity(None)?;
+        latest.save_with_wallet(&state.data_dir, &guard)?;
+        Ok(latest)
+    })();
+    match res {
+        Ok(confirmed) => {
+            let wk = confirmed.wk_identity.clone().unwrap_or_default();
+            state.ssp_vault = Some(confirmed);
+            state.ssp_qr_step = 1;
+            state.wallet_status = Some(format!(
+                "✓ Fingerprint {wk} confirmed! Syncing Flux key from relay..."
+            ));
+            state.toast(
+                ToastTone::Success,
+                "wkIdentity fingerprint confirmed — syncing Flux key",
+            );
+            spawn_ssp_sync_poll(state, false);
+        }
+        Err(err) => {
+            state.wallet_status = Some(format!("Fingerprint confirmation failed: {err}"));
+        }
+    }
 }
 
 fn tui_ssp_poll_relay(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
@@ -9152,6 +9208,9 @@ fn handle_base_key(
             if on_wallet && state.wallet_mode == WalletMode::SspMultisig {
                 tui_ssp_toggle_relay(state, wallet_ops);
             }
+        }
+        KeyCode::Char('v') if on_wallet && state.wallet_mode == WalletMode::SspMultisig => {
+            tui_ssp_confirm_fingerprint(state, wallet_ops);
         }
         KeyCode::Char('k') => {
             if on_wallet && state.wallet_mode == WalletMode::SspMultisig {
@@ -15334,11 +15393,15 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let relay_kind = ssp_relay_kind_label(&relay);
     let public_relay = is_public_ssp_relay(&relay);
     let paired = vault.as_ref().is_some_and(|vault| vault.is_paired_flux());
+    let awaiting_confirm = vault
+        .as_ref()
+        .is_some_and(|vault| vault.is_paired_identity() && !vault.wk_identity_confirmed);
     let pending = state.ssp_pending_tx.clone();
     let (badge, badge_style) = match vault.as_ref() {
         None => ("○ NOT INITIALIZED", style_muted()),
         Some(_) if pending.is_some() => ("◐ AWAITING PHONE APPROVAL", style_warn()),
         Some(vault) if vault.is_paired_flux() => ("● PAIRED · 2-of-2 READY", style_ok()),
+        Some(_) if awaiting_confirm => ("⚠ VERIFY FINGERPRINT (v)", style_warn()),
         Some(vault) if vault.is_paired_identity() => {
             ("◐ IDENTITY PAIRED · FLUX KEY PENDING", style_warn())
         }
@@ -15391,6 +15454,19 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                     state,
                     "+ Address (n)",
                     UiButtonAction::SspInitOrNewAddr,
+                    PillTone::Active,
+                );
+            } else if awaiting_confirm {
+                row.pill(
+                    state,
+                    "Confirm Fingerprint (v)",
+                    UiButtonAction::SspConfirmFingerprint,
+                    PillTone::Primary,
+                );
+                row.pill(
+                    state,
+                    "Sync (N)",
+                    UiButtonAction::SspPollRelay,
                     PillTone::Active,
                 );
             } else {
@@ -15570,6 +15646,9 @@ fn draw_ssp_identity(frame: Frame<'_, '_>, vault: Option<&crate::ssp::SspVaultSt
             "Paired key",
             label_w,
             vec![match vault.wk_identity.as_deref() {
+                Some(identity) if !vault.wk_identity_confirmed => {
+                    Span::styled(format!("VERIFY: {identity}"), style_warn())
+                }
                 Some(identity) => Span::styled(shorten_middle(identity, value_w), style_ok()),
                 None => Span::styled("pending phone scan", style_warn()),
             }],
@@ -15578,9 +15657,13 @@ fn draw_ssp_identity(frame: Frame<'_, '_>, vault: Option<&crate::ssp::SspVaultSt
             "Step 1",
             label_w,
             vec![step(
-                vault.is_paired_identity(),
-                "identity paired",
-                "scan the Step 1 QR in your key app",
+                vault.is_wk_identity_confirmed(),
+                "identity verified",
+                if vault.is_paired_identity() {
+                    "verify wkIdentity on phone, then press v"
+                } else {
+                    "scan the Step 1 QR in your key app"
+                },
             )],
         ),
         kv_line(
@@ -18788,9 +18871,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(state.ssp_vault.as_ref().unwrap().is_paired_identity());
+        assert!(
+            !state.ssp_vault.as_ref().unwrap().wk_identity_confirmed,
+            "TOFU relay pairing must require explicit fingerprint confirmation"
+        );
         assert_eq!(state.ssp_qr_step, 1);
 
-        // 3. The phone approves the Flux sync; the next poll completes pairing.
+        // 3. The phone posts the Flux sync; polling BEFORE operator confirmation must NOT pair Flux.
         let flux_sync = crate::ssp_relay::SspSyncRecord {
             chain: "flux".to_string(),
             wallet_identity: wallet_vault.wallet_identity.clone(),
@@ -18807,6 +18894,21 @@ mod tests {
             .expect("phone posts flux sync");
 
         spawn_ssp_sync_poll(&mut state, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.ssp_poll_inflight && Instant::now() < deadline {
+            let _ = drain_ssp_async_events(&mut state, Some(&tui_init), None, &params);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !state.ssp_vault.as_ref().unwrap().is_paired_flux(),
+            "Flux pairing must stay blocked until operator confirms TOFU wkIdentity fingerprint"
+        );
+
+        // Operator confirms the wkIdentity fingerprint (key `v`), which persists confirmation and
+        // automatically triggers the Flux sync poll to complete pairing.
+        let ops = env.ops();
+        tui_ssp_confirm_fingerprint(&mut state, Some(&ops));
+        assert!(state.ssp_vault.as_ref().unwrap().wk_identity_confirmed);
         let deadline = Instant::now() + Duration::from_secs(5);
         while state.ssp_poll_inflight && Instant::now() < deadline {
             let _ = drain_ssp_async_events(&mut state, Some(&tui_init), None, &params);
