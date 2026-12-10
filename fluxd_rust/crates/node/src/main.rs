@@ -371,6 +371,8 @@ struct Config {
     rpc_addr: Option<SocketAddr>,
     rpc_user: Option<String>,
     rpc_pass: Option<String>,
+    rpc_cookie_file: Option<PathBuf>,
+    rpc_info_file: Option<PathBuf>,
     rpc_allow_ips: Vec<String>,
     getdata_batch: usize,
     block_peers: usize,
@@ -2222,8 +2224,16 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     }
 
     let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
-    let rpc_auth =
-        rpc::load_or_create_auth(config.rpc_user.clone(), config.rpc_pass.clone(), data_dir)?;
+    let rpc_auth = rpc::load_or_create_auth(
+        config.rpc_user.clone(),
+        config.rpc_pass.clone(),
+        data_dir,
+        config.rpc_cookie_file.as_deref(),
+    )?;
+    let _rpc_info_guard = match config.rpc_info_file.as_deref() {
+        Some(info_path) => Some(rpc::write_rpc_info_file(info_path, data_dir, rpc_addr)?),
+        None => None,
+    };
     let rpc_allowlist =
         rpc::RpcAllowList::from_allow_ips(&config.rpc_allow_ips).map_err(|err| err.to_string())?;
     {
@@ -10775,6 +10785,10 @@ where
     let mut rpc_user_set = false;
     let mut rpc_pass: Option<String> = None;
     let mut rpc_pass_set = false;
+    let mut rpc_cookie_file: Option<PathBuf> = None;
+    let mut rpc_cookie_file_set = false;
+    let mut rpc_info_file: Option<PathBuf> = None;
+    let mut rpc_info_file_set = false;
     let mut rpc_allow_ips: Vec<String> = Vec::new();
     let mut zmq_config = zmq::ZmqConfig::default();
     let mut network = Network::Mainnet;
@@ -11233,6 +11247,24 @@ where
                     .ok_or_else(|| format!("missing value for --rpc-pass\n{}", usage()))?;
                 rpc_pass = Some(value);
                 rpc_pass_set = true;
+            }
+            "--rpc-cookie-file" | "--rpccookiefile" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --rpccookiefile\n{}", usage()))?;
+                if !value.trim().is_empty() {
+                    rpc_cookie_file = Some(PathBuf::from(value.trim()));
+                    rpc_cookie_file_set = true;
+                }
+            }
+            "--rpc-info-file" | "--rpcinfofile" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --rpcinfofile\n{}", usage()))?;
+                if !value.trim().is_empty() {
+                    rpc_info_file = Some(PathBuf::from(value.trim()));
+                    rpc_info_file_set = true;
+                }
             }
             "--rpc-allow-ip" | "--rpcallowip" => {
                 let value = args
@@ -11748,6 +11780,26 @@ where
                 }
             }
         }
+        if !rpc_cookie_file_set {
+            if let Some(values) = conf.get("rpccookiefile") {
+                if let Some(value) = values.last() {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        rpc_cookie_file = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+        if !rpc_info_file_set {
+            if let Some(values) = conf.get("rpcinfofile") {
+                if let Some(value) = values.last() {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        rpc_info_file = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
         if let Some(values) = conf.get("rpcallowip") {
             rpc_allow_ips.extend(values.iter().cloned());
         }
@@ -12198,8 +12250,12 @@ where
             "assumevalid",
             "bind",
             "checkpoints",
+            "daemon",
+            "datadir",
             "dbcache",
+            "experimentalfeatures",
             "explorer",
+            "externalip",
             "fluxnode",
             "fluxnodeindex",
             "fluxnodeoutpoint",
@@ -12219,10 +12275,13 @@ where
             "profile",
             "rpcallowip",
             "rpcbind",
+            "rpccookiefile",
+            "rpcinfofile",
             "rpcpassword",
             "rpcport",
             "rpcuser",
             "regtest",
+            "server",
             "spentindex",
             "testnet",
             "timestampindex",
@@ -12520,6 +12579,8 @@ where
         rpc_addr,
         rpc_user,
         rpc_pass,
+        rpc_cookie_file,
+        rpc_info_file,
         rpc_allow_ips,
         getdata_batch,
         block_peers,

@@ -17,7 +17,7 @@ use fluxd_consensus::params::Network;
 use fluxd_shielded::default_params_dir;
 use serde_json::{json, Value};
 
-use crate::rpc::RPC_COOKIE_FILE;
+use crate::rpc::{RPC_COOKIE_FILE, STANDARD_RPC_COOKIE_FILE};
 use crate::{
     default_rpc_addr, detect_host_ram_mb, load_flux_conf, resolve_default_data_dir, NodeMode,
     RunProfile, DATA_DIR_LOCK_FILE_NAME,
@@ -396,11 +396,19 @@ fn resolve_rpc_endpoint(opts: &ClientOpts) -> Result<ResolvedRpcEndpoint, String
     ) {
         Some((u.clone(), p.clone()))
     } else {
-        let cookie_path = data_dir.join(RPC_COOKIE_FILE);
-        fs::read_to_string(&cookie_path).ok().and_then(|raw| {
-            raw.trim()
-                .split_once(':')
-                .map(|(u, p)| (u.to_string(), p.to_string()))
+        let mut candidates = Vec::new();
+        if let Some(configured) = conf.get("rpccookiefile").and_then(|v| v.last()) {
+            let p = PathBuf::from(configured.trim());
+            candidates.push(if p.is_absolute() { p } else { data_dir.join(p) });
+        }
+        candidates.push(data_dir.join(RPC_COOKIE_FILE));
+        candidates.push(data_dir.join(STANDARD_RPC_COOKIE_FILE));
+        candidates.into_iter().find_map(|cookie_path| {
+            fs::read_to_string(&cookie_path).ok().and_then(|raw| {
+                raw.trim()
+                    .split_once(':')
+                    .map(|(u, p)| (u.to_string(), p.to_string()))
+            })
         })
     };
 
@@ -1493,7 +1501,14 @@ fn run_doctor(
     }
 
     // 5. RPC cookie check
-    let cookie_path = data_dir.join(RPC_COOKIE_FILE);
+    let cookie_path = {
+        let primary = data_dir.join(RPC_COOKIE_FILE);
+        if primary.exists() {
+            primary
+        } else {
+            data_dir.join(STANDARD_RPC_COOKIE_FILE)
+        }
+    };
     if cookie_path.exists() {
         #[cfg(unix)]
         {
