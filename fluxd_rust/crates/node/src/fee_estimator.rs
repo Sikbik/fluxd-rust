@@ -299,8 +299,8 @@ impl TxConfirmStats {
         let max_bucket = best_near_bucket.max(best_far_bucket);
 
         let mut tx_sum = 0.0;
-        for idx in min_bucket..=max_bucket {
-            tx_sum += self.tx_ct_avg[idx];
+        for &ct in &self.tx_ct_avg[min_bucket..=max_bucket] {
+            tx_sum += ct;
         }
 
         if !found_answer || tx_sum == 0.0 {

@@ -3422,10 +3422,7 @@ impl TuiState {
     }
 
     fn dismiss_splash(&mut self) -> bool {
-        if self.splash_started_at.take().is_some() {
-            return true;
-        }
-        false
+        self.splash_started_at.take().is_some()
     }
 
     fn quit_confirm_active(&self) -> bool {
