@@ -197,7 +197,9 @@ impl ZmqPublisher {
             }
         }
         if self.has_topic(ZmqTopic::CheckedBlock) {
-            self.publish_raw(ZmqTopic::CheckedBlock, reverse_hash(hash).to_vec());
+            if let Some(bytes) = raw_block {
+                self.publish_raw(ZmqTopic::CheckedBlock, bytes.to_vec());
+            }
         }
     }
 
@@ -703,6 +705,85 @@ mod tests {
         let localhost_addr =
             parse_zmq_tcp_endpoint("tcp://localhost:28332").expect("resolve localhost");
         assert_eq!(localhost_addr.port(), 28332);
+
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn checkedblock_publishes_raw_serialized_block_bytes() {
+        let probe = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = probe.local_addr().expect("addr");
+        drop(probe);
+
+        let mut cfg = ZmqConfig::default();
+        cfg.set(ZmqTopic::CheckedBlock, format!("tcp://{addr}"));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let publisher = ZmqPublisher::start(&cfg, shutdown_rx)
+            .await
+            .expect("start zmq")
+            .expect("publisher");
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.set_nodelay(true).expect("nodelay");
+        let mut server_greeting = [0u8; ZMTP_GREETING_LEN];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.read_exact(&mut server_greeting),
+        )
+        .await
+        .expect("greeting timeout")
+        .expect("greeting");
+        client
+            .write_all(&zmtp_v3_greeting())
+            .await
+            .expect("send greeting");
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_zmtp_frame(&mut client))
+            .await
+            .expect("ready timeout")
+            .expect("server ready");
+        client
+            .write_all(&encode_zmtp_ready_pub())
+            .await
+            .expect("client ready");
+
+        let mut sub_body = vec![1u8];
+        sub_body.extend_from_slice(b"checkedblock");
+        client
+            .write_all(&encode_zmtp_frame(0x00, &sub_body))
+            .await
+            .expect("subscribe checkedblock");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let block_hash = [0x42u8; 32];
+        // Calling with raw_block=None must not emit a hash-only checkedblock event.
+        publisher.notify_block_committed(&block_hash, 100, None);
+
+        // Serialized raw block payload (>255 bytes to also exercise LONG ZMTP framing).
+        let raw_block_bytes: Vec<u8> = (0..300u16).map(|i| (i & 0xff) as u8).collect();
+        publisher.notify_block_committed(&block_hash, 101, Some(&raw_block_bytes));
+
+        let (f1, topic) =
+            tokio::time::timeout(Duration::from_secs(2), read_zmtp_frame(&mut client))
+                .await
+                .expect("topic timeout")
+                .expect("topic frame");
+        let (f2, payload) =
+            tokio::time::timeout(Duration::from_secs(2), read_zmtp_frame(&mut client))
+                .await
+                .expect("payload timeout")
+                .expect("payload frame");
+        let (f3, seq) = tokio::time::timeout(Duration::from_secs(2), read_zmtp_frame(&mut client))
+            .await
+            .expect("seq timeout")
+            .expect("seq frame");
+
+        assert_eq!(f1 & 0x01, 0x01);
+        assert_eq!(f2 & 0x01, 0x01);
+        assert_eq!(f3 & 0x01, 0x00);
+        assert_eq!(topic, b"checkedblock");
+        assert_eq!(payload, raw_block_bytes);
+        assert_eq!(seq, 0u32.to_le_bytes());
 
         let _ = shutdown_tx.send(true);
     }

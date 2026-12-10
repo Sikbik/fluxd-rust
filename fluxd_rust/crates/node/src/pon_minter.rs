@@ -744,10 +744,10 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum EligibilityCheck {
     /// Wait and retry without marking `last_attempted_slot` (transient DB error, IBD, burst guard,
-    /// or `(tip_hash, slot)` already attempted).
+    /// or `slot <= last_attempted_slot` without an orphaned minted block).
     RetryAfter(Duration),
-    /// Deterministically confirmed not eligible for `(tip_hash, slot)`.
-    NotEligible { tip_hash: Hash256, slot: u32 },
+    /// Deterministically confirmed not eligible for `slot`.
+    NotEligible { slot: u32 },
     /// Eligible at 1-based `rank` for `(tip_hash, slot)`.
     Eligible {
         tip_hash: Hash256,
@@ -759,25 +759,75 @@ enum EligibilityCheck {
 }
 
 enum MintAttemptOutcome {
-    /// Tip moved or wall-clock slot advanced during rank coordination wait.
+    /// Tip moved to an earlier-slot block or wall-clock slot advanced during rank coordination wait.
     Skipped,
-    /// Clamped `block_time` exceeded `current_slot` for this fixed `(tip_hash, prev_time)`.
+    /// Clamped `block_time` exceeded `current_slot`, or a peer's block already claimed `current_slot`.
     SlotExhausted,
     /// Transient chainstate read error occurred before block assembly/signing (do not consume slot).
     TransientError(String),
-    /// Proceeded to block assembly, signing, and connect (mark `(tip_hash, slot)` attempted).
+    /// Proceeded to block assembly, signing, and connect (mark `slot` attempted).
     Attempted(Result<Hash256, String>),
+}
+
+enum RankWaitTipCheck {
+    Unchanged,
+    NewTipInCurrentOrLaterSlot,
+    NewTipFromEarlierSlot,
+    TransientError,
+}
+
+/// Checks whether `block_hash` is still on the active main chain ending at `(tip_hash, tip_height)`.
+fn is_block_on_active_chain<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    tip_hash: &Hash256,
+    tip_height: i32,
+    block_hash: &Hash256,
+) -> Result<bool, fluxd_chainstate::state::ChainStateError> {
+    if block_hash == tip_hash {
+        return Ok(true);
+    }
+    let Some(entry) = chainstate.header_entry(block_hash)? else {
+        return Ok(false);
+    };
+    if entry.height > tip_height {
+        return Ok(false);
+    }
+    Ok(chainstate.height_hash(entry.height)? == Some(*block_hash))
+}
+
+/// Updates the monotonic `last_attempted_slot` guard and tracks our last minted `(slot, hash)`.
+fn mark_slot_attempted(
+    last_attempted_slot: &mut Option<u32>,
+    last_minted_block: &mut Option<(u32, Hash256)>,
+    slot: u32,
+    minted_hash: Option<Hash256>,
+) {
+    *last_attempted_slot = Some(last_attempted_slot.map_or(slot, |prev| prev.max(slot)));
+    match minted_hash {
+        Some(hash) => *last_minted_block = Some((slot, hash)),
+        None => {
+            if last_minted_block.is_some_and(|(minted_slot, _)| minted_slot <= slot) {
+                *last_minted_block = None;
+            }
+        }
+    }
 }
 
 /// Evaluates current tip sync status and deterministic PON slot eligibility off the async runtime.
 /// Never classifies transient chainstate read errors as `NotEligible` so `last_attempted_slot`
 /// is not consumed when storage reads fail transiently.
+///
+/// Enforces a monotonic `slot <= last_attempted_slot` guard matching C++ `pon-minter.cpp` so we
+/// never double-mint or extend our own block in the same slot; the same slot may be retried ONLY
+/// if a transient error prevented attempting it OR our previously minted block for that slot was
+/// orphaned off the active chain.
 fn evaluate_slot_eligibility<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     identity: &ActiveFluxnodeIdentity,
     params: &ChainParams,
     is_regtest: bool,
-    last_attempted_slot: Option<(Hash256, u32)>,
+    last_attempted_slot: Option<u32>,
+    last_minted_block: Option<(u32, Hash256)>,
     now: i64,
 ) -> EligibilityCheck {
     let tip = match chainstate.best_block() {
@@ -826,8 +876,31 @@ fn evaluate_slot_eligibility<S: KeyValueStore>(
     }
 
     let current_slot = get_slot_number(now, params.consensus.genesis_time, &params.consensus);
-    if last_attempted_slot == Some((tip.hash, current_slot)) {
-        return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+    if let Some(last_slot) = last_attempted_slot {
+        if current_slot < last_slot {
+            return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+        }
+        if current_slot == last_slot {
+            let allow_orphan_retry = match last_minted_block {
+                Some((minted_slot, minted_hash)) if minted_slot == current_slot => {
+                    match is_block_on_active_chain(chainstate, &tip.hash, tip.height, &minted_hash)
+                    {
+                        Ok(on_active) => !on_active,
+                        Err(err) => {
+                            log_warn!(
+                                "PONMinter: failed to check active-chain status of minted block {}: {err}",
+                                hash256_to_hex(&minted_hash)
+                            );
+                            return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if !allow_orphan_retry {
+                return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+            }
+        }
     }
 
     // Verify our node is confirmed in the deterministic list (required on mainnet).
@@ -880,10 +953,7 @@ fn evaluate_slot_eligibility<S: KeyValueStore>(
             slot: current_slot,
             rank: my_rank,
         },
-        None => EligibilityCheck::NotEligible {
-            tip_hash: tip.hash,
-            slot: current_slot,
-        },
+        None => EligibilityCheck::NotEligible { slot: current_slot },
     }
 }
 
@@ -931,7 +1001,24 @@ fn reverify_and_mint_pon_block<S: KeyValueStore>(
         }
     };
     if current_tip.hash != tip_hash {
-        return MintAttemptOutcome::Skipped;
+        return match chainstate.header_entry(&current_tip.hash) {
+            Ok(Some(entry)) => {
+                let new_tip_slot = get_slot_number(
+                    entry.time as i64,
+                    chain_params.consensus.genesis_time,
+                    &chain_params.consensus,
+                );
+                if new_tip_slot >= current_slot {
+                    MintAttemptOutcome::SlotExhausted
+                } else {
+                    MintAttemptOutcome::Skipped
+                }
+            }
+            Ok(None) => MintAttemptOutcome::Skipped,
+            Err(err) => MintAttemptOutcome::TransientError(format!(
+                "header_entry re-check failed before minting: {err}"
+            )),
+        };
     }
 
     let block_time = u32::try_from(now_after_wait.max(prev_time as i64 + 1)).unwrap_or(u32::MAX);
@@ -999,8 +1086,11 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         identity.collateral.index
     );
 
-    // Keyed by `(tip_hash, slot)` so a 1-block reorg at the same height/slot still allows minting.
-    let mut last_attempted_slot: Option<(Hash256, u32)> = None;
+    // Monotonic slot guard matching C++ `pon-minter.cpp` (`slot <= last_slot` skips), paired with
+    // `last_minted_block` so the same slot may be retried ONLY if our previously minted block for
+    // that slot was orphaned off the active chain (never extending our own block in the same slot).
+    let mut last_attempted_slot: Option<u32> = None;
+    let mut last_minted_block: Option<(u32, Hash256)> = None;
     let is_regtest = params.network == Network::Regtest;
 
     loop {
@@ -1020,6 +1110,7 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         let eval_id = Arc::clone(&identity);
         let eval_params = Arc::clone(&params);
         let prev_attempted = last_attempted_slot;
+        let prev_minted = last_minted_block;
         let eval_res = tokio::task::spawn_blocking(move || {
             evaluate_slot_eligibility(
                 eval_cs.as_ref(),
@@ -1027,6 +1118,7 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                 eval_params.as_ref(),
                 is_regtest,
                 prev_attempted,
+                prev_minted,
                 unix_now_secs(),
             )
         })
@@ -1039,8 +1131,8 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                 }
                 continue;
             }
-            Ok(EligibilityCheck::NotEligible { tip_hash, slot }) => {
-                last_attempted_slot = Some((tip_hash, slot));
+            Ok(EligibilityCheck::NotEligible { slot }) => {
+                mark_slot_attempted(&mut last_attempted_slot, &mut last_minted_block, slot, None);
                 if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
                     break;
                 }
@@ -1064,7 +1156,8 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
 
         // Rank-based coordination delay: wait `my_rank * 4s` (interruptible immediately if a
         // higher-ranked producer's block arrives first!). Do not mark `last_attempted_slot`
-        // until pre-mint chainstate reads succeed and block assembly/signing begins.
+        // until pre-mint chainstate reads succeed and block assembly/signing begins (or a peer's
+        // block already claims `current_slot`).
         let delay = Duration::from_secs((my_rank as u64).saturating_mul(RANK_DELAY_SECS));
         log_debug!(
             "PONMinter: eligible at slot {} height {} with rank {} (waiting {}s)",
@@ -1091,30 +1184,79 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                 }
                 // Re-check whether the tip actually moved off the async runtime.
                 let check_cs = Arc::clone(&chainstate);
-                let tip_moved = match tokio::task::spawn_blocking(move || check_cs.best_block())
-                    .await
-                {
-                    Ok(Ok(Some(t))) => t.hash != tip_hash,
-                    Ok(Ok(None)) => true,
-                    Ok(Err(err)) => {
-                        log_warn!("PONMinter: best_block read failed during rank wait: {err}");
-                        aborted = true;
-                        break;
+                let check_params = Arc::clone(&params);
+                let tip_check = match tokio::task::spawn_blocking(move || {
+                    let tip = match check_cs.best_block() {
+                        Ok(Some(t)) => t,
+                        Ok(None) => return RankWaitTipCheck::NewTipFromEarlierSlot,
+                        Err(err) => {
+                            log_warn!("PONMinter: best_block read failed during rank wait: {err}");
+                            return RankWaitTipCheck::TransientError;
+                        }
+                    };
+                    if tip.hash == tip_hash {
+                        return RankWaitTipCheck::Unchanged;
                     }
+                    match check_cs.header_entry(&tip.hash) {
+                        Ok(Some(entry)) => {
+                            let new_tip_slot = get_slot_number(
+                                entry.time as i64,
+                                check_params.consensus.genesis_time,
+                                &check_params.consensus,
+                            );
+                            if new_tip_slot >= current_slot {
+                                RankWaitTipCheck::NewTipInCurrentOrLaterSlot
+                            } else {
+                                RankWaitTipCheck::NewTipFromEarlierSlot
+                            }
+                        }
+                        Ok(None) => RankWaitTipCheck::NewTipFromEarlierSlot,
+                        Err(err) => {
+                            log_warn!(
+                                "PONMinter: header_entry read failed during rank wait: {err}"
+                            );
+                            RankWaitTipCheck::TransientError
+                        }
+                    }
+                })
+                .await
+                {
+                    Ok(res) => res,
                     Err(err) => {
                         log_warn!("PONMinter: best_block task join error during rank wait: {err}");
+                        RankWaitTipCheck::TransientError
+                    }
+                };
+                match tip_check {
+                    RankWaitTipCheck::Unchanged => {}
+                    RankWaitTipCheck::NewTipInCurrentOrLaterSlot => {
+                        log_debug!(
+                            "PONMinter: higher-ranked block arrived during rank-{} wait for slot {}",
+                            my_rank,
+                            current_slot
+                        );
+                        mark_slot_attempted(
+                            &mut last_attempted_slot,
+                            &mut last_minted_block,
+                            current_slot,
+                            None,
+                        );
                         aborted = true;
                         break;
                     }
-                };
-                if tip_moved {
-                    log_debug!(
-                        "PONMinter: higher-ranked block arrived during rank-{} wait for slot {}",
-                        my_rank,
-                        current_slot
-                    );
-                    aborted = true;
-                    break;
+                    RankWaitTipCheck::NewTipFromEarlierSlot => {
+                        log_debug!(
+                            "PONMinter: earlier-slot tip update arrived during rank-{} wait for slot {}",
+                            my_rank,
+                            current_slot
+                        );
+                        aborted = true;
+                        break;
+                    }
+                    RankWaitTipCheck::TransientError => {
+                        aborted = true;
+                        break;
+                    }
                 }
             }
             if *shutdown_rx.borrow() {
@@ -1156,15 +1298,30 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         .await;
 
         match res {
-            Ok(MintAttemptOutcome::Attempted(Ok(_hash))) => {
-                last_attempted_slot = Some((tip_hash, current_slot));
+            Ok(MintAttemptOutcome::Attempted(Ok(minted_hash))) => {
+                mark_slot_attempted(
+                    &mut last_attempted_slot,
+                    &mut last_minted_block,
+                    current_slot,
+                    Some(minted_hash),
+                );
             }
             Ok(MintAttemptOutcome::Attempted(Err(err))) => {
-                last_attempted_slot = Some((tip_hash, current_slot));
+                mark_slot_attempted(
+                    &mut last_attempted_slot,
+                    &mut last_minted_block,
+                    current_slot,
+                    None,
+                );
                 log_warn!("PONMinter: failed to mint block at height {next_height}: {err}");
             }
             Ok(MintAttemptOutcome::SlotExhausted) => {
-                last_attempted_slot = Some((tip_hash, current_slot));
+                mark_slot_attempted(
+                    &mut last_attempted_slot,
+                    &mut last_minted_block,
+                    current_slot,
+                    None,
+                );
             }
             Ok(MintAttemptOutcome::Skipped) => {}
             Ok(MintAttemptOutcome::TransientError(err)) => {
@@ -1917,17 +2074,18 @@ mod tests {
         let slot = get_slot_number(now, params.consensus.genesis_time, &params.consensus);
 
         // 1. Transient fluxnode scan failure must return RetryAfter (NOT NotEligible), so the slot is not consumed.
-        let transient = evaluate_slot_eligibility(&chainstate, &identity, &params, true, None, now);
+        let transient =
+            evaluate_slot_eligibility(&chainstate, &identity, &params, true, None, None, now);
         assert_eq!(
             transient,
             EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL)
         );
 
-        // 2. Once transient error clears, the same `(genesis_hash, slot)` is immediately eligible!
+        // 2. Once transient error clears, the same slot is immediately eligible!
         store
             .fail_fluxnode_scan
             .store(false, std::sync::atomic::Ordering::Release);
-        let ok = evaluate_slot_eligibility(&chainstate, &identity, &params, true, None, now);
+        let ok = evaluate_slot_eligibility(&chainstate, &identity, &params, true, None, None, now);
         assert_eq!(
             ok,
             EligibilityCheck::Eligible {
@@ -1939,38 +2097,213 @@ mod tests {
             }
         );
 
-        // 3. Same `(genesis_hash, slot)` already attempted -> skipped (`RetryAfter`).
-        let already_tried = evaluate_slot_eligibility(
-            &chainstate,
-            &identity,
-            &params,
-            true,
-            Some((genesis_hash, slot)),
-            now,
-        );
+        // 3. Monotonic slot guard: `slot <= last_attempted_slot` skips when we have no orphaned
+        //    minted block for that slot (both equal slot and lower slot).
+        let already_tried =
+            evaluate_slot_eligibility(&chainstate, &identity, &params, true, Some(slot), None, now);
         assert_eq!(
             already_tried,
             EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL)
         );
-
-        // 4. Same slot on a DIFFERENT tip hash (1-block reorg) is NOT skipped and re-evaluates!
-        let mut other_tip = genesis_hash;
-        other_tip[0] ^= 0x01;
-        let reorg_eval = evaluate_slot_eligibility(
+        let older_slot = evaluate_slot_eligibility(
             &chainstate,
             &identity,
             &params,
             true,
-            Some((other_tip, slot)),
+            Some(slot + 1),
+            None,
             now,
         );
         assert_eq!(
-            reorg_eval,
+            older_slot,
+            EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL)
+        );
+
+        // 4. Mint our own block B1 in `slot` and record `(slot, B1)`. Even after the 5-second
+        //    burst guard expires within the same 30-second slot, we MUST NOT extend our own block!
+        let block1_time = genesis_time + 30;
+        let bits1 = chainstate
+            .next_work_required_bits(&genesis_hash, 1, block1_time as i64, &params.consensus)
+            .expect("bits1");
+        let write_lock = Mutex::new(());
+        let policy = MempoolPolicy::standard(1_000, false);
+        let mempool = Mutex::new(Mempool::new(10 * 1024 * 1024));
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let (block_announce, _rx) = broadcast::channel(8);
+
+        let minted_b1 = mint_and_connect_pon_block(
+            &chainstate,
+            &write_lock,
+            &mempool,
+            &policy,
+            &fee_estimator,
+            &params,
+            &flags,
+            &identity,
+            &block_announce,
+            genesis_hash,
+            1,
+            block1_time,
+            bits1,
+        )
+        .expect("mint B1");
+
+        let mut last_attempted_slot: Option<u32> = None;
+        let mut last_minted_block: Option<(u32, Hash256)> = None;
+        mark_slot_attempted(
+            &mut last_attempted_slot,
+            &mut last_minted_block,
+            slot,
+            Some(minted_b1),
+        );
+
+        let later_same_slot = block1_time as i64 + 10;
+        assert_eq!(
+            get_slot_number(
+                later_same_slot,
+                params.consensus.genesis_time,
+                &params.consensus
+            ),
+            slot
+        );
+        let same_slot_own_tip = evaluate_slot_eligibility(
+            &chainstate,
+            &identity,
+            &params,
+            true,
+            last_attempted_slot,
+            last_minted_block,
+            later_same_slot,
+        );
+        assert_eq!(
+            same_slot_own_tip,
+            EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL),
+            "must never extend our own minted block in the same slot"
+        );
+
+        // 5. Even if another block B2 extends our B1 within the same slot, B1 is still on the
+        //    active chain, so we must NOT retry in the same slot.
+        let block2_time = block1_time + 1;
+        let bits2 = chainstate
+            .next_work_required_bits(&minted_b1, 2, block2_time as i64, &params.consensus)
+            .expect("bits2");
+        let minted_b2 = mint_and_connect_pon_block(
+            &chainstate,
+            &write_lock,
+            &mempool,
+            &policy,
+            &fee_estimator,
+            &params,
+            &flags,
+            &identity,
+            &block_announce,
+            minted_b1,
+            2,
+            block2_time,
+            bits2,
+        )
+        .expect("connect B2 extending B1");
+        assert_eq!(
+            evaluate_slot_eligibility(
+                &chainstate,
+                &identity,
+                &params,
+                true,
+                last_attempted_slot,
+                last_minted_block,
+                block2_time as i64 + 10,
+            ),
+            EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL),
+            "must not retry same slot while our minted block remains an active ancestor"
+        );
+
+        // 6. Now orphan B1 (disconnect B2 and B1, then connect a competing block C1 at height 1).
+        //    Because B1 is NO LONGER on the active chain, retrying the same slot IS allowed!
+        let disc2 = chainstate
+            .disconnect_block(&minted_b2)
+            .expect("disconnect B2");
+        chainstate.commit_batch(disc2).expect("commit disc B2");
+        let disc1 = chainstate
+            .disconnect_block(&minted_b1)
+            .expect("disconnect B1");
+        chainstate.commit_batch(disc1).expect("commit disc B1");
+
+        let competing_time = genesis_time + 31;
+        let competing_bits = chainstate
+            .next_work_required_bits(&genesis_hash, 1, competing_time as i64, &params.consensus)
+            .expect("competing bits");
+        let competing_c1 = mint_and_connect_pon_block(
+            &chainstate,
+            &write_lock,
+            &mempool,
+            &policy,
+            &fee_estimator,
+            &params,
+            &flags,
+            &identity,
+            &block_announce,
+            genesis_hash,
+            1,
+            competing_time,
+            competing_bits,
+        )
+        .expect("connect competing block C1");
+        assert_ne!(competing_c1, minted_b1);
+
+        let after_orphan_now = competing_time as i64 + 10;
+        assert_eq!(
+            get_slot_number(
+                after_orphan_now,
+                params.consensus.genesis_time,
+                &params.consensus
+            ),
+            slot
+        );
+        let orphan_retry = evaluate_slot_eligibility(
+            &chainstate,
+            &identity,
+            &params,
+            true,
+            last_attempted_slot,
+            last_minted_block,
+            after_orphan_now,
+        );
+        assert_eq!(
+            orphan_retry,
             EligibilityCheck::Eligible {
-                tip_hash: genesis_hash,
-                next_height: 1,
-                prev_time: genesis_time,
+                tip_hash: competing_c1,
+                next_height: 2,
+                prev_time: competing_time,
                 slot,
+                rank: 1,
+            },
+            "must allow retrying the same slot when our minted block was orphaned"
+        );
+
+        // 7. Advancing to the next slot is always evaluated normally.
+        let next_slot_now = genesis_time as i64 + 60;
+        let next_slot = get_slot_number(
+            next_slot_now,
+            params.consensus.genesis_time,
+            &params.consensus,
+        );
+        assert_eq!(next_slot, slot + 1);
+        let next_slot_eval = evaluate_slot_eligibility(
+            &chainstate,
+            &identity,
+            &params,
+            true,
+            last_attempted_slot,
+            last_minted_block,
+            next_slot_now,
+        );
+        assert_eq!(
+            next_slot_eval,
+            EligibilityCheck::Eligible {
+                tip_hash: competing_c1,
+                next_height: 2,
+                prev_time: competing_time,
+                slot: next_slot,
                 rank: 1,
             }
         );

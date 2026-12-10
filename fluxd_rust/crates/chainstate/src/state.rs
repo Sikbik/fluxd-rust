@@ -1369,6 +1369,11 @@ impl<S: KeyValueStore> ChainState<S> {
                 continue;
             }
             if let Some(existing) = self.header_entry(&hash)? {
+                if existing.is_failed() {
+                    return Err(ChainStateError::InvalidHeader(
+                        "header previously marked invalid",
+                    ));
+                }
                 pending.insert(hash, existing.clone());
                 results.push((hash, existing));
                 continue;
@@ -1455,6 +1460,11 @@ impl<S: KeyValueStore> ChainState<S> {
                 continue;
             }
             if let Some(existing) = self.header_entry(&hash)? {
+                if existing.is_failed() {
+                    return Err(ChainStateError::InvalidHeader(
+                        "header previously marked invalid",
+                    ));
+                }
                 pending.insert(hash, existing.clone());
                 results.push((hash, existing));
                 continue;
@@ -1730,6 +1740,11 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok((hash, existing.clone()));
         }
         if let Some(existing) = self.header_entry(&hash)? {
+            if existing.is_failed() {
+                return Err(ChainStateError::InvalidHeader(
+                    "header previously marked invalid",
+                ));
+            }
             if self.options.store_block_headers
                 && self.store.get(Column::BlockHeader, &hash)?.is_none()
             {
@@ -2008,6 +2023,11 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok((hash, existing.clone()));
         }
         if let Some(existing) = self.header_entry(&hash)? {
+            if existing.is_failed() {
+                return Err(ChainStateError::InvalidHeader(
+                    "header previously marked invalid",
+                ));
+            }
             if header.is_pon() {
                 let prev_hash = header.prev_block;
                 let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
@@ -5544,6 +5564,13 @@ impl<S: KeyValueStore> ChainState<S> {
 
     pub fn has_unconnected_blocks(&self) -> bool {
         self.has_unconnected_blocks.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn has_unconnected_block(&self, hash: &Hash256) -> Result<bool, ChainStateError> {
+        if !self.has_unconnected_blocks.load(AtomicOrdering::Acquire) {
+            return Ok(false);
+        }
+        Ok(self.store.has_prefix(Column::UnconnectedBlock, hash)?)
     }
 
     pub fn unconnected_block_bytes(

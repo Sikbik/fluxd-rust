@@ -78,6 +78,7 @@ pub enum SnapshotError {
     Io(std::io::Error),
     ChainState(ChainStateError),
     InvalidFormat(String),
+    Corrupt(String),
     NetworkMismatch {
         expected: Network,
         found: Network,
@@ -102,6 +103,7 @@ impl fmt::Display for SnapshotError {
             SnapshotError::Io(err) => write!(f, "snapshot I/O error: {err}"),
             SnapshotError::ChainState(err) => write!(f, "snapshot chainstate error: {err}"),
             SnapshotError::InvalidFormat(msg) => write!(f, "invalid snapshot format: {msg}"),
+            SnapshotError::Corrupt(msg) => write!(f, "corrupt snapshot: {msg}"),
             SnapshotError::NetworkMismatch { expected, found } => {
                 write!(
                     f,
@@ -131,7 +133,7 @@ impl fmt::Display for SnapshotError {
             }
             SnapshotError::IncompleteImport => write!(
                 f,
-                "previous snapshot import did not complete cleanly (snapshot_import_in_progress marker is still set; wipe the data directory and re-import)"
+                "previous snapshot import did not complete cleanly (snapshot_import_in_progress marker is still set; delete ONLY the chain database directories `db/` and `blocks/` and re-import — preserve `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf`)"
             ),
             SnapshotError::NonEmptyDatabase => write!(
                 f,
@@ -598,6 +600,7 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         let mut batch = WriteBatch::new();
+        let mut seen_section_mask: u32 = 0;
         let mut total_records: u64 = 0;
         let mut utxo_records: u64 = 0;
         let mut fluxnode_records: u64 = 0;
@@ -608,6 +611,13 @@ impl<S: KeyValueStore> ChainState<S> {
         for _ in 0..section_count {
             let tag = hr.read_u8()?;
             let column = column_for_tag(tag)?;
+            let tag_bit = 1u32 << tag;
+            if (seen_section_mask & tag_bit) != 0 {
+                return Err(SnapshotError::Corrupt(format!(
+                    "duplicate snapshot section tag {tag} ({column:?})"
+                )));
+            }
+            seen_section_mask |= tag_bit;
 
             loop {
                 let key_len = hr.read_u32()? as usize;
@@ -668,6 +678,20 @@ impl<S: KeyValueStore> ChainState<S> {
 
         // Verify full streaming SHA-256d checksum BEFORE flushing final tip state or clearing IN_PROGRESS.
         let checksum = hr.verify_trailing_checksum()?;
+
+        // Verify every mandatory v1 consensus section appeared exactly once before finalizing
+        // or clearing IN_PROGRESS.
+        for (tag, column) in SNAPSHOT_COLUMNS
+            .iter()
+            .copied()
+            .chain(std::iter::once((META_SECTION_TAG, Column::Meta)))
+        {
+            if (seen_section_mask & (1u32 << tag)) == 0 {
+                return Err(SnapshotError::Corrupt(format!(
+                    "missing mandatory snapshot section tag {tag} ({column:?})"
+                )));
+            }
+        }
 
         // Commit remaining payload records while keeping tip pointers unpublished and IN_PROGRESS set
         // so we can verify the imported tip header and every consensus checkpoint before finalizing.
@@ -1145,7 +1169,9 @@ mod tests {
         assert!(
             matches!(
                 err,
-                SnapshotError::ChecksumMismatch { .. } | SnapshotError::InvalidFormat(_)
+                SnapshotError::ChecksumMismatch { .. }
+                    | SnapshotError::InvalidFormat(_)
+                    | SnapshotError::Corrupt(_)
             ),
             "unexpected error: {err}"
         );
@@ -1342,5 +1368,113 @@ mod tests {
             SnapshotError::CheckpointMismatch { height: 0, .. }
         ));
         assert!(default_dst.best_block().unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshot_incomplete_import_message_preserves_wallet_and_rejects_missing_or_duplicate_sections(
+    ) {
+        // 1. Recovery guidance must ONLY instruct removing chain DB dirs (`db/` and `blocks/`)
+        //    and explicitly preserve wallet/vault/config files.
+        let msg = SnapshotError::IncompleteImport.to_string();
+        assert!(msg.contains("db/"), "missing db/ guidance: {msg}");
+        assert!(msg.contains("blocks/"), "missing blocks/ guidance: {msg}");
+        assert!(
+            msg.contains("wallet.dat"),
+            "missing wallet.dat preservation warning: {msg}"
+        );
+        assert!(
+            msg.contains("pq_vault.json"),
+            "missing pq_vault.json preservation warning: {msg}"
+        );
+        assert!(
+            msg.contains("ssp_vault.json"),
+            "missing ssp_vault.json preservation warning: {msg}"
+        );
+        assert!(
+            msg.contains("flux.conf"),
+            "missing flux.conf preservation warning: {msg}"
+        );
+        assert!(
+            !msg.contains("wipe the data directory"),
+            "must never instruct wiping the entire data directory: {msg}"
+        );
+
+        let (src, params, block1, _src_dir) = setup_chain_with_blocks();
+        let tip_hash = block1.header.hash();
+        let tip_entry = src.header_entry(&tip_hash).unwrap().unwrap();
+
+        let build_snapshot_with_tags = |tags: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut hw = HashingWriter::new(&mut out);
+            hw.write_hashed(&SNAPSHOT_MAGIC).unwrap();
+            hw.write_u32(SNAPSHOT_FORMAT_VERSION).unwrap();
+            hw.write_u8(network_to_u8(Network::Regtest)).unwrap();
+            hw.write_i32(tip_entry.height).unwrap();
+            hw.write_hashed(&tip_hash).unwrap();
+            hw.write_hashed(&tip_entry.chainwork).unwrap();
+            hw.write_u32(tags.len() as u32).unwrap();
+            for &tag in tags {
+                hw.write_u8(tag).unwrap();
+                hw.write_u32(0).unwrap();
+            }
+            hw.write_u64(0).unwrap();
+            hw.finalize_and_write_checksum().unwrap();
+            out
+        };
+
+        // 2. Snapshot omitting mandatory Utxo section (tag 4) must fail with SnapshotError::Corrupt
+        //    and leave IN_PROGRESS set.
+        let missing_utxo_bytes = build_snapshot_with_tags(&[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let missing_dir = tempfile::tempdir().expect("missing section dst");
+        let missing_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(missing_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(missing_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let err = missing_dst
+            .import_snapshot_with_params(&params, Cursor::new(&missing_utxo_bytes))
+            .unwrap_err();
+        match err {
+            SnapshotError::Corrupt(detail) => {
+                assert!(
+                    detail.contains("missing mandatory") && detail.contains("Utxo"),
+                    "unexpected corrupt detail: {detail}"
+                );
+            }
+            other => panic!("expected SnapshotError::Corrupt, got {other}"),
+        }
+        assert!(missing_dst.best_block().unwrap().is_none());
+        assert!(matches!(
+            check_snapshot_import_complete(missing_dst.store()),
+            Err(SnapshotError::IncompleteImport)
+        ));
+
+        // 3. Snapshot with duplicate HeaderIndex section (tag 1) must fail with SnapshotError::Corrupt
+        //    and leave IN_PROGRESS set.
+        let duplicate_hdr_bytes =
+            build_snapshot_with_tags(&[1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let dup_dir = tempfile::tempdir().expect("dup section dst");
+        let dup_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dup_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(dup_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let err = dup_dst
+            .import_snapshot_with_params(&params, Cursor::new(&duplicate_hdr_bytes))
+            .unwrap_err();
+        match err {
+            SnapshotError::Corrupt(detail) => {
+                assert!(
+                    detail.contains("duplicate") && detail.contains("HeaderIndex"),
+                    "unexpected corrupt detail: {detail}"
+                );
+            }
+            other => panic!("expected SnapshotError::Corrupt, got {other}"),
+        }
+        assert!(dup_dst.best_block().unwrap().is_none());
+        assert!(matches!(
+            check_snapshot_import_complete(dup_dst.store()),
+            Err(SnapshotError::IncompleteImport)
+        ));
     }
 }

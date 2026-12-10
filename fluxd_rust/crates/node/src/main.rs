@@ -434,6 +434,20 @@ pub(crate) fn built_in_ssp_relay_addr() -> Option<SocketAddr> {
     SSP_RELAY_SERVER_ADDR.get().copied()
 }
 
+pub(crate) fn built_in_ssp_relay_client_url() -> Option<String> {
+    built_in_ssp_relay_addr().map(|addr| {
+        let port = addr.port();
+        if addr.ip().is_unspecified() {
+            match addr.ip() {
+                IpAddr::V4(_) => format!("http://127.0.0.1:{port}"),
+                IpAddr::V6(_) => format!("http://[::1]:{port}"),
+            }
+        } else {
+            format!("http://{addr}")
+        }
+    })
+}
+
 pub(crate) fn zmq_publisher() -> Option<&'static Arc<zmq::ZmqPublisher>> {
     ZMQ_PUBLISHER.get()
 }
@@ -1137,11 +1151,43 @@ struct PeersFileV2Entry {
     last_version: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+const STALLED_BRANCH_COOLDOWN_SECS: u64 = 300;
+const MAX_STALLED_BRANCH_ROOTS: usize = 64;
+
+#[derive(Clone, Debug, Default)]
 struct HeaderCursor {
     tip_hash: Option<fluxd_consensus::Hash256>,
     tip_height: Option<i32>,
     generation: u64,
+    rewind_generation: u64,
+    stalled_roots: HashMap<fluxd_consensus::Hash256, Instant>,
+}
+
+impl HeaderCursor {
+    fn record_stalled_root(&mut self, root: fluxd_consensus::Hash256) {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(STALLED_BRANCH_COOLDOWN_SECS);
+        self.stalled_roots
+            .retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
+        if self.stalled_roots.len() >= MAX_STALLED_BRANCH_ROOTS {
+            if let Some(oldest) = self
+                .stalled_roots
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(h, _)| *h)
+            {
+                self.stalled_roots.remove(&oldest);
+            }
+        }
+        self.stalled_roots.insert(root, now);
+    }
+
+    fn is_stalled_root(&self, hash: &fluxd_consensus::Hash256) -> bool {
+        let ttl = Duration::from_secs(STALLED_BRANCH_COOLDOWN_SECS);
+        self.stalled_roots
+            .get(hash)
+            .is_some_and(|ts| ts.elapsed() < ttl)
+    }
 }
 
 struct VerifyJob {
@@ -2228,7 +2274,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let bound = ssp_relay::spawn_ssp_relay_server(bind_addr, shutdown_rx.clone()).await?;
         let _ = SSP_RELAY_SERVER_ADDR.set(bound);
         let effective_url = if config.ssp_relay_url == ssp::DEFAULT_SSP_RELAY_URL {
-            format!("http://{bound}")
+            built_in_ssp_relay_client_url().unwrap_or_else(|| format!("http://{bound}"))
         } else {
             config.ssp_relay_url.clone()
         };
@@ -2946,6 +2992,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
     });
     let header_sync_metrics = Arc::clone(&header_metrics);
+    let header_sync_cursor = Arc::clone(&header_cursor);
     let header_peer_ctx_task = header_peer_ctx.clone();
     tokio::spawn(async move {
         if let Err(err) = header_sync_loop(
@@ -2958,6 +3005,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             header_tx,
             header_lead,
             header_peers,
+            header_sync_cursor,
             header_sync_metrics,
             header_peer_ctx_task,
         )
@@ -3009,6 +3057,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let block_notify = Arc::new(Notify::new());
     let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
 
+    let mut active_fluxnode_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pon_minter_handle: Option<tokio::task::JoinHandle<()>> = None;
     let active_identity = if config.active_fluxnode.enabled {
         let identity = Arc::new(active_fluxnode::ActiveFluxnodeIdentity::from_config(
             &config.active_fluxnode,
@@ -3031,7 +3081,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let af_tx_announce = tx_announce.clone();
         let af_block_notify = Arc::clone(&block_notify);
         let af_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
+        active_fluxnode_handle = Some(tokio::spawn(async move {
             active_fluxnode::active_fluxnode_loop(
                 af_identity,
                 af_chainstate,
@@ -3044,7 +3094,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 af_shutdown,
             )
             .await;
-        });
+        }));
         if identity.pon_minter_enabled {
             let pm_identity = Arc::clone(&identity);
             let pm_chainstate = Arc::clone(&chainstate);
@@ -3058,7 +3108,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             let pm_block_announce = block_announce.clone();
             let pm_block_notify = Arc::clone(&block_notify);
             let pm_shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
+            pon_minter_handle = Some(tokio::spawn(async move {
                 pon_minter::pon_minter_loop(
                     pm_identity,
                     pm_chainstate,
@@ -3074,7 +3124,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     pm_shutdown,
                 )
                 .await;
-            });
+            }));
         }
         Some(identity)
     } else {
@@ -3115,6 +3165,12 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     }
 
     if *shutdown_rx.borrow() {
+        if let Some(handle) = pon_minter_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
+        if let Some(handle) = active_fluxnode_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
@@ -6238,6 +6294,7 @@ async fn header_sync_loop<S: KeyValueStore + Send + Sync + 'static>(
     header_tx: mpsc::Sender<HeaderBatch>,
     header_lead: i32,
     header_peers: usize,
+    header_cursor: Arc<Mutex<HeaderCursor>>,
     header_metrics: Arc<HeaderMetrics>,
     peer_ctx: PeerContext,
 ) -> Result<(), String> {
@@ -6254,6 +6311,7 @@ async fn header_sync_loop<S: KeyValueStore + Send + Sync + 'static>(
             header_tx.clone(),
             header_lead,
             header_peers,
+            Arc::clone(&header_cursor),
             &mut download_state,
             Arc::clone(&header_metrics),
             peer_ctx.clone(),
@@ -6277,6 +6335,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
     header_tx: mpsc::Sender<HeaderBatch>,
     header_lead: i32,
     header_peers: usize,
+    header_cursor: Arc<Mutex<HeaderCursor>>,
     download_state: &mut HeaderDownloadState,
     header_metrics: Arc<HeaderMetrics>,
     peer_ctx: PeerContext,
@@ -6335,10 +6394,27 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
         let mut at_tip_push_mode = false;
         let mut consecutive_unsolicited_pushes = 0usize;
         let mut await_existing_getheaders = false;
+        let mut last_rewind_gen = header_cursor
+            .lock()
+            .map(|c| c.rewind_generation)
+            .unwrap_or(0);
 
         loop {
             if peer_ctx.registry.take_disconnect_request(peer_addr) {
                 log_debug!("Disconnect requested for header peer {peer_addr}; reconnecting");
+                break;
+            }
+            let current_rewind_gen = header_cursor
+                .lock()
+                .map(|c| c.rewind_generation)
+                .unwrap_or(last_rewind_gen);
+            if current_rewind_gen != last_rewind_gen {
+                last_rewind_gen = current_rewind_gen;
+                download_state.reset(chainstate.as_ref(), &params)?;
+                log_info!(
+                    "Header tip rewound (gen {}); resetting download state and rotating header peer {peer_addr}",
+                    current_rewind_gen
+                );
                 break;
             }
             let remote_height = peer.remote_height();
@@ -6563,6 +6639,30 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                         }
                     }
                     consecutive_unsolicited_pushes = 0;
+                    let touches_stalled_root = header_cursor.lock().ok().is_some_and(|cursor| {
+                        if cursor.stalled_roots.is_empty() {
+                            return false;
+                        }
+                        match &headers {
+                            HeaderBatch::Full(full) => full.iter().any(|h| {
+                                cursor.is_stalled_root(&h.hash())
+                                    || cursor.is_stalled_root(&h.prev_block)
+                            }),
+                            HeaderBatch::Compact(compact) => compact.iter().any(|h| {
+                                cursor.is_stalled_root(&h.block_hash())
+                                    || cursor.is_stalled_root(&h.header.prev_block)
+                            }),
+                        }
+                    });
+                    if touches_stalled_root {
+                        log_warn!(
+                            "Header peer {peer_addr} served headers on recently stalled unfetchable branch; rotating peer"
+                        );
+                        download_state.reset(chainstate.as_ref(), &params)?;
+                        peer_book.record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
+                        addr_book.record_failure(peer_addr);
+                        break;
+                    }
                     let validate_start = Instant::now();
                     let val_res = run_blocking_inline(|| match &headers {
                         HeaderBatch::Full(full) => chainstate
@@ -6878,6 +6978,8 @@ fn init_header_cursor<S: KeyValueStore>(
         tip_hash,
         tip_height,
         generation: 0,
+        rewind_generation: 0,
+        stalled_roots: HashMap::new(),
     })
 }
 
@@ -6972,6 +7074,7 @@ fn cap_header_gap<S: KeyValueStore>(
         cursor.tip_hash = Some(target_hash);
         cursor.tip_height = Some(target_height);
         cursor.generation = cursor.generation.saturating_add(1);
+        cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
     }
     log_info!(
         "Capped header lead at height {} (gap {})",
@@ -7486,8 +7589,22 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         .map(|tip| tip.height)
         .unwrap_or(-1);
     let mut last_progress_at = Instant::now();
+    let mut consecutive_stalls = 0u32;
     let mut last_peer_refill_at = Instant::now() - Duration::from_secs(BLOCK_PEER_REFILL_SECS);
     let mut ibd_memory_dirty = false;
+    let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
+    if chainstate.has_unconnected_blocks() {
+        if let Err(err) = connect_stored_unconnected_blocks(
+            chainstate.as_ref(),
+            write_lock.as_ref(),
+            mempool.as_ref(),
+            fee_estimator.as_ref(),
+            params.as_ref(),
+            flags,
+        ) {
+            log_warn!("startup unconnected block drain failed: {err}");
+        }
+    }
     loop {
         if *shutdown.borrow() {
             if let Some(in_flight) = in_flight_connect.take() {
@@ -7549,6 +7666,15 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                         }
                     }
                 }
+            } else if chainstate.has_unconnected_blocks() {
+                connect_stored_unconnected_blocks(
+                    chainstate.as_ref(),
+                    write_lock.as_ref(),
+                    mempool.as_ref(),
+                    fee_estimator.as_ref(),
+                    params.as_ref(),
+                    flags,
+                )?;
             }
         }
         let best_block_height = chainstate
@@ -7559,6 +7685,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         if best_block_height > last_progress_height {
             last_progress_height = best_block_height;
             last_progress_at = Instant::now();
+            consecutive_stalls = 0;
         }
         let (gap, best_header_height) = header_gap(chainstate.as_ref())?;
         if gap > 100 {
@@ -7567,6 +7694,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             // While synced at tip waiting for the next 30s PoN block, idle wait time must
             // not trip the block-download stall timer the instant the next header arrives.
             last_progress_at = Instant::now();
+            consecutive_stalls = 0;
             if ibd_memory_dirty && in_flight_connect.is_none() {
                 ibd_memory_dirty = false;
                 let rss_before = stats::process_rss_bytes();
@@ -7668,15 +7796,55 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             let in_flight_has = in_flight_connect
                 .as_ref()
                 .is_some_and(|job| job.hashes.contains(hash));
-            !in_flight_has
-                && chainstate
-                    .unconnected_block_bytes(hash)
-                    .ok()
-                    .flatten()
-                    .is_none()
+            !in_flight_has && !chainstate.has_unconnected_block(hash).unwrap_or(false)
         })?;
         if !missing.is_empty() {
             if gap > 0 && last_progress_at.elapsed() > Duration::from_secs(BLOCK_STALL_SECS) {
+                consecutive_stalls = consecutive_stalls.saturating_add(1);
+                let pon_active_at_header = network_upgrade_active(
+                    best_header_height,
+                    &params.consensus.upgrades,
+                    UpgradeIndex::Pon,
+                );
+                if consecutive_stalls >= 2
+                    && pon_active_at_header
+                    && best_header_height >= latest_checkpoint
+                {
+                    if let Some(best_block) =
+                        chainstate.best_block().map_err(|err| err.to_string())?
+                    {
+                        let stalled_root = missing[0];
+                        let rewind_res = {
+                            let _guard = write_lock
+                                .lock()
+                                .map_err(|_| "write lock poisoned".to_string())?;
+                            chainstate.set_best_header(&best_block.hash)
+                        };
+                        if let Err(err) = rewind_res {
+                            log_warn!("failed to rewind stalled PoN header tip: {err}");
+                        } else {
+                            if let Ok(mut cursor) = header_cursor.lock() {
+                                cursor.tip_hash = Some(best_block.hash);
+                                cursor.tip_height = Some(best_block.height);
+                                cursor.generation = cursor.generation.saturating_add(1);
+                                cursor.rewind_generation =
+                                    cursor.rewind_generation.saturating_add(1);
+                                cursor.record_stalled_root(stalled_root);
+                            }
+                            header_notify.notify_waiters();
+                            consecutive_stalls = 0;
+                            last_progress_at = Instant::now();
+                            log_warn!(
+                                "PoN block fetch stalled across fresh peers on branch root {} (gap {}); rewound header tip to best block {} ({}) to break withheld-header stall",
+                                hash256_to_hex(&stalled_root),
+                                gap,
+                                best_block.height,
+                                hash256_to_hex(&best_block.hash),
+                            );
+                            continue;
+                        }
+                    }
+                }
                 log_warn!(
                     "no block progress for {}s; reconnecting block peers",
                     last_progress_at.elapsed().as_secs()

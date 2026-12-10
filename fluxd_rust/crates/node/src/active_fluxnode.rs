@@ -24,7 +24,7 @@ use fluxd_consensus::constants::{
 };
 use fluxd_consensus::params::{ChainParams, ConsensusParams, Network};
 use fluxd_consensus::upgrades::{network_upgrade_active, UpgradeIndex};
-use fluxd_consensus::{fluxnode_tier_from_collateral, Hash256};
+use fluxd_consensus::Hash256;
 use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus};
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{
@@ -728,24 +728,54 @@ pub fn ensure_fluxbenchd_started(identity: &ActiveFluxnodeIdentity, network: Net
     }
 }
 
-/// Parses the JSON response returned by `fluxbench-cli signfluxnodetransaction <hex>`.
-pub fn parse_benchmark_sign_response(response: &str) -> Result<Transaction, String> {
-    let value: Value = serde_json::from_str(response)
-        .map_err(|err| format!("invalid fluxbench-cli JSON response: {err}"))?;
-    if let Some(status) = value.get("status").and_then(Value::as_str) {
-        if status != "complete" {
-            return Err(format!(
-                "Benchmarking hasn't completed yet (current status: {status})"
-            ));
-        }
+fn decode_benchmark_tx_hex(raw_hex: &str) -> Result<Transaction, String> {
+    let trimmed = raw_hex.trim();
+    if trimmed.is_empty() {
+        return Err("fluxbench-cli response missing signed transaction hex".to_string());
     }
-    let hex_str = value
-        .get("hex")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "fluxbench-cli response missing signed transaction hex".to_string())?;
-    let bytes = hex_decode(hex_str)?;
+    if !trimmed.len().is_multiple_of(2) {
+        return Err("fluxbench-cli response has odd hex length".to_string());
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid fluxbench-cli response: expected JSON or hex transaction".to_string());
+    }
+    let bytes = hex_decode(trimmed)?;
     Transaction::consensus_decode(&bytes)
         .map_err(|err| format!("failed to decode benchmark-signed transaction: {err}"))
+}
+
+/// Parses the response returned by `fluxbench-cli signfluxnodetransaction <hex>`.
+///
+/// Supports both JSON output (`{"status": "complete", "hex": "..."}`, `{"hex": "..."}`, or a
+/// JSON-quoted hex string) and bare hex transaction output accepted by C++ `fluxd`
+/// (`src/fluxnode/benchmarks.cpp:269`).
+pub fn parse_benchmark_sign_response(response: &str) -> Result<Transaction, String> {
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return Err("empty fluxbench-cli response".to_string());
+    }
+    if trimmed.starts_with('{') {
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|err| format!("invalid fluxbench-cli JSON response: {err}"))?;
+        if let Some(status) = value.get("status").and_then(Value::as_str) {
+            if status != "complete" {
+                return Err(format!(
+                    "Benchmarking hasn't completed yet (current status: {status})"
+                ));
+            }
+        }
+        let hex_str = value
+            .get("hex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "fluxbench-cli response missing signed transaction hex".to_string())?;
+        return decode_benchmark_tx_hex(hex_str);
+    }
+    if trimmed.starts_with('"') {
+        let hex_str: String = serde_json::from_str(trimmed)
+            .map_err(|err| format!("invalid fluxbench-cli JSON string response: {err}"))?;
+        return decode_benchmark_tx_hex(&hex_str);
+    }
+    decode_benchmark_tx_hex(trimmed)
 }
 
 fn parse_benchmark_sign_output(output: &BenchCliOutput) -> Result<Transaction, String> {
@@ -847,6 +877,15 @@ pub fn verify_benchmark_signed_confirm_tx(
     if expected_confirm.sig.is_empty() || signed_confirm.sig != expected_confirm.sig {
         return Err("benchmark-signed confirm tx modified operator signature".to_string());
     }
+    if signed_confirm.benchmark_sig.is_empty() {
+        return Err("benchmark-signed confirm tx missing benchmark signature".to_string());
+    }
+    if !(1..=3).contains(&signed_confirm.benchmark_tier) {
+        return Err(format!(
+            "benchmark-signed confirm tx has invalid benchmark tier ({})",
+            signed_confirm.benchmark_tier
+        ));
+    }
 
     let operator_msg = confirm_operator_message(signed_confirm);
     verify_signed_message(operator_pubkey, &signed_confirm.sig, &operator_msg).map_err(|err| {
@@ -859,29 +898,20 @@ pub fn verify_benchmark_signed_confirm_tx(
 fn sign_confirm_with_fluxbench(
     identity: &ActiveFluxnodeIdentity,
     tx: &Transaction,
-    record: &FluxnodeRecord,
-    height: i32,
     params: &ChainParams,
 ) -> Result<Transaction, String> {
-    if params.network == Network::Regtest {
-        // Regtest local bypass matching C++ `IsTestnetBenchmarkBypassActive()`.
-        let mut out = tx.clone();
-        let tier = fluxnode_tier_from_collateral(height, record.collateral_value, &params.fluxnode)
-            .unwrap_or(1);
-        let now = unix_now_u32();
-        match out.fluxnode.as_mut() {
-            Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(c)))
-            | Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) => {
-                c.benchmark_tier = tier;
-                c.benchmark_sig_time = now;
-            }
-            _ => return Err("expected confirm fluxnode transaction".to_string()),
-        }
-        verify_benchmark_signed_confirm_tx(tx, &out, &identity.public_key_bytes)?;
-        return Ok(out);
-    }
-
+    // Chainstate validation (`crates/chainstate/src/state.rs:2725` and `:2899`) requires a
+    // non-empty `benchmark_sig` verifiable against `params.fluxnode.benchmarking_public_keys`
+    // on all networks, including regtest (`REGTEST_BENCHMARKING_KEYS`). Always sign via
+    // `fluxbench-cli` (with `-regtest` on regtest) instead of fabricating an empty-signature
+    // confirm tx that mempool validation would reject.
     if !is_fluxbenchd_online(params.network) {
+        if params.network == Network::Regtest {
+            return Err(
+                "fluxbenchd is not running (regtest confirm transactions require fluxbenchd -regtest for a valid benchmark signature)"
+                    .to_string(),
+            );
+        }
         return Err("fluxbenchd is not running".to_string());
     }
     let raw = tx
@@ -970,14 +1000,13 @@ pub fn try_manage_active_fluxnode<S: KeyValueStore>(
         &params.consensus,
     )?;
 
-    let bench_signed =
-        match sign_confirm_with_fluxbench(identity, &op_signed, &record, height, params) {
-            Ok(tx) => tx,
-            Err(err) => {
-                identity.set_last_error(err.clone());
-                return Err(err);
-            }
-        };
+    let bench_signed = match sign_confirm_with_fluxbench(identity, &op_signed, params) {
+        Ok(tx) => tx,
+        Err(err) => {
+            identity.set_last_error(err.clone());
+            return Err(err);
+        }
+    };
 
     let raw = bench_signed
         .consensus_encode()
@@ -1085,16 +1114,15 @@ pub fn create_and_broadcast_confirm_tx<S: KeyValueStore>(
         &params.consensus,
     )?;
 
-    let bench_signed =
-        match sign_confirm_with_fluxbench(identity, &op_signed, &record, height, params) {
-            Ok(tx) => tx,
-            Err(err) => {
-                identity.set_last_error(err.clone());
-                return Err(format!(
-                    "Benchmark failed to sign new confirmation transaction: {err}"
-                ));
-            }
-        };
+    let bench_signed = match sign_confirm_with_fluxbench(identity, &op_signed, params) {
+        Ok(tx) => tx,
+        Err(err) => {
+            identity.set_last_error(err.clone());
+            return Err(format!(
+                "Benchmark failed to sign new confirmation transaction: {err}"
+            ));
+        }
+    };
 
     let raw = bench_signed
         .consensus_encode()
@@ -1437,14 +1465,56 @@ mod tests {
         };
         let hex = hex_encode(&tx.consensus_encode().expect("encode"));
         let ok_json = format!(r#"{{"status":"complete","tier":"CUMULUS","hex":"{hex}"}}"#);
-        let decoded = parse_benchmark_sign_response(&ok_json).expect("decode signed tx");
+        let decoded = parse_benchmark_sign_output(&BenchCliOutput {
+            stdout: ok_json,
+            stderr: String::new(),
+        })
+        .expect("decode complete JSON signed tx");
         assert_eq!(decoded.version, 1);
+
+        let hex_only_json = format!(r#"{{"hex":"  {hex}\n"}}"#);
+        let decoded_hex_only = parse_benchmark_sign_output(&BenchCliOutput {
+            stdout: hex_only_json,
+            stderr: String::new(),
+        })
+        .expect("decode hex-only JSON signed tx");
+        assert_eq!(decoded_hex_only.version, 1);
+
+        let quoted_hex_json = format!(r#""{hex}""#);
+        let decoded_quoted = parse_benchmark_sign_output(&BenchCliOutput {
+            stdout: quoted_hex_json,
+            stderr: String::new(),
+        })
+        .expect("decode JSON string hex signed tx");
+        assert_eq!(decoded_quoted.version, 1);
+
+        // Bare hex string output matching C++ `fluxd` (`src/fluxnode/benchmarks.cpp:269`),
+        // with surrounding whitespace and uppercase hex digits.
+        let bare_hex_output = BenchCliOutput {
+            stdout: format!("  \n{}\r\n  ", hex.to_ascii_uppercase()),
+            stderr: String::new(),
+        };
+        let decoded_bare =
+            parse_benchmark_sign_output(&bare_hex_output).expect("decode bare hex signed tx");
+        assert_eq!(decoded_bare.version, 1);
+
+        // Reject odd-length bare hex and empty output cleanly.
+        assert!(parse_benchmark_sign_output(&BenchCliOutput {
+            stdout: format!("{hex}0"),
+            stderr: String::new(),
+        })
+        .is_err());
+        assert!(parse_benchmark_sign_output(&BenchCliOutput {
+            stdout: "   \n ".to_string(),
+            stderr: String::new(),
+        })
+        .is_err());
 
         let err = parse_benchmark_sign_output(&BenchCliOutput {
             stdout: "not-json".to_string(),
             stderr: "bench rpc socket refused".to_string(),
         })
-        .expect_err("invalid stdout json should fail");
+        .expect_err("invalid stdout json/hex should fail");
         assert!(
             err.contains("bench rpc socket refused"),
             "stderr diagnostic missing from parse error: {err}"
@@ -1633,6 +1703,19 @@ mod tests {
             &expected,
             &valid_signed,
             &other_identity.public_key_bytes
+        )
+        .is_err());
+
+        // 10. Missing benchmark signature must be rejected before mempool submission
+        let mut missing_bench_sig = valid_signed.clone();
+        if let Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) = missing_bench_sig.fluxnode.as_mut()
+        {
+            c.benchmark_sig.clear();
+        }
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &missing_bench_sig,
+            &identity.public_key_bytes
         )
         .is_err());
     }
