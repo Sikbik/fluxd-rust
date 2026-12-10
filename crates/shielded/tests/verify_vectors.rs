@@ -57,3 +57,36 @@ fn verify_vectors_pass_shielded_checks() {
         verify_transaction(&tx, row.branch_id, &params).expect("verify transaction");
     }
 }
+
+#[test]
+fn verify_vectors_use_embedded_keys_even_when_on_disk_params_are_tampered() {
+    let json = include_str!("vectors/verify_transaction.json");
+    let rows: Vec<VerifyVector> = serde_json::from_str(json).expect("parse verify_transaction");
+
+    let dir = std::env::temp_dir().join(format!(
+        "fluxd-shielded-tampered-vectors-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp params dir");
+    for name in [
+        "sapling-spend.params",
+        "sapling-output.params",
+        "sprout-groth16.params",
+    ] {
+        std::fs::write(dir.join(name), b"tampered-params-payload").expect("write tampered file");
+    }
+
+    let params = load_params(&dir, Network::Mainnet).expect("load embedded shielded params");
+    for row in rows {
+        let tx_bytes = hex_to_bytes(row.tx_hex.trim()).expect("decode tx hex");
+        let tx = Transaction::consensus_decode(&tx_bytes).expect("decode tx");
+        verify_transaction(&tx, row.branch_id, &params)
+            .expect("consensus verification must use embedded verifying keys");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

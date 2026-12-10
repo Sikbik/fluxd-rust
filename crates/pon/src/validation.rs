@@ -202,8 +202,8 @@ fn validate_emergency_signatures(
         ));
     }
 
-    let signatures = decode_multisig(&header.block_sig)?;
     let max_sigs = params.emergency.public_keys.len();
+    let signatures = decode_multisig(&header.block_sig, max_sigs)?;
     if signatures.len() > max_sigs {
         return Err(PonError::SignatureFailure(
             "emergency block has too many signatures",
@@ -275,24 +275,54 @@ fn parse_emergency_pubkeys(params: &ConsensusParams) -> Result<Vec<PublicKey>, P
     Ok(keys)
 }
 
-fn decode_multisig(bytes: &[u8]) -> Result<Vec<Vec<u8>>, PonError> {
-    let mut decoder = Decoder::new(bytes);
-    let count = decoder
-        .read_varint()
-        .map_err(|_| PonError::SignatureFailure("invalid emergency signature count"))?;
-    let count = usize::try_from(count)
-        .map_err(|_| PonError::SignatureFailure("emergency signature count too large"))?;
-    let mut sigs = Vec::with_capacity(decoder.bounded_capacity(count, 1));
-    for _ in 0..count {
-        let sig = decoder
-            .read_var_bytes()
-            .map_err(|_| PonError::SignatureFailure("invalid emergency signature"))?;
-        sigs.push(sig);
+/// Mirrors C++ `DecodeMultiSig` (`src/emergencyblock.cpp:33-49`) and
+/// `Unserialize(CDataStream, std::vector<std::vector<unsigned char>>)` (`src/serialize.h:732-763`):
+/// - Ignores trailing bytes after the declared signature entries.
+/// - Preserves the declared signature count on truncated reads (leaving unread
+///   entries empty) while capping allocations to `max_sigs`.
+fn decode_multisig(bytes: &[u8], max_sigs: usize) -> Result<Vec<Vec<u8>>, PonError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
     }
-    if !decoder.is_empty() {
+    let mut decoder = Decoder::new(bytes);
+    let count = match decoder.read_varint() {
+        Ok(count) => count,
+        // C++ `ReadCompactSize` throws before `v.resize`, leaving `vSigs` empty.
+        Err(_) => return Ok(Vec::new()),
+    };
+    let Ok(count) = usize::try_from(count) else {
         return Err(PonError::SignatureFailure(
-            "trailing bytes in emergency signatures",
+            "emergency block has too many signatures",
         ));
+    };
+    if count > max_sigs {
+        // C++ resizes in chunks up to `5_000_000 / sizeof(vector<u8>)`, which always
+        // exceeds `max_sigs` for authorized emergency key sets before reading elements.
+        return Err(PonError::SignatureFailure(
+            "emergency block has too many signatures",
+        ));
+    }
+    let mut sigs = vec![Vec::new(); count];
+    for slot in &mut sigs {
+        let Ok(sig_len) = decoder.read_varint() else {
+            break;
+        };
+        let Ok(sig_len) = usize::try_from(sig_len) else {
+            break;
+        };
+        if sig_len > decoder.remaining() {
+            // C++ `Unserialize_impl` for `vector<unsigned char>` resizes before
+            // `is.read` throws EOF; preserve oversized-signature rejection (>73B)
+            // without allocating arbitrarily large buffers.
+            if sig_len > MAX_BLOCK_SIG_SIZE {
+                *slot = vec![0u8; MAX_BLOCK_SIG_SIZE + 1];
+            }
+            break;
+        }
+        match decoder.read_bytes(sig_len) {
+            Ok(sig) => *slot = sig.to_vec(),
+            Err(_) => break,
+        }
     }
     Ok(sigs)
 }
@@ -644,5 +674,92 @@ mod tests {
         assert!(is_testnet_bypass(&header, &params));
         validate_pon_header(&header, 10, &params).expect("bypass header ok");
         validate_pon_signature(&header, &params, &[]).expect("bypass sig ok");
+    }
+
+    #[test]
+    fn emergency_multisig_decode_matches_cpp_trailing_bytes_and_truncation() {
+        const THREE_KEYS: [&str; 3] = [
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        ];
+        let mut params = consensus_params(Network::Regtest);
+        params.network = Network::Mainnet;
+        params.emergency = EmergencyParams {
+            public_keys: &THREE_KEYS,
+            collateral_hash: [0x11; 32],
+            min_signatures: 2,
+        };
+        params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 100;
+
+        let mut header = make_emergency_header(&params);
+        let msg = Message::from_digest_slice(&header.hash()).expect("msg");
+        let secp = Secp256k1::signing_only();
+        let sig1 = secp
+            .sign_ecdsa(&msg, &make_test_secret_key(1))
+            .serialize_der()
+            .to_vec();
+        let sig2 = secp
+            .sign_ecdsa(&msg, &make_test_secret_key(2))
+            .serialize_der()
+            .to_vec();
+
+        // 1. Trailing bytes after declared signatures MUST be ignored (C++ DecodeMultiSig parity).
+        let mut with_trailing = encode_multisig(&[sig1.clone(), sig2.clone()]);
+        with_trailing.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]);
+        assert!(with_trailing.len() <= MAX_EMERGENCY_BLOCK_SIG_SIZE);
+        header.block_sig = with_trailing;
+        validate_pon_header(&header, 100, &params)
+            .expect("trailing bytes in emergency multisig must be ignored");
+
+        // 2. Declared count = 3 with 2 valid signatures followed by truncated 3rd entry:
+        //    C++ resizes vector to 3 before throwing EOF on entry 2, so min=2 passes.
+        let mut truncated_third = Encoder::new();
+        truncated_third.write_varint(3);
+        truncated_third.write_var_bytes(&sig1);
+        truncated_third.write_var_bytes(&sig2);
+        truncated_third.write_varint(70); // claims 70 bytes for 3rd sig
+        truncated_third.write_bytes(&[0x30, 0x44]); // truncated
+        let truncated_bytes = truncated_third.into_inner();
+        let decoded = decode_multisig(&truncated_bytes, THREE_KEYS.len()).expect("decode ok");
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0], sig1);
+        assert_eq!(decoded[1], sig2);
+        assert!(decoded[2].is_empty());
+        header.block_sig = truncated_bytes.clone();
+        validate_pon_header(&header, 100, &params)
+            .expect("2 valid sigs with truncated 3rd entry must satisfy 2-of-3");
+
+        // 3. Same truncated 3rd entry MUST fail when min_signatures == 3.
+        params.emergency.min_signatures = 3;
+        let err = validate_pon_header(&header, 100, &params)
+            .expect_err("truncated 3rd entry cannot satisfy 3-of-3");
+        assert!(err.is_signature_failure());
+
+        // 4. Truncated entry claiming > MAX_BLOCK_SIG_SIZE bytes before threshold is met MUST fail.
+        params.emergency.min_signatures = 2;
+        let mut truncated_oversized = Encoder::new();
+        truncated_oversized.write_varint(2);
+        truncated_oversized.write_varint((MAX_BLOCK_SIG_SIZE + 1) as u64);
+        truncated_oversized.write_bytes(&[0x30, 0x44]);
+        header.block_sig = truncated_oversized.into_inner();
+        let err = validate_pon_header(&header, 100, &params)
+            .expect_err("truncated oversized sig must fail");
+        match err {
+            PonError::SignatureFailure(message) => {
+                assert_eq!(message, "emergency block contains oversized signature");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // 5. Truncated payload right after count varint preserves declared count on regtest
+        //    and fails signature verification on mainnet.
+        header.block_sig = vec![0x02];
+        let err = validate_pon_header(&header, 100, &params)
+            .expect_err("empty entries must fail on mainnet");
+        assert!(err.is_signature_failure());
+        params.network = Network::Regtest;
+        validate_pon_header(&header, 100, &params)
+            .expect("regtest bypass uses declared count parity");
     }
 }

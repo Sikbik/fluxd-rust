@@ -1,7 +1,6 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use bellman::groth16::{prepare_verifying_key, PreparedVerifyingKey, VerifyingKey};
 use bls12_381::Bls12;
@@ -43,6 +42,7 @@ const EMBEDDED_SAPLING_SPEND_VK: &[u8] = include_bytes!("../params/sapling-spend
 const EMBEDDED_SAPLING_OUTPUT_VK: &[u8] = include_bytes!("../params/sapling-output.vk");
 const EMBEDDED_SPROUT_GROTH16_VK: &[u8] = include_bytes!("../params/sprout-groth16.vk");
 
+#[derive(Debug)]
 pub struct ParamPaths {
     pub spend: PathBuf,
     pub output: PathBuf,
@@ -94,48 +94,50 @@ pub fn load_embedded_params() -> Result<ShieldedParams, ShieldedError> {
     })
 }
 
-pub fn load_params(params_dir: &Path, network: Network) -> Result<ShieldedParams, ShieldedError> {
-    let paths = match resolve_param_paths(params_dir, network) {
-        Ok(paths) => paths,
-        Err(ShieldedError::MissingParams(_)) => return load_embedded_params(),
-        Err(err) => return Err(err),
-    };
-    let spend_vk = load_verifying_key(
+/// Loads consensus verifying keys strictly from the compiled-in embedded keys.
+///
+/// On-disk parameter files in `params_dir` are never used to override consensus
+/// verifying keys; use [`load_proving_params`] strictly for wallet proving.
+pub fn load_params(_params_dir: &Path, _network: Network) -> Result<ShieldedParams, ShieldedError> {
+    load_embedded_params()
+}
+
+/// Resolves and verifies on-disk proving parameter files strictly for wallet proving.
+///
+/// Every file's exact byte length and full SHA-256 digest are verified directly
+/// against canonical constants rather than trusting mutable metadata markers.
+pub fn load_proving_params(
+    params_dir: &Path,
+    network: Network,
+) -> Result<ParamPaths, ShieldedError> {
+    let paths = resolve_param_paths(params_dir, network)?;
+    verify_proving_file(
         &paths.spend,
         SAPLING_SPEND_BYTES,
         SAPLING_SPEND_SHA256,
-        SAPLING_SPEND_IC_LEN,
         "sapling spend",
     )?;
-    let output_vk = load_verifying_key(
+    verify_proving_file(
         &paths.output,
         SAPLING_OUTPUT_BYTES,
         SAPLING_OUTPUT_SHA256,
-        SAPLING_OUTPUT_IC_LEN,
         "sapling output",
     )?;
-    let sprout_vk = load_verifying_key(
+    verify_proving_file(
         &paths.sprout,
         SPROUT_GROTH16_BYTES,
         SPROUT_GROTH16_SHA256,
-        SPROUT_GROTH16_IC_LEN,
         "sprout groth16",
     )?;
-
-    Ok(ShieldedParams {
-        spend_vk,
-        output_vk,
-        sprout_vk,
-    })
+    Ok(paths)
 }
 
-fn load_verifying_key(
+fn verify_proving_file(
     path: &Path,
     expected_bytes: u64,
     expected_sha256: &str,
-    expected_ic_len: usize,
     label: &str,
-) -> Result<PreparedVerifyingKey<Bls12>, ShieldedError> {
+) -> Result<(), ShieldedError> {
     let actual_size = fs::metadata(path)?.len();
     if actual_size != expected_bytes {
         return Err(ShieldedError::InvalidParams(format!(
@@ -143,15 +145,7 @@ fn load_verifying_key(
             path.display()
         )));
     }
-    verify_sha256_cached(path, expected_sha256)?;
-
-    // Every Bellman Groth16 parameter file stores its ~1.5 KB VerifyingKey at byte 0.
-    // Reading only the verifying key avoids deserializing ~52 MB of uncompressed
-    // proving-key curve points (~600 MB+ transient heap spike) and avoids hashing
-    // 725 MB of sprout-groth16.params on every startup once verified.
-    let file = File::open(path)?;
-    let reader = BufReader::with_capacity(8 * 1024, file);
-    read_verifying_key_from_reader(reader, expected_ic_len, label)
+    verify_sha256(path, expected_sha256)
 }
 
 fn read_verifying_key_from_reader<R: Read>(
@@ -239,7 +233,7 @@ fn download_param(
     expected_sha256: &str,
 ) -> Result<(), ShieldedError> {
     let dest = params_dir.join(name);
-    if dest.exists() && verify_sha256_cached(&dest, expected_sha256).is_ok() {
+    if dest.exists() && verify_sha256(&dest, expected_sha256).is_ok() {
         return Ok(());
     }
 
@@ -247,68 +241,7 @@ fn download_param(
     download_parts(name, &tmp)?;
     verify_sha256(&tmp, expected_sha256)?;
     fs::rename(&tmp, &dest)?;
-    let _ = write_sha256_marker(&dest, expected_sha256);
     Ok(())
-}
-
-fn verify_sha256_cached(path: &Path, expected: &str) -> Result<(), ShieldedError> {
-    if is_sha256_marker_valid(path, expected).unwrap_or(false) {
-        return Ok(());
-    }
-    verify_sha256(path, expected)?;
-    let _ = write_sha256_marker(path, expected);
-    Ok(())
-}
-
-fn sha256_marker_path(path: &Path) -> Option<PathBuf> {
-    let file_name = path.file_name()?.to_string_lossy();
-    Some(path.with_file_name(format!("{file_name}.sha256")))
-}
-
-fn sha256_marker_fingerprint(path: &Path) -> io::Result<(u64, u64)> {
-    let meta = fs::metadata(path)?;
-    let size = meta.len();
-    let modified = meta
-        .modified()
-        .unwrap_or(UNIX_EPOCH)
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    Ok((size, modified))
-}
-
-fn is_sha256_marker_valid(path: &Path, expected: &str) -> io::Result<bool> {
-    let Some(marker_path) = sha256_marker_path(path) else {
-        return Ok(false);
-    };
-    let marker = match fs::read_to_string(&marker_path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    let mut lines = marker.lines();
-    let marker_expected = lines.next().unwrap_or_default();
-    if marker_expected != expected {
-        return Ok(false);
-    }
-    let marker_size = match lines.next().and_then(|value| value.parse::<u64>().ok()) {
-        Some(value) => value,
-        None => return Ok(false),
-    };
-    let marker_modified = match lines.next().and_then(|value| value.parse::<u64>().ok()) {
-        Some(value) => value,
-        None => return Ok(false),
-    };
-    let (size, modified) = sha256_marker_fingerprint(path)?;
-    Ok(size == marker_size && modified == marker_modified)
-}
-
-fn write_sha256_marker(path: &Path, expected: &str) -> io::Result<()> {
-    let Some(marker_path) = sha256_marker_path(path) else {
-        return Ok(());
-    };
-    let (size, modified) = sha256_marker_fingerprint(path)?;
-    fs::write(&marker_path, format!("{expected}\n{size}\n{modified}\n"))
 }
 
 fn download_parts(name: &str, dest: &Path) -> Result<(), ShieldedError> {
@@ -408,5 +341,44 @@ mod tests {
             "test output",
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn load_params_ignores_modified_on_disk_files_and_uses_embedded_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-shielded-embedded-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp params dir");
+
+        // Write deliberately corrupted parameter files + spoofed .sha256 markers.
+        for (name, sha) in [
+            (SAPLING_SPEND_NAME, SAPLING_SPEND_SHA256),
+            (SAPLING_OUTPUT_NAME, SAPLING_OUTPUT_SHA256),
+            (SPROUT_GROTH16_NAME, SPROUT_GROTH16_SHA256),
+        ] {
+            let file_path = dir.join(name);
+            fs::write(&file_path, b"corrupted-verifying-key-data").expect("write bogus param");
+            fs::write(
+                dir.join(format!("{name}.sha256")),
+                format!("{sha}\n28\n0\n"),
+            )
+            .expect("write spoofed marker");
+        }
+
+        // Consensus verification loading MUST ignore on-disk files and succeed with embedded keys.
+        let _params = load_params(&dir, Network::Mainnet)
+            .expect("load_params must always load embedded verifying keys");
+
+        // Wallet proving param loading MUST still reject modified on-disk files.
+        let proving_err = load_proving_params(&dir, Network::Mainnet)
+            .expect_err("load_proving_params must reject modified on-disk files");
+        assert!(matches!(proving_err, ShieldedError::InvalidParams(_)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
