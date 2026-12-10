@@ -1085,6 +1085,12 @@ pub fn validate_webhook_url_syntax(raw_url: &str) -> Result<ValidatedWebhookUrl,
     {
         return Err("watchtower webhook URL contains whitespace or control characters".to_string());
     }
+    if trimmed.contains('#') {
+        return Err(
+            "watchtower webhook URL must not contain '#' fragments (prevents URL parser host differentials)"
+                .to_string(),
+        );
+    }
 
     let (scheme_raw, rest) = trimmed
         .split_once("://")
@@ -3004,6 +3010,16 @@ mod tests {
             validate_webhook_url_with_proxy_flag("http://[::ffff:127.0.0.1]:8080/hook", true)
                 .is_err(),
             "IPv4-mapped IPv6 address must be rejected under strict IpAddr::is_loopback() check"
+        );
+        assert!(
+            validate_webhook_url_with_proxy_flag("http://127.0.0.1#.example.net/hook", true)
+                .is_err(),
+            "URL fragment '#' must be rejected to prevent validator/client host parser differentials"
+        );
+        assert!(
+            validate_webhook_url_with_proxy_flag("https://127.0.0.1#.example.net/hook", false)
+                .is_err(),
+            "URL fragment '#' must be rejected even outside Tor mode"
         );
 
         // Literal IPv4 and IPv6 loopback addresses remain allowed under proxy mode.

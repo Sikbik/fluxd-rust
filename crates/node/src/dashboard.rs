@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,8 +14,9 @@ use tokio::sync::{watch, Semaphore};
 use fluxd_chainstate::validation::ValidationMetrics;
 
 use crate::electrum::{
-    handle_esplora_route, read_http_request_bounded, ElectrumContext, HttpReadOutcome,
-    MAX_ESPLORA_TX_BODY_BYTES,
+    canonical_ip, esplora_route_cost, handle_esplora_route, read_http_request_bounded,
+    ElectrumContext, HttpReadOutcome, PerIpConnPermit, PerIpConnTracker, PerIpCostTracker,
+    ESPLORA_IP_COST_BUCKET_MAX, ESPLORA_IP_COST_REFILL_PER_SEC, MAX_ESPLORA_TX_BODY_BYTES,
 };
 use crate::explorer_ui;
 use crate::p2p::{sanitize_terminal_text, NetTotals, PeerKind, PeerRegistry};
@@ -26,7 +27,9 @@ use crate::{mempool::Mempool, stats::MempoolMetrics};
 
 const MAX_REQUEST_BYTES: usize = 8192;
 const MAX_DASHBOARD_CONNECTIONS: usize = 64;
+const MAX_DASHBOARD_CONNS_PER_IP: usize = 16;
 const DASHBOARD_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const DASHBOARD_SERVICE_HEADER: (&str, &str) = ("X-Fluxd-Service", "fluxd-dashboard");
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
@@ -105,9 +108,14 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
         .local_addr()
         .map_err(|err| format!("dashboard local_addr failed: {err}"))?;
     let conn_limit = Arc::new(Semaphore::new(MAX_DASHBOARD_CONNECTIONS));
+    let ip_conn_tracker = Arc::new(PerIpConnTracker::new(MAX_DASHBOARD_CONNS_PER_IP));
+    let ip_cost_tracker = Arc::new(PerIpCostTracker::new(
+        ESPLORA_IP_COST_BUCKET_MAX,
+        ESPLORA_IP_COST_REFILL_PER_SEC,
+    ));
 
     loop {
-        let stream = tokio::select! {
+        let (stream, remote_addr) = tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
@@ -116,7 +124,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _)) => stream,
+                    Ok(pair) => pair,
                     Err(err) => {
                         log_warn!("dashboard accept failed: {err}");
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -126,6 +134,13 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
             }
         };
         let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let client_ip = canonical_ip(remote_addr.ip());
+        let Some(ip_permit) = PerIpConnPermit::try_acquire(Arc::clone(&ip_conn_tracker), client_ip)
+        else {
+            drop(permit);
             drop(stream);
             continue;
         };
@@ -140,10 +155,13 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
         let esplora_ctx = Arc::clone(&esplora_ctx);
+        let ip_cost_tracker = Arc::clone(&ip_cost_tracker);
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_permit = ip_permit;
             if let Err(err) = handle_connection(
                 stream,
+                client_ip,
                 bound_addr,
                 chainstate,
                 store,
@@ -160,6 +178,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
                 start_time,
                 esplora_ctx,
                 esplora_enabled,
+                ip_cost_tracker,
             )
             .await
             {
@@ -214,9 +233,27 @@ fn is_allowed_dashboard_host(host_header: &str, bound_addr: SocketAddr) -> bool 
     false
 }
 
+fn dashboard_route_cost(method: &str, path: &str, esplora_enabled: bool) -> f64 {
+    if esplora_enabled {
+        if path == "/esplora" {
+            return esplora_route_cost(method, "/");
+        }
+        if let Some(sub) = path.strip_prefix("/esplora") {
+            return esplora_route_cost(method, sub);
+        }
+    }
+    match path {
+        "/api/search" => 5.0,
+        "/api/blocks/recent" | "/api/pon/status" | "/api/mempool/histogram" => 2.0,
+        "/healthz" | "/" | "/index.html" => 0.5,
+        _ => 1.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     mut stream: tokio::net::TcpStream,
+    client_ip: IpAddr,
     bound_addr: SocketAddr,
     chainstate: Arc<ChainState<S>>,
     store: Arc<Store>,
@@ -233,6 +270,7 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
     esplora_enabled: bool,
+    ip_cost_tracker: Arc<PerIpCostTracker>,
 ) -> Result<(), String> {
     let max_body_bytes = if esplora_enabled {
         MAX_ESPLORA_TX_BODY_BYTES
@@ -266,6 +304,18 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     let method = parsed.method.as_str();
     let path = parsed.path.as_str();
     let query = parsed.query.clone();
+
+    let route_cost = dashboard_route_cost(method, path, esplora_enabled);
+    if !ip_cost_tracker.try_consume_at(client_ip, route_cost, Instant::now()) {
+        let response = build_response(
+            "429 Too Many Requests",
+            "text/plain; charset=utf-8",
+            "rate limit exceeded",
+        );
+        let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
+        let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.shutdown()).await;
+        return Ok(());
+    }
 
     if esplora_enabled {
         let esplora_sub_path = if path == "/esplora" {
@@ -655,6 +705,7 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
         ),
     };
 
+    let is_healthz = matches!((method, path), ("GET", "/healthz"));
     let response = if is_html {
         build_response_with_headers(
             status,
@@ -665,6 +716,8 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 ("Referrer-Policy", "no-referrer"),
             ],
         )
+    } else if is_healthz {
+        build_response_with_headers(status, content_type, &body, &[DASHBOARD_SERVICE_HEADER])
     } else {
         build_response(status, content_type, &body)
     };
@@ -1272,12 +1325,15 @@ mod tests {
         let peer_registry = Arc::new(PeerRegistry::default());
         let start_time = Instant::now();
 
-        // Spawn a short-lived server loop handling 3 requests with Esplora explicitly opted in.
+        // Spawn a short-lived server loop handling 5 requests with Esplora explicitly opted in
+        // and a tight per-IP cost budget so we can verify both Esplora routes and 429 throttling.
+        let ip_cost_tracker = Arc::new(PerIpCostTracker::new(22.0, 0.0));
         let srv = tokio::spawn(async move {
-            for _ in 0..3 {
-                let (stream, _) = listener.accept().await.unwrap();
+            for _ in 0..5 {
+                let (stream, remote_addr) = listener.accept().await.unwrap();
                 handle_connection(
                     stream,
+                    canonical_ip(remote_addr.ip()),
                     addr,
                     Arc::clone(&chainstate),
                     Arc::clone(&store_enum),
@@ -1294,13 +1350,14 @@ mod tests {
                     start_time,
                     Arc::clone(&esplora_ctx),
                     true,
+                    Arc::clone(&ip_cost_tracker),
                 )
                 .await
                 .unwrap();
             }
         });
 
-        // 1. GET /esplora/blocks/tip/height
+        // 1. GET /esplora/blocks/tip/height (cost 1.0 -> remaining 21.0)
         let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
         s1.write_all(
             format!("GET /esplora/blocks/tip/height HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
@@ -1312,7 +1369,7 @@ mod tests {
         assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(r1.ends_with("\r\n\r\n0"));
 
-        // 2. POST /esplora/tx with invalid hex -> 400 Bad Request
+        // 2. POST /esplora/tx with invalid hex -> 400 Bad Request (cost 10.0 -> remaining 11.0)
         let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
         s2.write_all(
             format!("POST /esplora/tx HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\n\r\nzzzz")
@@ -1324,7 +1381,7 @@ mod tests {
         s2.read_to_string(&mut r2).await.unwrap();
         assert!(r2.starts_with("HTTP/1.1 400 Bad Request\r\n"));
 
-        // 3. POST /esplora/tx exceeding body limit -> 413 Payload Too Large
+        // 3. POST /esplora/tx exceeding body limit -> 413 Payload Too Large (rejected at reader)
         let mut s3 = tokio::net::TcpStream::connect(addr).await.unwrap();
         let big = MAX_ESPLORA_TX_BODY_BYTES + 10;
         s3.write_all(
@@ -1336,6 +1393,30 @@ mod tests {
         let mut r3 = String::new();
         s3.read_to_string(&mut r3).await.unwrap();
         assert!(r3.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+
+        // 4. GET /healthz emits X-Fluxd-Service: fluxd-dashboard (cost 0.5 -> remaining 10.5)
+        let mut s4 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s4.write_all(format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut r4 = String::new();
+        s4.read_to_string(&mut r4).await.unwrap();
+        assert!(r4.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r4.contains("X-Fluxd-Service: fluxd-dashboard"));
+
+        // 5. GET /esplora/address/t1abc/txs (cost 15.0 > remaining 10.5) -> 429 Too Many Requests
+        let mut s5 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s5.write_all(
+            format!("GET /esplora/address/t1abc/txs HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r5 = String::new();
+        s5.read_to_string(&mut r5).await.unwrap();
+        assert!(
+            r5.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "expected 429 rate limit, got: {r5}"
+        );
 
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

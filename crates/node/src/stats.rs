@@ -133,8 +133,9 @@ pub struct StatsSnapshot {
     #[serde(default)]
     pub proxy: Option<String>,
     /// Active Tor v3 hidden service endpoint (`<56-char>.onion:<port>`) when `--tor-listen` is
-    /// enabled; `serde(default)` keeps `--tui-attach` compatible with older daemons.
-    #[serde(default)]
+    /// enabled; kept in-process only so unauthenticated `/stats` HTTP responses cannot leak or
+    /// spoof hidden service addresses.
+    #[serde(skip_deserializing)]
     pub local_onion: Option<String>,
     /// Background AssumeUTXO validation progress in `[0.0, 1.0]` when an AssumeUTXO snapshot is
     /// active; `serde(default)` keeps `--tui-attach` compatible with older daemons.

@@ -635,14 +635,14 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                 send_message_limited(&mut peer, &mut limiter, "ping", &nonce.to_le_bytes()).await?;
                 ping_sent = true;
             }
-            msg = peer.read_message() => {
-                let (command, payload) = msg?;
+            msg = peer.read_message_counted() => {
+                let (command, payload, wire_len) = msg?;
                 ping_sent = false;
                 ping_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(INBOUND_PING_INTERVAL_SECS);
                 read_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
-                limiter.note_recv(payload.len().saturating_add(24))?;
+                limiter.note_recv(wire_len.max(payload.len().saturating_add(24)))?;
 
                 handle_inbound_message(
                     &mut peer,

@@ -111,6 +111,7 @@ const RPC_MISC_ERROR: i64 = -1;
 const RPC_TYPE_ERROR: i64 = -3;
 const RPC_WALLET_ERROR: i64 = -4;
 const RPC_INVALID_ADDRESS_OR_KEY: i64 = -5;
+const RPC_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
 const RPC_WALLET_KEYPOOL_RAN_OUT: i64 = -12;
 const RPC_WALLET_UNLOCK_NEEDED: i64 = -13;
 const RPC_WALLET_PASSPHRASE_INCORRECT: i64 = -14;
@@ -13223,10 +13224,10 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
     chain_params: &ChainParams,
 ) -> Result<Value, RpcError> {
-    if params.is_empty() || params.len() > 4 {
+    if params.is_empty() || params.len() > 5 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "createpqclawbackvault expects 1 to 4 parameters: delay_blocks [emergency_pubkey_hex] [emergency_commit_hex] [label]",
+            "createpqclawbackvault expects 1 to 5 parameters: delay_blocks [emergency_pubkey_hex] [emergency_commit_hex] [label] [allow_unsynced]",
         ));
     }
     let delay_blocks = params[0]
@@ -13247,6 +13248,12 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     let ext_emerg_pubkey = parse_optional_pubkey_33(params.get(1), "emergency_pubkey_hex")?;
     let ext_emerg_commit = parse_optional_hash_32(params.get(2), "emergency_commit_hex")?;
     let label = parse_optional_vault_label(params.get(3))?;
+    let allow_unsynced = match params.get(4) {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "allow_unsynced must be a boolean")
+        })?,
+    };
     if ext_emerg_pubkey.is_none() && ext_emerg_commit.is_some() {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -13254,11 +13261,31 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let creation_height = chainstate
+    const MAX_CLAWBACK_SYNC_GAP_BLOCKS: i32 = 6;
+    let best_block_height = chainstate
         .best_block()
         .map_err(map_internal)?
-        .map(|tip| tip.height.max(0) as u32)
+        .map(|tip| tip.height)
         .unwrap_or(0);
+    let best_header_height = chainstate
+        .best_header()
+        .map_err(map_internal)?
+        .map(|tip| tip.height)
+        .unwrap_or(best_block_height);
+    let header_gap = best_header_height.saturating_sub(best_block_height);
+    if !allow_unsynced {
+        let non_regtest_unbootstrapped = chain_params.network != Network::Regtest
+            && (best_block_height <= 0 || best_header_height <= 0);
+        if non_regtest_unbootstrapped || header_gap > MAX_CLAWBACK_SYNC_GAP_BLOCKS {
+            return Err(RpcError::new(
+                RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+                format!(
+                    "Cannot safely compute clawback unlock height while node is not synced (best_block={best_block_height}, best_header={best_header_height}, gap={header_gap}). Wait until synced to tip or pass allow_unsynced=true only if you understand the unlock height may already be in the past."
+                ),
+            ));
+        }
+    }
+    let creation_height = best_block_height.max(0) as u32;
 
     let (hot_sk, hot_pk) = crate::pq_timelock::generate_fresh_keypair()
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
@@ -13373,6 +13400,7 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         "scriptSize": spec.redeem_script.len(),
         "sigops": crate::pq_timelock::PQ_TIMELOCK_SIGOPS,
         "creationHeight": spec.creation_height,
+        "bestHeaderHeight": best_header_height.max(0) as u32,
         "delayBlocks": spec.delay_blocks,
         "unlockLocktime": spec.unlock_locktime,
         "locktime": spec.unlock_locktime,
@@ -14272,9 +14300,18 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     }
 
     let est_tx_bytes: i64 = 120 + (spendable.len() as i64) * 265;
+    const MAX_TIMELOCK_SWEEP_FEE_ZAT: i64 = 100_000_000;
     let min_relay_fee_kb = mempool_policy.min_relay_fee_per_kb.max(1_000);
     let size_scaled_fee = ((est_tx_bytes.saturating_mul(min_relay_fee_kb)) + 999) / 1000;
     let effective_fee = requested_fee_zat.max(size_scaled_fee);
+    if effective_fee > MAX_TIMELOCK_SWEEP_FEE_ZAT {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "requested fee {effective_fee} zat exceeds maximum safety cap ({MAX_TIMELOCK_SWEEP_FEE_ZAT} zat = 1.0 FLUX)"
+            ),
+        ));
+    }
 
     let total_in: i64 = spendable
         .iter()
@@ -43301,6 +43338,160 @@ mod hardening_tests {
         let last = bad_frames[0].pop().unwrap();
         bad_frames[0].push(if last == 'A' { 'B' } else { 'A' });
         assert!(rpc_importsignedqr(vec![json!(bad_frames)], &params).is_err());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn pq_clawback_vault_guards_unsynced_tip_and_caps_sweep_fee() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "fluxd-rpc-clawback-sync-guard-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&data_dir).unwrap();
+        let blocks = fluxd_chainstate::flatfiles::FlatFileStore::new(
+            data_dir.join("blocks"),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let undo = fluxd_chainstate::flatfiles::FlatFileStore::new(
+            data_dir.join("undo"),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let store = Arc::new(fluxd_storage::memory::MemoryStore::new());
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, Network::Mainnet).unwrap());
+        let mainnet_params = fluxd_consensus::params::chain_params(Network::Mainnet);
+
+        // Unbootstrapped Mainnet node (best_block=0, best_header=0) must refuse clawback creation
+        // unless allow_unsynced=true is explicitly passed.
+        let err =
+            rpc_createpqclawbackvault(&chainstate, &wallet, vec![json!(144)], &mainnet_params)
+                .expect_err("unsynced mainnet node must refuse clawback creation");
+        assert_eq!(err.code, RPC_CLIENT_IN_INITIAL_DOWNLOAD);
+
+        // Explicit allow_unsynced=true override succeeds and reports bestHeaderHeight.
+        let ok = rpc_createpqclawbackvault(
+            &chainstate,
+            &wallet,
+            vec![
+                json!(144),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                json!(true),
+            ],
+            &mainnet_params,
+        )
+        .expect("explicit allow_unsynced override should succeed");
+        assert_eq!(ok["bestHeaderHeight"], json!(0));
+        assert_eq!(ok["unlockLocktime"], json!(144));
+
+        // Excessively large sweep fee (> 1 FLUX) must be rejected before spending.
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(1_000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(8);
+        let dest = rpc_getnewaddress(&wallet, Vec::new())
+            .expect("dest addr")
+            .as_str()
+            .unwrap()
+            .to_string();
+        let vault_addr = ok["address"].as_str().unwrap().to_string();
+        let emerg_wif = ok["emergencyRecoveryKit"]["emergency_privkey_wif"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let emerg_pre = ok["emergencyRecoveryKit"]["emergency_preimage_hex"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Fund a fake confirmed UTXO in the mempool so spend reaches the fee cap check.
+        let vault_spk = bytes_from_hex(ok["scriptPubKey"].as_str().unwrap()).unwrap();
+        let fund_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x55; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x01, 0x01],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 500_000_000,
+                script_pubkey: vault_spk,
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let fund_txid = fund_tx.txid().unwrap();
+        let fund_bytes = fund_tx.consensus_encode().unwrap();
+        let fund_size = fund_bytes.len();
+        mempool
+            .lock()
+            .unwrap()
+            .insert(crate::mempool::MempoolEntry {
+                txid: fund_txid,
+                tx: fund_tx,
+                raw: fund_bytes,
+                time: 1_700_000_000,
+                height: 1,
+                fee: 1_000,
+                value_in: 500_001_000,
+                modified_size: fund_size,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints: vec![OutPoint {
+                    hash: [0x55; 32],
+                    index: 0,
+                }],
+                parents: Vec::new(),
+                sigops: 0,
+            })
+            .unwrap();
+
+        let fee_err = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![
+                json!(vault_addr),
+                json!("emergency"),
+                json!(dest),
+                json!(200_000_000i64),
+                json!(emerg_wif),
+                json!(emerg_pre),
+            ],
+            &mainnet_params,
+            &tx_announce,
+        )
+        .expect_err("fee above 1 FLUX cap must be rejected");
+        assert_eq!(fee_err.code, RPC_INVALID_PARAMETER);
+        assert!(fee_err.message.contains("exceeds maximum safety cap"));
 
         let _ = fs::remove_dir_all(&data_dir);
     }

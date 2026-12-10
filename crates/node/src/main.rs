@@ -2097,7 +2097,11 @@ fn probe_fluxd_dashboard_healthz(addr: SocketAddr, timeout: Duration) -> bool {
         return false;
     };
     let text = String::from_utf8_lossy(&buf[..n]);
-    text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
+    let status_ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
+    status_ok
+        && text
+            .to_ascii_lowercase()
+            .contains("\r\nx-fluxd-service: fluxd-dashboard")
 }
 
 fn normalize_local_dashboard_probe_addr(addr: SocketAddr) -> Option<SocketAddr> {
@@ -2374,6 +2378,15 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 return Err(format!(
                     "failed to remove blocks dir {}: {err}",
                     blocks_path.display()
+                ));
+            }
+        }
+        let assumeutxo_verify_path = data_dir.join(assumeutxo_bg::ASSUMEUTXO_VERIFY_DIR);
+        if let Err(err) = fs::remove_dir_all(&assumeutxo_verify_path) {
+            if err.kind() != ErrorKind::NotFound {
+                return Err(format!(
+                    "failed to remove AssumeUTXO verify dir {}: {err}",
+                    assumeutxo_verify_path.display()
                 ));
             }
         }
@@ -3625,8 +3638,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let _ = LOCAL_ONION.set(local_onion.clone());
         tor_hidden_service_handle = Some(hs_handle);
         log_info!(
-            "Tor v3 hidden service active: {} (forwarding port {} -> 127.0.0.1:{})",
-            local_onion.display_addr(),
+            "Tor v3 hidden service active: {} (forwarding port {} -> 127.0.0.1:{}; run `fluxd-cli getnetworkinfo` or reveal in TUI for full address)",
+            local_onion.redacted_display_addr(),
             local_onion.port,
             bound_port
         );
@@ -3770,6 +3783,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             shutdown_rx: shutdown_rx.clone(),
             activate_notify: Arc::clone(&assumeutxo_activate_notify),
             mismatch_detected: Arc::clone(&assumeutxo_mismatch),
+            max_stall_duration: None,
         }),
     ));
 

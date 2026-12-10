@@ -8944,10 +8944,14 @@ pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> 
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.trim().to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "[::1]"
-    )
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub(crate) fn is_loopback_endpoint(endpoint: &str) -> bool {

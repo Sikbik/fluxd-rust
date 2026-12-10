@@ -1057,20 +1057,35 @@ impl Peer {
     /// Dropping the returned future mid-frame (e.g. inside `tokio::select!` or `timeout`)
     /// preserves any partial bytes already read from the TCP stream without desyncing v2 ciphers.
     pub async fn read_message(&mut self) -> Result<(String, Vec<u8>), String> {
-        self.read_message_with_cap(MAX_PAYLOAD_SIZE).await
+        let (command, payload, _) = self.read_message_counted().await?;
+        Ok((command, payload))
+    }
+
+    /// Reads the next P2P frame and returns `(command, payload, wire_bytes)`, where `wire_bytes`
+    /// includes transport framing and any preceding BIP 324 decoy packets consumed on the wire.
+    pub async fn read_message_counted(&mut self) -> Result<(String, Vec<u8>, usize), String> {
+        self.read_message_with_cap_counted(MAX_PAYLOAD_SIZE).await
     }
 
     async fn read_message_with_cap(
         &mut self,
         max_payload: usize,
     ) -> Result<(String, Vec<u8>), String> {
+        let (command, payload, _) = self.read_message_with_cap_counted(max_payload).await?;
+        Ok((command, payload))
+    }
+
+    async fn read_message_with_cap_counted(
+        &mut self,
+        max_payload: usize,
+    ) -> Result<(String, Vec<u8>, usize), String> {
         let (command, payload, wire_len) = self
             .transport
             .read_message_counted(self.magic, max_payload)
             .await?;
         self.net_totals.add_recv(wire_len);
         self.registry.note_recv(self.registry_id, wire_len);
-        Ok((command, payload))
+        Ok((command, payload, wire_len))
     }
 
     pub async fn handshake(&mut self, start_height: i32) -> Result<(), String> {

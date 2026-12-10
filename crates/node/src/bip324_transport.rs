@@ -32,6 +32,8 @@ pub use crate::bip324::{
 
 /// Maximum consecutive decoy packets tolerated before disconnecting a peer (anti-DoS cap).
 pub const MAX_CONSECUTIVE_DECOYS: usize = 32;
+/// Maximum permitted decrypted payload length for a BIP 324 decoy packet (4 KiB).
+pub const MAX_V2_DECOY_PAYLOAD_LEN: usize = 4096;
 /// Maximum payload bytes accepted in a BIP 324 transport version handshake packet.
 pub const MAX_HANDSHAKE_VERSION_PACKET_LEN: usize = 4096;
 /// Default upper bound for randomly sampled initiator/responder handshake garbage bytes.
@@ -1008,6 +1010,12 @@ async fn read_v2_message(
                 total_wire_bytes = total_wire_bytes.saturating_add(frame_len);
 
                 if decrypted.is_decoy {
+                    if decrypted.payload.len() > MAX_V2_DECOY_PAYLOAD_LEN {
+                        return Err(format!(
+                            "BIP 324 decoy packet exceeds maximum length ({} > {MAX_V2_DECOY_PAYLOAD_LEN})",
+                            decrypted.payload.len()
+                        ));
+                    }
                     *consecutive_decoys = consecutive_decoys.saturating_add(1);
                     if *consecutive_decoys > MAX_CONSECUTIVE_DECOYS {
                         return Err(format!(
@@ -1362,16 +1370,48 @@ mod tests {
         assert_eq!(cmd, "ping");
         assert_eq!(payload, vec![9, 8, 7, 6, 5, 4, 3, 2]);
 
-        // 2. Sending MAX_CONSECUTIVE_DECOYS decoys followed by a real message succeeds.
+        // 2. Sending MAX_CONSECUTIVE_DECOYS decoys followed by a real message succeeds and
+        //    counts all decoy wire bytes in `read_message_counted`.
         for _ in 0..MAX_CONSECUTIVE_DECOYS {
             init.write_decoy(b"ok-decoy").await.unwrap();
         }
         init.write_message(MAINNET_MAGIC, "pong", &[1, 2, 3, 4])
             .await
             .unwrap();
-        let (cmd, payload) = resp.read_message(MAINNET_MAGIC, 64 * 1024).await.unwrap();
+        let (cmd, payload, wire_bytes) = resp
+            .read_message_counted(MAINNET_MAGIC, 64 * 1024)
+            .await
+            .unwrap();
         assert_eq!(cmd, "pong");
         assert_eq!(payload, vec![1, 2, 3, 4]);
+        assert!(
+            wire_bytes > MAX_CONSECUTIVE_DECOYS * 20,
+            "wire_bytes ({wire_bytes}) must include decoy packets"
+        );
+
+        // 2b. Oversized decoy packet (> MAX_V2_DECOY_PAYLOAD_LEN) is rejected immediately.
+        let ov_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let ov_addr = ov_listener.local_addr().expect("addr");
+        let ov_srv = tokio::spawn(async move {
+            let (sock, _) = ov_listener.accept().await.expect("accept");
+            P2pTransport::accept(sock, MAINNET_MAGIC, true, false, Duration::from_secs(5))
+                .await
+                .expect("accept")
+        });
+        let ov_sock = TcpStream::connect(ov_addr).await.expect("connect");
+        let mut init_ov = P2pTransport::connect_v2(ov_sock, MAINNET_MAGIC, Duration::from_secs(5))
+            .await
+            .expect("connect_v2");
+        let mut resp_ov = ov_srv.await.expect("join");
+        init_ov
+            .write_decoy(&vec![0xaa; MAX_V2_DECOY_PAYLOAD_LEN + 1])
+            .await
+            .unwrap();
+        let ov_err = resp_ov
+            .read_message(MAINNET_MAGIC, 64 * 1024)
+            .await
+            .expect_err("oversized decoy must be rejected");
+        assert!(ov_err.contains("exceeds maximum length"), "got: {ov_err}");
 
         // 3. Sending MAX_CONSECUTIVE_DECOYS + 1 decoys triggers anti-DoS rejection.
         for _ in 0..=MAX_CONSECUTIVE_DECOYS {

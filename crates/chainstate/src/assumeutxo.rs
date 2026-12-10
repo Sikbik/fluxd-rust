@@ -661,10 +661,12 @@ pub fn save_assumeutxo_state<S: KeyValueStore>(
 }
 
 /// Returns trustless validation flags derived from `base` with `assume_valid_checkpoints = false`
-/// so background genesis-to-snapshot validation checks every script and shielded proof.
+/// and `check_script = true` so background genesis-to-snapshot validation always checks every
+/// script and shielded proof regardless of `--skip-script`.
 pub fn trustless_validation_flags(base: &ValidationFlags) -> ValidationFlags {
     let mut flags = base.clone();
     flags.assume_valid_checkpoints = false;
+    flags.check_script = true;
     flags
 }
 
@@ -917,6 +919,16 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
         self.persist_state()?;
         self.blocks_since_persist = 0;
         Ok(())
+    }
+
+    /// Transitions the validator into a durable `Mismatch` state when background validation stalls
+    /// beyond its no-progress deadline (for example when a forged snapshot references unfetchable
+    /// or missing historical blocks).
+    pub fn record_stall_mismatch(
+        &mut self,
+        reason: String,
+    ) -> Result<BackgroundStepOutcome, AssumeUtxoError> {
+        self.record_mismatch(reason)
     }
 
     /// If the shadow store has already connected blocks through `snapshot_height` (for example

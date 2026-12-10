@@ -45,7 +45,8 @@ pub const ELECTRUM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_SCRIPTHASH_SUBSCRIPTIONS_PER_CONN: usize = 2048;
 pub const MAX_SCRIPTHASH_HISTORY_ITEMS: usize = 2_000;
 pub const MAX_SCRIPTHASH_UTXOS: usize = 2_000;
-const MAX_SCRIPTHASH_DELTA_SCAN: usize = MAX_SCRIPTHASH_HISTORY_ITEMS * 16;
+pub(crate) const MAX_SCRIPTHASH_DELTA_SCAN: usize = MAX_SCRIPTHASH_HISTORY_ITEMS * 16;
+const MAX_SUBSCRIPTION_RECOMPUTES_PER_TICK: usize = 128;
 pub const ELECTRUM_SUBSCRIPTION_DEBOUNCE: Duration = Duration::from_millis(200);
 pub const ELECTRUM_CONN_COST_BUCKET_MAX: f64 = 200.0;
 pub const ELECTRUM_CONN_COST_REFILL_PER_SEC: f64 = 40.0;
@@ -329,13 +330,13 @@ pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-struct PerIpConnTracker {
+pub(crate) struct PerIpConnTracker {
     max_per_ip: usize,
     counts: Mutex<HashMap<IpAddr, usize>>,
 }
 
 impl PerIpConnTracker {
-    fn new(max_per_ip: usize) -> Self {
+    pub(crate) fn new(max_per_ip: usize) -> Self {
         Self {
             max_per_ip: max_per_ip.max(1),
             counts: Mutex::new(HashMap::new()),
@@ -343,13 +344,13 @@ impl PerIpConnTracker {
     }
 }
 
-struct PerIpConnPermit {
+pub(crate) struct PerIpConnPermit {
     ip: IpAddr,
     tracker: Arc<PerIpConnTracker>,
 }
 
 impl PerIpConnPermit {
-    fn try_acquire(tracker: Arc<PerIpConnTracker>, ip: IpAddr) -> Option<Self> {
+    pub(crate) fn try_acquire(tracker: Arc<PerIpConnTracker>, ip: IpAddr) -> Option<Self> {
         let canonical = canonical_ip(ip);
         let mut guard = tracker.counts.lock().ok()?;
         let count = guard.entry(canonical).or_insert(0);
@@ -422,14 +423,14 @@ impl CostBucket {
     }
 }
 
-struct PerIpCostTracker {
+pub(crate) struct PerIpCostTracker {
     capacity: f64,
     refill_per_sec: f64,
     buckets: Mutex<HashMap<IpAddr, CostBucket>>,
 }
 
 impl PerIpCostTracker {
-    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+    pub(crate) fn new(capacity: f64, refill_per_sec: f64) -> Self {
         Self {
             capacity,
             refill_per_sec,
@@ -437,7 +438,7 @@ impl PerIpCostTracker {
         }
     }
 
-    fn try_consume_at(&self, ip: IpAddr, cost: f64, now: Instant) -> bool {
+    pub(crate) fn try_consume_at(&self, ip: IpAddr, cost: f64, now: Instant) -> bool {
         let canonical = canonical_ip(ip);
         let Ok(mut guard) = self.buckets.lock() else {
             return false;
@@ -531,11 +532,13 @@ fn electrum_method_cost(method: &str, params: &[Value]) -> f64 {
     }
 }
 
-fn esplora_route_cost(method: &str, path: &str) -> f64 {
+pub(crate) fn esplora_route_cost(method: &str, path: &str) -> f64 {
     if method.eq_ignore_ascii_case("POST") {
         return 10.0;
     }
-    if path.contains("/address/") || path.contains("/scripthash/") {
+    if (path.contains("/address/") || path.contains("/scripthash/")) && path.contains("/txs") {
+        15.0
+    } else if path.contains("/address/") || path.contains("/scripthash/") {
         5.0
     } else if path.contains("/tx/") || path.contains("/block/") || path.contains("/mempool") {
         3.0
@@ -2066,7 +2069,10 @@ async fn flush_subscription_updates<S: KeyValueStore + Send + Sync + 'static>(
                 full_rescan,
             );
             let mut changed = Vec::new();
-            for sh in candidates {
+            for sh in candidates
+                .into_iter()
+                .take(MAX_SUBSCRIPTION_RECOMPUTES_PER_TICK)
+            {
                 let Some((hex, prev_status, prev_unconfirmed)) = subs_snapshot.get(&sh) else {
                     continue;
                 };
@@ -3772,9 +3778,16 @@ pub(crate) async fn read_http_request_bounded(
 
     let header_end = loop {
         if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > max_header_bytes {
+                return Ok(HttpReadOutcome::Error(EsploraResponse {
+                    status: "431 Request Header Fields Too Large",
+                    content_type: "text/plain; charset=utf-8",
+                    body: "headers too large".to_string(),
+                }));
+            }
             break pos;
         }
-        if buffer.len() >= max_header_bytes {
+        if buffer.len() >= max_header_bytes + 4 {
             return Ok(HttpReadOutcome::Error(EsploraResponse {
                 status: "431 Request Header Fields Too Large",
                 content_type: "text/plain; charset=utf-8",
@@ -3793,7 +3806,10 @@ pub(crate) async fn read_http_request_bounded(
                 "incomplete HTTP request",
             )));
         }
-        let allowed = (max_header_bytes + 4).saturating_sub(buffer.len());
+        let max_initial_buf = max_header_bytes
+            .saturating_add(4)
+            .saturating_add(max_body_bytes.min(chunk.len()));
+        let allowed = max_initial_buf.saturating_sub(buffer.len());
         buffer.extend_from_slice(&chunk[..read.min(allowed)]);
     };
 

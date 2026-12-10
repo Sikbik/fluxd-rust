@@ -493,6 +493,28 @@ impl LocalOnionEndpoint {
     pub fn display_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+
+    /// Returns a redacted representation (e.g. `abcdef…uvwx.onion:16125`) safe for unauthenticated
+    /// log buffers and `/logs` endpoints so clearnet hosts cannot be correlated to `.onion` IDs.
+    pub fn redacted_display_addr(&self) -> String {
+        redact_onion_addr(&self.display_addr())
+    }
+}
+
+/// Redacts a Tor v3 `.onion[:port]` address so logs never leak the full hidden service hostname.
+pub fn redact_onion_addr(addr: &str) -> String {
+    let trimmed = addr.trim();
+    let Some(split) = trimmed.rfind(".onion") else {
+        return "hidden.onion".to_string();
+    };
+    let (host, suffix) = trimmed.split_at(split);
+    let chars: Vec<char> = host.chars().collect();
+    if chars.len() <= 12 {
+        return format!("{host}{suffix}");
+    }
+    let head: String = chars.iter().take(6).collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}{suffix}")
 }
 
 /// Configuration for automatic Tor v3 hidden service creation (`--tor-listen`).
@@ -935,16 +957,23 @@ impl TorControlClient {
 
         let reply = self.send_command_bytes(cmd.as_bytes()).await;
         cmd.zeroize();
-        let reply = reply?;
+        let mut reply = reply?;
         if reply.status != 250 {
+            let status = reply.status;
+            let detail = reply.lines.join("; ");
+            for line in &mut reply.lines {
+                line.zeroize();
+            }
             return Err(format!(
-                "Tor ControlPort ADD_ONION failed (status {}): {}",
-                reply.status,
-                reply.lines.join("; ")
+                "Tor ControlPort ADD_ONION failed (status {status}): {detail}"
             ));
         }
 
-        let (service_id, private_key) = parse_add_onion_reply(&reply.lines)?;
+        let parsed = parse_add_onion_reply(&reply.lines);
+        for line in &mut reply.lines {
+            line.zeroize();
+        }
+        let (service_id, private_key) = parsed?;
         let endpoint = LocalOnionEndpoint::from_service_id(service_id, virtual_port)?;
         Ok((endpoint, private_key))
     }
@@ -1009,9 +1038,11 @@ fn validate_ed25519_v3_key_blob(raw: &str) -> Result<(), String> {
     {
         return Err("invalid base64 characters in Tor v3 private key".to_string());
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(payload)
-        .map_err(|err| format!("invalid base64 in Tor v3 private key: {err}"))?;
+    let decoded = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|err| format!("invalid base64 in Tor v3 private key: {err}"))?,
+    );
     if decoded.is_empty() {
         return Err("empty decoded Tor v3 private key".to_string());
     }
@@ -1338,7 +1369,7 @@ async fn tor_hidden_service_keepalive_loop(
                     log_warn!(
                         "Tor ControlPort {} connection lost ({err}); re-establishing hidden service {}",
                         cfg.control_addr,
-                        endpoint.display_addr()
+                        endpoint.redacted_display_addr()
                     );
                     let mut backoff = RECONNECT_INITIAL_BACKOFF;
                     loop {
@@ -1364,13 +1395,13 @@ async fn tor_hidden_service_keepalive_loop(
                                 if new_ep.service_id != endpoint.service_id {
                                     log_warn!(
                                         "Tor hidden service re-registered with unexpected ID {} (expected {})",
-                                        new_ep.display_addr(),
-                                        endpoint.display_addr()
+                                        new_ep.redacted_display_addr(),
+                                        endpoint.redacted_display_addr()
                                     );
                                 } else {
                                     log_info!(
                                         "Re-established Tor v3 hidden service {}",
-                                        new_ep.display_addr()
+                                        new_ep.redacted_display_addr()
                                     );
                                 }
                                 break;
