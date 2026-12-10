@@ -291,6 +291,8 @@ const RPC_METHODS: &[&str] = &[
     "getzelnodestatus",
     "getdoslist",
     "getstartlist",
+    "watchfluxnode",
+    "getwatchtowerstatus",
     "createfluxnodekey",
     "createzelnodekey",
     "createdelegatekeypair",
@@ -358,6 +360,7 @@ struct RpcContext<S> {
     added_nodes: Arc<Mutex<HashSet<String>>>,
     tx_announce: broadcast::Sender<Hash256>,
     wallet: Arc<Mutex<Wallet>>,
+    watchtower: Arc<crate::watchtower::WatchtowerEngine>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -902,6 +905,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
     added_nodes: Arc<Mutex<HashSet<String>>>,
     tx_announce: broadcast::Sender<Hash256>,
     wallet: Arc<Mutex<Wallet>>,
+    watchtower: Arc<crate::watchtower::WatchtowerEngine>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
@@ -967,6 +971,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
         let added_nodes = Arc::clone(&added_nodes);
         let tx_announce = tx_announce.clone();
         let wallet = Arc::clone(&wallet);
+        let watchtower = Arc::clone(&watchtower);
         let shutdown_tx = shutdown_tx.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -994,6 +999,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
                 added_nodes,
                 tx_announce,
                 wallet,
+                watchtower,
                 shutdown_tx,
             )
             .await
@@ -1030,6 +1036,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     added_nodes: Arc<Mutex<HashSet<String>>>,
     tx_announce: broadcast::Sender<Hash256>,
     wallet: Arc<Mutex<Wallet>>,
+    watchtower: Arc<crate::watchtower::WatchtowerEngine>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
     let request = match read_http_request_with_timeout_and_auth(
@@ -1087,6 +1094,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         added_nodes,
         tx_announce,
         wallet,
+        watchtower,
         shutdown_tx,
     });
 
@@ -1400,6 +1408,7 @@ fn is_read_only_daemon_get_method(method: &str) -> bool {
             | "listzelnodes"
             | "getdoslist"
             | "getstartlist"
+            | "getwatchtowerstatus"
             | "getbenchmarks"
             | "getbenchstatus"
             | "validateaddress"
@@ -1672,6 +1681,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
     let added_nodes = ctx.added_nodes.as_ref();
     let tx_announce = &ctx.tx_announce;
     let wallet = ctx.wallet.as_ref();
+    let watchtower = ctx.watchtower.as_ref();
     let shutdown_tx = &ctx.shutdown_tx;
 
     match method {
@@ -1905,6 +1915,10 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         }
         "getdoslist" => rpc_getdoslist(chainstate, params, chain_params),
         "getstartlist" => rpc_getstartlist(chainstate, params, chain_params),
+        "watchfluxnode" => rpc_watchfluxnode(chainstate, chain_params, watchtower, params),
+        "getwatchtowerstatus" => {
+            rpc_getwatchtowerstatus(chainstate, chain_params, watchtower, params)
+        }
         "getbenchmarks" => rpc_getbenchmarks(params, data_dir, chain_params),
         "getbenchstatus" => rpc_getbenchstatus(params, data_dir, chain_params),
         "startbenchmark" | "startfluxbenchd" | "startzelbenchd" => {
@@ -21362,6 +21376,148 @@ fn rpc_getdoslist<S: fluxd_storage::KeyValueStore>(
     Ok(Value::Array(entries))
 }
 
+fn rpc_watchfluxnode<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    chain_params: &ChainParams,
+    watchtower: &crate::watchtower::WatchtowerEngine,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 3 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "watchfluxnode expects 1 to 3 parameters: <add|remove|list|status> [target] [label]",
+        ));
+    }
+    let action = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "action must be a string"))?
+        .trim()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "add" => {
+            if params.len() < 2 {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "watchfluxnode add requires <target> [label]",
+                ));
+            }
+            let target_raw = params[1]
+                .as_str()
+                .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "target must be a string"))?;
+            let label = match params.get(2) {
+                Some(Value::Null) | None => None,
+                Some(value) => Some(value.as_str().ok_or_else(|| {
+                    RpcError::new(RPC_INVALID_PARAMETER, "label must be a string")
+                })?),
+            };
+            let (stored, newly_added, total_watched) = watchtower
+                .add_target(target_raw, label)
+                .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+            let (snapshot, _) = watchtower
+                .refresh(chainstate, chain_params)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+            let status_json = crate::watchtower::WatchtowerEngine::snapshot_to_json(
+                &snapshot,
+                Some(&stored.canonical_key()),
+            );
+            Ok(json!({
+                "action": "add",
+                "added": newly_added,
+                "target": stored.canonical_key(),
+                "kind": stored.kind.kind_name(),
+                "label": stored.label,
+                "source": stored.source.as_str(),
+                "total_watched": total_watched,
+                "nodes": status_json["nodes"],
+            }))
+        }
+        "remove" => {
+            if params.len() != 2 {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "watchfluxnode remove requires <target_or_label>",
+                ));
+            }
+            let query = params[1]
+                .as_str()
+                .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "target must be a string"))?;
+            let (removed, total_watched) = watchtower
+                .remove_target(query)
+                .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+            let _ = watchtower.refresh(chainstate, chain_params);
+            Ok(json!({
+                "action": "remove",
+                "removed": true,
+                "target": removed.canonical_key(),
+                "kind": removed.kind.kind_name(),
+                "label": removed.label,
+                "total_watched": total_watched,
+            }))
+        }
+        "list" => {
+            if params.len() != 1 {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "watchfluxnode list does not accept extra parameters",
+                ));
+            }
+            let list: Vec<Value> = watchtower
+                .list_targets()
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "target": t.canonical_key(),
+                        "kind": t.kind.kind_name(),
+                        "label": t.label,
+                        "source": t.source.as_str(),
+                    })
+                })
+                .collect();
+            Ok(Value::Array(list))
+        }
+        "status" => {
+            if params.len() > 2 {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "watchfluxnode status expects 0 or 1 filter parameter",
+                ));
+            }
+            let filter = match params.get(1) {
+                Some(Value::Null) | None => None,
+                Some(value) => Some(value.as_str().ok_or_else(|| {
+                    RpcError::new(RPC_INVALID_PARAMETER, "filter must be a string")
+                })?),
+            };
+            let (snapshot, _) = watchtower
+                .refresh(chainstate, chain_params)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+            Ok(crate::watchtower::WatchtowerEngine::snapshot_to_json(
+                &snapshot, filter,
+            ))
+        }
+        _ => Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "watchfluxnode action must be one of: add, remove, list, status",
+        )),
+    }
+}
+
+fn rpc_getwatchtowerstatus<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    chain_params: &ChainParams,
+    watchtower: &crate::watchtower::WatchtowerEngine,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    ensure_no_params(&params)?;
+    let (snapshot, _) = watchtower
+        .refresh(chainstate, chain_params)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    Ok(crate::watchtower::WatchtowerEngine::snapshot_to_json(
+        &snapshot, None,
+    ))
+}
+
 fn rpc_getstartlist<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     params: Vec<Value>,
@@ -36972,6 +37128,10 @@ mod hardening_tests {
             added_nodes: Arc::new(Mutex::new(HashSet::new())),
             tx_announce,
             wallet,
+            watchtower: Arc::new(crate::watchtower::WatchtowerEngine::load_or_new(
+                data_dir.clone(),
+                crate::watchtower::WatchtowerConfig::default(),
+            )),
             shutdown_tx,
         };
 
@@ -37273,6 +37433,7 @@ mod hardening_tests {
         assert!(is_read_only_daemon_get_method("getblockchaininfo"));
         assert!(is_read_only_daemon_get_method("getblockcount"));
         assert!(is_read_only_daemon_get_method("getfluxnodecount"));
+        assert!(is_read_only_daemon_get_method("getwatchtowerstatus"));
 
         for forbidden in [
             "getpqseed",
@@ -37287,6 +37448,7 @@ mod hardening_tests {
             "stop",
             "setban",
             "addnode",
+            "watchfluxnode",
             "submitblock",
             "invalidateblock",
             "reconsiderblock",
@@ -37527,6 +37689,172 @@ mod hardening_tests {
         let bci =
             rpc_getblockchaininfo(&cs, Vec::new(), &params, &data_dir).expect("getblockchaininfo");
         assert_eq!(bci["blockfilterindex"], json!(true));
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn watchfluxnode_and_getwatchtowerstatus_rpc_lifecycle() {
+        use fluxd_storage::{KeyValueStore, WriteBatch};
+
+        let (chainstate, params, data_dir, store) = super::tests::setup_regtest_chainstate_store();
+        let chainstate = Arc::new(chainstate);
+        let wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&data_dir, params.network).expect("wallet"),
+        ));
+        let watchtower = Arc::new(crate::watchtower::WatchtowerEngine::load_or_new(
+            data_dir.clone(),
+            crate::watchtower::WatchtowerConfig::default(),
+        ));
+
+        // Seed two confirmed Cumulus nodes directly in the Fluxnode column.
+        let mut batch = WriteBatch::new();
+        let make_rec = |seed: u8, last_paid: u32, ip: &str| {
+            let pk = vec![0x02, seed, 0x11, 0x22];
+            let pk_id = fluxd_fluxnode::storage::dedupe_key(&pk);
+            let rec = FluxnodeRecord {
+                collateral: OutPoint {
+                    hash: [seed; 32],
+                    index: 0,
+                },
+                status: FluxnodeStatus::Confirmed,
+                tier: 1,
+                start_height: 1,
+                confirmed_height: 2,
+                last_confirmed_height: 2,
+                last_paid_height: last_paid,
+                collateral_value: 1_000 * COIN,
+                operator_pubkey: pk_id,
+                collateral_pubkey: Some(pk_id),
+                p2sh_script: None,
+                delegates: None,
+                ip: ip.to_string(),
+                ip_raw: None,
+            };
+            (rec, pk)
+        };
+        let (rec1, pk1) = make_rec(0x11, 10, "198.51.100.10:16125");
+        let (rec2, pk2) = make_rec(0x22, 20, "198.51.100.20:16125");
+        for (rec, pk) in [(&rec1, &pk1), (&rec2, &pk2)] {
+            let mut key_enc = fluxd_primitives::encoding::Encoder::new();
+            fluxd_primitives::encoding::Encodable::consensus_encode(&rec.collateral, &mut key_enc);
+            batch.put(
+                fluxd_storage::Column::FluxnodeKey,
+                fluxd_fluxnode::storage::dedupe_key(pk).0,
+                pk.as_slice(),
+            );
+            batch.put(
+                fluxd_storage::Column::Fluxnode,
+                key_enc.into_inner(),
+                rec.encode(),
+            );
+        }
+        store.write_batch(&batch).expect("seed fluxnodes");
+
+        let (tx_announce, _rx) = broadcast::channel(8);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let ctx = RpcContext {
+            chainstate: Arc::clone(&chainstate),
+            store,
+            write_lock: Arc::new(Mutex::new(())),
+            mempool: Arc::new(Mutex::new(Mempool::new(1024 * 1024))),
+            mempool_policy: Arc::new(MempoolPolicy::standard(1_000, true)),
+            mempool_metrics: Arc::new(MempoolMetrics::default()),
+            header_metrics: Arc::new(HeaderMetrics::default()),
+            fee_estimator: Arc::new(Mutex::new(FeeEstimator::new(1_000))),
+            tx_confirm_target: 2,
+            mempool_flags: ValidationFlags::default(),
+            miner_address: None,
+            chain_params: params,
+            data_dir: data_dir.clone(),
+            params_dir: data_dir.clone(),
+            net_totals: Arc::new(NetTotals::default()),
+            peer_registry: Arc::new(PeerRegistry::default()),
+            header_peer_book: Arc::new(HeaderPeerBook::default()),
+            addr_book: Arc::new(AddrBook::default()),
+            added_nodes: Arc::new(Mutex::new(HashSet::new())),
+            tx_announce,
+            wallet,
+            watchtower: Arc::clone(&watchtower),
+            shutdown_tx,
+        };
+
+        let outpoint2 = format!("{}:0", hash256_to_hex(&rec2.collateral.hash));
+
+        // 1. Add by collateral outpoint + label.
+        let added = dispatch_method(
+            "watchfluxnode",
+            vec![json!("add"), json!(outpoint2), json!("eu-cumulus")],
+            &ctx,
+        )
+        .expect("watchfluxnode add");
+        assert_eq!(added["added"], json!(true));
+        assert_eq!(added["label"], json!("eu-cumulus"));
+        assert_eq!(added["total_watched"], json!(1));
+        assert_eq!(added["nodes"][0]["rank"], json!(2));
+        assert_eq!(added["nodes"][0]["tier_total"], json!(2));
+        assert_eq!(added["nodes"][0]["status"], json!("CONFIRMED"));
+
+        // Verify persisted on disk in watchtower.json.
+        assert!(data_dir
+            .join(crate::watchtower::WATCHTOWER_FILE_NAME)
+            .is_file());
+
+        // 2. Add second node by IP.
+        let added_ip = dispatch_method(
+            "watchfluxnode",
+            vec![json!("add"), json!("us-cumulus=198.51.100.10")],
+            &ctx,
+        )
+        .expect("watchfluxnode add ip");
+        assert_eq!(added_ip["total_watched"], json!(2));
+
+        // 3. List watched targets.
+        let list = dispatch_method("watchfluxnode", vec![json!("list")], &ctx)
+            .expect("watchfluxnode list");
+        assert_eq!(list.as_array().unwrap().len(), 2);
+
+        // 4. Full fleet status via getwatchtowerstatus.
+        let status =
+            dispatch_method("getwatchtowerstatus", Vec::new(), &ctx).expect("getwatchtowerstatus");
+        assert_eq!(status["watched_targets"], json!(2));
+        assert_eq!(status["summary"]["confirmed"], json!(2));
+        assert_eq!(status["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(status["webhook"]["configured"], json!(false));
+
+        // 5. Filtered status via watchfluxnode "status" <filter>.
+        let filtered = dispatch_method(
+            "watchfluxnode",
+            vec![json!("status"), json!("us-cumulus")],
+            &ctx,
+        )
+        .expect("watchfluxnode status filtered");
+        assert_eq!(filtered["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["nodes"][0]["rank"], json!(1));
+
+        // 6. Remove by label, then reject duplicate removal.
+        let removed = dispatch_method(
+            "watchfluxnode",
+            vec![json!("remove"), json!("eu-cumulus")],
+            &ctx,
+        )
+        .expect("watchfluxnode remove");
+        assert_eq!(removed["removed"], json!(true));
+        assert_eq!(removed["total_watched"], json!(1));
+        assert!(dispatch_method(
+            "watchfluxnode",
+            vec![json!("remove"), json!("eu-cumulus")],
+            &ctx
+        )
+        .is_err());
+
+        // 7. Reject invalid action / invalid target.
+        assert!(dispatch_method("watchfluxnode", vec![json!("bogus")], &ctx).is_err());
+        assert!(dispatch_method(
+            "watchfluxnode",
+            vec![json!("add"), json!("not-valid")],
+            &ctx
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&data_dir);
     }

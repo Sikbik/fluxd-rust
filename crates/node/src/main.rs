@@ -64,6 +64,7 @@ mod tui;
 mod tx_relay;
 mod verify_chain;
 mod wallet;
+pub mod watchtower;
 mod zmq;
 
 use std::cmp::Ordering;
@@ -433,12 +434,17 @@ struct Config {
     ibd_batch_mb: u64,
     zmq: zmq::ZmqConfig,
     active_fluxnode: active_fluxnode::ActiveFluxnodeConfig,
+    watchtower_targets: Vec<watchtower::WatchTarget>,
+    watchtower_webhook: Option<watchtower::WebhookConfig>,
+    watchtower_confirm_warn_blocks: u32,
     ssp_relay_url: String,
     ssp_relay_server: Option<SocketAddr>,
 }
 
 static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::OnceLock::new();
 static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeIdentity>> =
+    std::sync::OnceLock::new();
+static WATCHTOWER: std::sync::OnceLock<Arc<watchtower::WatchtowerEngine>> =
     std::sync::OnceLock::new();
 static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
@@ -684,6 +690,11 @@ pub(crate) fn zmq_publisher() -> Option<&'static Arc<zmq::ZmqPublisher>> {
 
 pub(crate) fn active_fluxnode() -> Option<&'static Arc<active_fluxnode::ActiveFluxnodeIdentity>> {
     ACTIVE_FLUXNODE.get()
+}
+
+#[allow(dead_code)]
+pub(crate) fn watchtower_engine() -> Option<&'static Arc<watchtower::WatchtowerEngine>> {
+    WATCHTOWER.get()
 }
 
 pub(crate) fn notify_new_block() {
@@ -2912,6 +2923,24 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     );
     let wallet = Arc::new(Mutex::new(wallet));
 
+    let watchtower_engine = Arc::new(watchtower::WatchtowerEngine::load_or_new(
+        data_dir.to_path_buf(),
+        watchtower::WatchtowerConfig {
+            initial_targets: config.watchtower_targets.clone(),
+            webhook: config.watchtower_webhook.clone(),
+            confirm_warn_blocks: config.watchtower_confirm_warn_blocks,
+            alert_cooldown_secs: watchtower::DEFAULT_ALERT_COOLDOWN_SECS,
+        },
+    ));
+    let _ = WATCHTOWER.set(Arc::clone(&watchtower_engine));
+    if watchtower_engine.has_targets() {
+        log_info!(
+            "FluxNode Watchtower initialized with {} watched target(s) (confirm_warn_blocks={})",
+            watchtower_engine.list_targets().len(),
+            config.watchtower_confirm_warn_blocks
+        );
+    }
+
     if spawn_tui {
         if let (Some(tui_init_tx), Some(mempool_flags_rx)) =
             (tui_init_tx.as_ref(), mempool_flags_rx.take())
@@ -2931,6 +2960,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 mempool_flags_rx,
                 wallet: Arc::clone(&wallet),
                 tx_announce: tx_announce.clone(),
+                watchtower: Arc::clone(&watchtower_engine),
             });
         }
     }
@@ -3056,6 +3086,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let added_nodes = Arc::clone(&added_nodes);
         let tx_announce = tx_announce.clone();
         let wallet = Arc::clone(&wallet);
+        let watchtower = Arc::clone(&watchtower_engine);
         let shutdown_tx = shutdown_tx.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3088,6 +3119,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     added_nodes,
                     tx_announce,
                     wallet,
+                    watchtower,
                     shutdown_tx,
                 )
                 .await
@@ -3834,6 +3866,23 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let block_notify = Arc::new(Notify::new());
     let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
 
+    let wt_engine = Arc::clone(&watchtower_engine);
+    let wt_chainstate = Arc::clone(&chainstate);
+    let wt_params = Arc::clone(&params);
+    let wt_block_notify = Arc::clone(&block_notify);
+    let wt_shutdown = shutdown_rx.clone();
+    let mut watchtower_handle: Option<tokio::task::JoinHandle<()>> =
+        Some(tokio::spawn(async move {
+            watchtower::watchtower_loop(
+                wt_engine,
+                wt_chainstate,
+                wt_params,
+                wt_block_notify,
+                wt_shutdown,
+            )
+            .await;
+        }));
+
     let mut active_fluxnode_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut pon_minter_handle: Option<tokio::task::JoinHandle<()>> = None;
     let active_identity = if config.active_fluxnode.enabled {
@@ -3964,6 +4013,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
         if let Some(handle) = assumeutxo_bg_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
+        if let Some(handle) = watchtower_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -12431,6 +12483,12 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             "ssprelayserver" | "ssp-relay-server" => push_kv("--ssp-relay-server"),
             "electrumaddr" | "electrum-addr" => push_kv("--electrum-addr"),
             "esploraaddr" | "esplora-addr" => push_kv("--esplora-addr"),
+            "watchfluxnode" | "watch-fluxnode" => push_kv("--watch-fluxnode"),
+            "watchwebhook" | "watch-webhook" => push_kv("--watch-webhook"),
+            "watchwebhookformat" | "watch-webhook-format" => push_kv("--watch-webhook-format"),
+            "watchconfirmwarnblocks" | "watch-confirm-warn-blocks" => {
+                push_kv("--watch-confirm-warn-blocks")
+            }
             // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
             "server" | "printtoconsole" | "shrinkdebugfile" => {
                 let _ = parse_cli_bool(arg, opt_val)?;
@@ -12633,6 +12691,14 @@ where
     let mut ssp_relay_url_set = false;
     let mut ssp_relay_server: Option<SocketAddr> = None;
     let mut ssp_relay_server_set = false;
+    let mut watchtower_targets: Vec<watchtower::WatchTarget> = Vec::new();
+    let mut watchtower_target_keys: HashSet<String> = HashSet::new();
+    let mut watchtower_webhook_url: Option<String> = None;
+    let mut watchtower_webhook_url_set = false;
+    let mut watchtower_webhook_format = watchtower::WebhookFormat::Auto;
+    let mut watchtower_webhook_format_set = false;
+    let mut watchtower_confirm_warn_blocks: u32 = watchtower::DEFAULT_CONFIRM_WARN_BLOCKS;
+    let mut watchtower_confirm_warn_blocks_set = false;
     let normalized_for_forward = normalized_args.clone();
     let mut args = normalized_args.into_iter().peekable();
 
@@ -13315,6 +13381,48 @@ where
                 ssp_relay_server = Some(parsed);
                 ssp_relay_server_set = true;
             }
+            "--watch-fluxnode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --watch-fluxnode\n{}", usage()))?;
+                let parsed = watchtower::WatchTarget::parse(&value)
+                    .map_err(|err| {
+                        format!("invalid --watch-fluxnode '{value}': {err}\n{}", usage())
+                    })?
+                    .with_source(watchtower::WatchTargetSource::Config);
+                let key = parsed.canonical_key();
+                if watchtower_target_keys.insert(key) {
+                    watchtower_targets.push(parsed);
+                }
+            }
+            "--watch-webhook" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --watch-webhook\n{}", usage()))?;
+                let trimmed = value.trim();
+                watchtower::validate_webhook_url_syntax(trimmed).map_err(|err| {
+                    format!("invalid --watch-webhook '{trimmed}': {err}\n{}", usage())
+                })?;
+                watchtower_webhook_url = Some(trimmed.to_string());
+                watchtower_webhook_url_set = true;
+            }
+            "--watch-webhook-format" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --watch-webhook-format\n{}", usage())
+                })?;
+                watchtower_webhook_format = watchtower::WebhookFormat::parse(&value)
+                    .map_err(|err| format!("{err}\n{}", usage()))?;
+                watchtower_webhook_format_set = true;
+            }
+            "--watch-confirm-warn-blocks" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --watch-confirm-warn-blocks\n{}", usage())
+                })?;
+                watchtower_confirm_warn_blocks = value.parse::<u32>().map_err(|_| {
+                    format!("invalid --watch-confirm-warn-blocks '{value}'\n{}", usage())
+                })?;
+                watchtower_confirm_warn_blocks_set = true;
+            }
             "--network" => {
                 let value = args
                     .next()
@@ -13919,6 +14027,67 @@ where
                         )
                     })?;
                     esplora_addr = Some(parsed);
+                }
+            }
+        }
+        if let Some(values) = conf.get("watchfluxnode") {
+            for raw in values {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parsed = watchtower::WatchTarget::parse(trimmed)
+                    .map_err(|err| {
+                        format!(
+                            "invalid watchfluxnode '{trimmed}' in {}: {err}",
+                            conf_file.display()
+                        )
+                    })?
+                    .with_source(watchtower::WatchTargetSource::Config);
+                let key = parsed.canonical_key();
+                if watchtower_target_keys.insert(key) {
+                    watchtower_targets.push(parsed);
+                }
+            }
+        }
+        if !watchtower_webhook_url_set {
+            if let Some(raw) = conf.get("watchwebhook").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    watchtower::validate_webhook_url_syntax(trimmed).map_err(|err| {
+                        format!(
+                            "invalid watchwebhook '{trimmed}' in {}: {err}",
+                            conf_file.display()
+                        )
+                    })?;
+                    watchtower_webhook_url = Some(trimmed.to_string());
+                }
+            }
+        }
+        if !watchtower_webhook_format_set {
+            if let Some(raw) = conf.get("watchwebhookformat").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    watchtower_webhook_format =
+                        watchtower::WebhookFormat::parse(trimmed).map_err(|err| {
+                            format!(
+                                "invalid watchwebhookformat '{trimmed}' in {}: {err}",
+                                conf_file.display()
+                            )
+                        })?;
+                }
+            }
+        }
+        if !watchtower_confirm_warn_blocks_set {
+            if let Some(raw) = conf.get("watchconfirmwarnblocks").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    watchtower_confirm_warn_blocks = trimmed.parse::<u32>().map_err(|_| {
+                        format!(
+                            "invalid watchconfirmwarnblocks '{trimmed}' in {}",
+                            conf_file.display()
+                        )
+                    })?;
                 }
             }
         }
@@ -14632,6 +14801,10 @@ where
             "ssprelayserver",
             "electrumaddr",
             "esploraaddr",
+            "watchfluxnode",
+            "watchwebhook",
+            "watchwebhookformat",
+            "watchconfirmwarnblocks",
             "ibdbatchmb",
         ];
         let mut unsupported: Vec<String> = conf
@@ -14929,6 +15102,11 @@ where
         assumeutxo_checkpoints.push(cp);
     }
 
+    let watchtower_webhook = watchtower_webhook_url.map(|url| watchtower::WebhookConfig {
+        url,
+        format: watchtower_webhook_format,
+    });
+
     Ok(CliAction::Run(Config {
         backend,
         data_dir,
@@ -15024,6 +15202,9 @@ where
         ibd_batch_mb,
         zmq: zmq_config,
         active_fluxnode,
+        watchtower_targets,
+        watchtower_webhook,
+        watchtower_confirm_warn_blocks,
         ssp_relay_url,
         ssp_relay_server,
     }))
@@ -15461,6 +15642,10 @@ fn usage() -> String {
         "  --dashboard-addr  Bind dashboard HTTP server (disabled by default; also mounts /esplora/...)",
         "  --electrum-addr  Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. 127.0.0.1:50001)",
         "  --esplora-addr  Bind standalone Esplora-compatible REST API server (e.g. 127.0.0.1:3000)",
+        "  --watch-fluxnode  Watch a FluxNode (<txid>:<vout>, <ip>[:port], <t-addr>, or <label>=<spec>; repeatable)",
+        "  --watch-webhook  Webhook URL for FluxNode watchtower alerts (HTTPS required unless loopback; blocked under --tor/--proxy)",
+        "  --watch-webhook-format  Watchtower webhook payload format (auto|discord|slack|generic, default: auto)",
+        "  --watch-confirm-warn-blocks  Alert when FluxNode confirmation TTL falls below N blocks (default: 60)",
     ]
     .join("\n")
 }
@@ -17481,6 +17666,63 @@ mod tests {
             Some(BLOCKFILTERINDEX_VERSION)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchtower_cli_and_flux_conf_flags_parse_and_validate() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-watchtower-conf-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let txid = "bb".repeat(32);
+        fs::write(
+            dir.join("flux.conf"),
+            format!(
+                "watchfluxnode=eu-stratus={txid}:0\n\
+                 watchfluxnode=198.51.100.42:16125\n\
+                 watchwebhook=https://discord.com/api/webhooks/123/secret\n\
+                 watchwebhookformat=discord\n\
+                 watchconfirmwarnblocks=90\n"
+            ),
+        )
+        .expect("write conf");
+
+        let action = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.to_string_lossy().to_string(),
+                "--watch-fluxnode".to_string(),
+                "us-cumulus=203.0.113.7".to_string(),
+                "--watch-confirm-warn-blocks".to_string(),
+                "45".to_string(),
+            ],
+            false,
+        )
+        .expect("parse watchtower config");
+        let CliAction::Run(cfg) = action else {
+            panic!("expected Run action");
+        };
+        assert_eq!(cfg.watchtower_targets.len(), 3);
+        assert_eq!(cfg.watchtower_confirm_warn_blocks, 45);
+        let webhook = cfg.watchtower_webhook.expect("webhook parsed");
+        assert_eq!(webhook.format, watchtower::WebhookFormat::Discord);
+
+        // Plaintext non-loopback HTTP webhook must be rejected immediately at parse time.
+        let bad = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.to_string_lossy().to_string(),
+                "--watch-webhook".to_string(),
+                "http://example.com/hook".to_string(),
+            ],
+            false,
+        );
+        assert!(bad.is_err());
     }
 
     #[test]

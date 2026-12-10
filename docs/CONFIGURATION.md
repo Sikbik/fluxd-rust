@@ -28,6 +28,7 @@ and how they affect behavior.
     - `banlist.dat` - persisted peer bans (best-effort).
     - `mempool.dat` - persisted mempool transactions (when enabled).
     - `fee_estimates.dat` - persisted fee estimator samples (when enabled).
+    - `watchtower.json` - persisted FluxNode watchtower targets added via RPC (mode `0600`).
     - `rpc.cookie` - RPC auth cookie when not using `--rpc-user`/`--rpc-pass`.
 - `--conf PATH`
   - Config file path (default: `<data-dir>/flux.conf`).
@@ -88,6 +89,10 @@ Currently supported keys:
 - `logtimestamps` (`1|0`)
 - `addnode` (repeatable; `ip`/`ip:port` or `host`/`host:port`)
 - `assumeutxocheckpoint` (repeatable; `<height>:<blockhash>:<file_sha256>[:<state_commitment>]` pinned AssumeUTXO snapshot checkpoint)
+- `watchfluxnode` (repeatable; `<txid>:<vout>`, `<ip>[:port]`, `<t-address>`, or `<label>=<spec>`)
+- `watchwebhook` (HTTPS webhook URL for watchtower alerts; loopback `http://` allowed for local relays; non-loopback blocked under `tor`/`proxy`)
+- `watchwebhookformat` (`auto|discord|slack|generic`; default `auto`)
+- `watchconfirmwarnblocks` (blocks remaining before confirmation expiry triggers a warning; default `60`)
 - `mineraddress` (default coinbase/miner address for `getblocktemplate`)
 - `electrumaddr` (`host:port`; enables built-in Electrum 1.4 JSON-RPC TCP server; maps to `--electrum-addr`)
 - `esploraaddr` (`host:port`; enables standalone Esplora-compatible REST API server; maps to `--esplora-addr`)
@@ -313,6 +318,26 @@ Endpoints:
   - Off by default with zero DB schema changes for existing nodes.
 - `--reindex-txindex`, `--reindex-spentindex`, `--reindex-addressindex`, `--reindex-blockfilterindex`
   - Selectively rebuild an individual secondary index from local block flatfiles under `--data-dir/blocks` (requires full mode, not `--lite`).
+
+## FluxNode Watchtower
+
+Monitor your FluxNode fleet directly from the local deterministic FluxNode list without external APIs:
+
+- `--watch-fluxnode SPEC` (repeatable; `flux.conf`: `watchfluxnode=...`)
+  - Accepts a collateral outpoint (`<txid>:<vout>`), FluxNode IP (`<ip>` or `<ip>:<port>`), payment address (`t1...`/`t3...`), or labeled target (`<label>=<spec>`).
+  - Targets added at runtime via `watchfluxnode "add" <target> [label]` are persisted atomically to `<data-dir>/watchtower.json` and merged with CLI/conf entries.
+- `--watch-webhook URL` (`flux.conf`: `watchwebhook=...`)
+  - Sends asynchronous JSON notifications (5-second timeout) on DOS entry, list removal, low confirmation TTL, payout receipt, PoN block minting, and recovery to confirmed status.
+  - Enforces `https://` for non-loopback endpoints (`http://127.0.0.1` / `http://[::1]` / `http://localhost` permitted for local relays).
+  - **Fail-closed under Tor/proxy:** when `--tor` or `--proxy` is active, any non-loopback webhook URL is refused with a warning to prevent clearnet IP leaks.
+- `--watch-webhook-format auto|discord|slack|generic` (`flux.conf`: `watchwebhookformat=...`, default `auto`)
+  - Auto-detects Discord (`{"content": ...}`) and Slack (`{"text": ...}`) endpoints, falling back to structured JSON for generic/ntfy receivers.
+- `--watch-confirm-warn-blocks N` (`flux.conf`: `watchconfirmwarnblocks=...`, default `60`)
+  - Emits a `confirm_expiring_soon` alert when remaining confirmation blocks fall below `N` (`0` disables expiry warnings).
+
+RPC methods:
+- `watchfluxnode <"add"|"remove"|"list"|"status"> [target] [label]`
+- `getwatchtowerstatus`
 
 ## Maintenance modes
 
