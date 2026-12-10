@@ -9152,7 +9152,46 @@ impl BlockDownloadCoordinator {
     }
 
     fn release_peer(&mut self, owner: SocketAddr) {
-        self.in_flight.retain(|chunk| chunk.owner != owner);
+        let mut orphaned = Vec::new();
+        let mut kept = Vec::with_capacity(self.in_flight.len());
+        for chunk in self.in_flight.drain(..) {
+            if chunk.owner == owner {
+                for hash in chunk.remaining {
+                    if self.needed.contains(&hash) {
+                        orphaned.push(hash);
+                    }
+                }
+            } else {
+                kept.push(chunk);
+            }
+        }
+        self.in_flight = kept;
+
+        if orphaned.is_empty() {
+            return;
+        }
+        let still_in_flight: HashSet<Hash256> = self
+            .in_flight
+            .iter()
+            .flat_map(|chunk| chunk.remaining.iter().copied())
+            .collect();
+        let mut requeue = Vec::new();
+        let mut seen = HashSet::new();
+        for hash in orphaned {
+            if !still_in_flight.contains(&hash) && seen.insert(hash) {
+                requeue.push(hash);
+            }
+        }
+        if requeue.is_empty() {
+            return;
+        }
+        for chunk in requeue.chunks(self.getdata_batch).rev() {
+            self.queue.push_front(chunk.to_vec());
+        }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 
     fn peer_has_remaining(&self, owner: SocketAddr) -> bool {
@@ -9208,6 +9247,7 @@ async fn download_blocks_multi(
             Duration::from_secs(BLOCK_HEDGE_DELAY_SECS),
         )));
         let done_notify = Arc::new(Notify::new());
+        let work_notify = Arc::new(Notify::new());
         let multi_peer = !peers.is_empty();
 
         let before = received.len();
@@ -9216,6 +9256,7 @@ async fn download_blocks_multi(
         for peer in peers.drain(..) {
             let coordinator = Arc::clone(&coordinator);
             let done_notify = Arc::clone(&done_notify);
+            let work_notify = Arc::clone(&work_notify);
             let peer_harvest = addr_harvest
                 .as_ref()
                 .map(|(book, port)| (Arc::clone(book), *port));
@@ -9225,6 +9266,7 @@ async fn download_blocks_multi(
                     &mut peer,
                     &coordinator,
                     &done_notify,
+                    &work_notify,
                     inflight_per_peer,
                     multi_peer,
                     peer_harvest,
@@ -9236,6 +9278,7 @@ async fn download_blocks_multi(
 
         let coordinator_for_primary = Arc::clone(&coordinator);
         let notify_for_primary = Arc::clone(&done_notify);
+        let work_for_primary = Arc::clone(&work_notify);
         let primary_harvest = addr_harvest
             .as_ref()
             .map(|(book, port)| (Arc::clone(book), *port));
@@ -9243,6 +9286,7 @@ async fn download_blocks_multi(
             block_peer,
             &coordinator_for_primary,
             &notify_for_primary,
+            &work_for_primary,
             inflight_per_peer,
             multi_peer,
             primary_harvest,
@@ -9387,6 +9431,7 @@ async fn fetch_blocks_on_peer_coordinated(
     peer: &mut Peer,
     coordinator: &Arc<Mutex<BlockDownloadCoordinator>>,
     done_notify: &Arc<Notify>,
+    work_notify: &Arc<Notify>,
     inflight_per_peer: usize,
     multi_peer: bool,
     addr_harvest: Option<(Arc<AddrBook>, u16)>,
@@ -9402,6 +9447,7 @@ async fn fetch_blocks_on_peer_coordinated(
         if let Ok(mut guard) = coordinator.lock() {
             guard.release_peer(addr);
         }
+        work_notify.notify_waiters();
         BlockPeerFetchOutcome {
             blocks_received,
             bytes_received,
@@ -9459,16 +9505,26 @@ async fn fetch_blocks_on_peer_coordinated(
         }
 
         if local_inflight.is_empty() {
-            if !multi_peer {
+            let (has_queued, has_in_flight) = match coordinator.lock() {
+                Ok(guard) => (!guard.queue_is_empty(), guard.has_in_flight()),
+                Err(_) => (false, false),
+            };
+            if has_queued {
+                continue;
+            }
+            if !multi_peer || !has_in_flight {
                 return finish(blocks_received, bytes_received, None);
             }
-            // Wait briefly for either batch completion or another peer's tail chunk
-            // to cross BLOCK_HEDGE_DELAY_SECS so we can steal/hedge it.
+            // Wait briefly for either batch completion, a failed peer releasing work back
+            // onto the queue, or another peer's tail chunk crossing BLOCK_HEDGE_DELAY_SECS.
             tokio::select! {
                 _ = done_notify.notified() => {
                     return finish(blocks_received, bytes_received, None);
                 }
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                _ = work_notify.notified() => {
+                    continue;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
                     continue;
                 }
             }
@@ -13994,6 +14050,41 @@ mod tests {
         assert!(acc2 && done2);
         assert!(coord.is_done());
         assert_eq!(coord.received.len(), 4);
+    }
+
+    #[test]
+    fn block_download_coordinator_requeues_orphaned_chunks_on_peer_failure() {
+        let p1: SocketAddr = "10.0.0.1:16125".parse().unwrap();
+        let p2: SocketAddr = "10.0.0.2:16125".parse().unwrap();
+        let hash = [9u8; 32];
+        let mut coord = BlockDownloadCoordinator::new(&[hash], 1, 128, Duration::from_secs(60));
+
+        // Peer 1 grabs the sole tip block; Peer 2 finds queue empty while Peer 1 is in flight.
+        assert_eq!(coord.pop_or_hedge(p1, false), Some(vec![hash]));
+        assert!(coord.queue_is_empty());
+        assert!(coord.has_in_flight());
+        assert!(coord.pop_or_hedge(p2, true).is_none());
+
+        // Peer 1 fails and releases its chunk: hash must be re-queued so Peer 2 immediately
+        // picks it up rather than deadlocking with empty queue + empty in_flight.
+        coord.release_peer(p1);
+        assert!(!coord.is_done());
+        assert!(!coord.queue_is_empty());
+        assert!(!coord.has_in_flight());
+        assert_eq!(coord.pop_or_hedge(p2, true), Some(vec![hash]));
+
+        // Peer 2 delivers the block -> batch completes cleanly.
+        let (accepted, done) = coord.record_block(
+            p2,
+            hash,
+            ReceivedBlock {
+                prev_block: [0u8; 32],
+                bytes: vec![0u8; 64],
+            },
+        );
+        assert!(accepted && done);
+        assert!(coord.is_done());
+        assert!(!coord.has_in_flight());
     }
 
     #[test]
