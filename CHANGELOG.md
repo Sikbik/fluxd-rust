@@ -16,6 +16,7 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **Contributor and Safety Guidelines:** Document consensus parity, fail-closed Tor privacy, wallet lock-ordering, verification commands, and release-note rules in repository guidelines.
 - **Built-In Electrum and Esplora Server:** Run an embedded Electrum 1.4 TCP server and Esplora REST API directly from the node for lightweight wallet and explorer queries.
 - **Compact Block Filters (BIP 157 and BIP 158):** Enable optional `--blockfilterindex` storage, peer serving for light clients, offline index rebuilding, and the `getblockfilter` RPC.
+- **Background-Verified AssumeUTXO Snapshots:** Boot from an authenticated state snapshot with `--background-verify` or `loadtxoutset`, serve tip blocks and RPCs right away, verify every historical block from genesis in an isolated background validator against a deterministic UTXO and FluxNode state commitment, and monitor progress via `getchainstates` and node stats.
 
 - **Encrypted P2P Transport (BIP 324):** Encrypt peer connections by default using ephemeral secp256k1 key exchange and forward-secret ChaCha20-Poly1305 framing, with automatic v1 cleartext detection and fallback for legacy Flux nodes, configurable via `--v2transport` and `--v2-only`.
 

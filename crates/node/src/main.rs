@@ -40,6 +40,7 @@ macro_rules! log_trace {
 }
 
 mod active_fluxnode;
+mod assumeutxo_bg;
 pub mod bip324;
 pub mod bip324_transport;
 mod cli;
@@ -363,6 +364,8 @@ struct Config {
     db_integrity: bool,
     snapshot_action: Option<SnapshotAction>,
     snapshot_expected_checksum: Option<String>,
+    snapshot_background_verify: bool,
+    assumeutxo_checkpoints: Vec<fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint>,
     miner_address: Option<String>,
     tx_confirm_target: u32,
     scan_flatfiles: bool,
@@ -449,6 +452,24 @@ static EXTERNAL_IP_TRACKER: std::sync::OnceLock<Mutex<ExternalIpTracker>> =
     std::sync::OnceLock::new();
 static BLOCK_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
 static BLOCK_ANNOUNCE: std::sync::OnceLock<broadcast::Sender<Hash256>> = std::sync::OnceLock::new();
+static ASSUMEUTXO_CHECKPOINTS: std::sync::OnceLock<
+    Vec<fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint>,
+> = std::sync::OnceLock::new();
+static ASSUMEUTXO_ACTIVATE_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
+
+pub(crate) fn configured_assumeutxo_checkpoints(
+) -> &'static [fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint] {
+    ASSUMEUTXO_CHECKPOINTS
+        .get()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+pub(crate) fn notify_assumeutxo_activated() {
+    if let Some(notify) = ASSUMEUTXO_ACTIVATE_NOTIFY.get() {
+        notify.notify_one();
+    }
+}
 
 const EXTERNAL_IP_QUORUM: usize = 3;
 const EXTERNAL_IP_VOTE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -2451,22 +2472,36 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 return Ok(());
             }
             SnapshotAction::Import(in_path) => {
-                if config.snapshot_expected_checksum.is_none() {
-                    log_warn!(
-                        "Importing snapshot {} WITHOUT --expected-checksum: headers and consensus checkpoints are verified, but UTXO and FluxNode state is NOT authenticated against a trusted SHA-256 digest. Pass --expected-checksum <file_sha256> from a trusted source.",
-                        in_path.display()
-                    );
-                }
                 let file = fs::File::open(in_path).map_err(|err| {
                     format!("failed to open snapshot {}: {err}", in_path.display())
                 })?;
-                let summary = chainstate
-                    .import_snapshot_with_checksum(
-                        &params,
-                        file,
-                        config.snapshot_expected_checksum.as_deref(),
-                    )
-                    .map_err(|err| err.to_string())?;
+                let (summary, assumeutxo_state) = if config.snapshot_background_verify {
+                    let (summary, state) =
+                        fluxd_chainstate::assumeutxo::activate_assumeutxo_snapshot(
+                            chainstate.as_ref(),
+                            &params,
+                            file,
+                            config.snapshot_expected_checksum.as_deref(),
+                            &config.assumeutxo_checkpoints,
+                        )
+                        .map_err(|err| err.to_string())?;
+                    (summary, Some(state))
+                } else {
+                    if config.snapshot_expected_checksum.is_none() {
+                        log_warn!(
+                            "Importing snapshot {} WITHOUT --expected-checksum: headers and consensus checkpoints are verified, but UTXO and FluxNode state is NOT authenticated against a trusted SHA-256 digest. Pass --expected-checksum <file_sha256> from a trusted source.",
+                            in_path.display()
+                        );
+                    }
+                    let summary = chainstate
+                        .import_snapshot_with_checksum(
+                            &params,
+                            file,
+                            config.snapshot_expected_checksum.as_deref(),
+                        )
+                        .map_err(|err| err.to_string())?;
+                    (summary, None)
+                };
                 // Mark blocks dir as pruned so `--reindex` refuses destructive re-index
                 // when historical block flatfiles are not present.
                 let blocks_dir = data_dir.join("blocks");
@@ -2476,24 +2511,32 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     format!("snapshot_height={}\n", summary.height),
                 );
                 let elapsed = started.elapsed().as_secs_f64();
+                let mut payload = serde_json::json!({
+                    "action": "import",
+                    "path": in_path.display().to_string(),
+                    "network": format!("{:?}", summary.network).to_ascii_lowercase(),
+                    "height": summary.height,
+                    "block_hash": hash256_to_hex(&summary.block_hash),
+                    "total_records": summary.total_records,
+                    "utxo_records": summary.utxo_records,
+                    "fluxnode_records": summary.fluxnode_records,
+                    "header_records": summary.header_records,
+                    "checksum": hash256_to_hex(&summary.checksum),
+                    "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
+                    "checksum_verified": config.snapshot_expected_checksum.is_some() || assumeutxo_state.is_some(),
+                    "background_verify": assumeutxo_state.is_some(),
+                    "elapsed_secs": elapsed,
+                });
+                if let Some(state) = assumeutxo_state {
+                    payload["assumeutxo_status"] = serde_json::json!(state.status.as_str());
+                    payload["state_commitment"] =
+                        serde_json::json!(fluxd_chainstate::snapshot::format_sha256_hex(
+                            &state.snapshot_state_commitment
+                        ));
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "action": "import",
-                        "path": in_path.display().to_string(),
-                        "network": format!("{:?}", summary.network).to_ascii_lowercase(),
-                        "height": summary.height,
-                        "block_hash": hash256_to_hex(&summary.block_hash),
-                        "total_records": summary.total_records,
-                        "utxo_records": summary.utxo_records,
-                        "fluxnode_records": summary.fluxnode_records,
-                        "header_records": summary.header_records,
-                        "checksum": hash256_to_hex(&summary.checksum),
-                        "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
-                        "checksum_verified": config.snapshot_expected_checksum.is_some(),
-                        "elapsed_secs": elapsed,
-                    }))
-                    .map_err(|err| err.to_string())?
+                    serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?
                 );
                 return Ok(());
             }
@@ -3540,12 +3583,10 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         log_info!("P2P listener disabled (--no-p2p-listen)");
     }
 
-    let start_height = start_height(&chainstate)?;
-    let min_peer_height = chainstate
-        .best_header()
-        .map_err(|err| err.to_string())?
-        .map(|tip| tip.height)
-        .unwrap_or(start_height);
+    let _ = ASSUMEUTXO_CHECKPOINTS.set(config.assumeutxo_checkpoints.clone());
+    let assumeutxo_activate_notify = Arc::new(Notify::new());
+    let _ = ASSUMEUTXO_ACTIVATE_NOTIFY.set(Arc::clone(&assumeutxo_activate_notify));
+
     let block_peer_ctx = PeerContext {
         net_totals: Arc::clone(&net_totals),
         registry: Arc::clone(&peer_registry),
@@ -3556,6 +3597,30 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         registry: Arc::clone(&peer_registry),
         kind: PeerKind::Header,
     };
+
+    let mut assumeutxo_bg_handle: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(
+        assumeutxo_bg::assumeutxo_background_loop(assumeutxo_bg::BackgroundVerifyConfig {
+            primary_chainstate: Arc::clone(&chainstate),
+            primary_store: Arc::clone(&store),
+            write_lock: Arc::clone(&write_lock),
+            params: Arc::clone(&params),
+            flags: flags.clone(),
+            backend,
+            data_dir: data_dir.clone(),
+            addr_book: Arc::clone(&addr_book),
+            header_peer_book: Arc::clone(&header_peer_book),
+            peer_ctx: block_peer_ctx.clone(),
+            shutdown_rx: shutdown_rx.clone(),
+            activate_notify: Arc::clone(&assumeutxo_activate_notify),
+        }),
+    ));
+
+    let start_height = start_height(&chainstate)?;
+    let min_peer_height = chainstate
+        .best_header()
+        .map_err(|err| err.to_string())?
+        .map(|tip| tip.height)
+        .unwrap_or(start_height);
     let mut retry_delay = Duration::from_secs(1);
     let initial_peer_count = block_peers_target.saturating_add(1);
     let (mut block_peer, mut block_peers) = loop {
@@ -3895,6 +3960,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
         if let Some(handle) = active_fluxnode_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
+        if let Some(handle) = assumeutxo_bg_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -12257,6 +12325,12 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             "port" => push_kv("--port"),
             "bind" | "p2p-addr" | "p2paddr" => push_kv("--p2p-addr"),
             "addnode" => push_kv("--addnode"),
+            "assumeutxocheckpoint" | "assumeutxo-checkpoint" => push_kv("--assumeutxo-checkpoint"),
+            "background-verify" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--background-verify".to_string());
+                }
+            }
             "dbcache" | "db-cache-mb" => push_kv("--db-cache-mb"),
             "maxmempool" | "mempool-max-mb" => push_kv("--mempool-max-mb"),
             "rpcport" | "rpc-port" => push_kv("--rpc-port"),
@@ -12421,6 +12495,9 @@ where
     let mut db_integrity = false;
     let mut snapshot_action: Option<SnapshotAction> = None;
     let mut snapshot_expected_checksum: Option<String> = None;
+    let mut snapshot_background_verify = false;
+    let mut assumeutxo_checkpoint_specs: Vec<String> = Vec::new();
+    let mut assumeutxo_checkpoint_seen: HashSet<String> = HashSet::new();
     let mut scan_flatfiles = false;
     let mut scan_supply = false;
     let mut scan_fluxnodes = false;
@@ -12713,6 +12790,37 @@ where
                     ));
                 }
                 snapshot_expected_checksum = Some(value.to_string());
+            }
+            "--background-verify" => {
+                snapshot_background_verify = true;
+            }
+            "--assumeutxo-checkpoint" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --assumeutxo-checkpoint\n{}", usage())
+                })?;
+                let spec = value.trim().to_string();
+                if spec.is_empty() {
+                    return Err(format!(
+                        "missing value for --assumeutxo-checkpoint\n{}",
+                        usage()
+                    ));
+                }
+                if assumeutxo_checkpoint_seen.insert(spec.clone()) {
+                    assumeutxo_checkpoint_specs.push(spec);
+                }
+            }
+            arg if arg.starts_with("--assumeutxo-checkpoint=") => {
+                let value = arg.strip_prefix("--assumeutxo-checkpoint=").unwrap_or("");
+                let spec = value.trim().to_string();
+                if spec.is_empty() {
+                    return Err(format!(
+                        "missing value for --assumeutxo-checkpoint\n{}",
+                        usage()
+                    ));
+                }
+                if assumeutxo_checkpoint_seen.insert(spec.clone()) {
+                    assumeutxo_checkpoint_specs.push(spec);
+                }
             }
             "--profile" => {
                 let value = args
@@ -14249,6 +14357,15 @@ where
             }
         }
 
+        if let Some(values) = conf.get("assumeutxocheckpoint") {
+            for raw in values {
+                let spec = raw.trim().to_string();
+                if !spec.is_empty() && assumeutxo_checkpoint_seen.insert(spec.clone()) {
+                    assumeutxo_checkpoint_specs.push(spec);
+                }
+            }
+        }
+
         if let Some(values) = conf.get("insightexplorer").or_else(|| conf.get("explorer")) {
             if let Some(raw) = values.last() {
                 match parse_conf_bool(raw) {
@@ -14445,6 +14562,7 @@ where
             "addnode",
             "addressindex",
             "arcane",
+            "assumeutxocheckpoint",
             "assumevalid",
             "bind",
             "blockfilterindex",
@@ -14804,6 +14922,13 @@ where
 
     let tui_start_in_setup = tui && !conf_exists;
 
+    let mut assumeutxo_checkpoints = Vec::with_capacity(assumeutxo_checkpoint_specs.len());
+    for spec in &assumeutxo_checkpoint_specs {
+        let cp = fluxd_chainstate::assumeutxo::parse_checkpoint_spec(network, spec)
+            .map_err(|err| format!("invalid --assumeutxo-checkpoint '{spec}': {err}"))?;
+        assumeutxo_checkpoints.push(cp);
+    }
+
     Ok(CliAction::Run(Config {
         backend,
         data_dir,
@@ -14830,6 +14955,8 @@ where
         db_integrity,
         snapshot_action,
         snapshot_expected_checksum,
+        snapshot_background_verify,
+        assumeutxo_checkpoints,
         miner_address,
         tx_confirm_target,
         scan_flatfiles,
@@ -15238,7 +15365,7 @@ fn usage() -> String {
         "  scan-supply     Alias for --scan-supply",
         "  scan-fluxnodes  Alias for --scan-fluxnodes",
         "  snapshot export <file>   Export a consensus snapshot (prints file_sha256 for verification)",
-        "  snapshot import <file> [--expected-checksum <sha256>]  Import a snapshot into an empty DB",
+        "  snapshot import <file> [--expected-checksum <sha256>] [--background-verify] [--assumeutxo-checkpoint <spec>]  Import a snapshot into an empty DB",
         "  snapshot inspect <file>  Inspect snapshot header metadata without modifying DB",
         "",
         "Options:",
@@ -15251,6 +15378,8 @@ fn usage() -> String {
         "  --conf  Config file path (default: <data-dir>/flux.conf)",
         "  --params-dir    Shielded params directory (default: ~/.zcash-params)",
         "  --expected-checksum <sha256>  Verify full-file SHA-256 (file_sha256 / sha256sum) during `snapshot import`",
+        "  --background-verify  Activate AssumeUTXO mode on `snapshot import` so startup verifies blocks 0..=snapshot_height in the background",
+        "  --assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]  Pin a trusted AssumeUTXO snapshot checkpoint (repeatable)",
         "  --profile  Apply a preset for sync/DB/worker tuning (low|default|high)",
         "  --log-level  Log verbosity (error|warn|info|debug|trace) (default: info)",
         "  --log-format  Log output format (text|json) (default: text)",
@@ -16326,6 +16455,9 @@ mod tests {
             "/tmp/snap.fluxsnap",
             "--expected-checksum",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--background-verify",
+            "--assumeutxo-checkpoint",
+            "42:00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         ])
         .expect("snapshot import")
         {
@@ -16338,9 +16470,20 @@ mod tests {
                     cfg.snapshot_expected_checksum.as_deref(),
                     Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
                 );
+                assert!(cfg.snapshot_background_verify);
+                assert_eq!(cfg.assumeutxo_checkpoints.len(), 1);
+                assert_eq!(cfg.assumeutxo_checkpoints[0].height, 42);
             }
             _ => panic!("expected Run"),
         }
+        assert!(parse(&[
+            "snapshot",
+            "import",
+            "/tmp/snap.fluxsnap",
+            "--assumeutxo-checkpoint",
+            "bad-spec",
+        ])
+        .is_err());
         match parse(&["snapshot", "inspect", "/tmp/snap.fluxsnap"]).expect("snapshot inspect") {
             CliAction::SnapshotInspect(path) => {
                 assert_eq!(path, PathBuf::from("/tmp/snap.fluxsnap"));

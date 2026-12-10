@@ -21,6 +21,7 @@ and how they affect behavior.
   - Layout:
     - `db/` - Fjall keyspace.
     - `blocks/` - flatfile block store.
+    - `assumeutxo-verify/` - isolated temporary verification store while background AssumeUTXO validation is active (automatically removed once verified).
     - `peers.dat` - persisted peer address manager (success/fail stats, last-seen, last-height).
     - `onion_peers.dat` - isolated Tor v3 `.onion` peer book learned via BIP 155 `addrv2` (Tor/proxy mode only; mode `0600`).
     - `onion_v3_private_key` - persistent Ed25519-V3 Tor hidden service key created by `--tor-listen` (mode `0600`).
@@ -86,6 +87,7 @@ Currently supported keys:
 - `logformat` (`text|json`)
 - `logtimestamps` (`1|0`)
 - `addnode` (repeatable; `ip`/`ip:port` or `host`/`host:port`)
+- `assumeutxocheckpoint` (repeatable; `<height>:<blockhash>:<file_sha256>[:<state_commitment>]` pinned AssumeUTXO snapshot checkpoint)
 - `mineraddress` (default coinbase/miner address for `getblocktemplate`)
 - `electrumaddr` (`host:port`; enables built-in Electrum 1.4 JSON-RPC TCP server; maps to `--electrum-addr`)
 - `esploraaddr` (`host:port`; enables standalone Esplora-compatible REST API server; maps to `--esplora-addr`)
@@ -317,3 +319,16 @@ Endpoints:
 - `--scan-flatfiles` - scan flatfiles for index mismatches, then exit.
 - `--scan-supply` - scan blocks in the local DB and print coinbase totals, then exit.
 - `--scan-fluxnodes` - scan fluxnode records in the local DB and print summary stats, then exit.
+
+## Snapshots and AssumeUTXO
+
+- `snapshot export <file>` - export a consistent `FLUXSNAP` v1 state snapshot and print `file_sha256`.
+- `snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>]`
+  - Imports a snapshot into an empty database while verifying the full-file SHA-256 checksum in a single pass.
+  - `--background-verify` activates AssumeUTXO mode: records the deterministic UTXO and FluxNode state commitment so the daemon serves tip sync, RPCs, and mempool immediately while validating blocks `0..=snapshot_height` from genesis in an isolated background store.
+  - Refuses unauthenticated imports under `--background-verify` unless `--expected-checksum` or a matching `--assumeutxo-checkpoint` is provided.
+- `--assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]`
+  - Repeatable operator-pinned AssumeUTXO checkpoint (also configurable via `assumeutxocheckpoint=` in `flux.conf`).
+- RPCs:
+  - `getchainstates` - inspect active chainstate status, `snapshot_blockhash`, `background_validation_height`, `background_validation_progress`, and verification status (`active_validating`, `verified`, or `mismatch`).
+  - `loadtxoutset <path> <expected_sha256> [background_verify=true]` - activate an authenticated snapshot over JSON-RPC into an empty database.

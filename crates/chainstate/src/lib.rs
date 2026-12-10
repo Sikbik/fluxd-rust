@@ -3,6 +3,7 @@
 pub mod address_deltas;
 pub mod address_index;
 pub mod anchors;
+pub mod assumeutxo;
 pub mod blockindex;
 pub mod filemeta;
 pub mod flatfiles;
