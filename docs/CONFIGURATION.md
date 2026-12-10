@@ -82,6 +82,8 @@ Currently supported keys:
 - `logtimestamps` (`1|0`)
 - `addnode` (repeatable; `ip`/`ip:port` or `host`/`host:port`)
 - `mineraddress` (default coinbase/miner address for `getblocktemplate`)
+- `electrumaddr` (`host:port`; enables built-in Electrum 1.4 JSON-RPC TCP server; maps to `--electrum-addr`)
+- `esploraaddr` (`host:port`; enables standalone Esplora-compatible REST API server; maps to `--esplora-addr`)
 - `testnet=1` / `regtest=1` (network selection; CLI `--network ...` overrides)
 
 RPC allowlist notes:
@@ -274,6 +276,25 @@ Endpoints:
 - `/stats` - JSON stats.
 - `/metrics` - Prometheus-style plaintext metrics (derived from `/stats`).
 - `/healthz` - simple liveness probe.
+- `/esplora/...` - Esplora-compatible REST API mounted alongside the dashboard (see below).
+
+## Light-wallet servers (Electrum & Esplora)
+
+- `--electrum-addr IP:PORT` (`flux.conf`: `electrumaddr=IP:PORT`)
+  - Opt-in built-in Electrum Protocol 1.4 JSON-RPC TCP server (for example `127.0.0.1:50001`).
+  - Supports single and batch JSON-RPC 2.0 requests (capped at 64 items per batch, 256 KiB max line length), header & scripthash subscriptions, transaction lookup/merkle proof/broadcast, fee estimation, and mempool fee histograms.
+- `--esplora-addr IP:PORT` (`flux.conf`: `esploraaddr=IP:PORT`)
+  - Optional standalone Esplora-compatible HTTP REST server (also mounted under `/esplora/...` whenever `--dashboard-addr` is enabled).
+  - Endpoints:
+    - `GET /blocks/tip/height`, `GET /blocks/tip/hash`, `GET /block/:hash`, `GET /block-height/:height`
+    - `GET /tx/:txid`, `GET /tx/:txid/hex`, `GET /tx/:txid/status`, `POST /tx`
+    - `GET /address/:address`, `GET /address/:address/utxo`, `GET /address/:address/txs`
+    - `GET /scripthash/:scripthash`, `GET /scripthash/:scripthash/utxo`, `GET /scripthash/:scripthash/txs`
+    - `GET /fee-estimates`, `GET /mempool`
+- Index requirements:
+  - Start the node with `--explorer` (or `--txindex --addressindex`) for confirmed transaction lookups and scripthash/address queries; without those indexes enabled, affected endpoints return a clear error rather than scanning the full UTXO set.
+- Privacy note:
+  - When `--tor` privacy mode is enabled, bind `--electrum-addr`, `--esplora-addr`, and `--dashboard-addr` to loopback (`127.0.0.1`); binding to a non-loopback address logs a startup warning.
 
 ## Maintenance modes
 

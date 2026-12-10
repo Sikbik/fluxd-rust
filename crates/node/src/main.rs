@@ -44,6 +44,7 @@ pub mod bip324;
 mod cli;
 mod dashboard;
 mod db_info;
+pub mod electrum;
 mod fee_estimator;
 mod mempool;
 mod p2p;
@@ -405,6 +406,8 @@ struct Config {
     tui_auto_attach: bool,
     tui_start_in_setup: bool,
     dashboard_addr: Option<SocketAddr>,
+    electrum_addr: Option<SocketAddr>,
+    esplora_addr: Option<SocketAddr>,
     db_cache_bytes: Option<u64>,
     db_write_buffer_bytes: Option<u64>,
     db_journal_bytes: Option<u64>,
@@ -3185,6 +3188,43 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         status_interval_secs,
     );
 
+    let electrum_ctx = Arc::new(electrum::ElectrumContext {
+        chainstate: Arc::clone(&chainstate),
+        mempool: Arc::clone(&mempool),
+        mempool_policy: Arc::clone(&mempool_policy),
+        mempool_metrics: Arc::clone(&mempool_metrics),
+        fee_estimator: Arc::clone(&fee_estimator),
+        mempool_flags: flags.clone(),
+        chain_params: Arc::clone(&params),
+        tx_announce: tx_announce.clone(),
+        block_announce: block_announce.clone(),
+    });
+
+    if let Some(addr) = dashboard_addr {
+        if let Some(warn) = electrum::non_loopback_tor_warning("--dashboard-addr", addr, config.tor)
+        {
+            log_warn!("{warn}");
+        }
+    }
+    if let Some(addr) = config.electrum_addr {
+        if let Some(warn) = electrum::non_loopback_tor_warning("--electrum-addr", addr, config.tor)
+        {
+            log_warn!("{warn}");
+        }
+    }
+    if let Some(addr) = config.esplora_addr {
+        if let Some(warn) = electrum::non_loopback_tor_warning("--esplora-addr", addr, config.tor) {
+            log_warn!("{warn}");
+        }
+    }
+    if (config.electrum_addr.is_some() || config.esplora_addr.is_some())
+        && (!chainstate.options().index_tx || !chainstate.options().index_address)
+    {
+        log_warn!(
+            "Electrum/Esplora server enabled without --txindex/--addressindex; enable --explorer (or --txindex --addressindex) for full transaction and scripthash queries"
+        );
+    }
+
     let _dashboard_addr_guard = if let Some(addr) = dashboard_addr {
         let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
         let _ = fs::write(&dash_addr_path, format!("{addr}\n"));
@@ -3198,6 +3238,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let mempool_metrics = Arc::clone(&mempool_metrics);
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
+        let esplora_ctx = Arc::clone(&electrum_ctx);
         let dash_shutdown = shutdown_rx.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3220,6 +3261,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     network,
                     backend,
                     start_time,
+                    esplora_ctx,
                     dash_shutdown,
                 )
                 .await
@@ -3234,6 +3276,26 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     } else {
         None
     };
+
+    if let Some(addr) = config.electrum_addr {
+        let ctx = Arc::clone(&electrum_ctx);
+        let electrum_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = electrum::serve_electrum(addr, ctx, electrum_shutdown).await {
+                log_error!("{err}");
+            }
+        });
+    }
+
+    if let Some(addr) = config.esplora_addr {
+        let ctx = Arc::clone(&electrum_ctx);
+        let esplora_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = electrum::serve_esplora(addr, ctx, esplora_shutdown).await {
+                log_error!("{err}");
+            }
+        });
+    }
 
     let mut tor_hidden_service_handle: Option<tokio::task::JoinHandle<()>> = None;
     if config.tor_listen && active_proxy.is_some() {
@@ -6960,7 +7022,7 @@ fn ensure_genesis<S: KeyValueStore>(
     Ok(())
 }
 
-fn build_genesis_block(params: &ChainParams) -> Result<Block, String> {
+pub(crate) fn build_genesis_block(params: &ChainParams) -> Result<Block, String> {
     let (nonce_hex, solution_hex, bits) = match params.network {
         Network::Mainnet => (
             GENESIS_MAINNET_NONCE_HEX,
@@ -12082,6 +12144,8 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             }
             "ssprelay" | "ssp-relay" => push_kv("--ssp-relay"),
             "ssprelayserver" | "ssp-relay-server" => push_kv("--ssp-relay-server"),
+            "electrumaddr" | "electrum-addr" => push_kv("--electrum-addr"),
+            "esploraaddr" | "esplora-addr" => push_kv("--esplora-addr"),
             // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
             "server" | "printtoconsole" | "shrinkdebugfile" => {
                 let _ = parse_cli_bool(arg, opt_val)?;
@@ -12233,6 +12297,10 @@ where
     let mut tui_explicit = false;
     let mut tui_attach: Option<String> = None;
     let mut dashboard_addr: Option<SocketAddr> = None;
+    let mut electrum_addr: Option<SocketAddr> = None;
+    let mut electrum_addr_set = false;
+    let mut esplora_addr: Option<SocketAddr> = None;
+    let mut esplora_addr_set = false;
     let mut db_cache_mb: u64 = DEFAULT_DB_CACHE_MB;
     let mut db_cache_set = false;
     let mut db_write_buffer_mb: u64 = DEFAULT_DB_WRITE_BUFFER_MB;
@@ -13257,6 +13325,28 @@ where
                         .map_err(|_| format!("invalid dashboard addr '{value}'\n{}", usage()))?,
                 );
             }
+            "--electrum-addr" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --electrum-addr\n{}", usage()))?;
+                electrum_addr = Some(
+                    value
+                        .parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid electrum addr '{value}'\n{}", usage()))?,
+                );
+                electrum_addr_set = true;
+            }
+            "--esplora-addr" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --esplora-addr\n{}", usage()))?;
+                esplora_addr = Some(
+                    value
+                        .parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid esplora addr '{value}'\n{}", usage()))?,
+                );
+                esplora_addr_set = true;
+            }
             "--help" | "-h" => return Ok(CliAction::PrintHelp),
             "--help-all" | "--advanced-help" => return Ok(CliAction::PrintAdvancedHelp),
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
@@ -13446,6 +13536,34 @@ where
                         )
                     })?;
                     ssp_relay_server = Some(parsed);
+                }
+            }
+        }
+        if !electrum_addr_set {
+            if let Some(raw) = conf.get("electrumaddr").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<SocketAddr>().map_err(|_| {
+                        format!(
+                            "invalid electrumaddr '{trimmed}' in {} (expected host:port)",
+                            conf_file.display()
+                        )
+                    })?;
+                    electrum_addr = Some(parsed);
+                }
+            }
+        }
+        if !esplora_addr_set {
+            if let Some(raw) = conf.get("esploraaddr").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<SocketAddr>().map_err(|_| {
+                        format!(
+                            "invalid esploraaddr '{trimmed}' in {} (expected host:port)",
+                            conf_file.display()
+                        )
+                    })?;
+                    esplora_addr = Some(parsed);
                 }
             }
         }
@@ -14089,6 +14207,8 @@ where
             "zmqpubfluxnodestatus",
             "ssprelay",
             "ssprelayserver",
+            "electrumaddr",
+            "esploraaddr",
             "ibdbatchmb",
         ];
         let mut unsupported: Vec<String> = conf
@@ -14446,6 +14566,8 @@ where
         tui_auto_attach: tui_explicit,
         tui_start_in_setup,
         dashboard_addr,
+        electrum_addr,
+        esplora_addr,
         db_cache_bytes,
         db_write_buffer_bytes,
         db_journal_bytes,
@@ -14889,7 +15011,9 @@ fn usage() -> String {
         "  --verify-workers  Pre-validation worker threads (0 = auto)",
         "  --verify-queue  Pre-validation queue depth (0 = auto)",
         "  --shielded-workers  Shielded verification threads (0 = auto)",
-        "  --dashboard-addr  Bind dashboard HTTP server (disabled by default)",
+        "  --dashboard-addr  Bind dashboard HTTP server (disabled by default; also mounts /esplora/...)",
+        "  --electrum-addr  Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. 127.0.0.1:50001)",
+        "  --esplora-addr  Bind standalone Esplora-compatible REST API server (e.g. 127.0.0.1:3000)",
     ]
     .join("\n")
 }
@@ -16753,5 +16877,55 @@ mod tests {
         assert_eq!(guard.len(), ADDR_BOOK_MAX);
         assert!(guard.contains_key(&fresh));
         assert!(guard.contains_key(&proven));
+    }
+
+    #[test]
+    fn electrum_and_esplora_addr_cli_and_conf_parsing() {
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-electrum-conf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("flux.conf");
+        fs::write(
+            &conf_path,
+            "electrumaddr=127.0.0.1:50001\nesploraaddr=127.0.0.1:3000\n",
+        )
+        .unwrap();
+
+        let action = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "--headless".to_string(),
+            ],
+            false,
+        )
+        .expect("parse conf");
+        let CliAction::Run(cfg) = action else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.electrum_addr, Some("127.0.0.1:50001".parse().unwrap()));
+        assert_eq!(cfg.esplora_addr, Some("127.0.0.1:3000".parse().unwrap()));
+
+        // CLI overrides flux.conf.
+        let action2 = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "--electrum-addr".to_string(),
+                "127.0.0.1:50002".to_string(),
+                "--esplora-addr=127.0.0.1:3001".to_string(),
+                "--headless".to_string(),
+            ],
+            false,
+        )
+        .expect("parse cli override");
+        let CliAction::Run(cfg2) = action2 else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg2.electrum_addr, Some("127.0.0.1:50002".parse().unwrap()));
+        assert_eq!(cfg2.esplora_addr, Some("127.0.0.1:3001".parse().unwrap()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -15536,7 +15536,7 @@ fn rpc_sendmany<S: fluxd_storage::KeyValueStore>(
     })
 }
 
-fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
+pub(crate) fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
     mempool_policy: &MempoolPolicy,
@@ -22108,7 +22108,7 @@ fn branch_len<S: fluxd_storage::KeyValueStore>(
     Ok(tip_height)
 }
 
-fn tx_to_json(tx: &Transaction, network: Network) -> Result<Value, RpcError> {
+pub(crate) fn tx_to_json(tx: &Transaction, network: Network) -> Result<Value, RpcError> {
     let txid = tx.txid().map_err(map_internal)?;
     let encoded = tx.consensus_encode().map_err(map_internal)?;
     let mut entry = json!({
@@ -35368,7 +35368,7 @@ fn network_name(network: Network) -> &'static str {
     }
 }
 
-fn difficulty_from_bits(bits: u32, params: &ChainParams) -> Result<f64, String> {
+pub(crate) fn difficulty_from_bits(bits: u32, params: &ChainParams) -> Result<f64, String> {
     let target = compact_to_u256(bits).map_err(|err| err.to_string())?;
     if target.is_zero() {
         return Ok(0.0);
@@ -35851,6 +35851,10 @@ impl RpcError {
             code,
             message: message.into(),
         }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 }
 

@@ -6186,6 +6186,13 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(self.address_index.scan(script_pubkey)?)
     }
 
+    pub fn address_outpoints_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+    ) -> Result<Vec<OutPoint>, ChainStateError> {
+        Ok(self.address_index.scan_by_script_hash(script_hash)?)
+    }
+
     /// Scans the live UTXO set (`Column::Utxo`) for all unspent outputs matching any
     /// `script_pubkey` in `scripts` without requiring `addressindex` to be enabled.
     pub fn scan_utxos_for_scripts(
@@ -6222,6 +6229,13 @@ impl<S: KeyValueStore> ChainState<S> {
         script_pubkey: &[u8],
     ) -> Result<Vec<crate::address_deltas::AddressDeltaEntry>, ChainStateError> {
         Ok(self.address_deltas.scan(script_pubkey)?)
+    }
+
+    pub fn address_deltas_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+    ) -> Result<Vec<crate::address_deltas::AddressDeltaEntry>, ChainStateError> {
+        Ok(self.address_deltas.scan_by_script_hash(script_hash)?)
     }
 
     pub fn address_delta_value_for_script_hash(
@@ -6269,6 +6283,16 @@ impl<S: KeyValueStore> ChainState<S> {
         visitor: &mut dyn FnMut(crate::address_deltas::AddressDeltaEntry) -> Result<(), StoreError>,
     ) -> Result<(), ChainStateError> {
         self.address_deltas.for_each(script_pubkey, visitor)?;
+        Ok(())
+    }
+
+    pub fn for_each_address_delta_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+        visitor: &mut dyn FnMut(crate::address_deltas::AddressDeltaEntry) -> Result<(), StoreError>,
+    ) -> Result<(), ChainStateError> {
+        self.address_deltas
+            .for_each_by_script_hash(script_hash, visitor)?;
         Ok(())
     }
 
