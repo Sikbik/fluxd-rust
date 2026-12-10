@@ -9378,13 +9378,6 @@ fn rpc_validateaddress(
     Ok(Value::Object(out))
 }
 
-fn load_or_create_ssp_store(data_dir: &Path) -> Result<crate::ssp::SspVaultState, String> {
-    match crate::ssp::SspVaultState::load(data_dir)? {
-        Some(existing) => Ok(existing),
-        None => crate::ssp::SspVaultState::generate_new(Some(&crate::configured_ssp_relay_url())),
-    }
-}
-
 fn resolve_pq_signing_key(
     wallet: &Mutex<Wallet>,
     pubkey: &secp256k1::PublicKey,
@@ -9404,8 +9397,8 @@ fn resolve_pq_signing_key(
     if wallet_key.is_some() {
         return Ok(wallet_key);
     }
-    if let Ok(Some(store)) = crate::ssp::SspVaultState::load(&data_dir) {
-        if let Some(sk) = store.derive_pq_signing_key_for_pubkey(pubkey_bytes, network, hint) {
+    if let Ok(Some(store)) = crate::pq_vault::PqVaultStore::load_or_migrate(&data_dir) {
+        if let Some(sk) = store.derive_signing_key_for_pubkey(pubkey_bytes, network, hint) {
             return Ok(Some(sk));
         }
     }
@@ -9484,10 +9477,10 @@ fn rpc_createpqvault(
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         guard.data_dir()
     };
-    let mut store = load_or_create_ssp_store(&wallet_data_dir)
+    let mut store = crate::pq_vault::PqVaultStore::load_or_create(&wallet_data_dir)
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
     let (vault, rec) = store
-        .allocate_deterministic_pq_single(chain_params.network, unix_now_secs())
+        .allocate_deterministic_single(chain_params.network, unix_now_secs())
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
     store
         .save(&wallet_data_dir)
@@ -9736,27 +9729,20 @@ fn unix_now_secs() -> u64 {
 }
 
 fn record_pq_vault_in_store(data_dir: &Path, rec: crate::ssp::PqVaultRecord) {
-    let mut store = match crate::ssp::SspVaultState::load(data_dir) {
-        Ok(Some(existing)) => existing,
-        _ => {
-            match crate::ssp::SspVaultState::generate_new(Some(&crate::configured_ssp_relay_url()))
-            {
-                Ok(fresh) => fresh,
-                Err(_) => return,
-            }
-        }
+    let Ok(mut store) = crate::pq_vault::PqVaultStore::load_or_create(data_dir) else {
+        return;
     };
-    store.pq_vaults.retain(|v| v.address != rec.address);
-    store.pq_vaults.push(rec);
+    store.vaults.retain(|v| v.address != rec.address);
+    store.vaults.push(rec);
     let _ = store.save(data_dir);
 }
 
 pub(crate) fn mark_pq_vault_spent_in_store(data_dir: &Path, address: &str, txid: &str) {
-    let Ok(Some(mut store)) = crate::ssp::SspVaultState::load(data_dir) else {
+    let Ok(Some(mut store)) = crate::pq_vault::PqVaultStore::load_or_migrate(data_dir) else {
         return;
     };
     let mut changed = false;
-    for vault in &mut store.pq_vaults {
+    for vault in &mut store.vaults {
         if vault.address == address {
             vault.archived = true;
             vault.spent_txid = Some(txid.to_string());
@@ -10160,10 +10146,10 @@ fn rpc_createpqmultisigvault(
                 .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
             guard.data_dir()
         };
-        let mut store = load_or_create_ssp_store(&wallet_data_dir)
+        let mut store = crate::pq_vault::PqVaultStore::load_or_create(&wallet_data_dir)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         let (vault, rec) = store
-            .allocate_deterministic_pq_multisig(chain_params.network, unix_now_secs())
+            .allocate_deterministic_multisig(chain_params.network, unix_now_secs())
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         store
             .save(&wallet_data_dir)
@@ -10529,35 +10515,56 @@ pub(crate) struct PqRecoverSummary {
 }
 
 fn rpc_getpqseed(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, RpcError> {
-    ensure_no_params(&params)?;
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "getpqseed expects 0 or 1 parameter ([generate_new: bool])",
+        ));
+    }
+    let generate_new = match params.first() {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "generate_new must be a boolean")
+        })?,
+    };
     let data_dir = {
         let guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         guard.data_dir()
     };
-    let store = load_or_create_ssp_store(&data_dir)
+    let mut store = crate::pq_vault::PqVaultStore::load_or_create(&data_dir)
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-    if !crate::ssp::SspVaultState::path_for(&data_dir).exists() {
+    if generate_new {
+        store
+            .rotate_new_seed()
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         store
             .save(&data_dir)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
     }
+    let words = store
+        .mnemonic_24()
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let mnemonic = words.join(" ");
     let deterministic_vaults = store
-        .pq_vaults
+        .vaults
         .iter()
         .filter(|v| v.derivation_index.is_some())
         .count();
-    let legacy_random_vaults = store.pq_vaults.len().saturating_sub(deterministic_vaults);
+    let legacy_random_vaults = store.vaults.len().saturating_sub(deterministic_vaults);
 
     Ok(json!({
+        "mnemonic": mnemonic,
+        "words": words,
         "masterSeedHex": store.master_seed_hex,
-        "nextSingleIndex": store.next_pq_single_index,
-        "nextMultisigIndex": store.next_pq_multisig_index,
+        "nextSingleIndex": store.next_single_index,
+        "nextMultisigIndex": store.next_multisig_index,
         "deterministicVaults": deterministic_vaults,
         "legacyRandomVaults": legacy_random_vaults,
-        "vaultFile": crate::ssp::SspVaultState::path_for(&data_dir).display().to_string(),
-        "backupWarning": "Store masterSeedHex offline securely (64 hex chars / 256 bits). Anyone with this seed can reconstruct and spend all deterministic PQ vaults and SSP keys. Never share it."
+        "rotated": generate_new,
+        "vaultFile": crate::pq_vault::PqVaultStore::path_for(&data_dir).display().to_string(),
+        "backupWarning": "Write down your 24-word BIP-39 phrase offline. Anyone with this seed can reconstruct and spend all deterministic Post-Quantum vaults. Never share or screenshot it."
     }))
 }
 
@@ -10565,7 +10572,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
     wallet: &Mutex<Wallet>,
-    seed_hex_override: Option<&str>,
+    seed_input_override: Option<&str>,
     gap_limit: u32,
     force_count: u32,
     network: Network,
@@ -10581,44 +10588,30 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         guard.data_dir()
     };
 
-    let existing = crate::ssp::SspVaultState::load(&data_dir)?;
-    let mut store = match seed_hex_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(seed_hex) => {
-            let mut raw = crate::ssp::hex_decode(seed_hex)
-                .map_err(|_| "invalid master seed hex (expected 64 hex characters)".to_string())?;
-            if raw.len() < 16 {
-                zeroize::Zeroize::zeroize(&mut raw);
-                return Err(
-                    "master seed must be at least 16 bytes (32 hex chars; 64 hex chars standard)"
-                        .to_string(),
-                );
-            }
+    let existing = crate::pq_vault::PqVaultStore::load_or_migrate(&data_dir)?;
+    let mut store = match seed_input_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(seed_input) => {
+            let mut raw = crate::pq_vault::parse_pq_seed_input(seed_input)?;
             let normalized_hex = crate::ssp::hex_encode(&raw);
             let st = match existing {
                 Some(prev) if prev.master_seed_hex.eq_ignore_ascii_case(&normalized_hex) => prev,
                 Some(prev) => {
-                    let mut fresh =
-                        crate::ssp::SspVaultState::from_seed(&raw, Some(&prev.relay_url))?;
-                    for legacy in prev.pq_vaults {
+                    let mut fresh = crate::pq_vault::PqVaultStore::from_seed(&raw)?;
+                    for legacy in prev.vaults {
                         if legacy.derivation_index.is_none() {
-                            fresh.pq_vaults.push(legacy);
+                            fresh.vaults.push(legacy);
                         }
                     }
                     fresh
                 }
-                None => crate::ssp::SspVaultState::from_seed(
-                    &raw,
-                    Some(&crate::configured_ssp_relay_url()),
-                )?,
+                None => crate::pq_vault::PqVaultStore::from_seed(&raw)?,
             };
             zeroize::Zeroize::zeroize(&mut raw);
             st
         }
         None => match existing {
             Some(prev) => prev,
-            None => {
-                crate::ssp::SspVaultState::generate_new(Some(&crate::configured_ssp_relay_url()))?
-            }
+            None => crate::pq_vault::PqVaultStore::generate_new()?,
         },
     };
 
@@ -10630,12 +10623,12 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let mut scanned_single: u32 = 0;
     let mut scanned_multisig: u32 = 0;
     let mut target_single: u32 = store
-        .next_pq_single_index
+        .next_single_index
         .max(force_count)
         .saturating_add(gap_limit)
         .min(MAX_SCAN_INDICES);
     let mut target_multisig: u32 = store
-        .next_pq_multisig_index
+        .next_multisig_index
         .max(force_count)
         .saturating_add(gap_limit)
         .min(MAX_SCAN_INDICES);
@@ -10719,12 +10712,12 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         .map(|h| h.saturating_add(1))
         .unwrap_or(0)
         .max(force_count)
-        .max(store.next_pq_single_index);
+        .max(store.next_single_index);
     let keep_multisig = highest_funded_multisig
         .map(|h| h.saturating_add(1))
         .unwrap_or(0)
         .max(force_count)
-        .max(store.next_pq_multisig_index);
+        .max(store.next_multisig_index);
 
     let now = unix_now_secs();
     let mut redeem_scripts_to_import: Vec<Vec<u8>> = Vec::new();
@@ -10768,7 +10761,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             utxo_count: bal.utxo_count,
         });
         upsert(
-            &mut store.pq_vaults,
+            &mut store.vaults,
             crate::ssp::PqVaultRecord {
                 kind: "pq_1of1".to_string(),
                 address: spec.address.clone(),
@@ -10807,7 +10800,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             utxo_count: bal.utxo_count,
         });
         upsert(
-            &mut store.pq_vaults,
+            &mut store.vaults,
             crate::ssp::PqVaultRecord {
                 kind: "pq_2of2_multisig".to_string(),
                 address: spec.address.clone(),
@@ -10823,8 +10816,8 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         );
     }
 
-    store.next_pq_single_index = store.next_pq_single_index.max(keep_single);
-    store.next_pq_multisig_index = store.next_pq_multisig_index.max(keep_multisig);
+    store.next_single_index = store.next_single_index.max(keep_single);
+    store.next_multisig_index = store.next_multisig_index.max(keep_multisig);
     store.save(&data_dir)?;
 
     if !redeem_scripts_to_import.is_empty() {
@@ -11419,6 +11412,12 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
     let balance_zat =
         ssp_spendable_balance(chainstate, mempool, &vault, chain_params.network).unwrap_or(0);
 
+    let pq_vaults = crate::pq_vault::PqVaultStore::load_or_migrate(&data_dir)
+        .ok()
+        .flatten()
+        .map(|s| s.vaults)
+        .unwrap_or_default();
+
     Ok(json!({
         "initialized": true,
         "relayUrl": vault.relay_url,
@@ -11435,8 +11434,8 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
             "address": a.address,
             "redeemScript": hex_bytes(&a.redeem_script),
         })).collect::<Vec<_>>(),
-        "pqVaultCount": vault.pq_vaults.len(),
-        "pqVaults": vault.pq_vaults.iter().map(|v| json!({
+        "pqVaultCount": pq_vaults.len(),
+        "pqVaults": pq_vaults.iter().map(|v| json!({
             "kind": v.kind,
             "address": v.address,
             "commits": v.commits_hex,
@@ -34931,9 +34930,15 @@ mod hardening_tests {
 
         let seed_info = rpc_getpqseed(&wallet_orig, vec![]).expect("getpqseed");
         let seed_hex = seed_info["masterSeedHex"].as_str().unwrap().to_string();
+        let mnemonic = seed_info["mnemonic"].as_str().unwrap().to_string();
         assert_eq!(seed_hex.len(), 64);
+        assert_eq!(mnemonic.split_whitespace().count(), 24);
         assert_eq!(seed_info["deterministicVaults"], json!(2));
         assert_eq!(seed_info["legacyRandomVaults"], json!(0));
+        assert!(seed_info["vaultFile"]
+            .as_str()
+            .unwrap()
+            .ends_with("pq_vault.json"));
 
         let spk1 = bytes_from_hex(v1["scriptPubKey"].as_str().unwrap()).unwrap();
         let spk2 = bytes_from_hex(v2["scriptPubKey"].as_str().unwrap()).unwrap();
@@ -34998,11 +35003,12 @@ mod hardening_tests {
             .generate_new_address(true)
             .unwrap();
         let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        // Recover using the 24-word BIP-39 mnemonic phrase!
         let recovered = rpc_recoverpqvaults(
             &chainstate,
             &mempool,
             &wallet_fresh,
-            vec![json!(seed_hex), json!(5)],
+            vec![json!(mnemonic), json!(5)],
             &params,
         )
         .expect("recoverpqvaults");
@@ -35011,10 +35017,10 @@ mod hardening_tests {
         assert_eq!(recovered["totalConfirmed"], json!(12.0));
 
         // 4. Verify BOTH recovered vaults can be swept on the fresh machine WITHOUT wallet.dat keys!
-        let fresh_store = crate::ssp::SspVaultState::load(&dir_fresh)
+        let fresh_store = crate::pq_vault::PqVaultStore::load(&dir_fresh)
             .unwrap()
-            .expect("recovered ssp_vault.json");
-        assert_eq!(fresh_store.pq_vaults.len(), 2);
+            .expect("recovered pq_vault.json");
+        assert_eq!(fresh_store.vaults.len(), 2);
 
         let policy = MempoolPolicy::standard(1_000, true);
         let metrics = MempoolMetrics::default();
@@ -35025,7 +35031,7 @@ mod hardening_tests {
         };
         let (tx_announce, _rx) = broadcast::channel(8);
 
-        for rec in &fresh_store.pq_vaults {
+        for rec in &fresh_store.vaults {
             let outcome = sweep_pq_vault_record(
                 &chainstate,
                 &mempool,
@@ -35046,12 +35052,12 @@ mod hardening_tests {
             assert!(outcome.sent_zat > 0);
         }
 
-        // Confirm both vaults were auto-archived on spend.
-        let after = crate::ssp::SspVaultState::load(&dir_fresh)
+        // Confirm both vaults were auto-archived on spend in dedicated pq_vault.json.
+        let after = crate::pq_vault::PqVaultStore::load(&dir_fresh)
             .unwrap()
             .unwrap();
         assert!(after
-            .pq_vaults
+            .vaults
             .iter()
             .all(|v| v.archived && v.spent_txid.is_some()));
 

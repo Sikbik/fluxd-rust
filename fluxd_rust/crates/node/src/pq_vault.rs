@@ -21,6 +21,10 @@
 //! - **Single-use discipline**: Once spent, both the preimage and public key become public;
 //!   vaults MUST NEVER be reused after spending.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
 use fluxd_consensus::params::Network;
 use fluxd_consensus::Hash256;
 use fluxd_primitives::address::script_pubkey_to_address;
@@ -30,11 +34,14 @@ use fluxd_script::interpreter::{verify_script, STANDARD_SCRIPT_VERIFY_FLAGS};
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
 use rand::RngCore;
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 pub const PQ_VAULT_PREIMAGE_LEN: usize = 32;
 pub const PQ_VAULT_REDEEM_SCRIPT_LEN: usize = 70;
 pub const PQ_MULTISIG_REDEEM_SCRIPT_LEN: usize = 141;
+pub const PQ_VAULT_FILE_NAME: &str = "pq_vault.json";
+const BIP39_ENGLISH_RAW: &str = include_str!("bip39_english.txt");
 
 const OP_0: u8 = 0x00;
 const OP_2: u8 = 0x52;
@@ -620,6 +627,387 @@ pub fn assemble_pq_multisig_input(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// BIP-39 English 24-Word / 12-Word Entropy Codec (Official 2048-Word List)
+// ---------------------------------------------------------------------------
+
+fn bip39_wordlist() -> &'static [&'static str] {
+    static WORDS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        let words: Vec<&'static str> = BIP39_ENGLISH_RAW
+            .lines()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .collect();
+        debug_assert_eq!(words.len(), 2048);
+        words
+    })
+}
+
+/// Encodes 256-bit (32-byte) entropy into its canonical 24-word BIP-39 English mnemonic.
+pub fn entropy_to_bip39_24(entropy: &[u8; 32]) -> Vec<&'static str> {
+    let wordlist = bip39_wordlist();
+    let checksum = sha256(entropy)[0];
+    let mut bits = [0u8; 33];
+    bits[..32].copy_from_slice(entropy);
+    bits[32] = checksum;
+
+    let mut words = Vec::with_capacity(24);
+    for word_idx in 0..24usize {
+        let bit_offset = word_idx * 11;
+        let mut index: usize = 0;
+        for b in 0..11usize {
+            let pos = bit_offset + b;
+            let bit = (bits[pos / 8] >> (7 - (pos % 8))) & 1;
+            index = (index << 1) | (bit as usize);
+        }
+        words.push(wordlist[index]);
+    }
+    bits.zeroize();
+    words
+}
+
+/// Decodes a 24-word (256-bit) or 12-word (128-bit) BIP-39 English mnemonic and verifies its
+/// SHA-256 checksum.
+pub fn bip39_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
+    let wordlist = bip39_wordlist();
+    let raw_words: Vec<String> = phrase
+        .split_whitespace()
+        .map(|w| w.trim().to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let (entropy_bytes, checksum_bits) = match raw_words.len() {
+        24 => (32usize, 8usize),
+        12 => (16usize, 4usize),
+        other => {
+            return Err(format!(
+                "expected 24 BIP-39 words (or 12 words), got {other} word(s)"
+            ));
+        }
+    };
+
+    let total_bits = raw_words.len() * 11;
+    let total_bytes = total_bits.div_ceil(8);
+    let mut buf = vec![0u8; total_bytes];
+    let mut bit_pos = 0usize;
+
+    for (pos, word) in raw_words.iter().enumerate() {
+        let idx = wordlist.binary_search(&word.as_str()).map_err(|_| {
+            format!(
+                "word #{} ('{word}') is not in the BIP-39 English wordlist",
+                pos + 1
+            )
+        })?;
+        for b in (0..11usize).rev() {
+            if ((idx >> b) & 1) != 0 {
+                buf[bit_pos / 8] |= 1u8 << (7 - (bit_pos % 8));
+            }
+            bit_pos += 1;
+        }
+    }
+
+    let entropy = buf[..entropy_bytes].to_vec();
+    let expected_hash = sha256(&entropy)[0];
+    let checksum_mask = if checksum_bits == 8 { 0xffu8 } else { 0xf0u8 };
+    let actual_checksum = buf[entropy_bytes] & checksum_mask;
+    let expected_checksum = expected_hash & checksum_mask;
+    buf.zeroize();
+
+    if actual_checksum != expected_checksum {
+        return Err(
+            "invalid BIP-39 seed phrase checksum (check word order and spelling)".to_string(),
+        );
+    }
+    Ok(entropy)
+}
+
+/// Parses user-supplied PQ recovery seed input as either a BIP-39 24/12-word phrase OR raw hex.
+pub fn parse_pq_seed_input(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("PQ seed cannot be empty".to_string());
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return bip39_to_entropy(trimmed);
+    }
+    let raw = crate::ssp::hex_decode(trimmed).map_err(|_| {
+        "invalid PQ seed (paste a 24-word BIP-39 phrase or a 64-character hex seed)".to_string()
+    })?;
+    if raw.len() < 16 {
+        return Err("hex PQ seed must be at least 16 bytes (64 hex chars standard)".to_string());
+    }
+    Ok(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Post-Quantum Vault Store (`pq_vault.json`, independent of SSP)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqVaultStore {
+    #[serde(default = "default_pq_store_version")]
+    pub version: u32,
+    pub master_seed_hex: String,
+    #[serde(default)]
+    pub next_single_index: u32,
+    #[serde(default)]
+    pub next_multisig_index: u32,
+    #[serde(default)]
+    pub vaults: Vec<crate::ssp::PqVaultRecord>,
+}
+
+fn default_pq_store_version() -> u32 {
+    1
+}
+
+impl PqVaultStore {
+    pub fn path_for(data_dir: &Path) -> PathBuf {
+        data_dir.join(PQ_VAULT_FILE_NAME)
+    }
+
+    pub fn generate_new() -> Result<Self, String> {
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        let store = Self::from_seed(&seed)?;
+        seed.zeroize();
+        Ok(store)
+    }
+
+    pub fn from_seed(seed: &[u8]) -> Result<Self, String> {
+        if seed.len() < 16 {
+            return Err("PQ master seed must be at least 16 bytes".to_string());
+        }
+        Ok(Self {
+            version: 1,
+            master_seed_hex: crate::ssp::hex_encode(seed),
+            next_single_index: 0,
+            next_multisig_index: 0,
+            vaults: Vec::new(),
+        })
+    }
+
+    pub fn master_seed_bytes(&self) -> Result<Vec<u8>, String> {
+        let raw = crate::ssp::hex_decode(&self.master_seed_hex)?;
+        if raw.len() < 16 {
+            return Err("PQ master_seed_hex is too short".to_string());
+        }
+        Ok(raw)
+    }
+
+    /// Returns the canonical 24-word BIP-39 mnemonic for this store's 256-bit seed.
+    pub fn mnemonic_24(&self) -> Result<Vec<&'static str>, String> {
+        let mut raw = self.master_seed_bytes()?;
+        let arr: [u8; 32] = raw
+            .clone()
+            .try_into()
+            .map_err(|_| "PQ master seed is not 32 bytes (256 bits)".to_string())?;
+        raw.zeroize();
+        Ok(entropy_to_bip39_24(&arr))
+    }
+
+    /// Rotates to a brand-new CSPRNG 256-bit PQ seed. Preserves any legacy random PQ vaults
+    /// (whose keys live in `wallet.dat`) and resets deterministic derivation indices to 0.
+    pub fn rotate_new_seed(&mut self) -> Result<(), String> {
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        self.master_seed_hex = crate::ssp::hex_encode(&seed);
+        seed.zeroize();
+        self.next_single_index = 0;
+        self.next_multisig_index = 0;
+        self.vaults.retain(|v| v.derivation_index.is_none());
+        Ok(())
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Option<Self>, String> {
+        let path = Self::path_for(data_dir);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let state: Self =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        Ok(Some(state))
+    }
+
+    /// Loads `pq_vault.json`, transparently migrating any PQ vaults that previously lived inside
+    /// `ssp_vault.json` into a dedicated `pq_vault.json` with its own independent 256-bit seed.
+    pub fn load_or_migrate(data_dir: &Path) -> Result<Option<Self>, String> {
+        if let Some(existing) = Self::load(data_dir)? {
+            return Ok(Some(existing));
+        }
+        let Ok(Some(mut ssp)) = crate::ssp::SspVaultState::load(data_dir) else {
+            return Ok(None);
+        };
+        if ssp.pq_vaults.is_empty() {
+            return Ok(None);
+        }
+
+        let has_det = ssp.pq_vaults.iter().any(|v| v.derivation_index.is_some());
+        let mut store = if has_det {
+            // Preserve the seed that derived already-created deterministic PQ vaults.
+            let mut seed = ssp.master_seed_bytes()?;
+            let mut s = Self::from_seed(&seed)?;
+            seed.zeroize();
+            s.next_single_index = ssp.next_pq_single_index;
+            s.next_multisig_index = ssp.next_pq_multisig_index;
+            s
+        } else {
+            // Only legacy random vaults existed — give PQ its own independent 256-bit seed!
+            Self::generate_new()?
+        };
+
+        store.vaults = std::mem::take(&mut ssp.pq_vaults);
+        ssp.next_pq_single_index = 0;
+        ssp.next_pq_multisig_index = 0;
+        store.save(data_dir)?;
+        let _ = ssp.save(data_dir);
+        Ok(Some(store))
+    }
+
+    pub fn load_or_create(data_dir: &Path) -> Result<Self, String> {
+        if let Some(existing) = Self::load_or_migrate(data_dir)? {
+            return Ok(existing);
+        }
+        let fresh = Self::generate_new()?;
+        fresh.save(data_dir)?;
+        Ok(fresh)
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(data_dir)
+            .map_err(|e| format!("failed to create {}: {e}", data_dir.display()))?;
+        let path = Self::path_for(data_dir);
+        let tmp = data_dir.join(format!("{PQ_VAULT_FILE_NAME}.tmp"));
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize pq vault: {e}"))?;
+        fs::write(&tmp, json).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, &path).map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn allocate_deterministic_single(
+        &mut self,
+        network: Network,
+        created_at: u64,
+    ) -> Result<(PqVaultSpec, crate::ssp::PqVaultRecord), String> {
+        let mut seed = self.master_seed_bytes()?;
+        let idx = self.next_single_index;
+        let res = derive_pq_single_vault(&seed, idx, network);
+        seed.zeroize();
+        let (spec, _sk) = res?;
+        self.next_single_index = idx.saturating_add(1);
+        let rec = crate::ssp::PqVaultRecord {
+            kind: "pq_1of1".to_string(),
+            address: spec.address.clone(),
+            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
+            commits_hex: vec![crate::ssp::hex_encode(&spec.commit_hash)],
+            pubkeys_hex: vec![crate::ssp::hex_encode(&spec.pubkey)],
+            preimages_hex: vec![crate::ssp::hex_encode(&spec.preimage)],
+            created_at,
+            archived: false,
+            spent_txid: None,
+            derivation_index: Some(idx),
+        };
+        self.vaults.retain(|v| v.address != rec.address);
+        self.vaults.push(rec.clone());
+        Ok((spec, rec))
+    }
+
+    pub fn allocate_deterministic_multisig(
+        &mut self,
+        network: Network,
+        created_at: u64,
+    ) -> Result<(PqMultisigVaultSpec, crate::ssp::PqVaultRecord), String> {
+        let mut seed = self.master_seed_bytes()?;
+        let idx = self.next_multisig_index;
+        let res = derive_pq_multisig_vault(&seed, idx, network);
+        seed.zeroize();
+        let (spec, _sks) = res?;
+        self.next_multisig_index = idx.saturating_add(1);
+        let rec = crate::ssp::PqVaultRecord {
+            kind: "pq_2of2_multisig".to_string(),
+            address: spec.address.clone(),
+            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
+            commits_hex: spec
+                .commits_sorted
+                .iter()
+                .map(|c| crate::ssp::hex_encode(c))
+                .collect(),
+            pubkeys_hex: spec
+                .pubkeys_sorted
+                .iter()
+                .map(|pk| crate::ssp::hex_encode(pk))
+                .collect(),
+            preimages_hex: spec
+                .preimages_sorted
+                .iter()
+                .map(|p| crate::ssp::hex_encode(p))
+                .collect(),
+            created_at,
+            archived: false,
+            spent_txid: None,
+            derivation_index: Some(idx),
+        };
+        self.vaults.retain(|v| v.address != rec.address);
+        self.vaults.push(rec.clone());
+        Ok((spec, rec))
+    }
+
+    pub fn derive_signing_key_for_pubkey(
+        &self,
+        pubkey_bytes: &[u8; 33],
+        network: Network,
+        hint: Option<&crate::ssp::PqVaultRecord>,
+    ) -> Option<SecretKey> {
+        let mut seed = self.master_seed_bytes().ok()?;
+        let secp = Secp256k1::new();
+        let try_record = |seed: &[u8], rec: &crate::ssp::PqVaultRecord| -> Option<SecretKey> {
+            let idx = rec.derivation_index?;
+            if rec.kind == "pq_2of2_multisig" {
+                let (_, [sk0, sk1]) = derive_pq_multisig_vault(seed, idx, network).ok()?;
+                if PublicKey::from_secret_key(&secp, &sk0).serialize() == *pubkey_bytes {
+                    return Some(sk0);
+                }
+                if PublicKey::from_secret_key(&secp, &sk1).serialize() == *pubkey_bytes {
+                    return Some(sk1);
+                }
+                None
+            } else {
+                let (_, sk) = derive_pq_single_vault(seed, idx, network).ok()?;
+                if PublicKey::from_secret_key(&secp, &sk).serialize() == *pubkey_bytes {
+                    Some(sk)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(rec) = hint {
+            if let Some(sk) = try_record(&seed, rec) {
+                seed.zeroize();
+                return Some(sk);
+            }
+        }
+        let target_hex = crate::ssp::hex_encode(pubkey_bytes);
+        for rec in &self.vaults {
+            if rec.derivation_index.is_some() && rec.pubkeys_hex.iter().any(|p| p == &target_hex) {
+                if let Some(sk) = try_record(&seed, rec) {
+                    seed.zeroize();
+                    return Some(sk);
+                }
+            }
+        }
+        seed.zeroize();
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,5 +1302,83 @@ mod tests {
             branch_id,
         )
         .expect("verify deterministic 2-of-2");
+    }
+
+    #[test]
+    fn bip39_24_word_matches_official_test_vectors_and_validates_checksum() {
+        // Official BIP-39 vector: 32 zero bytes -> 23x "abandon" + "art"
+        let zeros = [0u8; 32];
+        let words_zero = entropy_to_bip39_24(&zeros);
+        assert_eq!(words_zero.len(), 24);
+        assert_eq!(
+            words_zero.join(" "),
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+        );
+        assert_eq!(
+            bip39_to_entropy(&words_zero.join(" ")).expect("decode zeros"),
+            zeros.to_vec()
+        );
+
+        // Official BIP-39 vector: 0x7f repeated 32 times
+        let sevens = [0x7fu8; 32];
+        let words_7f = entropy_to_bip39_24(&sevens);
+        assert_eq!(
+            words_7f.join(" "),
+            "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"
+        );
+        assert_eq!(
+            parse_pq_seed_input(&words_7f.join(" ")).expect("parse words"),
+            sevens.to_vec()
+        );
+        assert_eq!(
+            parse_pq_seed_input(&"7f".repeat(32)).expect("parse hex"),
+            sevens.to_vec()
+        );
+
+        // Corrupted last word fails SHA-256 checksum check
+        let bad = words_zero[..23].join(" ") + " abandon";
+        assert!(bip39_to_entropy(&bad).is_err());
+    }
+
+    #[test]
+    fn pq_vault_store_migrates_legacy_records_from_ssp_with_independent_seed() {
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-pq-migrate-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut ssp = crate::ssp::SspVaultState::generate_new(None).unwrap();
+        let ssp_seed = ssp.master_seed_hex.clone();
+        ssp.pq_vaults.push(crate::ssp::PqVaultRecord {
+            kind: "pq_1of1".to_string(),
+            address: "t3LegacyTestAddr".to_string(),
+            redeem_script_hex: "00".to_string(),
+            commits_hex: vec!["11".repeat(32)],
+            pubkeys_hex: vec!["02".to_string() + &"22".repeat(32)],
+            preimages_hex: vec!["33".repeat(32)],
+            created_at: 123,
+            archived: false,
+            spent_txid: None,
+            derivation_index: None,
+        });
+        ssp.save(&dir).unwrap();
+
+        let pq = PqVaultStore::load_or_migrate(&dir)
+            .unwrap()
+            .expect("migrated pq store");
+        assert_ne!(
+            pq.master_seed_hex, ssp_seed,
+            "migrated legacy PQ vaults must get an independent PQ master seed"
+        );
+        assert_eq!(pq.vaults.len(), 1);
+        assert_eq!(pq.vaults[0].address, "t3LegacyTestAddr");
+        assert_eq!(pq.mnemonic_24().unwrap().len(), 24);
+        assert!(PqVaultStore::path_for(&dir).exists());
+
+        // ssp_vault.json should now have empty pq_vaults
+        let ssp_after = crate::ssp::SspVaultState::load(&dir).unwrap().unwrap();
+        assert!(ssp_after.pq_vaults.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

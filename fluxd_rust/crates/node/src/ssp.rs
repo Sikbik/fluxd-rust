@@ -722,15 +722,19 @@ pub struct SspVaultState {
     pub next_receive_index: u32,
     /// Next Flux change address index (`m/48'/19167'/0'/0'/1/{idx}`).
     pub next_change_index: u32,
-    /// Next deterministic 1-of-1 PQ vault index derived from `master_seed_hex`.
-    #[serde(default)]
+    /// Legacy migration field (PQ vaults now live in dedicated `pq_vault.json`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub next_pq_single_index: u32,
-    /// Next deterministic 2-of-2 Quantum Multisig vault index derived from `master_seed_hex`.
-    #[serde(default)]
+    /// Legacy migration field (PQ vaults now live in dedicated `pq_vault.json`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub next_pq_multisig_index: u32,
-    /// Created PQ 1-of-1 and 2-of-2 Quantum Multisig Vault records.
-    #[serde(default)]
+    /// Legacy migration field (PQ vaults are auto-migrated into `pq_vault.json`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pq_vaults: Vec<PqVaultRecord>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl SspVaultState {
@@ -780,121 +784,6 @@ impl SspVaultState {
             return Err("master_seed_hex is too short".to_string());
         }
         Ok(raw)
-    }
-
-    pub fn allocate_deterministic_pq_single(
-        &mut self,
-        network: Network,
-        created_at: u64,
-    ) -> Result<(crate::pq_vault::PqVaultSpec, PqVaultRecord), String> {
-        let mut seed = self.master_seed_bytes()?;
-        let idx = self.next_pq_single_index;
-        let res = crate::pq_vault::derive_pq_single_vault(&seed, idx, network);
-        seed.zeroize();
-        let (spec, _sk) = res?;
-        self.next_pq_single_index = idx.saturating_add(1);
-        let rec = PqVaultRecord {
-            kind: "pq_1of1".to_string(),
-            address: spec.address.clone(),
-            redeem_script_hex: hex_encode(&spec.redeem_script),
-            commits_hex: vec![hex_encode(&spec.commit_hash)],
-            pubkeys_hex: vec![hex_encode(&spec.pubkey)],
-            preimages_hex: vec![hex_encode(&spec.preimage)],
-            created_at,
-            archived: false,
-            spent_txid: None,
-            derivation_index: Some(idx),
-        };
-        self.pq_vaults.retain(|v| v.address != rec.address);
-        self.pq_vaults.push(rec.clone());
-        Ok((spec, rec))
-    }
-
-    pub fn allocate_deterministic_pq_multisig(
-        &mut self,
-        network: Network,
-        created_at: u64,
-    ) -> Result<(crate::pq_vault::PqMultisigVaultSpec, PqVaultRecord), String> {
-        let mut seed = self.master_seed_bytes()?;
-        let idx = self.next_pq_multisig_index;
-        let res = crate::pq_vault::derive_pq_multisig_vault(&seed, idx, network);
-        seed.zeroize();
-        let (spec, _sks) = res?;
-        self.next_pq_multisig_index = idx.saturating_add(1);
-        let rec = PqVaultRecord {
-            kind: "pq_2of2_multisig".to_string(),
-            address: spec.address.clone(),
-            redeem_script_hex: hex_encode(&spec.redeem_script),
-            commits_hex: spec.commits_sorted.iter().map(|c| hex_encode(c)).collect(),
-            pubkeys_hex: spec
-                .pubkeys_sorted
-                .iter()
-                .map(|pk| hex_encode(pk))
-                .collect(),
-            preimages_hex: spec
-                .preimages_sorted
-                .iter()
-                .map(|p| hex_encode(p))
-                .collect(),
-            created_at,
-            archived: false,
-            spent_txid: None,
-            derivation_index: Some(idx),
-        };
-        self.pq_vaults.retain(|v| v.address != rec.address);
-        self.pq_vaults.push(rec.clone());
-        Ok((spec, rec))
-    }
-
-    /// Derives the matching secp256k1 signing key for a deterministic PQ vault directly from
-    /// `master_seed_hex` without requiring `wallet.dat` to hold the key.
-    pub fn derive_pq_signing_key_for_pubkey(
-        &self,
-        pubkey_bytes: &[u8; 33],
-        network: Network,
-        hint: Option<&PqVaultRecord>,
-    ) -> Option<SecretKey> {
-        let mut seed = self.master_seed_bytes().ok()?;
-        let secp = Secp256k1::new();
-        let try_record = |seed: &[u8], rec: &PqVaultRecord| -> Option<SecretKey> {
-            let idx = rec.derivation_index?;
-            if rec.kind == "pq_2of2_multisig" {
-                let (_, [sk0, sk1]) =
-                    crate::pq_vault::derive_pq_multisig_vault(seed, idx, network).ok()?;
-                if PublicKey::from_secret_key(&secp, &sk0).serialize() == *pubkey_bytes {
-                    return Some(sk0);
-                }
-                if PublicKey::from_secret_key(&secp, &sk1).serialize() == *pubkey_bytes {
-                    return Some(sk1);
-                }
-                None
-            } else {
-                let (_, sk) = crate::pq_vault::derive_pq_single_vault(seed, idx, network).ok()?;
-                if PublicKey::from_secret_key(&secp, &sk).serialize() == *pubkey_bytes {
-                    Some(sk)
-                } else {
-                    None
-                }
-            }
-        };
-
-        if let Some(rec) = hint {
-            if let Some(sk) = try_record(&seed, rec) {
-                seed.zeroize();
-                return Some(sk);
-            }
-        }
-        let target_hex = hex_encode(pubkey_bytes);
-        for rec in &self.pq_vaults {
-            if rec.derivation_index.is_some() && rec.pubkeys_hex.iter().any(|p| p == &target_hex) {
-                if let Some(sk) = try_record(&seed, rec) {
-                    seed.zeroize();
-                    return Some(sk);
-                }
-            }
-        }
-        seed.zeroize();
-        None
     }
 
     pub fn path_for(data_dir: &Path) -> PathBuf {
