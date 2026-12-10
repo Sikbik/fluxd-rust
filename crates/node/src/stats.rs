@@ -136,6 +136,14 @@ pub struct StatsSnapshot {
     /// enabled; `serde(default)` keeps `--tui-attach` compatible with older daemons.
     #[serde(default)]
     pub local_onion: Option<String>,
+    /// Background AssumeUTXO validation progress in `[0.0, 1.0]` when an AssumeUTXO snapshot is
+    /// active; `serde(default)` keeps `--tui-attach` compatible with older daemons.
+    #[serde(default)]
+    pub assumeutxo_progress: Option<f64>,
+    /// Whether an active AssumeUTXO snapshot has passed full genesis-to-snapshot background
+    /// validation; `serde(default)` keeps `--tui-attach` compatible with older daemons.
+    #[serde(default)]
+    pub assumeutxo_verified: Option<bool>,
 }
 
 impl StatsSnapshot {
@@ -388,6 +396,17 @@ impl StatsSnapshot {
             Some(value) => json.push_str(&json_string(value)),
             None => json.push_str("null"),
         }
+        json.push_str(",\"assumeutxo_progress\":");
+        match self.assumeutxo_progress {
+            Some(value) if value.is_finite() => json.push_str(&value.to_string()),
+            _ => json.push_str("null"),
+        }
+        json.push_str(",\"assumeutxo_verified\":");
+        match self.assumeutxo_verified {
+            Some(true) => json.push_str("true"),
+            Some(false) => json.push_str("false"),
+            None => json.push_str("null"),
+        }
         json.push('}');
         json
     }
@@ -610,6 +629,12 @@ impl StatsSnapshot {
             "fluxd_ibd_overlay_absorbed_ops_total",
             self.ibd_overlay_absorbed_ops
         );
+        if let Some(progress) = self.assumeutxo_progress.filter(|v| v.is_finite()) {
+            gauge!("fluxd_assumeutxo_progress", progress);
+        }
+        if let Some(verified) = self.assumeutxo_verified {
+            gauge!("fluxd_assumeutxo_verified", if verified { 1 } else { 0 });
+        }
 
         out
     }
@@ -911,6 +936,12 @@ pub fn snapshot_stats<S: KeyValueStore>(
         _ => (None, None, None, None, None),
     };
 
+    let (assumeutxo_progress, assumeutxo_verified) =
+        match chainstate.assumeutxo_state().ok().flatten() {
+            Some(state) => (Some(state.progress()), Some(state.status.is_verified())),
+            None => (None, None),
+        };
+
     Ok(StatsSnapshot {
         network: format!("{network:?}"),
         backend: format!("{backend:?}"),
@@ -1027,6 +1058,8 @@ pub fn snapshot_stats<S: KeyValueStore>(
         ibd_overlay_absorbed_ops: overlay.total_absorbed_ops,
         proxy: crate::configured_p2p_proxy().map(|addr| addr.to_string()),
         local_onion: crate::configured_local_onion(),
+        assumeutxo_progress,
+        assumeutxo_verified,
     })
 }
 
@@ -1106,5 +1139,34 @@ mod tests {
         let decoded_legacy: StatsSnapshot =
             serde_json::from_str(&legacy).expect("decode legacy snapshot json");
         assert_eq!(decoded_legacy.local_onion, None);
+    }
+
+    #[test]
+    fn stats_snapshot_assumeutxo_fields_json_prometheus_and_serde_default() {
+        let snap = StatsSnapshot {
+            network: "Mainnet".to_string(),
+            backend: "Fjall".to_string(),
+            assumeutxo_progress: Some(0.625),
+            assumeutxo_verified: Some(false),
+            ..StatsSnapshot::default()
+        };
+        let json = snap.to_json();
+        let decoded: StatsSnapshot = serde_json::from_str(&json).expect("decode assumeutxo json");
+        assert_eq!(decoded.assumeutxo_progress, Some(0.625));
+        assert_eq!(decoded.assumeutxo_verified, Some(false));
+
+        let prom = snap.to_prometheus();
+        assert!(prom.contains("fluxd_assumeutxo_progress{"));
+        assert!(prom.contains("0.625"));
+        assert!(prom.contains("fluxd_assumeutxo_verified{"));
+
+        // Legacy JSON without AssumeUTXO keys must deserialize with None defaults.
+        let legacy = json
+            .replace(",\"assumeutxo_progress\":0.625", "")
+            .replace(",\"assumeutxo_verified\":false", "");
+        let decoded_legacy: StatsSnapshot =
+            serde_json::from_str(&legacy).expect("decode legacy json");
+        assert_eq!(decoded_legacy.assumeutxo_progress, None);
+        assert_eq!(decoded_legacy.assumeutxo_verified, None);
     }
 }

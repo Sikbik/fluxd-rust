@@ -162,6 +162,7 @@ const RPC_METHODS: &[&str] = &[
     "getblock",
     "getblockfilter",
     "getblockchaininfo",
+    "getchainstates",
     "getdifficulty",
     "getchaintips",
     "reconsiderblock",
@@ -248,6 +249,7 @@ const RPC_METHODS: &[&str] = &[
     "gettxoutproof",
     "verifytxoutproof",
     "gettxoutsetinfo",
+    "loadtxoutset",
     "getblockdeltas",
     "getspentinfo",
     "getaddressutxos",
@@ -1363,6 +1365,7 @@ fn is_read_only_daemon_get_method(method: &str) -> bool {
         method,
         "getinfo"
             | "getblockchaininfo"
+            | "getchainstates"
             | "getblockcount"
             | "getbestblockhash"
             | "getblockhash"
@@ -1726,6 +1729,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "getblock" => rpc_getblock(chainstate, params, chain_params),
         "getblockfilter" => rpc_getblockfilter(chainstate, params),
         "getblockchaininfo" => rpc_getblockchaininfo(chainstate, params, chain_params, data_dir),
+        "getchainstates" => rpc_getchainstates(chainstate, params),
         "getdifficulty" => rpc_getdifficulty(chainstate, params, chain_params),
         "getchaintips" => rpc_getchaintips(chainstate, params),
         "reconsiderblock" => rpc_reconsiderblock(chainstate, write_lock, params),
@@ -1816,6 +1820,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "gettxoutproof" => rpc_gettxoutproof(chainstate, params),
         "verifytxoutproof" => rpc_verifytxoutproof(chainstate, params),
         "gettxoutsetinfo" => rpc_gettxoutsetinfo(chainstate, params, data_dir),
+        "loadtxoutset" => rpc_loadtxoutset(chainstate, write_lock, params, chain_params, data_dir),
         "getblockdeltas" => rpc_getblockdeltas(chainstate, params, chain_params),
         "getspentinfo" => rpc_getspentinfo(chainstate, params),
         "getaddressutxos" => rpc_getaddressutxos(chainstate, params, chain_params),
@@ -16166,6 +16171,239 @@ fn rpc_gettxoutsetinfo<S: fluxd_storage::KeyValueStore>(
         "shielded_amount_zat": shielded_total,
         "total_supply": amount_to_value(total_supply),
         "total_supply_zat": total_supply,
+    }))
+}
+
+fn rpc_getchainstates<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    ensure_no_params(&params)?;
+    let best_header = chainstate.best_header().map_err(map_internal)?;
+    let best_block = chainstate.best_block().map_err(map_internal)?;
+    let headers = best_header
+        .as_ref()
+        .map(|tip| tip.height.max(0))
+        .unwrap_or(0);
+    let blocks = best_block
+        .as_ref()
+        .map(|tip| tip.height.max(0))
+        .unwrap_or(0);
+    let bestblockhash = best_block.as_ref().map(|tip| hash256_to_hex(&tip.hash));
+
+    let assumeutxo_state = chainstate
+        .assumeutxo_state()
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err.to_string()))?;
+
+    let entry = if let Some(state) = assumeutxo_state {
+        let mut obj = json!({
+            "blocks": blocks,
+            "bestblockhash": bestblockhash,
+            "validated": state.status.is_verified(),
+            "snapshot_blockhash": fluxd_chainstate::assumeutxo::format_block_hash_hex(
+                &state.snapshot_block_hash
+            ),
+            "snapshot_height": state.snapshot_height,
+            "background_validation_height": state.background_validated_height,
+            "background_validation_progress": state.progress(),
+            "status": state.status.as_str(),
+        });
+        if let Some(reason) = state.status.mismatch_reason() {
+            obj["mismatch_reason"] = Value::String(reason.to_string());
+        }
+        obj
+    } else if let Some(raw_height) = chainstate
+        .store()
+        .get(
+            fluxd_storage::Column::Meta,
+            fluxd_chainstate::snapshot::META_SNAPSHOT_IMPORTED_HEIGHT_KEY,
+        )
+        .map_err(map_internal)?
+    {
+        let snap_height = raw_height
+            .as_slice()
+            .try_into()
+            .map(i32::from_le_bytes)
+            .unwrap_or(0);
+        let snap_hash = chainstate
+            .height_hash(snap_height)
+            .map_err(map_internal)?
+            .map(|h| hash256_to_hex(&h));
+        json!({
+            "blocks": blocks,
+            "bestblockhash": bestblockhash,
+            "validated": false,
+            "snapshot_blockhash": snap_hash,
+            "snapshot_height": snap_height,
+            "background_validation_height": 0,
+            "background_validation_progress": 0.0,
+            "status": "snapshot_unverified",
+        })
+    } else {
+        let has_tip = best_block.is_some();
+        json!({
+            "blocks": blocks,
+            "bestblockhash": bestblockhash,
+            "validated": has_tip,
+            "snapshot_blockhash": Value::Null,
+            "background_validation_height": if has_tip { blocks } else { 0 },
+            "background_validation_progress": if has_tip { 1.0 } else { 0.0 },
+            "status": if has_tip { "validated" } else { "empty" },
+        })
+    };
+
+    Ok(json!({
+        "headers": headers,
+        "chainstates": [entry],
+    }))
+}
+
+fn rpc_loadtxoutset<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    data_dir: &Path,
+) -> Result<Value, RpcError> {
+    if params.len() < 2 || params.len() > 3 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "loadtxoutset expects 2 or 3 parameters: <path> <expected_sha256> [background_verify]",
+        ));
+    }
+
+    let raw_path = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "path must be a string"))?
+        .trim();
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "snapshot path is empty or contains invalid characters",
+        ));
+    }
+    let path_obj = Path::new(raw_path);
+    if path_obj
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "snapshot path must not contain parent directory traversal",
+        ));
+    }
+    let resolved = if path_obj.is_absolute() {
+        path_obj.to_path_buf()
+    } else {
+        data_dir.join(path_obj)
+    };
+    let meta = fs::metadata(&resolved).map_err(|err| {
+        RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("unable to access snapshot {}: {err}", resolved.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("snapshot path {} is not a regular file", resolved.display()),
+        ));
+    }
+
+    let expected_sha256 = params[1]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "expected_sha256 must be a string"))?
+        .trim();
+    if expected_sha256.is_empty() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "expected_sha256 must not be empty",
+        ));
+    }
+
+    let background_verify = match params.get(2) {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "background_verify must be a boolean",
+            ));
+        }
+    };
+
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "write lock poisoned"))?;
+
+    if chainstate
+        .assumeutxo_state()
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err.to_string()))?
+        .is_some()
+    {
+        return Err(RpcError::new(
+            RPC_MISC_ERROR,
+            "AssumeUTXO snapshot state already exists in this database",
+        ));
+    }
+    if chainstate.best_block().map_err(map_internal)?.is_some()
+        || chainstate.best_header().map_err(map_internal)?.is_some()
+    {
+        return Err(RpcError::new(
+            RPC_MISC_ERROR,
+            "cannot import snapshot into non-empty database (use a fresh data directory)",
+        ));
+    }
+
+    let file = fs::File::open(&resolved).map_err(|err| {
+        RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("failed to open snapshot {}: {err}", resolved.display()),
+        )
+    })?;
+
+    let (summary, state_opt) = if background_verify {
+        let (summary, state) = fluxd_chainstate::assumeutxo::activate_assumeutxo_snapshot(
+            chainstate,
+            chain_params,
+            file,
+            Some(expected_sha256),
+            crate::configured_assumeutxo_checkpoints(),
+        )
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err.to_string()))?;
+        (summary, Some(state))
+    } else {
+        let summary = chainstate
+            .import_snapshot_with_checksum(chain_params, file, Some(expected_sha256))
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err.to_string()))?;
+        (summary, None)
+    };
+
+    let blocks_dir = data_dir.join("blocks");
+    let _ = fs::create_dir_all(&blocks_dir);
+    let _ = fs::write(
+        blocks_dir.join(".pruned"),
+        format!("snapshot_height={}\n", summary.height),
+    );
+
+    if state_opt.is_some() {
+        crate::notify_assumeutxo_activated();
+    }
+
+    Ok(json!({
+        "coins_loaded": summary.utxo_records,
+        "tip_hash": hash256_to_hex(&summary.block_hash),
+        "base_height": summary.height,
+        "path": resolved.display().to_string(),
+        "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
+        "state_commitment": state_opt.as_ref().map(|s| {
+            fluxd_chainstate::snapshot::format_sha256_hex(&s.snapshot_state_commitment)
+        }),
+        "background_verify": background_verify,
+        "status": state_opt
+            .as_ref()
+            .map(|s| s.status.as_str())
+            .unwrap_or("snapshot_unverified"),
     }))
 }
 
@@ -37289,6 +37527,281 @@ mod hardening_tests {
         let bci =
             rpc_getblockchaininfo(&cs, Vec::new(), &params, &data_dir).expect("getblockchaininfo");
         assert_eq!(bci["blockfilterindex"], json!(true));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn getchainstates_and_loadtxoutset_rpc_lifecycle_and_guards() {
+        assert!(is_read_only_daemon_get_method("getchainstates"));
+        assert!(!is_read_only_daemon_get_method("loadtxoutset"));
+
+        let data_dir = super::tests::temp_data_dir("fluxd-assumeutxo-rpc");
+        let src_dir = data_dir.join("src");
+        let dst_dir = data_dir.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let mut params = fluxd_consensus::params::chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 100_000;
+
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_script: true,
+            check_shielded: false,
+            assume_valid_checkpoints: false,
+            shielded_params: None,
+            metrics: None,
+        };
+
+        // Build a 2-block source chainstate and export a FLUXSNAP file.
+        let src_store = Arc::new(fluxd_storage::memory::MemoryStore::new());
+        let src_blocks =
+            fluxd_chainstate::flatfiles::FlatFileStore::new(src_dir.join("blocks"), 1024 * 1024)
+                .unwrap();
+        let src_undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
+            src_dir.join("blocks"),
+            "undo",
+            1024 * 1024,
+        )
+        .unwrap();
+        let src_cs = ChainState::new_with_utxo_cache_capacity_and_options(
+            src_store,
+            src_blocks,
+            src_undo,
+            1024,
+            fluxd_chainstate::state::ChainStateOptions::standard(),
+        );
+
+        let mut prev_hash = [0u8; 32];
+        let mut prev_time = params.consensus.genesis_time;
+        for height in 0..=1 {
+            let cb = Transaction {
+                f_overwintered: false,
+                version: 1,
+                version_group_id: 0,
+                vin: vec![TxIn {
+                    prevout: OutPoint::null(),
+                    script_sig: vec![0x51 + height as u8, 0x00],
+                    sequence: u32::MAX,
+                }],
+                vout: vec![TxOut {
+                    value: block_subsidy(height, &params.consensus),
+                    script_pubkey: vec![0x51],
+                }],
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: None,
+            };
+            let txid = cb.txid().unwrap();
+            let time = if height == 0 {
+                prev_time
+            } else {
+                prev_time + 150
+            };
+            let bits = if height == 0 {
+                0x200f_0f0f
+            } else {
+                src_cs
+                    .next_work_required_bits(&prev_hash, height, time as i64, &params.consensus)
+                    .unwrap()
+            };
+            let block = Block {
+                header: fluxd_primitives::block::BlockHeader {
+                    version: 4,
+                    prev_block: prev_hash,
+                    merkle_root: txid,
+                    final_sapling_root: [0u8; 32],
+                    time,
+                    bits,
+                    nonce: [0u8; 32],
+                    solution: Vec::new(),
+                    nodes_collateral: OutPoint::null(),
+                    block_sig: Vec::new(),
+                },
+                transactions: vec![cb],
+            };
+            let hash = block.header.hash();
+            if height == 0 {
+                params.consensus.hash_genesis_block = hash;
+            }
+            let raw = block.consensus_encode().unwrap();
+            let mut hdr_batch = fluxd_storage::WriteBatch::new();
+            src_cs
+                .insert_headers_batch_with_pow(
+                    std::slice::from_ref(&block.header),
+                    &params.consensus,
+                    &mut hdr_batch,
+                    false,
+                )
+                .unwrap();
+            src_cs.commit_batch(hdr_batch).unwrap();
+            let batch = src_cs
+                .connect_block(
+                    &block,
+                    height,
+                    &params,
+                    &flags,
+                    false,
+                    None,
+                    None,
+                    Some(&raw),
+                    None,
+                )
+                .unwrap();
+            src_cs.commit_batch(batch).unwrap();
+            prev_hash = hash;
+            prev_time = time;
+        }
+
+        // Normal full-validated chainstate reports validated=true, snapshot_blockhash=null.
+        let src_states = rpc_getchainstates(&src_cs, vec![]).expect("getchainstates src");
+        assert_eq!(src_states["headers"], json!(1));
+        assert_eq!(src_states["chainstates"][0]["blocks"], json!(1));
+        assert_eq!(src_states["chainstates"][0]["validated"], json!(true));
+        assert_eq!(
+            src_states["chainstates"][0]["snapshot_blockhash"],
+            Value::Null
+        );
+        assert_eq!(src_states["chainstates"][0]["status"], json!("validated"));
+        assert_eq!(
+            src_states["chainstates"][0]["background_validation_progress"],
+            json!(1.0)
+        );
+
+        let snap_path = data_dir.join("test.fluxsnap");
+        let snap_file = fs::File::create(&snap_path).unwrap();
+        let exported = src_cs
+            .export_snapshot(Network::Regtest, snap_file)
+            .expect("export snapshot");
+        let file_sha256_hex = fluxd_chainstate::snapshot::format_sha256_hex(&exported.file_sha256);
+
+        // Fresh destination chainstate.
+        let dst_store = Arc::new(fluxd_storage::memory::MemoryStore::new());
+        let dst_blocks =
+            fluxd_chainstate::flatfiles::FlatFileStore::new(dst_dir.join("blocks"), 1024 * 1024)
+                .unwrap();
+        let dst_undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
+            dst_dir.join("blocks"),
+            "undo",
+            1024 * 1024,
+        )
+        .unwrap();
+        let dst_cs = ChainState::new_with_utxo_cache_capacity_and_options(
+            dst_store,
+            dst_blocks,
+            dst_undo,
+            1024,
+            fluxd_chainstate::state::ChainStateOptions::standard(),
+        );
+        let write_lock = Mutex::new(());
+
+        // Empty DB reports validated=false, status=empty.
+        let empty_states = rpc_getchainstates(&dst_cs, vec![]).expect("empty getchainstates");
+        assert_eq!(empty_states["chainstates"][0]["validated"], json!(false));
+        assert_eq!(empty_states["chainstates"][0]["status"], json!("empty"));
+
+        // Path traversal must be rejected.
+        assert!(rpc_loadtxoutset(
+            &dst_cs,
+            &write_lock,
+            vec![json!("../test.fluxsnap"), json!(file_sha256_hex)],
+            &params,
+            &dst_dir,
+        )
+        .is_err());
+
+        // Non-empty DB (src_cs) must be rejected.
+        assert!(rpc_loadtxoutset(
+            &src_cs,
+            &write_lock,
+            vec![
+                json!(snap_path.display().to_string()),
+                json!(file_sha256_hex)
+            ],
+            &params,
+            &src_dir,
+        )
+        .is_err());
+
+        // Valid loadtxoutset activates AssumeUTXO cleanly.
+        let loaded = rpc_loadtxoutset(
+            &dst_cs,
+            &write_lock,
+            vec![
+                json!(snap_path.display().to_string()),
+                json!(file_sha256_hex),
+                json!(true),
+            ],
+            &params,
+            &dst_dir,
+        )
+        .expect("loadtxoutset");
+        assert_eq!(loaded["base_height"], json!(1));
+        assert_eq!(loaded["coins_loaded"], json!(2));
+        assert_eq!(loaded["background_verify"], json!(true));
+        assert_eq!(loaded["status"], json!("active_validating"));
+
+        // getchainstates reflects ActiveValidating -> Verified -> Mismatch transitions accurately.
+        let active_cs = rpc_getchainstates(&dst_cs, vec![]).expect("active getchainstates");
+        assert_eq!(active_cs["headers"], json!(1));
+        assert_eq!(active_cs["chainstates"][0]["blocks"], json!(1));
+        assert_eq!(active_cs["chainstates"][0]["validated"], json!(false));
+        assert_eq!(
+            active_cs["chainstates"][0]["snapshot_blockhash"],
+            json!(hash256_to_hex(&exported.block_hash))
+        );
+        assert_eq!(
+            active_cs["chainstates"][0]["background_validation_height"],
+            json!(0)
+        );
+        assert_eq!(
+            active_cs["chainstates"][0]["background_validation_progress"],
+            json!(0.0)
+        );
+        assert_eq!(
+            active_cs["chainstates"][0]["status"],
+            json!("active_validating")
+        );
+
+        let mut state = dst_cs.assumeutxo_state().unwrap().unwrap();
+        state.background_validated_height = 1;
+        state.status = fluxd_chainstate::assumeutxo::AssumeUtxoStatus::Verified;
+        state.verified_at_unix = Some(1_700_000_123);
+        dst_cs.save_assumeutxo_state(&state).unwrap();
+
+        let verified_cs = rpc_getchainstates(&dst_cs, vec![]).expect("verified getchainstates");
+        assert_eq!(verified_cs["chainstates"][0]["validated"], json!(true));
+        assert_eq!(
+            verified_cs["chainstates"][0]["background_validation_progress"],
+            json!(1.0)
+        );
+        assert_eq!(verified_cs["chainstates"][0]["status"], json!("verified"));
+
+        state.status = fluxd_chainstate::assumeutxo::AssumeUtxoStatus::Mismatch(
+            "tampered utxo detected".to_string(),
+        );
+        dst_cs.save_assumeutxo_state(&state).unwrap();
+
+        let mismatch_cs = rpc_getchainstates(&dst_cs, vec![]).expect("mismatch getchainstates");
+        assert_eq!(mismatch_cs["chainstates"][0]["validated"], json!(false));
+        assert_eq!(mismatch_cs["chainstates"][0]["status"], json!("mismatch"));
+        assert_eq!(
+            mismatch_cs["chainstates"][0]["mismatch_reason"],
+            json!("tampered utxo detected")
+        );
 
         let _ = fs::remove_dir_all(&data_dir);
     }

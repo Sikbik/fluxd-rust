@@ -1098,18 +1098,22 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
     let endpoint = resolve_rpc_endpoint(opts)?;
     loop {
         let chain = rpc_call(&endpoint, "getblockchaininfo", json!([]))?;
+        let chainstates = rpc_call(&endpoint, "getchainstates", json!([])).ok();
         let net = rpc_call(&endpoint, "getnetworkinfo", json!([])).ok();
         let mempool = rpc_call(&endpoint, "getmempoolinfo", json!([])).ok();
         let fn_count = rpc_call(&endpoint, "getfluxnodecount", json!([])).ok();
 
         if opts.json {
-            let combined = json!({
+            let mut combined = json!({
                 "rpc_addr": endpoint.addr.to_string(),
                 "blockchain": chain,
                 "network": net,
                 "mempool": mempool,
                 "fluxnodes": fn_count,
             });
+            if let Some(cs) = &chainstates {
+                combined["chainstates"] = cs.clone();
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&combined).unwrap_or_else(|_| combined.to_string())
@@ -1173,6 +1177,43 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
                     best_hash.to_string()
                 };
                 println!("  Tip hash:  {}", dim(&short));
+            }
+            if let Some(cs_entry) = chainstates
+                .as_ref()
+                .and_then(|v| v.get("chainstates"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .filter(|entry| {
+                    entry
+                        .get("snapshot_blockhash")
+                        .and_then(Value::as_str)
+                        .is_some()
+                })
+            {
+                let status = cs_entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let bg_height = cs_entry
+                    .get("background_validation_height")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let bg_pct = cs_entry
+                    .get("background_validation_progress")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    * 100.0;
+                let badge = match status {
+                    "verified" => green("VERIFIED"),
+                    "active_validating" => yellow(&format!(
+                        "VALIDATING {:>5.1}% (height {})",
+                        bg_pct,
+                        format_commas(bg_height)
+                    )),
+                    "mismatch" => red("MISMATCH"),
+                    other => dim(other),
+                };
+                println!("  AssumeUTXO: {badge}");
             }
             if let Some(net) = &net {
                 let conns = net.get("connections").and_then(Value::as_u64).unwrap_or(0);
@@ -2785,7 +2826,7 @@ fn render_completions(shell: &str) -> Result<String, String> {
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
     else
-        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --tor-password --tor-cookie --proxy --external-ip --v2transport --no-v2transport --v2-only --watch --json --data-dir --help --help-all" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --tor-password --tor-cookie --proxy --external-ip --v2transport --no-v2transport --v2-only --expected-checksum --background-verify --assumeutxo-checkpoint --watch --json --data-dir --help --help-all" -- "$cur") )
     fi
 }}
 complete -F _fluxd_rust_completions fluxd-rust
