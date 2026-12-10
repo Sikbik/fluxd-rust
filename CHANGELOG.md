@@ -12,3 +12,4 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **Post Quantum Hash Vaults:** Create, recover, and spend standard mainnet-compatible P2SH hash-locked vaults backed by a 24-word recovery seed.
 - **2-of-2 Mobile Multisig:** Pair with compatible mobile multisig signers using either the public relay or the built-in self-hosted relay server.
 - **Drop-In CLI and Telemetry:** Control the node with a drop-in JSON-RPC command-line client, local HTTP dashboard, Prometheus metrics, and ZMQ notifications.
+- **Contributor and Safety Guidelines:** Document consensus parity, fail-closed Tor privacy, wallet lock-ordering, verification commands, and release-note rules in repository guidelines.
