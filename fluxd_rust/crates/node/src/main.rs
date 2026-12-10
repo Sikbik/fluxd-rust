@@ -52,6 +52,7 @@ mod peer_book;
 mod pon_minter;
 pub mod pq_vault;
 mod rpc;
+mod socks5;
 pub mod ssp;
 pub mod ssp_relay;
 mod stats;
@@ -370,6 +371,9 @@ struct Config {
     log_timestamps: bool,
     p2p_listen: bool,
     p2p_addr: Option<SocketAddr>,
+    tor: bool,
+    proxy: Option<SocketAddr>,
+    external_ip: Option<IpAddr>,
     rpc_addr: Option<SocketAddr>,
     rpc_user: Option<String>,
     rpc_pass: Option<String>,
@@ -420,8 +424,100 @@ static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeI
     std::sync::OnceLock::new();
 static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static P2P_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static ONION_ADDNODES: std::sync::OnceLock<Vec<(String, u16)>> = std::sync::OnceLock::new();
+static EXTERNAL_IP_TRACKER: std::sync::OnceLock<Mutex<ExternalIpTracker>> =
+    std::sync::OnceLock::new();
 static BLOCK_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
 static BLOCK_ANNOUNCE: std::sync::OnceLock<broadcast::Sender<Hash256>> = std::sync::OnceLock::new();
+
+const EXTERNAL_IP_QUORUM: usize = 3;
+const MAX_EXTERNAL_IP_CANDIDATES: usize = 32;
+const MAX_EXTERNAL_IP_VOTERS: usize = 32;
+
+#[derive(Debug, Default)]
+struct ExternalIpTracker {
+    listen_port: Option<u16>,
+    explicit_ip: Option<IpAddr>,
+    votes: HashMap<IpAddr, HashSet<IpAddr>>,
+    learned_ip: Option<IpAddr>,
+}
+
+impl ExternalIpTracker {
+    fn new(listen_port: Option<u16>, explicit_ip: Option<IpAddr>) -> Self {
+        Self {
+            listen_port,
+            explicit_ip,
+            votes: HashMap::new(),
+            learned_ip: None,
+        }
+    }
+
+    fn record_observation(&mut self, peer_ip: IpAddr, observed_local_ip: IpAddr) {
+        if self.explicit_ip.is_some() || self.listen_port.is_none() {
+            return;
+        }
+        if !self.votes.contains_key(&observed_local_ip)
+            && self.votes.len() >= MAX_EXTERNAL_IP_CANDIDATES
+        {
+            return;
+        }
+        let voters = self.votes.entry(observed_local_ip).or_default();
+        if voters.len() < MAX_EXTERNAL_IP_VOTERS {
+            voters.insert(peer_ip);
+        }
+        if voters.len() >= EXTERNAL_IP_QUORUM {
+            let best = self
+                .votes
+                .iter()
+                .max_by_key(|(_, set)| set.len())
+                .map(|(ip, _)| *ip);
+            self.learned_ip = best;
+        }
+    }
+
+    fn advertisable_addr(&self) -> Option<SocketAddr> {
+        let port = self.listen_port?;
+        let ip = self.explicit_ip.or(self.learned_ip)?;
+        Some(SocketAddr::new(ip, port))
+    }
+}
+
+pub(crate) fn configured_p2p_proxy() -> Option<SocketAddr> {
+    P2P_PROXY.get().copied()
+}
+
+pub(crate) fn advertised_external_addr() -> Option<SocketAddr> {
+    // Hard privacy invariant: never advertise a clearnet IP when Tor/SOCKS5 proxy is active.
+    if configured_p2p_proxy().is_some() {
+        return None;
+    }
+    EXTERNAL_IP_TRACKER
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|t| t.advertisable_addr())
+}
+
+fn record_observed_external_ip(peer_ip: IpAddr, observed_local_ip: IpAddr) {
+    if configured_p2p_proxy().is_some() {
+        return;
+    }
+    if let Some(tracker) = EXTERNAL_IP_TRACKER.get() {
+        if let Ok(mut guard) = tracker.lock() {
+            let before = guard.advertisable_addr();
+            guard.record_observation(peer_ip, observed_local_ip);
+            let after = guard.advertisable_addr();
+            if before.is_none() {
+                if let Some(ext) = after {
+                    log_info!(
+                        "Learned external P2P endpoint {ext} via peer consensus ({} peers); self-advertising to peers",
+                        EXTERNAL_IP_QUORUM
+                    );
+                }
+            }
+        }
+    }
+}
 
 pub(crate) fn configured_ssp_relay_url() -> String {
     SSP_RELAY_URL
@@ -2140,13 +2236,76 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         Err(err) => log_warn!("failed to load anchor peers: {err}"),
     }
 
+    let is_offline_tool = config.db_integrity
+        || config.scan_flatfiles
+        || config.scan_supply
+        || config.scan_fluxnodes
+        || config.debug_fluxnode_payee_script.is_some()
+        || config.debug_fluxnode_payout_height.is_some()
+        || config.debug_fluxnode_payee_candidates.is_some();
+    let active_proxy: Option<SocketAddr> = if is_offline_tool {
+        None
+    } else if let Some(proxy_addr) = config.proxy {
+        if !socks5::probe_socks5_proxy(proxy_addr, Duration::from_secs(3)).await {
+            return Err(format!(
+                "SOCKS5 proxy {proxy_addr} (--proxy / proxy=) is not reachable.\n\
+                 Refusing to fall back to clearnet.\n\n{}",
+                socks5::tor_install_hint()
+            ));
+        }
+        let _ = P2P_PROXY.set(proxy_addr);
+        log_info!(
+            "SOCKS5 proxy active via {proxy_addr} (fail-closed: all outbound P2P proxied; local DNS seeds and external-IP gossip disabled)"
+        );
+        Some(proxy_addr)
+    } else if config.tor {
+        match socks5::detect_tor_proxy(Duration::from_secs(2)).await {
+            Some(proxy_addr) => {
+                let _ = P2P_PROXY.set(proxy_addr);
+                log_info!(
+                    "Tor privacy mode active via SOCKS5 {proxy_addr} (fail-closed: all outbound P2P routed over Tor; local DNS seeds and external-IP gossip disabled)"
+                );
+                Some(proxy_addr)
+            }
+            None => {
+                return Err(format!(
+                    "Tor privacy mode (--tor) requested, but no local Tor SOCKS5 proxy responded on 127.0.0.1:9050 or 127.0.0.1:9150.\n\
+                     Refusing to fall back to clearnet.\n\n{}",
+                    socks5::tor_install_hint()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     if !config.addnode_nodes.is_empty() {
         if let Ok(mut guard) = added_nodes.lock() {
             guard.extend(config.addnode_nodes.iter().cloned());
         }
         let mut resolved = Vec::new();
+        let mut onion_peers: Vec<(String, u16)> = Vec::new();
         for node in &config.addnode_nodes {
+            if let Some((host, port)) = p2p::parse_onion_v3_endpoint(node, params.default_port) {
+                if active_proxy.is_some() {
+                    if !onion_peers.iter().any(|(h, p)| h == &host && *p == port) {
+                        onion_peers.push((host, port));
+                    }
+                } else {
+                    log_warn!(
+                        "Ignoring .onion peer '{node}' because neither --tor nor --proxy is enabled"
+                    );
+                }
+                continue;
+            }
             resolved.extend(resolve_node_addrs(node, params.default_port));
+        }
+        if !onion_peers.is_empty() {
+            log_info!(
+                "Loaded {} .onion v3 addnode(s) for Tor/SOCKS5 routing",
+                onion_peers.len()
+            );
+            let _ = ONION_ADDNODES.set(onion_peers);
         }
         let inserted = addr_book.insert_many(resolved);
         log_info!(
@@ -2783,11 +2942,22 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         });
     }
 
-    if config.p2p_listen {
+    if config.p2p_listen && active_proxy.is_none() {
         let bind_addr = config.p2p_addr.unwrap_or_else(|| {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), params.default_port)
         });
         let listener = p2p_server::bind_inbound_p2p(bind_addr).await?;
+        let listen_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(bind_addr.port());
+        let _ = EXTERNAL_IP_TRACKER.set(Mutex::new(ExternalIpTracker::new(
+            Some(listen_port),
+            config.external_ip,
+        )));
+        if let Some(ext_ip) = config.external_ip {
+            log_info!("Advertising configured external P2P endpoint {ext_ip}:{listen_port}");
+        }
         let chainstate = Arc::clone(&chainstate);
         let params = Arc::clone(&params);
         let addr_book = Arc::clone(&addr_book);
@@ -2904,7 +3074,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     };
     log_info!(
         "Block peer pool ready: primary {} (height {}, rtt {}ms, ver {} {}) + {} parallel peer(s)",
-        block_peer.addr(),
+        block_peer.display_addr(),
         block_peer.remote_height(),
         block_peer.handshake_rtt_ms(),
         block_peer.remote_version(),
@@ -4690,10 +4860,20 @@ async fn connect_to_peers(
         }
     }
 
-    if candidates.is_empty() {
+    let onion_candidates: Vec<(String, u16)> = if configured_p2p_proxy().is_some() {
+        ONION_ADDNODES.get().cloned().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if candidates.is_empty() && onion_candidates.is_empty() {
         return Err("no peer addresses available".to_string());
     }
-    log_debug!("Peer candidates {}", candidates.len());
+    log_debug!(
+        "Peer candidates {} (+ {} .onion)",
+        candidates.len(),
+        onion_candidates.len()
+    );
 
     let mut peers = Vec::new();
     let mut connected_addrs = HashSet::new();
@@ -4706,6 +4886,27 @@ async fn connect_to_peers(
     let mut failures_logged = 0usize;
     const MAX_CONNECT_ERRORS_LOGGED: usize = 8;
     let mut join_set = JoinSet::new();
+    if let Some(proxy) = configured_p2p_proxy() {
+        for (onion_host, onion_port) in onion_candidates {
+            let magic = params.message_start;
+            let peer_ctx = peer_ctx.clone();
+            join_set.spawn(async move {
+                match connect_and_handshake_onion(
+                    onion_host,
+                    onion_port,
+                    proxy,
+                    magic,
+                    start_height,
+                    peer_ctx,
+                )
+                .await
+                {
+                    Ok((addr, peer)) => (addr, Ok(peer)),
+                    Err(err) => (SocketAddr::from(([0, 0, 0, 0], onion_port)), Err(err)),
+                }
+            });
+        }
+    }
     let mut next_index = 0usize;
     let max_parallel = candidates.len().min(count.saturating_mul(4).clamp(12, 28));
 
@@ -4852,34 +5053,82 @@ async fn connect_and_handshake(
     start_height: i32,
     peer_ctx: PeerContext,
 ) -> Result<(SocketAddr, Peer), String> {
-    let connect = Peer::connect(
+    let proxy = configured_p2p_proxy();
+    let connect_timeout = Duration::from_secs(if proxy.is_some() {
+        20
+    } else {
+        DEFAULT_CONNECT_TIMEOUT_SECS
+    });
+    let handshake_timeout = Duration::from_secs(if proxy.is_some() {
+        25
+    } else {
+        DEFAULT_HANDSHAKE_TIMEOUT_SECS
+    });
+    let connect = Peer::connect_with_proxy(
         addr,
+        proxy,
         magic,
         peer_ctx.kind,
         Arc::clone(&peer_ctx.registry),
         Arc::clone(&peer_ctx.net_totals),
     );
-    let peer = match tokio::time::timeout(
-        Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
-        connect,
-    )
-    .await
-    {
+    let peer = match tokio::time::timeout(connect_timeout, connect).await {
         Ok(Ok(peer)) => peer,
         Ok(Err(err)) => return Err(format!("failed to connect to {addr}: {err}")),
         Err(_) => return Err(format!("connection timed out for {addr}")),
     };
 
     let mut peer = peer;
-    let handshake = tokio::time::timeout(
-        Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS),
-        peer.handshake(start_height),
-    )
-    .await;
+    let handshake = tokio::time::timeout(handshake_timeout, peer.handshake(start_height)).await;
     match handshake {
-        Ok(Ok(())) => Ok((addr, peer)),
+        Ok(Ok(())) => {
+            if proxy.is_none() {
+                if let Some(obs_ip) = peer.observed_local_ip() {
+                    record_observed_external_ip(addr.ip(), obs_ip);
+                }
+                if let Some(ext_addr) = advertised_external_addr() {
+                    let services = peer_ctx.registry.local_services();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer.send_self_addr(ext_addr.ip(), ext_addr.port(), services),
+                    )
+                    .await;
+                }
+            }
+            Ok((addr, peer))
+        }
         Ok(Err(err)) => Err(format!("handshake failed for {addr}: {err}")),
         Err(_) => Err(format!("handshake timed out for {addr}")),
+    }
+}
+
+async fn connect_and_handshake_onion(
+    onion_host: String,
+    port: u16,
+    proxy: SocketAddr,
+    magic: [u8; 4],
+    start_height: i32,
+    peer_ctx: PeerContext,
+) -> Result<(SocketAddr, Peer), String> {
+    let connect = Peer::connect_onion(
+        &onion_host,
+        port,
+        proxy,
+        magic,
+        peer_ctx.kind,
+        Arc::clone(&peer_ctx.registry),
+        Arc::clone(&peer_ctx.net_totals),
+    );
+    let mut peer = match tokio::time::timeout(Duration::from_secs(25), connect).await {
+        Ok(Ok(peer)) => peer,
+        Ok(Err(err)) => return Err(format!("failed to connect to {onion_host}:{port}: {err}")),
+        Err(_) => return Err(format!("connection timed out for {onion_host}:{port}")),
+    };
+    let synthetic_addr = peer.addr();
+    match tokio::time::timeout(Duration::from_secs(25), peer.handshake(start_height)).await {
+        Ok(Ok(())) => Ok((synthetic_addr, peer)),
+        Ok(Err(err)) => Err(format!("handshake failed for {onion_host}:{port}: {err}")),
+        Err(_) => Err(format!("handshake timed out for {onion_host}:{port}")),
     }
 }
 
@@ -4921,6 +5170,15 @@ async fn resolve_seed_addresses(params: &ChainParams) -> Result<Vec<SocketAddr>,
         };
         dns_queries.push(host);
     }
+    if let Some(proxy_addr) = configured_p2p_proxy() {
+        log_info!(
+            "Proxy/Tor privacy mode active ({proxy_addr}): skipping clearnet DNS seeds to prevent local DNS leaks ({} fixed seed IP(s))",
+            addrs.len()
+        );
+        addrs.shuffle(&mut rand::thread_rng());
+        return Ok(addrs);
+    }
+
     for seed in params.dns_seeds {
         dns_queries.push(format!("{seed}:{}", params.default_port));
     }
@@ -7593,6 +7851,19 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     let mut last_peer_refill_at = Instant::now() - Duration::from_secs(BLOCK_PEER_REFILL_SECS);
     let mut ibd_memory_dirty = false;
     let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
+    if let Ok((startup_gap, _)) = header_gap(chainstate.as_ref()) {
+        if startup_gap <= 10 {
+            let (utxos, headers, fn_keys) = chainstate.trim_caches_post_ibd();
+            trim_process_memory();
+            log_debug!(
+                "Startup steady-state cache cap applied (gap {}; trimmed {} UTXO / {} header / {} FluxNode entries)",
+                startup_gap,
+                utxos,
+                headers,
+                fn_keys
+            );
+        }
+    }
     if chainstate.has_unconnected_blocks() {
         if let Err(err) = connect_stored_unconnected_blocks(
             chainstate.as_ref(),
@@ -7689,7 +7960,10 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         }
         let (gap, best_header_height) = header_gap(chainstate.as_ref())?;
         if gap > 100 {
-            ibd_memory_dirty = true;
+            if !ibd_memory_dirty {
+                chainstate.restore_ibd_cache_capacities();
+                ibd_memory_dirty = true;
+            }
         } else if gap == 0 {
             // While synced at tip waiting for the next 30s PoN block, idle wait time must
             // not trip the block-download stall timer the instant the next header arrives.
@@ -10904,12 +11178,32 @@ pub(crate) fn resolve_default_data_dir() -> PathBuf {
 }
 
 /// Normalizes C++ `fluxd` single-dash (`-datadir=/path`, `-daemon`, `-fluxnode=1`) and
-/// GNU `--key=value` CLI arguments into the canonical flag stream expected by `parse_args_from`.
+/// GNU `--key=value` CLI arguments into the canonical flag stream expected by `parse_args_from`
+/// and `cli::try_parse_simple_command`.
 fn normalize_cli_args(raw: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(raw.len());
-    for arg in raw {
-        // Keep short single-letter flags like `-d`, `-h`, `-v` untouched.
-        if !arg.starts_with('-') || arg.len() <= 2 {
+    let stop_after_positional = raw
+        .first()
+        .is_some_and(|cmd| matches!(cmd.as_str(), "rpc" | "ssp" | "pq"));
+    let mut passthrough = false;
+    let mut expect_flag_value = false;
+    for (idx, arg) in raw.iter().enumerate() {
+        if passthrough {
+            out.push(arg.clone());
+            continue;
+        }
+        if expect_flag_value {
+            out.push(arg.clone());
+            expect_flag_value = false;
+            continue;
+        }
+        if idx > 0 && stop_after_positional && !arg.starts_with('-') {
+            out.push(arg.clone());
+            passthrough = true;
+            continue;
+        }
+        // Keep short single-letter flags (`-d`, `-h`, `-v`) and negative numbers (`-5`, `-100`) untouched.
+        if !arg.starts_with('-') || arg.len() <= 2 || arg[1..].chars().all(|c| c.is_ascii_digit()) {
             out.push(arg.clone());
             continue;
         }
@@ -10924,19 +11218,17 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             opt_val.map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
 
         // Map C++ `fluxd` flag names / aliases to canonical `fluxd-rust` flags.
+        let mut push_kv = |canonical: &str| {
+            out.push(canonical.to_string());
+            if let Some(v) = opt_val {
+                out.push(v.to_string());
+            } else {
+                expect_flag_value = true;
+            }
+        };
         match key_lower.as_str() {
-            "datadir" | "data-dir" => {
-                out.push("--data-dir".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
-            "conf" => {
-                out.push("--conf".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
+            "datadir" | "data-dir" => push_kv("--data-dir"),
+            "conf" => push_kv("--conf"),
             "daemon" | "background" => {
                 if bool_val != Some(false) {
                     out.push("--daemon".to_string());
@@ -10952,6 +11244,33 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
                     out.push("--regtest".to_string());
                 }
             }
+            "lite" | "prune" => {
+                if bool_val != Some(false) {
+                    out.push("--lite".to_string());
+                }
+            }
+            "insightexplorer" | "explorer" => {
+                if bool_val != Some(false) {
+                    out.push("--explorer".to_string());
+                }
+            }
+            "tor" => {
+                if bool_val != Some(false) {
+                    out.push("--tor".to_string());
+                }
+            }
+            "proxy" => push_kv("--proxy"),
+            "externalip" | "external-ip" => push_kv("--external-ip"),
+            "port" => push_kv("--port"),
+            "bind" | "p2p-addr" | "p2paddr" => push_kv("--p2p-addr"),
+            "addnode" => push_kv("--addnode"),
+            "dbcache" | "db-cache-mb" => push_kv("--db-cache-mb"),
+            "maxmempool" | "mempool-max-mb" => push_kv("--mempool-max-mb"),
+            "rpcport" | "rpc-port" => push_kv("--rpc-port"),
+            "rpcbind" | "rpc-bind" => push_kv("--rpc-bind"),
+            "rpccookiefile" | "rpc-cookie-file" => push_kv("--rpc-cookie-file"),
+            "rpcinfofile" | "rpc-info-file" => push_kv("--rpc-info-file"),
+            "rpc-addr" => push_kv("--rpc-addr"),
             "reindex" => {
                 if bool_val != Some(false) {
                     out.push("--reindex".to_string());
@@ -10987,24 +11306,9 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
                     out.push("--fluxnode".to_string());
                 }
             }
-            "fluxnodeprivkey" | "zelnodeprivkey" => {
-                out.push("--fluxnodeprivkey".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
-            "fluxnodeoutpoint" | "zelnodeoutpoint" => {
-                out.push("--fluxnodeoutpoint".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
-            "fluxnodeindex" | "zelnodeindex" => {
-                out.push("--fluxnodeindex".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
+            "fluxnodeprivkey" | "zelnodeprivkey" => push_kv("--fluxnodeprivkey"),
+            "fluxnodeoutpoint" | "zelnodeoutpoint" => push_kv("--fluxnodeoutpoint"),
+            "fluxnodeindex" | "zelnodeindex" => push_kv("--fluxnodeindex"),
             "arcane" => {
                 if bool_val != Some(false) {
                     out.push("--arcane".to_string());
@@ -11015,30 +11319,10 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
                     out.push("--no-pon-minter".to_string());
                 }
             }
-            "rpcuser" | "rpc-user" => {
-                out.push("--rpc-user".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
-            "rpcpassword" | "rpc-pass" => {
-                out.push("--rpc-pass".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
-            "rpcallowip" | "rpc-allow-ip" => {
-                out.push("--rpc-allow-ip".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
-            "maxconnections" | "max-connections" => {
-                out.push("--max-connections".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
+            "rpcuser" | "rpc-user" => push_kv("--rpc-user"),
+            "rpcpassword" | "rpc-pass" => push_kv("--rpc-pass"),
+            "rpcallowip" | "rpc-allow-ip" => push_kv("--rpc-allow-ip"),
+            "maxconnections" | "max-connections" => push_kv("--max-connections"),
             "listen" => {
                 if bool_val == Some(false) {
                     out.push("--no-p2p-listen".to_string());
@@ -11053,23 +11337,11 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             | "zmqpubcheckedblock"
             | "zmqpubfluxnodelistdelta"
             | "zmqpubfluxnodestatus" => {
-                out.push(format!("--{key_lower}"));
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
+                let flag = format!("--{key_lower}");
+                push_kv(&flag);
             }
-            "ssprelay" | "ssp-relay" => {
-                out.push("--ssp-relay".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
-            "ssprelayserver" | "ssp-relay-server" => {
-                out.push("--ssp-relay-server".to_string());
-                if let Some(v) = opt_val {
-                    out.push(v.to_string());
-                }
-            }
+            "ssprelay" | "ssp-relay" => push_kv("--ssp-relay"),
+            "ssprelayserver" | "ssp-relay-server" => push_kv("--ssp-relay-server"),
             // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
             "server" | "printtoconsole" | "shrinkdebugfile" => {}
             _ => {
@@ -11094,12 +11366,14 @@ where
     I: IntoIterator<Item = String>,
 {
     let raw_vec: Vec<String> = raw_args.into_iter().collect();
-    if let Some(simple_cmd) = cli::try_parse_simple_command(&raw_vec)? {
+    let normalized_args = normalize_cli_args(&raw_vec);
+    if let Some(simple_cmd) = cli::try_parse_simple_command(&normalized_args)? {
         return Ok(CliAction::Simple(simple_cmd));
     }
 
     let mut backend = Backend::Fjall;
     let mut node_mode = NodeMode::Full;
+    let mut node_mode_set = false;
     let mut profile: Option<RunProfile> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut conf_path: Option<PathBuf> = None;
@@ -11107,6 +11381,7 @@ where
     let mut fetch_params = false;
     let mut no_fetch_params = false;
     let mut background = false;
+    let mut headless_set = false;
     let mut reindex = false;
     let mut resync = false;
     let mut reindex_txindex = false;
@@ -11144,8 +11419,17 @@ where
     let mut p2p_listen_set = false;
     let mut p2p_addr: Option<SocketAddr> = None;
     let mut p2p_addr_set = false;
+    let mut p2p_port_cli: Option<u16> = None;
+    let mut tor = false;
+    let mut tor_set = false;
+    let mut proxy: Option<SocketAddr> = None;
+    let mut proxy_set = false;
+    let mut external_ip: Option<IpAddr> = None;
+    let mut external_ip_set = false;
     let mut rpc_addr: Option<SocketAddr> = None;
     let mut rpc_addr_set = false;
+    let mut rpc_bind_cli: Option<IpAddr> = None;
+    let mut rpc_port_cli: Option<u16> = None;
     let mut rpc_user: Option<String> = None;
     let mut rpc_user_set = false;
     let mut rpc_pass: Option<String> = None;
@@ -11233,7 +11517,6 @@ where
     let mut ssp_relay_url_set = false;
     let mut ssp_relay_server: Option<SocketAddr> = None;
     let mut ssp_relay_server_set = false;
-    let normalized_args = normalize_cli_args(&raw_vec);
     let normalized_for_forward = normalized_args.clone();
     let mut args = normalized_args.into_iter().peekable();
 
@@ -11255,6 +11538,7 @@ where
             }
             "lite" => {
                 node_mode = NodeMode::Lite;
+                node_mode_set = true;
                 let _ = args.next();
             }
             "tui" => {
@@ -11347,9 +11631,15 @@ where
                         usage()
                     )
                 })?;
+                node_mode_set = true;
             }
             "--lite" => {
                 node_mode = NodeMode::Lite;
+                node_mode_set = true;
+            }
+            "--full" => {
+                node_mode = NodeMode::Full;
+                node_mode_set = true;
             }
             "--data-dir" => {
                 let value = args
@@ -11402,6 +11692,7 @@ where
             }
             "--headless" | "--no-tui" => {
                 tui = false;
+                headless_set = true;
             }
             "--testnet" => {
                 network = Network::Testnet;
@@ -11585,6 +11876,44 @@ where
                 );
                 p2p_addr_set = true;
             }
+            "--port" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --port\n{}", usage()))?;
+                p2p_port_cli = Some(
+                    value
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid --port '{value}'\n{}", usage()))?,
+                );
+            }
+            "--tor" => {
+                tor = true;
+                tor_set = true;
+            }
+            "--proxy" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --proxy\n{}", usage()))?;
+                proxy = Some(value.parse::<SocketAddr>().map_err(|_| {
+                    format!(
+                        "invalid --proxy '{value}' (expected host:port, e.g. 127.0.0.1:9050)\n{}",
+                        usage()
+                    )
+                })?);
+                proxy_set = true;
+            }
+            "--external-ip" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --external-ip\n{}", usage()))?;
+                external_ip = Some(value.parse::<IpAddr>().map_err(|_| {
+                    format!(
+                        "invalid --external-ip '{value}' (expected IPv4 or IPv6 address)\n{}",
+                        usage()
+                    )
+                })?);
+                external_ip_set = true;
+            }
             "--no-p2p-listen" | "--no-listen" => {
                 p2p_listen = false;
                 p2p_listen_set = true;
@@ -11599,6 +11928,29 @@ where
                         .map_err(|_| format!("invalid rpc addr '{value}'\n{}", usage()))?,
                 );
                 rpc_addr_set = true;
+            }
+            "--rpc-bind" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --rpc-bind\n{}", usage()))?;
+                if let Ok(sock) = value.parse::<SocketAddr>() {
+                    rpc_addr = Some(sock);
+                    rpc_addr_set = true;
+                } else if let Ok(ip) = value.parse::<IpAddr>() {
+                    rpc_bind_cli = Some(ip);
+                } else {
+                    return Err(format!("invalid --rpc-bind '{value}'\n{}", usage()));
+                }
+            }
+            "--rpc-port" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --rpc-port\n{}", usage()))?;
+                rpc_port_cli = Some(
+                    value
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid --rpc-port '{value}'\n{}", usage()))?,
+                );
             }
             "--rpc-user" => {
                 let value = args
@@ -12305,6 +12657,112 @@ where
                     );
                 }
             }
+            if let Some(values) = conf.get("port") {
+                if let Some(raw) = values.last() {
+                    let parsed_port = raw
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid port '{raw}' in {}", conf_file.display()))?;
+                    let ip = p2p_addr
+                        .map(|a| a.ip())
+                        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                    p2p_addr = Some(SocketAddr::new(ip, parsed_port));
+                }
+            }
+        }
+
+        if !node_mode_set {
+            if let Some(raw) = conf
+                .get("lite")
+                .or_else(|| conf.get("prune"))
+                .and_then(|v| v.last())
+            {
+                match parse_conf_bool(raw) {
+                    Some(true) => node_mode = NodeMode::Lite,
+                    Some(false) => {}
+                    None => {
+                        // Also allow C++ numeric `prune=550` (> 0 means pruned/lite)
+                        if let Ok(mb) = raw.trim().parse::<u64>() {
+                            if mb > 0 {
+                                node_mode = NodeMode::Lite;
+                            }
+                        } else {
+                            return Err(format!(
+                                "invalid lite/prune value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !proxy_set {
+            if let Some(raw) = conf.get("proxy").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<SocketAddr>().map_err(|_| {
+                        format!(
+                            "invalid proxy '{trimmed}' in {} (expected host:port)",
+                            conf_file.display()
+                        )
+                    })?;
+                    proxy = Some(parsed);
+                }
+            }
+        }
+        if !tor_set && proxy.is_none() {
+            if let Some(raw) = conf.get("tor").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => tor = v,
+                    None => {
+                        return Err(format!(
+                            "invalid tor value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if !external_ip_set {
+            if let Some(raw) = conf.get("externalip").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<IpAddr>().map_err(|_| {
+                        format!("invalid externalip '{trimmed}' in {}", conf_file.display())
+                    })?;
+                    external_ip = Some(parsed);
+                }
+            }
+        }
+        if !headless_set && !tui_explicit {
+            if let Some(raw) = conf.get("daemon").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(true) => {
+                        let forward_args: Vec<String> = normalized_for_forward
+                            .into_iter()
+                            .filter(|a| {
+                                a != "-d"
+                                    && a != "--daemon"
+                                    && a != "--background"
+                                    && a != "-daemon"
+                                    && !a.starts_with("--daemon=")
+                                    && !a.starts_with("-daemon=")
+                            })
+                            .collect();
+                        return Ok(CliAction::Simple(cli::SimpleCommand::BackgroundStart {
+                            data_dir,
+                            forward_args,
+                        }));
+                    }
+                    Some(false) => {}
+                    None => {
+                        return Err(format!(
+                            "invalid daemon value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
         }
 
         if !miner_address_set {
@@ -12661,12 +13119,16 @@ where
             "loglevel",
             "logtimestamps",
             "listen",
+            "lite",
             "maxconnections",
             "maxmempool",
             "mineraddress",
             "minrelaytxfee",
             "ponminter",
+            "port",
             "profile",
+            "proxy",
+            "prune",
             "rpcallowip",
             "rpcbind",
             "rpccookiefile",
@@ -12679,6 +13141,7 @@ where
             "spentindex",
             "testnet",
             "timestampindex",
+            "tor",
             "txconfirmtarget",
             "txindex",
             "zelnode",
@@ -12705,6 +13168,23 @@ where
             .collect();
         unsupported.sort();
         unsupported_conf_keys = unsupported;
+    }
+
+    // Apply CLI --port / --rpc-bind / --rpc-port overrides after network & flux.conf resolution.
+    if let Some(port) = p2p_port_cli {
+        let ip = p2p_addr
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        p2p_addr = Some(SocketAddr::new(ip, port));
+    }
+    if rpc_bind_cli.is_some() || rpc_port_cli.is_some() {
+        let base = rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
+        let ip = rpc_bind_cli.unwrap_or_else(|| base.ip());
+        let port = rpc_port_cli.unwrap_or_else(|| base.port());
+        rpc_addr = Some(SocketAddr::new(ip, port));
+    }
+    if (tor || proxy.is_some()) && !p2p_listen_set {
+        p2p_listen = false;
     }
 
     logging::init(logging::LogConfig {
@@ -12973,6 +13453,9 @@ where
         log_timestamps,
         p2p_listen,
         p2p_addr,
+        tor,
+        proxy,
+        external_ip,
         rpc_addr,
         rpc_user,
         rpc_pass,
@@ -13090,6 +13573,11 @@ fn resolve_node_addrs(value: &str, default_port: u16) -> Vec<SocketAddr> {
     }
     if let Ok(ip) = value.parse::<IpAddr>() {
         return vec![SocketAddr::new(ip, default_port)];
+    }
+    // Never pass `.onion` hostnames or any hostname while proxied to OS clearnet DNS.
+    let lower = value.to_ascii_lowercase();
+    if lower.contains(".onion") || configured_p2p_proxy().is_some() {
+        return Vec::new();
     }
     let resolved = if value.rfind(':').is_some() {
         value.to_socket_addrs()
@@ -14836,5 +15324,128 @@ mod tests {
         assert_eq!(inserted, MAX_GOSSIP_ADDRS_PER_BATCH);
         // Re-inserting already-known addresses must not re-count or refresh them via gossip.
         assert_eq!(book.insert_many(addrs), 0);
+    }
+
+    #[test]
+    fn external_ip_tracker_requires_distinct_peer_quorum_and_honors_explicit_ip() {
+        let mut tracker = ExternalIpTracker::new(Some(16125), None);
+        let candidate = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        assert!(tracker.advertisable_addr().is_none());
+        // Duplicate votes from the same peer do not advance quorum.
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), candidate);
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), candidate);
+        assert!(tracker.advertisable_addr().is_none());
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), candidate);
+        assert!(tracker.advertisable_addr().is_none());
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)), candidate);
+        assert_eq!(
+            tracker.advertisable_addr(),
+            Some(SocketAddr::new(candidate, 16125))
+        );
+
+        let explicit = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+        let tracker_explicit = ExternalIpTracker::new(Some(16125), Some(explicit));
+        assert_eq!(
+            tracker_explicit.advertisable_addr(),
+            Some(SocketAddr::new(explicit, 16125))
+        );
+    }
+
+    #[test]
+    fn cpp_single_dash_flags_and_flux_conf_parity_work_across_simple_and_daemon_cli() {
+        let simple = parse_args_from(
+            vec![
+                "status".to_string(),
+                "-datadir=/tmp/custom-flux".to_string(),
+                "-testnet".to_string(),
+            ],
+            false,
+        )
+        .expect("simple status with single-dash C++ flags");
+        match simple {
+            CliAction::Simple(cli::SimpleCommand::Status { opts }) => {
+                assert_eq!(opts.data_dir, PathBuf::from("/tmp/custom-flux"));
+                assert_eq!(opts.network, Network::Testnet);
+            }
+            _ => panic!("expected SimpleCommand::Status"),
+        }
+
+        // Negative numeric RPC params after method name must never be normalized as flags.
+        let rpc_neg = parse_args_from(
+            vec![
+                "rpc".to_string(),
+                "-testnet".to_string(),
+                "getblockhash".to_string(),
+                "-5".to_string(),
+                "-100".to_string(),
+            ],
+            false,
+        )
+        .expect("rpc with negative params");
+        match rpc_neg {
+            CliAction::Simple(cli::SimpleCommand::Rpc { method, params, .. }) => {
+                assert_eq!(method, "getblockhash");
+                assert_eq!(params, vec!["-5", "-100"]);
+            }
+            _ => panic!("expected SimpleCommand::Rpc"),
+        }
+
+        // flux.conf parity: port, lite, proxy, externalip, daemon
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-phase2-conf-parity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("flux.conf"),
+            "lite=1\nport=26125\nproxy=127.0.0.1:9050\nexternalip=203.0.113.9\ndaemon=1\n",
+        )
+        .unwrap();
+
+        // Without --headless, daemon=1 triggers BackgroundStart.
+        let bg = parse_args_from(
+            vec!["start".to_string(), format!("-datadir={}", dir.display())],
+            false,
+        )
+        .expect("daemon=1 from flux.conf");
+        assert!(matches!(
+            bg,
+            CliAction::Simple(cli::SimpleCommand::BackgroundStart { .. })
+        ));
+
+        // With --headless (child process), daemon=1 does not loop and other keys apply cleanly.
+        let run = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                format!("-datadir={}", dir.display()),
+                "-rpcport=26124".to_string(),
+                "-rpcbind=127.0.0.1".to_string(),
+                "-insightexplorer".to_string(),
+            ],
+            false,
+        )
+        .expect("headless run with flux.conf + C++ flags");
+        match run {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.node_mode, NodeMode::Lite);
+                assert_eq!(cfg.p2p_addr, Some(SocketAddr::from(([0, 0, 0, 0], 26125))));
+                assert_eq!(
+                    cfg.rpc_addr,
+                    Some(SocketAddr::from(([127, 0, 0, 1], 26124)))
+                );
+                assert_eq!(cfg.proxy, Some(SocketAddr::from(([127, 0, 0, 1], 9050))));
+                assert!(
+                    !cfg.p2p_listen,
+                    "proxy mode must default p2p_listen to false"
+                );
+                assert_eq!(
+                    cfg.external_ip,
+                    Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
+                );
+                assert!(cfg.index_tx && cfg.index_address && cfg.index_spent);
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

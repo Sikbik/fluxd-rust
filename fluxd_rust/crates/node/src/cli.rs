@@ -215,12 +215,12 @@ pub fn short_usage() -> String {
         format!("  {}  Show connected P2P peers", col("peers")),
         format!("  {}  Show wallet balance summary", col("balance")),
         format!(
-            "  {}  SSP 2-of-2 mobile multisig (init | pair | send | relay | status)",
+            "  {}  2-of-2 mobile multisig (SSP-compatible: init | pair | send | relay | status)",
             col("ssp [subcmd]")
         ),
         format!(
-            "  {}  Post Quantum Hash Vaults (new | multisig | seed | recover)",
-            col("pq [new|multisig|seed|recover]")
+            "  {}  Post Quantum Hash Vaults (new | multisig | list | balance | seed | recover)",
+            col("pq [subcmd]")
         ),
         format!(
             "  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)",
@@ -277,6 +277,10 @@ pub fn short_usage() -> String {
         format!(
             "  {}  Enable Insight explorer indexes (off by default for fast sync)",
             cmd("--explorer              ")
+        ),
+        format!(
+            "  {}  Route all outbound P2P through Tor SOCKS5 (fail-closed privacy mode)",
+            cmd("--tor | --proxy <addr>  ")
         ),
         format!(
             "  {}  Use a custom data directory",
@@ -1567,6 +1571,62 @@ fn run_doctor(
         );
     }
 
+    // 7. Tor / SOCKS5 privacy proxy check
+    let configured_proxy = if conf_file.exists() {
+        load_flux_conf(&conf_file)
+            .ok()
+            .flatten()
+            .and_then(|map| map.get("proxy").and_then(|v| v.last()).cloned())
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    if let Some(proxy_raw) = configured_proxy {
+        match proxy_raw.trim().parse::<SocketAddr>() {
+            Ok(proxy_addr) => {
+                if probe_socks5_sync(proxy_addr, Duration::from_millis(400)) {
+                    println!(
+                        "  {} Tor / SOCKS5 proxy: {} reachable (configured in flux.conf)",
+                        green("[OK]"),
+                        proxy_addr
+                    );
+                } else {
+                    println!(
+                        "  {} Tor / SOCKS5 proxy: {} configured in flux.conf is NOT reachable",
+                        yellow("[WARN]"),
+                        proxy_addr
+                    );
+                    warnings += 1;
+                }
+            }
+            Err(_) => {
+                println!(
+                    "  {} Tor / SOCKS5 proxy: invalid proxy='{}' in flux.conf (expected host:port)",
+                    yellow("[WARN]"),
+                    proxy_raw
+                );
+                warnings += 1;
+            }
+        }
+    } else {
+        let detected = [9050u16, 9150u16]
+            .into_iter()
+            .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+            .find(|&addr| probe_socks5_sync(addr, Duration::from_millis(250)));
+        if let Some(addr) = detected {
+            println!(
+                "  {} Tor SOCKS5 proxy detected at {} (ready for `fluxd-rust start --tor`)",
+                green("[OK]"),
+                addr
+            );
+        } else {
+            println!(
+                "  {} Tor SOCKS5 proxy: not running (optional — install tor to use `--tor` privacy mode)",
+                dim("[INFO]")
+            );
+        }
+    }
+
     println!();
     if warnings == 0 {
         println!(
@@ -1616,6 +1676,7 @@ fn run_setup(
     }
     if node_mode == NodeMode::Lite {
         content.push_str("# Lightweight pruned node mode\n");
+        content.push_str("lite=1\n");
         content.push_str("profile=low-ram\n");
     } else {
         content.push_str(&format!("profile={}\n", profile.as_str()));
@@ -1647,6 +1708,70 @@ fn run_setup(
     Ok(())
 }
 
+fn probe_socks5_sync(addr: SocketAddr, timeout: Duration) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
+        return false;
+    }
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).is_ok() && reply == [0x05, 0x00]
+}
+
+fn read_tail_lines(path: &Path, max_lines: usize) -> Result<Vec<String>, String> {
+    if max_lines == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file =
+        File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| format!("failed to stat {}: {err}", path.display()))?
+        .len();
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+    const CHUNK_SIZE: u64 = 64 * 1024;
+    let mut pos = file_len;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newline_count = 0usize;
+    let mut total_read = 0usize;
+    const MAX_TAIL_BYTES: usize = 32 * 1024 * 1024;
+
+    while pos > 0 && total_read < MAX_TAIL_BYTES {
+        let to_read = pos.min(CHUNK_SIZE);
+        pos -= to_read;
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|err| format!("failed to seek {}: {err}", path.display()))?;
+        let mut buf = vec![0u8; to_read as usize];
+        file.read_exact(&mut buf)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let chunk_newlines = buf.iter().filter(|&&b| b == b'\n').count();
+        newline_count = newline_count.saturating_add(chunk_newlines);
+        total_read = total_read.saturating_add(buf.len());
+        chunks.push(buf);
+        // Need max_lines + 1 newlines to be certain the first kept line is complete.
+        if newline_count > max_lines {
+            break;
+        }
+    }
+
+    chunks.reverse();
+    let mut merged = Vec::with_capacity(total_read);
+    for chunk in chunks {
+        merged.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&merged);
+    let mut all_lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    if all_lines.len() > max_lines {
+        all_lines.drain(0..all_lines.len() - max_lines);
+    }
+    Ok(all_lines)
+}
+
 fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), String> {
     let log_path = data_dir.join(LOG_FILE_NAME);
     if !log_path.exists() {
@@ -1656,11 +1781,8 @@ fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), String> {
         ));
     }
 
-    let content = fs::read_to_string(&log_path)
-        .map_err(|err| format!("failed to read {}: {err}", log_path.display()))?;
-    let all_lines: Vec<&str> = content.lines().collect();
-    let start = all_lines.len().saturating_sub(lines);
-    for line in &all_lines[start..] {
+    let tail = read_tail_lines(&log_path, lines)?;
+    for line in &tail {
         println!("{line}");
     }
 
@@ -1676,8 +1798,12 @@ fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), String> {
         buf.clear();
         let meta_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(offset);
         if meta_len < offset {
+            if let Ok(reopened) = File::open(&log_path) {
+                file = reopened;
+            } else {
+                let _ = file.seek(SeekFrom::Start(0));
+            }
             offset = 0;
-            let _ = file.seek(SeekFrom::Start(0));
         }
         if let Ok(n) = file.read_to_end(&mut buf) {
             if n > 0 {
@@ -1688,6 +1814,16 @@ fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+fn pick_available_dashboard_addr() -> Option<String> {
+    for port in 18080u16..=18099u16 {
+        let candidate = SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpListener::bind(candidate).is_ok() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
 }
 
 fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), String> {
@@ -1711,9 +1847,15 @@ fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), 
         .any(|a| a == "--dashboard-addr" || a.starts_with("--dashboard-addr="));
     let mut cmd = Command::new(exe);
     cmd.args(forward_args).arg("--headless");
-    if !has_dashboard {
-        cmd.args(["--dashboard-addr", "127.0.0.1:18080"]);
-    }
+    let chosen_dashboard = if !has_dashboard {
+        let picked = pick_available_dashboard_addr();
+        if let Some(ref addr) = picked {
+            cmd.args(["--dashboard-addr", addr.as_str()]);
+        }
+        picked
+    } else {
+        None
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1743,14 +1885,45 @@ fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), 
         green("OK"),
         bold(&pid.to_string())
     );
-    println!("  Logs:    {}", log_path.display());
-    println!("  Status:  {}", bold("fluxd-rust status"));
-    println!("  Stop:    {}", bold("fluxd-rust stop"));
+    if let Some(ref dash) = chosen_dashboard {
+        println!("  Dashboard: http://{dash}");
+    }
+    println!("  Logs:      {}", log_path.display());
+    println!("  Status:    {}", bold("fluxd-rust status"));
+    println!("  Stop:      {}", bold("fluxd-rust stop"));
     Ok(())
 }
 
-fn render_systemd_unit(bin_path: &Path, data_dir: &Path, lite: bool) -> String {
+fn systemd_quote_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let needs_quotes = raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '%'));
+    if !needs_quotes {
+        return raw.into_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn render_systemd_unit(bin_path: &Path, data_dir: &Path, lite: bool, system: bool) -> String {
     let mode_flag = if lite { " --lite" } else { "" };
+    let wanted_by = if system {
+        "multi-user.target"
+    } else {
+        "default.target"
+    };
     format!(
         "[Unit]\n\
 Description=fluxd-rust — Pure-Rust Flux Blockchain Node\n\
@@ -1770,10 +1943,11 @@ PrivateTmp=true\n\
 ProtectSystem=full\n\
 \n\
 [Install]\n\
-WantedBy=default.target\n",
-        bin_path.display(),
+WantedBy={}\n",
+        systemd_quote_arg(bin_path),
         mode_flag,
-        data_dir.display()
+        systemd_quote_arg(data_dir),
+        wanted_by
     )
 }
 
@@ -1785,7 +1959,7 @@ fn run_install_service(
     dry_run: bool,
 ) -> Result<(), String> {
     let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fluxd-rust"));
-    let unit = render_systemd_unit(&bin_path, data_dir, lite);
+    let unit = render_systemd_unit(&bin_path, data_dir, lite, system);
     if dry_run {
         print!("{unit}");
         return Ok(());
@@ -2159,13 +2333,115 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             );
             return Ok(());
         }
+        "list" | "ls" | "balance" | "bal" => {
+            let mut include_archived = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--all" | "--archived" | "-a" => include_archived = true,
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq {sub} [--all])"
+                        ));
+                    }
+                }
+            }
+            let val = rpc_call(
+                &endpoint,
+                "listpqvaults",
+                Value::Array(vec![json!(include_archived)]),
+            )?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let confirmed = val
+                .get("totalConfirmed")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let unconfirmed = val
+                .get("totalUnconfirmed")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let active = val.get("activeCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let archived = val
+                .get("archivedCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if matches!(sub.as_str(), "balance" | "bal") {
+                println!("{}", bold(&cyan("Post Quantum Hash Vaults Balance")));
+                println!("  Confirmed:    {} FLUX", green(&format!("{confirmed:.8}")));
+                println!("  Unconfirmed:  {unconfirmed:.8} FLUX");
+                println!("  Vaults:       {active} active · {archived} archived");
+                return Ok(());
+            }
+            println!(
+                "{} ({} active · {} archived · {} FLUX)",
+                bold(&cyan("Post Quantum Hash Vaults")),
+                active,
+                archived,
+                green(&format!("{:.8}", confirmed + unconfirmed))
+            );
+            if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
+                if arr.is_empty() {
+                    println!("  No PQ vaults yet. Create one with: fluxd-rust pq new");
+                }
+                for row in arr {
+                    let kind = row
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pq_1of1");
+                    let addr = row.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                    let conf = row.get("confirmed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let unconf = row
+                        .get("unconfirmed")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let is_arch = row
+                        .get("archived")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let spent = row.get("spentTxid").and_then(|v| v.as_str());
+                    let tag = if kind == "pq_2of2_multisig" {
+                        "2of2"
+                    } else {
+                        "1of1"
+                    };
+                    let idx_str = row
+                        .get("derivationIndex")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| format!(" #{n}"))
+                        .unwrap_or_default();
+                    let status_tag = if spent.is_some() {
+                        yellow(" [SPENT]")
+                    } else if is_arch {
+                        dim(" [ARCHIVED]")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  [{tag}{idx_str}] {}  {:.8} FLUX{}",
+                        green(addr),
+                        conf + unconf,
+                        status_tag
+                    );
+                }
+            }
+            return Ok(());
+        }
         "recover" | "restore" => {
             let mut seed_tokens: Vec<String> = Vec::new();
+            let mut read_stdin = false;
             let mut gap_limit: u32 = 20;
             let mut force_count: u32 = 0;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--stdin" => {
+                        read_stdin = true;
+                    }
                     "--gap-limit" => {
                         i += 1;
                         let v = args
@@ -2186,7 +2462,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     }
                     other if other.starts_with("--") => {
                         return Err(format!(
-                            "unknown option '{other}' (expected: pq recover [\"24-word phrase\" | seed_hex] [--gap-limit N] [--count N])"
+                            "unknown option '{other}' (expected: pq recover [\"24-word phrase\" | seed_hex | --stdin] [--gap-limit N] [--count N])"
                         ));
                     }
                     pos => {
@@ -2195,7 +2471,24 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 }
                 i += 1;
             }
-            let seed_input = if seed_tokens.is_empty() {
+            let seed_input = if read_stdin {
+                if !seed_tokens.is_empty() {
+                    return Err(
+                        "cannot combine --stdin with a positional seed argument".to_string()
+                    );
+                }
+                let mut raw = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut raw)
+                    .map_err(|e| format!("failed to read PQ seed from stdin: {e}"))?;
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(
+                        "stdin was empty; expected 24-word BIP-39 phrase or hex seed".to_string(),
+                    );
+                }
+                Some(trimmed)
+            } else if seed_tokens.is_empty() {
                 None
             } else {
                 Some(seed_tokens.join(" "))
@@ -2292,7 +2585,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
         ),
         other => {
             return Err(format!(
-                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | seed | recover [seed_hex])"
+                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | list [--all] | balance | seed [--new] | recover [seed | --stdin])"
             ));
         }
     };
@@ -2353,28 +2646,23 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
     Ok(())
 }
 
-fn run_completions(shell: &str) -> Result<(), String> {
-    let cmds = "start lite tui status stop peers balance fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
+fn render_completions(shell: &str) -> Result<String, String> {
+    let cmds = "start lite tui status stop peers balance ssp pq fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
     match shell.to_ascii_lowercase().as_str() {
-        "bash" => {
-            println!(
-                r#"_fluxd_rust_completions() {{
+        "bash" => Ok(format!(
+            r#"_fluxd_rust_completions() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
     else
-        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --watch --json --data-dir --help --help-all" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --proxy --external-ip --watch --json --data-dir --help --help-all" -- "$cur") )
     fi
 }}
 complete -F _fluxd_rust_completions fluxd-rust
 complete -F _fluxd_rust_completions fluxd"#
-            );
-            Ok(())
-        }
-        "zsh" => {
-            println!(
-                r#"#compdef fluxd-rust fluxd
-_fluxd_rust() {{
+        )),
+        "zsh" => Ok(r#"#compdef fluxd-rust fluxd
+_fluxd_rust() {
     local -a commands
     commands=(
         'start:Start your Flux node'
@@ -2384,7 +2672,7 @@ _fluxd_rust() {{
         'stop:Gracefully stop the running node'
         'peers:List connected peers'
         'balance:Show wallet balance'
-        'ssp:Manage SSP 2-of-2 mobile multisig'
+        'ssp:Manage 2-of-2 mobile multisig (SSP-compatible)'
         'pq:Manage Post Quantum Hash Vaults'
         'fluxnodes:Show FluxNode counts'
         'logs:View node logs'
@@ -2397,12 +2685,11 @@ _fluxd_rust() {{
         'completions:Generate shell completions'
     )
     _describe 'command' commands
-}}
+}
 compdef _fluxd_rust fluxd-rust fluxd"#
-            );
-            Ok(())
-        }
+            .to_string()),
         "fish" => {
+            let mut out = String::new();
             for (c, desc) in [
                 ("start", "Start your Flux node"),
                 ("lite", "Start lightweight pruned node"),
@@ -2411,7 +2698,7 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("stop", "Gracefully stop the running node"),
                 ("peers", "List connected peers"),
                 ("balance", "Show wallet balance"),
-                ("ssp", "Manage SSP 2-of-2 mobile multisig"),
+                ("ssp", "Manage 2-of-2 mobile multisig (SSP-compatible)"),
                 ("pq", "Manage Post Quantum Hash Vaults"),
                 ("fluxnodes", "Show FluxNode counts"),
                 ("logs", "View node logs"),
@@ -2420,14 +2707,29 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("rpc", "Call any JSON-RPC method"),
                 ("completions", "Generate shell completions"),
             ] {
-                println!("complete -c fluxd-rust -n '__fish_use_subcommand' -a '{c}' -d '{desc}'");
+                out.push_str(&format!(
+                    "complete -c fluxd-rust -n '__fish_use_subcommand' -a '{c}' -d '{desc}'\n"
+                ));
             }
-            Ok(())
+            for (flag, desc) in [
+                ("tor", "Route outbound P2P through Tor SOCKS5"),
+                ("proxy", "Route outbound P2P through a SOCKS5 proxy"),
+                ("external-ip", "Public IP to advertise to P2P peers"),
+            ] {
+                out.push_str(&format!("complete -c fluxd-rust -l '{flag}' -d '{desc}'\n"));
+            }
+            Ok(out.trim_end().to_string())
         }
         other => Err(format!(
             "unsupported shell '{other}' (expected bash, zsh, or fish)"
         )),
     }
+}
+
+fn run_completions(shell: &str) -> Result<(), String> {
+    let rendered = render_completions(shell)?;
+    println!("{rendered}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2498,7 +2800,11 @@ mod tests {
 
     #[test]
     fn completions_supports_bash_zsh_fish_and_rejects_unknown() {
-        assert!(run_completions("bash").is_ok());
+        let bash = render_completions("bash").expect("bash completions");
+        assert!(bash.contains("ssp"));
+        assert!(bash.contains("pq"));
+        assert!(bash.contains("--tor"));
+        assert!(bash.contains("--proxy"));
         assert!(run_completions("zsh").is_ok());
         assert!(run_completions("fish").is_ok());
         assert!(run_completions("powershell").is_err());
@@ -2510,13 +2816,26 @@ mod tests {
             Path::new("/usr/local/bin/fluxd-rust"),
             Path::new("/var/lib/fluxd"),
             true,
+            false,
         );
         assert!(unit.contains(
             "ExecStart=/usr/local/bin/fluxd-rust start --headless --lite --data-dir /var/lib/fluxd"
         ));
+        assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("NoNewPrivileges=true"));
         assert!(unit.contains("ProtectSystem=full"));
         assert!(unit.contains("KillSignal=SIGINT"));
+
+        let sys_unit = render_systemd_unit(
+            Path::new("/opt/my bin/fluxd-rust"),
+            Path::new("/var/lib/flux data"),
+            false,
+            true,
+        );
+        assert!(sys_unit.contains("WantedBy=multi-user.target"));
+        assert!(sys_unit.contains(
+            "ExecStart=\"/opt/my bin/fluxd-rust\" start --headless --data-dir \"/var/lib/flux data\""
+        ));
 
         let tmp = std::env::temp_dir().join(format!(
             "fluxd-rust-service-test-{}.service",
@@ -2528,6 +2847,38 @@ mod tests {
         let written = fs::read_to_string(&tmp).expect("read written unit");
         assert!(written.contains("start --headless --data-dir /tmp/flux-data"));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn read_tail_lines_streams_last_n_lines_and_setup_lite_writes_lite_flag() {
+        let dir = std::env::temp_dir().join(format!("fluxd-cli-tail-lite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let log_path = dir.join("fluxd.log");
+        let mut content = String::new();
+        for i in 1..=200 {
+            content.push_str(&format!("log line {i:04}\n"));
+        }
+        fs::write(&log_path, content).unwrap();
+        let tail = read_tail_lines(&log_path, 5).expect("read tail");
+        assert_eq!(
+            tail,
+            vec![
+                "log line 0196",
+                "log line 0197",
+                "log line 0198",
+                "log line 0199",
+                "log line 0200",
+            ]
+        );
+
+        run_setup(&dir, None, Network::Mainnet, NodeMode::Lite, None, true).expect("setup lite");
+        let conf = fs::read_to_string(dir.join("flux.conf")).expect("read conf");
+        assert!(conf.contains("lite=1"));
+        assert!(conf.contains("profile=low-ram"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

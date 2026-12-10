@@ -29,10 +29,11 @@ pub const MSG_BLOCK: u32 = 2;
 /// Flux v9.1.0 BIP 152 compact block inv type (11; type 4 is MSG_SPORK on Flux).
 pub const MSG_CMPCT_BLOCK: u32 = 11;
 const SEND_TIMEOUT_SECS: u64 = 10;
+const SOCKS5_CONNECT_TIMEOUT_SECS: u64 = 30;
 const HANDSHAKE_READ_TIMEOUT_SECS: u64 = 30;
 const MAX_SUBVERSION_LENGTH: usize = 256;
 const MAX_RECENT_LOCAL_NONCES: usize = 256;
-const USER_AGENT: &str = concat!("/fluxd-rust:", env!("CARGO_PKG_VERSION"), "/");
+pub const USER_AGENT: &str = concat!("/FluxdRust:", env!("CARGO_PKG_VERSION"), "/");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerKind {
@@ -44,6 +45,7 @@ pub enum PeerKind {
 #[derive(Clone, Debug)]
 pub struct PeerInfoSnapshot {
     pub addr: SocketAddr,
+    pub remote_host: Option<String>,
     pub kind: PeerKind,
     pub inbound: bool,
     pub version: i32,
@@ -57,9 +59,18 @@ pub struct PeerInfoSnapshot {
     pub bytes_recv: u64,
 }
 
+impl PeerInfoSnapshot {
+    pub fn display_addr(&self) -> String {
+        self.remote_host
+            .clone()
+            .unwrap_or_else(|| self.addr.to_string())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PeerEntry {
     addr: SocketAddr,
+    remote_host: Option<String>,
     kind: PeerKind,
     inbound: bool,
     version: i32,
@@ -128,10 +139,17 @@ impl PeerRegistry {
             .map(|nonces| nonces.contains(&nonce))
             .unwrap_or(false)
     }
-    fn register_internal(&self, addr: SocketAddr, kind: PeerKind, inbound: bool) -> u64 {
+    fn register_internal(
+        &self,
+        addr: SocketAddr,
+        remote_host: Option<String>,
+        kind: PeerKind,
+        inbound: bool,
+    ) -> u64 {
         let now = SystemTime::now();
         let entry = PeerEntry {
             addr,
+            remote_host,
             kind,
             inbound,
             version: 0,
@@ -164,12 +182,22 @@ impl PeerRegistry {
             .unwrap_or(false)
     }
 
+    #[cfg(test)]
     pub fn register(&self, addr: SocketAddr, kind: PeerKind) -> u64 {
-        self.register_internal(addr, kind, false)
+        self.register_internal(addr, None, kind, false)
+    }
+
+    pub fn register_with_host(
+        &self,
+        addr: SocketAddr,
+        remote_host: Option<String>,
+        kind: PeerKind,
+    ) -> u64 {
+        self.register_internal(addr, remote_host, kind, false)
     }
 
     pub fn register_inbound(&self, addr: SocketAddr, kind: PeerKind) -> u64 {
-        self.register_internal(addr, kind, true)
+        self.register_internal(addr, None, kind, true)
     }
 
     pub fn update_version(
@@ -244,6 +272,7 @@ impl PeerRegistry {
             .cloned()
             .map(|entry| PeerInfoSnapshot {
                 addr: entry.addr,
+                remote_host: entry.remote_host,
                 kind: entry.kind,
                 inbound: entry.inbound,
                 version: entry.version,
@@ -313,30 +342,123 @@ pub struct Peer {
     remote_version: i32,
     remote_services: u64,
     remote_user_agent: String,
+    observed_local_ip: Option<IpAddr>,
     handshake_rtt_ms: u32,
     peer_wants_addrv2: bool,
+    via_proxy: bool,
     kind: PeerKind,
     addr: SocketAddr,
+    remote_host: Option<String>,
     registry_id: u64,
     registry: Arc<PeerRegistry>,
     net_totals: Arc<NetTotals>,
 }
 
+/// Validates a 56-character lowercase RFC 4648 base32 (`a-z`, `2-7`) Tor v3 `.onion`
+/// endpoint with an optional `:port` suffix.
+pub fn parse_onion_v3_endpoint(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('[') {
+        return None;
+    }
+    let (host_part, port) = match trimmed.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || p.contains(':') || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed_port = p.parse::<u16>().ok()?;
+            (h, parsed_port)
+        }
+        None => (trimmed, default_port),
+    };
+    if port == 0 {
+        return None;
+    }
+    let label = host_part.strip_suffix(".onion")?;
+    if label.len() != 56 {
+        return None;
+    }
+    if !label
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    {
+        return None;
+    }
+    Some((host_part.to_string(), port))
+}
+
+/// Returns `true` only if `ip` is globally routable (excludes unspecified, loopback,
+/// RFC 1918 private, link-local, multicast, broadcast, RFC 5737/3849 documentation,
+/// RFC 6598 CGNAT, RFC 4193 IPv6 ULA, benchmarking, and reserved ranges).
+pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            if a == 0
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (a == 100 && (b & 0xc0) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+            {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_globally_routable_ip(IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            if (segs[0] & 0xe000) != 0x2000 {
+                return false;
+            }
+            if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+                return false;
+            }
+            if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+                return false;
+            }
+            if segs[0] == 0x2001 && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020) {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Derives a deterministic, unique OnionCat-style IPv6 ULA (`fd87:d87e:eb43::/48`) placeholder
+/// `SocketAddr` for a `.onion` v3 host so `PeerRegistry` and peer deduplication sets remain
+/// collision-free without exposing a routable IP.
+fn synthetic_onion_socket_addr(onion_host: &str, port: u16) -> SocketAddr {
+    let digest = sha256d(onion_host.as_bytes());
+    let mut octets = [0u8; 16];
+    octets[0..6].copy_from_slice(&[0xfd, 0x87, 0xd8, 0x7e, 0xeb, 0x43]);
+    octets[6..16].copy_from_slice(&digest[..10]);
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)
+}
+
 impl Peer {
-    pub async fn connect(
+    #[allow(clippy::too_many_arguments)]
+    fn from_outbound_stream(
+        stream: TcpStream,
         addr: SocketAddr,
+        remote_host: Option<String>,
+        via_proxy: bool,
         magic: [u8; 4],
         kind: PeerKind,
         registry: Arc<PeerRegistry>,
         net_totals: Arc<NetTotals>,
-    ) -> Result<Self, String> {
-        let stream = TcpStream::connect(addr)
-            .await
-            .map_err(|err| err.to_string())?;
+    ) -> Self {
         let _ = stream.set_nodelay(true);
         net_totals.inc_connections();
-        let registry_id = registry.register(addr, kind);
-        Ok(Self {
+        let registry_id = registry.register_with_host(addr, remote_host.clone(), kind);
+        Self {
             stream,
             read_buf: Vec::new(),
             read_pos: 0,
@@ -345,14 +467,90 @@ impl Peer {
             remote_version: 0,
             remote_services: 0,
             remote_user_agent: String::new(),
+            observed_local_ip: None,
             handshake_rtt_ms: 0,
             peer_wants_addrv2: false,
+            via_proxy,
             kind,
             addr,
+            remote_host,
             registry_id,
             registry,
             net_totals,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn connect(
+        addr: SocketAddr,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+    ) -> Result<Self, String> {
+        Self::connect_with_proxy(addr, None, magic, kind, registry, net_totals).await
+    }
+
+    pub async fn connect_with_proxy(
+        addr: SocketAddr,
+        proxy: Option<SocketAddr>,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+    ) -> Result<Self, String> {
+        let (stream, via_proxy) = match proxy {
+            Some(proxy_addr) => (
+                crate::socks5::connect_via_socks5_addr(
+                    proxy_addr,
+                    addr,
+                    Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
+                )
+                .await?,
+                true,
+            ),
+            None => (
+                TcpStream::connect(addr)
+                    .await
+                    .map_err(|err| err.to_string())?,
+                false,
+            ),
+        };
+        Ok(Self::from_outbound_stream(
+            stream, addr, None, via_proxy, magic, kind, registry, net_totals,
+        ))
+    }
+
+    pub async fn connect_onion(
+        onion_host: &str,
+        port: u16,
+        proxy: SocketAddr,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+    ) -> Result<Self, String> {
+        let (host, effective_port) = parse_onion_v3_endpoint(onion_host, port)
+            .ok_or_else(|| format!("invalid .onion v3 endpoint '{onion_host}'"))?;
+        let stream = crate::socks5::connect_via_socks5_host(
+            proxy,
+            &host,
+            effective_port,
+            Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
+        )
+        .await?;
+        let synthetic_addr = synthetic_onion_socket_addr(&host, effective_port);
+        let display_host = format!("{host}:{effective_port}");
+        Ok(Self::from_outbound_stream(
+            stream,
+            synthetic_addr,
+            Some(display_host),
+            true,
+            magic,
+            kind,
+            registry,
+            net_totals,
+        ))
     }
 
     pub fn from_inbound(
@@ -375,10 +573,13 @@ impl Peer {
             remote_version: 0,
             remote_services: 0,
             remote_user_agent: String::new(),
+            observed_local_ip: None,
             handshake_rtt_ms: 0,
             peer_wants_addrv2: false,
+            via_proxy: false,
             kind,
             addr,
+            remote_host: None,
             registry_id,
             registry,
             net_totals,
@@ -545,6 +746,7 @@ impl Peer {
                     self.remote_version = info.version;
                     self.remote_services = info.services;
                     self.remote_user_agent = info.user_agent;
+                    self.observed_local_ip = info.addr_recv_ip;
                     self.registry.update_version(
                         self.registry_id,
                         self.remote_version,
@@ -614,6 +816,54 @@ impl Peer {
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    #[cfg(test)]
+    pub fn remote_host(&self) -> Option<&str> {
+        self.remote_host.as_deref()
+    }
+
+    pub fn display_addr(&self) -> String {
+        self.remote_host
+            .clone()
+            .unwrap_or_else(|| self.addr.to_string())
+    }
+
+    /// Returns our local IP as reported by this peer in `version.addr_recv`, only when
+    /// connected directly (not via SOCKS5/Tor proxy) and globally routable.
+    pub fn observed_local_ip(&self) -> Option<IpAddr> {
+        if self.via_proxy {
+            return None;
+        }
+        self.observed_local_ip
+            .filter(|ip| is_globally_routable_ip(*ip))
+    }
+
+    /// Advertises our listening `(ip, port)` and service flags to this peer using a
+    /// single-entry `addrv2` (BIP 155) if negotiated, or legacy `addr` otherwise.
+    pub async fn send_self_addr(
+        &mut self,
+        ip: IpAddr,
+        port: u16,
+        services: u64,
+    ) -> Result<(), String> {
+        if port == 0 {
+            return Err("cannot advertise self address with port 0".to_string());
+        }
+        if ip.is_unspecified() {
+            return Err("cannot advertise unspecified self IP".to_string());
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs().min(u64::from(u32::MAX)) as u32)
+            .unwrap_or(0);
+        if self.peer_wants_addrv2 {
+            let payload = build_single_addrv2_payload(ip, port, services, now);
+            self.send_message("addrv2", &payload).await
+        } else {
+            let payload = build_single_addr_payload(ip, port, services, now);
+            self.send_message("addr", &payload).await
+        }
     }
 
     pub async fn send_getheaders(
@@ -1000,6 +1250,53 @@ pub fn build_addrv2_payload(addrs: &[SocketAddr], now: u32) -> Vec<u8> {
     encoder.into_inner()
 }
 
+fn build_single_addr_payload(ip: IpAddr, port: u16, services: u64, now: u32) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(31);
+    encoder.write_varint(1);
+    encoder.write_u32_le(now);
+    encoder.write_u64_le(services);
+    let ip_bytes = match ip {
+        IpAddr::V4(ip4) => {
+            let mut out = [0u8; 16];
+            out[10] = 0xff;
+            out[11] = 0xff;
+            out[12..16].copy_from_slice(&ip4.octets());
+            out
+        }
+        IpAddr::V6(ip6) => ip6.octets(),
+    };
+    encoder.write_bytes(&ip_bytes);
+    encoder.write_bytes(&port.to_be_bytes());
+    encoder.into_inner()
+}
+
+fn build_single_addrv2_payload(ip: IpAddr, port: u16, services: u64, now: u32) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(34);
+    encoder.write_varint(1);
+    encoder.write_u32_le(now);
+    encoder.write_varint(services);
+    match ip {
+        IpAddr::V4(ip4) => {
+            encoder.write_u8(BIP155_NET_IPV4);
+            encoder.write_varint(4);
+            encoder.write_bytes(&ip4.octets());
+        }
+        IpAddr::V6(ip6) => {
+            if let Some(ip4) = ip6.to_ipv4_mapped() {
+                encoder.write_u8(BIP155_NET_IPV4);
+                encoder.write_varint(4);
+                encoder.write_bytes(&ip4.octets());
+            } else {
+                encoder.write_u8(BIP155_NET_IPV6);
+                encoder.write_varint(16);
+                encoder.write_bytes(&ip6.octets());
+            }
+        }
+    }
+    encoder.write_bytes(&port.to_be_bytes());
+    encoder.into_inner()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct InventoryVector {
     pub inv_type: u32,
@@ -1139,6 +1436,7 @@ struct VersionInfo {
     nonce: u64,
     user_agent: String,
     start_height: i32,
+    addr_recv_ip: Option<IpAddr>,
 }
 
 fn parse_version(payload: &[u8]) -> Result<VersionInfo, String> {
@@ -1146,8 +1444,8 @@ fn parse_version(payload: &[u8]) -> Result<VersionInfo, String> {
     let version = decoder.read_i32_le().map_err(|err| err.to_string())?;
     let services = decoder.read_u64_le().map_err(|err| err.to_string())?;
     let _timestamp = decoder.read_i64_le().map_err(|err| err.to_string())?;
-    read_net_addr(&mut decoder)?;
-    read_net_addr(&mut decoder)?;
+    let addr_recv_ip = read_net_addr(&mut decoder)?.filter(|ip| is_globally_routable_ip(*ip));
+    let _addr_from_ip = read_net_addr(&mut decoder)?;
     let nonce = decoder.read_u64_le().map_err(|err| err.to_string())?;
     let ua_len = decoder.read_varint().map_err(|err| err.to_string())?;
     let ua_len = usize::try_from(ua_len).map_err(|_| "user agent length overflow".to_string())?;
@@ -1166,14 +1464,25 @@ fn parse_version(payload: &[u8]) -> Result<VersionInfo, String> {
         nonce,
         user_agent,
         start_height,
+        addr_recv_ip,
     })
 }
 
-fn read_net_addr(decoder: &mut Decoder) -> Result<(), String> {
+fn read_net_addr(decoder: &mut Decoder) -> Result<Option<IpAddr>, String> {
     let _services = decoder.read_u64_le().map_err(|err| err.to_string())?;
-    let _ip = decoder.read_fixed::<16>().map_err(|err| err.to_string())?;
+    let ip_bytes = decoder.read_fixed::<16>().map_err(|err| err.to_string())?;
     let _port = decoder.read_bytes(2).map_err(|err| err.to_string())?;
-    Ok(())
+    let ip6 = Ipv6Addr::from(ip_bytes);
+    let ip = if let Some(ip4) = ip6.to_ipv4_mapped() {
+        IpAddr::V4(ip4)
+    } else {
+        IpAddr::V6(ip6)
+    };
+    if ip.is_unspecified() {
+        Ok(None)
+    } else {
+        Ok(Some(ip))
+    }
 }
 
 #[cfg(test)]
@@ -1576,5 +1885,381 @@ mod tests {
         }
         assert!(!fresh_registry.is_local_nonce(first));
         assert!(fresh_registry.is_local_nonce(last));
+    }
+
+    fn build_version_payload_with_addr_recv(ip: IpAddr, port: u16, nonce: u64) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        enc.write_i32_le(PROTOCOL_VERSION);
+        enc.write_u64_le(NODE_NETWORK);
+        enc.write_i64_le(1_750_000_000);
+        let ip_bytes = match ip {
+            IpAddr::V4(v4) => {
+                let mut out = [0u8; 16];
+                out[10] = 0xff;
+                out[11] = 0xff;
+                out[12..16].copy_from_slice(&v4.octets());
+                out
+            }
+            IpAddr::V6(v6) => v6.octets(),
+        };
+        write_net_addr(&mut enc, NODE_NETWORK, ip_bytes, port);
+        write_net_addr(&mut enc, NODE_NETWORK, [0u8; 16], 0);
+        enc.write_u64_le(nonce);
+        enc.write_var_str(USER_AGENT);
+        enc.write_i32_le(2_000_000);
+        enc.write_u8(1);
+        enc.into_inner()
+    }
+
+    #[test]
+    fn user_agent_uses_pascal_case_fluxd_rust() {
+        assert_eq!(USER_AGENT, "/FluxdRust:0.1.0/");
+        let payload = build_version_payload(123, true, NODE_NETWORK);
+        let info = parse_version(&payload).expect("parse version");
+        assert_eq!(info.user_agent, "/FluxdRust:0.1.0/");
+    }
+
+    #[test]
+    fn parse_version_extracts_routable_addr_recv_ip_and_filters_private_loopback() {
+        let public_v4: IpAddr = "45.33.32.156".parse().unwrap();
+        let v4_info = parse_version(&build_version_payload_with_addr_recv(public_v4, 16125, 77))
+            .expect("parse v4");
+        assert_eq!(v4_info.addr_recv_ip, Some(public_v4));
+
+        let public_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let v6_info = parse_version(&build_version_payload_with_addr_recv(public_v6, 16125, 78))
+            .expect("parse v6");
+        assert_eq!(v6_info.addr_recv_ip, Some(public_v6));
+
+        let non_routable = [
+            "0.0.0.0",
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.42",
+            "169.254.10.20",
+            "100.64.0.1",
+            "192.0.2.1",
+            "198.51.100.5",
+            "203.0.113.9",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "fd87:d87e:eb43::1",
+            "2001:db8::1",
+            "ff02::1",
+        ];
+        for raw in non_routable {
+            let ip: IpAddr = raw.parse().unwrap();
+            let info = parse_version(&build_version_payload_with_addr_recv(ip, 16125, 79))
+                .expect("parse non-routable");
+            assert_eq!(
+                info.addr_recv_ip, None,
+                "non-routable IP {raw} should be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_onion_v3_endpoint_validates_base32_and_optional_port() {
+        let valid_label = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx";
+        assert_eq!(valid_label.len(), 56);
+        let valid_host = format!("{valid_label}.onion");
+
+        assert_eq!(
+            parse_onion_v3_endpoint(&valid_host, 16125),
+            Some((valid_host.clone(), 16125))
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{valid_host}:26125"), 16125),
+            Some((valid_host.clone(), 26125))
+        );
+
+        // Reject v2 (16 chars), wrong length, uppercase, invalid base32 digits (0,1,8,9),
+        // clearnet hostnames, zero port, and malformed ports.
+        assert_eq!(
+            parse_onion_v3_endpoint("aaaaaaaaaaaaaaaa.onion", 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{}.onion", "a".repeat(55)), 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{}.onion", "a".repeat(57)), 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{}.onion", "A".repeat(56)), 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{}0.onion", "a".repeat(55)), 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{}1.onion", "a".repeat(55)), 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{}8.onion", "a".repeat(55)), 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{}9.onion", "a".repeat(55)), 16125),
+            None
+        );
+        assert_eq!(parse_onion_v3_endpoint("example.com:16125", 16125), None);
+        assert_eq!(parse_onion_v3_endpoint("127.0.0.1:16125", 16125), None);
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{valid_host}:0"), 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{valid_host}:abc"), 16125),
+            None
+        );
+        assert_eq!(
+            parse_onion_v3_endpoint(&format!("{valid_host}:16125:extra"), 16125),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_exposes_observed_local_ip_and_send_self_addr_uses_negotiated_format() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        for send_addrv2 in [false, true] {
+            let registry = Arc::new(PeerRegistry::default());
+            let net_totals = Arc::new(NetTotals::default());
+            let (peer_res, accept_res) = tokio::join!(
+                Peer::connect(
+                    addr,
+                    magic,
+                    PeerKind::Relay,
+                    Arc::clone(&registry),
+                    Arc::clone(&net_totals),
+                ),
+                listener.accept()
+            );
+            let mut peer = peer_res.expect("connect");
+            let (in_stream, in_addr) = accept_res.expect("accept");
+            let mut remote = Peer::from_inbound(
+                in_stream,
+                in_addr,
+                magic,
+                PeerKind::Relay,
+                Arc::new(PeerRegistry::default()),
+                Arc::new(NetTotals::default()),
+            );
+
+            let observed_ip: IpAddr = "45.33.32.156".parse().unwrap();
+            let remote_task = tokio::spawn(async move {
+                let (cmd, _) = remote.read_message().await.expect("read client version");
+                assert_eq!(cmd, "version");
+                let ver_payload = build_version_payload_with_addr_recv(observed_ip, 16125, 999);
+                remote
+                    .send_message("version", &ver_payload)
+                    .await
+                    .expect("send version");
+                if send_addrv2 {
+                    remote
+                        .send_message("sendaddrv2", &[])
+                        .await
+                        .expect("send sendaddrv2");
+                }
+                remote.send_message("verack", &[]).await.expect("verack");
+
+                // Drain handshake messages until we see addr or addrv2.
+                loop {
+                    let (cmd, payload) = remote.read_message().await.expect("read next");
+                    if cmd == "addr" || cmd == "addrv2" {
+                        return (cmd, payload);
+                    }
+                }
+            });
+
+            peer.handshake(100).await.expect("handshake");
+            assert_eq!(peer.observed_local_ip(), Some(observed_ip));
+            assert_eq!(peer.wants_addrv2(), send_addrv2);
+
+            let advertised: IpAddr = "1.1.1.1".parse().unwrap();
+            peer.send_self_addr(advertised, 16125, NODE_NETWORK)
+                .await
+                .expect("send_self_addr");
+
+            let (cmd, payload) = remote_task.await.expect("join remote");
+            if send_addrv2 {
+                assert_eq!(cmd, "addrv2");
+                assert_eq!(
+                    parse_addrv2(&payload).expect("parse addrv2"),
+                    vec![SocketAddr::new(advertised, 16125)]
+                );
+            } else {
+                assert_eq!(cmd, "addr");
+                assert_eq!(
+                    parse_addr(&payload).expect("parse addr"),
+                    vec![SocketAddr::new(advertised, 16125)]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_onion_routes_via_socks5_and_hides_observed_local_ip() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let onion = format!("{}.onion", "b".repeat(56));
+        let expected_onion = onion.clone();
+
+        let proxy_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.expect("greeting");
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            sock.write_all(&[0x05, 0x00]).await.expect("greeting reply");
+
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).await.expect("connect hdr");
+            assert_eq!(hdr, [0x05, 0x01, 0x00, 0x03]);
+            let mut len = [0u8; 1];
+            sock.read_exact(&mut len).await.expect("len");
+            let mut host = vec![0u8; usize::from(len[0])];
+            sock.read_exact(&mut host).await.expect("host");
+            let mut port = [0u8; 2];
+            sock.read_exact(&mut port).await.expect("port");
+            assert_eq!(String::from_utf8(host).unwrap(), expected_onion);
+            assert_eq!(u16::from_be_bytes(port), 16125);
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x23, 0x5a])
+                .await
+                .expect("connect ok");
+
+            // Act as remote P2P peer over the proxied stream.
+            let mut remote = Peer::from_inbound(
+                sock,
+                proxy_addr,
+                magic,
+                PeerKind::Relay,
+                Arc::new(PeerRegistry::default()),
+                Arc::new(NetTotals::default()),
+            );
+            let (cmd, _) = remote.read_message().await.expect("version");
+            assert_eq!(cmd, "version");
+            let ver =
+                build_version_payload_with_addr_recv("45.33.32.156".parse().unwrap(), 16125, 12345);
+            remote
+                .send_message("version", &ver)
+                .await
+                .expect("send ver");
+            remote.send_message("verack", &[]).await.expect("verack");
+            // Keep socket open until the client completes its verack reply.
+            loop {
+                let (cmd, _) = remote.read_message().await.expect("read client reply");
+                if cmd == "verack" {
+                    break;
+                }
+            }
+        });
+
+        let registry = Arc::new(PeerRegistry::default());
+        let net_totals = Arc::new(NetTotals::default());
+        let mut peer = Peer::connect_onion(
+            &onion,
+            16125,
+            proxy_addr,
+            magic,
+            PeerKind::Relay,
+            Arc::clone(&registry),
+            Arc::clone(&net_totals),
+        )
+        .await
+        .expect("connect_onion");
+
+        assert_eq!(peer.remote_host(), Some(format!("{onion}:16125").as_str()));
+        assert_eq!(peer.display_addr(), format!("{onion}:16125"));
+        let snap = registry.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].display_addr(), format!("{onion}:16125"));
+
+        peer.handshake(10).await.expect("onion handshake");
+        // Never treat a peer-reported IP over a SOCKS5/Tor proxy as our local external IP.
+        assert_eq!(peer.observed_local_ip(), None);
+
+        proxy_task.await.expect("proxy task");
+    }
+
+    #[tokio::test]
+    async fn connect_with_proxy_routes_ipv4_via_socks5_and_hides_observed_local_ip() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let target: SocketAddr = "45.33.32.156:16125".parse().unwrap();
+
+        let proxy_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.expect("greeting");
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            sock.write_all(&[0x05, 0x00]).await.expect("greeting reply");
+
+            let mut req = [0u8; 10];
+            sock.read_exact(&mut req).await.expect("connect req");
+            assert_eq!(req[0..4], [0x05, 0x01, 0x00, 0x01]);
+            assert_eq!(req[4..8], [45, 33, 32, 156]);
+            assert_eq!(u16::from_be_bytes([req[8], req[9]]), 16125);
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x23, 0x5a])
+                .await
+                .expect("connect ok");
+
+            let mut remote = Peer::from_inbound(
+                sock,
+                proxy_addr,
+                magic,
+                PeerKind::Relay,
+                Arc::new(PeerRegistry::default()),
+                Arc::new(NetTotals::default()),
+            );
+            let (cmd, _) = remote.read_message().await.expect("version");
+            assert_eq!(cmd, "version");
+            let ver =
+                build_version_payload_with_addr_recv("1.1.1.1".parse().unwrap(), 16125, 54321);
+            remote
+                .send_message("version", &ver)
+                .await
+                .expect("send ver");
+            remote.send_message("verack", &[]).await.expect("verack");
+            loop {
+                let (cmd, _) = remote.read_message().await.expect("read client reply");
+                if cmd == "verack" {
+                    break;
+                }
+            }
+        });
+
+        let registry = Arc::new(PeerRegistry::default());
+        let net_totals = Arc::new(NetTotals::default());
+        let mut peer = Peer::connect_with_proxy(
+            target,
+            Some(proxy_addr),
+            magic,
+            PeerKind::Relay,
+            Arc::clone(&registry),
+            Arc::clone(&net_totals),
+        )
+        .await
+        .expect("connect_with_proxy");
+
+        assert_eq!(peer.addr(), target);
+        assert_eq!(peer.remote_host(), None);
+        peer.handshake(10).await.expect("proxied handshake");
+        assert_eq!(peer.observed_local_ip(), None);
+
+        proxy_task.await.expect("proxy task");
     }
 }

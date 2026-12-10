@@ -179,6 +179,7 @@ const RPC_METHODS: &[&str] = &[
     "createpqmultisigvault",
     "spendpqmultisigvault",
     "getpqseed",
+    "listpqvaults",
     "recoverpqvaults",
     "sspinit",
     "ssppair",
@@ -1940,6 +1941,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             tx_announce,
         ),
         "getpqseed" => rpc_getpqseed(chainstate, mempool, wallet, params, chain_params),
+        "listpqvaults" => rpc_listpqvaults(chainstate, mempool, wallet, params, chain_params),
         "recoverpqvaults" => rpc_recoverpqvaults(chainstate, mempool, wallet, params, chain_params),
         "sspinit" => rpc_sspinit(wallet, params, chain_params),
         "ssppair" => rpc_ssppair(wallet, params, chain_params),
@@ -6050,7 +6052,7 @@ fn rpc_getdeprecationinfo(params: Vec<Value>) -> Result<Value, RpcError> {
     Ok(json!({
         "deprecated": false,
         "version": node_version(),
-        "subversion": format!("/fluxd-rust:{}/", env!("CARGO_PKG_VERSION")),
+        "subversion": format!("/FluxdRust:{}/", env!("CARGO_PKG_VERSION")),
         "deprecationheight": DEPRECATION_HEIGHT,
         "warnings": "",
     }))
@@ -11746,6 +11748,79 @@ fn rpc_recoverpqvaults<S: fluxd_storage::KeyValueStore>(
         "scannedSingle": summary.scanned_single,
         "scannedMultisig": summary.scanned_multisig,
         "vaults": vaults_json,
+    }))
+}
+
+fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "listpqvaults expects 0 or 1 parameter ([include_archived])",
+        ));
+    }
+    let include_archived = match params.first() {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "include_archived must be a boolean")
+        })?,
+    };
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+    let data_dir = {
+        let guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard.data_dir()
+    };
+    let store = crate::pq_vault::PqVaultStore::load(&data_dir)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let mut active_count: u64 = 0;
+    let mut archived_count: u64 = 0;
+    let mut total_confirmed_zat: i64 = 0;
+    let mut total_unconfirmed_zat: i64 = 0;
+    let mut rows = Vec::new();
+    if let Some(store) = store {
+        let balances = pq_vault_balances(chainstate, mempool, &store.vaults, chain_params.network)
+            .unwrap_or_default();
+        for v in &store.vaults {
+            let is_arch = v.archived || v.spent_txid.is_some();
+            if is_arch {
+                archived_count = archived_count.saturating_add(1);
+                if !include_archived {
+                    continue;
+                }
+            } else {
+                active_count = active_count.saturating_add(1);
+            }
+            let bal = balances.get(&v.address).copied().unwrap_or_default();
+            total_confirmed_zat = total_confirmed_zat.saturating_add(bal.confirmed_zat);
+            total_unconfirmed_zat = total_unconfirmed_zat.saturating_add(bal.unconfirmed_zat);
+            rows.push(json!({
+                "kind": v.kind,
+                "address": v.address,
+                "derivationIndex": v.derivation_index,
+                "archived": is_arch,
+                "spentTxid": v.spent_txid,
+                "createdAt": v.created_at,
+                "confirmed": amount_to_value(bal.confirmed_zat),
+                "unconfirmed": amount_to_value(bal.unconfirmed_zat),
+                "utxos": bal.utxo_count,
+            }));
+        }
+    }
+    Ok(json!({
+        "activeCount": active_count,
+        "archivedCount": archived_count,
+        "totalConfirmed": amount_to_value(total_confirmed_zat),
+        "totalUnconfirmed": amount_to_value(total_unconfirmed_zat),
+        "vaults": rows,
     }))
 }
 
@@ -21116,14 +21191,28 @@ fn rpc_getnetworkinfo(
     let local_services_hex = format!("{:016x}", local_services);
     let snapshot = net_totals.snapshot();
     let connections = snapshot.connections.max(peer_registry.count());
+    let proxy_str = crate::configured_p2p_proxy()
+        .map(|addr| addr.to_string())
+        .unwrap_or_default();
+    let tor_enabled = !proxy_str.is_empty();
     let networks = json!([
-        {"name": "ipv4", "limited": false, "reachable": true, "proxy": ""},
-        {"name": "ipv6", "limited": false, "reachable": true, "proxy": ""},
-        {"name": "onion", "limited": true, "reachable": false, "proxy": ""}
+        {"name": "ipv4", "limited": false, "reachable": true, "proxy": proxy_str},
+        {"name": "ipv6", "limited": false, "reachable": true, "proxy": proxy_str},
+        {"name": "onion", "limited": !tor_enabled, "reachable": tor_enabled, "proxy": proxy_str}
     ]);
+    let localaddresses: Vec<Value> = crate::advertised_external_addr()
+        .into_iter()
+        .map(|addr| {
+            json!({
+                "address": addr.ip().to_string(),
+                "port": addr.port(),
+                "score": 1
+            })
+        })
+        .collect();
     Ok(json!({
         "version": node_version(),
-        "subversion": format!("/fluxd-rust:{}/", env!("CARGO_PKG_VERSION")),
+        "subversion": format!("/FluxdRust:{}/", env!("CARGO_PKG_VERSION")),
         "protocolversion": PROTOCOL_VERSION,
         "localservices": local_services_hex,
         "localservicesnames": service_flag_names(local_services),
@@ -21131,7 +21220,7 @@ fn rpc_getnetworkinfo(
         "connections": connections,
         "networks": networks,
         "relayfee": amount_to_value(mempool_policy.min_relay_fee_per_kb),
-        "localaddresses": [],
+        "localaddresses": localaddresses,
         "warnings": ""
     }))
 }
@@ -21169,7 +21258,7 @@ fn rpc_getpeerinfo(params: Vec<Value>, peer_registry: &PeerRegistry) -> Result<V
         let services_hex = format!("{:016x}", peer.services);
         let services_names = service_flag_names(peer.services);
         out.push(json!({
-            "addr": peer.addr.to_string(),
+            "addr": peer.display_addr(),
             "subver": peer.user_agent,
             "version": peer.version,
             "services": services_hex,
