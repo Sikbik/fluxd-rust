@@ -14,7 +14,7 @@ use crate::mempool::Mempool;
 use crate::Backend;
 use crate::Store;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct StatsSnapshot {
     pub network: String,
     pub backend: String,
@@ -127,6 +127,11 @@ pub struct StatsSnapshot {
     pub ibd_overlay_flushes: u64,
     pub ibd_overlay_coalesced_ops: u64,
     pub ibd_overlay_absorbed_ops: u64,
+    /// Active outbound P2P SOCKS5/Tor proxy endpoint (`None` on clearnet). Lets the TUI render
+    /// its `TOR` privacy badge in both in-process and `--tui-attach` modes; `serde(default)`
+    /// keeps attach mode compatible with daemons that predate this field.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 impl StatsSnapshot {
@@ -369,6 +374,11 @@ impl StatsSnapshot {
         json.push_str(&self.ibd_overlay_coalesced_ops.to_string());
         json.push_str(",\"ibd_overlay_absorbed_ops\":");
         json.push_str(&self.ibd_overlay_absorbed_ops.to_string());
+        json.push_str(",\"proxy\":");
+        match &self.proxy {
+            Some(value) => json.push_str(&json_string(value)),
+            None => json.push_str("null"),
+        }
         json.push('}');
         json
     }
@@ -1006,6 +1016,7 @@ pub fn snapshot_stats<S: KeyValueStore>(
         ibd_overlay_flushes: overlay.flush_count,
         ibd_overlay_coalesced_ops: overlay.total_coalesced_ops,
         ibd_overlay_absorbed_ops: overlay.total_absorbed_ops,
+        proxy: crate::configured_p2p_proxy().map(|addr| addr.to_string()),
     })
 }
 
