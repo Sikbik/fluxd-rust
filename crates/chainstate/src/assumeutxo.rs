@@ -5,14 +5,14 @@
 //! with full consensus rules (PoW/PoN, scripts, FluxNode state, and shielded proofs).
 //!
 //! At activation time, [`compute_state_commitment`] computes a deterministic streaming SHA-256
-//! digest over all sorted consensus snapshot columns (`Utxo`, `Fluxnode`, `FluxnodeKey`,
-//! `FluxnodeDelegates`, `AnchorSprout`, `AnchorSapling`, `NullifierSprout`, `NullifierSapling`)
-//! and canonical consensus metadata keys (`sprout_tree`, `sapling_tree`, `utxo_stats_v1`,
-//! `value_pools_v1`), bound to `(height, best_block_hash)` under the V2 domain tag, and persists
-//! an [`AssumeUtxoState`] record under `Column::Meta` (`b"assumeutxo_state_v1"`). Because the live
-//! node continues advancing past `snapshot_height`, [`BackgroundChainValidator`] compares its
-//! freshly validated shadow store's state commitment at `snapshot_height` bit-for-bit against the
-//! persisted snapshot commitment:
+//! digest over all sorted consensus snapshot columns (`Utxo`, `Fluxnode`, live referenced
+//! `FluxnodeKey` entries, `FluxnodeDelegates`, `AnchorSprout`, `AnchorSapling`, `NullifierSprout`,
+//! `NullifierSapling`) and canonical consensus metadata keys (`sprout_tree`, `sapling_tree`,
+//! `utxo_stats_v1`, `value_pools_v1`), bound to `(height, best_block_hash)` under the V3 domain
+//! tag, and persists an [`AssumeUtxoState`] record under `Column::Meta` (`b"assumeutxo_state_v1"`).
+//! Because the live node continues advancing past `snapshot_height`, [`BackgroundChainValidator`]
+//! compares its freshly validated shadow store's state commitment at `snapshot_height` bit-for-bit
+//! against the persisted snapshot commitment:
 //! - On an exact match of both block hash and state commitment, status transitions to
 //!   [`AssumeUtxoStatus::Verified`].
 //! - On a genuine consensus validation failure, block hash divergence, or state commitment
@@ -22,6 +22,7 @@
 //!   [`AssumeUtxoError::TransientIo`] so the background runner retries with backoff instead of
 //!   falsely marking the snapshot mismatched.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{Cursor, Read};
 use std::sync::{Arc, Mutex};
@@ -29,26 +30,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fluxd_consensus::params::{ChainParams, Network};
 use fluxd_consensus::Hash256;
+use fluxd_fluxnode::storage::FluxnodeRecord;
 use fluxd_log::{log_error, log_info};
 use fluxd_primitives::block::Block;
 use fluxd_storage::{Column, KeyValueStore, StoreError, WriteBatch};
 use sha2::{Digest, Sha256};
 
-use crate::index::ChainIndex;
+use crate::index::{encode_header_entry, height_key, status_with_block, status_with_header};
 use crate::snapshot::{
     check_snapshot_import_complete, format_sha256_hex, SnapshotError, SnapshotSummary,
-    META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY, SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC,
+    SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC,
 };
-use crate::state::{ChainState, ChainStateError};
+use crate::state::{BlockFailureClass, ChainState, ChainStateError};
 use crate::validation::ValidationFlags;
 
 /// Key inside `Column::Meta` storing the persisted [`AssumeUtxoState`] record.
 pub const META_ASSUMEUTXO_STATE_KEY: &[u8] = b"assumeutxo_state_v1";
 
-const META_BEST_HEADER_KEY: &[u8] = b"best_header";
+#[cfg(test)]
 const META_BEST_BLOCK_KEY: &[u8] = b"best_block";
 
-const STATE_COMMITMENT_DOMAIN: &[u8] = b"FLUXD-ASSUMEUTXO-STATE-COMMIT-V2";
+const STATE_COMMITMENT_DOMAIN: &[u8] = b"FLUXD-ASSUMEUTXO-STATE-COMMIT-V3";
 const STATE_ENCODING_MAGIC: [u8; 4] = *b"AUXO";
 const STATE_ENCODING_VERSION: u8 = 1;
 const MAX_MISMATCH_REASON_LEN: usize = 4096;
@@ -336,14 +338,11 @@ impl AssumeUtxoError {
     /// Returns `true` when the error represents a transient storage/I/O or lock failure
     /// that should be retried with backoff rather than treated as a permanent snapshot mismatch.
     pub fn is_transient(&self) -> bool {
-        matches!(
-            self,
-            AssumeUtxoError::TransientIo { .. }
-                | AssumeUtxoError::Store(_)
-                | AssumeUtxoError::ChainState(
-                    ChainStateError::Store(_) | ChainStateError::FlatFile(_)
-                )
-        )
+        match self {
+            AssumeUtxoError::TransientIo { .. } | AssumeUtxoError::Store(_) => true,
+            AssumeUtxoError::ChainState(err) => err.failure_class().is_local(),
+            _ => false,
+        }
     }
 }
 
@@ -553,11 +552,18 @@ pub fn find_checkpoint<'a>(
         .find(|cp| cp.network == network && cp.height == height && cp.block_hash == *block_hash)
 }
 
-/// Computes a deterministic streaming SHA-256 V2 state commitment over all sorted consensus
-/// snapshot columns (`Utxo`, `Fluxnode`, `FluxnodeKey`, `FluxnodeDelegates`, `AnchorSprout`,
-/// `AnchorSapling`, `NullifierSprout`, `NullifierSapling`) and canonical consensus `Column::Meta`
-/// keys (`sprout_tree`, `sapling_tree`, `utxo_stats_v1`, `value_pools_v1`), bound to
-/// `(height, best_block_hash)`.
+/// Computes a deterministic, reorg-independent streaming SHA-256 V3 state commitment over all
+/// sorted consensus snapshot columns (`Utxo`, `Fluxnode`, live referenced `FluxnodeKey` entries,
+/// `FluxnodeDelegates`, `AnchorSprout`, `AnchorSapling`, `NullifierSprout`, `NullifierSapling`)
+/// and canonical consensus `Column::Meta` keys (`sprout_tree`, `sapling_tree`, `utxo_stats_v1`,
+/// `value_pools_v1`), bound to `(height, best_block_hash)`.
+///
+/// Because `Column::FluxnodeKey` is put-only across historical reorgs, section 3 commits strictly
+/// to the deduplicated, lexicographically sorted set of `KeyId`s referenced by live
+/// `Column::Fluxnode` records (`operator_pubkey`, `collateral_pubkey`, `p2sh_script`,
+/// `delegates`) with an explicit presence flag (`0` missing vs `1` present) plus value bytes.
+/// Orphaned keys left behind by disconnected FluxNode START transactions are excluded while any
+/// tampering with or deletion of a live FluxNode's referenced key changes the commitment.
 ///
 /// Uses a point-in-time consistent [`ReadSnapshot`](fluxd_storage::ReadSnapshot) and enforces
 /// strictly increasing lexicographical key order within each column. Each consensus meta key is
@@ -574,23 +580,85 @@ pub fn compute_state_commitment<S: KeyValueStore>(
     hasher.update(height.to_le_bytes());
     hasher.update(best_block_hash);
 
+    let mut referenced_fluxnode_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let empty_sprout_root = crate::shielded::sprout_empty_root_hash();
+    let empty_sapling_root = crate::shielded::sapling_empty_root_hash();
+
     for &(tag, column) in &COMMITMENT_COLUMNS {
         hasher.update([tag]);
+        if column == Column::FluxnodeKey {
+            let mut count: u64 = 0;
+            for key_id in &referenced_fluxnode_keys {
+                hasher.update((key_id.len() as u32).to_le_bytes());
+                hasher.update(key_id);
+                match snap.get(Column::FluxnodeKey, key_id)? {
+                    Some(val) => {
+                        hasher.update([1u8]);
+                        hasher.update((val.len() as u32).to_le_bytes());
+                        hasher.update(&val);
+                    }
+                    None => {
+                        hasher.update([0u8]);
+                    }
+                }
+                count = count.saturating_add(1);
+            }
+            hasher.update(count.to_le_bytes());
+            continue;
+        }
+
         let mut count: u64 = 0;
         let mut prev_key: Option<Vec<u8>> = None;
-        let mut order_err: Option<String> = None;
+        let mut scan_err: Option<String> = None;
 
         let mut visitor = |k: &[u8], v: &[u8]| -> Result<(), StoreError> {
-            if order_err.is_some() {
+            if scan_err.is_some() {
                 return Ok(());
             }
             if let Some(prev) = prev_key.as_ref() {
                 if k <= prev.as_slice() {
-                    order_err = Some(format!(
+                    scan_err = Some(format!(
                         "non-monotonic key order while hashing {:?} state commitment",
                         column
                     ));
                     return Ok(());
+                }
+            }
+            // The empty Sprout and Sapling roots are implicitly valid consensus anchors whether or
+            // not a historical reorg materialized them into the anchor columns; skip them so the
+            // V3 commitment is identical across clean replays and already-synced reorged DBs.
+            if (column == Column::AnchorSprout && k == empty_sprout_root.as_slice())
+                || (column == Column::AnchorSapling && k == empty_sapling_root.as_slice())
+            {
+                match prev_key.as_mut() {
+                    Some(buf) => {
+                        buf.clear();
+                        buf.extend_from_slice(k);
+                    }
+                    None => prev_key = Some(k.to_vec()),
+                }
+                return Ok(());
+            }
+            if column == Column::Fluxnode {
+                match FluxnodeRecord::decode(v) {
+                    Ok(record) => {
+                        referenced_fluxnode_keys.insert(record.operator_pubkey.0);
+                        if let Some(key) = record.collateral_pubkey {
+                            referenced_fluxnode_keys.insert(key.0);
+                        }
+                        if let Some(key) = record.p2sh_script {
+                            referenced_fluxnode_keys.insert(key.0);
+                        }
+                        if let Some(key) = record.delegates {
+                            referenced_fluxnode_keys.insert(key.0);
+                        }
+                    }
+                    Err(err) => {
+                        scan_err = Some(format!(
+                            "corrupt Fluxnode record while hashing state commitment: {err}"
+                        ));
+                        return Ok(());
+                    }
                 }
             }
             hasher.update((k.len() as u32).to_le_bytes());
@@ -609,7 +677,7 @@ pub fn compute_state_commitment<S: KeyValueStore>(
         };
 
         snap.for_each_prefix(column, &[], &mut visitor)?;
-        if let Some(msg) = order_err {
+        if let Some(msg) = scan_err {
             return Err(AssumeUtxoError::InvalidState(msg));
         }
         hasher.update(count.to_le_bytes());
@@ -649,6 +717,10 @@ pub fn load_assumeutxo_state<S: KeyValueStore>(
 }
 
 /// Durably persists `state` into `Column::Meta` under [`META_ASSUMEUTXO_STATE_KEY`].
+///
+/// Note: Callers operating on a live [`ChainState`] with flatfiles or an IBD write-back overlay
+/// MUST call [`ChainState::save_assumeutxo_state`] instead so block and undo flatfiles are
+/// flushed and fsynced before any KV store sync or overlay flush.
 pub fn save_assumeutxo_state<S: KeyValueStore>(
     store: &S,
     state: &AssumeUtxoState,
@@ -661,41 +733,34 @@ pub fn save_assumeutxo_state<S: KeyValueStore>(
 }
 
 /// Returns trustless validation flags derived from `base` with `assume_valid_checkpoints = false`
-/// and `check_script = true` so background genesis-to-snapshot validation always checks every
-/// script and shielded proof regardless of `--skip-script`.
+/// and `check_pow = true`, `check_pon = true`, `check_script = true`, `check_shielded = true`
+/// enforced unconditionally so background genesis-to-snapshot validation always checks every
+/// consensus rule regardless of `--skip-script` or caller defaults.
 pub fn trustless_validation_flags(base: &ValidationFlags) -> ValidationFlags {
     let mut flags = base.clone();
     flags.assume_valid_checkpoints = false;
+    flags.check_pow = true;
+    flags.check_pon = true;
     flags.check_script = true;
+    flags.check_shielded = true;
     flags
 }
 
-/// Activates an authenticated `FLUXSNAP` v1 snapshot into an empty [`ChainState`] and persists an
-/// initial [`AssumeUtxoState`] with [`AssumeUtxoStatus::ActiveValidating`].
-///
-/// Refuses unauthenticated snapshots unless either `expected_checksum` is explicitly provided or a
-/// matching checkpoint (in `checkpoints` or built-in checkpoints) authenticates the snapshot's
-/// full-file SHA-256 in a single pass before any tip pointer is published.
-pub fn activate_assumeutxo_snapshot<S: KeyValueStore, R: Read>(
-    chainstate: &ChainState<S>,
+struct AuthenticatedSnapshotHeader<'a> {
+    header_prefix: [u8; SNAPSHOT_HEADER_PREFIX_LEN],
+    required_file_sha256: Hash256,
+    matched_checkpoint: Option<&'a AssumeUtxoCheckpoint>,
+}
+
+fn read_and_authenticate_snapshot_header<'a, R: Read>(
     params: &ChainParams,
-    mut reader: R,
+    reader: &mut R,
     expected_checksum: Option<&str>,
-    checkpoints: &[AssumeUtxoCheckpoint],
-) -> Result<(SnapshotSummary, AssumeUtxoState), AssumeUtxoError> {
+    checkpoints: &'a [AssumeUtxoCheckpoint],
+) -> Result<AuthenticatedSnapshotHeader<'a>, AssumeUtxoError> {
     let expected_sha256 = expected_checksum
         .map(|raw| parse_exact_hex32(raw, "expected_checksum", false))
         .transpose()?;
-
-    check_snapshot_import_complete(chainstate.store())?;
-    if chainstate.best_block()?.is_some() || chainstate.best_header()?.is_some() {
-        return Err(AssumeUtxoError::Snapshot(SnapshotError::NonEmptyDatabase));
-    }
-    if load_assumeutxo_state(chainstate.store())?.is_some() {
-        return Err(AssumeUtxoError::InvalidState(
-            "AssumeUTXO state already exists in this database".to_string(),
-        ));
-    }
 
     // Read the fixed 81-byte FLUXSNAP v1 header prefix before touching the store so we can
     // authenticate against pinned checkpoints and refuse unauthenticated imports without leaving
@@ -786,24 +851,95 @@ pub fn activate_assumeutxo_snapshot<S: KeyValueStore, R: Read>(
         }
     };
 
-    let expected_hex = format_sha256_hex(&required_file_sha256);
-    let stream = Cursor::new(header_prefix).chain(reader);
-    let summary = chainstate.import_snapshot_with_checksum(params, stream, Some(&expected_hex))?;
+    Ok(AuthenticatedSnapshotHeader {
+        header_prefix,
+        required_file_sha256,
+        matched_checkpoint,
+    })
+}
+
+/// Imports an authenticated `FLUXSNAP` v1 snapshot into an empty [`ChainState`] WITHOUT activating
+/// AssumeUTXO background verification, verifying either `expected_checksum` or a matching pinned
+/// checkpoint (including any pinned `state_commitment`) before atomically publishing tip pointers
+/// and clearing `IN_PROGRESS`.
+pub fn import_authenticated_snapshot<S: KeyValueStore, R: Read>(
+    chainstate: &ChainState<S>,
+    params: &ChainParams,
+    mut reader: R,
+    expected_checksum: Option<&str>,
+    checkpoints: &[AssumeUtxoCheckpoint],
+) -> Result<SnapshotSummary, AssumeUtxoError> {
+    check_snapshot_import_complete(chainstate.store())?;
+    if chainstate.best_block()?.is_some() || chainstate.best_header()?.is_some() {
+        return Err(AssumeUtxoError::Snapshot(SnapshotError::NonEmptyDatabase));
+    }
+
+    let auth =
+        read_and_authenticate_snapshot_header(params, &mut reader, expected_checksum, checkpoints)?;
+    let stream = Cursor::new(auth.header_prefix).chain(reader);
+    let summary =
+        chainstate.import_snapshot_staged(params, stream, Some(auth.required_file_sha256))?;
+
+    if let Some(cp) = auth.matched_checkpoint {
+        if let Some(expected_commitment) = cp.state_commitment {
+            let snapshot_state_commitment =
+                compute_state_commitment(chainstate.store(), summary.height, summary.block_hash)?;
+            if !constant_time_eq_32(&snapshot_state_commitment, &expected_commitment) {
+                return Err(AssumeUtxoError::CheckpointMismatch(format!(
+                    "imported state commitment {} does not match pinned checkpoint commitment {} at height {}",
+                    format_sha256_hex(&snapshot_state_commitment),
+                    format_sha256_hex(&expected_commitment),
+                    summary.height
+                )));
+            }
+        }
+    }
+
+    let finalize_batch = ChainState::<S>::snapshot_publish_tip_batch(&summary);
+    chainstate.commit_batch(finalize_batch)?;
+    chainstate.sync()?;
+    Ok(summary)
+}
+
+/// Activates an authenticated `FLUXSNAP` v1 snapshot into an empty [`ChainState`] and persists an
+/// initial [`AssumeUtxoState`] with [`AssumeUtxoStatus::ActiveValidating`].
+///
+/// Refuses unauthenticated snapshots unless either `expected_checksum` is explicitly provided or a
+/// matching checkpoint (in `checkpoints` or built-in checkpoints) authenticates the snapshot's
+/// full-file SHA-256 in a single pass before any tip pointer is published. Tip publication,
+/// `AssumeUtxoState` persistence, and clearing `IN_PROGRESS` are committed in ONE single atomic
+/// storage `WriteBatch`.
+pub fn activate_assumeutxo_snapshot<S: KeyValueStore, R: Read>(
+    chainstate: &ChainState<S>,
+    params: &ChainParams,
+    mut reader: R,
+    expected_checksum: Option<&str>,
+    checkpoints: &[AssumeUtxoCheckpoint],
+) -> Result<(SnapshotSummary, AssumeUtxoState), AssumeUtxoError> {
+    check_snapshot_import_complete(chainstate.store())?;
+    if chainstate.best_block()?.is_some() || chainstate.best_header()?.is_some() {
+        return Err(AssumeUtxoError::Snapshot(SnapshotError::NonEmptyDatabase));
+    }
+    if load_assumeutxo_state(chainstate.store())?.is_some() {
+        return Err(AssumeUtxoError::InvalidState(
+            "AssumeUTXO state already exists in this database".to_string(),
+        ));
+    }
+
+    let auth =
+        read_and_authenticate_snapshot_header(params, &mut reader, expected_checksum, checkpoints)?;
+    let stream = Cursor::new(auth.header_prefix).chain(reader);
+    let summary =
+        chainstate.import_snapshot_staged(params, stream, Some(auth.required_file_sha256))?;
 
     let snapshot_state_commitment =
         compute_state_commitment(chainstate.store(), summary.height, summary.block_hash)?;
 
-    if let Some(cp) = matched_checkpoint {
+    if let Some(cp) = auth.matched_checkpoint {
         if let Some(expected_commitment) = cp.state_commitment {
             if !constant_time_eq_32(&snapshot_state_commitment, &expected_commitment) {
-                // Roll back tip publication and reinstate the incomplete-import guard so the
+                // Tip pointers were never published and IN_PROGRESS remains durably set so the
                 // node cannot boot on a snapshot that violated a pinned state commitment.
-                let mut rollback = WriteBatch::new();
-                rollback.delete(Column::Meta, META_BEST_HEADER_KEY);
-                rollback.delete(Column::Meta, META_BEST_BLOCK_KEY);
-                rollback.put(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY, b"1");
-                let _ = chainstate.commit_batch(rollback);
-                let _ = chainstate.store().sync();
                 return Err(AssumeUtxoError::CheckpointMismatch(format!(
                     "imported state commitment {} does not match pinned checkpoint commitment {} at height {}",
                     format_sha256_hex(&snapshot_state_commitment),
@@ -824,14 +960,21 @@ pub fn activate_assumeutxo_snapshot<S: KeyValueStore, R: Read>(
         started_at_unix: now_unix_secs(),
         verified_at_unix: None,
     };
-    save_assumeutxo_state(chainstate.store(), &state)?;
+
+    // Atomically publish tip pointers, persist initial AssumeUtxoState, and clear IN_PROGRESS
+    // in ONE single storage WriteBatch so a crash can never leave published tip pointers without
+    // ActiveValidating state.
+    let mut finalize_batch = ChainState::<S>::snapshot_publish_tip_batch(&summary);
+    finalize_batch.put(Column::Meta, META_ASSUMEUTXO_STATE_KEY, state.encode());
+    chainstate.commit_batch(finalize_batch)?;
+    chainstate.sync()?;
 
     Ok((summary, state))
 }
 
 /// Sequential genesis-to-snapshot background validator running in an isolated shadow `ChainState`.
 pub struct BackgroundChainValidator<P: KeyValueStore, V: KeyValueStore> {
-    primary_store: Arc<P>,
+    primary: Arc<ChainState<P>>,
     shadow: ChainState<V>,
     params: ChainParams,
     flags: ValidationFlags,
@@ -844,10 +987,10 @@ pub struct BackgroundChainValidator<P: KeyValueStore, V: KeyValueStore> {
 impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
     /// Creates a background validator targeting `state.snapshot_height`.
     ///
-    /// Always forces `flags.assume_valid_checkpoints = false` so scripts and shielded proofs are
-    /// verified trustlessly from genesis.
+    /// Always enforces [`trustless_validation_flags`] so PoW, PoN, scripts, and shielded proofs
+    /// are verified trustlessly from genesis.
     pub fn new(
-        primary_store: Arc<P>,
+        primary: Arc<ChainState<P>>,
         shadow: ChainState<V>,
         params: ChainParams,
         flags: ValidationFlags,
@@ -857,7 +1000,7 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
             return Err(AssumeUtxoError::AlreadyFinished(state.status));
         }
         Ok(Self {
-            primary_store,
+            primary,
             shadow,
             params,
             flags: trustless_validation_flags(&flags),
@@ -868,14 +1011,21 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
         })
     }
 
+    #[cfg(test)]
+    fn with_test_validation_flags(mut self, flags: ValidationFlags) -> Self {
+        self.flags = flags;
+        self
+    }
+
     /// Configures how many validated blocks occur between durable `AssumeUtxoState` updates.
     pub fn with_persist_interval(mut self, interval: u32) -> Self {
         self.persist_interval = interval.max(1);
         self
     }
 
-    /// Configures an optional mutex acquired whenever persisting `AssumeUtxoState` to
-    /// `primary_store` (prevents racing buffered write overlays in live daemons).
+    /// Configures an optional mutex acquired whenever persisting `AssumeUtxoState` or reconciling
+    /// verified header metadata into `primary` (prevents racing buffered write overlays in live
+    /// daemons).
     pub fn with_write_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
         self.write_lock = Some(lock);
         self
@@ -902,11 +1052,10 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
         }
     }
 
-    /// Looks up the expected historical block hash at `height` from the primary store's imported
-    /// `HeightIndex`.
+    /// Looks up the expected historical block hash at `height` from the primary chainstate's
+    /// imported `HeightIndex`.
     pub fn expected_block_hash(&self, height: i32) -> Result<Option<Hash256>, AssumeUtxoError> {
-        let index = ChainIndex::new(Arc::clone(&self.primary_store));
-        index
+        self.primary
             .height_hash(height)
             .map_err(|err| AssumeUtxoError::TransientIo {
                 height: Some(height),
@@ -914,21 +1063,12 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
             })
     }
 
-    /// Durably flushes the current `AssumeUtxoState` progress to `primary_store`.
+    /// Durably flushes the current `AssumeUtxoState` progress to `primary` (syncing flatfiles
+    /// before KV store sync).
     pub fn flush_progress(&mut self) -> Result<(), AssumeUtxoError> {
         self.persist_state()?;
         self.blocks_since_persist = 0;
         Ok(())
-    }
-
-    /// Transitions the validator into a durable `Mismatch` state when background validation stalls
-    /// beyond its no-progress deadline (for example when a forged snapshot references unfetchable
-    /// or missing historical blocks).
-    pub fn record_stall_mismatch(
-        &mut self,
-        reason: String,
-    ) -> Result<BackgroundStepOutcome, AssumeUtxoError> {
-        self.record_mismatch(reason)
     }
 
     /// If the shadow store has already connected blocks through `snapshot_height` (for example
@@ -1003,7 +1143,7 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
                 .commit_batch(hdr_batch)
                 .map_err(|err| map_shadow_io_err(Some(expected_height), err))?;
         }
-        let batch = match self.shadow.connect_block(
+        let mut batch = match self.shadow.connect_block(
             block,
             expected_height,
             &self.params,
@@ -1016,40 +1156,52 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
         ) {
             Ok(batch) => batch,
             Err(err) => {
-                // Storage, flatfile, cache/lock, and local index errors are retryable I/O
-                // failures and must NEVER be classified as permanent snapshot mismatches.
-                if is_transient_chainstate_error(&err) {
-                    return Err(AssumeUtxoError::TransientIo {
-                        height: Some(expected_height),
-                        message: err.to_string(),
-                    });
-                }
-                if err.is_non_poisoning_block_error() {
-                    return Err(AssumeUtxoError::BlockRejected {
-                        height: expected_height,
-                        non_poisoning: true,
-                        message: err.to_string(),
-                    });
-                }
-                if is_genuine_consensus_mismatch_error(&err) {
-                    let matches_expected_header = self
-                        .expected_block_hash(expected_height)?
-                        .is_some_and(|expected| expected == block_hash);
-                    if matches_expected_header {
-                        let reason = format!(
-                            "consensus validation failed for snapshot ancestor block at height {expected_height} ({}): {err}",
-                            format_block_hash_hex(&block_hash)
-                        );
-                        return self.record_mismatch(reason);
+                match err.failure_class() {
+                    // Storage, flatfile, cache/lock, local index, and missing-params errors are
+                    // retryable local failures and must NEVER be classified as permanent snapshot
+                    // mismatches.
+                    BlockFailureClass::LocalError => {
+                        return Err(AssumeUtxoError::TransientIo {
+                            height: Some(expected_height),
+                            message: err.to_string(),
+                        });
+                    }
+                    BlockFailureClass::NonCommitted => {
+                        return Err(AssumeUtxoError::BlockRejected {
+                            height: expected_height,
+                            non_poisoning: true,
+                            message: err.to_string(),
+                        });
+                    }
+                    BlockFailureClass::ConsensusInvalid => {
+                        let matches_expected_header = self
+                            .expected_block_hash(expected_height)?
+                            .is_some_and(|expected| expected == block_hash);
+                        if matches_expected_header {
+                            let reason = format!(
+                                "consensus validation failed for snapshot ancestor block at height {expected_height} ({}): {err}",
+                                format_block_hash_hex(&block_hash)
+                            );
+                            return self.record_mismatch(reason);
+                        }
+                        return Err(AssumeUtxoError::BlockRejected {
+                            height: expected_height,
+                            non_poisoning: false,
+                            message: err.to_string(),
+                        });
                     }
                 }
-                return Err(AssumeUtxoError::BlockRejected {
-                    height: expected_height,
-                    non_poisoning: false,
-                    message: err.to_string(),
-                });
             }
         };
+
+        // Always persist verified raw BlockHeader bytes in the shadow store so finalization can
+        // reconcile primary's BlockHeader metadata against the verified chain even when shadow
+        // runs with ChainStateOptions::lite().
+        batch.put(
+            Column::BlockHeader,
+            block_hash,
+            block.header.consensus_encode(),
+        );
 
         self.shadow
             .commit_batch(batch)
@@ -1134,6 +1286,11 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
             return self.record_mismatch(reason);
         }
 
+        // Reconcile primary HeaderIndex, BlockHeader, and HeightIndex metadata for
+        // `0..=snapshot_height` against the trustlessly validated shadow chain before marking
+        // the snapshot Verified.
+        self.reconcile_primary_headers_from_shadow(actual_block_hash)?;
+
         let mut verified_state = self.state.clone();
         verified_state.status = AssumeUtxoStatus::Verified;
         verified_state.verified_at_unix = Some(now_unix_secs());
@@ -1153,6 +1310,139 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
             block_hash: actual_block_hash,
             state_commitment: actual_commitment,
         })
+    }
+
+    fn reconcile_primary_headers_from_shadow(
+        &self,
+        verified_tip_hash: Hash256,
+    ) -> Result<(), AssumeUtxoError> {
+        const RECONCILE_BATCH_OPS: usize = 2_000;
+        const RECONCILE_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+        let target_height = self.state.snapshot_height;
+        let primary_matches_tip = self
+            .primary
+            .height_hash(target_height)
+            .map_err(|err| map_shadow_io_err(Some(target_height), err))?
+            == Some(verified_tip_hash);
+
+        let mut batch = WriteBatch::new();
+        let mut batch_bytes: usize = 0;
+
+        let commit_reconcile_batch =
+            |batch: &mut WriteBatch, batch_bytes: &mut usize| -> Result<(), AssumeUtxoError> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let pending = std::mem::take(batch);
+                *batch_bytes = 0;
+                if let Some(lock) = &self.write_lock {
+                    let _guard = lock.lock().map_err(|_| AssumeUtxoError::TransientIo {
+                        height: Some(target_height),
+                        message: "write lock poisoned".to_string(),
+                    })?;
+                    self.primary
+                        .commit_batch(pending)
+                        .map_err(|err| map_shadow_io_err(Some(target_height), err))?;
+                } else {
+                    self.primary
+                        .commit_batch(pending)
+                        .map_err(|err| map_shadow_io_err(Some(target_height), err))?;
+                }
+                Ok(())
+            };
+
+        for h in 0..=target_height {
+            let shadow_hash = self
+                .shadow
+                .height_hash(h)
+                .map_err(|err| map_shadow_io_err(Some(h), err))?
+                .ok_or_else(|| {
+                    AssumeUtxoError::InvalidState(format!(
+                        "shadow chainstate missing height index at height {h}"
+                    ))
+                })?;
+            let shadow_entry = self
+                .shadow
+                .header_entry(&shadow_hash)
+                .map_err(|err| map_shadow_io_err(Some(h), err))?
+                .ok_or_else(|| {
+                    AssumeUtxoError::InvalidState(format!(
+                        "shadow chainstate missing header entry at height {h}"
+                    ))
+                })?;
+
+            let primary_entry = self
+                .primary
+                .header_entry(&shadow_hash)
+                .map_err(|err| map_shadow_io_err(Some(h), err))?;
+
+            let mut reconciled = shadow_entry;
+            let mut status = status_with_header(0);
+            if primary_entry.as_ref().is_some_and(|e| e.has_block()) {
+                status = status_with_block(status);
+            }
+            reconciled.status = status;
+
+            let header_needs_update = match primary_entry.as_ref() {
+                None => true,
+                Some(cur) => {
+                    cur.prev_hash != reconciled.prev_hash
+                        || cur.skip_hash != reconciled.skip_hash
+                        || cur.height != reconciled.height
+                        || cur.time != reconciled.time
+                        || cur.bits != reconciled.bits
+                        || cur.chainwork != reconciled.chainwork
+                        || cur.status != reconciled.status
+                }
+            };
+            if header_needs_update {
+                let encoded = encode_header_entry(&reconciled);
+                batch_bytes = batch_bytes.saturating_add(32 + encoded.len());
+                batch.put(Column::HeaderIndex, shadow_hash, encoded);
+            }
+
+            if primary_matches_tip {
+                let primary_height_hash = self
+                    .primary
+                    .height_hash(h)
+                    .map_err(|err| map_shadow_io_err(Some(h), err))?;
+                if primary_height_hash != Some(shadow_hash) {
+                    batch_bytes = batch_bytes.saturating_add(36);
+                    batch.put(Column::HeightIndex, height_key(h), shadow_hash);
+                }
+            }
+
+            if let Some(shadow_raw_hdr) = self
+                .shadow
+                .store()
+                .get(Column::BlockHeader, &shadow_hash)
+                .map_err(|err| AssumeUtxoError::TransientIo {
+                    height: Some(h),
+                    message: err.to_string(),
+                })?
+            {
+                let primary_raw_hdr = self
+                    .primary
+                    .store()
+                    .get(Column::BlockHeader, &shadow_hash)
+                    .map_err(|err| AssumeUtxoError::TransientIo {
+                        height: Some(h),
+                        message: err.to_string(),
+                    })?;
+                if primary_raw_hdr.as_deref() != Some(shadow_raw_hdr.as_slice()) {
+                    batch_bytes = batch_bytes.saturating_add(32 + shadow_raw_hdr.len());
+                    batch.put(Column::BlockHeader, shadow_hash, shadow_raw_hdr);
+                }
+            }
+
+            if batch.len() >= RECONCILE_BATCH_OPS || batch_bytes >= RECONCILE_BATCH_BYTES {
+                commit_reconcile_batch(&mut batch, &mut batch_bytes)?;
+            }
+        }
+
+        commit_reconcile_batch(&mut batch, &mut batch_bytes)?;
+        Ok(())
     }
 
     fn record_mismatch(
@@ -1191,41 +1481,28 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
                 height,
                 message: "write lock poisoned".to_string(),
             })?;
-            save_assumeutxo_state(self.primary_store.as_ref(), state)
+            self.primary.save_assumeutxo_state(state)
         } else {
-            save_assumeutxo_state(self.primary_store.as_ref(), state)
+            self.primary.save_assumeutxo_state(state)
         };
         res.map_err(|err| match err {
             AssumeUtxoError::Store(store_err) => AssumeUtxoError::TransientIo {
                 height,
                 message: store_err.to_string(),
             },
+            AssumeUtxoError::ChainState(cs_err) if cs_err.failure_class().is_local() => {
+                AssumeUtxoError::TransientIo {
+                    height,
+                    message: cs_err.to_string(),
+                }
+            }
             other => other,
         })
     }
 }
 
-fn is_transient_chainstate_error(err: &ChainStateError) -> bool {
-    matches!(
-        err,
-        ChainStateError::Store(_)
-            | ChainStateError::FlatFile(_)
-            | ChainStateError::CorruptIndex(_)
-            | ChainStateError::MissingHeader
-    )
-}
-
-fn is_genuine_consensus_mismatch_error(err: &ChainStateError) -> bool {
-    matches!(
-        err,
-        ChainStateError::Validation(_)
-            | ChainStateError::MissingInput
-            | ChainStateError::ValueOutOfRange
-    )
-}
-
 fn map_shadow_io_err(height: Option<i32>, err: ChainStateError) -> AssumeUtxoError {
-    if is_transient_chainstate_error(&err) {
+    if err.failure_class().is_local() {
         AssumeUtxoError::TransientIo {
             height,
             message: err.to_string(),
@@ -1258,8 +1535,11 @@ impl<S: KeyValueStore> ChainState<S> {
             .is_some_and(|state| state.status.is_mismatch()))
     }
 
-    /// Durably persists `state` into `Column::Meta`.
+    /// Durably persists `state` into `Column::Meta`, flushing and fsyncing active block and undo
+    /// flatfiles BEFORE writing/syncing the KV store so an active write-back IBD overlay can never
+    /// advance durable DB metadata ahead of on-disk flatfile bytes.
     pub fn save_assumeutxo_state(&self, state: &AssumeUtxoState) -> Result<(), AssumeUtxoError> {
+        self.sync_flatfiles()?;
         save_assumeutxo_state(self.store(), state)
     }
 }
@@ -1299,8 +1579,12 @@ mod tests {
                 .rposition(|&b| b != 0)
                 .map(|i| i + 1)
                 .unwrap_or(1);
-            script_sig.push(len as u8);
-            script_sig.extend_from_slice(&bytes[..len]);
+            let mut num = bytes[..len].to_vec();
+            if (num[num.len() - 1] & 0x80) != 0 {
+                num.push(0x00);
+            }
+            script_sig.push(num.len() as u8);
+            script_sig.extend_from_slice(&num);
             script_sig.push(0x00);
         }
         Transaction {
@@ -1567,7 +1851,8 @@ mod tests {
         let file_sha256_hex = format_sha256_hex(&exported.file_sha256);
 
         let dst_dir = tempfile::tempdir().expect("dst dir");
-        let (dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let (_dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let dst = Arc::new(dst);
 
         // Unauthenticated activation MUST be refused without mutating the store.
         let unauth_err =
@@ -1652,13 +1937,14 @@ mod tests {
         {
             let loaded = dst.assumeutxo_state().expect("load").expect("state");
             let mut validator = BackgroundChainValidator::new(
-                Arc::clone(&dst_store),
+                Arc::clone(&dst),
                 shadow1,
                 params.clone(),
                 flags.clone(),
                 loaded,
             )
             .expect("validator")
+            .with_test_validation_flags(flags.clone())
             .with_persist_interval(2);
 
             for (idx, block) in blocks[..=2].iter().enumerate() {
@@ -1691,13 +1977,14 @@ mod tests {
             ChainStateOptions::lite(),
         );
         let mut validator = BackgroundChainValidator::new(
-            Arc::clone(&dst_store),
+            Arc::clone(&dst),
             shadow2,
             params.clone(),
             flags.clone(),
             mid_state,
         )
-        .expect("resumed validator");
+        .expect("resumed validator")
+        .with_test_validation_flags(flags.clone());
         assert_eq!(validator.next_height().expect("next"), 3);
 
         let final_outcome = validator
@@ -1750,7 +2037,8 @@ mod tests {
         let file_sha256_hex = format_sha256_hex(&exported.file_sha256);
 
         let dst_dir = tempfile::tempdir().expect("dst dir");
-        let (dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let (_dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let dst = Arc::new(dst);
         let (_summary, state) = activate_assumeutxo_snapshot(
             &dst,
             &params,
@@ -1766,8 +2054,9 @@ mod tests {
         let (_shadow_store, shadow) =
             make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
         let mut validator =
-            BackgroundChainValidator::new(Arc::clone(&dst_store), shadow, params, flags, state)
-                .expect("validator");
+            BackgroundChainValidator::new(Arc::clone(&dst), shadow, params, flags.clone(), state)
+                .expect("validator")
+                .with_test_validation_flags(flags);
 
         let outcome = validator
             .validate_blocks(blocks.iter())
@@ -1864,7 +2153,8 @@ mod tests {
             state_commitment: None,
         };
         let dst_dir = tempfile::tempdir().expect("dst dir");
-        let (dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let (_dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let dst = Arc::new(dst);
         let (_summary, state) =
             activate_assumeutxo_snapshot(&dst, &params, Cursor::new(&snap_bytes), None, &[cp])
                 .expect("activate via pinned checkpoint");
@@ -1873,8 +2163,9 @@ mod tests {
         let (_shadow_store, shadow) =
             make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
         let mut validator =
-            BackgroundChainValidator::new(Arc::clone(&dst_store), shadow, params, flags, state)
-                .expect("validator");
+            BackgroundChainValidator::new(Arc::clone(&dst), shadow, params, flags.clone(), state)
+                .expect("validator")
+                .with_test_validation_flags(flags);
 
         let outcome = validator.validate_blocks(blocks.iter()).expect("validate");
         assert!(
@@ -2225,7 +2516,8 @@ mod tests {
 
         // Clean V2 activation + shadow genesis replay must match bit-for-bit.
         let dst_dir = tempfile::tempdir().expect("dst dir");
-        let (dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let (_dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let dst = Arc::new(dst);
         let (_summary, state) = activate_assumeutxo_snapshot(
             &dst,
             &params,
@@ -2240,8 +2532,9 @@ mod tests {
         let (_shadow_store, shadow) =
             make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
         let mut validator =
-            BackgroundChainValidator::new(Arc::clone(&dst_store), shadow, params, flags, state)
-                .expect("validator");
+            BackgroundChainValidator::new(Arc::clone(&dst), shadow, params, flags.clone(), state)
+                .expect("validator")
+                .with_test_validation_flags(flags);
         let outcome = validator
             .validate_blocks(blocks.iter())
             .expect("validate shielded chain");
@@ -2370,8 +2663,9 @@ mod tests {
             let file_sha_hex = format_sha256_hex(&exported.file_sha256);
 
             let dst_dir = tempfile::tempdir().expect("dst dir");
-            let (dst_store, dst) =
+            let (_dst_store, dst) =
                 make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+            let dst = Arc::new(dst);
             let (_summary, state) = activate_assumeutxo_snapshot(
                 &dst,
                 &params,
@@ -2384,9 +2678,15 @@ mod tests {
             let shadow_dir = tempfile::tempdir().expect("shadow dir");
             let (_shadow_store, shadow) =
                 make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
-            let mut validator =
-                BackgroundChainValidator::new(Arc::clone(&dst_store), shadow, params, flags, state)
-                    .expect("validator");
+            let mut validator = BackgroundChainValidator::new(
+                Arc::clone(&dst),
+                shadow,
+                params,
+                flags.clone(),
+                state,
+            )
+            .expect("validator")
+            .with_test_validation_flags(flags);
 
             let outcome = validator
                 .validate_blocks(blocks.iter())
@@ -2500,15 +2800,15 @@ mod tests {
 
         let dst_dir = tempfile::tempdir().expect("dst dir");
         let primary_store = Arc::new(FaultyStore::new());
-        let dst = ChainState::new_with_utxo_cache_capacity_and_options(
+        let dst = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
             Arc::clone(&primary_store),
             FlatFileStore::new(dst_dir.path().join("blocks"), 1024 * 1024).expect("blocks"),
             FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).expect("undo"),
             4096,
             ChainStateOptions::standard(),
-        );
+        ));
         let (_summary, state) = activate_assumeutxo_snapshot(
-            &dst,
+            dst.as_ref(),
             &params,
             Cursor::new(&snap_bytes),
             Some(&file_sha_hex),
@@ -2526,13 +2826,14 @@ mod tests {
             ChainStateOptions::lite(),
         );
         let mut validator = BackgroundChainValidator::new(
-            Arc::clone(&primary_store),
+            Arc::clone(&dst),
             shadow,
             params,
-            flags,
+            flags.clone(),
             state.clone(),
         )
-        .expect("validator");
+        .expect("validator")
+        .with_test_validation_flags(flags);
 
         // 1. Validate genesis cleanly.
         assert_eq!(
@@ -2664,7 +2965,8 @@ mod tests {
         let file_sha_hex = format_sha256_hex(&exported.file_sha256);
 
         let dst_dir = tempfile::tempdir().expect("dst dir");
-        let (dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let (_dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let dst = Arc::new(dst);
         let (_summary, state) = activate_assumeutxo_snapshot(
             &dst,
             &params,
@@ -2691,7 +2993,7 @@ mod tests {
             transactions: vec![bad_cb],
         };
         let bad_hash3 = bad_block3.header.hash();
-        dst_store
+        dst.store()
             .put(Column::HeightIndex, &3i32.to_le_bytes(), &bad_hash3)
             .expect("point height 3 at bad ancestor");
 
@@ -2699,8 +3001,9 @@ mod tests {
         let (_shadow_store, shadow) =
             make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
         let mut validator =
-            BackgroundChainValidator::new(Arc::clone(&dst_store), shadow, params, flags, state)
-                .expect("validator");
+            BackgroundChainValidator::new(Arc::clone(&dst), shadow, params, flags.clone(), state)
+                .expect("validator")
+                .with_test_validation_flags(flags);
 
         for b in &blocks[..3] {
             validator.validate_next_block(b, None).expect("prefix");
@@ -2719,5 +3022,992 @@ mod tests {
             other => panic!("expected Mismatch, got {other:?}"),
         }
         assert!(dst.assumeutxo_mismatch_detected().expect("mismatch flag"));
+    }
+
+    #[test]
+    fn assumeutxo_progress_persist_flushes_flatfiles_before_overlay_db_sync() {
+        use fluxd_storage::overlay::WriteOverlayStore;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SyncOrderingStore {
+            inner: MemoryStore,
+            blocks_dir: std::path::PathBuf,
+            undo_dir: std::path::PathBuf,
+            sync_calls: AtomicUsize,
+        }
+
+        impl SyncOrderingStore {
+            fn meta_u32(&self, key: &[u8]) -> Option<u32> {
+                let bytes = self.inner.get(Column::Meta, key).ok().flatten()?;
+                Some(u32::from_le_bytes(bytes.try_into().ok()?))
+            }
+
+            fn meta_u64(&self, key: &[u8]) -> Option<u64> {
+                let bytes = self.inner.get(Column::Meta, key).ok().flatten()?;
+                Some(u64::from_le_bytes(bytes.try_into().ok()?))
+            }
+        }
+
+        impl KeyValueStore for SyncOrderingStore {
+            fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.get(column, key)
+            }
+
+            fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+                self.inner.put(column, key, value)
+            }
+
+            fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
+                self.inner.delete(column, key)
+            }
+
+            fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
+                self.inner.write_batch(batch)
+            }
+
+            fn scan_prefix(
+                &self,
+                column: Column,
+                prefix: &[u8],
+            ) -> Result<fluxd_storage::ScanResult, StoreError> {
+                self.inner.scan_prefix(column, prefix)
+            }
+
+            fn for_each_prefix<'a>(
+                &self,
+                column: Column,
+                prefix: &[u8],
+                visitor: &mut fluxd_storage::PrefixVisitor<'a>,
+            ) -> Result<(), StoreError> {
+                self.inner.for_each_prefix(column, prefix, visitor)
+            }
+
+            fn snapshot(&self) -> Box<dyn fluxd_storage::ReadSnapshot> {
+                self.inner.snapshot()
+            }
+
+            fn sync(&self) -> Result<(), StoreError> {
+                self.sync_calls.fetch_add(1, Ordering::SeqCst);
+                if let (Some(blk_file), Some(blk_len)) = (
+                    self.meta_u32(crate::filemeta::META_BLOCK_FILES_LAST_FILE_KEY),
+                    self.meta_u64(crate::filemeta::META_BLOCK_FILES_LAST_LEN_KEY),
+                ) {
+                    let path = self.blocks_dir.join(format!("data{blk_file:05}.dat"));
+                    let actual_len = std::fs::metadata(&path)
+                        .expect("primary block flatfile must exist before DB sync")
+                        .len();
+                    assert!(
+                        actual_len >= blk_len,
+                        "primary block flatfile shorter ({actual_len}) than committed metadata ({blk_len}) during AssumeUTXO progress sync"
+                    );
+                }
+                if let (Some(undo_file), Some(undo_len)) = (
+                    self.meta_u32(crate::filemeta::META_UNDO_FILES_LAST_FILE_KEY),
+                    self.meta_u64(crate::filemeta::META_UNDO_FILES_LAST_LEN_KEY),
+                ) {
+                    let path = self.undo_dir.join(format!("undo{undo_file:05}.dat"));
+                    let actual_len = std::fs::metadata(&path)
+                        .expect("primary undo flatfile must exist before DB sync")
+                        .len();
+                    assert!(
+                        actual_len >= undo_len,
+                        "primary undo flatfile shorter ({actual_len}) than committed metadata ({undo_len}) during AssumeUTXO progress sync"
+                    );
+                }
+                self.inner.sync()
+            }
+        }
+
+        // Export snapshot at height 2 from a 3-block chain (0..=2), and also have block 3 ready.
+        let (src, params, blocks, flags, _src_dir) = build_regtest_chain(2);
+        let mut snap_bytes = Vec::new();
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut snap_bytes)
+            .expect("export snapshot");
+        let file_sha_hex = format_sha256_hex(&exported.file_sha256);
+
+        let dst_dir = tempfile::tempdir().expect("dst dir");
+        let blocks_dir = dst_dir.path().join("blocks");
+        let undo_dir = dst_dir.path().join("undo");
+        let tracking = Arc::new(SyncOrderingStore {
+            inner: MemoryStore::new(),
+            blocks_dir: blocks_dir.clone(),
+            undo_dir: undo_dir.clone(),
+            sync_calls: AtomicUsize::new(0),
+        });
+        let overlay = Arc::new(WriteOverlayStore::new(Arc::clone(&tracking)));
+
+        let dst = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&overlay),
+            FlatFileStore::new(&blocks_dir, 1024 * 1024).expect("blocks"),
+            FlatFileStore::new_with_prefix(&undo_dir, "undo", 1024 * 1024).expect("undo"),
+            4096,
+            ChainStateOptions::standard(),
+        ));
+        let (_summary, state) = activate_assumeutxo_snapshot(
+            dst.as_ref(),
+            &params,
+            Cursor::new(&snap_bytes),
+            Some(&file_sha_hex),
+            &[],
+        )
+        .expect("activate");
+
+        // Enable IBD write-back overlay + buffered flatfiles on primary, then connect block 3 on
+        // top of the snapshot so primary has buffered flatfile bytes + dirty overlay DB writes.
+        overlay.enable_buffering();
+        dst.set_flatfile_sync_on_append(false);
+
+        let hash2 = blocks[2].header.hash();
+        let cb3 = make_coinbase(3, block_subsidy(3, &params.consensus), vec![0x53]);
+        let txid3 = cb3.txid().expect("txid3");
+        let time3 = blocks[2].header.time + 150;
+        let bits3 = dst
+            .next_work_required_bits(&hash2, 3, time3 as i64, &params.consensus)
+            .expect("bits3");
+        let block3 = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: hash2,
+                merkle_root: txid3,
+                final_sapling_root: [0u8; 32],
+                time: time3,
+                bits: bits3,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb3],
+        };
+        let raw3 = block3.consensus_encode().expect("raw3");
+        let mut hb3 = WriteBatch::new();
+        dst.insert_headers_batch_with_pow(
+            std::slice::from_ref(&block3.header),
+            &params.consensus,
+            &mut hb3,
+            false,
+        )
+        .expect("hdr3");
+        dst.commit_batch(hb3).expect("commit hdr3");
+        let conn3 = dst
+            .connect_block(
+                &block3,
+                3,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&raw3),
+                None,
+            )
+            .expect("connect3");
+        dst.commit_batch(conn3).expect("commit3");
+
+        // Confirm BufWriter holds unflushed bytes on disk and overlay holds dirty DB metadata.
+        let disk_len_before = std::fs::metadata(blocks_dir.join("data00000.dat"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let meta_len_bytes = overlay
+            .get(Column::Meta, crate::filemeta::META_BLOCK_FILES_LAST_LEN_KEY)
+            .expect("get meta")
+            .expect("meta len present");
+        let meta_len = u64::from_le_bytes(meta_len_bytes.try_into().expect("u64"));
+        assert!(
+            disk_len_before < meta_len,
+            "expected buffered BufWriter bytes before progress persist (disk={disk_len_before}, meta={meta_len})"
+        );
+        assert!(
+            overlay.has_dirty(),
+            "expected dirty overlay before progress persist"
+        );
+
+        // BackgroundChainValidator persists progress on height 0 (persist_interval=1).
+        // SyncOrderingStore::sync() verifies primary flatfiles are durable BEFORE DB sync!
+        let shadow_dir = tempfile::tempdir().expect("shadow dir");
+        let (_shadow_store, shadow) =
+            make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
+        let syncs_before = tracking.sync_calls.load(Ordering::SeqCst);
+        let mut validator =
+            BackgroundChainValidator::new(Arc::clone(&dst), shadow, params, flags.clone(), state)
+                .expect("validator")
+                .with_test_validation_flags(flags)
+                .with_persist_interval(1);
+        validator
+            .validate_next_block(&blocks[0], None)
+            .expect("validate block 0 + persist progress");
+        assert!(
+            tracking.sync_calls.load(Ordering::SeqCst) > syncs_before,
+            "expected progress persistence to sync primary store"
+        );
+        drop(validator);
+        drop(dst);
+
+        // Simulate abrupt power loss right after progress persistence and confirm recovery passes.
+        let reopened = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&tracking),
+            FlatFileStore::new(&blocks_dir, 1024 * 1024).expect("reopen blocks"),
+            FlatFileStore::new_with_prefix(&undo_dir, "undo", 1024 * 1024).expect("reopen undo"),
+            4096,
+            ChainStateOptions::standard(),
+        );
+        reopened
+            .recover_flatfiles_on_startup()
+            .expect("startup recovery must succeed after crash following AssumeUTXO progress sync");
+    }
+
+    #[test]
+    fn assumeutxo_v3_commitment_is_reorg_independent_and_detects_live_fluxnode_key_tampering() {
+        use fluxd_consensus::money::COIN;
+        use fluxd_fluxnode::storage::{dedupe_key, FluxnodeRecord, FluxnodeStatus};
+        use fluxd_primitives::hash::{hash160, sha256d};
+        use fluxd_primitives::transaction::{
+            FluxnodeStartV5, FluxnodeTx, FluxnodeTxV5, TxIn, FLUXNODE_TX_VERSION,
+        };
+        use fluxd_script::message::signed_message_hash;
+        use secp256k1::{Message, Secp256k1, SecretKey};
+
+        let dir = tempfile::tempdir().expect("src dir");
+        let (_store, src) = make_test_chainstate(dir.path(), ChainStateOptions::standard());
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        params.consensus.upgrades[UpgradeIndex::Kamata.as_usize()].activation_height = 207;
+        params.fluxnode.start_payments_height = i64::MAX;
+        params.funding.exchange_height = i64::MAX;
+        params.funding.foundation_height = i64::MAX;
+        params.swap_pool.start_height = i64::MAX;
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_script: false,
+            check_shielded: false,
+            ..Default::default()
+        };
+
+        let secp = Secp256k1::signing_only();
+        let col_sk = SecretKey::from_slice(&[0x11; 32]).expect("col sk");
+        let op_sk = SecretKey::from_slice(&[0x22; 32]).expect("op sk");
+        let col_pk = secp256k1::PublicKey::from_secret_key(&secp, &col_sk)
+            .serialize()
+            .to_vec();
+        let op_pk = secp256k1::PublicKey::from_secret_key(&secp, &op_sk)
+            .serialize()
+            .to_vec();
+        let mut col_script = Vec::with_capacity(25);
+        col_script.extend_from_slice(&[0x76, 0xa9, 0x14]);
+        col_script.extend_from_slice(&hash160(&col_pk));
+        col_script.extend_from_slice(&[0x88, 0xac]);
+
+        // Build blocks 0..=206:
+        // - 0..=6 pay 150 FLUX each (total 1050 FLUX) to OP_TRUE
+        // - 107 consolidates 0..=6 into a 1000 FLUX P2PKH collateral output for col_pk
+        // - 108..=206 mature the collateral to FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC = 100
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut coinbase_txids: Vec<Hash256> = Vec::new();
+        let mut collateral_outpoint = OutPoint::null();
+        let mut prev_hash = [0u8; 32];
+        let mut prev_time = params.consensus.genesis_time;
+
+        let make_block = |cs: &ChainState<MemoryStore>,
+                          params: &ChainParams,
+                          height: i32,
+                          prev_hash: Hash256,
+                          prev_time: u32,
+                          txs: Vec<Transaction>|
+         -> Block {
+            let mut hashes: Vec<Hash256> = txs.iter().map(|t| t.txid().expect("txid")).collect();
+            while hashes.len() > 1 {
+                if hashes.len() % 2 == 1 {
+                    hashes.push(*hashes.last().unwrap());
+                }
+                let mut next = Vec::with_capacity(hashes.len() / 2);
+                for pair in hashes.chunks(2) {
+                    let mut buf = [0u8; 64];
+                    buf[..32].copy_from_slice(&pair[0]);
+                    buf[32..].copy_from_slice(&pair[1]);
+                    next.push(sha256d(&buf));
+                }
+                hashes = next;
+            }
+            let time = if height == 0 {
+                prev_time
+            } else {
+                prev_time + 150
+            };
+            let bits = if height == 0 {
+                0x207f_ffff
+            } else {
+                cs.next_work_required_bits(&prev_hash, height, time as i64, &params.consensus)
+                    .expect("bits")
+            };
+            Block {
+                header: BlockHeader {
+                    version: 4,
+                    prev_block: prev_hash,
+                    merkle_root: hashes[0],
+                    final_sapling_root: [0u8; 32],
+                    time,
+                    bits,
+                    nonce: [0u8; 32],
+                    solution: Vec::new(),
+                    nodes_collateral: OutPoint::null(),
+                    block_sig: Vec::new(),
+                },
+                transactions: txs,
+            }
+        };
+
+        for height in 0..=206 {
+            let cb = make_coinbase(height, block_subsidy(height, &params.consensus), vec![0x51]);
+            let cb_txid = cb.txid().expect("cb txid");
+            let mut txs = vec![cb];
+            if height == 107 {
+                let fund_tx = Transaction {
+                    f_overwintered: false,
+                    version: 1,
+                    version_group_id: 0,
+                    vin: (0..7)
+                        .map(|i| TxIn {
+                            prevout: OutPoint {
+                                hash: coinbase_txids[i],
+                                index: 0,
+                            },
+                            script_sig: Vec::new(),
+                            sequence: u32::MAX,
+                        })
+                        .collect(),
+                    vout: vec![
+                        TxOut {
+                            value: 1_000 * COIN,
+                            script_pubkey: col_script.clone(),
+                        },
+                        TxOut {
+                            value: 50 * COIN,
+                            script_pubkey: vec![0x51],
+                        },
+                    ],
+                    lock_time: 0,
+                    expiry_height: 0,
+                    value_balance: 0,
+                    shielded_spends: Vec::new(),
+                    shielded_outputs: Vec::new(),
+                    join_splits: Vec::new(),
+                    join_split_pub_key: [0u8; 32],
+                    join_split_sig: [0u8; 64],
+                    binding_sig: [0u8; 64],
+                    fluxnode: None,
+                };
+                collateral_outpoint = OutPoint {
+                    hash: fund_tx.txid().expect("fund txid"),
+                    index: 0,
+                };
+                txs.push(fund_tx);
+            }
+            let block = make_block(&src, &params, height, prev_hash, prev_time, txs);
+            let hash = block.header.hash();
+            if height == 0 {
+                params.consensus.hash_genesis_block = hash;
+            }
+            let raw = block.consensus_encode().expect("raw");
+            let mut hb = WriteBatch::new();
+            src.insert_headers_batch_with_pow(
+                std::slice::from_ref(&block.header),
+                &params.consensus,
+                &mut hb,
+                false,
+            )
+            .expect("hdr");
+            src.commit_batch(hb).expect("commit hdr");
+            let b = src
+                .connect_block(
+                    &block,
+                    height,
+                    &params,
+                    &flags,
+                    false,
+                    None,
+                    None,
+                    Some(&raw),
+                    None,
+                )
+                .expect("connect");
+            src.commit_batch(b).expect("commit");
+            coinbase_txids.push(cb_txid);
+            prev_hash = hash;
+            prev_time = block.header.time;
+            blocks.push(block);
+        }
+
+        // Height 207 fork block containing a real signed FluxNode START transaction.
+        let mut start_tx = Transaction {
+            f_overwintered: false,
+            version: FLUXNODE_TX_VERSION,
+            version_group_id: 0,
+            vin: Vec::new(),
+            vout: Vec::new(),
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: Some(FluxnodeTx::V5(FluxnodeTxV5::Start(FluxnodeStartV5 {
+                collateral: collateral_outpoint.clone(),
+                collateral_pubkey: col_pk.clone(),
+                pubkey: op_pk.clone(),
+                sig_time: prev_time + 150,
+                sig: Vec::new(),
+            }))),
+        };
+        let start_txid = start_tx.txid().expect("start txid");
+        let start_msg_hex = format_block_hash_hex(&start_txid);
+        let digest = signed_message_hash(start_msg_hex.as_bytes());
+        let msg = Message::from_digest_slice(&digest).expect("msg");
+        let sig = secp.sign_ecdsa_recoverable(&msg, &col_sk);
+        let (rec_id, compact) = sig.serialize_compact();
+        let mut sig_bytes = [0u8; 65];
+        sig_bytes[0] = 27 + 4 + (rec_id.to_i32() as u8);
+        sig_bytes[1..].copy_from_slice(&compact);
+        if let Some(FluxnodeTx::V5(FluxnodeTxV5::Start(ref mut s))) = start_tx.fluxnode {
+            s.sig = sig_bytes.to_vec();
+        }
+
+        let fork_cb = make_coinbase(207, block_subsidy(207, &params.consensus), vec![0x52]);
+        let fork_block = make_block(
+            &src,
+            &params,
+            207,
+            prev_hash,
+            prev_time,
+            vec![fork_cb, start_tx],
+        );
+        let fork_hash = fork_block.header.hash();
+        let fork_raw = fork_block.consensus_encode().expect("fork raw");
+        let mut fhb = WriteBatch::new();
+        src.insert_headers_batch_with_pow(
+            std::slice::from_ref(&fork_block.header),
+            &params.consensus,
+            &mut fhb,
+            false,
+        )
+        .expect("fork hdr");
+        src.commit_batch(fhb).expect("commit fork hdr");
+        let fb = src
+            .connect_block(
+                &fork_block,
+                207,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&fork_raw),
+                None,
+            )
+            .expect("connect fork block with FluxNode START");
+        src.commit_batch(fb).expect("commit fork");
+
+        // Disconnect fork block 207: Fluxnode record is removed, leaving orphaned FluxnodeKey rows!
+        let disc = src
+            .disconnect_block(&fork_hash)
+            .expect("disconnect fork block");
+        src.commit_batch(disc).expect("commit disconnect");
+        assert!(
+            src.store()
+                .scan_prefix(Column::Fluxnode, &[])
+                .unwrap()
+                .is_empty(),
+            "Fluxnode table must be empty after disconnecting START"
+        );
+        assert!(
+            !src.store()
+                .scan_prefix(Column::FluxnodeKey, &[])
+                .unwrap()
+                .is_empty(),
+            "disconnect_block leaves put-only orphaned FluxnodeKey rows (M5 scenario)"
+        );
+
+        // Connect clean block 207 (no START tx) onto the reorged store.
+        let clean_cb = make_coinbase(207, block_subsidy(207, &params.consensus), vec![0x53]);
+        let clean_block = make_block(&src, &params, 207, prev_hash, prev_time, vec![clean_cb]);
+        let clean_hash = clean_block.header.hash();
+        let clean_raw = clean_block.consensus_encode().expect("clean raw");
+        let mut chb = WriteBatch::new();
+        src.insert_headers_batch_with_pow(
+            std::slice::from_ref(&clean_block.header),
+            &params.consensus,
+            &mut chb,
+            false,
+        )
+        .expect("clean hdr");
+        src.commit_batch(chb).expect("commit clean hdr");
+        let cb207 = src
+            .connect_block(
+                &clean_block,
+                207,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&clean_raw),
+                None,
+            )
+            .expect("connect clean 207");
+        src.commit_batch(cb207).expect("commit clean 207");
+        blocks.push(clean_block);
+
+        // Export from the reorged node (with orphaned FluxnodeKey rows) and replay cleanly from
+        // genesis: V3 state commitment must match bit-for-bit and verify cleanly!
+        let mut snap_bytes = Vec::new();
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut snap_bytes)
+            .expect("export reorged snapshot");
+        let file_sha_hex = format_sha256_hex(&exported.file_sha256);
+
+        let dst_dir = tempfile::tempdir().expect("dst dir");
+        let (_dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let dst = Arc::new(dst);
+        let (_summary, state) = activate_assumeutxo_snapshot(
+            dst.as_ref(),
+            &params,
+            Cursor::new(&snap_bytes),
+            Some(&file_sha_hex),
+            &[],
+        )
+        .expect("activate reorged snapshot");
+
+        let shadow_dir = tempfile::tempdir().expect("shadow dir");
+        let (_shadow_store, shadow) =
+            make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
+        let mut validator = BackgroundChainValidator::new(
+            Arc::clone(&dst),
+            shadow,
+            params.clone(),
+            flags.clone(),
+            state.clone(),
+        )
+        .expect("validator")
+        .with_test_validation_flags(flags);
+
+        let outcome = validator
+            .validate_blocks(blocks.iter())
+            .expect("validate clean replay");
+        assert_eq!(
+            outcome,
+            BackgroundStepOutcome::Verified {
+                height: 207,
+                block_hash: clean_hash,
+                state_commitment: state.snapshot_state_commitment,
+            },
+            "orphaned FluxnodeKey rows from reorged START must NOT break V3 commitment"
+        );
+
+        // Verify V3 domain cannot collide with V2 domain.
+        assert_eq!(STATE_COMMITMENT_DOMAIN, b"FLUXD-ASSUMEUTXO-STATE-COMMIT-V3");
+
+        // Now verify tampering with or deleting ANY live Fluxnode's referenced FluxnodeKey
+        // (operator_pubkey, collateral_pubkey, p2sh_script, delegates) changes V3 commitment!
+        let op_bytes = vec![0x02; 33];
+        let col_bytes = vec![0x03; 33];
+        let p2sh_bytes = vec![0x51, 0x21, 0x02];
+        let del_bytes = vec![0x01, 0x01, 0x00];
+        let op_id = dedupe_key(&op_bytes);
+        let col_id = dedupe_key(&col_bytes);
+        let p2sh_id = dedupe_key(&p2sh_bytes);
+        let del_id = dedupe_key(&del_bytes);
+        let live_rec = FluxnodeRecord {
+            collateral: OutPoint {
+                hash: [0x99; 32],
+                index: 2,
+            },
+            status: FluxnodeStatus::Confirmed,
+            tier: 1,
+            start_height: 200,
+            confirmed_height: 201,
+            last_confirmed_height: 201,
+            last_paid_height: 0,
+            collateral_value: 1_000 * COIN,
+            operator_pubkey: op_id,
+            collateral_pubkey: Some(col_id),
+            p2sh_script: Some(p2sh_id),
+            delegates: Some(del_id),
+            ip: "198.51.100.7:16125".to_string(),
+            ip_raw: None,
+        };
+        let mut live_batch = WriteBatch::new();
+        live_batch.put(Column::FluxnodeKey, op_id.0, op_bytes.clone());
+        live_batch.put(Column::FluxnodeKey, col_id.0, col_bytes.clone());
+        live_batch.put(Column::FluxnodeKey, p2sh_id.0, p2sh_bytes.clone());
+        live_batch.put(Column::FluxnodeKey, del_id.0, del_bytes.clone());
+        live_batch.put(
+            Column::Fluxnode,
+            crate::utxo::OutPointKey::new(&live_rec.collateral).as_bytes(),
+            live_rec.encode(),
+        );
+        src.commit_batch(live_batch).expect("seed live fluxnode");
+        let base_live_commit =
+            compute_state_commitment(src.store(), 207, clean_hash).expect("base live commitment");
+
+        // Adding another unreferenced orphan key must NOT change the live V3 commitment.
+        let mut orphan_batch = WriteBatch::new();
+        orphan_batch.put(Column::FluxnodeKey, [0xee; 32], vec![0xaa; 33]);
+        src.commit_batch(orphan_batch).expect("insert orphan key");
+        assert_eq!(
+            compute_state_commitment(src.store(), 207, clean_hash).expect("with orphan"),
+            base_live_commit,
+            "unreferenced orphan FluxnodeKey must not affect V3 commitment"
+        );
+
+        // Tampering with or deleting EACH of the 4 referenced keys MUST change V3 commitment.
+        for (label, key_id, orig_val) in [
+            ("operator_pubkey", op_id, op_bytes),
+            ("collateral_pubkey", col_id, col_bytes),
+            ("p2sh_script", p2sh_id, p2sh_bytes),
+            ("delegates", del_id, del_bytes),
+        ] {
+            let mut mutated = orig_val.clone();
+            mutated[0] ^= 0x01;
+            let mut tb = WriteBatch::new();
+            tb.put(Column::FluxnodeKey, key_id.0, mutated);
+            src.commit_batch(tb).expect("tamper key");
+            let tampered =
+                compute_state_commitment(src.store(), 207, clean_hash).expect("tampered commit");
+            assert_ne!(
+                tampered, base_live_commit,
+                "tampering live FluxnodeKey ({label}) must change V3 commitment"
+            );
+
+            let mut db = WriteBatch::new();
+            db.delete(Column::FluxnodeKey, key_id.0);
+            src.commit_batch(db).expect("delete key");
+            let deleted =
+                compute_state_commitment(src.store(), 207, clean_hash).expect("deleted commit");
+            assert_ne!(
+                deleted, base_live_commit,
+                "deleting live FluxnodeKey ({label}) must change V3 commitment"
+            );
+
+            // Restore original value for next field check.
+            let mut rb = WriteBatch::new();
+            rb.put(Column::FluxnodeKey, key_id.0, orig_val);
+            src.commit_batch(rb).expect("restore key");
+            assert_eq!(
+                compute_state_commitment(src.store(), 207, clean_hash).expect("restored"),
+                base_live_commit
+            );
+        }
+    }
+
+    #[test]
+    fn assumeutxo_activation_commits_tip_state_and_clears_in_progress_atomically() {
+        use fluxd_storage::WriteOp;
+
+        struct BatchRecordingStore {
+            inner: MemoryStore,
+            batches: Mutex<Vec<Vec<(Column, Vec<u8>, bool)>>>,
+        }
+
+        impl BatchRecordingStore {
+            fn new() -> Self {
+                Self {
+                    inner: MemoryStore::new(),
+                    batches: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl KeyValueStore for BatchRecordingStore {
+            fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.get(column, key)
+            }
+
+            fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+                self.inner.put(column, key, value)
+            }
+
+            fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
+                self.inner.delete(column, key)
+            }
+
+            fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
+                let recorded: Vec<(Column, Vec<u8>, bool)> = batch
+                    .iter()
+                    .map(|op| match op {
+                        WriteOp::Put { column, key, .. } => {
+                            (*column, key.as_slice().to_vec(), true)
+                        }
+                        WriteOp::Delete { column, key } => {
+                            (*column, key.as_slice().to_vec(), false)
+                        }
+                    })
+                    .collect();
+                self.batches.lock().expect("batches").push(recorded);
+                self.inner.write_batch(batch)
+            }
+
+            fn scan_prefix(
+                &self,
+                column: Column,
+                prefix: &[u8],
+            ) -> Result<fluxd_storage::ScanResult, StoreError> {
+                self.inner.scan_prefix(column, prefix)
+            }
+
+            fn for_each_prefix<'a>(
+                &self,
+                column: Column,
+                prefix: &[u8],
+                visitor: &mut fluxd_storage::PrefixVisitor<'a>,
+            ) -> Result<(), StoreError> {
+                self.inner.for_each_prefix(column, prefix, visitor)
+            }
+
+            fn snapshot(&self) -> Box<dyn fluxd_storage::ReadSnapshot> {
+                self.inner.snapshot()
+            }
+
+            fn sync(&self) -> Result<(), StoreError> {
+                self.inner.sync()
+            }
+        }
+
+        let (src, params, blocks, _flags, _src_dir) = build_regtest_chain(2);
+        let mut snap_bytes = Vec::new();
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut snap_bytes)
+            .expect("export");
+        let file_sha_hex = format_sha256_hex(&exported.file_sha256);
+
+        // 1. Successful activation publishes tip pointers + assumeutxo_state_v1 + deletes
+        //    snapshot_import_in_progress in ONE single atomic WriteBatch!
+        let dir1 = tempfile::tempdir().expect("dir1");
+        let rec1 = Arc::new(BatchRecordingStore::new());
+        let dst1 = ChainState::new(
+            Arc::clone(&rec1),
+            FlatFileStore::new(dir1.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(dir1.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        activate_assumeutxo_snapshot(
+            &dst1,
+            &params,
+            Cursor::new(&snap_bytes),
+            Some(&file_sha_hex),
+            &[],
+        )
+        .expect("activate");
+
+        let batches = rec1.batches.lock().expect("batches");
+        let publish_batches: Vec<usize> = batches
+            .iter()
+            .enumerate()
+            .filter(|(_, ops)| {
+                ops.iter().any(|(col, key, _)| {
+                    *col == Column::Meta
+                        && (key.as_slice() == META_BEST_BLOCK_KEY
+                            || key.as_slice() == b"best_header"
+                            || key.as_slice() == META_ASSUMEUTXO_STATE_KEY)
+                })
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(
+            publish_batches.len(),
+            1,
+            "tip pointers and AssumeUTXO state must be written in exactly ONE atomic WriteBatch"
+        );
+        let final_ops = &batches[publish_batches[0]];
+        let has_op = |key: &[u8], is_put: bool| {
+            final_ops
+                .iter()
+                .any(|(col, k, put)| *col == Column::Meta && k.as_slice() == key && *put == is_put)
+        };
+        assert!(
+            has_op(b"best_header", true),
+            "atomic batch must put best_header"
+        );
+        assert!(
+            has_op(META_BEST_BLOCK_KEY, true),
+            "atomic batch must put best_block"
+        );
+        assert!(
+            has_op(crate::snapshot::META_SNAPSHOT_IMPORTED_HEIGHT_KEY, true),
+            "atomic batch must put snapshot_imported_height"
+        );
+        assert!(
+            has_op(META_ASSUMEUTXO_STATE_KEY, true),
+            "atomic batch must put assumeutxo_state_v1"
+        );
+        assert!(
+            has_op(crate::snapshot::META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY, false),
+            "atomic batch must delete snapshot_import_in_progress"
+        );
+
+        // 2. Pinned checkpoint state_commitment mismatch must abort BEFORE publishing tip pointers!
+        let dir2 = tempfile::tempdir().expect("dir2");
+        let rec2 = Arc::new(BatchRecordingStore::new());
+        let dst2 = ChainState::new(
+            Arc::clone(&rec2),
+            FlatFileStore::new(dir2.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(dir2.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let bad_cp = AssumeUtxoCheckpoint {
+            network: Network::Regtest,
+            height: 2,
+            block_hash: blocks[2].header.hash(),
+            file_sha256: exported.file_sha256,
+            state_commitment: Some([0xfe; 32]),
+        };
+        let err =
+            activate_assumeutxo_snapshot(&dst2, &params, Cursor::new(&snap_bytes), None, &[bad_cp])
+                .expect_err("pinned commitment mismatch must fail");
+        assert!(matches!(err, AssumeUtxoError::CheckpointMismatch(_)));
+        assert!(dst2.best_block().unwrap().is_none());
+        assert!(dst2.best_header().unwrap().is_none());
+        assert!(dst2.assumeutxo_state().unwrap().is_none());
+        assert!(matches!(
+            dst2.check_snapshot_import_complete(),
+            Err(SnapshotError::IncompleteImport)
+        ));
+    }
+
+    #[test]
+    fn assumeutxo_verification_reconciles_primary_header_metadata_from_shadow() {
+        let (src, params, blocks, flags, _src_dir) = build_regtest_chain(3);
+        let mut snap_bytes = Vec::new();
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut snap_bytes)
+            .expect("export");
+        let file_sha_hex = format_sha256_hex(&exported.file_sha256);
+
+        let dst_dir = tempfile::tempdir().expect("dst dir");
+        let (_dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let dst = Arc::new(dst);
+        let (_summary, state) = activate_assumeutxo_snapshot(
+            dst.as_ref(),
+            &params,
+            Cursor::new(&snap_bytes),
+            Some(&file_sha_hex),
+            &[],
+        )
+        .expect("activate");
+
+        // Tamper primary's HeaderIndex metadata and BlockHeader bytes at height 1 (below snapshot).
+        let hash1 = blocks[1].header.hash();
+        let original_entry1 = dst.header_entry(&hash1).unwrap().expect("orig entry 1");
+        let original_raw_hdr1 = dst
+            .store()
+            .get(Column::BlockHeader, &hash1)
+            .unwrap()
+            .expect("orig raw hdr 1");
+        let mut tampered_entry1 = original_entry1.clone();
+        tampered_entry1.time = original_entry1.time.wrapping_add(999);
+        tampered_entry1.bits = 0x1d00_ffff;
+        tampered_entry1.skip_hash = hash1; // bogus self-loop
+        let mut tamper_batch = WriteBatch::new();
+        tamper_batch.put(
+            Column::HeaderIndex,
+            hash1,
+            crate::index::encode_header_entry(&tampered_entry1),
+        );
+        tamper_batch.put(Column::BlockHeader, hash1, vec![0xde, 0xad, 0xbe, 0xef]);
+        dst.commit_batch(tamper_batch).expect("apply header tamper");
+        assert_eq!(
+            dst.header_entry(&hash1).unwrap().unwrap().time,
+            tampered_entry1.time
+        );
+
+        // Run background verification through height 3 -> Verified must reconcile primary headers!
+        let shadow_dir = tempfile::tempdir().expect("shadow dir");
+        let (_shadow_store, shadow) =
+            make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
+        let mut validator =
+            BackgroundChainValidator::new(Arc::clone(&dst), shadow, params, flags.clone(), state)
+                .expect("validator")
+                .with_test_validation_flags(flags);
+        let outcome = validator
+            .validate_blocks(blocks.iter())
+            .expect("validate blocks");
+        assert!(matches!(outcome, BackgroundStepOutcome::Verified { .. }));
+
+        let reconciled_entry1 = dst
+            .header_entry(&hash1)
+            .unwrap()
+            .expect("reconciled entry 1");
+        assert_eq!(reconciled_entry1.time, original_entry1.time);
+        assert_eq!(reconciled_entry1.bits, original_entry1.bits);
+        assert_eq!(reconciled_entry1.skip_hash, original_entry1.skip_hash);
+        assert_eq!(reconciled_entry1.chainwork, original_entry1.chainwork);
+        assert_eq!(
+            dst.store().get(Column::BlockHeader, &hash1).unwrap(),
+            Some(original_raw_hdr1)
+        );
+    }
+
+    #[test]
+    fn trustless_validation_flags_unconditionally_enforce_pow_pon_script_and_shielded() {
+        let relaxed = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_script: false,
+            check_shielded: false,
+            assume_valid_checkpoints: true,
+            shielded_params: None,
+            metrics: None,
+        };
+        let enforced = trustless_validation_flags(&relaxed);
+        assert!(enforced.check_pow);
+        assert!(enforced.check_pon);
+        assert!(enforced.check_script);
+        assert!(enforced.check_shielded);
+        assert!(!enforced.assume_valid_checkpoints);
+
+        // Build a snapshot whose genesis has impossible PoW target (bits = 0x1d00ffff, unmined).
+        // Even if caller passes `check_pow: false` to `BackgroundChainValidator::new`, it MUST
+        // enforce `trustless_validation_flags` and reject the unmined block!
+        let (src, params, blocks, _flags, _src_dir) = build_regtest_chain(1);
+        // Set impossibly tight bits on block 0 when validating? Actually `build_regtest_chain`
+        // used bits = 0x207fffff with empty solution (`solution: Vec::new()`), which fails Equihash
+        // PoW immediately whenever `check_pow == true`!
+        let mut snap_bytes = Vec::new();
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut snap_bytes)
+            .expect("export");
+        let file_sha_hex = format_sha256_hex(&exported.file_sha256);
+
+        let dst_dir = tempfile::tempdir().expect("dst dir");
+        let (_dst_store, dst) = make_test_chainstate(dst_dir.path(), ChainStateOptions::standard());
+        let dst = Arc::new(dst);
+        let (_summary, state) = activate_assumeutxo_snapshot(
+            dst.as_ref(),
+            &params,
+            Cursor::new(&snap_bytes),
+            Some(&file_sha_hex),
+            &[],
+        )
+        .expect("activate");
+
+        let shadow_dir = tempfile::tempdir().expect("shadow dir");
+        let (_shadow_store, shadow) =
+            make_test_chainstate(shadow_dir.path(), ChainStateOptions::lite());
+        // Intentionally do NOT call `.with_test_validation_flags(...)` and pass completely relaxed
+        // flags to prove BackgroundChainValidator::new unconditionally upgrades them.
+        let mut validator =
+            BackgroundChainValidator::new(Arc::clone(&dst), shadow, params, relaxed, state)
+                .expect("validator");
+        let outcome = validator
+            .validate_next_block(&blocks[0], None)
+            .expect("unmined snapshot genesis should trigger Mismatch under trustless PoW check");
+        assert!(
+            matches!(outcome, BackgroundStepOutcome::Mismatch(ref msg) if msg.contains("consensus validation failed")),
+            "expected trustless PoW rejection Mismatch, got {outcome:?}"
+        );
     }
 }

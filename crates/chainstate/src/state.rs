@@ -268,40 +268,115 @@ impl std::fmt::Display for ChainStateError {
 
 impl std::error::Error for ChainStateError {}
 
+/// Explicit 3-way classification of block validation and connection failures.
+///
+/// Only [`BlockFailureClass::ConsensusInvalid`] may permanently poison a block hash as
+/// `STATUS_FAILED`. Non-hash-committed field rejections and local storage/I/O/parameter
+/// failures must never blacklist a valid block hash.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockFailureClass {
+    /// Deterministic consensus violation committed to the block header hash.
+    ConsensusInvalid,
+    /// Rejection caused by malleable or non-hash-committed fields (PoN/emergency signatures,
+    /// excluded FluxNode tx signatures, CVE-2012-2459 merkle/tx malleability, or size/count
+    /// bounds reachable via tampered non-committed fields).
+    NonCommitted,
+    /// Local storage, flatfile, I/O, missing-header/index, missing/invalid shielded params,
+    /// or context-dependent tip mismatch unrelated to block validity.
+    LocalError,
+}
+
+impl BlockFailureClass {
+    /// Returns `true` ONLY for [`BlockFailureClass::ConsensusInvalid`], which is the sole
+    /// failure class permitted to permanently mark a header hash `STATUS_FAILED`.
+    #[inline]
+    pub const fn is_poisoning(self) -> bool {
+        matches!(self, BlockFailureClass::ConsensusInvalid)
+    }
+
+    /// Returns `true` when the failure originates from local node state/I/O/configuration
+    /// rather than peer-supplied block data.
+    #[inline]
+    pub const fn is_local(self) -> bool {
+        matches!(self, BlockFailureClass::LocalError)
+    }
+}
+
 impl ChainStateError {
-    /// Returns true for block-rejection errors that are NOT committed to the block header hash
-    /// (PON/emergency signature failures per C++ commit 4e9368147, CVE-2012-2459 merkle/tx
-    /// malleability errors, size/count rejections reachable via malleable non-hash-committed
-    /// fields, and excluded FluxNode signatures). Callers must never permanently mark the block
-    /// hash as STATUS_FAILED.
-    pub fn is_non_poisoning_block_error(&self) -> bool {
+    /// Classifies this error into the explicit 3-way [`BlockFailureClass`]:
+    /// - [`BlockFailureClass::LocalError`]: local storage, flatfile, I/O, corrupt/missing index,
+    ///   missing/invalid local shielded parameters, or tip-context mismatch.
+    /// - [`BlockFailureClass::NonCommitted`]: non-hash-committed signature or malleability
+    ///   rejections (PoN/emergency signatures, excluded FluxNode tx signatures, merkle/duplicate
+    ///   tx malleability, and size/count rejections reachable via non-committed fields).
+    /// - [`BlockFailureClass::ConsensusInvalid`]: deterministic consensus violations committed to
+    ///   the block header hash.
+    pub fn failure_class(&self) -> BlockFailureClass {
         match self {
-            ChainStateError::Validation(ValidationError::Pon(err)) => err.is_signature_failure(),
+            ChainStateError::Store(_)
+            | ChainStateError::FlatFile(_)
+            | ChainStateError::CorruptIndex(_)
+            | ChainStateError::MissingHeader => BlockFailureClass::LocalError,
+            ChainStateError::Validation(ValidationError::Shielded(
+                fluxd_shielded::ShieldedError::Io(_)
+                | fluxd_shielded::ShieldedError::MissingParams(_)
+                | fluxd_shielded::ShieldedError::InvalidParams(_)
+                | fluxd_shielded::ShieldedError::Download(_),
+            )) => BlockFailureClass::LocalError,
+            ChainStateError::InvalidHeader(
+                "block does not extend best block tip"
+                | "block height does not match header index"
+                | "missing best block for non-genesis height"
+                | "missing best block for disconnect"
+                | "block does not match best block tip"
+                | "invalid block file location",
+            ) => BlockFailureClass::LocalError,
+            ChainStateError::Validation(ValidationError::Pon(err))
+                if err.is_signature_failure() =>
+            {
+                BlockFailureClass::NonCommitted
+            }
             ChainStateError::Validation(
                 ValidationError::MerkleMismatch | ValidationError::DuplicateTransaction,
-            ) => true,
+            ) => BlockFailureClass::NonCommitted,
             // Malleable non-hash-committed fields (PON block_sig, FluxNode tx signatures, or
             // tampered transaction lists checked before merkle verification) can trigger size/count
             // limits without altering the block header hash.
-            ChainStateError::Validation(ValidationError::InvalidBlock(msg)) => matches!(
-                *msg,
-                "block size too large" | "block transaction count too large"
-            ),
-            ChainStateError::Validation(ValidationError::InvalidTransaction(msg)) => {
-                *msg == "transaction too large"
-            }
+            ChainStateError::Validation(ValidationError::InvalidBlock(
+                "block size too large" | "block transaction count too large",
+            )) => BlockFailureClass::NonCommitted,
+            ChainStateError::Validation(ValidationError::InvalidTransaction(
+                "transaction too large",
+            )) => BlockFailureClass::NonCommitted,
             // FluxNode transaction signatures are excluded from txid (SER_GETHASH), matching
             // C++ `main.cpp:1792-1796` (`state.SetFluxnodeTxSignatureFailure()`), so a peer
             // sending a bad or stripped signature must not permanently blacklist the block hash.
-            ChainStateError::Validation(ValidationError::Fluxnode(msg)) => matches!(
-                *msg,
+            ChainStateError::Validation(ValidationError::Fluxnode(
                 "fluxnode start signature invalid"
-                    | "fluxnode confirm signature invalid"
-                    | "fluxnode benchmark signature invalid"
-                    | "fluxnode confirm missing signatures"
-            ),
-            _ => false,
+                | "fluxnode confirm signature invalid"
+                | "fluxnode benchmark signature invalid"
+                | "fluxnode confirm missing signatures",
+            )) => BlockFailureClass::NonCommitted,
+            ChainStateError::Validation(_)
+            | ChainStateError::MissingInput
+            | ChainStateError::ValueOutOfRange
+            | ChainStateError::InvalidHeader(_) => BlockFailureClass::ConsensusInvalid,
         }
+    }
+
+    /// Returns `true` ONLY when this error is [`BlockFailureClass::ConsensusInvalid`] and
+    /// permitted to permanently mark the block header hash as `STATUS_FAILED`.
+    #[inline]
+    pub fn is_poisoning_block_error(&self) -> bool {
+        self.failure_class().is_poisoning()
+    }
+
+    /// Returns `true` for any failure that must NOT permanently mark the block hash as
+    /// `STATUS_FAILED` (both [`BlockFailureClass::NonCommitted`] and
+    /// [`BlockFailureClass::LocalError`]). Always equal to `!self.is_poisoning_block_error()`.
+    #[inline]
+    pub fn is_non_poisoning_block_error(&self) -> bool {
+        !self.failure_class().is_poisoning()
     }
 }
 
@@ -352,7 +427,7 @@ fn invert_lowest_one(value: i32) -> i32 {
     value & value.saturating_sub(1)
 }
 
-fn get_skip_height(height: i32) -> i32 {
+pub(crate) fn get_skip_height(height: i32) -> i32 {
     if height < 2 {
         0
     } else if (height & 1) != 0 {
@@ -663,6 +738,10 @@ impl HeaderCache {
 
     fn insert(&mut self, hash: Hash256, entry: HeaderEntry) {
         self.inner.insert(hash, entry);
+    }
+
+    fn remove(&mut self, hash: &Hash256) {
+        self.inner.remove(hash);
     }
 
     fn trim_to(&mut self, max_entries: usize) -> usize {
@@ -1404,16 +1483,35 @@ impl<S: KeyValueStore> ChainState<S> {
 
         while current_height > target_height {
             let skip_height = get_skip_height(current_height);
-            let next_hash = if entry.skip_hash != [0u8; 32] && skip_height >= target_height {
-                entry.skip_hash
-            } else {
-                entry.prev_hash
+            let try_skip = entry.skip_hash != [0u8; 32]
+                && entry.skip_hash != current_hash
+                && skip_height >= target_height
+                && skip_height < current_height;
+            if try_skip {
+                if let Some(skip_entry) = self.header_entry(&entry.skip_hash)? {
+                    if skip_entry.height == skip_height && skip_entry.height < current_height {
+                        current_hash = entry.skip_hash;
+                        entry = skip_entry;
+                        current_height = entry.height;
+                        continue;
+                    }
+                }
+            }
+            if entry.prev_hash == [0u8; 32] || entry.prev_hash == current_hash {
+                return Err(ChainStateError::CorruptIndex(
+                    "malformed header ancestor pointer",
+                ));
+            }
+            let Some(prev_entry) = self.header_entry(&entry.prev_hash)? else {
+                return Ok(None);
             };
-            current_hash = next_hash;
-            entry = match self.header_entry(&current_hash)? {
-                Some(entry) => entry,
-                None => return Ok(None),
-            };
+            if prev_entry.height != current_height - 1 {
+                return Err(ChainStateError::CorruptIndex(
+                    "non-descending header ancestor height",
+                ));
+            }
+            current_hash = entry.prev_hash;
+            entry = prev_entry;
             current_height = entry.height;
         }
 
@@ -1505,20 +1603,39 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         let skip_height = get_skip_height(height);
         let mut cur_hash = prev_hash;
+        let mut cur_height = height;
         while let Some(map) = pending {
             let Some(ent) = map.get(&cur_hash) else {
                 break;
             };
+            if ent.height >= cur_height {
+                return Err(ChainStateError::CorruptIndex(
+                    "non-descending pending header skip pointer",
+                ));
+            }
+            cur_height = ent.height;
             if ent.height == skip_height {
                 return Ok(cur_hash);
             }
             if ent.height < skip_height {
                 break;
             }
-            if ent.skip_hash != [0u8; 32] && get_skip_height(ent.height) >= skip_height {
+            let next_skip_h = get_skip_height(ent.height);
+            if ent.skip_hash != [0u8; 32]
+                && ent.skip_hash != cur_hash
+                && next_skip_h >= skip_height
+                && next_skip_h < ent.height
+                && map
+                    .get(&ent.skip_hash)
+                    .is_none_or(|target| target.height == next_skip_h)
+            {
                 cur_hash = ent.skip_hash;
-            } else {
+            } else if ent.prev_hash != [0u8; 32] && ent.prev_hash != cur_hash {
                 cur_hash = ent.prev_hash;
+            } else {
+                return Err(ChainStateError::CorruptIndex(
+                    "malformed pending header skip pointer",
+                ));
             }
         }
         Ok(self
@@ -5059,6 +5176,8 @@ impl<S: KeyValueStore> ChainState<S> {
             self.anchors_sprout
                 .insert(&mut batch, &sprout_root, sprout_bytes.clone());
             batch.put(Column::Meta, SPROUT_TREE_KEY, sprout_bytes);
+        } else if height == 0 {
+            batch.put(Column::Meta, SPROUT_TREE_KEY, undo.prev_sprout_tree.clone());
         }
         if sapling_changed {
             let tree = sapling_tree
@@ -5069,6 +5188,12 @@ impl<S: KeyValueStore> ChainState<S> {
             self.anchors_sapling
                 .insert(&mut batch, &sapling_root, Vec::new());
             batch.put(Column::Meta, SAPLING_TREE_KEY, sapling_bytes);
+        } else if height == 0 {
+            batch.put(
+                Column::Meta,
+                SAPLING_TREE_KEY,
+                undo.prev_sapling_tree.clone(),
+            );
         }
         anchor_time += anchor_finalize_start.elapsed();
 
@@ -5112,9 +5237,9 @@ impl<S: KeyValueStore> ChainState<S> {
             .checked_add(sapling_pool_delta)
             .ok_or(ChainStateError::ValueOutOfRange)?;
         if value_pools.sprout < 0 || value_pools.sapling < 0 {
-            return Err(ChainStateError::CorruptIndex(
+            return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
                 "negative shielded value pool",
-            ));
+            )));
         }
         batch.put(Column::Meta, VALUE_POOLS_KEY, value_pools.encode());
 
@@ -5589,13 +5714,24 @@ impl<S: KeyValueStore> ChainState<S> {
             sapling_root_hash(&prev_sapling_tree)
         };
 
-        self.anchors_sprout.remove(&mut batch, &current_sprout_root);
-        self.anchors_sapling
-            .remove(&mut batch, &current_sapling_root);
-        self.anchors_sprout
-            .insert(&mut batch, &prev_sprout_root, undo.prev_sprout_tree.clone());
-        self.anchors_sapling
-            .insert(&mut batch, &prev_sapling_root, Vec::new());
+        if prev_sprout_root != current_sprout_root {
+            self.anchors_sprout.remove(&mut batch, &current_sprout_root);
+            if prev_sprout_root != sprout_empty_root_hash() {
+                self.anchors_sprout.insert(
+                    &mut batch,
+                    &prev_sprout_root,
+                    undo.prev_sprout_tree.clone(),
+                );
+            }
+        }
+        if prev_sapling_root != current_sapling_root {
+            self.anchors_sapling
+                .remove(&mut batch, &current_sapling_root);
+            if prev_sapling_root != sapling_empty_root_hash() {
+                self.anchors_sapling
+                    .insert(&mut batch, &prev_sapling_root, Vec::new());
+            }
+        }
         batch.put(Column::Meta, SPROUT_TREE_KEY, undo.prev_sprout_tree);
         batch.put(Column::Meta, SAPLING_TREE_KEY, undo.prev_sapling_tree);
 
@@ -5654,6 +5790,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut utxo_stats_update: Option<Option<UtxoStats>> = None;
         let mut value_pools_update: Option<Option<ValuePools>> = None;
         let mut header_cache_updates: Vec<(Hash256, HeaderEntry)> = Vec::new();
+        let mut header_cache_deletes: Vec<Hash256> = Vec::new();
         let mut saw_unconnected_put = false;
         let mut saw_unconnected_delete = false;
         for op in batch.iter() {
@@ -5698,6 +5835,13 @@ impl<S: KeyValueStore> ChainState<S> {
                             value_pools_update = Some(None);
                         }
                     }
+                    Column::HeaderIndex => {
+                        if key.as_slice().len() == 32 {
+                            let mut hash = [0u8; 32];
+                            hash.copy_from_slice(key.as_slice());
+                            header_cache_deletes.push(hash);
+                        }
+                    }
                     Column::UnconnectedBlock => {
                         saw_unconnected_delete = true;
                     }
@@ -5730,8 +5874,11 @@ impl<S: KeyValueStore> ChainState<S> {
         if sprout_bytes.is_some() || sapling_bytes.is_some() {
             self.update_shielded_cache(sprout_bytes, sapling_bytes)?;
         }
-        if !header_cache_updates.is_empty() {
+        if !header_cache_updates.is_empty() || !header_cache_deletes.is_empty() {
             if let Ok(mut cache) = self.header_cache.lock() {
+                for hash in header_cache_deletes {
+                    cache.remove(&hash);
+                }
                 for (hash, entry) in header_cache_updates {
                     cache.insert(hash, entry);
                 }
@@ -5909,10 +6056,16 @@ impl<S: KeyValueStore> ChainState<S> {
         }
     }
 
-    /// Persists active block and undo flatfiles and syncs the underlying KV store journal.
-    pub fn sync(&self) -> Result<(), ChainStateError> {
+    /// Flushes and fsyncs active block and undo flatfiles without syncing the KV store.
+    pub(crate) fn sync_flatfiles(&self) -> Result<(), ChainStateError> {
         self.blocks.sync()?;
         self.undo.sync()?;
+        Ok(())
+    }
+
+    /// Persists active block and undo flatfiles and syncs the underlying KV store journal.
+    pub fn sync(&self) -> Result<(), ChainStateError> {
+        self.sync_flatfiles()?;
         self.store.sync()?;
         Ok(())
     }
@@ -6109,13 +6262,15 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(());
         }
 
-        // Persist DB metadata and sync BEFORE unlinking any flatfile on disk so a mid-prune
-        // crash never leaves live DB pointers referencing deleted files.
+        // Flush and fsync active block/undo flatfiles BEFORE writing and syncing DB metadata so
+        // flushing an active IBD write-back overlay can never advance durable DB metadata ahead
+        // of on-disk flatfile bytes, and sync DB metadata BEFORE unlinking any pruned flatfiles.
         batch.put(
             Column::Meta,
             pruned_key,
             next_file_id.to_le_bytes().to_vec(),
         );
+        self.sync_flatfiles()?;
         self.store.write_batch(&batch)?;
         self.store.sync()?;
 
@@ -14338,5 +14493,805 @@ mod tests {
                 "rebuilt filter mismatch at height {height}"
             );
         }
+    }
+
+    #[test]
+    fn prune_flushes_flatfiles_before_overlay_db_sync() {
+        use fluxd_storage::overlay::WriteOverlayStore;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SyncOrderingStore {
+            inner: MemoryStore,
+            blocks_dir: std::path::PathBuf,
+            undo_dir: std::path::PathBuf,
+            sync_calls: AtomicUsize,
+        }
+
+        impl SyncOrderingStore {
+            fn meta_u32(&self, key: &[u8]) -> Option<u32> {
+                let bytes = self.inner.get(Column::Meta, key).ok().flatten()?;
+                Some(u32::from_le_bytes(bytes.try_into().ok()?))
+            }
+
+            fn meta_u64(&self, key: &[u8]) -> Option<u64> {
+                let bytes = self.inner.get(Column::Meta, key).ok().flatten()?;
+                Some(u64::from_le_bytes(bytes.try_into().ok()?))
+            }
+        }
+
+        impl KeyValueStore for SyncOrderingStore {
+            fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.get(column, key)
+            }
+
+            fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+                self.inner.put(column, key, value)
+            }
+
+            fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
+                self.inner.delete(column, key)
+            }
+
+            fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
+                self.inner.write_batch(batch)
+            }
+
+            fn scan_prefix(
+                &self,
+                column: Column,
+                prefix: &[u8],
+            ) -> Result<fluxd_storage::ScanResult, StoreError> {
+                self.inner.scan_prefix(column, prefix)
+            }
+
+            fn for_each_prefix<'a>(
+                &self,
+                column: Column,
+                prefix: &[u8],
+                visitor: &mut fluxd_storage::PrefixVisitor<'a>,
+            ) -> Result<(), StoreError> {
+                self.inner.for_each_prefix(column, prefix, visitor)
+            }
+
+            fn snapshot(&self) -> Box<dyn fluxd_storage::ReadSnapshot> {
+                self.inner.snapshot()
+            }
+
+            fn sync(&self) -> Result<(), StoreError> {
+                self.sync_calls.fetch_add(1, Ordering::SeqCst);
+                if let (Some(blk_file), Some(blk_len)) = (
+                    self.meta_u32(META_BLOCK_FILES_LAST_FILE_KEY),
+                    self.meta_u64(META_BLOCK_FILES_LAST_LEN_KEY),
+                ) {
+                    let path = self.blocks_dir.join(format!("data{blk_file:05}.dat"));
+                    let actual_len = std::fs::metadata(&path)
+                        .expect("block flatfile must exist before DB sync")
+                        .len();
+                    assert!(
+                        actual_len >= blk_len,
+                        "block flatfile {} shorter ({actual_len}) than committed DB metadata ({blk_len}) during store.sync()",
+                        path.display()
+                    );
+                }
+                if let (Some(undo_file), Some(undo_len)) = (
+                    self.meta_u32(META_UNDO_FILES_LAST_FILE_KEY),
+                    self.meta_u64(META_UNDO_FILES_LAST_LEN_KEY),
+                ) {
+                    let path = self.undo_dir.join(format!("undo{undo_file:05}.dat"));
+                    let actual_len = std::fs::metadata(&path)
+                        .expect("undo flatfile must exist before DB sync")
+                        .len();
+                    assert!(
+                        actual_len >= undo_len,
+                        "undo flatfile {} shorter ({actual_len}) than committed DB metadata ({undo_len}) during store.sync()",
+                        path.display()
+                    );
+                }
+                self.inner.sync()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = dir.path().join("blocks");
+        let undo_dir = dir.path().join("undo");
+
+        let tracking = Arc::new(SyncOrderingStore {
+            inner: MemoryStore::new(),
+            blocks_dir: blocks_dir.clone(),
+            undo_dir: undo_dir.clone(),
+            sync_calls: AtomicUsize::new(0),
+        });
+        let overlay = Arc::new(WriteOverlayStore::new(Arc::clone(&tracking)));
+        overlay.enable_buffering();
+
+        // Small max_file_size forces rotation to file 1 after 1-2 blocks while buffered writes
+        // remain unflushed in file 1's 256 KiB BufWriter (IBD mode: flatfile_sync_on_append=false).
+        let blocks = FlatFileStore::new(&blocks_dir, 450).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(&undo_dir, "undo", 1024 * 1024).expect("undo");
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&overlay),
+            blocks,
+            undo,
+            4096,
+            ChainStateOptions::standard(),
+        );
+        chainstate.set_flatfile_sync_on_append(false);
+
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_script: false,
+            check_shielded: false,
+            ..Default::default()
+        };
+
+        let mut prev_hash = [0u8; 32];
+        let mut prev_time = params.consensus.genesis_time;
+        for height in 0..=4 {
+            let cb = Transaction {
+                f_overwintered: false,
+                version: 1,
+                version_group_id: 0,
+                vin: vec![TxIn {
+                    prevout: OutPoint::null(),
+                    script_sig: vec![0x51 + height as u8, 0x00],
+                    sequence: u32::MAX,
+                }],
+                vout: vec![TxOut {
+                    value: block_subsidy(height, &params.consensus),
+                    script_pubkey: vec![0x51; 80],
+                }],
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: None,
+            };
+            let txid = cb.txid().expect("txid");
+            let time = if height == 0 {
+                prev_time
+            } else {
+                prev_time + 150
+            };
+            let bits = if height == 0 {
+                0x207f_ffff
+            } else {
+                chainstate
+                    .next_work_required_bits(&prev_hash, height, time as i64, &params.consensus)
+                    .expect("bits")
+            };
+            let header = BlockHeader {
+                version: 4,
+                prev_block: prev_hash,
+                merkle_root: txid,
+                final_sapling_root: [0u8; 32],
+                time,
+                bits,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            let block = Block {
+                header,
+                transactions: vec![cb],
+            };
+            let hash = block.header.hash();
+            if height == 0 {
+                params.consensus.hash_genesis_block = hash;
+            }
+            let raw = block.consensus_encode().expect("encode");
+            let mut hb = WriteBatch::new();
+            chainstate
+                .insert_headers_batch_with_pow(
+                    std::slice::from_ref(&block.header),
+                    &params.consensus,
+                    &mut hb,
+                    false,
+                )
+                .expect("insert header");
+            chainstate.commit_batch(hb).expect("commit header");
+            let batch = chainstate
+                .connect_block(
+                    &block,
+                    height,
+                    &params,
+                    &flags,
+                    false,
+                    None,
+                    None,
+                    Some(&raw),
+                    None,
+                )
+                .expect("connect block");
+            chainstate.commit_batch(batch).expect("commit block");
+            prev_hash = hash;
+            prev_time = time;
+        }
+
+        // Confirm that block flatfiles rotated past file 0 AND the active tail file currently has
+        // buffered bytes in BufWriter not yet flushed to disk (the exact crash window for M2).
+        let last_file = chainstate
+            .meta_u32_le(META_BLOCK_FILES_LAST_FILE_KEY)
+            .expect("last file")
+            .expect("last file present");
+        let last_len = chainstate
+            .meta_u64_le(META_BLOCK_FILES_LAST_LEN_KEY)
+            .expect("last len")
+            .expect("last len present");
+        assert!(last_file >= 1, "expected flatfile rotation past file 0");
+        let active_blk_path = blocks_dir.join(format!("data{last_file:05}.dat"));
+        let disk_len_before = std::fs::metadata(&active_blk_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            disk_len_before < last_len,
+            "expected buffered BufWriter bytes before pruning (disk={disk_len_before}, meta={last_len})"
+        );
+        assert!(overlay.has_dirty(), "expected dirty overlay before pruning");
+
+        // Trigger pruning; SyncOrderingStore::sync() asserts flatfiles are durable BEFORE DB sync.
+        chainstate
+            .prune_flatfiles_kind(FlatFileKind::Blocks, 3)
+            .expect("prune blocks");
+        assert!(
+            tracking.sync_calls.load(Ordering::SeqCst) >= 1,
+            "expected pruning to sync underlying store"
+        );
+        drop(chainstate);
+
+        // Simulate abrupt power loss right after pruning (without calling ChainState::sync() again)
+        // by reopening against the flushed underlying `tracking` store and running startup recovery.
+        let reopened = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&tracking),
+            FlatFileStore::new(&blocks_dir, 450).expect("reopen blocks"),
+            FlatFileStore::new_with_prefix(&undo_dir, "undo", 1024 * 1024).expect("reopen undo"),
+            4096,
+            ChainStateOptions::standard(),
+        );
+        reopened
+            .recover_flatfiles_on_startup()
+            .expect("startup recovery must succeed after crash immediately following prune");
+    }
+
+    #[test]
+    fn block_failure_class_covers_every_error_variant() {
+        use fluxd_pon::validation::PonError;
+        use fluxd_pow::validation::PowError;
+        use fluxd_primitives::transaction::TransactionEncodeError;
+        use fluxd_shielded::ShieldedError;
+
+        let local_cases: Vec<(&str, ChainStateError)> = vec![
+            (
+                "Store",
+                ChainStateError::Store(StoreError::Backend("disk full".to_string())),
+            ),
+            (
+                "FlatFile",
+                ChainStateError::FlatFile(FlatFileError::Io(std::io::Error::other("enospc"))),
+            ),
+            (
+                "CorruptIndex",
+                ChainStateError::CorruptIndex("corrupt index"),
+            ),
+            ("MissingHeader", ChainStateError::MissingHeader),
+            (
+                "Shielded::MissingParams",
+                ChainStateError::Validation(ValidationError::Shielded(
+                    ShieldedError::MissingParams("missing sapling".to_string()),
+                )),
+            ),
+            (
+                "Shielded::InvalidParams",
+                ChainStateError::Validation(ValidationError::Shielded(
+                    ShieldedError::InvalidParams("bad checksum".to_string()),
+                )),
+            ),
+            (
+                "Shielded::Io",
+                ChainStateError::Validation(ValidationError::Shielded(ShieldedError::Io(
+                    std::io::Error::other("read failed"),
+                ))),
+            ),
+            (
+                "Shielded::Download",
+                ChainStateError::Validation(ValidationError::Shielded(ShieldedError::Download(
+                    "timeout".to_string(),
+                ))),
+            ),
+            (
+                "InvalidHeader::tip_mismatch",
+                ChainStateError::InvalidHeader("block does not extend best block tip"),
+            ),
+            (
+                "InvalidHeader::height_mismatch",
+                ChainStateError::InvalidHeader("block height does not match header index"),
+            ),
+            (
+                "InvalidHeader::missing_best_block",
+                ChainStateError::InvalidHeader("missing best block for non-genesis height"),
+            ),
+            (
+                "InvalidHeader::missing_best_block_disconnect",
+                ChainStateError::InvalidHeader("missing best block for disconnect"),
+            ),
+            (
+                "InvalidHeader::does_not_match_tip",
+                ChainStateError::InvalidHeader("block does not match best block tip"),
+            ),
+            (
+                "InvalidHeader::invalid_block_file_location",
+                ChainStateError::InvalidHeader("invalid block file location"),
+            ),
+        ];
+
+        for (label, err) in local_cases {
+            assert_eq!(
+                err.failure_class(),
+                BlockFailureClass::LocalError,
+                "{label} must classify as LocalError"
+            );
+            assert!(
+                !err.is_poisoning_block_error(),
+                "{label} must NOT poison block hash"
+            );
+            assert!(
+                err.is_non_poisoning_block_error(),
+                "{label} must be non-poisoning"
+            );
+            assert!(err.failure_class().is_local());
+        }
+
+        let non_committed_cases: Vec<(&str, ChainStateError)> = vec![
+            (
+                "MerkleMismatch",
+                ChainStateError::Validation(ValidationError::MerkleMismatch),
+            ),
+            (
+                "DuplicateTransaction",
+                ChainStateError::Validation(ValidationError::DuplicateTransaction),
+            ),
+            (
+                "Pon::SignatureFailure",
+                ChainStateError::Validation(ValidationError::Pon(PonError::SignatureFailure(
+                    "bad block_sig",
+                ))),
+            ),
+            (
+                "InvalidBlock::size_too_large",
+                ChainStateError::Validation(ValidationError::InvalidBlock("block size too large")),
+            ),
+            (
+                "InvalidBlock::tx_count_too_large",
+                ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "block transaction count too large",
+                )),
+            ),
+            (
+                "InvalidTransaction::tx_too_large",
+                ChainStateError::Validation(ValidationError::InvalidTransaction(
+                    "transaction too large",
+                )),
+            ),
+            (
+                "Fluxnode::start_sig",
+                ChainStateError::Validation(ValidationError::Fluxnode(
+                    "fluxnode start signature invalid",
+                )),
+            ),
+            (
+                "Fluxnode::confirm_sig",
+                ChainStateError::Validation(ValidationError::Fluxnode(
+                    "fluxnode confirm signature invalid",
+                )),
+            ),
+            (
+                "Fluxnode::benchmark_sig",
+                ChainStateError::Validation(ValidationError::Fluxnode(
+                    "fluxnode benchmark signature invalid",
+                )),
+            ),
+            (
+                "Fluxnode::missing_sigs",
+                ChainStateError::Validation(ValidationError::Fluxnode(
+                    "fluxnode confirm missing signatures",
+                )),
+            ),
+        ];
+
+        for (label, err) in non_committed_cases {
+            assert_eq!(
+                err.failure_class(),
+                BlockFailureClass::NonCommitted,
+                "{label} must classify as NonCommitted"
+            );
+            assert!(
+                !err.is_poisoning_block_error(),
+                "{label} must NOT poison block hash"
+            );
+            assert!(
+                err.is_non_poisoning_block_error(),
+                "{label} must be non-poisoning"
+            );
+            assert!(!err.failure_class().is_local());
+        }
+
+        let consensus_cases: Vec<(&str, ChainStateError)> = vec![
+            (
+                "Validation::InvalidBlock",
+                ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "negative shielded value pool",
+                )),
+            ),
+            (
+                "Validation::InvalidTransaction",
+                ChainStateError::Validation(ValidationError::InvalidTransaction("bad coinbase")),
+            ),
+            (
+                "Validation::DuplicateInput",
+                ChainStateError::Validation(ValidationError::DuplicateInput),
+            ),
+            (
+                "Shielded::InvalidTransaction",
+                ChainStateError::Validation(ValidationError::Shielded(
+                    ShieldedError::InvalidTransaction("bad sapling proof"),
+                )),
+            ),
+            (
+                "Shielded::UnsupportedProof",
+                ChainStateError::Validation(ValidationError::Shielded(
+                    ShieldedError::UnsupportedProof("unsupported"),
+                )),
+            ),
+            (
+                "Shielded::Sighash",
+                ChainStateError::Validation(ValidationError::Shielded(ShieldedError::Sighash(
+                    "sighash error".to_string(),
+                ))),
+            ),
+            (
+                "Pon::InvalidHeader",
+                ChainStateError::Validation(ValidationError::Pon(PonError::InvalidHeader(
+                    "wrong slot",
+                ))),
+            ),
+            (
+                "Pow::HashMismatch",
+                ChainStateError::Validation(ValidationError::Pow(PowError::HashMismatch)),
+            ),
+            (
+                "Fluxnode::collateral",
+                ChainStateError::Validation(ValidationError::Fluxnode("invalid collateral value")),
+            ),
+            ("MissingInput", ChainStateError::MissingInput),
+            ("ValueOutOfRange", ChainStateError::ValueOutOfRange),
+            (
+                "Encoding",
+                ChainStateError::Validation(ValidationError::Encoding(
+                    TransactionEncodeError::InvalidTransactionFormat("bad tx"),
+                )),
+            ),
+            (
+                "InvalidHeader::consensus",
+                ChainStateError::InvalidHeader("block timestamp too far in the future"),
+            ),
+        ];
+
+        for (label, err) in consensus_cases {
+            assert_eq!(
+                err.failure_class(),
+                BlockFailureClass::ConsensusInvalid,
+                "{label} must classify as ConsensusInvalid"
+            );
+            assert!(
+                err.is_poisoning_block_error(),
+                "{label} must poison block hash"
+            );
+            assert!(
+                !err.is_non_poisoning_block_error(),
+                "{label} must NOT be non-poisoning"
+            );
+            assert!(!err.failure_class().is_local());
+        }
+    }
+
+    #[test]
+    fn header_ancestor_hash_guards_against_malformed_skip_and_prev_cycles() {
+        use crate::index::encode_header_entry;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let cs = ChainState::new(
+            Arc::clone(&store),
+            FlatFileStore::new(dir.path().join("blocks"), 1024 * 1024).expect("blocks"),
+            FlatFileStore::new(dir.path().join("undo"), 1024 * 1024).expect("undo"),
+        );
+
+        let hashes: Vec<Hash256> = (0u8..=4).map(|i| [i + 1; 32]).collect();
+        let make_entry = |h: i32, prev: Hash256, skip: Hash256| HeaderEntry {
+            prev_hash: prev,
+            skip_hash: skip,
+            height: h,
+            time: 1_700_000_000 + (h as u32) * 150,
+            bits: 0x207f_ffff,
+            chainwork: [0u8; 32],
+            status: status_with_header(0),
+        };
+
+        // 1. Malformed skip pointers (self-loop on h=4, ascending skip on h=3 -> h=4, wrong-height
+        //    skip on h=2 -> h=3) must cleanly fall back to prev_hash and return exact ancestors.
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Column::HeaderIndex,
+            hashes[0],
+            encode_header_entry(&make_entry(0, [0u8; 32], [0u8; 32])),
+        );
+        batch.put(
+            Column::HeaderIndex,
+            hashes[1],
+            encode_header_entry(&make_entry(1, hashes[0], hashes[0])),
+        );
+        batch.put(
+            Column::HeaderIndex,
+            hashes[2],
+            encode_header_entry(&make_entry(2, hashes[1], hashes[3])), // ascending skip!
+        );
+        batch.put(
+            Column::HeaderIndex,
+            hashes[3],
+            encode_header_entry(&make_entry(3, hashes[2], hashes[4])), // ascending skip!
+        );
+        batch.put(
+            Column::HeaderIndex,
+            hashes[4],
+            encode_header_entry(&make_entry(4, hashes[3], hashes[4])), // self-loop skip!
+        );
+        cs.commit_batch(batch).expect("commit malformed skips");
+
+        for target in 0..=4 {
+            assert_eq!(
+                cs.header_ancestor_hash(&hashes[4], target)
+                    .expect("ancestor walk must not loop"),
+                Some(hashes[target as usize]),
+                "failed to reach ancestor height {target} via prev_hash fallback"
+            );
+        }
+
+        // 2. Corrupt prev_hash cycle (h=2 -> h=2 self-loop) must return CorruptIndex instead of looping.
+        let mut bad_prev = WriteBatch::new();
+        bad_prev.put(
+            Column::HeaderIndex,
+            hashes[2],
+            encode_header_entry(&make_entry(2, hashes[2], hashes[2])),
+        );
+        cs.commit_batch(bad_prev).expect("commit corrupt prev_hash");
+        let err = cs
+            .header_ancestor_hash(&hashes[4], 0)
+            .expect_err("corrupt prev_hash cycle must return error");
+        assert!(
+            matches!(err, ChainStateError::CorruptIndex(_)),
+            "expected CorruptIndex on prev_hash cycle, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn connect_block_negative_shielded_value_pool_is_consensus_validation_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cs = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dir.path().join("blocks"), 1024 * 1024).expect("blocks"),
+            FlatFileStore::new(dir.path().join("undo"), 1024 * 1024).expect("undo"),
+        );
+
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        params.consensus.upgrades[UpgradeIndex::Acadia.as_usize()].activation_height = 1;
+        params.consensus.upgrades[UpgradeIndex::Kamiooka.as_usize()].activation_height = 1;
+
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_script: false,
+            check_shielded: false,
+            ..Default::default()
+        };
+
+        // Connect genesis (sapling value pool starts at 0).
+        let cb0 = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let txid0 = cb0.txid().expect("txid0");
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: txid0,
+                final_sapling_root: [0u8; 32],
+                time: params.consensus.genesis_time,
+                bits: 0x207f_ffff,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb0],
+        };
+        let hash0 = genesis.header.hash();
+        params.consensus.hash_genesis_block = hash0;
+        let raw0 = genesis.consensus_encode().expect("raw0");
+        let mut hb0 = WriteBatch::new();
+        cs.insert_headers_batch_with_pow(
+            std::slice::from_ref(&genesis.header),
+            &params.consensus,
+            &mut hb0,
+            false,
+        )
+        .expect("hdr0");
+        cs.commit_batch(hb0).expect("commit hdr0");
+        let b0 = cs
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&raw0),
+                None,
+            )
+            .expect("connect genesis");
+        cs.commit_batch(b0).expect("commit genesis");
+
+        // Seed Sapling anchor so the spend passes anchor lookup and hits the value-pool check.
+        let mut anchor_batch = WriteBatch::new();
+        anchor_batch.put(Column::AnchorSapling, [0u8; 32], []);
+        cs.commit_batch(anchor_batch).expect("seed sapling anchor");
+
+        // Block 1 contains a Sapling v4 tx with positive value_balance (unshielding 1_000 zat
+        // from an empty Sapling pool -> drives sapling pool to -1_000).
+        let cb1 = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: 0x892f_2085,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x51, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(1, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let spend_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: 0x892f_2085,
+            vin: Vec::new(),
+            vout: vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 1_000,
+            shielded_spends: vec![fluxd_primitives::transaction::SpendDescription {
+                cv: [0u8; 32],
+                anchor: [0u8; 32],
+                nullifier: [0x11; 32],
+                rk: [0u8; 32],
+                zkproof: [0u8; 192],
+                spend_auth_sig: [0u8; 64],
+            }],
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let txs = vec![cb1, spend_tx];
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&txs[0].txid().expect("txid0"));
+        combined[32..].copy_from_slice(&txs[1].txid().expect("txid1"));
+        let merkle = fluxd_primitives::hash::sha256d(&combined);
+        let time1 = genesis.header.time + 150;
+        let bits1 = cs
+            .next_work_required_bits(&hash0, 1, time1 as i64, &params.consensus)
+            .expect("bits1");
+        let block1 = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: hash0,
+                merkle_root: merkle,
+                final_sapling_root: crate::shielded::sapling_empty_root_hash(),
+                time: time1,
+                bits: bits1,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: txs,
+        };
+        let raw1 = block1.consensus_encode().expect("raw1");
+        let mut hb1 = WriteBatch::new();
+        cs.insert_headers_batch_with_pow(
+            std::slice::from_ref(&block1.header),
+            &params.consensus,
+            &mut hb1,
+            false,
+        )
+        .expect("hdr1");
+        cs.commit_batch(hb1).expect("commit hdr1");
+
+        let err = cs
+            .connect_block(
+                &block1,
+                1,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&raw1),
+                None,
+            )
+            .expect_err("negative shielded value pool must fail");
+        assert!(
+            matches!(
+                err,
+                ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "negative shielded value pool"
+                ))
+            ),
+            "expected Validation::InvalidBlock(\"negative shielded value pool\"), got {err:?}"
+        );
+        assert_eq!(err.failure_class(), BlockFailureClass::ConsensusInvalid);
     }
 }

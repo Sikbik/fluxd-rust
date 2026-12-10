@@ -60,15 +60,23 @@ fn canonical_cpubkey_bytes(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Decodes a C++ `CPubKey` field matching `CPubKey::Unserialize` (`src/pubkey.h:135-147`):
+/// Decodes a C++ `CPubKey` field matching `CPubKey::Unserialize` (`src/pubkey.h:135-147`) and
+/// `CheckFluxnodeTx` consensus validation without introducing C++'s uninitialized-memory or
+/// silent-truncation hazards:
 /// - `len == 0`: empty invalid pubkey (`Vec::new()`).
 /// - `len > 65`: skips `len` bytes without heap allocation and normalizes to `Vec::new()`
 ///   (matching `Invalidate()` -> `size() == 0` in C++ `UpdateHash()`).
 /// - `1 <= len <= 65` with header byte outside `{2, 3, 4, 6, 7}`: normalizes to `Vec::new()`
 ///   (matching `GetLen(vch[0]) == 0` -> `size() == 0` in C++ `UpdateHash()`).
 /// - `1 <= len <= 65` with header byte in `{2, 3, 4, 6, 7}` and `len != GetLen(header)`:
-///   rejected with `DecodeError::InvalidData` (in C++, `len < GetLen` hashes uninitialized
-///   memory and `len > GetLen` silently truncates).
+///   intentionally rejected with `DecodeError::InvalidData`. In C++, `CPubKey::Unserialize`
+///   copies `len` bytes into `vch[65]` and derives `size()` solely from `GetLen(vch[0])`, so
+///   `len < GetLen` hashes uninitialized stack/heap bytes in `vch[len..GetLen]` (preventing a
+///   deterministic cross-node txid and failing `IsFullyValid()` in `CheckFluxnodeTx`) while
+///   `len > GetLen` silently truncates `vch[GetLen..len]` and breaks wire-encoding roundtrip
+///   bijection. Rejecting mismatched lengths preserves exact mainnet parity for every valid
+///   compressed (`0x02`/`0x03`, 33 bytes), uncompressed/hybrid (`0x04`/`0x06`/`0x07`, 65 bytes),
+///   empty, oversized, and unknown-header pubkey while failing closed on malformed inputs.
 fn decode_cpubkey(decoder: &mut Decoder) -> Result<Vec<u8>, DecodeError> {
     let len = decoder.read_varint()?;
     let len = usize::try_from(len).map_err(|_| DecodeError::SizeTooLarge)?;
@@ -1342,6 +1350,110 @@ mod tests {
             start.pubkey = vec![0x04u8; 33];
         }
         assert_eq!(in_mem.txid().expect("in-mem normalized txid"), empty_txid);
+    }
+
+    #[test]
+    fn decode_cpubkey_all_prefixes_and_v6_delegates_match_cpp() {
+        // Every valid compressed (0x02/0x03, 33 bytes) and uncompressed/hybrid (0x04/0x06/0x07,
+        // 65 bytes) prefix roundtrips cleanly through decode_cpubkey.
+        for (prefix, len) in [
+            (0x02u8, 33usize),
+            (0x03, 33),
+            (0x04, 65),
+            (0x06, 65),
+            (0x07, 65),
+        ] {
+            let mut key = vec![0xab; len];
+            key[0] = prefix;
+            let mut enc = Encoder::new();
+            enc.write_var_bytes(&key);
+            let wire = enc.into_inner();
+            let mut dec = Decoder::new(&wire);
+            assert_eq!(decode_cpubkey(&mut dec).expect("valid cpubkey"), key);
+            assert!(dec.is_empty());
+        }
+
+        // Valid prefix with mismatched length (including 1-byte truncated, 32, 34, 64) fails.
+        for (prefix, bad_len) in [
+            (0x02u8, 1usize),
+            (0x02, 32),
+            (0x02, 34),
+            (0x03, 65),
+            (0x04, 1),
+            (0x04, 33),
+            (0x06, 64),
+            (0x07, 33),
+        ] {
+            let mut key = vec![0xcd; bad_len];
+            key[0] = prefix;
+            let mut enc = Encoder::new();
+            enc.write_var_bytes(&key);
+            let wire = enc.into_inner();
+            let mut dec = Decoder::new(&wire);
+            assert!(
+                matches!(
+                    decode_cpubkey(&mut dec),
+                    Err(DecodeError::InvalidData(
+                        "pubkey length does not match header byte"
+                    ))
+                ),
+                "prefix 0x{prefix:02x} len {bad_len} must fail header/length check"
+            );
+        }
+
+        // Invalid prefix or >65-byte slice normalizes to empty (matching C++ CPubKey::Unserialize
+        // + Invalidate()) and advances the decoder past all wire bytes without desyncing.
+        for raw in [
+            vec![0x00u8; 1],
+            vec![0x01u8; 33],
+            vec![0x05u8; 65],
+            vec![0x02u8; 66],
+            vec![0x04u8; 128],
+        ] {
+            let mut enc = Encoder::new();
+            enc.write_var_bytes(&raw);
+            enc.write_u32_le(0xdead_beef);
+            let wire = enc.into_inner();
+            let mut dec = Decoder::new(&wire);
+            assert!(decode_cpubkey(&mut dec)
+                .expect("normalized empty")
+                .is_empty());
+            assert_eq!(dec.read_u32_le().expect("trailing u32"), 0xdead_beef);
+        }
+
+        // V6 Start with delegates uses the same CPubKey decoding for delegate pubkeys.
+        let delegate_key = vec![0x03u8; 33];
+        let mut enc = Encoder::new();
+        enc.write_u32_le(FLUXNODE_TX_UPGRADEABLE_VERSION as u32);
+        enc.write_u8(FLUXNODE_START_TX_TYPE);
+        enc.write_i32_le(FLUXNODE_TX_TYPE_NORMAL_BIT | FLUXNODE_TX_FEATURE_DELEGATES_BIT);
+        OutPoint {
+            hash: [0x33; 32],
+            index: 0,
+        }
+        .consensus_encode(&mut enc);
+        enc.write_var_bytes(&[0x02u8; 33]);
+        enc.write_var_bytes(&[0x06u8; 65]);
+        enc.write_u32_le(1_700_000_200);
+        enc.write_var_bytes(&[0xbb; 65]);
+        enc.write_u8(1); // using_delegates = true
+        enc.write_u8(FluxnodeDelegates::INITIAL_VERSION);
+        enc.write_u8(FluxnodeDelegates::UPDATE);
+        enc.write_varint(2);
+        enc.write_var_bytes(&delegate_key);
+        enc.write_var_bytes(&[0x05u8; 33]); // invalid prefix normalizes to empty
+        let wire = enc.into_inner();
+
+        let tx = Transaction::consensus_decode(&wire).expect("decode v6 start with delegates");
+        match tx.fluxnode.as_ref().expect("fluxnode") {
+            FluxnodeTx::V6(FluxnodeTxV6::Start(start)) => {
+                let delegates = start.delegates.as_ref().expect("delegates");
+                assert_eq!(delegates.delegate_starting_keys.len(), 2);
+                assert_eq!(delegates.delegate_starting_keys[0], delegate_key);
+                assert!(delegates.delegate_starting_keys[1].is_empty());
+            }
+            other => panic!("expected v6 start, got {other:?}"),
+        }
     }
 
     #[test]
