@@ -12273,16 +12273,27 @@ fn rpc_ssppair(
 
     let mut requested_flux_one_tap = false;
     if first.eq_ignore_ascii_case("poll") {
-        let auto_req = vault.wk_identity_confirmed;
+        // Never fire `chainsyncrequest` from routine polls; one-tap requests are sent once on
+        // explicit fingerprint confirmation (`ssppair ["confirm", "<wkIdentity>"]`).
         let outcome =
-            crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, chain_params.network, auto_req)
+            crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, chain_params.network, false)
                 .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         synced_records = outcome.fetched_records;
         requested_flux_one_tap = outcome.requested_flux_one_tap;
     } else if first.eq_ignore_ascii_case("confirm") {
-        let expected_wk = params.get(1).and_then(|v| v.as_str()).map(str::trim);
+        let Some(expected_wk) = params
+            .get(1)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "ssppair confirm requires the verified wkIdentity string as parameter 1: ssppair [\"confirm\", \"<wkIdentity>\"]",
+            ));
+        };
         vault
-            .confirm_wk_identity(expected_wk)
+            .confirm_wk_identity(Some(expected_wk))
             .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
         if !vault.is_paired_flux() {
             let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
@@ -12293,6 +12304,10 @@ fn rpc_ssppair(
                 requested_flux_one_tap = true;
             }
         }
+    } else if first.eq_ignore_ascii_case("reject") {
+        vault
+            .reject_unconfirmed_tofu_pairing()
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
     } else {
         let cleaned_btc = first.strip_prefix("btc:").unwrap_or(first);
         vault
@@ -17798,7 +17813,8 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
         flags,
     ) {
         let reason = err.to_string();
-        if block_present {
+        let non_poisoning = ChainStateError::Validation(err).is_non_poisoning_block_error();
+        if block_present && !non_poisoning {
             mark_block_failed()?;
         }
         return Ok(map_result(Value::String(if reason.is_empty() {
@@ -36982,6 +36998,83 @@ mod hardening_tests {
                 .unwrap()
                 .is_failed(),
             "reconsiderblock must clear the validation-failed header flag"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn rpc_ssppair_confirm_requires_fingerprint_supports_reject_and_unlock_reseals_legacy_ssp() {
+        let (_chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+        let wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&data_dir, Network::Regtest).unwrap(),
+        ));
+
+        let mut vault = crate::ssp::SspVaultState::from_seed(&[0x31; 32], None).unwrap();
+        let phone = crate::ssp::SspVaultState::from_seed(&[0x32; 32], None).unwrap();
+        let wk = vault
+            .pair_btc_key_xpub_tofu(&phone.wallet_btc_xpub)
+            .unwrap();
+        // Attach a legacy plaintext PQ vault preimage on SSP to verify auto-reseal on unlock.
+        vault.pq_vaults.push(crate::ssp::PqVaultRecord {
+            kind: "pq_1of1".to_string(),
+            address: "t3LegacyTest".to_string(),
+            redeem_script_hex: "51".to_string(),
+            commits_hex: vec!["aa".repeat(32)],
+            pubkeys_hex: vec!["02".to_string() + &"11".repeat(32)],
+            preimages_hex: vec!["bb".repeat(32)],
+            created_at: 1,
+            archived: false,
+            spent_txid: None,
+            derivation_index: None,
+        });
+        vault.save(&data_dir).unwrap();
+
+        // 1. `ssppair ["confirm"]` without explicit wkIdentity (or non-string arg) must fail.
+        assert!(rpc_ssppair(&wallet, vec![json!("confirm")], &params).is_err());
+        assert!(rpc_ssppair(&wallet, vec![json!("confirm"), json!(123)], &params).is_err());
+        assert!(rpc_ssppair(&wallet, vec![json!("confirm"), json!("bc1qwrong")], &params).is_err());
+
+        // 2. `ssppair ["reject"]` cleanly resets an unconfirmed TOFU pairing.
+        let rejected = rpc_ssppair(&wallet, vec![json!("reject")], &params).expect("reject tofu");
+        assert_eq!(rejected["pairedIdentity"], json!(false));
+        assert_eq!(rejected["wkIdentity"], Value::Null);
+
+        // Re-pair TOFU and confirm with exact wkIdentity.
+        {
+            let mut v = crate::ssp::SspVaultState::load(&data_dir).unwrap().unwrap();
+            v.pair_btc_key_xpub_tofu(&phone.wallet_btc_xpub).unwrap();
+            v.save(&data_dir).unwrap();
+        }
+        let confirmed =
+            rpc_ssppair(&wallet, vec![json!("confirm"), json!(wk)], &params).expect("confirm");
+        assert_eq!(confirmed["wkIdentityConfirmed"], json!(true));
+        // Rejecting an already-confirmed pairing must fail.
+        assert!(rpc_ssppair(&wallet, vec![json!("reject")], &params).is_err());
+
+        // 3. Encrypt wallet, then simulate a legacy on-disk SSP file whose master_seed_hex is
+        //    sealed but whose legacy `pq_vaults[0].preimages_hex[0]` remained plaintext;
+        //    `rpc_walletpassphrase` must auto-reseal it on unlock.
+        wallet
+            .lock()
+            .unwrap()
+            .encryptwallet("test-reseal-pass")
+            .expect("encryptwallet");
+        {
+            let mut on_disk = crate::ssp::SspVaultState::load(&data_dir).unwrap().unwrap();
+            assert!(on_disk.master_seed_hex.starts_with("enc:v1:"));
+            on_disk.pq_vaults[0].preimages_hex[0] = "bb".repeat(32);
+            on_disk.save(&data_dir).unwrap();
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            rpc_walletpassphrase(&wallet, vec![json!("test-reseal-pass"), json!(60)])
+                .expect("unlock wallet");
+        });
+        let after_unlock = crate::ssp::SspVaultState::load(&data_dir).unwrap().unwrap();
+        assert!(
+            after_unlock.pq_vaults[0].preimages_hex[0].starts_with("enc:v1:"),
+            "walletpassphrase unlock must auto-reseal legacy plaintext SSP PQ preimages"
         );
 
         let _ = fs::remove_dir_all(&data_dir);

@@ -1133,6 +1133,27 @@ impl SspVaultState {
         Ok(actual)
     }
 
+    /// Rejects and clears an unconfirmed relay TOFU pairing so the operator can cleanly restart
+    /// pairing without deleting their vault or using raw RPC. Refuses to wipe an already-confirmed
+    /// pairing.
+    pub fn reject_unconfirmed_tofu_pairing(&mut self) -> Result<(), String> {
+        if !self.is_paired_identity() {
+            return Err("no pending SSP identity pairing to reject".to_string());
+        }
+        if self.wk_identity_confirmed {
+            return Err(
+                "SSP identity is already confirmed; refusing to clear confirmed pairing"
+                    .to_string(),
+            );
+        }
+        self.key_btc_xpub = None;
+        self.key_flux_xpub = None;
+        self.wk_identity = None;
+        self.wk_witness_script_hex = None;
+        self.wk_identity_confirmed = false;
+        Ok(())
+    }
+
     /// Records the mobile SSP Key's Flux `xpub` and returns address #0 (`t3...`).
     pub fn pair_flux_key_xpub(
         &mut self,

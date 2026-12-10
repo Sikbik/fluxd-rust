@@ -1652,6 +1652,11 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         }
 
         if fee < min_relay_fee {
+            // Peek the decayed free-relay budget BEFORE script/shielded verification so an
+            // exhausted budget rejects cheaply without unmetered verification, while deferring
+            // the actual charge until after verification succeeds so invalid zero-fee txs
+            // cannot drain the shared budget.
+            check_free_relay_rate_limit(policy.limit_free_relay_kb_per_minute)?;
             needs_free_relay_budget = true;
         }
     }
@@ -1730,7 +1735,7 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
     // Charge the shared free-relay rate limiter ONLY after script and shielded verification pass
     // so invalid zero-fee transactions cannot drain the budget for legitimate transactions.
     if needs_free_relay_budget {
-        apply_free_relay_rate_limit(policy.limit_free_relay_kb_per_minute, raw.len())?;
+        charge_free_relay_rate_limit(policy.limit_free_relay_kb_per_minute, raw.len())?;
     }
 
     let mut parents: Vec<Hash256> = parents.into_iter().collect();
@@ -2108,7 +2113,29 @@ fn free_relay_limiter() -> &'static Mutex<FreeRelayLimiter> {
     LIMITER.get_or_init(|| Mutex::new(FreeRelayLimiter::default()))
 }
 
-fn apply_free_relay_rate_limit(limit_kb_per_minute: u64, size: usize) -> Result<(), MempoolError> {
+fn check_free_relay_rate_limit(limit_kb_per_minute: u64) -> Result<(), MempoolError> {
+    let threshold = (limit_kb_per_minute as f64) * 10.0 * 1000.0;
+
+    let now = now_secs();
+    let mut limiter = free_relay_limiter()
+        .lock()
+        .map_err(|_| MempoolError::new(MempoolErrorKind::Internal, "free relay lock poisoned"))?;
+
+    let delta = now.saturating_sub(limiter.last_time);
+    limiter.count *= (1.0_f64 - 1.0_f64 / 600.0_f64).powf(delta as f64);
+    limiter.last_time = now;
+
+    if limiter.count >= threshold {
+        return Err(MempoolError::new(
+            MempoolErrorKind::InsufficientFee,
+            "rate limited free transaction",
+        ));
+    }
+
+    Ok(())
+}
+
+fn charge_free_relay_rate_limit(limit_kb_per_minute: u64, size: usize) -> Result<(), MempoolError> {
     let threshold = (limit_kb_per_minute as f64) * 10.0 * 1000.0;
 
     let now = now_secs();
@@ -3562,6 +3589,25 @@ mod security_tests {
                 "invalid script zero-fee tx must fail script verify without hitting free-relay rate limit"
             );
         }
+        // Conversely, when the budget IS exhausted (limit=0 KB/min), a zero-fee tx MUST be
+        // rejected cheaply as InsufficientFee BEFORE script verification runs.
+        let zero_budget_policy = MempoolPolicy {
+            limit_free_relay_kb_per_minute: 0,
+            ..MempoolPolicy::standard(1_000, false)
+        };
+        let err = build_mempool_entry(
+            &chainstate,
+            &HashMap::new(),
+            &params,
+            &flags,
+            &zero_budget_policy,
+            free_bad_tx,
+            free_bad_raw,
+            true,
+        )
+        .err()
+        .expect("exhausted free-relay budget must short-circuit before script verification");
+        assert_eq!(err.kind, MempoolErrorKind::InsufficientFee);
 
         // 6. L-6: Unconditional MAX_STANDARD_TX_SIGOPS (4,000) cap applies even when
         //    require_standard == false (matching C++ main.cpp:2256-2264).

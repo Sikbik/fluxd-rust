@@ -115,8 +115,13 @@ impl fmt::Display for SnapshotError {
                     "snapshot network mismatch: expected {expected:?}, found {found:?}"
                 )
             }
-            SnapshotError::ChecksumMismatch { .. } => {
-                write!(f, "snapshot checksum mismatch (corrupt or truncated file)")
+            SnapshotError::ChecksumMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "snapshot checksum mismatch: expected {}, actual {} (corrupt, truncated, or unverified file; if an import started, remove ONLY `db/` and `blocks/` before retrying)",
+                    format_sha256_hex(expected),
+                    format_sha256_hex(actual)
+                )
             }
             SnapshotError::CheckpointMismatch {
                 height,

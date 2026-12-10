@@ -41,6 +41,7 @@ const MAX_RELAY_SYNC_ENTRIES: usize = 1024;
 const MAX_RELAY_ACTION_ENTRIES: usize = 1024;
 const MAX_RELAY_SYNC_RECORDS_PER_WALLET: usize = 16;
 const MAX_RELAY_NONCES: usize = 8192;
+const LOOPBACK_RESERVED_NONCES: usize = 1024;
 const MAX_SYNC_ENTRIES_PER_IP: usize = 32;
 const MAX_ACTION_ENTRIES_PER_IP: usize = 32;
 // TUI polls every 2s across a 10-minute nonce retention window (~300 nonces + action polls),
@@ -876,9 +877,21 @@ pub fn poll_and_apply_ssp_sync(
                 );
                 continue;
             }
-            if rec.key_xpub.trim() == key_btc_str.trim() {
+            let Ok(k_btc) = ExtendedPubKey::from_base58(key_btc_str) else {
+                continue;
+            };
+            let Ok(rec_flux_xpub) = ExtendedPubKey::from_base58(&rec.key_xpub) else {
+                log_warn!("SSP relay Flux sync record rejected: invalid Flux keyXpub encoding");
+                continue;
+            };
+            // Compare decoded pubkey + chain code rather than raw Base58 strings so SLIP-132
+            // version-prefix re-encodings (e.g. Zpub/ypub/xpub) of the paired BTC identity key
+            // cannot bypass cross-chain separation. Note: SSP's upstream `keyXpubSignature` signs
+            // only the xpub string without a chain-name domain separator, which is protocol-inherent.
+            if rec_flux_xpub.pubkey == k_btc.pubkey && rec_flux_xpub.chain_code == k_btc.chain_code
+            {
                 log_warn!(
-                    "SSP relay Flux sync record rejected: Flux keyXpub must not match paired BTC identity xpub"
+                    "SSP relay Flux sync record rejected: Flux keyXpub matches paired BTC identity key material"
                 );
                 continue;
             }
@@ -916,9 +929,6 @@ pub fn poll_and_apply_ssp_sync(
                 log_warn!(
                     "SSP relay Flux sync record rejected: missing keyXpubSignature from paired BTC key identity"
                 );
-                continue;
-            };
-            let Ok(k_btc) = ExtendedPubKey::from_base58(key_btc_str) else {
                 continue;
             };
             let Ok(k_id_pub) = k_btc.derive_child(10).and_then(|c| c.derive_child(0)) else {
@@ -1108,7 +1118,14 @@ impl RelayStore {
         if ip_count >= nonce_cap_for_ip(peer_ip) {
             return Err(NonceError::PerIpLimit);
         }
-        if self.seen_nonces.len() >= MAX_RELAY_NONCES {
+        // Reserve dedicated nonce headroom for loopback so remote IPs filling their quotas
+        // cannot lock out local node/TUI requests on the built-in relay.
+        let global_cap = if peer_ip.is_loopback() {
+            MAX_RELAY_NONCES
+        } else {
+            MAX_RELAY_NONCES.saturating_sub(LOOPBACK_RESERVED_NONCES)
+        };
+        if self.seen_nonces.len() >= global_cap {
             return Err(NonceError::GlobalCapacity);
         }
         let max_expires_at_ms = now_ms.saturating_add(RELAY_TIMESTAMP_SKEW_MS);
@@ -2312,14 +2329,16 @@ mod tests {
             "victim nonce must never be evicted by per-IP flood"
         );
 
-        // 3. Global capacity: fill cache across distinct IPs to MAX_RELAY_NONCES (8192) with a live
-        // victim nonce stored first, then verify new nonces are REJECTED (no victim eviction!).
+        // 3. Global capacity: fill remote budget (MAX_RELAY_NONCES - LOOPBACK_RESERVED_NONCES)
+        // across distinct IPs with a live victim nonce stored first, then verify new remote nonces
+        // are REJECTED (no victim eviction!) while loopback still succeeds in its reserved headroom.
+        let remote_global_cap = MAX_RELAY_NONCES - LOOPBACK_RESERVED_NONCES;
         let mut load_store = RelayStore::default();
         let t0 = base_now_ms;
         load_store
             .record_nonce_at(victim_ip, "victim", "protected-nonce", t0, t0)
             .expect("record victim nonce");
-        for i in 1..MAX_RELAY_NONCES {
+        for i in 1..remote_global_cap {
             let ip = IpAddr::V4(Ipv4Addr::new(
                 10,
                 ((i / 65536) % 256) as u8,
@@ -2328,18 +2347,23 @@ mod tests {
             ));
             load_store
                 .record_nonce_at(ip, "user", &format!("n{i}"), t0 + 9 * 60 * 1000, t0)
-                .expect("fill global cache");
+                .expect("fill remote global cache");
         }
-        assert_eq!(load_store.seen_nonces.len(), MAX_RELAY_NONCES);
-        assert_eq!(load_store.seen_nonces_by_expiry.len(), MAX_RELAY_NONCES);
+        assert_eq!(load_store.seen_nonces.len(), remote_global_cap);
+        assert_eq!(load_store.seen_nonces_by_expiry.len(), remote_global_cap);
 
         let extra_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
         assert_eq!(
             load_store.record_nonce_at(extra_ip, "extra", "fresh-over-cap", t0, t0),
             Err(NonceError::GlobalCapacity),
-            "at global capacity, new nonces must be rejected rather than evicting live nonces"
+            "at remote global capacity, new remote nonces must be rejected rather than evicting live nonces"
         );
-        assert_eq!(load_store.seen_nonces.len(), MAX_RELAY_NONCES);
+        // Loopback retains reserved headroom even when remote capacity is saturated.
+        let loopback_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        load_store
+            .record_nonce_at(loopback_ip, "local", "reserved-slot", t0, t0)
+            .expect("loopback must succeed within reserved nonce headroom");
+        assert_eq!(load_store.seen_nonces.len(), remote_global_cap + 1);
         assert!(
             load_store
                 .seen_nonces
@@ -2525,23 +2549,30 @@ mod tests {
             .confirm_wk_identity(Some(&expected_wk))
             .expect("confirm wkIdentity");
 
-        // 5c. Pass 2 MUST reject cross-chain BTC xpub replay (Flux key_xpub == paired BTC xpub).
-        let replayed_btc_as_flux = SspSyncRecord {
-            chain: "flux".to_string(),
-            wallet_identity: wallet.wallet_identity.clone(),
-            key_xpub: phone.wallet_btc_xpub.clone(),
-            wk_identity: expected_wk.clone(),
-            generated_address: None,
-            wallet_xpub: None,
-            redeem_script: None,
-            witness_script: Some(expected_ws.clone()),
-            key_xpub_signature: Some(sign_btc_message(&phone.wallet_btc_xpub, &phone_sk)),
-        };
-        wallet.relay_url = serve_records_once(vec![replayed_btc_as_flux]);
-        let replayed = poll_and_apply_ssp_sync(&mut wallet, Network::Mainnet, false)
-            .expect("poll replayed btc xpub as flux");
-        assert!(!replayed.changed);
-        assert!(!wallet.is_paired_flux());
+        // 5c. Pass 2 MUST reject cross-chain BTC xpub replay — including SLIP-132 `Zpub`
+        //     version-prefix re-encodings of the paired BTC key material!
+        let mut raw_btc_xpub = crate::ssp::base58check_decode(&phone.wallet_btc_xpub).unwrap();
+        raw_btc_xpub[0..4].copy_from_slice(&[0x02, 0xaa, 0x7e, 0xd3]); // SLIP-132 Zpub
+        let zpub_btc = crate::ssp::base58check_encode(&raw_btc_xpub);
+        assert_ne!(zpub_btc, phone.wallet_btc_xpub);
+        for replayed_xpub in [phone.wallet_btc_xpub.clone(), zpub_btc] {
+            let replayed_btc_as_flux = SspSyncRecord {
+                chain: "flux".to_string(),
+                wallet_identity: wallet.wallet_identity.clone(),
+                key_xpub: replayed_xpub.clone(),
+                wk_identity: expected_wk.clone(),
+                generated_address: None,
+                wallet_xpub: None,
+                redeem_script: None,
+                witness_script: Some(expected_ws.clone()),
+                key_xpub_signature: Some(sign_btc_message(&replayed_xpub, &phone_sk)),
+            };
+            wallet.relay_url = serve_records_once(vec![replayed_btc_as_flux]);
+            let replayed = poll_and_apply_ssp_sync(&mut wallet, Network::Mainnet, false)
+                .expect("poll replayed btc xpub as flux");
+            assert!(!replayed.changed);
+            assert!(!wallet.is_paired_flux());
+        }
 
         // 6. Pass 2 Flux sync with mismatched walletIdentity MUST be rejected even with valid signature.
         let wrong_wallet_id_flux = SspSyncRecord {

@@ -285,9 +285,7 @@ impl ChainStateError {
             // limits without altering the block header hash.
             ChainStateError::Validation(ValidationError::InvalidBlock(msg)) => matches!(
                 *msg,
-                "block size too large"
-                    | "block transaction count too large"
-                    | "block must contain at least one transaction"
+                "block size too large" | "block transaction count too large"
             ),
             ChainStateError::Validation(ValidationError::InvalidTransaction(msg)) => {
                 *msg == "transaction too large"
@@ -1302,12 +1300,28 @@ impl<S: KeyValueStore> ChainState<S> {
             cursor_hash = next_prev;
         }
 
-        // Collect only failed headers strictly above `target_height` so memory stays O(failed)
-        // even on full mainnet header chains, then check ancestry via skip pointers.
+        // Collect failed headers strictly above `target_height` (to clear) AND only those
+        // unfailed headers above `target_height` whose chainwork strictly beats current `best`
+        // so memory stays bounded even on full 3.2M-header mainnet chains.
+        let mut best = self.index.best_header()?.map(|tip| {
+            (
+                tip.hash,
+                primitive_types::U256::from_big_endian(&tip.chainwork),
+            )
+        });
+        let initial_best_work = best.map(|(_, w)| w);
         let mut failed_above: Vec<(Hash256, HeaderEntry)> = Vec::new();
+        let mut unfailed_above: Vec<(Hash256, HeaderEntry)> = Vec::new();
         self.for_each_header(|cand_hash, cand_entry| {
-            if cand_entry.height > target_height && cand_entry.is_failed() {
-                failed_above.push((cand_hash, cand_entry));
+            if cand_entry.height > target_height {
+                if cand_entry.is_failed() {
+                    failed_above.push((cand_hash, cand_entry));
+                } else if initial_best_work
+                    .map(|w| cand_entry.chainwork_value() > w)
+                    .unwrap_or(true)
+                {
+                    unfailed_above.push((cand_hash, cand_entry));
+                }
             }
             Ok(())
         })?;
@@ -1323,13 +1337,6 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(false);
         }
 
-        let mut best = self.index.best_header()?.map(|tip| {
-            (
-                tip.hash,
-                primitive_types::U256::from_big_endian(&tip.chainwork),
-            )
-        });
-
         let mut batch = WriteBatch::new();
         for (entry_hash, entry) in &to_clear {
             self.index.put_header(&mut batch, entry_hash, entry);
@@ -1337,8 +1344,8 @@ impl<S: KeyValueStore> ChainState<S> {
         if chain_complete {
             // Every failed ancestor back to genesis and every failed descendant of `target`
             // has been cleared in this batch, so the reconsidered branch has no remaining
-            // failed ancestors. Promote `best_header` to the highest-work entry among `target`
-            // and `to_clear` (covering cleared descendants as well as `target` itself).
+            // failed ancestors. Promote `best_header` to the highest-work entry among `target`,
+            // `to_clear`, and any unfailed descendants of `target`.
             let mut promoted: Option<(Hash256, primitive_types::U256)> = None;
             for (entry_hash, entry) in
                 std::iter::once((hash, &target)).chain(to_clear.iter().map(|(h, e)| (h, e)))
@@ -1351,6 +1358,18 @@ impl<S: KeyValueStore> ChainState<S> {
                 if should_promote {
                     best = Some((*entry_hash, work));
                     promoted = Some((*entry_hash, work));
+                }
+            }
+            // Also check unfailed headers strictly above `target_height` that beat current `best`.
+            unfailed_above.sort_by_key(|a| std::cmp::Reverse(a.1.chainwork_value()));
+            for (cand_hash, cand_entry) in unfailed_above {
+                let work = cand_entry.chainwork_value();
+                if best.is_some_and(|(_, best_work)| work <= best_work) {
+                    break;
+                }
+                if self.header_ancestor_hash(&cand_hash, target_height)? == Some(*hash) {
+                    promoted = Some((cand_hash, work));
+                    break;
                 }
             }
             if let Some((best_hash, _)) = promoted {
@@ -10561,7 +10580,10 @@ mod tests {
         let block_empty_err = ChainStateError::from(ValidationError::InvalidBlock(
             "block must contain at least one transaction",
         ));
-        assert!(block_empty_err.is_non_poisoning_block_error());
+        assert!(
+            !block_empty_err.is_non_poisoning_block_error(),
+            "reachable only for hash-committed all-zero merkle root; stripped 0-tx blocks hit MerkleMismatch first"
+        );
 
         let tx_size_err =
             ChainStateError::from(ValidationError::InvalidTransaction("transaction too large"));
@@ -10993,7 +11015,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .is_failed());
-        assert_eq!(chainstate.best_header().unwrap().unwrap().hash, hash2);
+        assert_eq!(chainstate.best_header().unwrap().unwrap().hash, hash3);
     }
 
     #[test]
