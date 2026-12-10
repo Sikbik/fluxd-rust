@@ -47,10 +47,12 @@ pub enum Column {
     BlockUndo,
     Meta,
     UnconnectedBlock,
+    BlockFilter,
+    BlockFilterHeader,
 }
 
 impl Column {
-    pub const ALL: [Column; 21] = [
+    pub const ALL: [Column; 23] = [
         Column::BlockIndex,
         Column::HeaderIndex,
         Column::HeightIndex,
@@ -72,6 +74,8 @@ impl Column {
         Column::BlockUndo,
         Column::Meta,
         Column::UnconnectedBlock,
+        Column::BlockFilter,
+        Column::BlockFilterHeader,
     ];
 
     pub const fn bit(self) -> u32 {
@@ -97,6 +101,8 @@ impl Column {
             Column::BlockUndo => 1 << 18,
             Column::Meta => 1 << 19,
             Column::UnconnectedBlock => 1 << 20,
+            Column::BlockFilter => 1 << 21,
+            Column::BlockFilterHeader => 1 << 22,
         }
     }
 
@@ -127,6 +133,8 @@ impl Column {
             Column::BlockUndo => "block_undo",
             Column::Meta => "meta",
             Column::UnconnectedBlock => "unconnected_block",
+            Column::BlockFilter => "block_filter",
+            Column::BlockFilterHeader => "block_filter_header",
         }
     }
 }

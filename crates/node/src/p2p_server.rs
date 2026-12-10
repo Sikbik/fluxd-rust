@@ -18,11 +18,14 @@ use tokio::time::{timeout, Duration};
 
 use crate::mempool;
 use crate::p2p::{
-    build_addr_payload, build_addrv2_payload, build_blocktxn_payload, build_cmpctblock_payload,
+    build_addr_payload, build_addrv2_payload, build_blocktxn_payload, build_cfcheckpt_payload,
+    build_cfheaders_payload, build_cfilter_payload, build_cmpctblock_payload,
     build_cmpheaders_payload, build_headers_payload, build_inv_payload,
     build_tor_v3_addrv2_payload, parse_addr, parse_addrv2_full, parse_feefilter, parse_getblocktxn,
-    parse_getheaders, parse_inv, parse_reject, parse_sendcmpct, Peer, PeerKind,
-    MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
+    parse_getcfcheckpt, parse_getcfheaders, parse_getcfilters, parse_getheaders, parse_inv,
+    parse_reject, parse_sendcmpct, CFCheckpt, CFHeaders, CFilter, Peer, PeerKind,
+    BIP157_CFCHECKPT_INTERVAL, BIP157_FILTER_TYPE_BASIC, BIP157_MAX_CFHEADERS_RANGE,
+    BIP157_MAX_CFILTERS_RANGE, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
 };
 use crate::stats::MempoolMetrics;
 
@@ -768,6 +771,15 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
         "getblocktxn" => {
             handle_getblocktxn(peer, limiter, misbehavior, chainstate.as_ref(), payload).await?
         }
+        "getcfilters" => {
+            handle_getcfilters(peer, limiter, misbehavior, chainstate, payload).await?
+        }
+        "getcfheaders" => {
+            handle_getcfheaders(peer, limiter, misbehavior, chainstate, payload).await?
+        }
+        "getcfcheckpt" => {
+            handle_getcfcheckpt(peer, limiter, misbehavior, chainstate, payload).await?
+        }
         "inv" => {
             handle_inv(
                 peer,
@@ -1416,6 +1428,344 @@ async fn handle_getblocktxn<S: KeyValueStore>(
     send_message_limited(peer, limiter, "blocktxn", &payload).await
 }
 
+enum Bip157Lookup<T> {
+    Ready(T),
+    Ignore,
+    Misbehavior(u32, &'static str),
+}
+
+async fn handle_getcfilters<S: KeyValueStore + Send + Sync + 'static>(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
+    chainstate: &Arc<ChainState<S>>,
+    payload: &[u8],
+) -> Result<(), String> {
+    if !chainstate.options().block_filter_index {
+        return Ok(());
+    }
+    let req = match parse_getcfilters(payload) {
+        Ok(req) => req,
+        Err(_) => {
+            misbehavior.record(20, "malformed getcfilters payload")?;
+            return Ok(());
+        }
+    };
+    if req.filter_type != BIP157_FILTER_TYPE_BASIC {
+        return Ok(());
+    }
+    let cs = Arc::clone(chainstate);
+    let lookup =
+        tokio::task::spawn_blocking(move || -> Result<Bip157Lookup<Vec<CFilter>>, String> {
+            let Some(best_block) = cs.best_block().map_err(|err| err.to_string())? else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let Some(stop_entry) = cs
+                .header_entry(&req.stop_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            if stop_entry.height < 0 || stop_entry.height > best_block.height {
+                return Ok(Bip157Lookup::Ignore);
+            }
+            if cs
+                .height_hash(stop_entry.height)
+                .map_err(|err| err.to_string())?
+                != Some(req.stop_hash)
+            {
+                return Ok(Bip157Lookup::Ignore);
+            }
+            let stop_height = stop_entry.height as u32;
+            if req.start_height > stop_height {
+                return Ok(Bip157Lookup::Misbehavior(
+                    20,
+                    "getcfilters start_height exceeds stop_height",
+                ));
+            }
+            let count = (stop_height - req.start_height).saturating_add(1);
+            if count > BIP157_MAX_CFILTERS_RANGE {
+                return Ok(Bip157Lookup::Misbehavior(
+                    20,
+                    "getcfilters range exceeds BIP 157 limit",
+                ));
+            }
+
+            let mut filters = Vec::with_capacity(count as usize);
+            let mut total_bytes = 0usize;
+            for height in req.start_height..=stop_height {
+                let Some(block_hash) = cs
+                    .height_hash(height as i32)
+                    .map_err(|err| err.to_string())?
+                else {
+                    return Ok(Bip157Lookup::Ignore);
+                };
+                let Some((filter_bytes, _, _)) = cs
+                    .block_filter(&block_hash)
+                    .map_err(|err| err.to_string())?
+                else {
+                    return Ok(Bip157Lookup::Ignore);
+                };
+                total_bytes = total_bytes.saturating_add(filter_bytes.len().saturating_add(64));
+                if total_bytes > INBOUND_MAX_BYTES_SENT_PER_WINDOW {
+                    return Ok(Bip157Lookup::Ignore);
+                }
+                filters.push(CFilter {
+                    filter_type: BIP157_FILTER_TYPE_BASIC,
+                    block_hash,
+                    filter: filter_bytes,
+                });
+            }
+            if cs
+                .height_hash(stop_entry.height)
+                .map_err(|err| err.to_string())?
+                != Some(req.stop_hash)
+            {
+                return Ok(Bip157Lookup::Ignore);
+            }
+            Ok(Bip157Lookup::Ready(filters))
+        })
+        .await
+        .map_err(|err| format!("getcfilters task failed: {err}"))??;
+
+    match lookup {
+        Bip157Lookup::Ready(filters) => {
+            for filter in filters {
+                let encoded = build_cfilter_payload(&filter);
+                send_message_limited(peer, limiter, "cfilter", &encoded).await?;
+            }
+        }
+        Bip157Lookup::Ignore => {}
+        Bip157Lookup::Misbehavior(points, reason) => {
+            misbehavior.record(points, reason)?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_getcfheaders<S: KeyValueStore + Send + Sync + 'static>(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
+    chainstate: &Arc<ChainState<S>>,
+    payload: &[u8],
+) -> Result<(), String> {
+    if !chainstate.options().block_filter_index {
+        return Ok(());
+    }
+    let req = match parse_getcfheaders(payload) {
+        Ok(req) => req,
+        Err(_) => {
+            misbehavior.record(20, "malformed getcfheaders payload")?;
+            return Ok(());
+        }
+    };
+    if req.filter_type != BIP157_FILTER_TYPE_BASIC {
+        return Ok(());
+    }
+    let cs = Arc::clone(chainstate);
+    let lookup = tokio::task::spawn_blocking(move || -> Result<Bip157Lookup<CFHeaders>, String> {
+        let Some(best_block) = cs.best_block().map_err(|err| err.to_string())? else {
+            return Ok(Bip157Lookup::Ignore);
+        };
+        let Some(stop_entry) = cs
+            .header_entry(&req.stop_hash)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(Bip157Lookup::Ignore);
+        };
+        if stop_entry.height < 0 || stop_entry.height > best_block.height {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        if cs
+            .height_hash(stop_entry.height)
+            .map_err(|err| err.to_string())?
+            != Some(req.stop_hash)
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        let stop_height = stop_entry.height as u32;
+        if req.start_height > stop_height {
+            return Ok(Bip157Lookup::Misbehavior(
+                20,
+                "getcfheaders start_height exceeds stop_height",
+            ));
+        }
+        let count = (stop_height - req.start_height).saturating_add(1);
+        if count > BIP157_MAX_CFHEADERS_RANGE {
+            return Ok(Bip157Lookup::Misbehavior(
+                20,
+                "getcfheaders range exceeds BIP 157 limit",
+            ));
+        }
+
+        let prev_filter_header = if req.start_height == 0 {
+            [0u8; 32]
+        } else {
+            let Some(prev_hash) = cs
+                .height_hash((req.start_height - 1) as i32)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let Some((_, prev_header)) = cs
+                .block_filter_header(&prev_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            prev_header
+        };
+
+        let mut filter_hashes = Vec::with_capacity(count as usize);
+        let mut running_header = prev_filter_header;
+        for height in req.start_height..=stop_height {
+            let Some(block_hash) = cs
+                .height_hash(height as i32)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let Some((filter_hash, stored_header)) = cs
+                .block_filter_header(&block_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let expected =
+                fluxd_chainstate::gcs_filter::compute_filter_header(&filter_hash, &running_header);
+            if expected != stored_header {
+                return Ok(Bip157Lookup::Ignore);
+            }
+            running_header = stored_header;
+            filter_hashes.push(filter_hash);
+        }
+        if cs
+            .height_hash(stop_entry.height)
+            .map_err(|err| err.to_string())?
+            != Some(req.stop_hash)
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        Ok(Bip157Lookup::Ready(CFHeaders {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: req.stop_hash,
+            prev_filter_header,
+            filter_hashes,
+        }))
+    })
+    .await
+    .map_err(|err| format!("getcfheaders task failed: {err}"))??;
+
+    match lookup {
+        Bip157Lookup::Ready(resp) => {
+            let encoded = build_cfheaders_payload(&resp);
+            send_message_limited(peer, limiter, "cfheaders", &encoded).await?;
+        }
+        Bip157Lookup::Ignore => {}
+        Bip157Lookup::Misbehavior(points, reason) => {
+            misbehavior.record(points, reason)?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_getcfcheckpt<S: KeyValueStore + Send + Sync + 'static>(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
+    chainstate: &Arc<ChainState<S>>,
+    payload: &[u8],
+) -> Result<(), String> {
+    if !chainstate.options().block_filter_index {
+        return Ok(());
+    }
+    let req = match parse_getcfcheckpt(payload) {
+        Ok(req) => req,
+        Err(_) => {
+            misbehavior.record(20, "malformed getcfcheckpt payload")?;
+            return Ok(());
+        }
+    };
+    if req.filter_type != BIP157_FILTER_TYPE_BASIC {
+        return Ok(());
+    }
+    let cs = Arc::clone(chainstate);
+    let lookup = tokio::task::spawn_blocking(move || -> Result<Bip157Lookup<CFCheckpt>, String> {
+        let Some(best_block) = cs.best_block().map_err(|err| err.to_string())? else {
+            return Ok(Bip157Lookup::Ignore);
+        };
+        let Some(stop_entry) = cs
+            .header_entry(&req.stop_hash)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(Bip157Lookup::Ignore);
+        };
+        if stop_entry.height < 0 || stop_entry.height > best_block.height {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        if cs
+            .height_hash(stop_entry.height)
+            .map_err(|err| err.to_string())?
+            != Some(req.stop_hash)
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        if cs
+            .block_filter_header(&req.stop_hash)
+            .map_err(|err| err.to_string())?
+            .is_none()
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        let stop_height = stop_entry.height as u32;
+        let num_checkpts = (stop_height / BIP157_CFCHECKPT_INTERVAL) as usize;
+        let mut filter_headers = Vec::with_capacity(num_checkpts);
+        for idx in 1..=num_checkpts {
+            let height = (idx as u32).saturating_mul(BIP157_CFCHECKPT_INTERVAL);
+            let Some(block_hash) = cs
+                .height_hash(height as i32)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let Some((_, header)) = cs
+                .block_filter_header(&block_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            filter_headers.push(header);
+        }
+        if cs
+            .height_hash(stop_entry.height)
+            .map_err(|err| err.to_string())?
+            != Some(req.stop_hash)
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        Ok(Bip157Lookup::Ready(CFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: req.stop_hash,
+            filter_headers,
+        }))
+    })
+    .await
+    .map_err(|err| format!("getcfcheckpt task failed: {err}"))??;
+
+    match lookup {
+        Bip157Lookup::Ready(resp) => {
+            let encoded = build_cfcheckpt_payload(&resp);
+            send_message_limited(peer, limiter, "cfcheckpt", &encoded).await?;
+        }
+        Bip157Lookup::Ignore => {}
+        Bip157Lookup::Misbehavior(points, reason) => {
+            misbehavior.record(points, reason)?;
+        }
+    }
+    Ok(())
+}
+
 async fn request_txids(peer: &mut Peer, txids: &[Hash256]) -> Result<(), String> {
     for chunk in txids.chunks(TX_GETDATA_BATCH) {
         peer.send_getdata_txs(chunk).await?;
@@ -1740,5 +2090,341 @@ mod tests {
         drop(client);
         server_task.await.expect("server join").expect("server ok");
         let _ = std::fs::remove_dir_all(&tmp_path);
+    }
+
+    #[tokio::test]
+    async fn bip157_handlers_serve_cfilters_cfheaders_cfcheckpt_and_penalize_bad_ranges() {
+        use crate::p2p::{
+            build_getcfcheckpt_payload, build_getcfheaders_payload, build_getcfilters_payload,
+            parse_cfcheckpt, parse_cfheaders, parse_cfilter, GetCFCheckpt, GetCFHeaders,
+            GetCFilters, NetTotals, PeerRegistry,
+        };
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::gcs_filter::{
+            compute_filter_header, encode_filter_header_record, BasicBlockFilter,
+        };
+        use fluxd_chainstate::index::{
+            status_with_block, status_with_header, ChainIndex, HeaderEntry,
+        };
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::{Column, WriteBatch};
+
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-bip157-p2p-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&dir, 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(&dir, "undo", 10_000_000).expect("undo");
+        let opts = ChainStateOptions {
+            block_filter_index: true,
+            ..ChainStateOptions::standard()
+        };
+        let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            1024,
+            opts,
+        ));
+        let index = ChainIndex::new(Arc::clone(&store));
+
+        // Seed a synthetic 2,005-block active chain of headers + compact filters + filter headers
+        // directly in the store so we exercise checkpoints at heights 1000 and 2000 as well as
+        // oversized range caps (> 1000 for getcfilters, > 2000 for getcfheaders).
+        let tip_height: i32 = 2_004;
+        let mut hashes = Vec::with_capacity((tip_height + 1) as usize);
+        let mut expected_filters = Vec::with_capacity((tip_height + 1) as usize);
+        let mut expected_filter_hashes = Vec::with_capacity((tip_height + 1) as usize);
+        let mut expected_filter_headers = Vec::with_capacity((tip_height + 1) as usize);
+
+        let mut prev_block_hash = [0u8; 32];
+        let mut prev_filter_header = [0u8; 32];
+        let mut batch = WriteBatch::new();
+        for h in 0..=tip_height {
+            let mut hash = [0u8; 32];
+            hash[0..4].copy_from_slice(&(h as u32).to_le_bytes());
+            hash[31] = 0xa5;
+            let script = format!("script-{h}");
+            let filter = BasicBlockFilter::build(&hash, &[script.as_bytes()]);
+            let fh = filter.filter_hash();
+            let fhdr = compute_filter_header(&fh, &prev_filter_header);
+
+            let entry = HeaderEntry {
+                prev_hash: prev_block_hash,
+                skip_hash: prev_block_hash,
+                height: h,
+                time: 1_700_000_000 + (h as u32) * 120,
+                bits: 0x200f_0f0f,
+                chainwork: [0u8; 32],
+                status: status_with_block(status_with_header(0)),
+            };
+            index.put_header(&mut batch, &hash, &entry);
+            index.set_height_hash(&mut batch, h, &hash);
+            batch.put(Column::BlockFilter, hash, filter.content.clone());
+            batch.put(
+                Column::BlockFilterHeader,
+                hash,
+                encode_filter_header_record(&fh, &fhdr),
+            );
+
+            hashes.push(hash);
+            expected_filters.push(filter.content);
+            expected_filter_hashes.push(fh);
+            expected_filter_headers.push(fhdr);
+            prev_block_hash = hash;
+            prev_filter_header = fhdr;
+        }
+        index.set_best_block(&mut batch, &prev_block_hash);
+        index.set_best_header(&mut batch, &prev_block_hash);
+        chainstate.commit_batch(batch).expect("seed chain");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let reg = Arc::new(PeerRegistry::default());
+        let totals = Arc::new(NetTotals::default());
+        let (client_res, accept_res) = tokio::join!(
+            Peer::connect(
+                addr,
+                magic,
+                PeerKind::Relay,
+                Arc::clone(&reg),
+                Arc::clone(&totals)
+            ),
+            listener.accept()
+        );
+        let mut client = client_res.expect("client connect");
+        let (server_stream, remote_addr) = accept_res.expect("accept");
+        let mut server_peer = Peer::from_inbound(
+            server_stream,
+            remote_addr,
+            magic,
+            PeerKind::Relay,
+            reg,
+            totals,
+        );
+        let mut limiter = InboundRateLimiter::new();
+        let book = Arc::new(crate::peer_book::HeaderPeerBook::default());
+        let mut misbehavior = InboundMisbehavior::new("198.51.100.9".parse().unwrap(), book);
+
+        // 1. getcfilters for heights 1..=3 sent over wire via Peer::send_getcfilters returns
+        //    3 exact `cfilter` messages.
+        let req = GetCFilters {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 1,
+            stop_hash: hashes[3],
+        };
+        client
+            .send_getcfilters(&req)
+            .await
+            .expect("send getcfilters");
+        let (in_cmd, in_payload) = server_peer.read_message().await.expect("server read");
+        assert_eq!(in_cmd, "getcfilters");
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &in_payload,
+        )
+        .await
+        .expect("handle getcfilters");
+        for h in 1..=3usize {
+            let (cmd, payload) = client.read_message().await.expect("read cfilter");
+            assert_eq!(cmd, "cfilter");
+            let parsed = parse_cfilter(&payload).expect("parse cfilter");
+            assert_eq!(parsed.filter_type, BIP157_FILTER_TYPE_BASIC);
+            assert_eq!(parsed.block_hash, hashes[h]);
+            assert_eq!(parsed.filter, expected_filters[h]);
+        }
+
+        // 2. getcfheaders for heights 5..=10 returns prev_filter_header[4] and hashes 5..=10.
+        let req = GetCFHeaders {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 5,
+            stop_hash: hashes[10],
+        };
+        client
+            .send_getcfheaders(&req)
+            .await
+            .expect("send getcfheaders");
+        let (in_cmd, in_payload) = server_peer.read_message().await.expect("server read");
+        assert_eq!(in_cmd, "getcfheaders");
+        handle_getcfheaders(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &in_payload,
+        )
+        .await
+        .expect("handle getcfheaders");
+        let (cmd, payload) = client.read_message().await.expect("read cfheaders");
+        assert_eq!(cmd, "cfheaders");
+        let parsed = parse_cfheaders(&payload).expect("parse cfheaders");
+        assert_eq!(parsed.stop_hash, hashes[10]);
+        assert_eq!(parsed.prev_filter_header, expected_filter_headers[4]);
+        assert_eq!(parsed.filter_hashes, expected_filter_hashes[5..=10]);
+
+        // 3. getcfcheckpt at height 2004 returns exact checkpoints at heights 1000 and 2000.
+        let req = GetCFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: hashes[2_004],
+        };
+        client
+            .send_getcfcheckpt(&req)
+            .await
+            .expect("send getcfcheckpt");
+        let (in_cmd, in_payload) = server_peer.read_message().await.expect("server read");
+        assert_eq!(in_cmd, "getcfcheckpt");
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &in_payload,
+        )
+        .await
+        .expect("handle getcfcheckpt");
+        let (cmd, payload) = client.read_message().await.expect("read cfcheckpt");
+        assert_eq!(cmd, "cfcheckpt");
+        let parsed = parse_cfcheckpt(&payload).expect("parse cfcheckpt");
+        assert_eq!(parsed.stop_hash, hashes[2_004]);
+        assert_eq!(
+            parsed.filter_headers,
+            vec![
+                expected_filter_headers[1_000],
+                expected_filter_headers[2_000]
+            ]
+        );
+
+        // 4. Oversized range (> 1000 filters) and inverted range must penalize without sending.
+        assert_eq!(misbehavior.score, 0);
+        let oversized_filters = GetCFilters {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 0,
+            stop_hash: hashes[1_000], // 1001 filters > 1000
+        };
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &build_getcfilters_payload(&oversized_filters),
+        )
+        .await
+        .expect("oversized getcfilters");
+        assert_eq!(misbehavior.score, 20);
+
+        let oversized_headers = GetCFHeaders {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 0,
+            stop_hash: hashes[2_000], // 2001 headers > 2000
+        };
+        handle_getcfheaders(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &build_getcfheaders_payload(&oversized_headers),
+        )
+        .await
+        .expect("oversized getcfheaders");
+        assert_eq!(misbehavior.score, 40);
+
+        let inverted = GetCFilters {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 10,
+            stop_hash: hashes[5],
+        };
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &build_getcfilters_payload(&inverted),
+        )
+        .await
+        .expect("inverted getcfilters");
+        assert_eq!(misbehavior.score, 60);
+
+        // 5. Unsupported filter type is safely ignored with no score bump and no reply.
+        let unsupported = GetCFilters {
+            filter_type: 99,
+            start_height: 0,
+            stop_hash: hashes[1],
+        };
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &build_getcfilters_payload(&unsupported),
+        )
+        .await
+        .expect("unsupported filter type");
+        assert_eq!(misbehavior.score, 60);
+
+        // 6. When block_filter_index is disabled, all 3 BIP 157 requests are ignored cleanly.
+        let disabled_cs = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            FlatFileStore::new(&dir, 10_000_000).expect("blocks"),
+            FlatFileStore::new_with_prefix(&dir, "undo", 10_000_000).expect("undo"),
+            1024,
+            ChainStateOptions::standard(),
+        ));
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &disabled_cs,
+            &build_getcfilters_payload(&GetCFilters {
+                filter_type: BIP157_FILTER_TYPE_BASIC,
+                start_height: 0,
+                stop_hash: hashes[1],
+            }),
+        )
+        .await
+        .expect("disabled getcfilters");
+        handle_getcfheaders(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &disabled_cs,
+            &build_getcfheaders_payload(&GetCFHeaders {
+                filter_type: BIP157_FILTER_TYPE_BASIC,
+                start_height: 0,
+                stop_hash: hashes[1],
+            }),
+        )
+        .await
+        .expect("disabled getcfheaders");
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &disabled_cs,
+            &build_getcfcheckpt_payload(&GetCFCheckpt {
+                filter_type: BIP157_FILTER_TYPE_BASIC,
+                stop_hash: hashes[1],
+            }),
+        )
+        .await
+        .expect("disabled getcfcheckpt");
+        assert_eq!(misbehavior.score, 60);
+
+        // Verify nothing was sent by those invalid/ignored requests.
+        assert!(
+            timeout(Duration::from_millis(50), client.read_message())
+                .await
+                .is_err(),
+            "invalid/ignored BIP 157 requests must not emit any response frames"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

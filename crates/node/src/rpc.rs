@@ -1367,7 +1367,9 @@ fn is_read_only_daemon_get_method(method: &str) -> bool {
             | "getbestblockhash"
             | "getblockhash"
             | "getblock"
+            | "getblockfilter"
             | "getblockheader"
+            | "getindexinfo"
             | "getblocktemplate"
             | "getrawtransaction"
             | "gettxout"
@@ -6172,29 +6174,52 @@ fn rpc_getindexinfo<S: fluxd_storage::KeyValueStore>(
             })?),
         };
 
-    let best_height = best_block_height(chainstate)?.max(0);
+    let best_block = chainstate.best_block().map_err(map_internal)?;
+    let best_height = best_block
+        .as_ref()
+        .map(|tip| tip.height)
+        .unwrap_or(0)
+        .max(0);
     let opts = chainstate.options();
+    let block_filter_synced = if opts.block_filter_index {
+        match best_block.as_ref() {
+            Some(tip) => chainstate
+                .block_filter_header(&tip.hash)
+                .map_err(map_internal)?
+                .is_some(),
+            None => true,
+        }
+    } else {
+        false
+    };
     let mut map = serde_json::Map::new();
     let entries = [
-        ("txindex", opts.index_tx),
-        ("addressindex", opts.index_address),
-        ("spentindex", opts.index_spent),
-        ("timestampindex", opts.index_timestamp),
+        ("txindex", opts.index_tx, true, best_height),
+        ("addressindex", opts.index_address, true, best_height),
+        ("spentindex", opts.index_spent, true, best_height),
+        ("timestampindex", opts.index_timestamp, true, best_height),
+        (
+            "blockfilterindex",
+            opts.block_filter_index,
+            block_filter_synced,
+            if block_filter_synced { best_height } else { 0 },
+        ),
     ];
-    for (name, enabled) in entries {
+    for (name, enabled, synced, indexed_height) in entries {
         if !enabled {
             continue;
         }
         if let Some(want) = filter {
-            if want != name {
+            let matches_alias = name == "blockfilterindex" && want == "basic block filter index";
+            if want != name && !matches_alias {
                 continue;
             }
         }
         map.insert(
             name.to_string(),
             json!({
-                "synced": true,
-                "best_block_height": best_height,
+                "synced": synced,
+                "best_block_height": indexed_height,
             }),
         );
     }
@@ -6603,71 +6628,39 @@ fn rpc_getblockfilter<S: fluxd_storage::KeyValueStore>(
             "getblockfilter expects 1 or 2 parameters: blockhash [filtertype]",
         ));
     }
-    let filter_type = params.get(1).and_then(|v| v.as_str()).unwrap_or("basic");
+    let filter_type = match params.get(1) {
+        None | Some(Value::Null) => "basic",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "filtertype must be a string"))?,
+    };
     if !filter_type.eq_ignore_ascii_case("basic") {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "unsupported filtertype (only \"basic\" BIP 158 filter is supported)",
+            format!("unknown filtertype '{filter_type}' (only \"basic\" is supported)"),
+        ));
+    }
+    if !chainstate.options().block_filter_index {
+        return Err(RpcError::new(
+            RPC_MISC_ERROR,
+            "Index is not enabled for filtertype basic (start with --blockfilterindex)",
         ));
     }
 
-    let (hash, entry) = resolve_block_hash(chainstate, &params[0])?;
-    let location = chainstate
-        .block_location(&hash)
+    let (hash, _entry) = resolve_block_hash(chainstate, &params[0])?;
+    let (filter_bytes, _filter_hash, filter_header) = chainstate
+        .block_filter(&hash)
         .map_err(map_internal)?
-        .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "block not found"))?;
-    let bytes = chainstate
-        .read_block(location)
-        .map_err(map_read_block_error)?;
-    let block = fluxd_primitives::block::Block::consensus_decode(&bytes).map_err(map_internal)?;
-
-    let mut spent_scripts: Vec<Vec<u8>> = Vec::new();
-    if let Ok(Some(undo)) = chainstate.read_block_undo(&hash, &block.header.prev_block) {
-        spent_scripts.reserve(undo.spent.len());
-        for spent in undo.spent {
-            spent_scripts.push(spent.entry.script_pubkey);
-        }
-    } else if block.transactions.len() > 1 {
-        // Undo pruned for historical block: resolve spent prevouts via txindex when present.
-        let mut block_cache: std::collections::HashMap<(u32, u64), fluxd_primitives::block::Block> =
-            std::collections::HashMap::new();
-        for tx in block.transactions.iter().skip(1) {
-            for input in &tx.vin {
-                let Ok(Some(tx_loc)) = chainstate.tx_location(&input.prevout.hash) else {
-                    continue;
-                };
-                let cache_key = (tx_loc.block.file_id, tx_loc.block.offset);
-                if let std::collections::hash_map::Entry::Vacant(e) = block_cache.entry(cache_key) {
-                    if let Ok(prev_bytes) = chainstate.read_block(tx_loc.block) {
-                        if let Ok(prev_block) =
-                            fluxd_primitives::block::Block::consensus_decode(&prev_bytes)
-                        {
-                            e.insert(prev_block);
-                        }
-                    }
-                }
-                if let Some(prev_block) = block_cache.get(&cache_key) {
-                    if let Some(prev_tx) = prev_block.transactions.get(tx_loc.index as usize) {
-                        if let Some(prev_out) = prev_tx.vout.get(input.prevout.index as usize) {
-                            spent_scripts.push(prev_out.script_pubkey.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let filter =
-        fluxd_chainstate::gcs_filter::BasicBlockFilter::from_block(&hash, &block, &spent_scripts);
-    let filter_hash = filter.filter_hash();
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_ADDRESS_OR_KEY,
+                "block filter not found (run --reindex-blockfilterindex to build historical filters)",
+            )
+        })?;
 
     Ok(json!({
-        "filter": hex_bytes(&filter.content),
-        "filterhash": hash256_to_hex(&filter_hash),
-        "filtertype": "basic",
-        "n_elements": filter.n_elements,
-        "blockhash": hash256_to_hex(&hash),
-        "height": entry.height,
+        "filter": hex_bytes(&filter_bytes),
+        "header": hash256_to_hex(&filter_header),
     }))
 }
 
@@ -6855,6 +6848,7 @@ fn rpc_getblockchaininfo<S: fluxd_storage::KeyValueStore>(
         "verificationprogress": verificationprogress,
         "chainwork": chainwork,
         "pruned": chainstate.options().prune_blocks,
+        "blockfilterindex": chainstate.options().block_filter_index,
         "size_on_disk": size_on_disk,
         "commitments": commitments,
         "valuePools": [
@@ -37136,6 +37130,95 @@ mod hardening_tests {
             after_unlock.pq_vaults[0].preimages_hex[0].starts_with("enc:v1:"),
             "walletpassphrase unlock must auto-reseal legacy plaintext SSP PQ preimages"
         );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn rpc_getblockfilter_serves_indexed_filter_and_enforces_errors() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_chainstate::validation::ValidationFlags;
+        use fluxd_storage::memory::MemoryStore;
+
+        // 1. Default chainstate has block_filter_index=false -> clean RPC_MISC_ERROR.
+        let (disabled_cs, params, disabled_dir) = super::tests::setup_regtest_chainstate();
+        let genesis_hash = disabled_cs
+            .height_hash(0)
+            .expect("height 0")
+            .expect("genesis hash");
+        let disabled_err =
+            rpc_getblockfilter(&disabled_cs, vec![json!(hash256_to_hex(&genesis_hash))])
+                .expect_err("disabled index must error");
+        assert_eq!(disabled_err.code, RPC_MISC_ERROR);
+        let disabled_info = rpc_getblockchaininfo(&disabled_cs, Vec::new(), &params, &disabled_dir)
+            .expect("getblockchaininfo");
+        assert_eq!(disabled_info["blockfilterindex"], json!(false));
+        let disabled_idx = rpc_getindexinfo(&disabled_cs, Vec::new()).expect("getindexinfo");
+        assert!(disabled_idx.get("blockfilterindex").is_none());
+        let _ = fs::remove_dir_all(&disabled_dir);
+
+        // 2. Enabled chainstate builds filter + header on connect and serves Bitcoin Core schema.
+        let data_dir = super::tests::temp_data_dir("rpc-getblockfilter");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let blocks = FlatFileStore::new(data_dir.join("blocks"), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(data_dir.join("blocks"), "undo", 10_000_000)
+            .expect("undo");
+        let store = Arc::new(MemoryStore::new());
+        let opts = ChainStateOptions {
+            block_filter_index: true,
+            ..ChainStateOptions::standard()
+        };
+        let cs =
+            ChainState::new_with_utxo_cache_capacity_and_options(store, blocks, undo, 1024, opts);
+        let flags = ValidationFlags::default();
+        let write_lock = Mutex::new(());
+        crate::ensure_genesis(&cs, &params, &flags, None, &write_lock).expect("insert genesis");
+        let gen_hash = cs.height_hash(0).expect("height 0").expect("genesis hash");
+
+        let (stored_filter, _fh, stored_header) = cs
+            .block_filter(&gen_hash)
+            .expect("read filter")
+            .expect("filter indexed");
+        let res = rpc_getblockfilter(&cs, vec![json!(hash256_to_hex(&gen_hash))])
+            .expect("getblockfilter default");
+        assert_eq!(res["filter"], json!(hex_bytes(&stored_filter)));
+        assert_eq!(res["header"], json!(hash256_to_hex(&stored_header)));
+
+        // Explicit `"basic"` filtertype and height lookup also succeed identically.
+        let res_explicit = rpc_getblockfilter(&cs, vec![json!(0), json!("basic")])
+            .expect("getblockfilter explicit basic");
+        assert_eq!(res_explicit, res);
+
+        // Unknown filtertype -> RPC_INVALID_PARAMETER.
+        let bad_type = rpc_getblockfilter(
+            &cs,
+            vec![json!(hash256_to_hex(&gen_hash)), json!("extended")],
+        )
+        .expect_err("unknown filtertype");
+        assert_eq!(bad_type.code, RPC_INVALID_PARAMETER);
+
+        // Non-string filtertype -> RPC_TYPE_ERROR.
+        let non_str = rpc_getblockfilter(&cs, vec![json!(hash256_to_hex(&gen_hash)), json!(42)])
+            .expect_err("non-string filtertype");
+        assert_eq!(non_str.code, RPC_TYPE_ERROR);
+
+        // Unknown blockhash -> RPC_INVALID_ADDRESS_OR_KEY.
+        let unknown =
+            rpc_getblockfilter(&cs, vec![json!("ab".repeat(32))]).expect_err("unknown blockhash");
+        assert_eq!(unknown.code, RPC_INVALID_ADDRESS_OR_KEY);
+
+        // `getindexinfo` & `getblockchaininfo` expose `blockfilterindex`.
+        let idx = rpc_getindexinfo(&cs, Vec::new()).expect("getindexinfo");
+        assert_eq!(idx["blockfilterindex"]["synced"], json!(true));
+        assert_eq!(idx["blockfilterindex"]["best_block_height"], json!(0));
+        let idx_filtered =
+            rpc_getindexinfo(&cs, vec![json!("blockfilterindex")]).expect("filtered");
+        assert_eq!(idx_filtered.as_object().unwrap().len(), 1);
+        assert_eq!(idx_filtered["blockfilterindex"]["synced"], json!(true));
+        let bci =
+            rpc_getblockchaininfo(&cs, Vec::new(), &params, &data_dir).expect("getblockchaininfo");
+        assert_eq!(bci["blockfilterindex"], json!(true));
 
         let _ = fs::remove_dir_all(&data_dir);
     }

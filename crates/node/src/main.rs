@@ -115,8 +115,8 @@ use tokio::task::JoinSet;
 
 use crate::p2p::{
     parse_addr, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers, parse_inv,
-    parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, MSG_BLOCK, NODE_NETWORK,
-    NODE_NETWORK_LIMITED,
+    parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, MSG_BLOCK, NODE_COMPACT_FILTERS,
+    NODE_NETWORK, NODE_NETWORK_LIMITED,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -205,6 +205,8 @@ pub(crate) const SPENTINDEX_VERSION_KEY: &[u8] = b"spentindex_version";
 pub(crate) const SPENTINDEX_VERSION: u32 = 1;
 pub(crate) const ADDRESSINDEX_VERSION_KEY: &[u8] = b"addressindex_version";
 pub(crate) const ADDRESSINDEX_VERSION: u32 = 1;
+pub(crate) const BLOCKFILTERINDEX_VERSION_KEY: &[u8] = b"blockfilterindex_version";
+pub(crate) const BLOCKFILTERINDEX_VERSION: u32 = 1;
 const PEERS_FILE_VERSION: u32 = 2;
 const PEERS_FILE_VERSION_V1: u32 = 1;
 const MEMPOOL_FILE_VERSION: u32 = 1;
@@ -349,10 +351,12 @@ struct Config {
     reindex_txindex: bool,
     reindex_spentindex: bool,
     reindex_addressindex: bool,
+    reindex_blockfilterindex: bool,
     index_tx: bool,
     index_spent: bool,
     index_address: bool,
     index_timestamp: bool,
+    block_filter_index: bool,
     db_info: bool,
     db_info_keys: bool,
     db_integrity: bool,
@@ -2149,10 +2153,15 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let _data_dir_lock = lock_data_dir(data_dir)?;
 
     let net_totals = Arc::new(NetTotals::default());
-    let local_services = match config.node_mode {
+    let block_filter_enabled = matches!(config.node_mode, NodeMode::Full)
+        && (config.block_filter_index || config.reindex_blockfilterindex);
+    let mut local_services = match config.node_mode {
         NodeMode::Full => NODE_NETWORK,
         NodeMode::Lite => NODE_NETWORK_LIMITED,
     };
+    if block_filter_enabled {
+        local_services |= NODE_COMPACT_FILTERS;
+    }
     let peer_registry = Arc::new(PeerRegistry::new_with_services(local_services));
 
     let mut tui_thread = TuiThreadGuard::new(shutdown_tx.clone());
@@ -2252,10 +2261,12 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
     }
 
+    let any_selective_reindex = config.reindex_txindex
+        || config.reindex_spentindex
+        || config.reindex_addressindex
+        || config.reindex_blockfilterindex;
     let mut reset_columns = Vec::new();
-    if matches!(config.backend, Backend::Fjall)
-        && (config.reindex_txindex || config.reindex_spentindex || config.reindex_addressindex)
-    {
+    if matches!(config.backend, Backend::Fjall) && any_selective_reindex {
         if config.reindex_txindex {
             log_info!("Selective reindex: resetting txindex keyspace");
             reset_columns.push(fluxd_storage::Column::TxIndex);
@@ -2269,9 +2280,12 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             reset_columns.push(fluxd_storage::Column::AddressOutpoint);
             reset_columns.push(fluxd_storage::Column::AddressDelta);
         }
-    } else if matches!(config.backend, Backend::Memory)
-        && (config.reindex_txindex || config.reindex_spentindex || config.reindex_addressindex)
-    {
+        if config.reindex_blockfilterindex {
+            log_info!("Selective reindex: resetting blockfilterindex keyspaces");
+            reset_columns.push(fluxd_storage::Column::BlockFilter);
+            reset_columns.push(fluxd_storage::Column::BlockFilterHeader);
+        }
+    } else if matches!(config.backend, Backend::Memory) && any_selective_reindex {
         log_warn!("Selective reindex flags are only meaningful for --backend fjall; ignoring for memory backend");
     }
 
@@ -2303,6 +2317,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             index_spent: config.index_spent || config.reindex_spentindex,
             index_address: config.index_address || config.reindex_addressindex,
             index_timestamp: config.index_timestamp,
+            block_filter_index: config.block_filter_index || config.reindex_blockfilterindex,
             ..ChainStateOptions::standard()
         },
         NodeMode::Lite => ChainStateOptions::lite(),
@@ -2901,6 +2916,22 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
         if config.reindex_addressindex {
             rebuild_addressindex(chainstate.as_ref(), write_lock.as_ref())?;
+        }
+        if config.reindex_blockfilterindex {
+            rebuild_blockfilterindex(chainstate.as_ref(), write_lock.as_ref())?;
+        } else if chainstate_options.block_filter_index {
+            if let Ok(Some(best)) = chainstate.best_block() {
+                if chainstate
+                    .block_filter_header(&best.hash)
+                    .map_err(|err| err.to_string())?
+                    .is_none()
+                {
+                    log_warn!(
+                        "Compact block filter index (--blockfilterindex) is enabled, but tip height {} has no filter header; run once with --reindex-blockfilterindex to build historical filters",
+                        best.height
+                    );
+                }
+            }
         }
     }
 
@@ -4849,6 +4880,17 @@ fn ensure_secondary_index_versions(store: &Store) -> Result<(), String> {
         &[
             fluxd_storage::Column::AddressOutpoint,
             fluxd_storage::Column::AddressDelta,
+        ],
+    )?;
+    let _ = ensure_index_schema_version(
+        store,
+        "blockfilterindex",
+        BLOCKFILTERINDEX_VERSION_KEY,
+        BLOCKFILTERINDEX_VERSION,
+        "--reindex-blockfilterindex",
+        &[
+            fluxd_storage::Column::BlockFilter,
+            fluxd_storage::Column::BlockFilterHeader,
         ],
     )?;
     Ok(())
@@ -6913,6 +6955,54 @@ fn rebuild_addressindex<S: KeyValueStore>(
         .map_err(|err| err.to_string())?;
 
     log_info!("Address index rebuild complete at height {}", best.height);
+    Ok(())
+}
+
+fn rebuild_blockfilterindex<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+) -> Result<(), String> {
+    let Some(best) = chainstate.best_block().map_err(|err| err.to_string())? else {
+        log_info!("Block filter index rebuild requested but no blocks are present");
+        return Ok(());
+    };
+
+    log_info!(
+        "Rebuilding BIP 157/158 compact block filter index up to height {}",
+        best.height
+    );
+    let mut last_progress = Instant::now();
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    let rebuilt = chainstate
+        .rebuild_block_filter_index(|height, _tip| {
+            if height > 0 && height % 100_000 == 0 {
+                log_info!(
+                    "Rebuilt compact block filter index at height {} (elapsed {:?})",
+                    height,
+                    last_progress.elapsed()
+                );
+                last_progress = Instant::now();
+            }
+        })
+        .map_err(|err| err.to_string())?;
+
+    let mut version_batch = WriteBatch::new();
+    version_batch.put(
+        fluxd_storage::Column::Meta,
+        BLOCKFILTERINDEX_VERSION_KEY,
+        BLOCKFILTERINDEX_VERSION.to_le_bytes(),
+    );
+    chainstate
+        .commit_batch(version_batch)
+        .map_err(|err| err.to_string())?;
+
+    log_info!(
+        "Compact block filter index rebuild complete ({} blocks, tip height {})",
+        rebuilt,
+        best.height
+    );
     Ok(())
 }
 
@@ -12099,6 +12189,22 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
                     out.push("--timestampindex".to_string());
                 }
             }
+            "blockfilterindex" => {
+                let enabled = match opt_val {
+                    Some(v) if v.trim().eq_ignore_ascii_case("basic") => true,
+                    other => parse_cli_bool(arg, other)?,
+                };
+                if enabled {
+                    out.push("--blockfilterindex".to_string());
+                } else {
+                    out.push("--no-blockfilterindex".to_string());
+                }
+            }
+            "reindex-blockfilterindex" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--reindex-blockfilterindex".to_string());
+                }
+            }
             "fluxnode" | "zelnode" => {
                 if parse_cli_bool(arg, opt_val)? {
                     out.push("--fluxnode".to_string());
@@ -12194,6 +12300,7 @@ where
     let mut reindex_txindex = false;
     let mut reindex_spentindex = false;
     let mut reindex_addressindex = false;
+    let mut reindex_blockfilterindex = false;
     let mut index_tx = false;
     let mut index_tx_set = false;
     let mut index_spent = false;
@@ -12202,6 +12309,8 @@ where
     let mut index_address_set = false;
     let mut index_timestamp = false;
     let mut index_timestamp_set = false;
+    let mut block_filter_index = false;
+    let mut block_filter_index_set = false;
     let mut db_info = false;
     let mut db_info_keys = false;
     let mut db_integrity = false;
@@ -12559,6 +12668,9 @@ where
             "--reindex-addressindex" => {
                 reindex_addressindex = true;
             }
+            "--reindex-blockfilterindex" => {
+                reindex_blockfilterindex = true;
+            }
             "--explorer" | "--insightexplorer" => {
                 index_tx = true;
                 index_tx_set = true;
@@ -12568,6 +12680,8 @@ where
                 index_address_set = true;
                 index_timestamp = true;
                 index_timestamp_set = true;
+                block_filter_index = true;
+                block_filter_index_set = true;
             }
             "--txindex" => {
                 index_tx = true;
@@ -12584,6 +12698,14 @@ where
             "--timestampindex" => {
                 index_timestamp = true;
                 index_timestamp_set = true;
+            }
+            "--blockfilterindex" => {
+                block_filter_index = true;
+                block_filter_index_set = true;
+            }
+            "--no-blockfilterindex" => {
+                block_filter_index = false;
+                block_filter_index_set = true;
             }
             "--db-info" => {
                 db_info = true;
@@ -13769,6 +13891,7 @@ where
             || reindex_txindex
             || reindex_spentindex
             || reindex_addressindex
+            || reindex_blockfilterindex
             || db_info
             || db_integrity
             || snapshot_action.is_some()
@@ -13985,6 +14108,9 @@ where
                         if !index_timestamp_set {
                             index_timestamp = enabled;
                         }
+                        if !block_filter_index_set {
+                            block_filter_index = enabled;
+                        }
                     }
                     None => {
                         return Err(format!(
@@ -14050,6 +14176,25 @@ where
                                 "invalid timestampindex value '{raw}' in {}",
                                 conf_file.display()
                             ));
+                        }
+                    }
+                }
+            }
+        }
+        if !block_filter_index_set {
+            if let Some(values) = conf.get("blockfilterindex") {
+                if let Some(raw) = values.last() {
+                    if raw.trim().eq_ignore_ascii_case("basic") {
+                        block_filter_index = true;
+                    } else {
+                        match parse_conf_bool(raw) {
+                            Some(v) => block_filter_index = v,
+                            None => {
+                                return Err(format!(
+                                    "invalid blockfilterindex value '{raw}' in {}",
+                                    conf_file.display()
+                                ));
+                            }
                         }
                     }
                 }
@@ -14145,6 +14290,7 @@ where
             "arcane",
             "assumevalid",
             "bind",
+            "blockfilterindex",
             "checkpoints",
             "daemon",
             "datadir",
@@ -14509,10 +14655,12 @@ where
         reindex_txindex,
         reindex_spentindex,
         reindex_addressindex,
+        reindex_blockfilterindex,
         index_tx,
         index_spent,
         index_address,
         index_timestamp,
+        block_filter_index,
         db_info,
         db_info_keys,
         db_integrity,
@@ -14948,11 +15096,13 @@ fn usage() -> String {
         "  --reindex-txindex  Rebuild txindex from blocks under --data-dir/blocks",
         "  --reindex-spentindex  Rebuild spent index from blocks under --data-dir/blocks",
         "  --reindex-addressindex  Rebuild address index (outpoints + deltas) from blocks under --data-dir/blocks",
-        "  --explorer  Enable all Insight block-explorer indexes (txindex, spentindex, addressindex, timestampindex)",
+        "  --reindex-blockfilterindex  Rebuild BIP 157/158 compact block filter index from blocks under --data-dir/blocks",
+        "  --explorer  Enable all Insight block-explorer indexes (txindex, spentindex, addressindex, timestampindex, blockfilterindex)",
         "  --txindex  Maintain transaction lookup index (off by default, matching C++ fluxd)",
         "  --spentindex  Maintain spent-output index (off by default)",
         "  --addressindex  Maintain address outpoint & delta indexes (off by default)",
         "  --timestampindex  Maintain block timestamp index (off by default)",
+        "  --blockfilterindex  Maintain BIP 157/158 basic compact block filters & advertise NODE_COMPACT_FILTERS (off by default)",
         "  --db-info  Print DB/flatfile size breakdown and fjall telemetry, then exit",
         "  --db-info-keys  Like --db-info, but also counts keys/bytes in each DB partition (slow)",
         "  --db-integrity  Print DB/flatfile sanity + verify last 288 blocks (checklevel 5), then exit nonzero on failure",
@@ -15906,19 +16056,46 @@ mod tests {
                 assert!(!cfg.index_spent);
                 assert!(!cfg.index_address);
                 assert!(!cfg.index_timestamp);
+                assert!(!cfg.block_filter_index);
+                assert!(!cfg.reindex_blockfilterindex);
                 assert!(cfg.assume_valid_checkpoints);
             }
             _ => panic!("expected Run"),
         }
 
-        // `--explorer` opts into all four Insight explorer indexes.
+        // `--explorer` opts into all explorer indexes including blockfilterindex.
         match parse(&["start", "--headless", "--explorer"]).expect("explorer start") {
             CliAction::Run(cfg) => {
                 assert!(cfg.index_tx);
                 assert!(cfg.index_spent);
                 assert!(cfg.index_address);
                 assert!(cfg.index_timestamp);
+                assert!(cfg.block_filter_index);
                 assert!(cfg.assume_valid_checkpoints);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // Granular `--blockfilterindex`, `-blockfilterindex=basic`, and `--reindex-blockfilterindex`.
+        match parse(&["start", "--headless", "--blockfilterindex"]).expect("blockfilterindex") {
+            CliAction::Run(cfg) => {
+                assert!(cfg.block_filter_index);
+                assert!(!cfg.index_tx);
+                assert!(!cfg.reindex_blockfilterindex);
+            }
+            _ => panic!("expected Run"),
+        }
+        match parse(&["-blockfilterindex=basic", "--headless"]).expect("blockfilterindex=basic") {
+            CliAction::Run(cfg) => {
+                assert!(cfg.block_filter_index);
+            }
+            _ => panic!("expected Run"),
+        }
+        match parse(&["start", "--headless", "--reindex-blockfilterindex"])
+            .expect("reindex-blockfilterindex")
+        {
+            CliAction::Run(cfg) => {
+                assert!(cfg.reindex_blockfilterindex);
             }
             _ => panic!("expected Run"),
         }
@@ -16925,6 +17102,73 @@ mod tests {
         };
         assert_eq!(cfg2.electrum_addr, Some("127.0.0.1:50002".parse().unwrap()));
         assert_eq!(cfg2.esplora_addr, Some("127.0.0.1:3001".parse().unwrap()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blockfilterindex_conf_parsing_and_existing_db_schema_compatibility() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-bf-conf-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let conf_path = dir.join("flux.conf");
+        fs::write(&conf_path, "blockfilterindex=1\n").expect("write conf");
+
+        let args = [
+            "start",
+            "--headless",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--conf",
+            conf_path.to_str().unwrap(),
+        ];
+        match parse_args_from(args.iter().map(|s| s.to_string()), false).expect("parse conf=1") {
+            CliAction::Run(cfg) => assert!(cfg.block_filter_index),
+            _ => panic!("expected Run"),
+        }
+
+        // CLI `-blockfilterindex=0` overrides `blockfilterindex=1` in flux.conf.
+        let args_off = [
+            "start",
+            "--headless",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--conf",
+            conf_path.to_str().unwrap(),
+            "-blockfilterindex=0",
+        ];
+        match parse_args_from(args_off.iter().map(|s| s.to_string()), false)
+            .expect("parse cli override 0")
+        {
+            CliAction::Run(cfg) => assert!(!cfg.block_filter_index),
+            _ => panic!("expected Run"),
+        }
+
+        // `blockfilterindex=basic` in flux.conf is also accepted.
+        fs::write(&conf_path, "blockfilterindex=basic\n").expect("write conf basic");
+        match parse_args_from(args.iter().map(|s| s.to_string()), false).expect("parse conf=basic")
+        {
+            CliAction::Run(cfg) => assert!(cfg.block_filter_index),
+            _ => panic!("expected Run"),
+        }
+
+        // Existing DB with DB_SCHEMA_VERSION=2 and no blockfilterindex_version opens seamlessly
+        // without schema error or version bump.
+        let store = Store::Memory(WriteOverlayStore::new(MemoryStore::new()));
+        set_meta_u32(&store, DB_SCHEMA_VERSION_KEY, DB_SCHEMA_VERSION).expect("set db schema");
+        assert_eq!(
+            ensure_db_schema_version(&store, NodeMode::Full).expect("db schema"),
+            DB_SCHEMA_VERSION
+        );
+        ensure_secondary_index_versions(&store).expect("secondary index versions");
+        assert_eq!(
+            meta_u32(&store, BLOCKFILTERINDEX_VERSION_KEY).expect("bf version"),
+            Some(BLOCKFILTERINDEX_VERSION)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
