@@ -250,12 +250,12 @@ fn signature_hash_sprout(
         tx.vout.len()
     };
     encoder.write_varint(output_count as u64);
-    for idx in 0..output_count {
+    for (idx, output) in tx.vout.iter().enumerate().take(output_count) {
         if hash_single && Some(idx) != input_index {
             encoder.write_i64_le(-1);
             encoder.write_varint(0);
         } else {
-            tx.vout[idx].consensus_encode(&mut encoder);
+            output.consensus_encode(&mut encoder);
         }
     }
 

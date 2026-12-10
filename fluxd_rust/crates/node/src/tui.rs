@@ -4208,26 +4208,28 @@ fn fetch_remote_mempool(endpoint: &str) -> Result<RemoteMempoolSummary, String> 
     fetch_remote_json(endpoint, "/mempool")
 }
 
-fn fetch_remote_json<T: DeserializeOwned>(endpoint: &str, path: &str) -> Result<T, String> {
+fn parse_remote_host_port(endpoint: &str) -> Result<(String, u16), String> {
     let endpoint = endpoint.trim();
     let endpoint = endpoint
         .strip_prefix("http://")
         .or_else(|| endpoint.strip_prefix("https://"))
         .unwrap_or(endpoint);
-    let endpoint = endpoint.trim_end_matches('/');
-
-    if path.is_empty() || !path.starts_with('/') {
-        return Err("invalid remote path".to_string());
-    }
-
-    let (host, port) = endpoint
+    let authority = endpoint.split('/').next().unwrap_or(endpoint).trim();
+    let (host, port) = authority
         .rsplit_once(':')
         .and_then(|(host, port)| port.parse::<u16>().ok().map(|port| (host, port)))
-        .unwrap_or((endpoint, 8080));
+        .unwrap_or((authority, 8080));
     if host.trim().is_empty() {
         return Err("invalid --tui-attach endpoint".to_string());
     }
+    Ok((host.to_string(), port))
+}
 
+fn fetch_remote_json<T: DeserializeOwned>(endpoint: &str, path: &str) -> Result<T, String> {
+    if path.is_empty() || !path.starts_with('/') {
+        return Err("invalid remote path".to_string());
+    }
+    let (host, port) = parse_remote_host_port(endpoint)?;
     let addr = format!("{host}:{port}");
     let mut stream = TcpStream::connect(&addr).map_err(|err| format!("connect {addr}: {err}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -10814,7 +10816,24 @@ fn draw_wallet_qr_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
 
     let mut lines = Vec::new();
     if state.is_remote {
-        lines.push(Line::raw("Remote attach mode: wallet unavailable."));
+        lines.push(Line::raw(
+            "Read-only remote attach mode: wallet & SSP keys stay on the local node.",
+        ));
+        lines.push(Line::raw(""));
+        lines.push(Line::raw(
+            "To generate & scan your SSP Key QR right now, run in a terminal:",
+        ));
+        lines.push(Line::styled(
+            "  fluxd-rust ssp init && fluxd-rust ssp pair",
+            Style::default()
+                .fg(THEME.accent)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::raw(""));
+        lines.push(Line::raw(
+            "Or stop the background daemon (`fluxd-rust stop`) and launch `fluxd-rust start` for full local TUI wallet control.",
+        ));
     } else if let Some((_, payload)) = qr_payload {
         let address_width = inner.width.saturating_sub(10).max(24) as usize;
         lines.push(Line::from(vec![
@@ -11863,5 +11882,26 @@ mod tests {
 
         let _ = relay_stop_tx.send(true);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_remote_host_port_strips_paths_and_schemes() {
+        assert_eq!(
+            parse_remote_host_port("http://127.0.0.1:18081/stats").unwrap(),
+            ("127.0.0.1".to_string(), 18081)
+        );
+        assert_eq!(
+            parse_remote_host_port("https://node.example.org:8443/v1/stats/").unwrap(),
+            ("node.example.org".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_remote_host_port("127.0.0.1:18080").unwrap(),
+            ("127.0.0.1".to_string(), 18080)
+        );
+        assert_eq!(
+            parse_remote_host_port("127.0.0.1").unwrap(),
+            ("127.0.0.1".to_string(), 8080)
+        );
+        assert!(parse_remote_host_port("   ").is_err());
     }
 }

@@ -420,10 +420,7 @@ impl<'a> TransactionSignatureChecker<'a> {
         let Some(txin) = self.tx.vin.get(self.input_index) else {
             return false;
         };
-        if txin.sequence == u32::MAX {
-            return false;
-        }
-        true
+        txin.sequence != u32::MAX
     }
 }
 
