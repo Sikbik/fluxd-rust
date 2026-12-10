@@ -119,6 +119,11 @@ pub enum SimpleCommand {
         subcommand: String,
         args: Vec<String>,
     },
+    Tx {
+        opts: ClientOpts,
+        subcommand: String,
+        args: Vec<String>,
+    },
     BackgroundStart {
         data_dir: PathBuf,
         forward_args: Vec<String>,
@@ -221,6 +226,10 @@ pub fn short_usage() -> String {
         format!(
             "  {}  Post Quantum Hash Vaults (new | multisig | list | balance | seed | recover)",
             col("pq [subcmd]")
+        ),
+        format!(
+            "  {}  Dry-run a raw transaction through the consensus VM (--offline | --json)",
+            col("tx simulate <hex|@file>")
         ),
         format!(
             "  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)",
@@ -805,6 +814,23 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
                 args: rest,
             }))
         }
+        "tx" => {
+            let (opts, positional) = parse_rpc_args(&args[1..])?;
+            let subcommand = positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "help".to_string());
+            let rest = if positional.len() > 1 {
+                positional[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(SimpleCommand::Tx {
+                opts,
+                subcommand,
+                args: rest,
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -1048,6 +1074,11 @@ pub fn run_simple_command(cmd: SimpleCommand) -> Result<(), String> {
             subcommand,
             args,
         } => run_pq_cli(&opts, &subcommand, &args),
+        SimpleCommand::Tx {
+            opts,
+            subcommand,
+            args,
+        } => run_tx_cli(&opts, &subcommand, &args),
         SimpleCommand::BackgroundStart {
             data_dir,
             forward_args,
@@ -3301,16 +3332,276 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
     Ok(())
 }
 
+fn tx_usage() -> &'static str {
+    "Usage:
+  fluxd-rust tx simulate <rawhex-or-@file> [options]
+
+Options:
+  --json                                        Output structured SimulationReport JSON
+  --offline                                     Simulate locally without a running daemon
+  --prevout <txid:vout:value_zat:script_hex>    Supply or override a prevout (repeatable)
+  --tip-height <height>                         Simulated chain tip height (offline mode)
+  --tip-time <unix_secs>                        Simulated chain tip timestamp (offline mode)
+  --testnet | --regtest | --network <net>       Select network (default: mainnet)
+  --data-dir <path> | --conf <path>             Node data directory or flux.conf
+  --rpc-addr <host:port>                        Node RPC address
+  --rpc-user <user> --rpc-pass <pass>           Node RPC credentials"
+}
+
+fn read_raw_tx_hex_arg(spec: &str) -> Result<String, String> {
+    let max_text_bytes = (crate::tx_sim::MAX_SIM_RAW_TX_BYTES * 2).saturating_add(4_096);
+    if let Some(path) = spec.strip_prefix('@') {
+        if path.is_empty() {
+            return Err("missing file path after '@'".to_string());
+        }
+        let file = File::open(path).map_err(|e| format!("failed to open '{path}': {e}"))?;
+        let mut buf = String::new();
+        let mut limited = file.take((max_text_bytes as u64).saturating_add(1));
+        limited
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read '{path}': {e}"))?;
+        if buf.len() > max_text_bytes {
+            return Err(format!(
+                "transaction file '{path}' exceeds maximum allowed size"
+            ));
+        }
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("transaction file '{path}' is empty"));
+        }
+        Ok(trimmed)
+    } else if spec == "-" {
+        let mut buf = String::new();
+        let mut limited = std::io::stdin().take((max_text_bytes as u64).saturating_add(1));
+        limited
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read transaction hex from stdin: {e}"))?;
+        if buf.len() > max_text_bytes {
+            return Err("stdin transaction payload exceeds maximum allowed size".to_string());
+        }
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("stdin was empty; expected raw transaction hex".to_string());
+        }
+        Ok(trimmed)
+    } else {
+        Ok(spec.trim().to_string())
+    }
+}
+
+pub(crate) fn run_tx_simulate_to_string(
+    base_opts: &ClientOpts,
+    args: &[String],
+    color: bool,
+) -> Result<String, String> {
+    let mut opts = base_opts.clone();
+    let mut offline = false;
+    let mut prevouts: Vec<crate::tx_sim::SimPrevoutOverride> = Vec::new();
+    let mut tip_height: Option<i32> = None;
+    let mut tip_time: Option<i64> = None;
+    let mut raw_arg: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(tx_usage().to_string()),
+            "--json" => opts.json = true,
+            "--offline" => offline = true,
+            "--prevout" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value for --prevout (expected <txid:vout:value_zat:script_pubkey_hex>)"
+                        .to_string()
+                })?;
+                prevouts.push(crate::tx_sim::parse_prevout_spec(val)?);
+            }
+            "--tip-height" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --tip-height".to_string())?;
+                tip_height = Some(
+                    val.parse::<i32>()
+                        .map_err(|_| format!("invalid --tip-height '{val}'"))?,
+                );
+            }
+            "--tip-time" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --tip-time".to_string())?;
+                tip_time = Some(
+                    val.parse::<i64>()
+                        .map_err(|_| format!("invalid --tip-time '{val}'"))?,
+                );
+            }
+            "--testnet" => {
+                opts.network = Network::Testnet;
+                opts.network_set = true;
+            }
+            "--regtest" => {
+                opts.network = Network::Regtest;
+                opts.network_set = true;
+            }
+            "--network" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --network".to_string())?;
+                opts.network = parse_network_str(val)?;
+                opts.network_set = true;
+            }
+            "--data-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                opts.data_dir = PathBuf::from(val);
+                opts.data_dir_set = true;
+            }
+            "--conf" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --conf".to_string())?;
+                opts.conf_path = Some(PathBuf::from(val));
+            }
+            "--rpc-addr" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --rpc-addr".to_string())?;
+                opts.rpc_addr = Some(
+                    val.parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid --rpc-addr '{val}'"))?,
+                );
+            }
+            "--rpc-user" => {
+                i += 1;
+                opts.rpc_user = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --rpc-user".to_string())?
+                        .clone(),
+                );
+            }
+            "--rpc-pass" => {
+                i += 1;
+                opts.rpc_pass = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --rpc-pass".to_string())?
+                        .clone(),
+                );
+            }
+            other if other.starts_with("--") => {
+                return Err(format!(
+                    "unknown option '{other}' for `fluxd-rust tx simulate`\n\n{}",
+                    tx_usage()
+                ));
+            }
+            pos => {
+                if raw_arg.is_some() {
+                    return Err(format!(
+                        "unexpected extra argument '{pos}' for `fluxd-rust tx simulate`"
+                    ));
+                }
+                raw_arg = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let raw_spec = raw_arg.ok_or_else(|| {
+        format!(
+            "missing raw transaction hex or @file argument\n\n{}",
+            tx_usage()
+        )
+    })?;
+    let raw_hex = read_raw_tx_hex_arg(&raw_spec)?;
+
+    let report = if offline {
+        let params = fluxd_consensus::params::chain_params(opts.network);
+        let policy = crate::mempool::MempoolPolicy::standard(
+            crate::tx_sim::REFERENCE_DUST_RELAY_FEE_PER_KB,
+            opts.network != Network::Regtest,
+        );
+        crate::tx_sim::simulate_transaction_offline(
+            &raw_hex, &params, &policy, &prevouts, tip_height, tip_time,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        if tip_height.is_some() || tip_time.is_some() {
+            return Err(
+                "--tip-height and --tip-time are only supported with --offline".to_string(),
+            );
+        }
+        let endpoint = resolve_rpc_endpoint(&opts)?;
+        let rpc_params = if prevouts.is_empty() {
+            vec![Value::String(raw_hex)]
+        } else {
+            let prevs_json: Vec<Value> = prevouts
+                .iter()
+                .map(|ov| {
+                    let mut obj = json!({
+                        "txid": crate::stats::hash256_to_hex(&ov.txid),
+                        "vout": ov.vout,
+                        "value_zat": ov.value,
+                        "scriptPubKey": crate::tx_sim::hex_encode(&ov.script_pubkey),
+                        "is_coinbase": ov.is_coinbase,
+                    });
+                    if let Some(h) = ov.height {
+                        obj["height"] = json!(h);
+                    }
+                    obj
+                })
+                .collect();
+            vec![Value::String(raw_hex), Value::Array(prevs_json)]
+        };
+        let val = rpc_call(&endpoint, "simulatetransaction", Value::Array(rpc_params))?;
+        if opts.json {
+            return Ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()));
+        }
+        serde_json::from_value::<crate::tx_sim::SimulationReport>(val)
+            .map_err(|e| format!("failed to parse simulatetransaction response: {e}"))?
+    };
+
+    if opts.json {
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize simulation report: {e}"))
+    } else {
+        Ok(crate::tx_sim::format_simulation_report(&report, color))
+    }
+}
+
+fn run_tx_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
+    match subcommand.to_ascii_lowercase().as_str() {
+        "simulate" | "sim" | "dry-run" => {
+            let output = run_tx_simulate_to_string(opts, args, use_color())?;
+            println!("{output}");
+            Ok(())
+        }
+        "help" | "--help" | "-h" => {
+            println!("{}", tx_usage());
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown tx subcommand '{other}' (expected: simulate)\n\n{}",
+            tx_usage()
+        )),
+    }
+}
+
 fn render_completions(shell: &str) -> Result<String, String> {
-    let cmds = "start lite tui status stop peers balance ssp pq fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
+    let cmds = "start lite tui status stop peers balance ssp pq tx fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_fluxd_rust_completions() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
+    elif [[ "${{COMP_WORDS[1]}}" == "tx" && ${{COMP_CWORD}} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "simulate help" -- "$cur") )
     else
-        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --tor-password --tor-cookie --proxy --external-ip --v2transport --no-v2transport --v2-only --expected-checksum --background-verify --assumeutxo-checkpoint --watch --json --data-dir --help --help-all" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --tor-password --tor-cookie --proxy --external-ip --v2transport --no-v2transport --v2-only --expected-checksum --background-verify --assumeutxo-checkpoint --watch --json --offline --prevout --tip-height --tip-time --data-dir --help --help-all" -- "$cur") )
     fi
 }}
 complete -F _fluxd_rust_completions fluxd-rust
@@ -3329,6 +3620,7 @@ _fluxd_rust() {
         'balance:Show wallet balance'
         'ssp:Manage 2-of-2 mobile multisig (SSP-compatible)'
         'pq:Manage Post Quantum Hash Vaults'
+        'tx:Dry-run raw transactions through consensus VM'
         'fluxnodes:Show FluxNode counts'
         'logs:View node logs'
         'setup:Generate flux.conf'
@@ -3355,6 +3647,7 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("balance", "Show wallet balance"),
                 ("ssp", "Manage 2-of-2 mobile multisig (SSP-compatible)"),
                 ("pq", "Manage Post Quantum Hash Vaults"),
+                ("tx", "Dry-run raw transactions through consensus VM"),
                 ("fluxnodes", "Show FluxNode counts"),
                 ("logs", "View node logs"),
                 ("setup", "Generate flux.conf"),
@@ -3471,6 +3764,13 @@ mod tests {
         let bash = render_completions("bash").expect("bash completions");
         assert!(bash.contains("ssp"));
         assert!(bash.contains("pq"));
+        assert!(bash.contains("tx"));
+        assert!(bash.contains("--offline"));
+        assert!(bash.contains("--prevout"));
+        let zsh = render_completions("zsh").expect("zsh completions");
+        assert!(zsh.contains("'tx:"));
+        let fish = render_completions("fish").expect("fish completions");
+        assert!(fish.contains("-a 'tx'"));
         assert!(bash.contains("--tor"));
         assert!(bash.contains("--tor-listen"));
         assert!(bash.contains("--tor-control"));
@@ -3659,5 +3959,130 @@ mod tests {
         assert!(!safe.contains('\r'));
         assert!(!safe.contains('\u{202E}'));
         assert!(!safe.contains('\u{009B}'));
+    }
+
+    #[test]
+    fn tx_simulate_cli_offline_supports_inline_hex_file_and_json() {
+        use fluxd_primitives::hash::hash160;
+        use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
+        use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
+        use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x44u8; 32]).expect("sk");
+        let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+        let h = hash160(&pk);
+        let mut spk = vec![0x76, 0xa9, 0x14];
+        spk.extend_from_slice(&h);
+        spk.extend_from_slice(&[0x88, 0xac]);
+
+        let prev_hash = [0x88u8; 32];
+        let mut tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: fluxd_primitives::outpoint::OutPoint {
+                    hash: prev_hash,
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 9_990_000,
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let digest =
+            signature_hash(&tx, Some(0), &spk, 10_000_000, SighashType(SIGHASH_ALL), 0).unwrap();
+        let mut sig = secp.sign_ecdsa(&Message::from_digest(digest), &sk);
+        sig.normalize_s();
+        let mut sig_bytes = sig.serialize_der().to_vec();
+        sig_bytes.push(SIGHASH_ALL as u8);
+        let mut script_sig = Vec::new();
+        script_sig.push(sig_bytes.len() as u8);
+        script_sig.extend_from_slice(&sig_bytes);
+        script_sig.push(pk.len() as u8);
+        script_sig.extend_from_slice(&pk);
+        tx.vin[0].script_sig = script_sig;
+
+        let raw_hex = crate::tx_sim::hex_encode(&tx.consensus_encode().unwrap());
+        let prevout_arg = format!(
+            "{}:0:10000000:{}",
+            crate::stats::hash256_to_hex(&prev_hash),
+            crate::tx_sim::hex_encode(&spk)
+        );
+
+        // 1. Parse `fluxd-rust tx simulate ...`
+        let parsed = try_parse_simple_command(&[
+            "tx".to_string(),
+            "simulate".to_string(),
+            raw_hex.clone(),
+            "--offline".to_string(),
+            "--regtest".to_string(),
+            "--prevout".to_string(),
+            prevout_arg.clone(),
+        ])
+        .expect("parse tx")
+        .expect("should match tx");
+
+        let (opts, sub, args) = match parsed {
+            SimpleCommand::Tx {
+                opts,
+                subcommand,
+                args,
+            } => (opts, subcommand, args),
+            _ => panic!("expected SimpleCommand::Tx"),
+        };
+        assert_eq!(sub, "simulate");
+
+        // Pretty terminal report
+        let pretty = run_tx_simulate_to_string(&opts, &args, false).expect("offline pretty");
+        assert!(pretty.contains("WOULD_ACCEPT"));
+        assert!(pretty.contains("PASS"));
+        assert!(pretty.contains("P2PKH"));
+        assert!(pretty.contains("10,000 zat"));
+
+        // JSON report from @file
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_file = std::env::temp_dir().join(format!(
+            "fluxd-tx-sim-cli-{}-{nanos}.hex",
+            std::process::id()
+        ));
+        fs::write(&tmp_file, format!("{raw_hex}\n")).expect("write hex file");
+
+        let json_out = run_tx_simulate_to_string(
+            &ClientOpts::default(),
+            &[
+                format!("@{}", tmp_file.display()),
+                "--offline".to_string(),
+                "--regtest".to_string(),
+                "--json".to_string(),
+                "--prevout".to_string(),
+                prevout_arg,
+            ],
+            false,
+        )
+        .expect("offline json from @file");
+        let parsed_json: Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed_json["verdict"], json!("WOULD_ACCEPT"));
+        assert_eq!(parsed_json["fee_zat"], json!(10_000));
+        assert_eq!(parsed_json["inputs"][0]["vm_status"], json!("PASS"));
+
+        let _ = fs::remove_file(&tmp_file);
     }
 }

@@ -376,6 +376,7 @@ fn is_string_only_rpc_param(method: &str, index: usize) -> bool {
         | "getblock"
         | "decodescript"
         | "decoderawtransaction"
+        | "simulatetransaction"
         | "sendrawtransaction"
         | "validateaddress"
         | "getreceivedbyaddress"
@@ -2944,6 +2945,10 @@ mod tests {
         );
         assert_eq!(
             parse_rpc_param_for_method("decoderawtransaction", 0, "123456"),
+            Value::String("123456".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("simulatetransaction", 0, "123456"),
             Value::String("123456".to_string())
         );
         assert_eq!(

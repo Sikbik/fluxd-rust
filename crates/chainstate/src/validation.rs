@@ -755,7 +755,7 @@ pub fn index_transactions(block: &Block) -> Result<HashMap<Hash256, usize>, Vali
     Ok(map)
 }
 
-fn is_final_tx(tx: &Transaction, height: i32, block_time: i64) -> bool {
+pub fn is_final_tx(tx: &Transaction, height: i32, block_time: i64) -> bool {
     const LOCKTIME_THRESHOLD: i64 = 500_000_000;
     if tx.lock_time == 0 {
         return true;
