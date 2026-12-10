@@ -3700,14 +3700,24 @@ fn submit_ssp_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
             return;
         }
     };
+    let coin_control = match ops.wallet.lock() {
+        Ok(guard) => guard.coin_control().clone(),
+        Err(_) => {
+            state.wallet_status = Some("Wallet lock poisoned.".to_string());
+            return;
+        }
+    };
     match crate::rpc::prepare_ssp_auto_send(
         ops.chainstate,
         ops.mempool,
+        &coin_control,
         &vault,
         &to,
         amount_zat,
         VAULT_SPEND_FEE_ZAT,
         Some(state.ssp_selected_addr as u32),
+        false,
+        false,
         ops.chain_params,
     ) {
         Ok(prepared) => {
@@ -3868,6 +3878,8 @@ fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps
             state.wallet_force_refresh = true;
             let archive_note = if outcome.archived {
                 "Vault auto-archived!".to_string()
+            } else if outcome.pending_confirmation {
+                "Pending on-chain confirmation before auto-archive".to_string()
             } else {
                 format!(
                     "{} UTXO(s) remain — sweep again to archive",
@@ -3914,8 +3926,13 @@ fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
             let total_zat = summary
                 .total_confirmed_zat
                 .saturating_add(summary.total_unconfirmed_zat);
+            let idx_note = if summary.address_index_enabled {
+                ""
+            } else {
+                " · Note: -addressindex disabled (spent history unavailable)"
+            };
             state.wallet_status = Some(format!(
-                "✓ Recovered {} PQ vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.",
+                "✓ Recovered {} PQ vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.{idx_note}",
                 summary.recovered_count,
                 summary.funded_count,
                 crate::format_amount(total_zat as i128),
@@ -8882,6 +8899,22 @@ pub fn run_tui(
                                     None
                                 }
                             });
+                            if crate::rpc::reconcile_pq_vault_pending_spends(
+                                runtime.chainstate.as_ref(),
+                                runtime.mempool.as_ref(),
+                                runtime.wallet.as_ref(),
+                                state.network,
+                            )
+                            .unwrap_or(false)
+                            {
+                                state.reload_ssp_vault();
+                            }
+                            let _ = crate::rpc::reconcile_pq_timelock_pending_spends(
+                                runtime.chainstate.as_ref(),
+                                runtime.mempool.as_ref(),
+                                runtime.wallet.as_ref(),
+                                state.network,
+                            );
                             state.pq_balances = state
                                 .pq_vault
                                 .as_ref()
@@ -25641,6 +25674,8 @@ mod tests {
             tx_lock_time: 2_000_000,
             vault_locktime: 2_000_000,
             fee_zat: 10_000,
+            confirmed: false,
+            block_height: None,
             message: "Hot key spend detected in mempool".to_string(),
         };
         h.state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
