@@ -2048,7 +2048,23 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
     let sub = subcommand.to_ascii_lowercase();
     match sub.as_str() {
         "seed" | "backup" => {
-            let val = rpc_call(&endpoint, "getpqseed", Value::Array(Vec::new()))?;
+            let mut generate_new = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--new" | "--rotate" | "new" => generate_new = true,
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq seed [--new])"
+                        ));
+                    }
+                }
+            }
+            let params = if generate_new {
+                vec![json!(true)]
+            } else {
+                Vec::new()
+            };
+            let val = rpc_call(&endpoint, "getpqseed", Value::Array(params))?;
             if opts.json {
                 println!(
                     "{}",
@@ -2056,12 +2072,36 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 );
                 return Ok(());
             }
-            println!(
-                "{}",
-                bold(&cyan("Post-Quantum Master Seed Backup (HMAC-SHA256 v1)"))
-            );
+            let title = if val
+                .get("rotated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                "New Post-Quantum Master Seed Generated (BIP-39 24-Word)"
+            } else {
+                "Post-Quantum Master Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
+            };
+            println!("{}", bold(&cyan(title)));
+            if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
+                let list: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
+                if list.len() == 24 {
+                    println!(
+                        "\n  {}",
+                        bold("24-Word Recovery Phrase (write down offline):")
+                    );
+                    for row in 0..6 {
+                        let mut cols = Vec::with_capacity(4);
+                        for col in 0..4 {
+                            let idx = col * 6 + row;
+                            cols.push(format!("{:>2}. {:<12}", idx + 1, yellow(list[idx])));
+                        }
+                        println!("    {}", cols.join("  "));
+                    }
+                    println!();
+                }
+            }
             if let Some(seed) = val.get("masterSeedHex").and_then(|v| v.as_str()) {
-                println!("  Master Seed:    {}", yellow(seed));
+                println!("  Raw Hex Seed:   {}", dim(seed));
             }
             let det = val
                 .get("deterministicVaults")
@@ -2084,7 +2124,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             );
             if leg > 0 {
                 println!(
-                    "  Legacy Random:  {} vault(s) (back up wallet.dat + ssp_vault.json separately)",
+                    "  Legacy Random:  {} vault(s) (back up wallet.dat + pq_vault.json separately)",
                     yellow(&leg.to_string())
                 );
             }
@@ -2095,13 +2135,17 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 println!("\n  {} {w}", yellow("WARNING:"));
             }
             println!(
-                "  {} fluxd-rust pq recover <master_seed_hex>",
+                "  {} fluxd-rust pq recover \"<24-word phrase or 64-hex>\"",
                 dim("Recover on a fresh machine:")
+            );
+            println!(
+                "  {} fluxd-rust pq seed --new",
+                dim("Generate a brand-new PQ seed:")
             );
             return Ok(());
         }
         "recover" | "restore" => {
-            let mut seed_hex: Option<String> = None;
+            let mut seed_tokens: Vec<String> = Vec::new();
             let mut gap_limit: u32 = 20;
             let mut force_count: u32 = 0;
             let mut i = 0;
@@ -2127,21 +2171,22 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     }
                     other if other.starts_with("--") => {
                         return Err(format!(
-                            "unknown option '{other}' (expected: pq recover [seed_hex] [--gap-limit N] [--count N])"
+                            "unknown option '{other}' (expected: pq recover [\"24-word phrase\" | seed_hex] [--gap-limit N] [--count N])"
                         ));
                     }
                     pos => {
-                        if seed_hex.is_none() {
-                            seed_hex = Some(pos.to_string());
-                        } else {
-                            return Err(format!("unexpected extra argument '{pos}'"));
-                        }
+                        seed_tokens.push(pos.to_string());
                     }
                 }
                 i += 1;
             }
+            let seed_input = if seed_tokens.is_empty() {
+                None
+            } else {
+                Some(seed_tokens.join(" "))
+            };
             let params = vec![
-                seed_hex.map(Value::String).unwrap_or(Value::Null),
+                seed_input.map(Value::String).unwrap_or(Value::Null),
                 json!(gap_limit),
                 json!(force_count),
             ];
