@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.1] - 2026-12-10 - Consensus Parity and Security Hardening
+
+Version 0.1.1 adds terminal UI privacy masking, default-hidden 2-of-2 mobile multisig pairing QR codes, and local terminal security hardening for node operators.
+
+### Added
+
+- **Terminal UI Privacy Mode:** Press `Shift+P`, click the footer `Privacy` pill, run `/privacy`, or launch with `--tui-privacy` to mask Standard, 2-of-2 multisig, Post Quantum, and Coin Control balances, addresses, transaction IDs, commit hashes, QR panels, watched FluxNode identities, Setup RPC usernames, and home directory paths across Live Activity, Setup, and Logs while immediately hiding any revealed secrets.
+- **Dimmed 2-of-2 Pairing QR Masking:** Hide private 2-of-2 mobile multisig pairing QRs and pairing identifiers by default behind a dimmed synthetic QR mosaic with a centered `Show Pairing QR (v)` button, refuse QR zoom popups while hidden, and re-hide automatically when switching tabs, switching wallet modes, or enabling Privacy Mode.
+
+### Fixed
+
+- **Terminal UI Auto-Attach, Config, Setup, and Secret Retention Hardening:** Require bare-launch local auto-attach to verify both a live data-directory lock and a per-run owner-only `dashboard.token` checked on `/healthz` without exposing the token; fail closed when `flux.conf` cannot be read or contains malformed Tor or proxy settings during `--tui-attach`; abbreviate home directory paths in the startup banner; require real Flux data-directory markers (`db/`, `flux.conf`, or `.lock`) before the Setup Wizard lists or deletes a directory; drop and re-seal cached unsealed Post Quantum vault state when leaving the Wallet tab or locking the wallet; and zeroize the Post Quantum recovery seed input buffer on close and submit.
+
 ## [0.1.0] - 2026-12-10 - Pure-Rust Flux Full Node
 
 Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-of-Nodes, FluxNode, and Shielded consensus parity alongside a compact storage engine, interactive terminal UI, Post Quantum Hash Vaults, and fail-closed Tor privacy mode.

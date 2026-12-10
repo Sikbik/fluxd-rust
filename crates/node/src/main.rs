@@ -429,6 +429,7 @@ struct Config {
     tui: bool,
     tui_auto_attach: bool,
     tui_start_in_setup: bool,
+    tui_privacy: bool,
     dashboard_addr: Option<SocketAddr>,
     electrum_addr: Option<SocketAddr>,
     esplora_addr: Option<SocketAddr>,
@@ -750,6 +751,7 @@ enum CliAction {
         data_dir: PathBuf,
         network: Network,
         proxy: Option<SocketAddr>,
+        tui_privacy: bool,
     },
     Simple(cli::SimpleCommand),
     SnapshotInspect(PathBuf),
@@ -2071,37 +2073,116 @@ fn set_restrictive_umask() {
 }
 
 const DASHBOARD_ADDR_FILE_NAME: &str = "dashboard.addr";
+const DASHBOARD_TOKEN_FILE_NAME: &str = "dashboard.token";
 
-struct DashboardAddrFileGuard {
-    path: PathBuf,
+struct DashboardFilesGuard {
+    addr_path: PathBuf,
+    token_path: PathBuf,
 }
 
-impl Drop for DashboardAddrFileGuard {
+impl Drop for DashboardFilesGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.addr_path);
+        let _ = fs::remove_file(&self.token_path);
     }
 }
 
-fn probe_fluxd_dashboard_healthz(addr: SocketAddr, timeout: Duration) -> bool {
+fn generate_dashboard_attach_token() -> zeroize::Zeroizing<String> {
+    use rand::RngCore;
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *raw);
+    let mut hex = zeroize::Zeroizing::new(String::with_capacity(64));
+    for byte in raw.iter() {
+        let _ = std::fmt::Write::write_fmt(&mut *hex, format_args!("{byte:02x}"));
+    }
+    hex
+}
+
+fn is_data_dir_locked(data_dir: &Path) -> bool {
+    let lock_path = data_dir.join(DATA_DIR_LOCK_FILE_NAME);
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+fn read_dashboard_attach_token(data_dir: &Path) -> Option<zeroize::Zeroizing<String>> {
+    let token_path = data_dir.join(DASHBOARD_TOKEN_FILE_NAME);
+    let meta = fs::symlink_metadata(&token_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 {
+        return None;
+    }
+    let raw = zeroize::Zeroizing::new(fs::read_to_string(&token_path).ok()?);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+fn probe_fluxd_dashboard_healthz(
+    addr: SocketAddr,
+    attach_token: Option<&str>,
+    timeout: Duration,
+) -> bool {
     let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let req = match attach_token {
+        Some(token) => zeroize::Zeroizing::new(format!(
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\n{}: {token}\r\nConnection: close\r\n\r\n",
+            dashboard::DASHBOARD_ATTACH_TOKEN_HEADER
+        )),
+        None => zeroize::Zeroizing::new(format!(
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )),
+    };
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 1024];
     let Ok(n) = stream.read(&mut buf) else {
         return false;
     };
     let text = String::from_utf8_lossy(&buf[..n]);
     let status_ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
-    status_ok
-        && text
-            .to_ascii_lowercase()
-            .contains("\r\nx-fluxd-service: fluxd-dashboard")
+    if !status_ok {
+        return false;
+    }
+    let head = text.split("\r\n\r\n").next().unwrap_or(&text);
+    let has_service = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("x-fluxd-service")
+                && v.trim().eq_ignore_ascii_case("fluxd-dashboard")
+        })
+    });
+    if !has_service {
+        return false;
+    }
+    if attach_token.is_some() {
+        head.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("x-fluxd-attach-verified") && v.trim() == "1"
+            })
+        })
+    } else {
+        true
+    }
 }
 
 fn normalize_local_dashboard_probe_addr(addr: SocketAddr) -> Option<SocketAddr> {
@@ -2133,24 +2214,93 @@ fn discover_local_dashboard_addr(
     data_dir: &Path,
     explicit: Option<SocketAddr>,
 ) -> Option<SocketAddr> {
+    if !is_data_dir_locked(data_dir) {
+        return None;
+    }
+    let token = read_dashboard_attach_token(data_dir)?;
     if let Some(addr) = explicit.and_then(normalize_local_dashboard_probe_addr) {
-        return probe_fluxd_dashboard_healthz(addr, Duration::from_millis(200)).then_some(addr);
+        return probe_fluxd_dashboard_healthz(
+            addr,
+            Some(token.as_str()),
+            Duration::from_millis(200),
+        )
+        .then_some(addr);
     }
     let addr_file = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
-    if let Ok(raw) = fs::read_to_string(&addr_file) {
-        if let Some(addr) = raw
-            .trim()
-            .parse::<SocketAddr>()
-            .ok()
-            .and_then(normalize_local_dashboard_probe_addr)
-        {
-            if probe_fluxd_dashboard_healthz(addr, Duration::from_millis(200)) {
-                return Some(addr);
+    if let Ok(meta) = fs::symlink_metadata(&addr_file) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            if let Ok(raw) = fs::read_to_string(&addr_file) {
+                if let Some(addr) = raw
+                    .trim()
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .and_then(normalize_local_dashboard_probe_addr)
+                {
+                    if probe_fluxd_dashboard_healthz(
+                        addr,
+                        Some(token.as_str()),
+                        Duration::from_millis(200),
+                    ) {
+                        return Some(addr);
+                    }
+                }
             }
         }
     }
     let fallback = SocketAddr::from(([127, 0, 0, 1], 18080));
-    probe_fluxd_dashboard_healthz(fallback, Duration::from_millis(150)).then_some(fallback)
+    probe_fluxd_dashboard_healthz(fallback, Some(token.as_str()), Duration::from_millis(150))
+        .then_some(fallback)
+}
+
+fn resolve_tui_attach_proxy(
+    conf_path: &Path,
+    cli_proxy: Option<SocketAddr>,
+    cli_tor: bool,
+    cli_tor_listen: bool,
+    cli_privacy_override: bool,
+) -> Option<SocketAddr> {
+    let mut attach_proxy = cli_proxy;
+    let mut attach_tor = cli_tor || cli_tor_listen;
+    if !cli_privacy_override {
+        match load_flux_conf(conf_path) {
+            Ok(Some(conf)) => {
+                if let Some(raw) = conf.get("proxy").and_then(|v| v.last()) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        match trimmed.parse::<SocketAddr>() {
+                            Ok(parsed) => attach_proxy = Some(parsed),
+                            Err(_) => {
+                                // Malformed proxy= in flux.conf: fail closed as Tor/privacy active.
+                                attach_tor = true;
+                            }
+                        }
+                    }
+                }
+                if attach_proxy.is_none() {
+                    if let Some(raw) = conf.get("tor").and_then(|v| v.last()) {
+                        match parse_conf_bool(raw) {
+                            Some(false) => {}
+                            Some(true) | None => attach_tor = true,
+                        }
+                    }
+                    if let Some(raw) = conf.get("torlisten").and_then(|v| v.last()) {
+                        match parse_conf_bool(raw) {
+                            Some(false) => {}
+                            Some(true) | None => attach_tor = true,
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                // Reading or parsing flux.conf failed: fail closed so non-loopback attach is refused.
+                attach_tor = true;
+            }
+        }
+    }
+    attach_proxy.or_else(|| {
+        attach_tor.then(|| SocketAddr::from(([127, 0, 0, 1], socks5::DEFAULT_TOR_SOCKS_PORTS[0])))
+    })
 }
 
 pub async fn run_entry(default_tui: bool) -> Result<(), String> {
@@ -2196,6 +2346,7 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             data_dir,
             network,
             proxy,
+            tui_privacy,
         } => {
             if let Some(proxy_addr) = proxy {
                 let _ = P2P_PROXY.set(proxy_addr);
@@ -2205,7 +2356,7 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
                     ));
                 }
             }
-            tui::run_remote_tui(endpoint, data_dir, network)?;
+            tui::run_remote_tui(endpoint, data_dir, network, tui_privacy)?;
             Ok(())
         }
         CliAction::Run(config) => {
@@ -2224,6 +2375,7 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
                         format!("http://{probe_addr}"),
                         config.data_dir,
                         config.network,
+                        config.tui_privacy,
                     )?;
                     return Ok(());
                 }
@@ -2266,7 +2418,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         config.network,
         config.node_mode.as_str(),
         config.profile.as_str(),
-        config.data_dir.display()
+        tui_features::abbreviate_home_path(&config.data_dir)
     );
     let params = Arc::new(chain_params(config.network));
     let network = config.network;
@@ -2331,6 +2483,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let tui_data_dir = config.data_dir.clone();
         let tui_conf_path = config.conf_path.clone();
         let tui_start_in_setup = config.tui_start_in_setup;
+        let tui_privacy = config.tui_privacy;
         let header_lead = config.header_lead;
         let peer_registry = Arc::clone(&peer_registry);
         let net_totals = Arc::clone(&net_totals);
@@ -2342,6 +2495,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 tui_data_dir,
                 tui_conf_path,
                 tui_start_in_setup,
+                tui_privacy,
                 header_lead,
                 peer_registry,
                 net_totals,
@@ -3489,13 +3643,31 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         );
     }
 
-    let _dashboard_addr_guard = if let Some(addr) = dashboard_addr {
+    let _dashboard_files_guard = if let Some(addr) = dashboard_addr {
         let _ = DASHBOARD_ADDR.set(addr);
         if config.esplora_enabled {
             ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
         }
         let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
-        let _ = fs::write(&dash_addr_path, format!("{addr}\n"));
+        if let Err(err) =
+            wallet::write_private_file_atomic(&dash_addr_path, format!("{addr}\n").as_bytes())
+        {
+            log_warn!("failed to write {}: {err}", dash_addr_path.display());
+        }
+        let dash_token_path = data_dir.join(DASHBOARD_TOKEN_FILE_NAME);
+        let attach_token = Arc::new(generate_dashboard_attach_token());
+        let token_payload = zeroize::Zeroizing::new(format!("{}\n", attach_token.as_str()));
+        let serve_attach_token =
+            match wallet::write_private_file_atomic(&dash_token_path, token_payload.as_bytes()) {
+                Ok(()) => Some(Arc::clone(&attach_token)),
+                Err(err) => {
+                    log_warn!(
+                        "failed to write {}: {err} (local TUI auto-attach disabled)",
+                        dash_token_path.display()
+                    );
+                    None
+                }
+            };
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
         let sync_metrics = Arc::clone(&sync_metrics);
@@ -3532,6 +3704,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     start_time,
                     esplora_ctx,
                     esplora_enabled,
+                    serve_attach_token,
                     dash_shutdown,
                 )
                 .await
@@ -3540,8 +3713,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 }
             });
         });
-        Some(DashboardAddrFileGuard {
-            path: dash_addr_path,
+        Some(DashboardFilesGuard {
+            addr_path: dash_addr_path,
+            token_path: dash_token_path,
         })
     } else {
         None
@@ -12858,6 +13032,7 @@ where
     let mut status_interval_set = false;
     let mut tui = default_tui && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut tui_explicit = false;
+    let mut tui_privacy = false;
     let mut tui_attach: Option<String> = None;
     let mut dashboard_addr: Option<SocketAddr> = None;
     let mut electrum_addr: Option<SocketAddr> = None;
@@ -13848,6 +14023,9 @@ where
                 tui = true;
                 tui_explicit = true;
             }
+            "--tui-privacy" => {
+                tui_privacy = true;
+            }
             "--tui-attach" | "--attach" => {
                 let value = args.next().ok_or_else(|| {
                     format!("missing value for --tui-attach\n{}", cli::short_usage())
@@ -14100,36 +14278,16 @@ where
     }
     let data_dir_for_attach = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
     if let Some(endpoint) = tui_attach {
-        let mut attach_proxy = proxy;
-        let mut attach_tor = tor || tor_listen;
-        if !proxy_set && !tor_set && !tor_listen_set {
-            let attach_conf = conf_path
-                .clone()
-                .unwrap_or_else(|| data_dir_for_attach.join("flux.conf"));
-            if let Ok(Some(conf)) = load_flux_conf(&attach_conf) {
-                if let Some(raw) = conf.get("proxy").and_then(|v| v.last()) {
-                    if let Ok(parsed) = raw.trim().parse::<SocketAddr>() {
-                        attach_proxy = Some(parsed);
-                    }
-                }
-                if attach_proxy.is_none() {
-                    if let Some(raw) = conf.get("tor").and_then(|v| v.last()) {
-                        if matches!(parse_conf_bool(raw), Some(true)) {
-                            attach_tor = true;
-                        }
-                    }
-                    if let Some(raw) = conf.get("torlisten").and_then(|v| v.last()) {
-                        if matches!(parse_conf_bool(raw), Some(true)) {
-                            attach_tor = true;
-                        }
-                    }
-                }
-            }
-        }
-        let resolved_attach_proxy = attach_proxy.or_else(|| {
-            attach_tor
-                .then(|| SocketAddr::from(([127, 0, 0, 1], socks5::DEFAULT_TOR_SOCKS_PORTS[0])))
-        });
+        let attach_conf = conf_path
+            .clone()
+            .unwrap_or_else(|| data_dir_for_attach.join("flux.conf"));
+        let resolved_attach_proxy = resolve_tui_attach_proxy(
+            &attach_conf,
+            proxy,
+            tor,
+            tor_listen,
+            proxy_set || tor_set || tor_listen_set,
+        );
         logging::init(logging::LogConfig {
             level: log_level,
             format: log_format,
@@ -14140,6 +14298,7 @@ where
             data_dir: data_dir_for_attach,
             network,
             proxy: resolved_attach_proxy,
+            tui_privacy,
         });
     }
 
@@ -15540,6 +15699,7 @@ where
             headless_set,
         ),
         tui_start_in_setup,
+        tui_privacy,
         dashboard_addr,
         electrum_addr,
         esplora_addr,
@@ -15987,6 +16147,7 @@ fn usage() -> String {
         "  --fee-estimates-persist-interval  Persist fee estimates every N seconds (0 disables, default: 300)",
         "  --status-interval  Status log interval in seconds (default: 15, 0 disables)",
         "  --tui  Launch terminal UI monitor (default for fluxd; use fluxd-cli for headless)",
+        "  --tui-privacy  Start TUI with Privacy Mode enabled (masks balances, addresses, QRs, and home paths)",
         "  --tui-attach  Launch TUI monitor in remote attach mode via http://HOST[:PORT]/stats (default port: 8080)",
         "  --db-cache-mb  Fjall block cache size in MiB (default: 256)",
         "  --db-write-buffer-mb  Fjall max write buffer in MiB (default: 2048)",
@@ -18403,5 +18564,238 @@ mod tests {
             normalize_local_dashboard_probe_addr("198.51.100.10:18080".parse().unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn auto_attach_requires_live_lock_and_verified_dashboard_token_d_l11() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-auto-attach-d-l11-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create dir");
+        let token = Arc::new(generate_dashboard_attach_token());
+        assert_eq!(token.len(), 64);
+
+        // Start a real local dashboard server bound to an ephemeral loopback port with `token`.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (addr, shutdown_tx, srv_handle) = rt.block_on(async {
+            let store = Arc::new(MemoryStore::new());
+            let blocks = FlatFileStore::new(&dir, 1024 * 1024).expect("blocks");
+            let undo = FlatFileStore::new_with_prefix(&dir, "undo", 1024 * 1024).expect("undo");
+            let chainstate = Arc::new(ChainState::new(store, blocks, undo));
+            let mempool = Arc::new(Mutex::new(mempool::Mempool::new(1024 * 1024)));
+            let params = Arc::new(chain_params(Network::Regtest));
+            let flags = ValidationFlags::default();
+            let mempool_policy = Arc::new(mempool::MempoolPolicy::standard(100, false));
+            let mempool_metrics = Arc::new(stats::MempoolMetrics::default());
+            let fee_estimator = Arc::new(Mutex::new(fee_estimator::FeeEstimator::new(100)));
+            let (tx_announce, _) = tokio::sync::broadcast::channel(8);
+            let (block_announce, _) = tokio::sync::broadcast::channel(8);
+            let esplora_ctx = Arc::new(electrum::ElectrumContext {
+                chainstate: Arc::clone(&chainstate),
+                mempool: Arc::clone(&mempool),
+                mempool_policy,
+                mempool_metrics: Arc::clone(&mempool_metrics),
+                fee_estimator,
+                mempool_flags: flags,
+                chain_params: Arc::clone(&params),
+                tx_announce,
+                block_announce,
+                header_cp_cache: Arc::new(electrum::HeaderCheckpointCache::default()),
+                touched_cache: Arc::new(electrum::TouchedScripthashCache::default()),
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let srv = tokio::spawn(dashboard::serve_dashboard_with_listener(
+                listener,
+                chainstate,
+                Arc::new(Store::memory()),
+                Arc::new(stats::SyncMetrics::default()),
+                Arc::new(stats::HeaderMetrics::default()),
+                Arc::new(fluxd_chainstate::validation::ValidationMetrics::default()),
+                Arc::new(fluxd_chainstate::metrics::ConnectMetrics::default()),
+                mempool,
+                mempool_metrics,
+                Arc::new(NetTotals::default()),
+                Arc::new(PeerRegistry::default()),
+                Network::Regtest,
+                Backend::Memory,
+                Instant::now(),
+                esplora_ctx,
+                false,
+                Some(Arc::clone(&token)),
+                shutdown_rx,
+            ));
+            (addr, shutdown_tx, srv)
+        });
+
+        let addr_path = dir.join(DASHBOARD_ADDR_FILE_NAME);
+        let token_path = dir.join(DASHBOARD_TOKEN_FILE_NAME);
+        wallet::write_private_file_atomic(&addr_path, format!("{addr}\n").as_bytes())
+            .expect("write addr");
+        wallet::write_private_file_atomic(&token_path, format!("{}\n", token.as_str()).as_bytes())
+            .expect("write token");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "dashboard.token must be 0600");
+        }
+
+        // Run the async server on a background thread while executing blocking probes.
+        let srv_thread = std::thread::spawn(move || {
+            let _ = rt.block_on(srv_handle);
+        });
+
+        // 1. Without a live data-dir lock, auto-attach MUST return None even with valid token.
+        assert_eq!(
+            discover_local_dashboard_addr(&dir, Some(addr)),
+            None,
+            "unlocked data dir must never auto-attach"
+        );
+
+        // 2. Acquire the live data-dir lock.
+        let lock_guard = lock_data_dir(&dir).expect("lock data dir");
+        assert!(is_data_dir_locked(&dir));
+
+        // 3. With live lock + matching token, auto-attach succeeds (both explicit and addr-file).
+        assert_eq!(discover_local_dashboard_addr(&dir, Some(addr)), Some(addr));
+        assert_eq!(discover_local_dashboard_addr(&dir, None), Some(addr));
+
+        // 4. With wrong token, auto-attach MUST fail.
+        wallet::write_private_file_atomic(&token_path, b"deadbeef\n").expect("write wrong token");
+        assert_eq!(
+            discover_local_dashboard_addr(&dir, Some(addr)),
+            None,
+            "mismatched token must refuse auto-attach"
+        );
+
+        // 5. With missing token file, auto-attach MUST fail.
+        fs::remove_file(&token_path).expect("remove token");
+        assert_eq!(
+            discover_local_dashboard_addr(&dir, Some(addr)),
+            None,
+            "missing token file must refuse auto-attach"
+        );
+
+        // 6. Guard removes both dashboard.addr and dashboard.token on clean shutdown drop.
+        wallet::write_private_file_atomic(&token_path, format!("{}\n", token.as_str()).as_bytes())
+            .expect("rewrite token");
+        {
+            let _guard = DashboardFilesGuard {
+                addr_path: addr_path.clone(),
+                token_path: token_path.clone(),
+            };
+        }
+        assert!(!addr_path.exists());
+        assert!(!token_path.exists());
+
+        drop(lock_guard);
+        let _ = shutdown_tx.send(true);
+        let _ = srv_thread.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tui_attach_tor_policy_fails_closed_on_conf_errors_and_malformed_proxy_d_l12() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-tui-attach-d-l12-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create dir");
+        let conf = dir.join("flux.conf");
+
+        // 1. Missing flux.conf -> clearnet allowed (None).
+        assert_eq!(
+            resolve_tui_attach_proxy(&conf, None, false, false, false),
+            None
+        );
+
+        // 2. Valid clearnet flux.conf -> None.
+        fs::write(&conf, "mainnet=1\nmaxconnections=64\n").unwrap();
+        assert_eq!(
+            resolve_tui_attach_proxy(&conf, None, false, false, false),
+            None
+        );
+
+        // 3. Valid proxy= in flux.conf -> returns parsed proxy.
+        fs::write(&conf, "proxy=127.0.0.1:9150\n").unwrap();
+        assert_eq!(
+            resolve_tui_attach_proxy(&conf, None, false, false, false),
+            Some("127.0.0.1:9150".parse().unwrap())
+        );
+
+        // 4. Malformed proxy= in flux.conf -> fails closed (privacy mode active).
+        fs::write(&conf, "proxy=not-a-valid-socket\n").unwrap();
+        assert!(
+            resolve_tui_attach_proxy(&conf, None, false, false, false).is_some(),
+            "malformed proxy= must fail closed"
+        );
+
+        // 5. Malformed tor= in flux.conf -> fails closed.
+        fs::write(&conf, "tor=maybe\n").unwrap();
+        assert!(
+            resolve_tui_attach_proxy(&conf, None, false, false, false).is_some(),
+            "malformed tor= must fail closed"
+        );
+
+        // 6. Unreadable / invalid UTF-8 flux.conf -> fails closed.
+        fs::write(&conf, [0xffu8, 0xfe, 0xfd]).unwrap();
+        assert!(
+            resolve_tui_attach_proxy(&conf, None, false, false, false).is_some(),
+            "invalid UTF-8 flux.conf must fail closed"
+        );
+        // End-to-end parse_args_from with --tui-attach and invalid flux.conf carries fail-closed proxy.
+        let action = parse_args_from(
+            vec![
+                "--datadir".to_string(),
+                dir.display().to_string(),
+                "--tui-attach".to_string(),
+                "http://198.51.100.20:18080".to_string(),
+                "--tui-privacy".to_string(),
+            ],
+            false,
+        )
+        .expect("parse attach args");
+        match action {
+            CliAction::TuiAttach {
+                proxy, tui_privacy, ..
+            } => {
+                assert!(
+                    proxy.is_some(),
+                    "corrupt flux.conf must engage fail-closed proxy policy for --tui-attach"
+                );
+                assert!(
+                    tui_privacy,
+                    "--tui-privacy flag must propagate to TuiAttach"
+                );
+            }
+            _ => panic!("expected CliAction::TuiAttach"),
+        }
+
+        // 7. Directory at flux.conf path (read error) -> fails closed.
+        fs::remove_file(&conf).unwrap();
+        fs::create_dir(&conf).unwrap();
+        assert!(
+            resolve_tui_attach_proxy(&conf, None, false, false, false).is_some(),
+            "unreadable flux.conf directory must fail closed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -30,6 +30,19 @@ const MAX_DASHBOARD_CONNECTIONS: usize = 64;
 const MAX_DASHBOARD_CONNS_PER_IP: usize = 16;
 const DASHBOARD_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DASHBOARD_SERVICE_HEADER: (&str, &str) = ("X-Fluxd-Service", "fluxd-dashboard");
+pub(crate) const DASHBOARD_ATTACH_TOKEN_HEADER: &str = "X-Fluxd-Attach-Token";
+pub(crate) const DASHBOARD_ATTACH_VERIFIED_HEADER: (&str, &str) = ("X-Fluxd-Attach-Verified", "1");
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
@@ -49,6 +62,7 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
     esplora_enabled: bool,
+    attach_token: Option<Arc<zeroize::Zeroizing<String>>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
@@ -79,13 +93,14 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
         start_time,
         esplora_ctx,
         esplora_enabled,
+        attach_token,
         shutdown,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>(
+pub(crate) async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>(
     listener: TcpListener,
     chainstate: Arc<ChainState<S>>,
     store: Arc<Store>,
@@ -102,6 +117,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
     esplora_enabled: bool,
+    attach_token: Option<Arc<zeroize::Zeroizing<String>>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let bound_addr = listener
@@ -155,6 +171,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
         let esplora_ctx = Arc::clone(&esplora_ctx);
+        let attach_token = attach_token.as_ref().map(Arc::clone);
         let ip_cost_tracker = Arc::clone(&ip_cost_tracker);
         tokio::spawn(async move {
             let _permit = permit;
@@ -178,6 +195,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
                 start_time,
                 esplora_ctx,
                 esplora_enabled,
+                attach_token,
                 ip_cost_tracker,
             )
             .await
@@ -270,6 +288,7 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
     esplora_enabled: bool,
+    attach_token: Option<Arc<zeroize::Zeroizing<String>>>,
     ip_cost_tracker: Arc<PerIpCostTracker>,
 ) -> Result<(), String> {
     let max_body_bytes = if esplora_enabled {
@@ -706,6 +725,14 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     };
 
     let is_healthz = matches!((method, path), ("GET", "/healthz"));
+    let attach_verified = is_healthz
+        && attach_token.as_deref().is_some_and(|expected| {
+            !expected.is_empty()
+                && parsed
+                    .attach_token
+                    .as_deref()
+                    .is_some_and(|supplied| ct_eq(expected.as_bytes(), supplied.as_bytes()))
+        });
     let response = if is_html {
         build_response_with_headers(
             status,
@@ -715,6 +742,13 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 ("Content-Security-Policy", explorer_ui::EXPLORER_CSP_HEADER),
                 ("Referrer-Policy", "no-referrer"),
             ],
+        )
+    } else if is_healthz && attach_verified {
+        build_response_with_headers(
+            status,
+            content_type,
+            &body,
+            &[DASHBOARD_SERVICE_HEADER, DASHBOARD_ATTACH_VERIFIED_HEADER],
         )
     } else if is_healthz {
         build_response_with_headers(status, content_type, &body, &[DASHBOARD_SERVICE_HEADER])
@@ -1011,6 +1045,7 @@ mod tests {
             Instant::now(),
             Arc::clone(&esplora_ctx),
             false,
+            None,
             shutdown_rx,
         ));
 
@@ -1327,9 +1362,13 @@ mod tests {
 
         // Spawn a short-lived server loop handling 5 requests with Esplora explicitly opted in
         // and a tight per-IP cost budget so we can verify both Esplora routes and 429 throttling.
-        let ip_cost_tracker = Arc::new(PerIpCostTracker::new(22.0, 0.0));
+        let test_attach_token = Arc::new(zeroize::Zeroizing::new(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ));
+        let ip_cost_tracker = Arc::new(PerIpCostTracker::new(23.0, 0.0));
+        let srv_token = Arc::clone(&test_attach_token);
         let srv = tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..7 {
                 let (stream, remote_addr) = listener.accept().await.unwrap();
                 handle_connection(
                     stream,
@@ -1350,6 +1389,7 @@ mod tests {
                     start_time,
                     Arc::clone(&esplora_ctx),
                     true,
+                    Some(Arc::clone(&srv_token)),
                     Arc::clone(&ip_cost_tracker),
                 )
                 .await
@@ -1394,7 +1434,7 @@ mod tests {
         s3.read_to_string(&mut r3).await.unwrap();
         assert!(r3.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
 
-        // 4. GET /healthz emits X-Fluxd-Service: fluxd-dashboard (cost 0.5 -> remaining 10.5)
+        // 4. GET /healthz emits X-Fluxd-Service: fluxd-dashboard without leaking token or setting verified (cost 0.5 -> remaining 11.5)
         let mut s4 = tokio::net::TcpStream::connect(addr).await.unwrap();
         s4.write_all(format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
             .await
@@ -1403,6 +1443,42 @@ mod tests {
         s4.read_to_string(&mut r4).await.unwrap();
         assert!(r4.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(r4.contains("X-Fluxd-Service: fluxd-dashboard"));
+        assert!(!r4.contains("X-Fluxd-Attach-Verified"));
+        assert!(!r4.contains(test_attach_token.as_str()));
+
+        // 4b. GET /healthz with wrong X-Fluxd-Attach-Token must NOT verify (cost 0.5 -> remaining 11.0)
+        let mut s4b = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s4b.write_all(
+            format!(
+                "GET /healthz HTTP/1.1\r\nHost: {addr}\r\n{DASHBOARD_ATTACH_TOKEN_HEADER}: wrongtoken\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r4b = String::new();
+        s4b.read_to_string(&mut r4b).await.unwrap();
+        assert!(r4b.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r4b.contains("X-Fluxd-Service: fluxd-dashboard"));
+        assert!(!r4b.contains("X-Fluxd-Attach-Verified"));
+
+        // 4c. GET /healthz with matching X-Fluxd-Attach-Token emits X-Fluxd-Attach-Verified: 1 without echoing token (cost 0.5 -> remaining 10.5)
+        let mut s4c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s4c.write_all(
+            format!(
+                "GET /healthz HTTP/1.1\r\nHost: {addr}\r\n{DASHBOARD_ATTACH_TOKEN_HEADER}: {}\r\n\r\n",
+                test_attach_token.as_str()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r4c = String::new();
+        s4c.read_to_string(&mut r4c).await.unwrap();
+        assert!(r4c.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r4c.contains("X-Fluxd-Service: fluxd-dashboard"));
+        assert!(r4c.contains("X-Fluxd-Attach-Verified: 1"));
+        assert!(!r4c.contains(test_attach_token.as_str()));
 
         // 5. GET /esplora/address/t1abc/txs (cost 15.0 > remaining 10.5) -> 429 Too Many Requests
         let mut s5 = tokio::net::TcpStream::connect(addr).await.unwrap();
