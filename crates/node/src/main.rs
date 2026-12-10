@@ -60,6 +60,7 @@ pub mod pq_timelock;
 pub mod pq_vault;
 mod rpc;
 mod socks5;
+mod splash;
 pub mod ssp;
 pub mod ssp_relay;
 mod stats;
