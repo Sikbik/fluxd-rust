@@ -1699,6 +1699,11 @@ fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), 
     if !has_dashboard {
         cmd.args(["--dashboard-addr", "127.0.0.1:18080"]);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
