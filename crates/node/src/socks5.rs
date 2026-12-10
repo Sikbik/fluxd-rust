@@ -1,18 +1,21 @@
-//! Pure-Rust RFC 1928 SOCKS5 client for Tor / `.onion` v3 and proxied P2P connections.
+//! Pure-Rust RFC 1928 / RFC 1929 SOCKS5 client for Tor / `.onion` v3 and proxied P2P connections.
 //!
-//! Zero external crate dependencies beyond `tokio` (already in the workspace).
+//! Uses only workspace-standard `tokio` and `rand` (for per-connection RFC 1929 Tor stream isolation).
 //! Hostname connections always use `ATYP=0x03` so `.onion` v3 and DNS names
 //! resolve exclusively inside Tor / the SOCKS5 proxy with zero local DNS leaks.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{timeout_at, Duration, Instant};
 
 const SOCKS5_VERSION: u8 = 0x05;
 const AUTH_NO_AUTH: u8 = 0x00;
+const AUTH_USER_PASS: u8 = 0x02;
 const AUTH_NO_ACCEPTABLE: u8 = 0xff;
+const RFC1929_VERSION: u8 = 0x01;
 const CMD_CONNECT: u8 = 0x01;
 const RSV_ZERO: u8 = 0x00;
 
@@ -38,12 +41,80 @@ fn reply_code_description(rep: u8) -> &'static str {
     }
 }
 
-async fn perform_greeting(stream: &mut TcpStream, proxy: SocketAddr) -> Result<(), String> {
-    let greeting = [SOCKS5_VERSION, 0x01, AUTH_NO_AUTH];
+fn encode_hex_8(bytes: [u8; 8]) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, b) in bytes.into_iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
+async fn perform_rfc1929_stream_isolation_auth(
+    stream: &mut TcpStream,
+    proxy: SocketAddr,
+) -> Result<(), String> {
+    let mut entropy = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut entropy);
+    let mut user_raw = [0u8; 8];
+    let mut pass_raw = [0u8; 8];
+    user_raw.copy_from_slice(&entropy[..8]);
+    pass_raw.copy_from_slice(&entropy[8..]);
+    let user = encode_hex_8(user_raw);
+    let pass = encode_hex_8(pass_raw);
+
+    let mut auth_req = [0u8; 1 + 1 + 16 + 1 + 16];
+    auth_req[0] = RFC1929_VERSION;
+    auth_req[1] = user.len() as u8;
+    auth_req[2..18].copy_from_slice(&user);
+    auth_req[18] = pass.len() as u8;
+    auth_req[19..35].copy_from_slice(&pass);
+
     stream
-        .write_all(&greeting)
+        .write_all(&auth_req)
         .await
-        .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+        .map_err(|err| format!("SOCKS5 proxy {proxy} RFC 1929 auth write failed: {err}"))?;
+
+    let mut auth_resp = [0u8; 2];
+    stream
+        .read_exact(&mut auth_resp)
+        .await
+        .map_err(|err| format!("SOCKS5 proxy {proxy} RFC 1929 auth read failed: {err}"))?;
+
+    if auth_resp[0] != RFC1929_VERSION {
+        return Err(format!(
+            "SOCKS5 proxy {proxy} returned invalid RFC 1929 auth version 0x{:02x}",
+            auth_resp[0]
+        ));
+    }
+    if auth_resp[1] != 0x00 {
+        return Err(format!(
+            "SOCKS5 proxy {proxy} rejected RFC 1929 stream-isolation auth (status 0x{:02x})",
+            auth_resp[1]
+        ));
+    }
+    Ok(())
+}
+
+async fn perform_greeting(
+    stream: &mut TcpStream,
+    proxy: SocketAddr,
+    offer_stream_isolation: bool,
+) -> Result<(), String> {
+    if offer_stream_isolation {
+        let greeting = [SOCKS5_VERSION, 0x02, AUTH_NO_AUTH, AUTH_USER_PASS];
+        stream
+            .write_all(&greeting)
+            .await
+            .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+    } else {
+        let greeting = [SOCKS5_VERSION, 0x01, AUTH_NO_AUTH];
+        stream
+            .write_all(&greeting)
+            .await
+            .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+    }
 
     let mut resp = [0u8; 2];
     stream
@@ -57,18 +128,18 @@ async fn perform_greeting(stream: &mut TcpStream, proxy: SocketAddr) -> Result<(
             resp[0]
         ));
     }
-    if resp[1] == AUTH_NO_ACCEPTABLE {
-        return Err(format!(
-            "SOCKS5 proxy {proxy} rejected no-authentication method"
-        ));
+    match resp[1] {
+        AUTH_NO_AUTH => Ok(()),
+        AUTH_USER_PASS if offer_stream_isolation => {
+            perform_rfc1929_stream_isolation_auth(stream, proxy).await
+        }
+        AUTH_NO_ACCEPTABLE => Err(format!(
+            "SOCKS5 proxy {proxy} rejected offered authentication methods"
+        )),
+        other => Err(format!(
+            "SOCKS5 proxy {proxy} selected unsupported auth method 0x{other:02x}"
+        )),
     }
-    if resp[1] != AUTH_NO_AUTH {
-        return Err(format!(
-            "SOCKS5 proxy {proxy} selected unsupported auth method 0x{:02x}",
-            resp[1]
-        ));
-    }
-    Ok(())
 }
 
 async fn read_connect_reply(
@@ -85,6 +156,12 @@ async fn read_connect_reply(
         return Err(format!(
             "SOCKS5 proxy {proxy} returned invalid reply version 0x{:02x}",
             header[0]
+        ));
+    }
+    if header[2] != RSV_ZERO {
+        return Err(format!(
+            "SOCKS5 proxy {proxy} returned non-zero RSV byte 0x{:02x} in reply",
+            header[2]
         ));
     }
     let rep = header[1];
@@ -105,6 +182,11 @@ async fn read_connect_reply(
             stream.read_exact(&mut len_byte).await.map_err(|err| {
                 format!("SOCKS5 proxy {proxy} reply domain length read failed: {err}")
             })?;
+            if len_byte[0] == 0 {
+                return Err(format!(
+                    "SOCKS5 proxy {proxy} returned empty domain in ATYP=0x03 reply"
+                ));
+            }
             usize::from(len_byte[0]) + 2
         }
         other => {
@@ -137,7 +219,7 @@ pub async fn connect_via_socks5_addr(
             .map_err(|err| format!("failed to connect to SOCKS5 proxy {proxy}: {err}"))?;
         let _ = stream.set_nodelay(true);
 
-        perform_greeting(&mut stream, proxy).await?;
+        perform_greeting(&mut stream, proxy, true).await?;
 
         let mut req = [0u8; 22];
         req[0] = SOCKS5_VERSION;
@@ -201,7 +283,7 @@ pub async fn connect_via_socks5_host(
             .map_err(|err| format!("failed to connect to SOCKS5 proxy {proxy}: {err}"))?;
         let _ = stream.set_nodelay(true);
 
-        perform_greeting(&mut stream, proxy).await?;
+        perform_greeting(&mut stream, proxy, true).await?;
 
         let host_bytes = host.as_bytes();
         let mut req = [0u8; 4 + 1 + 255 + 2];
@@ -236,7 +318,7 @@ pub async fn probe_socks5_proxy(proxy: SocketAddr, timeout: Duration) -> bool {
     let fut = async {
         let mut stream = TcpStream::connect(proxy).await.ok()?;
         let _ = stream.set_nodelay(true);
-        perform_greeting(&mut stream, proxy).await.ok()?;
+        perform_greeting(&mut stream, proxy, false).await.ok()?;
         Some(())
     };
     matches!(timeout_at(deadline, fut).await, Ok(Some(())))
@@ -300,11 +382,11 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
         let handle = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
-            let mut greeting = [0u8; 3];
+            let mut greeting = [0u8; 4];
             sock.read_exact(&mut greeting)
                 .await
                 .map_err(|e| e.to_string())?;
-            if greeting != [0x05, 0x01, 0x00] {
+            if greeting != [0x05, 0x02, 0x00, 0x02] {
                 return Err(format!("unexpected greeting: {greeting:?}"));
             }
             sock.write_all(&[0x05, 0x00])
@@ -515,6 +597,157 @@ mod tests {
         });
         assert!(!probe_socks5_proxy(auth_addr, Duration::from_secs(2)).await);
         auth_server.await.expect("join");
+    }
+
+    #[tokio::test]
+    async fn socks5_rfc1929_stream_isolation_auth_and_randomization() {
+        async fn run_isolated_roundtrip(
+            auth_reply: [u8; 2],
+        ) -> (
+            Result<TcpStream, String>,
+            tokio::task::JoinHandle<Result<(String, String), String>>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let proxy = listener.local_addr().expect("addr");
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
+                let mut greeting = [0u8; 4];
+                sock.read_exact(&mut greeting)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if greeting != [0x05, 0x02, 0x00, 0x02] {
+                    return Err(format!("unexpected greeting: {greeting:?}"));
+                }
+                // Select RFC 1929 username/password stream isolation.
+                sock.write_all(&[0x05, 0x02])
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                let mut auth_hdr = [0u8; 2];
+                sock.read_exact(&mut auth_hdr)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if auth_hdr[0] != 0x01 || auth_hdr[1] != 16 {
+                    return Err(format!("unexpected RFC 1929 user header: {auth_hdr:?}"));
+                }
+                let mut user = [0u8; 16];
+                sock.read_exact(&mut user)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut plen = [0u8; 1];
+                sock.read_exact(&mut plen)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if plen[0] != 16 {
+                    return Err(format!("unexpected RFC 1929 pass len: {}", plen[0]));
+                }
+                let mut pass = [0u8; 16];
+                sock.read_exact(&mut pass)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                sock.write_all(&auth_reply)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                if auth_reply == [0x01, 0x00] {
+                    let mut req = [0u8; 10];
+                    sock.read_exact(&mut req).await.map_err(|e| e.to_string())?;
+                    sock.write_all(&[0x05, 0x00, 0x00, ATYP_IPV4, 127, 0, 0, 1, 0x23, 0x5a])
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    sock.write_all(b"ISOLATED")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+
+                let u = String::from_utf8(user.to_vec()).map_err(|e| e.to_string())?;
+                let p = String::from_utf8(pass.to_vec()).map_err(|e| e.to_string())?;
+                Ok((u, p))
+            });
+
+            let target: SocketAddr = "45.33.32.156:16125".parse().unwrap();
+            let res = connect_via_socks5_addr(proxy, target, Duration::from_secs(2)).await;
+            (res, srv)
+        }
+
+        let (res1, srv1) = run_isolated_roundtrip([0x01, 0x00]).await;
+        let mut s1 = res1.expect("first isolated connection succeeds");
+        let mut banner = [0u8; 8];
+        s1.read_exact(&mut banner).await.expect("banner");
+        assert_eq!(&banner, b"ISOLATED");
+        let (u1, p1) = srv1.await.expect("join1").expect("srv1 ok");
+        assert_eq!(u1.len(), 16);
+        assert_eq!(p1.len(), 16);
+        assert!(u1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(p1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let (res2, srv2) = run_isolated_roundtrip([0x01, 0x00]).await;
+        let _s2 = res2.expect("second isolated connection succeeds");
+        let (u2, p2) = srv2.await.expect("join2").expect("srv2 ok");
+        assert_ne!(
+            (u1, p1),
+            (u2, p2),
+            "per-connection RFC 1929 credentials must be freshly randomized"
+        );
+
+        // Non-zero RFC 1929 status must fail cleanly.
+        let (res_fail, srv_fail) = run_isolated_roundtrip([0x01, 0x01]).await;
+        let err = res_fail.expect_err("RFC 1929 status 0x01 must fail");
+        assert!(
+            err.contains("RFC 1929") && err.contains("0x01"),
+            "unexpected error: {err}"
+        );
+        let _ = srv_fail.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_rejects_nonzero_rsv_and_zero_length_domain_replies() {
+        // 1. Non-zero RSV byte in reply header must be rejected per RFC 1928 section 6.
+        let rsv_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let rsv_proxy = rsv_listener.local_addr().expect("addr");
+        let rsv_srv = tokio::spawn(async move {
+            let (mut sock, _) = rsv_listener.accept().await.expect("accept");
+            let mut greeting = [0u8; 4];
+            sock.read_exact(&mut greeting).await.expect("greeting");
+            sock.write_all(&[0x05, 0x00]).await.expect("auth");
+            let mut req = [0u8; 10];
+            sock.read_exact(&mut req).await.expect("req");
+            // RSV = 0x01 (non-zero, invalid per RFC 1928 §6).
+            sock.write_all(&[0x05, 0x00, 0x01, ATYP_IPV4, 127, 0, 0, 1, 0x23, 0x5a])
+                .await
+                .expect("reply");
+        });
+        let target: SocketAddr = "1.1.1.1:16125".parse().unwrap();
+        let err = connect_via_socks5_addr(rsv_proxy, target, Duration::from_secs(2))
+            .await
+            .expect_err("non-zero RSV must be rejected");
+        assert!(err.contains("RSV"), "unexpected error: {err}");
+        rsv_srv.await.expect("join rsv");
+
+        // 2. Zero-length domain in ATYP=0x03 reply must be rejected per RFC 1928 section 6.
+        let dom_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dom_proxy = dom_listener.local_addr().expect("addr");
+        let dom_srv = tokio::spawn(async move {
+            let (mut sock, _) = dom_listener.accept().await.expect("accept");
+            let mut greeting = [0u8; 4];
+            sock.read_exact(&mut greeting).await.expect("greeting");
+            sock.write_all(&[0x05, 0x00]).await.expect("auth");
+            let mut req = [0u8; 10];
+            sock.read_exact(&mut req).await.expect("req");
+            // ATYP_DOMAIN with length = 0 followed by 2-byte port.
+            sock.write_all(&[0x05, 0x00, 0x00, ATYP_DOMAIN, 0x00, 0x23, 0x5a])
+                .await
+                .expect("reply");
+        });
+        let err2 = connect_via_socks5_addr(dom_proxy, target, Duration::from_secs(2))
+            .await
+            .expect_err("0-length ATYP=0x03 domain must be rejected");
+        assert!(
+            err2.contains("empty domain") && err2.contains("ATYP=0x03"),
+            "unexpected error: {err2}"
+        );
+        dom_srv.await.expect("join dom");
     }
 
     #[test]

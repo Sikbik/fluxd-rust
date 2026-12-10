@@ -317,11 +317,15 @@ impl NetTotals {
     }
 
     pub fn dec_connections(&self) {
-        self.connections
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_sub(1))
-            })
-            .ok();
+        let mut current = self.connections.load(Ordering::Relaxed);
+        while let Err(next) = self.connections.compare_exchange_weak(
+            current,
+            current.saturating_sub(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            current = next;
+        }
     }
 
     pub fn snapshot(&self) -> NetTotalsSnapshot {
@@ -2120,9 +2124,9 @@ mod tests {
 
         let proxy_task = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
-            let mut greeting = [0u8; 3];
+            let mut greeting = [0u8; 4];
             sock.read_exact(&mut greeting).await.expect("greeting");
-            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            assert_eq!(greeting, [0x05, 0x02, 0x00, 0x02]);
             sock.write_all(&[0x05, 0x00]).await.expect("greeting reply");
 
             let mut hdr = [0u8; 4];
@@ -2203,9 +2207,9 @@ mod tests {
 
         let proxy_task = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
-            let mut greeting = [0u8; 3];
+            let mut greeting = [0u8; 4];
             sock.read_exact(&mut greeting).await.expect("greeting");
-            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            assert_eq!(greeting, [0x05, 0x02, 0x00, 0x02]);
             sock.write_all(&[0x05, 0x00]).await.expect("greeting reply");
 
             let mut req = [0u8; 10];

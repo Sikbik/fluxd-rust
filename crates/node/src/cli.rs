@@ -1569,15 +1569,24 @@ fn run_doctor(
     }
 
     // 7. Tor / SOCKS5 privacy proxy check
-    let configured_proxy = if conf_file.exists() {
-        load_flux_conf(&conf_file)
-            .ok()
-            .flatten()
-            .and_then(|map| map.get("proxy").and_then(|v| v.last()).cloned())
-            .filter(|s| !s.trim().is_empty())
+    let conf_map = if conf_file.exists() {
+        load_flux_conf(&conf_file).ok().flatten()
     } else {
         None
     };
+    let configured_proxy = conf_map
+        .as_ref()
+        .and_then(|map| map.get("proxy").and_then(|v| v.last()).cloned())
+        .filter(|s| !s.trim().is_empty());
+    let configured_tor = conf_map
+        .as_ref()
+        .and_then(|map| map.get("tor").and_then(|v| v.last()))
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
     if let Some(proxy_raw) = configured_proxy {
         match proxy_raw.trim().parse::<SocketAddr>() {
             Ok(proxy_addr) => {
@@ -1612,10 +1621,21 @@ fn run_doctor(
             .find(|&addr| probe_socks5_sync(addr, Duration::from_millis(250)));
         if let Some(addr) = detected {
             println!(
-                "  {} Tor SOCKS5 proxy detected at {} (ready for `fluxd-rust start --tor`)",
+                "  {} Tor SOCKS5 proxy detected at {} ({})",
                 green("[OK]"),
-                addr
+                addr,
+                if configured_tor {
+                    "required by tor=1 in flux.conf"
+                } else {
+                    "ready for `fluxd-rust start --tor`"
+                }
             );
+        } else if configured_tor {
+            println!(
+                "  {} Tor SOCKS5 proxy: NOT running, but tor=1 is enabled in flux.conf (node will refuse to start until Tor is running on 127.0.0.1:9050/9150)",
+                yellow("[WARN]")
+            );
+            warnings += 1;
         } else {
             println!(
                 "  {} Tor SOCKS5 proxy: not running (optional — install tor to use `--tor` privacy mode)",
@@ -1891,14 +1911,20 @@ fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), 
     Ok(())
 }
 
-fn systemd_quote_arg(path: &Path) -> String {
+fn systemd_quote_arg(path: &Path) -> Result<String, String> {
     let raw = path.to_string_lossy();
+    if raw.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        return Err(format!(
+            "systemd unit path contains forbidden control character: {}",
+            path.display()
+        ));
+    }
     let needs_quotes = raw.is_empty()
         || raw
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '%'));
     if !needs_quotes {
-        return raw.into_owned();
+        return Ok(raw.into_owned());
     }
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
@@ -1907,21 +1933,48 @@ fn systemd_quote_arg(path: &Path) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
             _ => out.push(ch),
         }
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
-fn render_systemd_unit(bin_path: &Path, data_dir: &Path, lite: bool, system: bool) -> String {
+fn render_systemd_unit(
+    bin_path: &Path,
+    data_dir: &Path,
+    lite: bool,
+    system: bool,
+) -> Result<String, String> {
     let mode_flag = if lite { " --lite" } else { "" };
+    let quoted_bin = systemd_quote_arg(bin_path)?;
+    let quoted_data = systemd_quote_arg(data_dir)?;
     let wanted_by = if system {
         "multi-user.target"
     } else {
         "default.target"
     };
-    format!(
+    let system_user_block = if system {
+        let user = std::env::var("SUDO_USER")
+            .ok()
+            .filter(|u| {
+                !u.is_empty()
+                    && u != "root"
+                    && u.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            })
+            .unwrap_or_else(|| "fluxd".to_string());
+        format!(
+            "User={user}\n\
+Group={user}\n\
+ProtectHome=read-only\n\
+ReadWritePaths={quoted_data}\n"
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!(
         "[Unit]\n\
 Description=fluxd-rust — Pure-Rust Flux Blockchain Node\n\
 After=network-online.target\n\
@@ -1929,7 +1982,7 @@ Wants=network-online.target\n\
 \n\
 [Service]\n\
 Type=simple\n\
-ExecStart={} start --headless{} --data-dir {}\n\
+{system_user_block}ExecStart={quoted_bin} start --headless{mode_flag} --data-dir {quoted_data}\n\
 Restart=on-failure\n\
 RestartSec=5\n\
 TimeoutStopSec=90\n\
@@ -1940,12 +1993,8 @@ PrivateTmp=true\n\
 ProtectSystem=full\n\
 \n\
 [Install]\n\
-WantedBy={}\n",
-        systemd_quote_arg(bin_path),
-        mode_flag,
-        systemd_quote_arg(data_dir),
-        wanted_by
-    )
+WantedBy={wanted_by}\n"
+    ))
 }
 
 fn run_install_service(
@@ -1956,7 +2005,7 @@ fn run_install_service(
     dry_run: bool,
 ) -> Result<(), String> {
     let bin_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fluxd-rust"));
-    let unit = render_systemd_unit(&bin_path, data_dir, lite, system);
+    let unit = render_systemd_unit(&bin_path, data_dir, lite, system)?;
     if dry_run {
         print!("{unit}");
         return Ok(());
@@ -2490,6 +2539,12 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             } else {
                 Some(seed_tokens.join(" "))
             };
+            if seed_input.is_some() && !endpoint.addr.ip().is_loopback() {
+                return Err(format!(
+                    "Refusing to send a PQ recovery seed over unencrypted HTTP to non-loopback RPC endpoint {}. Run `fluxd-rust pq recover` locally on loopback or over an SSH tunnel.",
+                    endpoint.addr
+                ));
+            }
             let params = vec![
                 seed_input.map(Value::String).unwrap_or(Value::Null),
                 json!(gap_limit),
@@ -2814,7 +2869,8 @@ mod tests {
             Path::new("/var/lib/fluxd"),
             true,
             false,
-        );
+        )
+        .expect("render user unit");
         assert!(unit.contains(
             "ExecStart=/usr/local/bin/fluxd-rust start --headless --lite --data-dir /var/lib/fluxd"
         ));
@@ -2825,14 +2881,25 @@ mod tests {
 
         let sys_unit = render_systemd_unit(
             Path::new("/opt/my bin/fluxd-rust"),
-            Path::new("/var/lib/flux data"),
+            Path::new("/var/lib/$flux data"),
             false,
             true,
-        );
+        )
+        .expect("render system unit");
         assert!(sys_unit.contains("WantedBy=multi-user.target"));
+        assert!(sys_unit.contains("User="));
+        assert!(sys_unit.contains("Group="));
+        assert!(sys_unit.contains("ProtectHome=read-only"));
         assert!(sys_unit.contains(
-            "ExecStart=\"/opt/my bin/fluxd-rust\" start --headless --data-dir \"/var/lib/flux data\""
+            "ExecStart=\"/opt/my bin/fluxd-rust\" start --headless --data-dir \"/var/lib/$$flux data\""
         ));
+        assert!(render_systemd_unit(
+            Path::new("/usr/local/bin/fluxd-rust"),
+            Path::new("/var/lib/bad\nExecStart=/bin/sh"),
+            false,
+            true,
+        )
+        .is_err());
 
         let tmp = std::env::temp_dir().join(format!(
             "fluxd-rust-service-test-{}.service",

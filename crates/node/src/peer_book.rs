@@ -28,6 +28,7 @@ struct BanListEntry {
 
 const BANLIST_VERSION: u32 = 1;
 pub const MAX_PEER_STATS: usize = 2048;
+pub const MAX_BANNED_ENTRIES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PeerPerf {
@@ -167,7 +168,7 @@ impl HeaderPeerBook {
 
     pub fn record_rtt(&self, addr: SocketAddr, rtt_ms: u32) {
         if let Ok(mut table) = self.peer_stats.lock() {
-            if let Some(entry) = table.touch_for_insert(addr, true) {
+            if let Some(entry) = table.touch_for_insert(addr, false) {
                 entry.perf.update_rtt(rtt_ms);
             }
         }
@@ -246,8 +247,18 @@ impl HeaderPeerBook {
     pub fn ban_for(&self, addr: SocketAddr, secs: u64) {
         if let Ok(mut banned) = self.banned.lock() {
             let now = SystemTime::now();
-            if banned.len() >= MAX_PEER_STATS {
+            if !banned.contains_key(&addr) && banned.len() >= MAX_BANNED_ENTRIES {
                 banned.retain(|_, until| *until > now);
+                while banned.len() >= MAX_BANNED_ENTRIES {
+                    let Some(evict_addr) = banned
+                        .iter()
+                        .min_by_key(|(_, until)| *until)
+                        .map(|(k, _)| *k)
+                    else {
+                        break;
+                    };
+                    banned.remove(&evict_addr);
+                }
             }
             banned.insert(addr, now + Duration::from_secs(secs));
             self.revision.fetch_add(1, Ordering::Relaxed);
@@ -517,5 +528,118 @@ mod tests {
         let table = book.peer_stats.lock().unwrap();
         assert_eq!(table.entries.len(), MAX_PEER_STATS);
         assert!(!table.entries.contains_key(&failure_probe));
+    }
+
+    #[test]
+    fn record_rtt_does_not_evict_proven_peers_at_cap() {
+        let book = HeaderPeerBook::default();
+        let addr_for = |i: u32| -> SocketAddr {
+            let a = ((i >> 16) & 0xff) as u8;
+            let b = ((i >> 8) & 0xff) as u8;
+            let c = (i & 0xff) as u8;
+            SocketAddr::from(([10, a, b, c], 16125))
+        };
+
+        // Fill table completely with proven peers (successes > 0).
+        for i in 0u32..(MAX_PEER_STATS as u32) {
+            book.record_success(addr_for(i));
+        }
+        assert_eq!(
+            book.peer_stats.lock().unwrap().entries.len(),
+            MAX_PEER_STATS
+        );
+
+        // An unscored newcomer calling record_rtt must NOT evict any proven peer.
+        let newcomer = addr_for(100_000);
+        book.record_rtt(newcomer, 12);
+        {
+            let table = book.peer_stats.lock().unwrap();
+            assert_eq!(table.entries.len(), MAX_PEER_STATS);
+            assert!(!table.entries.contains_key(&newcomer));
+            assert!(table.entries.values().all(|s| s.successes > 0));
+        }
+
+        // Updating RTT for an already-present proven peer still works at cap.
+        let existing = addr_for(0);
+        book.record_rtt(existing, 18);
+        {
+            let table = book.peer_stats.lock().unwrap();
+            let stats = table.entries.get(&existing).expect("existing peer");
+            assert_eq!(stats.perf.rtt_samples, 1);
+            assert!((stats.perf.ewma_rtt_ms - 18.0).abs() < 0.001);
+        }
+
+        // When a 0-success victim slot exists at cap, record_rtt evicts it to admit the newcomer.
+        let book_with_victim = HeaderPeerBook::default();
+        for i in 0u32..((MAX_PEER_STATS - 1) as u32) {
+            book_with_victim.record_success(addr_for(i));
+        }
+        let zero_success_victim = addr_for(200_000);
+        book_with_victim.record_failure(zero_success_victim);
+        assert_eq!(
+            book_with_victim.peer_stats.lock().unwrap().entries.len(),
+            MAX_PEER_STATS
+        );
+
+        book_with_victim.record_rtt(newcomer, 15);
+        let table = book_with_victim.peer_stats.lock().unwrap();
+        assert_eq!(table.entries.len(), MAX_PEER_STATS);
+        assert!(!table.entries.contains_key(&zero_success_victim));
+        assert!(table.entries.contains_key(&newcomer));
+        assert_eq!(
+            table.entries.values().filter(|s| s.successes > 0).count(),
+            MAX_PEER_STATS - 1
+        );
+    }
+
+    #[test]
+    fn ban_for_caps_banned_map_and_evicts_earliest_expiring() {
+        let book = HeaderPeerBook::default();
+        let addr_for = |i: u32| -> SocketAddr {
+            let a = ((i >> 16) & 0xff) as u8;
+            let b = ((i >> 8) & 0xff) as u8;
+            let c = (i & 0xff) as u8;
+            SocketAddr::from(([198, a, b, c], 16125))
+        };
+
+        // Insert MAX_BANNED_ENTRIES active bans, with entry 0 expiring earliest.
+        let earliest = addr_for(0);
+        book.ban_for(earliest, 30);
+        for i in 1u32..(MAX_BANNED_ENTRIES as u32) {
+            book.ban_for(addr_for(i), 600);
+        }
+        assert_eq!(book.banned.lock().unwrap().len(), MAX_BANNED_ENTRIES);
+
+        // Inserting additional bans must keep banned.len() <= MAX_BANNED_ENTRIES
+        // and evict earliest-expiring entries first.
+        for i in (MAX_BANNED_ENTRIES as u32)..((MAX_BANNED_ENTRIES + 25) as u32) {
+            book.ban_for(addr_for(i), 600);
+            assert!(
+                book.banned.lock().unwrap().len() <= MAX_BANNED_ENTRIES,
+                "banned map exceeded MAX_BANNED_ENTRIES"
+            );
+        }
+        assert_eq!(book.banned.lock().unwrap().len(), MAX_BANNED_ENTRIES);
+        assert!(!book.is_banned(earliest));
+        assert!(book.is_banned(addr_for((MAX_BANNED_ENTRIES + 24) as u32)));
+
+        // When an expired entry exists at capacity, ban_for prunes it instead of evicting live entries.
+        let expired_book = HeaderPeerBook::default();
+        let expired_addr = addr_for(500_000);
+        {
+            let mut map = expired_book.banned.lock().unwrap();
+            map.insert(expired_addr, SystemTime::now() - Duration::from_secs(10));
+            for i in 1u32..(MAX_BANNED_ENTRIES as u32) {
+                map.insert(addr_for(i), SystemTime::now() + Duration::from_secs(600));
+            }
+            assert_eq!(map.len(), MAX_BANNED_ENTRIES);
+        }
+        let fresh = addr_for(500_001);
+        expired_book.ban_for(fresh, 600);
+        let map = expired_book.banned.lock().unwrap();
+        assert_eq!(map.len(), MAX_BANNED_ENTRIES);
+        assert!(!map.contains_key(&expired_addr));
+        assert!(map.contains_key(&fresh));
+        assert!(map.contains_key(&addr_for(1)));
     }
 }

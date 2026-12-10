@@ -424,21 +424,35 @@ static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeI
 static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 static P2P_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
-static ONION_ADDNODES: std::sync::OnceLock<Vec<(String, u16)>> = std::sync::OnceLock::new();
+static ONION_ADDNODES: std::sync::OnceLock<Mutex<Vec<(String, u16)>>> = std::sync::OnceLock::new();
 static EXTERNAL_IP_TRACKER: std::sync::OnceLock<Mutex<ExternalIpTracker>> =
     std::sync::OnceLock::new();
 static BLOCK_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
 static BLOCK_ANNOUNCE: std::sync::OnceLock<broadcast::Sender<Hash256>> = std::sync::OnceLock::new();
 
 const EXTERNAL_IP_QUORUM: usize = 3;
-const MAX_EXTERNAL_IP_CANDIDATES: usize = 32;
-const MAX_EXTERNAL_IP_VOTERS: usize = 32;
+const EXTERNAL_IP_VOTE_TTL_SECS: u64 = 24 * 60 * 60;
+const MAX_EXTERNAL_IP_VOTERS: usize = 256;
+
+fn peer_netgroup_key(ip: IpAddr) -> u64 {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            (1u64 << 32) | ((u64::from(o[0]) << 8) | u64::from(o[1]))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (2u64 << 32) | ((u64::from(s[0]) << 16) | u64::from(s[1]))
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct ExternalIpTracker {
     listen_port: Option<u16>,
     explicit_ip: Option<IpAddr>,
-    votes: HashMap<IpAddr, HashSet<IpAddr>>,
+    /// One live vote per peer IP: `peer_ip -> (observed_local_ip, observed_at)`.
+    peer_votes: HashMap<IpAddr, (IpAddr, Instant)>,
     learned_ip: Option<IpAddr>,
 }
 
@@ -446,33 +460,75 @@ impl ExternalIpTracker {
     fn new(listen_port: Option<u16>, explicit_ip: Option<IpAddr>) -> Self {
         Self {
             listen_port,
-            explicit_ip,
-            votes: HashMap::new(),
+            explicit_ip: explicit_ip.filter(|ip| p2p::is_globally_routable_ip(*ip)),
+            peer_votes: HashMap::new(),
             learned_ip: None,
         }
     }
 
     fn record_observation(&mut self, peer_ip: IpAddr, observed_local_ip: IpAddr) {
-        if self.explicit_ip.is_some() || self.listen_port.is_none() {
-            return;
-        }
-        if !self.votes.contains_key(&observed_local_ip)
-            && self.votes.len() >= MAX_EXTERNAL_IP_CANDIDATES
+        if self.explicit_ip.is_some()
+            || self.listen_port.is_none()
+            || !p2p::is_globally_routable_ip(observed_local_ip)
         {
             return;
         }
-        let voters = self.votes.entry(observed_local_ip).or_default();
-        if voters.len() < MAX_EXTERNAL_IP_VOTERS {
-            voters.insert(peer_ip);
-        }
-        if voters.len() >= EXTERNAL_IP_QUORUM {
-            let best = self
-                .votes
+        let now = Instant::now();
+        let ttl = Duration::from_secs(EXTERNAL_IP_VOTE_TTL_SECS);
+        self.peer_votes
+            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ttl);
+        if !self.peer_votes.contains_key(&peer_ip)
+            && self.peer_votes.len() >= MAX_EXTERNAL_IP_VOTERS
+        {
+            if let Some(oldest_peer) = self
+                .peer_votes
                 .iter()
-                .max_by_key(|(_, set)| set.len())
-                .map(|(ip, _)| *ip);
-            self.learned_ip = best;
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(p, _)| *p)
+            {
+                self.peer_votes.remove(&oldest_peer);
+            }
         }
+        self.peer_votes.insert(peer_ip, (observed_local_ip, now));
+
+        // Count distinct peer netgroups (/16 for IPv4, /32 for IPv6) supporting each candidate.
+        let mut candidate_groups: HashMap<IpAddr, HashSet<u64>> = HashMap::new();
+        for (&voter_ip, &(cand_ip, _)) in &self.peer_votes {
+            candidate_groups
+                .entry(cand_ip)
+                .or_default()
+                .insert(peer_netgroup_key(voter_ip));
+        }
+
+        // Deterministic selection: require quorum of distinct netgroups; on ties keep current IP.
+        let mut best: Option<(IpAddr, usize)> = None;
+        for (cand_ip, groups) in candidate_groups {
+            let count = groups.len();
+            if count < EXTERNAL_IP_QUORUM {
+                continue;
+            }
+            best = match best {
+                None => Some((cand_ip, count)),
+                Some((cur_ip, cur_count)) => {
+                    if count > cur_count {
+                        Some((cand_ip, count))
+                    } else if count == cur_count {
+                        if self.learned_ip == Some(cand_ip) {
+                            Some((cand_ip, count))
+                        } else if self.learned_ip == Some(cur_ip) {
+                            Some((cur_ip, cur_count))
+                        } else if cand_ip < cur_ip {
+                            Some((cand_ip, count))
+                        } else {
+                            Some((cur_ip, cur_count))
+                        }
+                    } else {
+                        Some((cur_ip, cur_count))
+                    }
+                }
+            };
+        }
+        self.learned_ip = best.map(|(ip, _)| ip);
     }
 
     fn advertisable_addr(&self) -> Option<SocketAddr> {
@@ -484,6 +540,31 @@ impl ExternalIpTracker {
 
 pub(crate) fn configured_p2p_proxy() -> Option<SocketAddr> {
     P2P_PROXY.get().copied()
+}
+
+pub(crate) fn register_onion_addnode(host: String, port: u16) {
+    let lock = ONION_ADDNODES.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = lock.lock() {
+        if !list.iter().any(|(h, p)| h == &host && *p == port) {
+            list.push((host, port));
+        }
+    }
+}
+
+pub(crate) fn unregister_onion_addnode(host: &str, port: u16) {
+    if let Some(lock) = ONION_ADDNODES.get() {
+        if let Ok(mut list) = lock.lock() {
+            list.retain(|(h, p)| !(h == host && *p == port));
+        }
+    }
+}
+
+fn onion_addnodes_snapshot() -> Vec<(String, u16)> {
+    ONION_ADDNODES
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .map(|list| list.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn advertised_external_addr() -> Option<SocketAddr> {
@@ -506,10 +587,10 @@ fn record_observed_external_ip(peer_ip: IpAddr, observed_local_ip: IpAddr) {
             let before = guard.advertisable_addr();
             guard.record_observation(peer_ip, observed_local_ip);
             let after = guard.advertisable_addr();
-            if before.is_none() {
+            if before != after {
                 if let Some(ext) = after {
                     log_info!(
-                        "Learned external P2P endpoint {ext} via peer consensus ({} peers); self-advertising to peers",
+                        "Updated external P2P endpoint to {ext} via peer netgroup consensus ({} distinct netgroups); self-advertising to peers",
                         EXTERNAL_IP_QUORUM
                     );
                 }
@@ -718,6 +799,9 @@ impl AddrBook {
         remote_services: u64,
         rtt_ms: u32,
     ) {
+        if addr.port() == 0 || !p2p::is_globally_routable_ip(addr.ip()) {
+            return;
+        }
         let now = unix_now_secs();
         let epoch = self.success_epoch.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         if let Ok(mut book) = self.entries.lock() {
@@ -744,10 +828,16 @@ impl AddrBook {
     }
 
     fn record_failure(&self, addr: SocketAddr) {
+        if addr.port() == 0 || !p2p::is_globally_routable_ip(addr.ip()) {
+            return;
+        }
         let now = unix_now_secs();
         let current_epoch = self.success_epoch.load(AtomicOrdering::Relaxed);
         if let Ok(mut book) = self.entries.lock() {
-            let entry = book.entry(addr).or_default();
+            // Update-only: never fabricate new address-book entries from failed dials.
+            let Some(entry) = book.get_mut(&addr) else {
+                return;
+            };
             entry.last_seen = now;
             entry.last_failure = now;
             // Smart failure counting (Bitcoin Core PR #11560 / Flux PR #274):
@@ -892,7 +982,9 @@ impl AddrBook {
         };
         let mut scored: Vec<(SocketAddr, i64, bool)> = Vec::with_capacity(book.len());
         for (addr, entry) in book.iter() {
-            if !addr_is_eligible(addr, entry, now, min_height) {
+            if !p2p::is_globally_routable_ip(addr.ip())
+                || !addr_is_eligible(addr, entry, now, min_height)
+            {
                 continue;
             }
             let score = addr_score(entry, now, min_height);
@@ -1795,6 +1887,55 @@ fn set_restrictive_umask() {
     }
 }
 
+const DASHBOARD_ADDR_FILE_NAME: &str = "dashboard.addr";
+
+struct DashboardAddrFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for DashboardAddrFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn probe_fluxd_dashboard_healthz(addr: SocketAddr, timeout: Duration) -> bool {
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&buf[..n]);
+    text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
+}
+
+fn discover_local_dashboard_addr(
+    data_dir: &Path,
+    explicit: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    if let Some(addr) = explicit {
+        return probe_fluxd_dashboard_healthz(addr, Duration::from_millis(200)).then_some(addr);
+    }
+    let addr_file = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
+    if let Ok(raw) = fs::read_to_string(&addr_file) {
+        if let Ok(addr) = raw.trim().parse::<SocketAddr>() {
+            if probe_fluxd_dashboard_healthz(addr, Duration::from_millis(200)) {
+                return Some(addr);
+            }
+        }
+    }
+    let fallback = SocketAddr::from(([127, 0, 0, 1], 18080));
+    probe_fluxd_dashboard_healthz(fallback, Duration::from_millis(150)).then_some(fallback)
+}
+
 pub async fn run_entry(default_tui: bool) -> Result<(), String> {
     #[cfg(unix)]
     set_restrictive_umask();
@@ -1843,11 +1984,8 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
         }
         CliAction::Run(config) => {
             if config.tui_auto_attach {
-                let probe_addr = config
-                    .dashboard_addr
-                    .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 18080)));
-                if std::net::TcpStream::connect_timeout(&probe_addr, Duration::from_millis(150))
-                    .is_ok()
+                if let Some(probe_addr) =
+                    discover_local_dashboard_addr(&config.data_dir, config.dashboard_addr)
                 {
                     tui::run_remote_tui(
                         format!("http://{probe_addr}"),
@@ -2278,18 +2416,17 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         None
     };
 
-    if !config.addnode_nodes.is_empty() {
+    if !is_offline_tool && !config.addnode_nodes.is_empty() {
         if let Ok(mut guard) = added_nodes.lock() {
             guard.extend(config.addnode_nodes.iter().cloned());
         }
         let mut resolved = Vec::new();
-        let mut onion_peers: Vec<(String, u16)> = Vec::new();
+        let mut onion_count = 0usize;
         for node in &config.addnode_nodes {
             if let Some((host, port)) = p2p::parse_onion_v3_endpoint(node, params.default_port) {
                 if active_proxy.is_some() {
-                    if !onion_peers.iter().any(|(h, p)| h == &host && *p == port) {
-                        onion_peers.push((host, port));
-                    }
+                    register_onion_addnode(host, port);
+                    onion_count += 1;
                 } else {
                     log_warn!(
                         "Ignoring .onion peer '{node}' because neither --tor nor --proxy is enabled"
@@ -2299,12 +2436,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             }
             resolved.extend(resolve_node_addrs(node, params.default_port));
         }
-        if !onion_peers.is_empty() {
-            log_info!(
-                "Loaded {} .onion v3 addnode(s) for Tor/SOCKS5 routing",
-                onion_peers.len()
-            );
-            let _ = ONION_ADDNODES.set(onion_peers);
+        if onion_count > 0 {
+            log_info!("Loaded {onion_count} .onion v3 addnode(s) for Tor/SOCKS5 routing");
         }
         let inserted = addr_book.insert_many(resolved);
         log_info!(
@@ -2557,8 +2690,24 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
 
     let params_start = Instant::now();
     if config.fetch_params {
-        log_info!("Startup: --fetch-params enabled; downloading shielded params");
-        fetch_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
+        if active_proxy.is_some() {
+            // In Tor/proxy privacy mode, never issue clearnet HTTPS downloads for shielded params.
+            // If params are already present locally (e.g. mounted Docker volume), proceed cleanly.
+            if matches!(
+                load_params(&config.params_dir, config.network),
+                Err(ShieldedError::MissingParams(_))
+            ) {
+                return Err(format!(
+                    "Shielded parameters are missing in {}, and clearnet download (--fetch-params) is disabled in Tor/proxy privacy mode.\n\
+                     Pre-fetch params offline before starting with --tor/--proxy (e.g., copy sapling-spend.params, sapling-output.params, sprout-groth16.params into {}).",
+                    config.params_dir.display(),
+                    config.params_dir.display()
+                ));
+            }
+        } else {
+            log_info!("Startup: --fetch-params enabled; downloading shielded params");
+            fetch_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
+        }
     }
     let shielded_params = match load_params(&config.params_dir, config.network) {
         Ok(params) => params,
@@ -2567,6 +2716,14 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 && !config.no_fetch_params
                 && matches!(err, ShieldedError::MissingParams(_))
             {
+                if active_proxy.is_some() {
+                    return Err(format!(
+                        "Shielded parameters are missing in {}, and automatic clearnet download is disabled in Tor/proxy privacy mode.\n\
+                         Pre-stage sapling-spend.params, sapling-output.params, and sprout-groth16.params into {} before running with --tor/--proxy.",
+                        config.params_dir.display(),
+                        config.params_dir.display()
+                    ));
+                }
                 log_info!(
                     "Startup: shielded params missing; downloading automatically to {}...",
                     config.params_dir.display()
@@ -2898,7 +3055,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         status_interval_secs,
     );
 
-    if let Some(addr) = dashboard_addr {
+    let _dashboard_addr_guard = if let Some(addr) = dashboard_addr {
+        let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
+        let _ = fs::write(&dash_addr_path, format!("{addr}\n"));
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
         let sync_metrics = Arc::clone(&sync_metrics);
@@ -2939,7 +3098,12 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 }
             });
         });
-    }
+        Some(DashboardAddrFileGuard {
+            path: dash_addr_path,
+        })
+    } else {
+        None
+    };
 
     if config.p2p_listen && active_proxy.is_none() {
         let bind_addr = config.p2p_addr.unwrap_or_else(|| {
@@ -2950,12 +3114,14 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             .local_addr()
             .map(|a| a.port())
             .unwrap_or(bind_addr.port());
-        let _ = EXTERNAL_IP_TRACKER.set(Mutex::new(ExternalIpTracker::new(
-            Some(listen_port),
-            config.external_ip,
-        )));
-        if let Some(ext_ip) = config.external_ip {
-            log_info!("Advertising configured external P2P endpoint {ext_ip}:{listen_port}");
+        if !bind_addr.ip().is_loopback() {
+            let _ = EXTERNAL_IP_TRACKER.set(Mutex::new(ExternalIpTracker::new(
+                Some(listen_port),
+                config.external_ip,
+            )));
+            if let Some(ext_ip) = config.external_ip {
+                log_info!("Advertising configured external P2P endpoint {ext_ip}:{listen_port}");
+            }
         }
         let chainstate = Arc::clone(&chainstate);
         let params = Arc::clone(&params);
@@ -4859,8 +5025,17 @@ async fn connect_to_peers(
         }
     }
 
+    let already_connected_display: HashSet<String> = peer_ctx
+        .registry
+        .snapshot()
+        .into_iter()
+        .map(|p| p.display_addr())
+        .collect();
     let onion_candidates: Vec<(String, u16)> = if configured_p2p_proxy().is_some() {
-        ONION_ADDNODES.get().cloned().unwrap_or_default()
+        onion_addnodes_snapshot()
+            .into_iter()
+            .filter(|(host, port)| !already_connected_display.contains(&format!("{host}:{port}")))
+            .collect()
     } else {
         Vec::new()
     };
@@ -4926,11 +5101,14 @@ async fn connect_to_peers(
     while let Some(result) = join_set.join_next().await {
         match result {
             Ok((addr, Ok(peer))) => {
-                if let Some(addr_book) = addr_book {
-                    addr_book.record_success(addr, &peer);
-                }
-                if let Some(peer_book) = peer_book {
-                    peer_book.record_rtt(addr, peer.handshake_rtt_ms());
+                let is_routable = p2p::is_globally_routable_ip(addr.ip());
+                if is_routable {
+                    if let Some(addr_book) = addr_book {
+                        addr_book.record_success(addr, &peer);
+                    }
+                    if let Some(peer_book) = peer_book {
+                        peer_book.record_rtt(addr, peer.handshake_rtt_ms());
+                    }
                 }
 
                 let remote_height = peer.remote_height();
@@ -4972,8 +5150,10 @@ async fn connect_to_peers(
                 }
             }
             Ok((addr, Err(err))) => {
-                if let Some(addr_book) = addr_book {
-                    addr_book.record_failure(addr);
+                if p2p::is_globally_routable_ip(addr.ip()) {
+                    if let Some(addr_book) = addr_book {
+                        addr_book.record_failure(addr);
+                    }
                 }
                 failures = failures.saturating_add(1);
                 if failures_logged < MAX_CONNECT_ERRORS_LOGGED {
@@ -5118,13 +5298,13 @@ async fn connect_and_handshake_onion(
         Arc::clone(&peer_ctx.registry),
         Arc::clone(&peer_ctx.net_totals),
     );
-    let mut peer = match tokio::time::timeout(Duration::from_secs(25), connect).await {
+    let mut peer = match tokio::time::timeout(Duration::from_secs(45), connect).await {
         Ok(Ok(peer)) => peer,
         Ok(Err(err)) => return Err(format!("failed to connect to {onion_host}:{port}: {err}")),
         Err(_) => return Err(format!("connection timed out for {onion_host}:{port}")),
     };
     let synthetic_addr = peer.addr();
-    match tokio::time::timeout(Duration::from_secs(25), peer.handshake(start_height)).await {
+    match tokio::time::timeout(Duration::from_secs(45), peer.handshake(start_height)).await {
         Ok(Ok(())) => Ok((synthetic_addr, peer)),
         Ok(Err(err)) => Err(format!("handshake failed for {onion_host}:{port}: {err}")),
         Err(_) => Err(format!("handshake timed out for {onion_host}:{port}")),
@@ -5170,10 +5350,14 @@ async fn resolve_seed_addresses(params: &ChainParams) -> Result<Vec<SocketAddr>,
         dns_queries.push(host);
     }
     if let Some(proxy_addr) = configured_p2p_proxy() {
-        log_info!(
-            "Proxy/Tor privacy mode active ({proxy_addr}): skipping clearnet DNS seeds to prevent local DNS leaks ({} fixed seed IP(s))",
-            addrs.len()
-        );
+        static LOGGED_PROXY_DNS_SKIP: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_PROXY_DNS_SKIP.swap(true, AtomicOrdering::Relaxed) {
+            log_info!(
+                "Proxy/Tor privacy mode active ({proxy_addr}): skipping clearnet DNS seeds to prevent local DNS leaks ({} fixed seed IP(s))",
+                addrs.len()
+            );
+        }
         addrs.shuffle(&mut rand::thread_rng());
         return Ok(addrs);
     }
@@ -7138,8 +7322,10 @@ async fn connect_to_candidates(
                 }
             }
             Ok((addr, Err(err))) => {
-                if let Some(addr_book) = addr_book {
-                    addr_book.record_failure(addr);
+                if p2p::is_globally_routable_ip(addr.ip()) {
+                    if let Some(addr_book) = addr_book {
+                        addr_book.record_failure(addr);
+                    }
                 }
                 failures = failures.saturating_add(1);
                 if failures_logged < MAX_CONNECT_ERRORS_LOGGED {
@@ -7848,12 +8034,13 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     let mut last_progress_at = Instant::now();
     let mut consecutive_stalls = 0u32;
     let mut last_peer_refill_at = Instant::now() - Duration::from_secs(BLOCK_PEER_REFILL_SECS);
-    let mut ibd_memory_dirty = false;
+    let mut trimmed_at_startup = false;
     let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
     if let Ok((startup_gap, _)) = header_gap(chainstate.as_ref()) {
         if startup_gap <= 10 {
             let (utxos, headers, fn_keys) = chainstate.trim_caches_post_ibd();
             trim_process_memory();
+            trimmed_at_startup = true;
             log_debug!(
                 "Startup steady-state cache cap applied (gap {}; trimmed {} UTXO / {} header / {} FluxNode entries)",
                 startup_gap,
@@ -7863,6 +8050,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             );
         }
     }
+    let mut ibd_memory_dirty = !trimmed_at_startup;
     if chainstate.has_unconnected_blocks() {
         if let Err(err) = connect_stored_unconnected_blocks(
             chainstate.as_ref(),
@@ -11176,10 +11364,23 @@ pub(crate) fn resolve_default_data_dir() -> PathBuf {
     PathBuf::from(DEFAULT_DATA_DIR)
 }
 
+fn parse_cli_bool(flag: &str, opt_val: Option<&str>) -> Result<bool, String> {
+    match opt_val {
+        None => Ok(true),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid boolean value '{v}' for '{flag}' (expected 1|0|true|false)"
+            )),
+        },
+    }
+}
+
 /// Normalizes C++ `fluxd` single-dash (`-datadir=/path`, `-daemon`, `-fluxnode=1`) and
 /// GNU `--key=value` CLI arguments into the canonical flag stream expected by `parse_args_from`
 /// and `cli::try_parse_simple_command`.
-fn normalize_cli_args(raw: &[String]) -> Vec<String> {
+fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(raw.len());
     let stop_after_positional = raw
         .first()
@@ -11213,8 +11414,6 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             None => (stripped, None),
         };
         let key_lower = raw_key.to_ascii_lowercase();
-        let bool_val =
-            opt_val.map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
 
         // Map C++ `fluxd` flag names / aliases to canonical `fluxd-rust` flags.
         let mut push_kv = |canonical: &str| {
@@ -11229,33 +11428,55 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             "datadir" | "data-dir" => push_kv("--data-dir"),
             "conf" => push_kv("--conf"),
             "daemon" | "background" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--daemon".to_string());
+                } else {
+                    out.push("--no-daemon".to_string());
                 }
             }
             "testnet" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--testnet".to_string());
                 }
             }
             "regtest" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--regtest".to_string());
                 }
             }
-            "lite" | "prune" => {
-                if bool_val != Some(false) {
+            "lite" => {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--lite".to_string());
+                } else {
+                    out.push("--full".to_string());
                 }
             }
+            "prune" => match opt_val {
+                None => out.push("--lite".to_string()),
+                Some(v) => match parse_cli_bool(arg, Some(v)) {
+                    Ok(true) => out.push("--lite".to_string()),
+                    Ok(false) => out.push("--full".to_string()),
+                    Err(_) => match v.trim().parse::<u64>() {
+                        Ok(0) => out.push("--full".to_string()),
+                        Ok(_) => out.push("--lite".to_string()),
+                        Err(_) => {
+                            return Err(format!(
+                                "invalid prune value '{v}' for '{arg}' (expected 0|1|true|false|<MB>)"
+                            ));
+                        }
+                    },
+                },
+            },
             "insightexplorer" | "explorer" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--explorer".to_string());
                 }
             }
             "tor" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--tor".to_string());
+                } else {
+                    out.push("--no-tor".to_string());
                 }
             }
             "proxy" => push_kv("--proxy"),
@@ -11271,37 +11492,37 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             "rpcinfofile" | "rpc-info-file" => push_kv("--rpc-info-file"),
             "rpc-addr" => push_kv("--rpc-addr"),
             "reindex" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--reindex".to_string());
                 }
             }
             "resync" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--resync".to_string());
                 }
             }
             "txindex" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--txindex".to_string());
                 }
             }
             "spentindex" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--spentindex".to_string());
                 }
             }
             "addressindex" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--addressindex".to_string());
                 }
             }
             "timestampindex" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--timestampindex".to_string());
                 }
             }
             "fluxnode" | "zelnode" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--fluxnode".to_string());
                 }
             }
@@ -11309,12 +11530,14 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             "fluxnodeoutpoint" | "zelnodeoutpoint" => push_kv("--fluxnodeoutpoint"),
             "fluxnodeindex" | "zelnodeindex" => push_kv("--fluxnodeindex"),
             "arcane" => {
-                if bool_val != Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
                     out.push("--arcane".to_string());
                 }
             }
             "ponminter" => {
-                if bool_val == Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--pon-minter".to_string());
+                } else {
                     out.push("--no-pon-minter".to_string());
                 }
             }
@@ -11323,7 +11546,9 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             "rpcallowip" | "rpc-allow-ip" => push_kv("--rpc-allow-ip"),
             "maxconnections" | "max-connections" => push_kv("--max-connections"),
             "listen" => {
-                if bool_val == Some(false) {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--p2p-listen".to_string());
+                } else {
                     out.push("--no-p2p-listen".to_string());
                 }
             }
@@ -11342,7 +11567,9 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             "ssprelay" | "ssp-relay" => push_kv("--ssp-relay"),
             "ssprelayserver" | "ssp-relay-server" => push_kv("--ssp-relay-server"),
             // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
-            "server" | "printtoconsole" | "shrinkdebugfile" => {}
+            "server" | "printtoconsole" | "shrinkdebugfile" => {
+                let _ = parse_cli_bool(arg, opt_val)?;
+            }
             _ => {
                 if is_double {
                     if let Some(v) = opt_val {
@@ -11357,7 +11584,7 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_args_from<I>(raw_args: I, default_tui: bool) -> Result<CliAction, String>
@@ -11365,7 +11592,7 @@ where
     I: IntoIterator<Item = String>,
 {
     let raw_vec: Vec<String> = raw_args.into_iter().collect();
-    let normalized_args = normalize_cli_args(&raw_vec);
+    let normalized_args = normalize_cli_args(&raw_vec)?;
     if let Some(simple_cmd) = cli::try_parse_simple_command(&normalized_args)? {
         return Ok(CliAction::Simple(simple_cmd));
     }
@@ -11380,6 +11607,7 @@ where
     let mut fetch_params = false;
     let mut no_fetch_params = false;
     let mut background = false;
+    let mut daemon_disabled = false;
     let mut headless_set = false;
     let mut reindex = false;
     let mut resync = false;
@@ -11687,7 +11915,12 @@ where
             }
             "-d" | "--daemon" | "--background" => {
                 background = true;
+                daemon_disabled = false;
                 tui = false;
+            }
+            "--no-daemon" => {
+                background = false;
+                daemon_disabled = true;
             }
             "--headless" | "--no-tui" => {
                 tui = false;
@@ -11889,6 +12122,10 @@ where
                 tor = true;
                 tor_set = true;
             }
+            "--no-tor" => {
+                tor = false;
+                tor_set = true;
+            }
             "--proxy" => {
                 let value = args
                     .next()
@@ -11905,13 +12142,24 @@ where
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for --external-ip\n{}", usage()))?;
-                external_ip = Some(value.parse::<IpAddr>().map_err(|_| {
+                let parsed = value.parse::<IpAddr>().map_err(|_| {
                     format!(
                         "invalid --external-ip '{value}' (expected IPv4 or IPv6 address)\n{}",
                         usage()
                     )
-                })?);
+                })?;
+                if !p2p::is_globally_routable_ip(parsed) {
+                    return Err(format!(
+                        "invalid --external-ip '{value}' (must be a globally routable public IP)\n{}",
+                        usage()
+                    ));
+                }
+                external_ip = Some(parsed);
                 external_ip_set = true;
+            }
+            "--p2p-listen" => {
+                p2p_listen = true;
+                p2p_listen_set = true;
             }
             "--no-p2p-listen" | "--no-listen" => {
                 p2p_listen = false;
@@ -12410,6 +12658,10 @@ where
                 active_fluxnode.arcane = true;
                 active_fluxnode_arcane_set = true;
             }
+            "--pon-minter" => {
+                active_fluxnode.pon_minter = true;
+                active_fluxnode_pon_minter_set = true;
+            }
             "--no-pon-minter" => {
                 active_fluxnode.pon_minter = false;
                 active_fluxnode_pon_minter_set = true;
@@ -12729,11 +12981,31 @@ where
                     let parsed = trimmed.parse::<IpAddr>().map_err(|_| {
                         format!("invalid externalip '{trimmed}' in {}", conf_file.display())
                     })?;
+                    if !p2p::is_globally_routable_ip(parsed) {
+                        return Err(format!(
+                            "invalid externalip '{trimmed}' in {} (must be a globally routable public IP)",
+                            conf_file.display()
+                        ));
+                    }
                     external_ip = Some(parsed);
                 }
             }
         }
-        if !headless_set && !tui_explicit {
+        let is_maintenance_cmd = reindex
+            || resync
+            || reindex_txindex
+            || reindex_spentindex
+            || reindex_addressindex
+            || db_info
+            || db_integrity
+            || snapshot_action.is_some()
+            || scan_flatfiles
+            || scan_supply
+            || scan_fluxnodes
+            || debug_fluxnode_payee_script.is_some()
+            || debug_fluxnode_payout_height.is_some()
+            || debug_fluxnode_payee_candidates.is_some();
+        if !headless_set && !daemon_disabled && !tui_explicit && !is_maintenance_cmd {
             if let Some(raw) = conf.get("daemon").and_then(|v| v.last()) {
                 match parse_conf_bool(raw) {
                     Some(true) => {
@@ -13562,7 +13834,7 @@ fn parse_socket_addr_with_default_port(value: &str, default_port: u16) -> Option
     None
 }
 
-fn resolve_node_addrs(value: &str, default_port: u16) -> Vec<SocketAddr> {
+pub(crate) fn resolve_node_addrs(value: &str, default_port: u16) -> Vec<SocketAddr> {
     let value = value.trim();
     if value.is_empty() {
         return Vec::new();
@@ -14463,6 +14735,12 @@ mod tests {
         let book = AddrBook::default();
         let peer_a: SocketAddr = "1.2.3.4:16125".parse().unwrap();
         let peer_b: SocketAddr = "5.6.7.8:16125".parse().unwrap();
+        book.insert_many(vec![peer_a]);
+
+        // Unknown / unroutable addresses must never be created by record_failure.
+        let unroutable: SocketAddr = "0.0.0.0:16125".parse().unwrap();
+        book.record_failure(unroutable);
+        assert!(!book.entries.lock().unwrap().contains_key(&unroutable));
 
         // Repeated failures while no peer succeeds stay capped at 1.
         book.record_failure(peer_a);
@@ -14484,10 +14762,10 @@ mod tests {
     #[test]
     fn addr_book_eclipse_hardening_caps_subnet_flood_and_diversifies_sample() {
         let book = AddrBook::default();
-        // Attacker attempts to flood 120 addresses from one /16 subnet (10.42.x.y).
+        // Attacker attempts to flood 120 addresses from one /16 subnet (11.42.x.y).
         let flood: Vec<SocketAddr> = (0u16..120)
             .map(|i| {
-                format!("10.42.{}.{}:16125", (i / 250) + 1, (i % 250) + 1)
+                format!("11.42.{}.{}:16125", (i / 250) + 1, (i % 250) + 1)
                     .parse()
                     .unwrap()
             })
@@ -14508,7 +14786,7 @@ mod tests {
         ];
         book.insert_many(honest);
 
-        // Sampling 6 peers must return all 6 distinct /16 netgroups (never 2 from 10.42.0.0/16).
+        // Sampling 6 peers must return all 6 distinct /16 netgroups (never 2 from 11.42.0.0/16).
         let sampled = book.sample(6);
         assert_eq!(sampled.len(), 6);
         let distinct_groups: HashSet<u64> = sampled.iter().map(addr_bucket_key).collect();
@@ -15328,26 +15606,51 @@ mod tests {
     #[test]
     fn external_ip_tracker_requires_distinct_peer_quorum_and_honors_explicit_ip() {
         let mut tracker = ExternalIpTracker::new(Some(16125), None);
-        let candidate = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let candidate = IpAddr::V4(Ipv4Addr::new(45, 33, 32, 156));
         assert!(tracker.advertisable_addr().is_none());
-        // Duplicate votes from the same peer do not advance quorum.
-        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), candidate);
-        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), candidate);
+        // Non-routable candidates (loopback / RFC1918 / documentation) are ignored.
+        tracker.record_observation(
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        );
+        tracker.record_observation(
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        );
+        tracker.record_observation(
+            IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        );
         assert!(tracker.advertisable_addr().is_none());
-        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), candidate);
+
+        // Three peers in the SAME /16 netgroup must NOT reach quorum (Sybil resistance).
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(45, 33, 1, 1)), candidate);
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(45, 33, 1, 2)), candidate);
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(45, 33, 2, 3)), candidate);
         assert!(tracker.advertisable_addr().is_none());
-        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)), candidate);
+
+        // Reaching 3 distinct /16 netgroups promotes the candidate.
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), candidate);
+        assert!(tracker.advertisable_addr().is_none());
+        tracker.record_observation(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), candidate);
         assert_eq!(
             tracker.advertisable_addr(),
             Some(SocketAddr::new(candidate, 16125))
         );
 
-        let explicit = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+        let explicit = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
         let tracker_explicit = ExternalIpTracker::new(Some(16125), Some(explicit));
         assert_eq!(
             tracker_explicit.advertisable_addr(),
             Some(SocketAddr::new(explicit, 16125))
         );
+
+        // Non-routable explicit IP is ignored.
+        let tracker_private = ExternalIpTracker::new(
+            Some(16125),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
+        );
+        assert!(tracker_private.advertisable_addr().is_none());
     }
 
     #[test]
@@ -15368,6 +15671,21 @@ mod tests {
             }
             _ => panic!("expected SimpleCommand::Status"),
         }
+
+        // Invalid boolean typo on --tor must fail closed instead of silently falling back to clearnet.
+        assert!(
+            parse_args_from(vec!["start".to_string(), "--tor=tru".to_string()], false).is_err(),
+            "--tor=tru must be rejected"
+        );
+        // Non-routable --external-ip must be rejected.
+        assert!(
+            parse_args_from(
+                vec!["start".to_string(), "--external-ip=127.0.0.1".to_string()],
+                false,
+            )
+            .is_err(),
+            "loopback --external-ip must be rejected"
+        );
 
         // Negative numeric RPC params after method name must never be normalized as flags.
         let rpc_neg = parse_args_from(
@@ -15396,11 +15714,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("flux.conf"),
-            "lite=1\nport=26125\nproxy=127.0.0.1:9050\nexternalip=203.0.113.9\ndaemon=1\n",
+            "lite=1\nport=26125\nproxy=127.0.0.1:9050\nexternalip=45.33.32.156\ndaemon=1\n",
         )
         .unwrap();
 
-        // Without --headless, daemon=1 triggers BackgroundStart.
+        // Without --headless, daemon=1 triggers BackgroundStart for normal start.
         let bg = parse_args_from(
             vec!["start".to_string(), format!("-datadir={}", dir.display())],
             false,
@@ -15410,6 +15728,37 @@ mod tests {
             bg,
             CliAction::Simple(cli::SimpleCommand::BackgroundStart { .. })
         ));
+
+        // Maintenance commands (e.g. db-info) must NOT detach under flux.conf daemon=1.
+        let maint = parse_args_from(
+            vec!["db-info".to_string(), format!("-datadir={}", dir.display())],
+            false,
+        )
+        .expect("db-info with daemon=1 in flux.conf");
+        assert!(
+            matches!(maint, CliAction::Run(ref cfg) if cfg.db_info),
+            "db-info must run in foreground even when flux.conf sets daemon=1"
+        );
+
+        // Explicit --daemon=0 and -prune=0 override flux.conf daemon=1 and lite=1.
+        let overridden = parse_args_from(
+            vec![
+                "start".to_string(),
+                format!("-datadir={}", dir.display()),
+                "--daemon=0".to_string(),
+                "-prune=0".to_string(),
+                "--tor=0".to_string(),
+            ],
+            false,
+        )
+        .expect("explicit false CLI overrides");
+        match overridden {
+            CliAction::Run(cfg) => {
+                assert_eq!(cfg.node_mode, NodeMode::Full);
+                assert!(!cfg.tor);
+            }
+            _ => panic!("expected CliAction::Run with --daemon=0"),
+        }
 
         // With --headless (child process), daemon=1 does not loop and other keys apply cleanly.
         let run = parse_args_from(
@@ -15439,7 +15788,7 @@ mod tests {
                 );
                 assert_eq!(
                     cfg.external_ip,
-                    Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
+                    Some(IpAddr::V4(Ipv4Addr::new(45, 33, 32, 156)))
                 );
                 assert!(cfg.index_tx && cfg.index_address && cfg.index_spent);
             }

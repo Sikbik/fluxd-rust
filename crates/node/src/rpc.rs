@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11788,7 +11788,7 @@ fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
     let mut rows = Vec::new();
     if let Some(store) = store {
         let balances = pq_vault_balances(chainstate, mempool, &store.vaults, chain_params.network)
-            .unwrap_or_default();
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         for v in &store.vaults {
             let is_arch = v.archived || v.spent_txid.is_some();
             if is_arch {
@@ -21339,31 +21339,6 @@ fn parse_socket_addr_with_default(value: &str, default_port: u16) -> Result<Sock
     ))
 }
 
-fn resolve_node_addrs(value: &str, default_port: u16) -> Vec<SocketAddr> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Vec::new();
-    }
-    if let Ok(addr) = value.parse::<SocketAddr>() {
-        return vec![addr];
-    }
-    if let Ok(ip) = value.parse::<IpAddr>() {
-        return vec![SocketAddr::new(ip, default_port)];
-    }
-    let resolved = if value.rfind(':').is_some() {
-        value.to_socket_addrs()
-    } else {
-        (value, default_port).to_socket_addrs()
-    };
-    let mut out: Vec<SocketAddr> = match resolved {
-        Ok(iter) => iter.collect(),
-        Err(_) => Vec::new(),
-    };
-    out.sort_by_key(|addr| addr.to_string());
-    out.dedup();
-    out
-}
-
 fn rpc_clearbanned(
     params: Vec<Value>,
     header_peer_book: &HeaderPeerBook,
@@ -21387,8 +21362,22 @@ fn rpc_setban(
     }
     let addr_raw = params[0]
         .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?;
-    let addr = parse_socket_addr_with_default(addr_raw, chain_params.default_port)?;
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?
+        .trim();
+    // Allow targeting connected .onion v3 peers by their displayed onion endpoint.
+    let onion_peer_addr = crate::p2p::parse_onion_v3_endpoint(addr_raw, chain_params.default_port)
+        .and_then(|(host, port)| {
+            let target = format!("{host}:{port}");
+            peer_registry
+                .snapshot()
+                .into_iter()
+                .find(|p| p.display_addr() == target)
+                .map(|p| p.addr)
+        });
+    let addr = match onion_peer_addr {
+        Some(a) => a,
+        None => parse_socket_addr_with_default(addr_raw, chain_params.default_port)?,
+    };
     let command = params[1]
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "command must be a string"))?;
@@ -21467,18 +21456,31 @@ fn rpc_disconnectnode(
     }
     let addr_raw = params[0]
         .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?;
-    let addr = parse_socket_addr_with_default(addr_raw, chain_params.default_port)?;
-    if !peer_registry
-        .snapshot()
-        .iter()
-        .any(|peer| peer.addr == addr)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?
+        .trim();
+    let matched_addr = if let Some((host, port)) =
+        crate::p2p::parse_onion_v3_endpoint(addr_raw, chain_params.default_port)
     {
+        let target = format!("{host}:{port}");
+        peer_registry
+            .snapshot()
+            .into_iter()
+            .find(|peer| peer.display_addr() == target)
+            .map(|peer| peer.addr)
+    } else {
+        let addr = parse_socket_addr_with_default(addr_raw, chain_params.default_port)?;
+        peer_registry
+            .snapshot()
+            .into_iter()
+            .find(|peer| peer.addr == addr)
+            .map(|peer| peer.addr)
+    };
+    let Some(addr) = matched_addr else {
         return Err(RpcError::new(
             RPC_CLIENT_NODE_NOT_CONNECTED,
             "Node not found in connected nodes",
         ));
-    }
+    };
     peer_registry.request_disconnect(addr);
     Ok(Value::Null)
 }
@@ -21509,23 +21511,47 @@ fn rpc_addnode(
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "command must be a string"))?;
 
-    let resolved_addrs = resolve_node_addrs(node_raw, chain_params.default_port);
+    let onion_endpoint = crate::p2p::parse_onion_v3_endpoint(node_raw, chain_params.default_port);
     match command {
         "add" => {
-            let Ok(mut guard) = added_nodes.lock() else {
-                return Err(RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    "added nodes lock poisoned",
-                ));
-            };
-            if guard.contains(node_raw) {
-                return Err(RpcError::new(
-                    RPC_CLIENT_NODE_ALREADY_ADDED,
-                    "Error: Node already added",
-                ));
+            if let Some((ref host, port)) = onion_endpoint {
+                if crate::configured_p2p_proxy().is_none() {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "Cannot add .onion peer without --tor or --proxy enabled",
+                    ));
+                }
+                let Ok(mut guard) = added_nodes.lock() else {
+                    return Err(RpcError::new(
+                        RPC_INTERNAL_ERROR,
+                        "added nodes lock poisoned",
+                    ));
+                };
+                if guard.contains(node_raw) {
+                    return Err(RpcError::new(
+                        RPC_CLIENT_NODE_ALREADY_ADDED,
+                        "Error: Node already added",
+                    ));
+                }
+                guard.insert(node_raw.to_string());
+                crate::register_onion_addnode(host.clone(), port);
+            } else {
+                let resolved_addrs = crate::resolve_node_addrs(node_raw, chain_params.default_port);
+                let Ok(mut guard) = added_nodes.lock() else {
+                    return Err(RpcError::new(
+                        RPC_INTERNAL_ERROR,
+                        "added nodes lock poisoned",
+                    ));
+                };
+                if guard.contains(node_raw) {
+                    return Err(RpcError::new(
+                        RPC_CLIENT_NODE_ALREADY_ADDED,
+                        "Error: Node already added",
+                    ));
+                }
+                guard.insert(node_raw.to_string());
+                let _ = addr_book.insert_many(resolved_addrs);
             }
-            guard.insert(node_raw.to_string());
-            let _ = addr_book.insert_many(resolved_addrs);
         }
         "remove" => {
             let Ok(mut guard) = added_nodes.lock() else {
@@ -21540,12 +21566,26 @@ fn rpc_addnode(
                     "Error: Node has not been added.",
                 ));
             }
+            if let Some((host, port)) = onion_endpoint {
+                crate::unregister_onion_addnode(&host, port);
+            }
         }
         "onetry" => {
-            for addr in &resolved_addrs {
-                addr_book.record_attempt(*addr);
+            if let Some((host, port)) = onion_endpoint {
+                if crate::configured_p2p_proxy().is_none() {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "Cannot dial .onion peer without --tor or --proxy enabled",
+                    ));
+                }
+                crate::register_onion_addnode(host, port);
+            } else {
+                let resolved_addrs = crate::resolve_node_addrs(node_raw, chain_params.default_port);
+                for addr in &resolved_addrs {
+                    addr_book.record_attempt(*addr);
+                }
+                let _ = addr_book.insert_many(resolved_addrs);
             }
-            let _ = addr_book.insert_many(resolved_addrs);
         }
         _ => {
             return Err(RpcError::new(
@@ -21624,9 +21664,9 @@ fn rpc_getaddednodeinfo(
         return Ok(Value::Array(out));
     }
 
-    let connected: HashMap<SocketAddr, &'static str> = peer_registry
-        .snapshot()
-        .into_iter()
+    let peer_snapshot = peer_registry.snapshot();
+    let connected: HashMap<SocketAddr, &'static str> = peer_snapshot
+        .iter()
         .map(|entry| {
             (
                 entry.addr,
@@ -21634,10 +21674,37 @@ fn rpc_getaddednodeinfo(
             )
         })
         .collect();
+    let connected_display: HashMap<String, &'static str> = peer_snapshot
+        .iter()
+        .map(|entry| {
+            (
+                entry.display_addr(),
+                if entry.inbound { "inbound" } else { "outbound" },
+            )
+        })
+        .collect();
 
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
-        let resolved = resolve_node_addrs(&node, chain_params.default_port);
+        if let Some((host, port)) =
+            crate::p2p::parse_onion_v3_endpoint(&node, chain_params.default_port)
+        {
+            let endpoint = format!("{host}:{port}");
+            let (connected_any, status) = match connected_display.get(&endpoint) {
+                Some(dir) => (true, Value::String((*dir).to_string())),
+                None => (false, Value::String("false".to_string())),
+            };
+            out.push(json!({
+                "addednode": node,
+                "connected": connected_any,
+                "addresses": [{
+                    "address": endpoint,
+                    "connected": status,
+                }],
+            }));
+            continue;
+        }
+        let resolved = crate::resolve_node_addrs(&node, chain_params.default_port);
         let mut connected_any = false;
         let mut addresses = Vec::with_capacity(resolved.len());
         for addr in resolved {

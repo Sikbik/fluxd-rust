@@ -280,6 +280,62 @@ pub fn validate_relay_url_security(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn extract_relay_url_host(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    let after_scheme = match trimmed.find("://") {
+        Some(idx) => &trimmed[idx + 3..],
+        None => trimmed,
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() {
+        return None;
+    }
+    if host_port == "::1" {
+        return Some("::1");
+    }
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        let rest = &stripped[end + 1..];
+        if !rest.is_empty() && !rest.starts_with(':') {
+            return None;
+        }
+        Some(&stripped[..end])
+    } else {
+        let host = host_port.split(':').next().unwrap_or("");
+        if host.is_empty() {
+            None
+        } else {
+            Some(host)
+        }
+    }
+}
+
+fn ensure_relay_allowed_under_proxy_with_flag(
+    base_url: &str,
+    proxy_active: bool,
+) -> Result<(), String> {
+    if !proxy_active {
+        return Ok(());
+    }
+    let is_loopback = extract_relay_url_host(base_url).is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]"
+    });
+    if is_loopback {
+        return Ok(());
+    }
+    Err("Remote SSP relay is disabled while --tor/--proxy privacy mode is active to prevent clearnet IP/identity correlation; use a local --ssp-relay-server 127.0.0.1:3080 instead.".to_string())
+}
+
+/// Prevents clearnet SSP relay connections when `--tor` / `--proxy` privacy mode is active.
+/// Only loopback relay endpoints (`127.0.0.1`, `::1`, `[::1]`, `localhost`) are permitted.
+pub fn ensure_relay_allowed_under_proxy(base_url: &str) -> Result<(), String> {
+    ensure_relay_allowed_under_proxy_with_flag(base_url, crate::configured_p2p_proxy().is_some())
+}
+
 // ---------------------------------------------------------------------------
 // SSP Relay Client (works with https://relay.sspwallet.io OR custom/local relay)
 // ---------------------------------------------------------------------------
@@ -308,6 +364,7 @@ impl SspRelayClient {
     /// Polls `GET /v1/sync/<walletIdentity>` with RA-4 signed read headers.
     /// Returns all pending sync records posted by SSP Key (empty if 404/none).
     pub fn poll_sync(&self, vault: &SspVaultState) -> Result<Vec<SspSyncRecord>, String> {
+        ensure_relay_allowed_under_proxy(&self.base_url)?;
         validate_relay_url_security(&self.base_url)?;
         let path = format!("/v1/sync/{}", vault.wallet_identity);
         let url = format!("{}{}", self.base_url, path);
@@ -369,6 +426,7 @@ impl SspRelayClient {
         pubkey: &[u8; 33],
         witness_script_hex: Option<&str>,
     ) -> Result<(), String> {
+        ensure_relay_allowed_under_proxy(&self.base_url)?;
         validate_relay_url_security(&self.base_url)?;
         let url = format!("{}/v1/sync", self.base_url);
         let mut record = record.clone();
@@ -415,6 +473,7 @@ impl SspRelayClient {
         vault: &SspVaultState,
         action: &SspActionRecord,
     ) -> Result<(), String> {
+        ensure_relay_allowed_under_proxy(&self.base_url)?;
         validate_relay_url_security(&self.base_url)?;
         let wk_id = vault
             .wk_identity
@@ -476,6 +535,7 @@ impl SspRelayClient {
 
     /// Polls `GET /v1/action/<wkIdentity>` with RA-4 signed headers.
     pub fn poll_action(&self, vault: &SspVaultState) -> Result<Option<SspActionRecord>, String> {
+        ensure_relay_allowed_under_proxy(&self.base_url)?;
         validate_relay_url_security(&self.base_url)?;
         let wk_id = vault
             .wk_identity
@@ -1987,5 +2047,49 @@ mod tests {
             !hit_target.load(std::sync::atomic::Ordering::SeqCst),
             "redirect target must never receive signed request"
         );
+    }
+
+    #[test]
+    fn relay_proxy_privacy_guard_allows_only_loopback_when_proxy_active() {
+        // Loopback endpoints are always allowed under --tor/--proxy privacy mode.
+        for allowed in [
+            "http://127.0.0.1:3080",
+            "https://127.0.0.1:3080",
+            "http://localhost:3080",
+            "https://LOCALHOST:3080/v1/sync",
+            "http://[::1]:3080",
+            "https://[::1]:3080",
+            "http://::1",
+        ] {
+            assert!(
+                ensure_relay_allowed_under_proxy_with_flag(allowed, true).is_ok(),
+                "expected loopback URL to be allowed under proxy: {allowed}"
+            );
+        }
+
+        // Remote relays (including userinfo/suffix spoofing) must be blocked before opening a socket.
+        for blocked in [
+            "https://relay.sspwallet.io",
+            "https://relay.sspwallet.io/v1/sync",
+            "https://127.0.0.1@relay.sspwallet.io",
+            "http://localhost.evil.example:3080",
+            "https://[::1]evil.example",
+            "",
+        ] {
+            let err = ensure_relay_allowed_under_proxy_with_flag(blocked, true)
+                .expect_err(&format!("expected remote URL to be rejected: {blocked}"));
+            assert!(
+                err.contains("--tor/--proxy privacy mode")
+                    && err.contains("--ssp-relay-server 127.0.0.1:3080"),
+                "unexpected error for {blocked}: {err}"
+            );
+        }
+
+        // When privacy proxy mode is inactive, remote relays are permitted.
+        assert!(
+            ensure_relay_allowed_under_proxy_with_flag("https://relay.sspwallet.io", false).is_ok()
+        );
+        // Exercise public wrapper with loopback URL.
+        assert!(ensure_relay_allowed_under_proxy("http://127.0.0.1:3080").is_ok());
     }
 }
