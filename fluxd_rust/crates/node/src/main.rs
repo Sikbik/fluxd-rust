@@ -1913,6 +1913,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let schema_start = Instant::now();
     let _db_schema_version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
     ensure_secondary_index_versions(store.as_ref())?;
+    fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
+        .map_err(|err| err.to_string())?;
     log_info!(
         "Startup: ensured schemas in {}ms",
         schema_start.elapsed().as_millis()
@@ -2703,6 +2705,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let mempool_metrics = Arc::clone(&mempool_metrics);
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
+        let dash_shutdown = shutdown_rx.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2724,6 +2727,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     network,
                     backend,
                     start_time,
+                    dash_shutdown,
                 )
                 .await
                 {
@@ -2741,6 +2745,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let chainstate = Arc::clone(&chainstate);
         let params = Arc::clone(&params);
         let addr_book = Arc::clone(&addr_book);
+        let peer_book = Arc::clone(&header_peer_book);
         let peer_registry = Arc::clone(&peer_registry);
         let net_totals = Arc::clone(&net_totals);
         let max_connections = config.max_connections;
@@ -2751,12 +2756,14 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let flags = flags.clone();
         let tx_announce = tx_announce.clone();
         let block_announce = block_announce.clone();
+        let p2p_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             if let Err(err) = p2p_server::serve_inbound_p2p(
                 listener,
                 chainstate,
                 params,
                 addr_book,
+                peer_book,
                 peer_registry,
                 net_totals,
                 max_connections,
@@ -2767,6 +2774,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 flags,
                 tx_announce,
                 block_announce,
+                p2p_shutdown,
             )
             .await
             {
@@ -10873,7 +10881,10 @@ fn normalize_cli_args(raw: &[String]) -> Vec<String> {
             | "zmqpubrawblock"
             | "zmqpubrawtx"
             | "zmqpubhashblockheight"
-            | "zmqpubchainreorg" => {
+            | "zmqpubchainreorg"
+            | "zmqpubcheckedblock"
+            | "zmqpubfluxnodelistdelta"
+            | "zmqpubfluxnodestatus" => {
                 out.push(format!("--{key_lower}"));
                 if let Some(v) = opt_val {
                     out.push(v.to_string());
@@ -11495,6 +11506,24 @@ where
                     .ok_or_else(|| format!("missing value for --zmqpubchainreorg\n{}", usage()))?;
                 zmq_config.set(zmq::ZmqTopic::ChainReorg, value);
             }
+            "--zmqpubcheckedblock" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --zmqpubcheckedblock\n{}", usage())
+                })?;
+                zmq_config.set(zmq::ZmqTopic::CheckedBlock, value);
+            }
+            "--zmqpubfluxnodelistdelta" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --zmqpubfluxnodelistdelta\n{}", usage())
+                })?;
+                zmq_config.set(zmq::ZmqTopic::FluxnodeListDelta, value);
+            }
+            "--zmqpubfluxnodestatus" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --zmqpubfluxnodestatus\n{}", usage())
+                })?;
+                zmq_config.set(zmq::ZmqTopic::FluxnodeStatus, value);
+            }
             "--ssp-relay" => {
                 let value = args
                     .next()
@@ -12004,6 +12033,9 @@ where
             ("zmqpubrawtx", zmq::ZmqTopic::RawTx),
             ("zmqpubhashblockheight", zmq::ZmqTopic::HashBlockHeight),
             ("zmqpubchainreorg", zmq::ZmqTopic::ChainReorg),
+            ("zmqpubcheckedblock", zmq::ZmqTopic::CheckedBlock),
+            ("zmqpubfluxnodelistdelta", zmq::ZmqTopic::FluxnodeListDelta),
+            ("zmqpubfluxnodestatus", zmq::ZmqTopic::FluxnodeStatus),
         ] {
             if !zmq_config.endpoints.contains_key(&topic) {
                 if let Some(value) = conf.get(key).and_then(|v| v.last()) {
@@ -12491,6 +12523,9 @@ where
             "zmqpubrawtx",
             "zmqpubhashblockheight",
             "zmqpubchainreorg",
+            "zmqpubcheckedblock",
+            "zmqpubfluxnodelistdelta",
+            "zmqpubfluxnodestatus",
             "ssprelay",
             "ssprelayserver",
             "ibdbatchmb",

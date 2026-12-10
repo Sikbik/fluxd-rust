@@ -314,7 +314,7 @@ impl Mempool {
             return;
         }
 
-        if orphan.raw.len() > DEFAULT_MAX_ORPHAN_BYTES {
+        if orphan.raw.len() > MAX_ORPHAN_TX_BYTES || orphan.raw.len() > DEFAULT_MAX_ORPHAN_BYTES {
             return;
         }
 
@@ -681,7 +681,10 @@ impl Mempool {
             }
         }
 
-        // Commit replacement: remove all conflicting conflicts + descendants, then insert `entry`.
+        // Commit replacement: remove all conflicting entries + descendants, then insert `entry`.
+        // Keep the removed entries so we can restore them atomically if `self.insert(entry)` fails
+        // (e.g. MempoolFull).
+        let mut removed_entries: Vec<MempoolEntry> = Vec::with_capacity(eviction_set.len());
         let mut replaced_txids: Vec<Hash256> = Vec::with_capacity(eviction_set.len());
         let mut replaced_count = 0usize;
         let mut replaced_bytes = 0usize;
@@ -691,10 +694,21 @@ impl Mempool {
                 replaced_count += 1;
                 replaced_bytes = replaced_bytes.saturating_add(rem.size());
                 replaced_txids.push(rem.txid);
+                removed_entries.push(rem);
             }
         }
 
-        let mut outcome = self.insert(entry)?;
+        let mut outcome = match self.insert(entry) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // `remove_with_descendants` collects in post-order (children first, parents last),
+                // so reversing restores parents before children cleanly.
+                for prev in removed_entries.into_iter().rev() {
+                    let _ = self.insert(prev);
+                }
+                return Err(err);
+            }
+        };
         outcome.evicted = outcome.evicted.saturating_add(replaced_count as u64);
         outcome.evicted_bytes = outcome.evicted_bytes.saturating_add(replaced_bytes as u64);
         outcome.evicted_txids.extend(replaced_txids);
@@ -1212,6 +1226,7 @@ const FREE_TX_SIZE_LIMIT: usize = DEFAULT_BLOCK_PRIORITY_SIZE - 1000;
 const ASYNC_RPC_OPERATION_DEFAULT_MINERS_FEE: i64 = 10_000;
 const DEFAULT_MAX_ORPHANS: usize = 100;
 const DEFAULT_MAX_ORPHAN_BYTES: usize = 5 * 1024 * 1024;
+const MAX_ORPHAN_TX_BYTES: usize = 100 * 1024;
 const DEFAULT_ORPHAN_TTL_SECS: u64 = 20 * 60;
 
 #[derive(Default)]
@@ -2230,5 +2245,39 @@ mod rbf_tests {
         assert!(pool.contains(&[13; 32]));
         assert!(!pool.contains(&[10; 32]));
         assert!(!pool.contains(&[11; 32]));
+    }
+
+    #[test]
+    fn orphan_tx_size_is_capped_and_rbf_rolls_back_on_mempool_full() {
+        let mut pool = Mempool::new(500);
+
+        // Oversized (>100 KiB) orphan transactions must be rejected.
+        let missing = vec![OutPoint {
+            hash: [0x99; 32],
+            index: 0,
+        }];
+        pool.store_orphan(
+            [0x51; 32],
+            vec![0u8; MAX_ORPHAN_TX_BYTES + 1],
+            missing.clone(),
+            true,
+        );
+        assert!(!pool.has_orphan(&[0x51; 32]));
+        pool.store_orphan([0x52; 32], vec![0u8; 256], missing, true);
+        assert!(pool.has_orphan(&[0x52; 32]));
+
+        // Insert a 200-byte opt-in RBF tx into a 500-byte mempool, then try replacing with a
+        // 600-byte tx that fails with MempoolFull; original tx must remain intact.
+        let orig = dummy_entry(20, 0xcc, 0, 0xffff_fffd, 2_000, 200, vec![]);
+        pool.insert(orig).expect("insert orig");
+        let oversized_rep = dummy_entry(21, 0xcc, 0, 0xffff_fffd, 50_000, 600, vec![]);
+        let err = pool
+            .insert_with_rbf(oversized_rep, 1_000)
+            .expect_err("oversized replacement must fail");
+        assert_eq!(err.kind, MempoolErrorKind::MempoolFull);
+        assert!(
+            pool.contains(&[20; 32]),
+            "original transaction must be restored after failed RBF insert"
+        );
     }
 }

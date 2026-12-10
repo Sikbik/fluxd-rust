@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,7 @@ use fluxd_primitives::compact_block::{BlockTransactions, CompactBlock};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_storage::KeyValueStore;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch, Semaphore};
 use tokio::time::{timeout, Duration};
 
 use crate::mempool;
@@ -25,7 +25,11 @@ use crate::p2p::{
 };
 use crate::stats::MempoolMetrics;
 
-const INBOUND_READ_TIMEOUT_SECS: u64 = 120;
+const INBOUND_PING_INTERVAL_SECS: u64 = 120;
+const INBOUND_READ_TIMEOUT_SECS: u64 = 240;
+const MAX_INBOUND_PER_IP: usize = 4;
+const INBOUND_MISBEHAVIOR_BAN_THRESHOLD: u32 = 100;
+const INBOUND_MISBEHAVIOR_BAN_SECS: u64 = 900;
 const MAX_INBOUND_GETDATA: usize = 256;
 const MAX_INBOUND_ADDR: usize = 1000;
 const TX_GETDATA_BATCH: usize = 128;
@@ -96,11 +100,77 @@ async fn send_inv_tx_limited(
     send_message_limited(peer, limiter, "inv", &payload).await
 }
 
+struct InboundIpPermit {
+    ip: IpAddr,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl InboundIpPermit {
+    fn try_acquire(ip: IpAddr, counts: Arc<Mutex<HashMap<IpAddr, usize>>>) -> Option<Self> {
+        let mut guard = counts.lock().ok()?;
+        let count = guard.entry(ip).or_insert(0);
+        if *count >= MAX_INBOUND_PER_IP {
+            return None;
+        }
+        *count += 1;
+        drop(guard);
+        Some(Self { ip, counts })
+    }
+}
+
+impl Drop for InboundIpPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.counts.lock() {
+            if let Some(count) = guard.get_mut(&self.ip) {
+                if *count <= 1 {
+                    guard.remove(&self.ip);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+struct InboundMisbehavior {
+    score: u32,
+    remote_ip: IpAddr,
+    peer_book: Arc<crate::peer_book::HeaderPeerBook>,
+}
+
+impl InboundMisbehavior {
+    fn new(remote_ip: IpAddr, peer_book: Arc<crate::peer_book::HeaderPeerBook>) -> Self {
+        Self {
+            score: 0,
+            remote_ip,
+            peer_book,
+        }
+    }
+
+    fn record(&mut self, points: u32, reason: &str) -> Result<(), String> {
+        self.score = self.score.saturating_add(points);
+        if self.score >= INBOUND_MISBEHAVIOR_BAN_THRESHOLD {
+            self.peer_book
+                .ban_ip_for(self.remote_ip, INBOUND_MISBEHAVIOR_BAN_SECS);
+            log_warn!(
+                "Banning inbound peer {} for {}s (misbehavior={}: {})",
+                self.remote_ip,
+                INBOUND_MISBEHAVIOR_BAN_SECS,
+                self.score,
+                reason
+            );
+            return Err(format!("inbound peer banned ({reason})"));
+        }
+        Ok(())
+    }
+}
+
 pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
     listener: TcpListener,
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     addr_book: Arc<crate::AddrBook>,
+    peer_book: Arc<crate::peer_book::HeaderPeerBook>,
     peer_registry: Arc<crate::p2p::PeerRegistry>,
     net_totals: Arc<crate::p2p::NetTotals>,
     max_connections: usize,
@@ -111,6 +181,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
     block_announce: broadcast::Sender<Hash256>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let local_addr = listener.local_addr().ok();
     if let Some(addr) = local_addr {
@@ -119,13 +190,43 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         log_info!("P2P listening");
     }
 
+    let conn_semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
+    let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
     loop {
-        let (stream, remote_addr) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(err) => {
-                log_warn!("p2p accept failed: {err}");
+        let (stream, remote_addr) = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
                 continue;
             }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        log_warn!("p2p accept failed: {err}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+            }
+        };
+
+        if peer_book.is_ip_banned(remote_addr.ip()) {
+            log_debug!("Refusing banned inbound peer {}", remote_addr);
+            drop(stream);
+            continue;
+        }
+
+        let Ok(conn_permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+            log_debug!(
+                "Refusing inbound peer {}: maxconnections reached ({})",
+                remote_addr,
+                max_connections
+            );
+            drop(stream);
+            continue;
         };
 
         let connections = net_totals.snapshot().connections;
@@ -136,14 +237,29 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 connections,
                 max_connections
             );
+            drop(conn_permit);
             drop(stream);
             continue;
         }
+
+        let Some(ip_permit) =
+            InboundIpPermit::try_acquire(remote_addr.ip(), Arc::clone(&per_ip_counts))
+        else {
+            log_debug!(
+                "Refusing inbound peer {}: per-IP limit ({}) reached",
+                remote_addr,
+                MAX_INBOUND_PER_IP
+            );
+            drop(conn_permit);
+            drop(stream);
+            continue;
+        };
 
         let magic = params.message_start;
         let chainstate = Arc::clone(&chainstate);
         let params = Arc::clone(&params);
         let addr_book = Arc::clone(&addr_book);
+        let peer_book = Arc::clone(&peer_book);
         let peer_registry = Arc::clone(&peer_registry);
         let net_totals = Arc::clone(&net_totals);
         let mempool = Arc::clone(&mempool);
@@ -153,8 +269,11 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let flags = flags.clone();
         let tx_announce = tx_announce.clone();
         let block_announce = block_announce.clone();
+        let peer_shutdown = shutdown.clone();
 
         tokio::spawn(async move {
+            let _conn_permit = conn_permit;
+            let _ip_permit = ip_permit;
             if let Err(err) = handle_inbound_peer(
                 stream,
                 remote_addr,
@@ -162,6 +281,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 chainstate,
                 params,
                 addr_book,
+                peer_book,
                 peer_registry,
                 net_totals,
                 mempool,
@@ -171,6 +291,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 flags,
                 tx_announce,
                 block_announce,
+                peer_shutdown,
             )
             .await
             {
@@ -178,6 +299,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
             }
         });
     }
+    Ok(())
 }
 
 pub async fn bind_inbound_p2p(bind_addr: SocketAddr) -> Result<TcpListener, String> {
@@ -200,6 +322,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     addr_book: Arc<crate::AddrBook>,
+    peer_book: Arc<crate::peer_book::HeaderPeerBook>,
     peer_registry: Arc<crate::p2p::PeerRegistry>,
     net_totals: Arc<crate::p2p::NetTotals>,
     mempool: Arc<Mutex<mempool::Mempool>>,
@@ -209,6 +332,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
     block_announce: broadcast::Sender<Hash256>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut peer = Peer::from_inbound(
         stream,
@@ -238,25 +362,43 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     let mut peer_fee_filter_per_kb: i64 = 0;
     let mut peer_prefers_headers = false;
     let mut peer_wants_cmpct_hb = false;
+    let mut sent_getaddr = false;
     let mut limiter = InboundRateLimiter::new();
+    let mut misbehavior = InboundMisbehavior::new(remote_addr.ip(), peer_book);
 
     let _ = peer
         .send_feefilter(mempool_policy.min_relay_fee_per_kb)
         .await;
 
+    let mut ping_sent = false;
+    let mut ping_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(INBOUND_PING_INTERVAL_SECS);
     let mut read_deadline =
         tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
     loop {
-        if peer.take_disconnect_request() {
+        if peer.take_disconnect_request() || *shutdown.borrow() {
             break;
         }
 
         tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
             _ = tokio::time::sleep_until(read_deadline) => {
                 return Err("peer read timed out".to_string());
             }
+            _ = tokio::time::sleep_until(ping_deadline), if !ping_sent => {
+                let nonce: u64 = rand::random();
+                send_message_limited(&mut peer, &mut limiter, "ping", &nonce.to_le_bytes()).await?;
+                ping_sent = true;
+            }
             msg = peer.read_message() => {
                 let (command, payload) = msg?;
+                ping_sent = false;
+                ping_deadline =
+                    tokio::time::Instant::now() + Duration::from_secs(INBOUND_PING_INTERVAL_SECS);
                 read_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
                 limiter.note_recv(payload.len().saturating_add(24))?;
@@ -264,16 +406,17 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                 handle_inbound_message(
                     &mut peer,
                     &mut limiter,
+                    &mut misbehavior,
                     remote_addr,
                     &command,
                     &payload,
-                    chainstate.as_ref(),
-                    params.as_ref(),
+                    &chainstate,
+                    &params,
                     addr_book.as_ref(),
-                    mempool.as_ref(),
-                    mempool_policy.as_ref(),
-                    mempool_metrics.as_ref(),
-                    fee_estimator.as_ref(),
+                    &mempool,
+                    &mempool_policy,
+                    &mempool_metrics,
+                    &fee_estimator,
                     &flags,
                     &tx_announce,
                     &mut known,
@@ -281,6 +424,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &mut peer_fee_filter_per_kb,
                     &mut peer_prefers_headers,
                     &mut peer_wants_cmpct_hb,
+                    &mut sent_getaddr,
                 ).await?;
             }
             announced = announce_rx.recv() => {
@@ -355,19 +499,20 @@ async fn announce_block_limited<S: KeyValueStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_inbound_message<S: KeyValueStore>(
+async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
     remote_addr: SocketAddr,
     command: &str,
     payload: &[u8],
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
+    chainstate: &Arc<ChainState<S>>,
+    params: &Arc<ChainParams>,
     addr_book: &crate::AddrBook,
-    mempool: &Mutex<mempool::Mempool>,
-    mempool_policy: &mempool::MempoolPolicy,
-    mempool_metrics: &MempoolMetrics,
-    fee_estimator: &Mutex<crate::fee_estimator::FeeEstimator>,
+    mempool: &Arc<Mutex<mempool::Mempool>>,
+    mempool_policy: &Arc<mempool::MempoolPolicy>,
+    mempool_metrics: &Arc<MempoolMetrics>,
+    fee_estimator: &Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
     known: &mut HashSet<Hash256>,
@@ -375,10 +520,17 @@ async fn handle_inbound_message<S: KeyValueStore>(
     peer_fee_filter_per_kb: &mut i64,
     peer_prefers_headers: &mut bool,
     peer_wants_cmpct_hb: &mut bool,
+    sent_getaddr: &mut bool,
 ) -> Result<(), String> {
     match command {
         "ping" => send_message_limited(peer, limiter, "pong", payload).await?,
+        "pong" => {}
         "getaddr" => {
+            // Rate-limit `getaddr` to once per inbound connection (Bitcoin Core behavior).
+            if *sent_getaddr {
+                return Ok(());
+            }
+            *sent_getaddr = true;
             let mut sample = addr_book.sample(MAX_INBOUND_ADDR);
             if sample.len() > MAX_INBOUND_ADDR {
                 sample.truncate(MAX_INBOUND_ADDR);
@@ -395,8 +547,8 @@ async fn handle_inbound_message<S: KeyValueStore>(
                 send_message_limited(peer, limiter, "addr", &payload).await?;
             }
         }
-        "addr" => {
-            if let Ok(addrs) = parse_addr(payload) {
+        "addr" => match parse_addr(payload) {
+            Ok(addrs) => {
                 let inserted = addr_book.insert_many(addrs);
                 if inserted > 0 {
                     log_debug!(
@@ -406,9 +558,12 @@ async fn handle_inbound_message<S: KeyValueStore>(
                     );
                 }
             }
-        }
-        "addrv2" => {
-            if let Ok(addrs) = parse_addrv2(payload) {
+            Err(_) => {
+                misbehavior.record(20, "malformed addr payload")?;
+            }
+        },
+        "addrv2" => match parse_addrv2(payload) {
+            Ok(addrs) => {
                 let inserted = addr_book.insert_many(addrs);
                 if inserted > 0 {
                     log_debug!(
@@ -418,23 +573,44 @@ async fn handle_inbound_message<S: KeyValueStore>(
                     );
                 }
             }
+            Err(_) => {
+                misbehavior.record(20, "malformed addrv2 payload")?;
+            }
+        },
+        "getheaders" => {
+            handle_getheaders(peer, limiter, misbehavior, chainstate, params, payload).await?
         }
-        "getheaders" => handle_getheaders(peer, limiter, chainstate, params, payload).await?,
         "sendheaders" => {
             *peer_prefers_headers = true;
         }
-        "sendcmpct" => {
-            if let Ok((announce, version)) = parse_sendcmpct(payload) {
+        "sendcmpct" => match parse_sendcmpct(payload) {
+            Ok((announce, version)) => {
                 if version == 1 {
                     *peer_wants_cmpct_hb = announce;
                 }
             }
+            Err(_) => {
+                misbehavior.record(20, "malformed sendcmpct payload")?;
+            }
+        },
+        "getblocktxn" => {
+            handle_getblocktxn(peer, limiter, misbehavior, chainstate.as_ref(), payload).await?
         }
-        "getblocktxn" => handle_getblocktxn(peer, limiter, chainstate, payload).await?,
-        "inv" => handle_inv(peer, mempool, payload, known, requested).await?,
+        "inv" => {
+            handle_inv(
+                peer,
+                misbehavior,
+                mempool.as_ref(),
+                payload,
+                known,
+                requested,
+            )
+            .await?
+        }
         "tx" => {
             handle_tx(
                 peer,
+                misbehavior,
                 chainstate,
                 params,
                 mempool,
@@ -450,18 +626,31 @@ async fn handle_inbound_message<S: KeyValueStore>(
             .await?;
         }
         "mempool" => {
-            let txids = mempool_txids(mempool, TX_KNOWN_CAP, *peer_fee_filter_per_kb)?;
+            let txids = mempool_txids(mempool.as_ref(), TX_KNOWN_CAP, *peer_fee_filter_per_kb)?;
             for txid in &txids {
                 let _ = touch_known(known, *txid);
             }
             send_inv_tx_limited(peer, limiter, &txids).await?;
         }
-        "feefilter" => {
-            if let Ok(filter) = parse_feefilter(payload) {
+        "feefilter" => match parse_feefilter(payload) {
+            Ok(filter) => {
                 *peer_fee_filter_per_kb = filter;
             }
+            Err(_) => {
+                misbehavior.record(20, "malformed feefilter payload")?;
+            }
+        },
+        "getdata" => {
+            handle_getdata(
+                peer,
+                limiter,
+                misbehavior,
+                chainstate.as_ref(),
+                mempool.as_ref(),
+                payload,
+            )
+            .await?
         }
-        "getdata" => handle_getdata(peer, limiter, chainstate, mempool, payload).await?,
         "notfound" => {
             if let Ok(vectors) = parse_inv(payload) {
                 for vector in vectors {
@@ -480,7 +669,9 @@ async fn handle_inbound_message<S: KeyValueStore>(
                 }
             }
         }
-        "version" => send_message_limited(peer, limiter, "verack", &[]).await?,
+        "version" => {
+            misbehavior.record(25, "duplicate post-handshake version")?;
+        }
         _ => {}
     }
     Ok(())
@@ -488,12 +679,19 @@ async fn handle_inbound_message<S: KeyValueStore>(
 
 async fn handle_inv(
     peer: &mut Peer,
+    misbehavior: &mut InboundMisbehavior,
     mempool: &Mutex<mempool::Mempool>,
     payload: &[u8],
     known: &mut HashSet<Hash256>,
     requested: &mut HashSet<Hash256>,
 ) -> Result<(), String> {
-    let vectors = parse_inv(payload)?;
+    let vectors = match parse_inv(payload) {
+        Ok(vectors) => vectors,
+        Err(_) => {
+            misbehavior.record(25, "malformed inv payload")?;
+            return Ok(());
+        }
+    };
     let mut to_request = Vec::new();
     {
         let guard = mempool
@@ -522,22 +720,36 @@ async fn handle_inv(
     Ok(())
 }
 
-async fn handle_tx<S: KeyValueStore>(
+#[allow(clippy::too_many_arguments)]
+async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
     peer: &mut Peer,
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
-    mempool: &Mutex<mempool::Mempool>,
-    mempool_policy: &mempool::MempoolPolicy,
-    mempool_metrics: &MempoolMetrics,
-    fee_estimator: &Mutex<crate::fee_estimator::FeeEstimator>,
+    misbehavior: &mut InboundMisbehavior,
+    chainstate: &Arc<ChainState<S>>,
+    params: &Arc<ChainParams>,
+    mempool: &Arc<Mutex<mempool::Mempool>>,
+    mempool_policy: &Arc<mempool::MempoolPolicy>,
+    mempool_metrics: &Arc<MempoolMetrics>,
+    fee_estimator: &Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
     known: &mut HashSet<Hash256>,
     requested: &mut HashSet<Hash256>,
     payload: &[u8],
 ) -> Result<(), String> {
-    let tx = Transaction::consensus_decode(payload).map_err(|err| err.to_string())?;
-    let txid = tx.txid().map_err(|err| err.to_string())?;
+    let tx = match Transaction::consensus_decode(payload) {
+        Ok(tx) => tx,
+        Err(_) => {
+            misbehavior.record(25, "malformed tx payload")?;
+            return Ok(());
+        }
+    };
+    let txid = match tx.txid() {
+        Ok(txid) => txid,
+        Err(_) => {
+            misbehavior.record(25, "invalid txid computation")?;
+            return Ok(());
+        }
+    };
     let raw = payload.to_vec();
 
     let mempool_prevouts = {
@@ -552,22 +764,35 @@ async fn handle_tx<S: KeyValueStore>(
         guard.prevouts_for_tx(&tx)
     };
 
-    let entry = match mempool::build_mempool_entry(
-        chainstate,
-        &mempool_prevouts,
-        params,
-        flags,
-        mempool_policy,
-        tx,
-        raw,
-        true,
-    ) {
+    // Offload script/shielded/UTXO verification onto the blocking pool so slow tx validation
+    // cannot stall the Tokio networking runtime.
+    let cs_clone = Arc::clone(chainstate);
+    let params_clone = Arc::clone(params);
+    let policy_clone = Arc::clone(mempool_policy);
+    let flags_clone = flags.clone();
+    let raw_for_build = raw.clone();
+    let build_res = tokio::task::spawn_blocking(move || {
+        mempool::build_mempool_entry(
+            cs_clone.as_ref(),
+            &mempool_prevouts,
+            params_clone.as_ref(),
+            &flags_clone,
+            policy_clone.as_ref(),
+            tx,
+            raw_for_build,
+            true,
+        )
+    })
+    .await
+    .map_err(|err| format!("tx validation task failed: {err}"))?;
+
+    let entry = match build_res {
         Ok(entry) => entry,
         Err(err) => {
             if err.kind == mempool::MempoolErrorKind::MissingInput {
                 let _ = requested.remove(&txid);
                 if let Ok(mut guard) = mempool.lock() {
-                    guard.store_orphan(txid, payload.to_vec(), err.missing_inputs.clone(), true);
+                    guard.store_orphan(txid, raw, err.missing_inputs.clone(), true);
                 }
                 let _ = touch_known(known, txid);
 
@@ -602,13 +827,20 @@ async fn handle_tx<S: KeyValueStore>(
                     crate::stats::hash256_to_hex(&txid),
                     err
                 );
+            } else if matches!(
+                err.kind,
+                mempool::MempoolErrorKind::InvalidTransaction
+                    | mempool::MempoolErrorKind::InvalidScript
+                    | mempool::MempoolErrorKind::InvalidShielded
+            ) {
+                misbehavior.record(10, "invalid transaction")?;
             }
             mempool_metrics.note_relay_reject();
             return Ok(());
         }
     };
 
-    let current_estimate = crate::current_fee_estimate(chainstate);
+    let current_estimate = crate::current_fee_estimate(chainstate.as_ref());
     let tx_info = crate::fee_estimator::MempoolTxInfo {
         txid,
         height: u32::try_from(entry.height.max(0)).unwrap_or(0),
@@ -656,14 +888,23 @@ async fn handle_tx<S: KeyValueStore>(
     let _ = requested.remove(&txid);
     let _ = tx_announce.send(txid);
 
-    let orphan_outcome = mempool::process_orphans_after_accept(
-        chainstate,
-        params,
-        mempool,
-        mempool_policy,
-        flags,
-        txid,
-    );
+    let cs_clone = Arc::clone(chainstate);
+    let params_clone = Arc::clone(params);
+    let mempool_clone = Arc::clone(mempool);
+    let policy_clone = Arc::clone(mempool_policy);
+    let flags_clone = flags.clone();
+    let orphan_outcome = tokio::task::spawn_blocking(move || {
+        mempool::process_orphans_after_accept(
+            cs_clone.as_ref(),
+            params_clone.as_ref(),
+            mempool_clone.as_ref(),
+            policy_clone.as_ref(),
+            &flags_clone,
+            txid,
+        )
+    })
+    .await
+    .map_err(|err| format!("orphan validation task failed: {err}"))?;
     if orphan_outcome.evicted > 0 {
         mempool_metrics.note_evicted(orphan_outcome.evicted, orphan_outcome.evicted_bytes);
     }
@@ -692,140 +933,162 @@ async fn handle_tx<S: KeyValueStore>(
     Ok(())
 }
 
-async fn handle_getheaders<S: KeyValueStore>(
+async fn handle_getheaders<S: KeyValueStore + Send + Sync + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
+    misbehavior: &mut InboundMisbehavior,
+    chainstate: &Arc<ChainState<S>>,
+    params: &Arc<ChainParams>,
     payload: &[u8],
 ) -> Result<(), String> {
-    let request = parse_getheaders(payload)?;
-    let (tip_hash, tip_height) = match chainstate.best_header().map_err(|err| err.to_string())? {
-        Some(tip) => (tip.hash, tip.height),
-        None => (params.consensus.hash_genesis_block, 0),
-    };
-
-    let mut anchor_height = 0i32;
-    for candidate in request.locator {
-        let Some(entry) = chainstate
-            .header_entry(&candidate)
-            .map_err(|err| err.to_string())?
-        else {
-            continue;
-        };
-        if entry.height < 0 || entry.height > tip_height {
-            continue;
+    let request = match parse_getheaders(payload) {
+        Ok(request) => request,
+        Err(_) => {
+            misbehavior.record(25, "malformed getheaders payload")?;
+            return Ok(());
         }
-        let Some(ancestor) = chainstate
-            .header_ancestor_hash(&tip_hash, entry.height)
-            .map_err(|err| err.to_string())?
-        else {
-            continue;
-        };
-        if ancestor == candidate {
-            anchor_height = entry.height;
-            break;
-        }
-    }
-
-    let start_height = anchor_height.saturating_add(1);
-    if start_height > tip_height {
-        let payload = build_headers_payload(&[]);
-        send_message_limited(peer, limiter, "headers", &payload).await?;
-        return Ok(());
-    }
-
-    let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
-    let use_compact_headers =
-        peer.remote_version() >= CMPHEADERS_VERSION && start_height < latest_checkpoint;
-
-    let max_count = if use_compact_headers {
-        MAX_CMPHEADERS_RESULTS as i32
-    } else {
-        160
     };
-    let mut end_height = start_height
-        .saturating_add(max_count)
-        .saturating_sub(1)
-        .min(tip_height);
-    if use_compact_headers {
-        end_height = end_height.min(latest_checkpoint.saturating_sub(1));
-    }
-    if request.stop != [0u8; 32] {
-        if let Some(stop_entry) = chainstate
-            .header_entry(&request.stop)
-            .map_err(|err| err.to_string())?
-        {
-            if stop_entry.height >= start_height && stop_entry.height <= tip_height {
-                if let Some(ancestor) = chainstate
-                    .header_ancestor_hash(&tip_hash, stop_entry.height)
+    let remote_version = peer.remote_version();
+    let cs_clone = Arc::clone(chainstate);
+    let params_clone = Arc::clone(params);
+    let (resp_cmd, resp_payload) =
+        tokio::task::spawn_blocking(move || -> Result<(&'static str, Vec<u8>), String> {
+            let chainstate = cs_clone.as_ref();
+            let params = params_clone.as_ref();
+            let (tip_hash, tip_height) =
+                match chainstate.best_header().map_err(|err| err.to_string())? {
+                    Some(tip) => (tip.hash, tip.height),
+                    None => (params.consensus.hash_genesis_block, 0),
+                };
+
+            let mut anchor_height = 0i32;
+            for candidate in request.locator {
+                let Some(entry) = chainstate
+                    .header_entry(&candidate)
+                    .map_err(|err| err.to_string())?
+                else {
+                    continue;
+                };
+                if entry.height < 0 || entry.height > tip_height {
+                    continue;
+                }
+                let Some(ancestor) = chainstate
+                    .header_ancestor_hash(&tip_hash, entry.height)
+                    .map_err(|err| err.to_string())?
+                else {
+                    continue;
+                };
+                if ancestor == candidate {
+                    anchor_height = entry.height;
+                    break;
+                }
+            }
+
+            let start_height = anchor_height.saturating_add(1);
+            if start_height > tip_height {
+                return Ok(("headers", build_headers_payload(&[])));
+            }
+
+            let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
+            let use_compact_headers =
+                remote_version >= CMPHEADERS_VERSION && start_height < latest_checkpoint;
+
+            let max_count = if use_compact_headers {
+                MAX_CMPHEADERS_RESULTS as i32
+            } else {
+                160
+            };
+            let mut end_height = start_height
+                .saturating_add(max_count)
+                .saturating_sub(1)
+                .min(tip_height);
+            if use_compact_headers {
+                end_height = end_height.min(latest_checkpoint.saturating_sub(1));
+            }
+            if request.stop != [0u8; 32] {
+                if let Some(stop_entry) = chainstate
+                    .header_entry(&request.stop)
                     .map_err(|err| err.to_string())?
                 {
-                    if ancestor == request.stop {
-                        end_height = end_height.min(stop_entry.height);
+                    if stop_entry.height >= start_height && stop_entry.height <= tip_height {
+                        if let Some(ancestor) = chainstate
+                            .header_ancestor_hash(&tip_hash, stop_entry.height)
+                            .map_err(|err| err.to_string())?
+                        {
+                            if ancestor == request.stop {
+                                end_height = end_height.min(stop_entry.height);
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    if use_compact_headers {
-        let mut compact_headers = Vec::new();
-        for height in start_height..=end_height {
-            let Some(hash) = chainstate
-                .header_ancestor_hash(&tip_hash, height)
-                .map_err(|err| err.to_string())?
-            else {
-                break;
-            };
-            let Some(bytes) = chainstate
-                .block_header_bytes(&hash)
-                .map_err(|err| err.to_string())?
-            else {
-                break;
-            };
-            let Ok(header) = BlockHeader::consensus_decode(&bytes) else {
-                break;
-            };
-            compact_headers.push(CompactBlockHeader::from_header(header));
-        }
-        let payload = build_cmpheaders_payload(&compact_headers);
-        send_message_limited(peer, limiter, "cmpheaders", &payload).await?;
-        return Ok(());
-    }
+            if use_compact_headers {
+                let mut compact_headers = Vec::new();
+                for height in start_height..=end_height {
+                    let Some(hash) = chainstate
+                        .header_ancestor_hash(&tip_hash, height)
+                        .map_err(|err| err.to_string())?
+                    else {
+                        break;
+                    };
+                    let Some(bytes) = chainstate
+                        .block_header_bytes(&hash)
+                        .map_err(|err| err.to_string())?
+                    else {
+                        break;
+                    };
+                    let Ok(header) = BlockHeader::consensus_decode(&bytes) else {
+                        break;
+                    };
+                    compact_headers.push(CompactBlockHeader::from_header(header));
+                }
+                return Ok(("cmpheaders", build_cmpheaders_payload(&compact_headers)));
+            }
 
-    let mut headers: Vec<Vec<u8>> = Vec::new();
-    for height in start_height..=end_height {
-        let hash = match chainstate
-            .header_ancestor_hash(&tip_hash, height)
-            .map_err(|err| err.to_string())?
-        {
-            Some(hash) => hash,
-            None => break,
-        };
-        let bytes = match chainstate
-            .block_header_bytes(&hash)
-            .map_err(|err| err.to_string())?
-        {
-            Some(bytes) => bytes,
-            None => break,
-        };
-        headers.push(bytes);
-    }
+            let mut headers: Vec<Vec<u8>> = Vec::new();
+            for height in start_height..=end_height {
+                let hash = match chainstate
+                    .header_ancestor_hash(&tip_hash, height)
+                    .map_err(|err| err.to_string())?
+                {
+                    Some(hash) => hash,
+                    None => break,
+                };
+                let bytes = match chainstate
+                    .block_header_bytes(&hash)
+                    .map_err(|err| err.to_string())?
+                {
+                    Some(bytes) => bytes,
+                    None => break,
+                };
+                headers.push(bytes);
+            }
 
-    let payload = build_headers_payload(&headers);
-    send_message_limited(peer, limiter, "headers", &payload).await?;
+            Ok(("headers", build_headers_payload(&headers)))
+        })
+        .await
+        .map_err(|err| format!("getheaders task failed: {err}"))??;
+
+    send_message_limited(peer, limiter, resp_cmd, &resp_payload).await?;
     Ok(())
 }
 
 async fn handle_getdata<S: KeyValueStore>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
     chainstate: &ChainState<S>,
     mempool: &Mutex<mempool::Mempool>,
     payload: &[u8],
 ) -> Result<(), String> {
-    let invs = parse_inv(payload)?;
+    let invs = match parse_inv(payload) {
+        Ok(invs) => invs,
+        Err(_) => {
+            misbehavior.record(25, "malformed getdata payload")?;
+            return Ok(());
+        }
+    };
     let mut missing_blocks: Vec<Hash256> = Vec::new();
     let mut missing_txs: Vec<Hash256> = Vec::new();
     for inv in invs.into_iter().take(MAX_INBOUND_GETDATA) {
@@ -912,11 +1175,18 @@ async fn handle_getdata<S: KeyValueStore>(
 async fn handle_getblocktxn<S: KeyValueStore>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
     chainstate: &ChainState<S>,
     payload: &[u8],
 ) -> Result<(), String> {
     const MAX_GETBLOCKTXN_DEPTH: i32 = 15;
-    let req = parse_getblocktxn(payload)?;
+    let req = match parse_getblocktxn(payload) {
+        Ok(req) => req,
+        Err(_) => {
+            misbehavior.record(25, "malformed getblocktxn payload")?;
+            return Ok(());
+        }
+    };
     let Some(entry) = chainstate
         .header_entry(&req.block_hash)
         .map_err(|err| err.to_string())?
@@ -946,7 +1216,8 @@ async fn handle_getblocktxn<S: KeyValueStore>(
     let mut txn = Vec::with_capacity(req.indexes.len());
     for &idx in &req.indexes {
         let Some(tx) = block.transactions.get(idx as usize) else {
-            return Err("getblocktxn index out of bounds".to_string());
+            misbehavior.record(50, "getblocktxn index out of bounds")?;
+            return Ok(());
         };
         txn.push(tx.clone());
     }

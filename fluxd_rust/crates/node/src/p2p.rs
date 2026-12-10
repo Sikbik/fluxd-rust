@@ -30,6 +30,7 @@ pub const MSG_BLOCK: u32 = 2;
 pub const MSG_CMPCT_BLOCK: u32 = 11;
 const SEND_TIMEOUT_SECS: u64 = 10;
 const HANDSHAKE_READ_TIMEOUT_SECS: u64 = 30;
+const MAX_SUBVERSION_LENGTH: usize = 256;
 const USER_AGENT: &str = concat!("/fluxd-rust:", env!("CARGO_PKG_VERSION"), "/");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +76,7 @@ struct PeerEntry {
 pub struct PeerRegistry {
     next_id: AtomicU64,
     local_services: u64,
+    local_nonce: u64,
     peers: Mutex<HashMap<u64, PeerEntry>>,
     disconnect_requests: Mutex<HashSet<SocketAddr>>,
 }
@@ -87,9 +89,14 @@ impl Default for PeerRegistry {
 
 impl PeerRegistry {
     pub fn new_with_services(local_services: u64) -> Self {
+        let mut local_nonce: u64 = rand::random();
+        if local_nonce == 0 {
+            local_nonce = 1;
+        }
         Self {
             next_id: AtomicU64::new(0),
             local_services,
+            local_nonce,
             peers: Mutex::new(HashMap::new()),
             disconnect_requests: Mutex::new(HashSet::new()),
         }
@@ -97,6 +104,10 @@ impl PeerRegistry {
 
     pub fn local_services(&self) -> u64 {
         self.local_services
+    }
+
+    pub fn local_nonce(&self) -> u64 {
+        self.local_nonce
     }
     fn register_internal(&self, addr: SocketAddr, kind: PeerKind, inbound: bool) -> u64 {
         let now = SystemTime::now();
@@ -477,7 +488,13 @@ impl Peer {
     pub async fn handshake(&mut self, start_height: i32) -> Result<(), String> {
         let handshake_start = Instant::now();
         let relay = matches!(self.kind, PeerKind::Relay);
-        let payload = build_version_payload(start_height, relay, self.registry.local_services());
+        let local_nonce = self.registry.local_nonce();
+        let payload = build_version_payload_with_nonce(
+            start_height,
+            relay,
+            self.registry.local_services(),
+            local_nonce,
+        );
         self.send_message("version", &payload).await?;
 
         let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_READ_TIMEOUT_SECS);
@@ -494,6 +511,9 @@ impl Peer {
                     }
                     let info = parse_version(&payload)
                         .map_err(|err| format!("invalid version payload: {err}"))?;
+                    if info.nonce != 0 && info.nonce == local_nonce {
+                        return Err("self-connection detected (matching version nonce)".to_string());
+                    }
                     if info.version < MIN_PEER_PROTO_VERSION {
                         return Err(format!(
                             "peer protocol version {} below minimum {}",
@@ -1030,7 +1050,17 @@ pub fn parse_feefilter(payload: &[u8]) -> Result<i64, String> {
     Ok(fee.max(0))
 }
 
+#[cfg(test)]
 fn build_version_payload(start_height: i32, relay: bool, local_services: u64) -> Vec<u8> {
+    build_version_payload_with_nonce(start_height, relay, local_services, rand::random())
+}
+
+fn build_version_payload_with_nonce(
+    start_height: i32,
+    relay: bool,
+    local_services: u64,
+    nonce: u64,
+) -> Vec<u8> {
     let mut encoder = Encoder::new();
     encoder.write_i32_le(PROTOCOL_VERSION);
     encoder.write_u64_le(local_services);
@@ -1041,7 +1071,7 @@ fn build_version_payload(start_height: i32, relay: bool, local_services: u64) ->
     encoder.write_i64_le(timestamp);
     write_net_addr(&mut encoder, NODE_NETWORK, [0u8; 16], 0);
     write_net_addr(&mut encoder, local_services, [0u8; 16], 0);
-    encoder.write_u64_le(rand::random());
+    encoder.write_u64_le(nonce);
     encoder.write_var_str(USER_AGENT);
     encoder.write_i32_le(start_height);
     encoder.write_u8(relay as u8);
@@ -1085,6 +1115,7 @@ fn write_net_addr(encoder: &mut Encoder, services: u64, ip: [u8; 16], port: u16)
 struct VersionInfo {
     version: i32,
     services: u64,
+    nonce: u64,
     user_agent: String,
     start_height: i32,
 }
@@ -1096,12 +1127,22 @@ fn parse_version(payload: &[u8]) -> Result<VersionInfo, String> {
     let _timestamp = decoder.read_i64_le().map_err(|err| err.to_string())?;
     read_net_addr(&mut decoder)?;
     read_net_addr(&mut decoder)?;
-    let _nonce = decoder.read_u64_le().map_err(|err| err.to_string())?;
-    let user_agent = decoder.read_var_str().map_err(|err| err.to_string())?;
+    let nonce = decoder.read_u64_le().map_err(|err| err.to_string())?;
+    let ua_len = decoder.read_varint().map_err(|err| err.to_string())?;
+    let ua_len = usize::try_from(ua_len).map_err(|_| "user agent length overflow".to_string())?;
+    if ua_len > MAX_SUBVERSION_LENGTH {
+        return Err(format!(
+            "user agent length {} exceeds maximum {}",
+            ua_len, MAX_SUBVERSION_LENGTH
+        ));
+    }
+    let ua_bytes = decoder.read_bytes(ua_len).map_err(|err| err.to_string())?;
+    let user_agent = String::from_utf8(ua_bytes).map_err(|err| err.to_string())?;
     let start_height = decoder.read_i32_le().map_err(|err| err.to_string())?;
     Ok(VersionInfo {
         version,
         services,
+        nonce,
         user_agent,
         start_height,
     })
@@ -1401,5 +1442,61 @@ mod tests {
         bad.write_bytes(&[1, 2, 3, 4, 5]);
         bad.write_bytes(&16125u16.to_be_bytes());
         assert!(parse_addrv2(&bad.into_inner()).is_err());
+    }
+
+    #[test]
+    fn parse_version_caps_user_agent_at_256_bytes() {
+        let make_payload = |ua_len: usize, nonce: u64| {
+            let mut enc = Encoder::new();
+            enc.write_i32_le(PROTOCOL_VERSION);
+            enc.write_u64_le(NODE_NETWORK);
+            enc.write_i64_le(1_750_000_000);
+            write_net_addr(&mut enc, NODE_NETWORK, [0u8; 16], 0);
+            write_net_addr(&mut enc, NODE_NETWORK, [0u8; 16], 0);
+            enc.write_u64_le(nonce);
+            enc.write_var_str(&"a".repeat(ua_len));
+            enc.write_i32_le(100);
+            enc.write_u8(1);
+            enc.into_inner()
+        };
+
+        let ok = parse_version(&make_payload(MAX_SUBVERSION_LENGTH, 42))
+            .expect("256-byte user agent allowed");
+        assert_eq!(ok.user_agent.len(), MAX_SUBVERSION_LENGTH);
+        assert_eq!(ok.nonce, 42);
+
+        let err = parse_version(&make_payload(MAX_SUBVERSION_LENGTH + 1, 42))
+            .err()
+            .expect("257-byte user agent must fail");
+        assert!(err.contains("exceeds maximum"));
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_self_connection_matching_local_nonce() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let registry = Arc::new(PeerRegistry::default());
+        let net_totals = Arc::new(NetTotals::default());
+        let nonce = registry.local_nonce();
+
+        let connect_fut = Peer::connect(addr, magic, PeerKind::Relay, registry, net_totals);
+        let (peer_res, accept_res) = tokio::join!(connect_fut, listener.accept());
+        let mut peer = peer_res.expect("peer connect");
+        let (mut remote, _) = accept_res.expect("accept");
+
+        let remote_task = tokio::spawn(async move {
+            let version_payload = build_version_payload_with_nonce(10, true, NODE_NETWORK, nonce);
+            let frame = build_frame(magic, "version", &version_payload);
+            let _ = remote.write_all(&frame).await;
+        });
+
+        let err = peer
+            .handshake(10)
+            .await
+            .expect_err("self-connection nonce must be rejected");
+        assert!(err.contains("self-connection"));
+        let _ = remote_task.await;
     }
 }

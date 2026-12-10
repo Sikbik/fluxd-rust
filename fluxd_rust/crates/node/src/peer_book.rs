@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -134,14 +134,57 @@ impl HeaderPeerBook {
         let Ok(mut banned) = self.banned.lock() else {
             return false;
         };
+        let mut changed = false;
         if let Some(until) = banned.get(&addr).copied() {
             if until > now {
                 return true;
             }
             banned.remove(&addr);
+            changed = true;
+        }
+        let wildcard = SocketAddr::new(addr.ip(), 0);
+        if wildcard != addr {
+            if let Some(until) = banned.get(&wildcard).copied() {
+                if until > now {
+                    return true;
+                }
+                banned.remove(&wildcard);
+                changed = true;
+            }
+        }
+        if changed {
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
         false
+    }
+
+    pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
+        let now = SystemTime::now();
+        let Ok(mut banned) = self.banned.lock() else {
+            return false;
+        };
+        let mut expired = Vec::new();
+        let mut active = false;
+        for (&addr, &until) in banned.iter() {
+            if addr.ip() == ip {
+                if until > now {
+                    active = true;
+                } else {
+                    expired.push(addr);
+                }
+            }
+        }
+        if !expired.is_empty() {
+            for addr in expired {
+                banned.remove(&addr);
+            }
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        active
+    }
+
+    pub fn ban_ip_for(&self, ip: IpAddr, secs: u64) {
+        self.ban_for(SocketAddr::new(ip, 0), secs);
     }
 
     pub fn ban_for(&self, addr: SocketAddr, secs: u64) {

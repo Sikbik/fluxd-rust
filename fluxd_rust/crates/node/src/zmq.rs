@@ -4,18 +4,22 @@
 //! and Bitcoin/Flux's standard 3-frame multipart format: `[topic, payload, seq_u32_le]`.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use fluxd_consensus::Hash256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
 const ZMTP_GREETING_LEN: usize = 64;
 const ZMTP_CHANNEL_CAPACITY: usize = 4096;
 const MAX_SUBSCRIPTION_PREFIXES: usize = 64;
+const MAX_ZMQ_SUBSCRIBERS: usize = 64;
+const ZMTP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const ZMTP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ZmqTopic {
@@ -25,6 +29,9 @@ pub enum ZmqTopic {
     RawTx,
     HashBlockHeight,
     ChainReorg,
+    CheckedBlock,
+    FluxnodeListDelta,
+    FluxnodeStatus,
 }
 
 impl ZmqTopic {
@@ -36,6 +43,9 @@ impl ZmqTopic {
             ZmqTopic::RawTx => b"rawtx",
             ZmqTopic::HashBlockHeight => b"hashblockheight",
             ZmqTopic::ChainReorg => b"chainreorg",
+            ZmqTopic::CheckedBlock => b"checkedblock",
+            ZmqTopic::FluxnodeListDelta => b"fluxnodelistdelta",
+            ZmqTopic::FluxnodeStatus => b"fluxnodestatus",
         }
     }
 
@@ -47,6 +57,9 @@ impl ZmqTopic {
             ZmqTopic::RawTx => "pubrawtx",
             ZmqTopic::HashBlockHeight => "pubhashblockheight",
             ZmqTopic::ChainReorg => "pubchainreorg",
+            ZmqTopic::CheckedBlock => "pubcheckedblock",
+            ZmqTopic::FluxnodeListDelta => "pubfluxnodelistdelta",
+            ZmqTopic::FluxnodeStatus => "pubfluxnodestatus",
         }
     }
 }
@@ -183,6 +196,9 @@ impl ZmqPublisher {
                 self.publish_raw(ZmqTopic::RawBlock, bytes.to_vec());
             }
         }
+        if self.has_topic(ZmqTopic::CheckedBlock) {
+            self.publish_raw(ZmqTopic::CheckedBlock, reverse_hash(hash).to_vec());
+        }
     }
 
     /// Publishes transaction events (mempool acceptance or block confirmation).
@@ -269,9 +285,14 @@ pub fn parse_zmq_tcp_endpoint(raw: &str) -> Result<SocketAddr, String> {
     } else {
         host_port.to_string()
     };
+    if let Ok(addr) = host_port.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
     host_port
-        .parse::<SocketAddr>()
-        .map_err(|err| format!("invalid ZMQ TCP address '{trimmed}': {err}"))
+        .to_socket_addrs()
+        .map_err(|err| format!("invalid ZMQ TCP address '{trimmed}': {err}"))?
+        .next()
+        .ok_or_else(|| format!("unable to resolve ZMQ TCP address '{trimmed}'"))
 }
 
 async fn run_zmq_listener(
@@ -279,6 +300,7 @@ async fn run_zmq_listener(
     tx: broadcast::Sender<ZmqEnvelope>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let conn_limit = Arc::new(Semaphore::new(MAX_ZMQ_SUBSCRIBERS));
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -289,11 +311,17 @@ async fn run_zmq_listener(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
-                        let rx = tx.subscribe();
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            log_warn!("ZMQ subscriber connection limit ({MAX_ZMQ_SUBSCRIBERS}) reached");
+                            drop(stream);
+                            continue;
+                        };
+                        let tx_clone = tx.clone();
                         let sub_shutdown = shutdown.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(err) =
-                                handle_zmtp_subscriber(stream, rx, sub_shutdown).await
+                                handle_zmtp_subscriber(stream, tx_clone, sub_shutdown).await
                             {
                                 log_debug!("ZMQ subscriber closed: {err}");
                             }
@@ -301,6 +329,7 @@ async fn run_zmq_listener(
                     }
                     Err(err) => {
                         log_warn!("ZMQ accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
@@ -389,16 +418,30 @@ fn topic_matches_subscriptions(topic: &[u8], subs: &HashSet<Vec<u8>>) -> bool {
 enum SubUpdate {
     Subscribe(Vec<u8>),
     Unsubscribe(Vec<u8>),
+    Ping(Vec<u8>),
+}
+
+fn encode_zmtp_pong(context: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(5 + context.len());
+    body.push(4);
+    body.extend_from_slice(b"PONG");
+    body.extend_from_slice(context);
+    encode_zmtp_frame(0x04, &body)
 }
 
 fn parse_subscription_frame(flags: u8, body: &[u8]) -> Option<SubUpdate> {
     if (flags & 0x04) != 0 {
-        // ZMTP v3.1 SUBSCRIBE / CANCEL command frames
+        // ZMTP v3.1 SUBSCRIBE / CANCEL / PING command frames
         if body.len() >= 10 && body[0] == 9 && &body[1..10] == b"SUBSCRIBE" {
             return Some(SubUpdate::Subscribe(body[10..].to_vec()));
         }
         if body.len() >= 7 && body[0] == 6 && &body[1..7] == b"CANCEL" {
             return Some(SubUpdate::Unsubscribe(body[7..].to_vec()));
+        }
+        // ZMTP v3.1 PING: [4, 'P', 'I', 'N', 'G', ttl_hi, ttl_lo, context...]
+        if body.len() >= 7 && body[0] == 4 && &body[1..5] == b"PING" {
+            let context = &body[7..body.len().min(7 + 16)];
+            return Some(SubUpdate::Ping(context.to_vec()));
         }
         return None;
     }
@@ -414,36 +457,44 @@ fn parse_subscription_frame(flags: u8, body: &[u8]) -> Option<SubUpdate> {
 
 async fn handle_zmtp_subscriber(
     mut stream: TcpStream,
-    mut rx: broadcast::Receiver<ZmqEnvelope>,
+    tx: broadcast::Sender<ZmqEnvelope>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
 
-    // 1. Exchange ZMTP v3.0 NULL greeting.
-    let greeting = zmtp_v3_greeting();
-    stream
-        .write_all(&greeting)
-        .await
-        .map_err(|err| err.to_string())?;
-    let mut peer_greeting = [0u8; ZMTP_GREETING_LEN];
-    stream
-        .read_exact(&mut peer_greeting)
-        .await
-        .map_err(|err| err.to_string())?;
-    if peer_greeting[0] != 0xff || peer_greeting[9] != 0x7f {
-        return Err("invalid ZMTP greeting signature".to_string());
-    }
+    // 1. Exchange ZMTP v3.0 NULL greeting and READY command under a bounded handshake timeout.
+    tokio::time::timeout(ZMTP_HANDSHAKE_TIMEOUT, async {
+        let greeting = zmtp_v3_greeting();
+        stream
+            .write_all(&greeting)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut peer_greeting = [0u8; ZMTP_GREETING_LEN];
+        stream
+            .read_exact(&mut peer_greeting)
+            .await
+            .map_err(|err| err.to_string())?;
+        if peer_greeting[0] != 0xff || peer_greeting[9] != 0x7f {
+            return Err("invalid ZMTP greeting signature".to_string());
+        }
 
-    // 2. Exchange READY commands.
-    let ready = encode_zmtp_ready_pub();
-    stream
-        .write_all(&ready)
-        .await
-        .map_err(|err| err.to_string())?;
-    let (flags, body) = read_zmtp_frame(&mut stream).await?;
-    if (flags & 0x04) == 0 || body.len() < 6 || &body[1..6] != b"READY" {
-        return Err("expected ZMTP READY command".to_string());
-    }
+        let ready = encode_zmtp_ready_pub();
+        stream
+            .write_all(&ready)
+            .await
+            .map_err(|err| err.to_string())?;
+        let (flags, body) = read_zmtp_frame(&mut stream).await?;
+        if (flags & 0x04) == 0 || body.len() < 6 || &body[1..6] != b"READY" {
+            return Err("expected ZMTP READY command".to_string());
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| "ZMTP handshake timed out".to_string())??;
+
+    // Subscribe to the broadcast channel only after READY completes so stalled/unauthenticated
+    // sockets cannot hold backlogged channel receivers.
+    let mut rx = tx.subscribe();
 
     // Split socket so frame reading is never cancelled mid-read by tokio::select!.
     let (mut read_half, mut write_half) = stream.into_split();
@@ -479,6 +530,18 @@ async fn handle_zmtp_subscriber(
                     Some(SubUpdate::Unsubscribe(prefix)) => {
                         subscriptions.remove(&prefix);
                     }
+                    Some(SubUpdate::Ping(context)) => {
+                        let pong = encode_zmtp_pong(&context);
+                        let write_ok = tokio::time::timeout(
+                            ZMTP_WRITE_TIMEOUT,
+                            write_half.write_all(&pong),
+                        )
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+                        if !write_ok {
+                            break;
+                        }
+                    }
                     None => break, // Subscriber closed connection
                 }
             }
@@ -491,7 +554,13 @@ async fn handle_zmtp_subscriber(
                         let mut wire = encode_zmtp_frame(0x01, env.topic); // MORE
                         wire.extend_from_slice(&encode_zmtp_frame(0x01, &env.payload)); // MORE
                         wire.extend_from_slice(&encode_zmtp_frame(0x00, &env.seq.to_le_bytes())); // FINAL
-                        if write_half.write_all(&wire).await.is_err() {
+                        let write_ok = tokio::time::timeout(
+                            ZMTP_WRITE_TIMEOUT,
+                            write_half.write_all(&wire),
+                        )
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+                        if !write_ok {
                             break;
                         }
                     }
@@ -613,6 +682,27 @@ mod tests {
         assert_eq!(topic, b"hashblockheight");
         assert_eq!(payload, encode_hashblockheight(&[0xab; 32], 42));
         assert_eq!(seq, 0u32.to_le_bytes());
+
+        // ZMTP v3.1 PING should receive matching PONG with context echoed.
+        let mut ping_body = vec![4, b'P', b'I', b'N', b'G', 0, 5];
+        ping_body.extend_from_slice(b"ctx1");
+        client
+            .write_all(&encode_zmtp_frame(0x04, &ping_body))
+            .await
+            .expect("send ping");
+        let (pf, pbody) =
+            tokio::time::timeout(Duration::from_secs(2), read_zmtp_frame(&mut client))
+                .await
+                .expect("pong timeout")
+                .expect("pong frame");
+        assert_eq!(pf & 0x04, 0x04);
+        assert_eq!(&pbody[..5], b"\x04PONG");
+        assert_eq!(&pbody[5..], b"ctx1");
+
+        // Hostname resolution in parse_zmq_tcp_endpoint.
+        let localhost_addr =
+            parse_zmq_tcp_endpoint("tcp://localhost:28332").expect("resolve localhost");
+        assert_eq!(localhost_addr.port(), 28332);
 
         let _ = shutdown_tx.send(true);
     }

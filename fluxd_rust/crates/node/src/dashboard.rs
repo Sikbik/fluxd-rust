@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::ChainState;
@@ -9,6 +9,7 @@ use fluxd_consensus::params::Network;
 use fluxd_storage::KeyValueStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{watch, Semaphore};
 
 use fluxd_chainstate::validation::ValidationMetrics;
 
@@ -19,6 +20,8 @@ use crate::Store;
 use crate::{mempool::Mempool, stats::MempoolMetrics};
 
 const MAX_REQUEST_BYTES: usize = 8192;
+const MAX_DASHBOARD_CONNECTIONS: usize = 64;
+const DASHBOARD_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
@@ -36,17 +39,39 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     network: Network,
     backend: Backend,
     start_time: Instant,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| format!("dashboard bind failed: {err}"))?;
-    log_info!("Dashboard listening on http://{addr}");
+    let bound_addr = listener.local_addr().unwrap_or(addr);
+    log_info!("Dashboard listening on http://{bound_addr}");
+
+    let conn_limit = Arc::new(Semaphore::new(MAX_DASHBOARD_CONNECTIONS));
 
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|err| format!("dashboard accept failed: {err}"))?;
+        let stream = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(err) => {
+                        log_warn!("dashboard accept failed: {err}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+            }
+        };
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
         let metrics = Arc::clone(&metrics);
@@ -58,8 +83,10 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_connection(
                 stream,
+                bound_addr,
                 chainstate,
                 store,
                 metrics,
@@ -76,15 +103,48 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
             )
             .await
             {
-                log_warn!("dashboard error: {err}");
+                log_debug!("dashboard error: {err}");
             }
         });
     }
+    Ok(())
+}
+
+fn is_allowed_dashboard_host(host_header: &str, bound_addr: SocketAddr) -> bool {
+    let raw = host_header.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    // Strip optional :port (handling IPv6 bracketed hosts like [::1]:8080).
+    let host_only = if let Some(rest) = raw.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((v6, _)) => v6,
+            None => return false,
+        }
+    } else {
+        raw.split(':').next().unwrap_or(raw)
+    };
+    let lower = host_only.to_ascii_lowercase();
+    if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" {
+        return true;
+    }
+    if !bound_addr.ip().is_unspecified()
+        && lower == bound_addr.ip().to_string().to_ascii_lowercase()
+    {
+        return true;
+    }
+    // When explicitly bound to 0.0.0.0 / ::, permit numeric IP literals (still blocking arbitrary
+    // external DNS-rebinding hostnames unless the operator accesses via IP or localhost).
+    if bound_addr.ip().is_unspecified() && host_only.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     mut stream: tokio::net::TcpStream,
+    bound_addr: SocketAddr,
     chainstate: Arc<ChainState<S>>,
     store: Arc<Store>,
     metrics: Arc<SyncMetrics>,
@@ -99,17 +159,63 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     backend: Backend,
     start_time: Instant,
 ) -> Result<(), String> {
-    let mut buffer = vec![0u8; MAX_REQUEST_BYTES];
-    let bytes_read = stream
-        .read(&mut buffer)
-        .await
-        .map_err(|err| err.to_string())?;
-    if bytes_read == 0 {
-        return Ok(());
+    let mut buffer = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + DASHBOARD_IO_TIMEOUT;
+    loop {
+        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buffer.len() >= MAX_REQUEST_BYTES {
+            let response = build_response(
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                "headers too large",
+            );
+            let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
+            return Ok(());
+        }
+        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| "dashboard read timed out".to_string())?
+            .map_err(|err| err.to_string())?;
+        if read == 0 {
+            if buffer.is_empty() {
+                return Ok(());
+            }
+            break;
+        }
+        let allowed = MAX_REQUEST_BYTES.saturating_sub(buffer.len());
+        buffer.extend_from_slice(&chunk[..read.min(allowed)]);
     }
 
-    let request = String::from_utf8_lossy(&buffer[..bytes_read]);
-    let request_line = request.lines().next().unwrap_or_default();
+    let request = String::from_utf8_lossy(&buffer);
+    let mut lines = request.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let mut host_header: Option<&str> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("host") {
+                host_header = Some(v.trim());
+                break;
+            }
+        }
+    }
+    if let Some(host) = host_header {
+        if !is_allowed_dashboard_host(host, bound_addr) {
+            let response = build_response(
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                "forbidden host",
+            );
+            let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
+            return Ok(());
+        }
+    }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or("/");
@@ -119,50 +225,51 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
         ("GET", "/") | ("GET", "/index.html") => {
             ("200 OK", "text/html; charset=utf-8", dashboard_html())
         }
-        ("GET", "/stats") => match snapshot_stats(
-            &chainstate,
-            Some(store.as_ref()),
-            network,
-            backend,
-            start_time,
-            Some(&metrics),
-            Some(&header_metrics),
-            Some(&validation_metrics),
-            Some(&connect_metrics),
-            Some(mempool.as_ref()),
-            Some(mempool_metrics.as_ref()),
-        ) {
-            Ok(stats) => ("200 OK", "application/json", stats.to_json()),
-            Err(err) => (
-                "500 Internal Server Error",
-                "text/plain; charset=utf-8",
-                format!("stats error: {err}"),
-            ),
-        },
-        ("GET", "/metrics") => match snapshot_stats(
-            &chainstate,
-            Some(store.as_ref()),
-            network,
-            backend,
-            start_time,
-            Some(&metrics),
-            Some(&header_metrics),
-            Some(&validation_metrics),
-            Some(&connect_metrics),
-            Some(mempool.as_ref()),
-            Some(mempool_metrics.as_ref()),
-        ) {
-            Ok(stats) => (
-                "200 OK",
-                "text/plain; version=0.0.4; charset=utf-8",
-                stats.to_prometheus(),
-            ),
-            Err(err) => (
-                "500 Internal Server Error",
-                "text/plain; charset=utf-8",
-                format!("metrics error: {err}"),
-            ),
-        },
+        ("GET", "/stats") | ("GET", "/metrics") => {
+            let want_prom = path == "/metrics";
+            let cs = Arc::clone(&chainstate);
+            let st = Arc::clone(&store);
+            let m = Arc::clone(&metrics);
+            let hm = Arc::clone(&header_metrics);
+            let vm = Arc::clone(&validation_metrics);
+            let cm = Arc::clone(&connect_metrics);
+            let mp = Arc::clone(&mempool);
+            let mm = Arc::clone(&mempool_metrics);
+            let res = tokio::task::spawn_blocking(move || {
+                snapshot_stats(
+                    &cs,
+                    Some(st.as_ref()),
+                    network,
+                    backend,
+                    start_time,
+                    Some(&m),
+                    Some(&hm),
+                    Some(&vm),
+                    Some(&cm),
+                    Some(mp.as_ref()),
+                    Some(mm.as_ref()),
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(stats)) if want_prom => (
+                    "200 OK",
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    stats.to_prometheus(),
+                ),
+                Ok(Ok(stats)) => ("200 OK", "application/json", stats.to_json()),
+                Ok(Err(err)) => (
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    format!("stats error: {err}"),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    format!("stats task error: {err}"),
+                ),
+            }
+        }
         ("GET", "/nettotals") => {
             #[derive(serde::Serialize)]
             struct NetTotalsView {
@@ -343,11 +450,11 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     };
 
     let response = build_response(status, content_type, &body);
-    stream
-        .write_all(&response)
+    tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response))
         .await
+        .map_err(|_| "dashboard write timed out".to_string())?
         .map_err(|err| err.to_string())?;
-    stream.shutdown().await.map_err(|err| err.to_string())?;
+    let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.shutdown()).await;
     Ok(())
 }
 
@@ -375,7 +482,6 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Fluxd Node Dashboard</title>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">
     <style>
       :root {
         --bg-color: #0b0e14;
@@ -800,3 +906,19 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_host_header_blocks_dns_rebinding() {
+        let loopback: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert!(is_allowed_dashboard_host("127.0.0.1:8080", loopback));
+        assert!(is_allowed_dashboard_host("localhost:8080", loopback));
+        assert!(is_allowed_dashboard_host("[::1]:8080", loopback));
+        assert!(!is_allowed_dashboard_host("evil.example:8080", loopback));
+        assert!(!is_allowed_dashboard_host("", loopback));
+        assert!(!DASHBOARD_HTML.contains("fonts.googleapis.com"));
+    }
+}

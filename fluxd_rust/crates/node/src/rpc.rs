@@ -840,9 +840,30 @@ pub fn write_rpc_info_file(
     });
     let serialized = serde_json::to_string_pretty(&payload)
         .map_err(|err| format!("failed to serialize rpc info: {err}"))?;
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, serialized)
-        .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlink at {}",
+                path.display()
+            ));
+        }
+    }
+    static RPC_INFO_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = RPC_INFO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| format!("failed to create {}: {err}", tmp_path.display()))?;
+    if let Err(err) = file
+        .write_all(serialized.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {}: {err}", tmp_path.display()));
+    }
+    drop(file);
     fs::rename(&tmp_path, &path).map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
         format!("failed to publish {}: {err}", path.display())
@@ -887,11 +908,26 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
     let auth = Arc::new(auth);
     let allowlist = Arc::new(allowlist);
     let conn_limit = Arc::new(Semaphore::new(MAX_RPC_CONCURRENT_CONNECTIONS));
+    let mut shutdown_rx = shutdown_tx.subscribe();
     loop {
-        let (mut stream, peer_addr) = listener
-            .accept()
-            .await
-            .map_err(|err| format!("rpc accept failed: {err}"))?;
+        let (mut stream, peer_addr) = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        log_warn!("rpc accept failed: {err}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+            }
+        };
         if !allowlist.allows(peer_addr.ip()) {
             let response = build_forbidden();
             tokio::spawn(async move {
@@ -962,6 +998,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
             }
         });
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -991,7 +1028,21 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     wallet: Arc<Mutex<Wallet>>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
-    let request = read_http_request(&mut stream).await?;
+    let request = match read_http_request_with_timeout_and_auth(
+        &mut stream,
+        RPC_READ_TIMEOUT,
+        Some(auth.as_ref()),
+    )
+    .await
+    {
+        Ok(req) => req,
+        Err(err) if err == "unauthorized" => {
+            let response = build_unauthorized();
+            write_http_response(&mut stream, &response).await?;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     let is_daemon = request.path.starts_with("/daemon/");
     if !is_daemon && request.method != "POST" {
         let response = build_response("405 Method Not Allowed", "text/plain", "method not allowed");
@@ -1010,7 +1061,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         return Ok(());
     }
 
-    let ctx = RpcContext {
+    let ctx = Arc::new(RpcContext {
         chainstate,
         store,
         write_lock,
@@ -1033,13 +1084,14 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         tx_announce,
         wallet,
         shutdown_tx,
-    };
+    });
 
     if is_daemon {
         let method = request
             .path
             .trim_start_matches("/daemon/")
-            .trim_matches('/');
+            .trim_matches('/')
+            .to_string();
         if method.is_empty() {
             let response = build_response("404 Not Found", "text/plain", "not found");
             write_http_response(&mut stream, &response).await?;
@@ -1067,11 +1119,13 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
                                 if current_hash == watched_hash
                                     && current_revision == watched_revision =>
                             {
+                                let shutdown_rx = ctx.shutdown_tx.subscribe();
                                 if let Err(err) = wait_longpoll(
                                     ctx.chainstate.as_ref(),
                                     ctx.mempool.as_ref(),
                                     watched_hash,
                                     watched_revision,
+                                    shutdown_rx,
                                 )
                                 .await
                                 {
@@ -1086,17 +1140,39 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
                     if let Some(err) = longpoll_error {
                         rpc_error(Value::Null, err.code, err.message)
                     } else {
-                        match dispatch_method(method, params, &ctx) {
-                            Ok(value) => rpc_ok(Value::Null, value),
-                            Err(err) => rpc_error(Value::Null, err.code, err.message),
+                        let ctx_blocking = Arc::clone(&ctx);
+                        let method_blocking = method.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            dispatch_method(&method_blocking, params, ctx_blocking.as_ref())
+                        })
+                        .await
+                        {
+                            Ok(Ok(value)) => rpc_ok(Value::Null, value),
+                            Ok(Err(err)) => rpc_error(Value::Null, err.code, err.message),
+                            Err(err) => rpc_error(
+                                Value::Null,
+                                RPC_INTERNAL_ERROR,
+                                format!("rpc worker failed: {err}"),
+                            ),
                         }
                     }
                 }
             }
         } else {
-            match handle_daemon_request(method, &request, &ctx) {
-                Ok(value) => rpc_ok(Value::Null, value),
-                Err(err) => rpc_error(Value::Null, err.code, err.message),
+            let ctx_blocking = Arc::clone(&ctx);
+            let method_blocking = method.clone();
+            match tokio::task::spawn_blocking(move || {
+                handle_daemon_request(&method_blocking, &request, ctx_blocking.as_ref())
+            })
+            .await
+            {
+                Ok(Ok(value)) => rpc_ok(Value::Null, value),
+                Ok(Err(err)) => rpc_error(Value::Null, err.code, err.message),
+                Err(err) => rpc_error(
+                    Value::Null,
+                    RPC_INTERNAL_ERROR,
+                    format!("rpc worker failed: {err}"),
+                ),
             }
         };
         let body = rpc_response.to_string();
@@ -1114,9 +1190,20 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         return Ok(());
     }
 
-    let rpc_response = match handle_rpc_request(&request.body, &ctx) {
-        Ok(value) => value,
-        Err(err) => err,
+    let ctx_blocking = Arc::clone(&ctx);
+    let body_bytes = request.body;
+    let rpc_response = match tokio::task::spawn_blocking(move || {
+        handle_rpc_request(&body_bytes, ctx_blocking.as_ref())
+    })
+    .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => err,
+        Err(err) => rpc_error(
+            Value::Null,
+            RPC_INTERNAL_ERROR,
+            format!("rpc worker failed: {err}"),
+        ),
     };
     let body = rpc_response.to_string();
     let response = build_response("200 OK", "application/json", &body);
@@ -1161,19 +1248,32 @@ async fn wait_longpoll<S: fluxd_storage::KeyValueStore>(
     mempool: &Mutex<Mempool>,
     watched_hash: Hash256,
     watched_revision: u64,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), RpcError> {
     loop {
+        if *shutdown.borrow() {
+            return Err(RpcError::new(RPC_INTERNAL_ERROR, "node shutting down"));
+        }
         let (current_hash, current_revision) = current_longpoll_state(chainstate, mempool)?;
         if current_hash != watched_hash || current_revision != watched_revision {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Err(RpcError::new(RPC_INTERNAL_ERROR, "node shutting down"));
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
     }
 }
 
-async fn handle_json_rpc_getblocktemplate_longpoll<S: fluxd_storage::KeyValueStore + 'static>(
+async fn handle_json_rpc_getblocktemplate_longpoll<
+    S: fluxd_storage::KeyValueStore + Send + Sync + 'static,
+>(
     body: &[u8],
-    ctx: &RpcContext<S>,
+    ctx: &Arc<RpcContext<S>>,
 ) -> Result<Option<Value>, String> {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -1216,11 +1316,13 @@ async fn handle_json_rpc_getblocktemplate_longpoll<S: fluxd_storage::KeyValueSto
                 Err(err) => return Ok(Some(rpc_error(id, err.code, err.message))),
             };
         if current_hash == watched_hash && current_revision == watched_revision {
+            let shutdown_rx = ctx.shutdown_tx.subscribe();
             if let Err(err) = wait_longpoll(
                 ctx.chainstate.as_ref(),
                 ctx.mempool.as_ref(),
                 watched_hash,
                 watched_revision,
+                shutdown_rx,
             )
             .await
             {
@@ -1229,9 +1331,16 @@ async fn handle_json_rpc_getblocktemplate_longpoll<S: fluxd_storage::KeyValueSto
         }
     }
 
-    let rpc_response = match dispatch_method(method, params, ctx) {
-        Ok(value) => rpc_ok(id, value),
-        Err(err) => rpc_error(id, err.code, err.message),
+    let ctx_blocking = Arc::clone(ctx);
+    let method_blocking = method.to_string();
+    let rpc_response = match tokio::task::spawn_blocking(move || {
+        dispatch_method(&method_blocking, params, ctx_blocking.as_ref())
+    })
+    .await
+    {
+        Ok(Ok(value)) => rpc_ok(id, value),
+        Ok(Err(err)) => rpc_error(id, err.code, err.message),
+        Err(err) => rpc_error(id, RPC_INTERNAL_ERROR, format!("rpc worker failed: {err}")),
     };
     Ok(Some(rpc_response))
 }
@@ -17121,6 +17230,18 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
         }
         if let Some(zmq_pub) = crate::zmq_publisher() {
             zmq_pub.notify_block_committed(&hash, height, Some(&bytes));
+            if zmq_pub.has_topic(crate::zmq::ZmqTopic::HashTx)
+                || zmq_pub.has_topic(crate::zmq::ZmqTopic::RawTx)
+            {
+                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
+                    let raw = if zmq_pub.has_topic(crate::zmq::ZmqTopic::RawTx) {
+                        tx.consensus_encode().ok()
+                    } else {
+                        None
+                    };
+                    zmq_pub.notify_tx(txid, raw.as_deref());
+                }
+            }
         }
         crate::notify_new_block();
         crate::announce_new_block(hash);
@@ -20193,11 +20314,7 @@ fn rpc_startp2shasdelegate<S: fluxd_storage::KeyValueStore>(
 }
 
 fn bench_testnet_arg(chain_params: &ChainParams) -> Option<&'static str> {
-    if chain_params.network == Network::Testnet {
-        Some("-testnet")
-    } else {
-        None
-    }
+    crate::active_fluxnode::bench_network_arg(chain_params.network)
 }
 
 fn find_bench_binary(names: &[&str]) -> Option<PathBuf> {
@@ -35022,24 +35139,8 @@ fn require_spent_index<S: fluxd_storage::KeyValueStore>(
 
 fn write_cookie(path: &Path, user: &str, pass: &str) -> Result<(), String> {
     let contents = format!("{user}:{pass}");
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path).map_err(|err| err.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms).map_err(|err| err.to_string())?;
-    }
-    file.write_all(contents.as_bytes())
-        .map_err(|err| err.to_string())?;
-    file.sync_data().map_err(|err| err.to_string())?;
-    Ok(())
+    crate::wallet::write_private_file_atomic(path, contents.as_bytes())
+        .map_err(|err| err.to_string())
 }
 
 #[derive(Debug)]
@@ -35083,13 +35184,23 @@ async fn write_http_response(
         .map_err(|err| err.to_string())
 }
 
+#[cfg(test)]
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Result<HttpRequest, String> {
-    read_http_request_with_timeout(stream, RPC_READ_TIMEOUT).await
+    read_http_request_with_timeout_and_auth(stream, RPC_READ_TIMEOUT, None).await
 }
 
+#[cfg(test)]
 async fn read_http_request_with_timeout(
     stream: &mut tokio::net::TcpStream,
     read_timeout: Duration,
+) -> Result<HttpRequest, String> {
+    read_http_request_with_timeout_and_auth(stream, read_timeout, None).await
+}
+
+async fn read_http_request_with_timeout_and_auth(
+    stream: &mut tokio::net::TcpStream,
+    read_timeout: Duration,
+    auth: Option<&RpcAuth>,
 ) -> Result<HttpRequest, String> {
     let deadline = TokioInstant::now() + read_timeout;
     let mut buffer = Vec::new();
@@ -35148,6 +35259,14 @@ async fn read_http_request_with_timeout(
         }
         if let Some((key, value)) = line.split_once(':') {
             headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    // Verify RPC credentials BEFORE reading up to MAX_REQUEST_BYTES of request body
+    // so unauthenticated clients cannot force multi-megabyte allocations or body reads.
+    if let Some(auth) = auth {
+        if !auth.check(headers.get("authorization").map(|v| v.as_str())) {
+            return Err("unauthorized".to_string());
         }
     }
 
@@ -35380,6 +35499,29 @@ mod hardening_tests {
             .err()
             .expect("must time out on slowloris");
         assert!(err.contains("timed out"), "got: {err}");
+
+        // 5. Unauthenticated request with huge Content-Length is rejected BEFORE reading body.
+        let auth = RpcAuth {
+            user: "flux".to_string(),
+            pass: "secret".to_string(),
+        };
+        let (client_res, server_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.expect("connect");
+        let (mut server, _) = server_res.expect("accept");
+        client
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: 10000000\r\n\r\n")
+            .await
+            .expect("write headers only");
+        let err = read_http_request_with_timeout_and_auth(
+            &mut server,
+            Duration::from_secs(2),
+            Some(&auth),
+        )
+        .await
+        .err()
+        .expect("must reject unauthorized before waiting for body");
+        assert_eq!(err, "unauthorized");
     }
 
     #[test]
