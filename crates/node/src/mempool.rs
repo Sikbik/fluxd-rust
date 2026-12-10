@@ -1957,8 +1957,8 @@ pub fn revalidate_mempool_tx_for_block<S: fluxd_storage::KeyValueStore>(
 
 const DEFAULT_LIMIT_FREE_RELAY_KB_PER_MINUTE: u64 = 500;
 const DEFAULT_BLOCK_PRIORITY_SIZE: usize = (MAX_BLOCK_SIZE as usize) / 2;
-const FREE_TX_SIZE_LIMIT: usize = DEFAULT_BLOCK_PRIORITY_SIZE - 1000;
-const ASYNC_RPC_OPERATION_DEFAULT_MINERS_FEE: i64 = 10_000;
+pub(crate) const FREE_TX_SIZE_LIMIT: usize = DEFAULT_BLOCK_PRIORITY_SIZE - 1000;
+pub(crate) const ASYNC_RPC_OPERATION_DEFAULT_MINERS_FEE: i64 = 10_000;
 const DEFAULT_MAX_ORPHANS: usize = 100;
 const DEFAULT_MAX_ORPHAN_BYTES: usize = 5 * 1024 * 1024;
 const MAX_ORPHAN_TX_BYTES: usize = 100 * 1024;
@@ -2449,23 +2449,23 @@ fn min_relay_fee_for_size(min_fee_per_kb: i64, size: usize) -> i64 {
     fee
 }
 
-fn is_dust(value: i64, script_pubkey: &[u8], min_fee_per_kb: i64) -> bool {
-    if min_fee_per_kb <= 0 {
-        return false;
-    }
-    if is_unspendable(script_pubkey) {
-        return false;
-    }
-    if value < 0 {
-        return true;
+pub(crate) fn dust_threshold(script_pubkey: &[u8], min_fee_per_kb: i64) -> Option<i64> {
+    if min_fee_per_kb <= 0 || is_unspendable(script_pubkey) {
+        return None;
     }
     let out_size = 8usize
         .saturating_add(compact_size_len(script_pubkey.len()))
         .saturating_add(script_pubkey.len());
     let spend_size = out_size.saturating_add(148);
     let fee = min_relay_fee_for_size(min_fee_per_kb, spend_size);
-    let dust_threshold = fee.saturating_mul(3);
-    value < dust_threshold
+    Some(fee.saturating_mul(3))
+}
+
+pub(crate) fn is_dust(value: i64, script_pubkey: &[u8], min_fee_per_kb: i64) -> bool {
+    let Some(threshold) = dust_threshold(script_pubkey, min_fee_per_kb) else {
+        return false;
+    };
+    value < threshold
 }
 
 fn compact_size_len(value: usize) -> usize {
@@ -2843,7 +2843,7 @@ fn decode_op_n(opcode: u8) -> Option<u8> {
     }
 }
 
-fn is_standard_op_return(script_pubkey: &[u8], max_bytes: usize) -> bool {
+pub(crate) fn is_standard_op_return(script_pubkey: &[u8], max_bytes: usize) -> bool {
     if script_pubkey.first().copied() != Some(OP_RETURN) {
         return false;
     }

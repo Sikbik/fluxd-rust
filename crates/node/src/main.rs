@@ -64,6 +64,7 @@ mod stats;
 mod tor_control;
 mod tui;
 mod tx_relay;
+pub mod tx_sim;
 mod verify_chain;
 mod wallet;
 pub mod watchtower;

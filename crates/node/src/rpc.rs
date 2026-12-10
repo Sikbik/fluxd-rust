@@ -179,6 +179,7 @@ const RPC_METHODS: &[&str] = &[
     "decoderawblock",
     "decoderawtransaction",
     "decodescript",
+    "simulatetransaction",
     "validateaddress",
     "verifymessage",
     "createmultisig",
@@ -1444,6 +1445,7 @@ fn is_read_only_daemon_get_method(method: &str) -> bool {
             | "verifytxoutproof"
             | "decoderawtransaction"
             | "decodescript"
+            | "simulatetransaction"
     )
 }
 
@@ -1770,6 +1772,14 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "decoderawblock" => rpc_decoderawblock(params),
         "decoderawtransaction" => rpc_decoderawtransaction(params, chain_params),
         "decodescript" => rpc_decodescript(params, chain_params),
+        "simulatetransaction" => rpc_simulatetransaction(
+            chainstate,
+            mempool,
+            mempool_policy,
+            mempool_flags,
+            params,
+            chain_params,
+        ),
         "getrawtransaction" => rpc_getrawtransaction(chainstate, mempool, params, chain_params),
         "gettransaction" => rpc_gettransaction(chainstate, mempool, wallet, params, chain_params),
         "listtransactions" => {
@@ -7664,6 +7674,215 @@ fn rpc_decodescript(params: Vec<Value>, chain_params: &ChainParams) -> Result<Va
         Value::String(script_p2sh_address(&script, chain_params.network)),
     );
     Ok(Value::Object(map))
+}
+
+fn parse_sim_prevout_overrides(
+    value: &Value,
+) -> Result<Vec<crate::tx_sim::SimPrevoutOverride>, RpcError> {
+    const MAX_SIM_PREVOUT_OVERRIDES: usize = 4_096;
+
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = value.as_array().ok_or_else(|| {
+        RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "prevouts must be a JSON array of objects",
+        )
+    })?;
+    if items.len() > MAX_SIM_PREVOUT_OVERRIDES {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("prevouts exceeds maximum of {MAX_SIM_PREVOUT_OVERRIDES} entries"),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("prevouts[{idx}] must be an object"),
+            )
+        })?;
+        let txid_str = obj.get("txid").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("prevouts[{idx}].txid must be a 64-char hex string"),
+            )
+        })?;
+        let txid = crate::tx_sim::parse_strict_txid_hex(txid_str)
+            .map_err(|e| RpcError::new(RPC_INVALID_PARAMETER, format!("prevouts[{idx}]: {e}")))?;
+
+        let vout_u64 = obj.get("vout").and_then(Value::as_u64).ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("prevouts[{idx}].vout must be a non-negative integer"),
+            )
+        })?;
+        let vout = u32::try_from(vout_u64).map_err(|_| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("prevouts[{idx}].vout out of range"),
+            )
+        })?;
+
+        let spk_hex = obj
+            .get("scriptPubKey")
+            .or_else(|| obj.get("script_pubkey"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("prevouts[{idx}].scriptPubKey must be a hex string"),
+                )
+            })?;
+        let script_pubkey =
+            crate::tx_sim::hex_decode_bounded(spk_hex, fluxd_script::interpreter::MAX_SCRIPT_SIZE)
+                .map_err(|e| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        format!("prevouts[{idx}].scriptPubKey invalid: {e}"),
+                    )
+                })?;
+
+        let value = if let Some(v) = obj.get("value_zat") {
+            let zat = v.as_i64().ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("prevouts[{idx}].value_zat must be an integer"),
+                )
+            })?;
+            if !money_range(zat) {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("prevouts[{idx}].value_zat out of range"),
+                ));
+            }
+            zat
+        } else if let Some(v) = obj.get("value") {
+            let zat = v.as_i64().ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "prevouts[{idx}].value must be an integer in zatoshis (use 'amount' for FLUX)"
+                    ),
+                )
+            })?;
+            if !money_range(zat) {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("prevouts[{idx}].value out of range"),
+                ));
+            }
+            zat
+        } else if let Some(a) = obj.get("amount") {
+            parse_amount(a)?
+        } else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("prevouts[{idx}] requires 'value_zat', 'value', or 'amount'"),
+            ));
+        };
+
+        let height = match obj.get("height") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let h = v.as_u64().ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        format!("prevouts[{idx}].height must be a non-negative integer"),
+                    )
+                })?;
+                Some(u32::try_from(h).map_err(|_| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        format!("prevouts[{idx}].height out of range"),
+                    )
+                })?)
+            }
+        };
+
+        let is_coinbase = match obj.get("is_coinbase").or_else(|| obj.get("coinbase")) {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("prevouts[{idx}].coinbase must be a boolean"),
+                )
+            })?,
+        };
+
+        out.push(crate::tx_sim::SimPrevoutOverride {
+            txid,
+            vout,
+            value,
+            script_pubkey,
+            height,
+            is_coinbase,
+        });
+    }
+    Ok(out)
+}
+
+fn rpc_simulatetransaction<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_flags: &ValidationFlags,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 2 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "simulatetransaction expects 1 or 2 parameters: <rawhex> [prevouts_json]",
+        ));
+    }
+    let raw_hex = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "rawhex must be a hex string"))?;
+    let overrides = if let Some(prevouts_val) = params.get(1) {
+        parse_sim_prevout_overrides(prevouts_val)?
+    } else {
+        Vec::new()
+    };
+
+    let options = crate::tx_sim::SimOptions {
+        tip_height_override: None,
+        tip_time_override: None,
+        check_shielded: mempool_flags.check_shielded,
+        shielded_params: mempool_flags.shielded_params.clone(),
+    };
+
+    let report = {
+        let mp_guard = mempool
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
+        crate::tx_sim::simulate_transaction_with_options(
+            raw_hex,
+            chainstate,
+            Some(&mp_guard),
+            chain_params,
+            mempool_policy,
+            &overrides,
+            &options,
+        )
+    }
+    .map_err(|err| match err {
+        crate::tx_sim::TxSimError::InvalidHex(msg)
+        | crate::tx_sim::TxSimError::DecodeFailed(msg) => {
+            RpcError::new(RPC_DESERIALIZATION_ERROR, msg)
+        }
+        crate::tx_sim::TxSimError::Storage(msg) => RpcError::new(RPC_INTERNAL_ERROR, msg),
+    })?;
+
+    serde_json::to_value(&report).map_err(|err| {
+        RpcError::new(
+            RPC_INTERNAL_ERROR,
+            format!("serialize report failed: {err}"),
+        )
+    })
 }
 
 fn rpc_zcrawkeygen(params: Vec<Value>, chain_params: &ChainParams) -> Result<Value, RpcError> {
@@ -40558,6 +40777,157 @@ mod hardening_tests {
         .expect("external heir spend succeeds with overrides");
         assert_eq!(spent["broadcast"], json!(true));
         assert_eq!(spent["branch"], json!("heir"));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn simulatetransaction_rpc_dry_runs_confirmed_and_override_prevouts() {
+        let (chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(100, true);
+        let mempool_flags = ValidationFlags::default();
+
+        // Method is registered in `help` and allowlisted for read-only `/daemon/` GET.
+        let help_list = rpc_help(Vec::new()).expect("help list");
+        assert!(help_list
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|v| v.as_str() == Some("simulatetransaction")));
+        assert!(rpc_help(vec![json!("simulatetransaction")]).is_ok());
+        assert!(is_read_only_daemon_get_method("simulatetransaction"));
+
+        // Build and sign a valid regtest P2PKH tx spending a confirmed UTXO.
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x33u8; 32]).expect("sk");
+        let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+        let spk = {
+            let h = hash160(&pk);
+            let mut s = vec![0x76, 0xa9, 0x14];
+            s.extend_from_slice(&h);
+            s.extend_from_slice(&[0x88, 0xac]);
+            s
+        };
+        let prevout = OutPoint {
+            hash: [0x77u8; 32],
+            index: 0,
+        };
+        let utxo_entry = fluxd_chainstate::utxo::UtxoEntry {
+            value: 50_000_000,
+            script_pubkey: spk.clone(),
+            height: 0,
+            is_coinbase: false,
+        };
+        let mut batch = fluxd_storage::WriteBatch::new();
+        batch.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::outpoint_key_bytes(&prevout).as_bytes(),
+            utxo_entry.encode(),
+        );
+        chainstate.commit_batch(batch).expect("commit utxo");
+
+        let mut tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: prevout.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 49_990_000,
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let digest =
+            signature_hash(&tx, Some(0), &spk, 50_000_000, SighashType(SIGHASH_ALL), 0).unwrap();
+        let mut sig = secp.sign_ecdsa(&Message::from_digest(digest), &sk);
+        sig.normalize_s();
+        let mut sig_bytes = sig.serialize_der().to_vec();
+        sig_bytes.push(SIGHASH_ALL as u8);
+        let mut script_sig = Vec::new();
+        script_sig.push(sig_bytes.len() as u8);
+        script_sig.extend_from_slice(&sig_bytes);
+        script_sig.push(pk.len() as u8);
+        script_sig.extend_from_slice(&pk);
+        tx.vin[0].script_sig = script_sig;
+
+        let raw_hex = hex_bytes(&tx.consensus_encode().unwrap());
+
+        // 1. Confirmed UTXO lookup via RPC
+        let res = rpc_simulatetransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_flags,
+            vec![json!(raw_hex)],
+            &params,
+        )
+        .expect("rpc simulatetransaction");
+        assert_eq!(res["verdict"], json!("WOULD_ACCEPT"));
+        assert_eq!(res["consensus_valid"], json!(true));
+        assert_eq!(res["standard_valid"], json!(true));
+        assert_eq!(res["fee_zat"], json!(10_000));
+        assert_eq!(res["inputs"][0]["prevout_source"], json!("confirmed"));
+        assert_eq!(res["inputs"][0]["vm_status"], json!("PASS"));
+        assert_eq!(mempool.lock().unwrap().size(), 0);
+
+        // 2. Explicit prevout override via JSON param (using FLUX `amount`)
+        let ov_res = rpc_simulatetransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_flags,
+            vec![
+                json!(raw_hex),
+                json!([{
+                    "txid": hash256_to_hex(&prevout.hash),
+                    "vout": prevout.index,
+                    "amount": "0.50000000",
+                    "scriptPubKey": hex_bytes(&spk),
+                }]),
+            ],
+            &params,
+        )
+        .expect("rpc simulatetransaction override");
+        assert_eq!(ov_res["verdict"], json!("WOULD_ACCEPT"));
+        assert_eq!(ov_res["inputs"][0]["prevout_source"], json!("override"));
+        assert_eq!(ov_res["inputs"][0]["vm_status"], json!("PASS"));
+
+        // 3. Invalid hex -> RPC_DESERIALIZATION_ERROR; bad prevouts -> RPC_INVALID_PARAMETER
+        let bad_hex = rpc_simulatetransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_flags,
+            vec![json!("zzzz")],
+            &params,
+        )
+        .expect_err("bad hex");
+        assert_eq!(bad_hex.code, RPC_DESERIALIZATION_ERROR);
+
+        let bad_ov = rpc_simulatetransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_flags,
+            vec![json!(raw_hex), json!("not-an-array")],
+            &params,
+        )
+        .expect_err("bad prevouts");
+        assert_eq!(bad_ov.code, RPC_INVALID_PARAMETER);
 
         let _ = fs::remove_dir_all(&data_dir);
     }

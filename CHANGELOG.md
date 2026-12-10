@@ -20,8 +20,8 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **Encrypted P2P Transport (BIP 324):** Encrypt peer connections by default using ephemeral secp256k1 key exchange and forward-secret ChaCha20-Poly1305 framing, with automatic v1 cleartext detection and fallback for legacy Flux nodes, configurable via `--v2transport` and `--v2-only`.
 - **FluxNode Fleet Watchtower and Payout Predictor:** Monitor FluxNode fleets directly from local chainstate with deterministic payout queue rank, payout time estimates, confirmation expiry tracking, JSON-RPC management, terminal UI status cards, and fail-closed webhook alerts.
 - **FluxNode Collateral Lock Guard and Coin Control:** Automatically protect active FluxNode collaterals and exact 1,000, 12,500, and 40,000 FLUX collateral UTXOs from accidental spending across wallet sends and funding RPCs, persist coin locks in `coin_control.json`, add `getcoincontrol` and `setautolockcollaterals` RPCs, and add an interactive UTXO Coin Control view inside the TUI Wallet tab.
-- **Encrypted P2P Transport (BIP 324):** Encrypt peer connections by default using ephemeral secp256k1 key exchange and forward-secret ChaCha20-Poly1305 framing, with automatic v1 cleartext detection and fallback for legacy Flux nodes, configurable via `--v2transport` and `--v2-only`.
 - **Post Quantum Time-Locked Inheritance and Clawback Vaults:** Create, track, alarm on, and spend mainnet-compatible P2SH inheritance and anti-theft clawback vaults enforced with BIP 65 time locks, offline recovery kits, and wallet-encrypted storage.
+- **Transaction Dry-Run Simulator:** Dry-run raw transactions through the real consensus script interpreter, sigop accounting, coinbase maturity, locktime, and mempool policy checks without mutating chainstate or broadcasting, via the `simulatetransaction` JSON-RPC method and `fluxd-rust tx simulate` (with offline prevout override support).
 
 ### Updated
 
