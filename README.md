@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/Sikbik/fluxd-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/Sikbik/fluxd-rust/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563eb.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-Pure%20Rust-f97316.svg?logo=rust&logoColor=white)](fluxd_rust/Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-Pure%20Rust-f97316.svg?logo=rust&logoColor=white)](Cargo.toml)
 [![Consensus](https://img.shields.io/badge/Consensus-fluxd%20v9.1.0%20PoN-10b981.svg)](#side-by-side-comparison-fluxd-rust-vs-c-fluxd)
 [![Storage](https://img.shields.io/badge/Storage-Fjall%203.1%20LSM-8b5cf6.svg)](#storage--memory-footprint)
 
@@ -25,7 +25,7 @@
 - **Zero-to-tip Mainnet sync in 34m 46s** across all **3.20M+ blocks** (1,534 blocks/sec average, peaking above 4,300 b/s in the PoN era) with full PoW, PoN, FluxNode, and Sapling/Sprout verification.
 - **35.8 GiB full archive footprint** (`33.0 GiB` raw blocks + `2.8 GiB` compressed Fjall 3.1 state DB) — keeping 100% of historical blocks with zero data loss while eliminating ~29 GiB of dead historical undo bloat.
 - **~539 MiB steady-state RAM at tip** (full mainnet + TUI + P2P + 100% warm `384 MiB` Fjall cache; `~163 MiB` cold / `~200 MiB` on `--low-ram`), with startup glibc arena capping (`M_ARENA_MAX = 4`) and automatic post-IBD cache/allocator trimming.
-- **One-command UX** (`fluxd-rust start`, `fluxd-rust status`, `fluxd-rust tui`, `fluxd-rust stop`) with a mouse-driven TUI, animated Flux startup logo, live `/logs` streaming, native **SSP 2-of-2 mobile multisig**, and **Post Quantum Hash Vaults**.
+- **One-command UX** (`fluxd-rust start`, `fluxd-rust status`, `fluxd-rust tui`, `fluxd-rust stop`, plus `fluxd-cli` drop-in RPC) with a mouse-driven TUI, animated Flux startup logo, live `/logs` streaming, **2-of-2 Mobile Multisig (SSP-Compatible)**, **Post Quantum Hash Vaults**, and opt-in **Tor SOCKS5 privacy** (`--tor`).
 
 ---
 
@@ -35,7 +35,7 @@
 
 ```bash
 git clone https://github.com/Sikbik/fluxd-rust.git
-cd fluxd-rust/fluxd_rust
+cd fluxd-rust
 cargo install --path crates/node --bins --locked
 ```
 
@@ -56,11 +56,17 @@ fluxd-rust tui
 # Check sync progress, peers, and health in the terminal
 fluxd-rust status --watch
 
-# Pair your phone with native SSP 2-of-2 mobile multisig (RunOnFlux/ssp-wallet)
+# Start full node in fail-closed Tor privacy mode (auto-detects local Tor SOCKS5 9050/9150)
+fluxd-rust start --tor
+
+# Pair your phone with 2-of-2 Mobile Multisig (SSP-Compatible)
 fluxd-rust ssp init && fluxd-rust ssp pair
 
 # Generate a Post Quantum Hash Vault address (P2SH, mainnet compatible today)
 fluxd-rust pq new
+
+# Drop-in C++ flux-cli compatible JSON-RPC client
+fluxd-cli getblockchaininfo
 
 # Gracefully stop the node
 fluxd-rust stop
@@ -80,10 +86,10 @@ fluxd-rust stop
 | **State Database Engine** | **Fjall 3.1 LSM** (pure Rust, LZ4, partitioned bloom/index) | **LevelDB** (C++, uncompressed/Snappy, high write amp) |
 | **Steady-State RAM at Tip** | **~539 MiB** (`100%` warm cache; `~200 MiB` `--low-ram`) | **~2.8–4.0 GiB** |
 | **FluxNode & PoN Verification** | **Multi-core parallel** (`0.00s` serial FluxNode ECDSA) | Predominantly serial block connect loop |
-| **P2P Transport Security** | **BIP 324 v2 encrypted transport** + v1 fallback + BIP 152 | Cleartext v1 P2P |
-| **Mobile 2-of-2 Multisig (SSP)** | **Native** (public `relay.sspwallet.io` OR built-in self-hosted relay) | External wallet only |
+| **P2P Transport & Privacy** | **Protocol `170021`** (`/FluxdRust:0.1.0/`), **BIP 152** compact blocks, **BIP 155 `addrv2`**, zero-dep **Tor SOCKS5 (`--tor` / `.onion` v3)** | Cleartext v1 P2P (`-proxy`) |
+| **2-of-2 Mobile Multisig (SSP-Compatible)** | **Built-in** (third-party public `relay.sspwallet.io` OR built-in self-hosted relay) | External wallet only |
 | **Post-Quantum Protection** | **Post Quantum Hash Vaults** (1-of-1 & 2-of-2 P2SH, works today) | Not included |
-| **Operator Interface** | **Mouse + keyboard TUI**, live charts, `/logs`, HTTP dashboard, Prometheus `/metrics` | Headless `fluxd` + `flux-cli` only |
+| **Operator Interface** | **Mouse + keyboard TUI**, live charts, `/logs`, HTTP dashboard, Prometheus `/metrics`, `fluxd-cli` drop-in | Headless `fluxd` + `flux-cli` only |
 | **Memory Safety & Build** | **100% safe Rust core**, single `cargo build`, zero OpenSSL/BDB | C++ autotools + OpenSSL + BDB 4.8 + LevelDB |
 | **FluxNode / ArcaneOS Interop** | **Wire-compatible** P2P (`170021`), JSON-RPC, ZMQ, `fluxbenchd`, `flux.conf` | Reference implementation |
 
@@ -136,17 +142,18 @@ All measurements below were captured live on **Flux Mainnet from Genesis (block 
 - **Full Mouse + Keyboard Control**: Clickable header tabs, action pills, interactive sparklines, peer inspector, DB telemetry, mempool monitor, FluxNode & PoN status, and expandable scannable QR modals.
 - **Live Attach Mode (`fluxd-rust tui`)**: Automatically detects and attaches to a running local background daemon — streaming live `/logs`, peer stats, mempool details, and local **SSP 2-of-2 QR pairing** directly inside the TUI.
 
-### 4. Native SSP 2-of-2 Mobile Multisig (`RunOnFlux/ssp-wallet`)
-- **BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH** compatible directly with the official **SSP Key** mobile app on iOS & Android.
-- **Public OR Self-Hosted Relay**: Connects to `https://relay.sspwallet.io` out of the box, or flip one switch (`--ssp-relay-listen` or press `r` in TUI) to run your own zero-dependency built-in SSP relay directly inside `fluxd-rust`.
+### 4. 2-of-2 Mobile Multisig (SSP-Compatible)
+- **BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH** interoperable with mobile SSP Key apps on iOS & Android.
+- **Public OR Self-Hosted Relay**: Connects to the third-party public relay (`https://relay.sspwallet.io`) out of the box, or flip one switch (`--ssp-relay-server 127.0.0.1:3080` or press `r` in TUI) to run your own zero-dependency built-in relay directly inside `fluxd-rust`.
 - **One-Tap Auto-Pairing & Phone 2FA**: Scan the BTC pairing QR in the TUI or terminal (`fluxd-rust ssp pair`), approve Flux sync on your phone, and co-sign every outgoing spend with phone 2FA (plus offline QR fallback).
+- *Disclaimer: `fluxd-rust` provides an independent clean-room Rust implementation compatible with the SSP wire protocol; it is not affiliated with or endorsed by InFlux Technologies Limited.*
 
 ### 5. Post Quantum Hash Vaults
 - **Mainnet-Compatible Today (No Hard Fork Required)**: Uses standard P2SH hashlock + ECDSA scripts (`OP_SHA256 <commit> OP_EQUALVERIFY <pubkey> OP_CHECKSIG` for 1-of-1, and 2-of-2 quantum multisig variants).
-- Protects cold storage funds behind a 256-bit quantum-resistant preimage commitment in addition to secp256k1, with single-seed 24-word BIP-39 deterministic recovery (`fluxd-rust pq seed` / `fluxd-rust pq recover`) — usable via `fluxd-rust pq new`, `fluxd-rust pq multisig`, JSON-RPC, or `6:Wallet -> PQ Vaults` in the TUI.
+- Protects cold storage funds behind a 256-bit quantum-resistant preimage commitment in addition to secp256k1, with single-seed 24-word BIP-39 deterministic recovery (`fluxd-rust pq seed` / `fluxd-rust pq recover --stdin`) — usable via `fluxd-rust pq new`, `fluxd-rust pq multisig`, `fluxd-rust pq list`, `fluxd-rust pq balance`, JSON-RPC, or `6:Wallet -> PQ Vaults` in the TUI.
 
-### 6. BIP 324 Encrypted P2P + Selective Offline Indexing
-- **BIP 324 v2 P2P Transport** (ElligatorSwift + ChaCha20-Poly1305) with transparent v1 fallback, plus **BIP 152 Compact Blocks** and **BIP 155 `addrv2`**.
+### 6. Opt-In Tor Privacy (`--tor`) + Selective Offline Indexing
+- **Zero-Dependency Pure-Rust Tor SOCKS5 (`--tor` / `--proxy`)**: Auto-detects local Tor (`127.0.0.1:9050` / `9150`), supports `.onion` v3 peers (`ATYP=0x03`), fails closed (never silently falls back to clearnet), blocks local DNS seed leaks, and suppresses clearnet IP gossip. Also includes **BIP 152 Compact Blocks**, **BIP 155 `addrv2`**, and an experimental `bip324` cryptography module.
 - **Selective Index Rebuilders**: Turn any synced archive node into a FluxNode (`--txindex`) or full Insight block explorer (`--explorer`) offline with targeted index rebuilds — no need to wipe the chain or re-download 33 GiB.
 
 ---
@@ -193,7 +200,7 @@ When `--dashboard-addr 127.0.0.1:18080` is active (enabled automatically by `flu
 
 ## Workspace Architecture
 
-`fluxd-rust` is organized into 11 focused Rust crates inside [`fluxd_rust/`](fluxd_rust/):
+`fluxd-rust` is organized into 11 focused Rust crates inside [`crates/`](crates/):
 
 | Crate | Responsibility |
 | :--- | :--- |
@@ -206,15 +213,14 @@ When `--dashboard-addr 127.0.0.1:18080` is active (enabled automatically by `flu
 | `fluxd-shielded` | Sprout & Sapling note commitment trees, nullifiers, Groth16 & Bellperson verification |
 | `fluxd-storage` | `KeyValueStore` trait, Fjall 3.1 backend, write-back IBD overlay, flatfile block/undo store |
 | `fluxd-chainstate` | UTXO set, reorgs, parallel pre-verification, undo pruning, Insight & address indexes |
-| `fluxd-log` | Structured text/JSON logger with lock-bounded in-memory ring buffer for TUI & `/logs` |
-| `fluxd` (`crates/node`) | P2P (v1 + BIP 324 v2), mempool, JSON-RPC, wallet, SSP 2-of-2 + relay, PQ vaults, TUI, CLI |
+| `fluxd-log` | Zero-dependency structured text/JSON logger with lock-bounded in-memory ring buffer for TUI & `/logs` |
+| `fluxd` (`crates/node`) | P2P (`170021`, Tor SOCKS5), mempool, JSON-RPC, wallet, 2-of-2 SSP-compatible multisig + relay, PQ vaults, TUI, `fluxd-cli` |
 
 ---
 
 ## Testing & Verification
 
 ```bash
-cd fluxd_rust
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity -A clippy::large_enum_variant
 cargo test --workspace --locked
