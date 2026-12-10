@@ -80,7 +80,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2395,6 +2395,25 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     ensure_secondary_index_versions(store.as_ref())?;
     fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
         .map_err(|err| err.to_string())?;
+    let assumeutxo_mismatch = Arc::new(AtomicBool::new(false));
+    if let Some(state) = fluxd_chainstate::assumeutxo::load_assumeutxo_state(store.as_ref())
+        .map_err(|err| err.to_string())?
+    {
+        if let Some(reason) = state.status.mismatch_reason() {
+            assumeutxo_mismatch.store(true, AtomicOrdering::SeqCst);
+            let _ = shutdown_tx.send(true);
+            let msg = format!(
+                "AssumeUTXO background verification previously detected a state mismatch at height {}: {reason}. \
+                 Refusing to serve untrusted snapshot database. \
+                 Operator action required: wipe ONLY `db/`, `blocks/`, and `assumeutxo-verify/` \
+                 (preserve `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf`) \
+                 and re-sync from genesis or a verified snapshot.",
+                state.snapshot_height
+            );
+            log_error!("!!! CONSENSUS ALERT: {msg} !!!");
+            return Err(msg);
+        }
+    }
     log_info!(
         "Startup: ensured schemas in {}ms",
         schema_start.elapsed().as_millis()
@@ -3100,6 +3119,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let tx_announce = tx_announce.clone();
         let wallet = Arc::clone(&wallet);
         let watchtower = Arc::clone(&watchtower_engine);
+        let assumeutxo_mismatch = Arc::clone(&assumeutxo_mismatch);
         let shutdown_tx = shutdown_tx.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3133,6 +3153,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     tx_announce,
                     wallet,
                     watchtower,
+                    assumeutxo_mismatch,
                     shutdown_tx,
                 )
                 .await
@@ -3687,8 +3708,10 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             addr_book: Arc::clone(&addr_book),
             header_peer_book: Arc::clone(&header_peer_book),
             peer_ctx: block_peer_ctx.clone(),
+            shutdown_tx: shutdown_tx.clone(),
             shutdown_rx: shutdown_rx.clone(),
             activate_notify: Arc::clone(&assumeutxo_activate_notify),
+            mismatch_detected: Arc::clone(&assumeutxo_mismatch),
         }),
     ));
 
@@ -3700,7 +3723,19 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         .unwrap_or(start_height);
     let mut retry_delay = Duration::from_secs(1);
     let initial_peer_count = block_peers_target.saturating_add(1);
+    let mut peer_connect_shutdown = shutdown_rx.clone();
     let (mut block_peer, mut block_peers) = loop {
+        if *peer_connect_shutdown.borrow() {
+            if assumeutxo_mismatch.load(AtomicOrdering::Acquire) {
+                return Err(
+                    "AssumeUTXO background verification detected a state mismatch and triggered fail-closed shutdown. \
+                     Wipe ONLY `db/`, `blocks/`, and `assumeutxo-verify/` (preserve `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf`) \
+                     and re-sync from genesis or a verified snapshot."
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
         match connect_to_peers(
             params.as_ref(),
             initial_peer_count,
@@ -3730,25 +3765,31 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 break (primary, peers);
             }
             Ok(_) => {
-                if *shutdown_rx.borrow() {
-                    return Ok(());
+                if *peer_connect_shutdown.borrow() {
+                    continue;
                 }
                 log_warn!(
                     "block peer connect returned no peers; retrying in {}s",
                     retry_delay.as_secs()
                 );
-                tokio::time::sleep(retry_delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay) => {}
+                    _ = peer_connect_shutdown.changed() => {}
+                }
                 retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(30));
             }
             Err(err) => {
-                if *shutdown_rx.borrow() {
-                    return Ok(());
+                if *peer_connect_shutdown.borrow() {
+                    continue;
                 }
                 log_warn!(
                     "block peer connect failed: {err}; retrying in {}s",
                     retry_delay.as_secs()
                 );
-                tokio::time::sleep(retry_delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay) => {}
+                    _ = peer_connect_shutdown.changed() => {}
+                }
                 retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(30));
             }
         }
@@ -4070,6 +4111,15 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         if let Err(err) = chainstate.sync() {
             log_warn!("failed to sync chainstate on shutdown: {err}");
         }
+    }
+
+    if assumeutxo_mismatch.load(AtomicOrdering::Acquire) {
+        return Err(
+            "AssumeUTXO background verification detected a state mismatch and shut down fail-closed. \
+             Wipe ONLY `db/`, `blocks/`, and `assumeutxo-verify/` (preserve `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf`) \
+             and re-sync from genesis or a verified snapshot."
+                .to_string(),
+        );
     }
 
     Ok(())
