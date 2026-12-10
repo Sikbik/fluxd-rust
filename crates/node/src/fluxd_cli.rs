@@ -2,14 +2,16 @@
 //!
 //! Pure synchronous binary (no Tokio node runtime startup) that parses standard
 //! `flux-cli` leading flags, resolves `flux.conf` / `zelcash.conf` and `.cookie` /
-//! `rpc.cookie` credentials, coerces positional RPC parameters, and executes
-//! HTTP Basic-Auth JSON-RPC requests via `minreq`.
+//! `rpc.cookie` credentials, performs method-aware positional RPC parameter
+//! conversion, and executes HTTP Basic-Auth JSON-RPC requests over a bounded
+//! stdlib `TcpStream` HTTP/1.1 transport (with a redirect-disabled `minreq`
+//! fallback for `https://` URLs).
 
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -24,10 +26,17 @@ const TESTNET_RPC_PORT: u16 = 26_124;
 const REGTEST_RPC_PORT: u16 = 26_124;
 
 const DEFAULT_RPC_TIMEOUT_SECS: u64 = 900;
+const DEFAULT_RPC_CONNECT_TIMEOUT_SECS: u64 = 30;
 const RPC_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RPC_IN_WARMUP_CODE: i64 = -28;
+const MAX_RPCWAIT_401_RETRIES: usize = 5;
 
-const DATADIR_POINTER_FILE_NAME: &str = "fluxd.datadir";
+const RPC_REQUEST_ID: &str = "fluxd-cli";
+const MAX_RPC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HTTP_STATUS_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_CHUNK_LINE_BYTES: usize = 8 * 1024;
+const MAX_ERROR_PREVIEW_CHARS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Network {
@@ -56,7 +65,7 @@ impl Network {
     fn cookie_subdirs(self) -> &'static [&'static str] {
         match self {
             Network::Mainnet => &[],
-            Network::Testnet => &["testnet3", "testnet"],
+            Network::Testnet => &["testnet", "testnet3"],
             Network::Regtest => &["regtest"],
         }
     }
@@ -89,10 +98,16 @@ enum ParsedInvocation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+enum AuthSource {
+    ExplicitUserPass,
+    Cookie { raw_bytes: Option<Vec<u8>> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ResolvedTarget {
     url: String,
     auth: Option<(String, String)>,
-    explicit_auth: bool,
+    auth_source: AuthSource,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -353,21 +368,47 @@ pub fn parse_rpc_param(raw: &str) -> Value {
     Value::String(raw.to_string())
 }
 
-fn resolve_default_data_dir() -> PathBuf {
-    if let Ok(cwd) = env::current_dir() {
-        let pointer = cwd.join(DATADIR_POINTER_FILE_NAME);
-        if let Ok(raw) = fs::read_to_string(&pointer) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let candidate = PathBuf::from(trimmed);
-                return if candidate.is_absolute() {
-                    candidate
-                } else {
-                    cwd.join(candidate)
-                };
-            }
-        }
+fn is_string_only_rpc_param(method: &str, index: usize) -> bool {
+    match method {
+        "walletpassphrase"
+        | "encryptwallet"
+        | "dumpprivkey"
+        | "getblock"
+        | "decodescript"
+        | "decoderawtransaction"
+        | "sendrawtransaction"
+        | "validateaddress"
+        | "getreceivedbyaddress"
+        | "backupwallet"
+        | "dumpwallet"
+        | "importwallet"
+        | "z_importkey"
+        | "z_exportkey"
+        | "recoverpqvaults" => index == 0,
+        "walletpassphrasechange"
+        | "importprivkey"
+        | "signmessage"
+        | "setlabel"
+        | "importaddress" => matches!(index, 0 | 1),
+        "verifymessage" => matches!(index, 0..=2),
+        "sendtoaddress" => matches!(index, 0 | 2 | 3),
+        _ => false,
     }
+}
+
+/// Converts a CLI positional argument for a specific RPC method and parameter
+/// position, keeping known string-typed positions (passphrases, addresses,
+/// hex payloads, labels, comments, block identifiers) as JSON strings while
+/// applying heuristic coercion elsewhere.
+pub fn parse_rpc_param_for_method(method: &str, index: usize, raw: &str) -> Value {
+    if is_string_only_rpc_param(method, index) {
+        Value::String(raw.to_string())
+    } else {
+        parse_rpc_param(raw)
+    }
+}
+
+fn resolve_default_data_dir() -> PathBuf {
     if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
         if !home.is_empty() {
             return PathBuf::from(home).join(".fluxd-rust");
@@ -460,12 +501,18 @@ fn load_conf_for_options(
     explicit_conf: Option<&Path>,
 ) -> Result<ParsedConf, String> {
     if let Some(conf_path) = explicit_conf {
-        let resolved = if conf_path.is_absolute() || conf_path.exists() {
+        let resolved = if conf_path.is_absolute() {
             conf_path.to_path_buf()
         } else {
             data_dir.join(conf_path)
         };
-        return Ok(load_conf_file(&resolved)?.unwrap_or_default());
+        return match load_conf_file(&resolved)? {
+            Some(conf) => Ok(conf),
+            None => Err(format!(
+                "error: specified config file does not exist: {}",
+                resolved.display()
+            )),
+        };
     }
 
     let flux_conf = data_dir.join("flux.conf");
@@ -476,14 +523,16 @@ fn load_conf_for_options(
     Ok(load_conf_file(&zelcash_conf)?.unwrap_or_default())
 }
 
-fn read_cookie_file(path: &Path) -> Result<(String, String), String> {
-    let raw = fs::read_to_string(path)
+fn read_cookie_file_with_bytes(path: &Path) -> Result<((String, String), Vec<u8>), String> {
+    let raw_bytes = fs::read(path)
         .map_err(|err| format!("failed to read RPC cookie {}: {err}", path.display()))?;
+    let raw = String::from_utf8(raw_bytes.clone())
+        .map_err(|err| format!("invalid UTF-8 in RPC cookie {}: {err}", path.display()))?;
     let trimmed = raw.trim();
     let Some((user, pass)) = trimmed.split_once(':') else {
         return Err(format!("malformed RPC cookie file {}", path.display()));
     };
-    Ok((user.to_string(), pass.to_string()))
+    Ok(((user.to_string(), pass.to_string()), raw_bytes))
 }
 
 fn split_host_and_optional_port(raw: &str) -> (String, Option<u16>) {
@@ -605,7 +654,7 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
     let url = format_rpc_url(&host, port);
 
     // Resolve credentials: CLI user/pass > CLI cookiefile > conf user/pass > conf cookiefile > auto cookie discovery.
-    let (auth, explicit_auth) = if opts.rpc_user.is_some() || opts.rpc_password.is_some() {
+    let (auth, auth_source) = if opts.rpc_user.is_some() || opts.rpc_password.is_some() {
         let user = opts
             .rpc_user
             .clone()
@@ -615,7 +664,7 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
                 .map(ToString::to_string)
         });
         match (user, pass) {
-            (Some(u), Some(p)) => (Some((u, p)), true),
+            (Some(u), Some(p)) => (Some((u, p)), AuthSource::ExplicitUserPass),
             (Some(_), None) => {
                 return Err(
                     "error: -rpcuser specified without -rpcpassword (and none in config)"
@@ -628,24 +677,37 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
                         .to_string(),
                 );
             }
-            (None, None) => (None, false),
+            (None, None) => (None, AuthSource::Cookie { raw_bytes: None }),
         }
     } else if let Some(cookie_override) = &opts.rpc_cookie_file {
-        let cookie_path = if cookie_override.is_absolute() || cookie_override.exists() {
+        let cookie_path = if cookie_override.is_absolute() {
             cookie_override.clone()
         } else {
             data_dir.join(cookie_override)
         };
-        match read_cookie_file(&cookie_path) {
-            Ok(creds) => (Some(creds), true),
-            Err(_) if opts.rpc_wait => (None, false),
+        match read_cookie_file_with_bytes(&cookie_path) {
+            Ok((creds, raw_bytes)) => (
+                Some(creds),
+                AuthSource::Cookie {
+                    raw_bytes: Some(raw_bytes),
+                },
+            ),
+            Err(_) if opts.rpc_wait => (
+                None,
+                AuthSource::Cookie {
+                    raw_bytes: fs::read(&cookie_path).ok(),
+                },
+            ),
             Err(err) => return Err(err),
         }
     } else if let (Some(u), Some(p)) = (
         conf.get_last(network, "rpcuser"),
         conf.get_last(network, "rpcpassword"),
     ) {
-        (Some((u.to_string(), p.to_string())), true)
+        (
+            Some((u.to_string(), p.to_string())),
+            AuthSource::ExplicitUserPass,
+        )
     } else {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(conf_cookie) = conf.get_last(network, "rpccookiefile") {
@@ -656,136 +718,1049 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
             candidates.push(data_dir.join(sub).join(".cookie"));
             candidates.push(data_dir.join(sub).join("rpc.cookie"));
         }
-        candidates.push(data_dir.join(".cookie"));
-        candidates.push(data_dir.join("rpc.cookie"));
+        if !opts.testnet && !opts.regtest {
+            candidates.push(data_dir.join(".cookie"));
+            candidates.push(data_dir.join("rpc.cookie"));
+        }
 
-        let discovered = candidates
+        match candidates
             .into_iter()
-            .find_map(|path| read_cookie_file(&path).ok());
-        (discovered, false)
+            .find_map(|path| read_cookie_file_with_bytes(&path).ok())
+        {
+            Some((creds, raw_bytes)) => (
+                Some(creds),
+                AuthSource::Cookie {
+                    raw_bytes: Some(raw_bytes),
+                },
+            ),
+            None => (None, AuthSource::Cookie { raw_bytes: None }),
+        }
     };
 
     Ok(ResolvedTarget {
         url,
         auth,
-        explicit_auth,
+        auth_source,
     })
 }
 
-fn is_retryable_connect_error(err: &minreq::Error) -> bool {
-    match err {
-        minreq::Error::IoError(io_err) => matches!(
-            io_err.kind(),
-            ErrorKind::ConnectionRefused
-                | ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::NotConnected
-                | ErrorKind::UnexpectedEof
-                | ErrorKind::TimedOut
-        ),
-        _ => false,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HttpScheme {
+    Http,
+    Https,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedHttpUrl {
+    scheme: HttpScheme,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl ParsedHttpUrl {
+    fn host_header(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
+}
+
+fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
+    if raw.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(
+            "error: invalid RPC URL (contains whitespace or control characters)".to_string(),
+        );
+    }
+    let (scheme, default_port, rest) = if let Some(rest) = raw.strip_prefix("http://") {
+        (HttpScheme::Http, 80u16, rest)
+    } else if let Some(rest) = raw.strip_prefix("https://") {
+        (HttpScheme::Https, 443u16, rest)
+    } else {
+        return Err(format!("error: unsupported RPC URL scheme in '{raw}'"));
+    };
+
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let path = if tail.starts_with('/') {
+                tail.to_string()
+            } else {
+                format!("/{tail}")
+            };
+            (&rest[..idx], path)
+        }
+        None => (rest, "/".to_string()),
+    };
+
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("error: invalid authority in RPC URL '{raw}'"));
+    }
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
+            return Err(format!("error: unclosed IPv6 bracket in RPC URL '{raw}'"));
+        };
+        if ipv6_host.parse::<Ipv6Addr>().is_err() {
+            return Err(format!(
+                "error: invalid IPv6 literal '{ipv6_host}' in RPC URL '{raw}'"
+            ));
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            let parsed = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("error: invalid port '{port_str}' in RPC URL '{raw}'"))?;
+            if parsed == 0 {
+                return Err(format!("error: invalid port '0' in RPC URL '{raw}'"));
+            }
+            parsed
+        } else {
+            return Err(format!(
+                "error: malformed IPv6 authority in RPC URL '{raw}'"
+            ));
+        };
+        (ipv6_host.to_string(), port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.contains(':') || h.is_empty() {
+            return Err(format!("error: invalid host in RPC URL '{raw}'"));
+        }
+        let parsed = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("error: invalid port '{port_str}' in RPC URL '{raw}'"))?;
+        if parsed == 0 {
+            return Err(format!("error: invalid port '0' in RPC URL '{raw}'"));
+        }
+        (h.to_string(), parsed)
+    } else {
+        (authority.to_string(), default_port)
+    };
+
+    if host.is_empty() {
+        return Err(format!("error: empty host in RPC URL '{raw}'"));
+    }
+
+    Ok(ParsedHttpUrl {
+        scheme,
+        host,
+        port,
+        path,
+    })
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status_code: u16,
+    body: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum HttpTransportError {
+    /// Failure before any request bytes were sent (TCP connect / DNS).
+    Connect { message: String, retryable: bool },
+    /// Failure while writing the request or reading the response after send.
+    PostSend { message: String },
+    /// Invalid URL, malformed HTTP framing, or response exceeded size limits.
+    Protocol { message: String },
+}
+
+enum LineReadError {
+    TooLong,
+    UnexpectedEof,
+    Io(io::Error),
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, LineReadError> {
+    let mut out = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(LineReadError::Io(err)),
+        };
+        if avail.is_empty() {
+            return if out.is_empty() {
+                Ok(None)
+            } else {
+                Err(LineReadError::UnexpectedEof)
+            };
+        }
+        let nl_pos = avail.iter().position(|&b| b == b'\n');
+        let take = nl_pos.map_or(avail.len(), |idx| idx + 1);
+        if out.len().saturating_add(take) > max_len {
+            return Err(LineReadError::TooLong);
+        }
+        out.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if nl_pos.is_some() {
+            return Ok(Some(out));
+        }
+    }
+}
+
+fn read_exact_bounded<R: Read>(
+    reader: &mut R,
+    dst: &mut Vec<u8>,
+    mut remaining: usize,
+) -> Result<(), io::Error> {
+    let mut buf = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        match reader.read(&mut buf[..to_read]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "server closed connection before full HTTP body was received",
+                ));
+            }
+            Ok(n) => {
+                dst.extend_from_slice(&buf[..n]);
+                remaining -= n;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+enum ReadCappedError {
+    TooLarge,
+    Io(io::Error),
+}
+
+fn read_to_end_capped<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadCappedError> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(ReadCappedError::TooLarge);
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(ReadCappedError::Io(err)),
+        }
+    }
+}
+
+fn trim_crlf(line: &[u8]) -> &[u8] {
+    let without_lf = line.strip_suffix(b"\n").unwrap_or(line);
+    without_lf.strip_suffix(b"\r").unwrap_or(without_lf)
+}
+
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HttpTransportError> {
+    let mut body = Vec::new();
+    loop {
+        let size_line = match read_line_bounded(reader, MAX_HTTP_CHUNK_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(LineReadError::UnexpectedEof) => {
+                return Err(HttpTransportError::PostSend {
+                    message: "unexpected EOF while reading chunked HTTP response".to_string(),
+                });
+            }
+            Err(LineReadError::Io(err)) => {
+                return Err(HttpTransportError::PostSend {
+                    message: format!("I/O error while reading chunked HTTP response: {err}"),
+                });
+            }
+            Err(LineReadError::TooLong) => {
+                return Err(HttpTransportError::Protocol {
+                    message: "error: HTTP chunk size header exceeded limit".to_string(),
+                });
+            }
+        };
+        let size_str = std::str::from_utf8(trim_crlf(&size_line)).map_err(|_| {
+            HttpTransportError::Protocol {
+                message: "error: invalid UTF-8 in HTTP chunk size".to_string(),
+            }
+        })?;
+        let hex_part = size_str.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            return Err(HttpTransportError::Protocol {
+                message: "error: empty HTTP chunk size".to_string(),
+            });
+        }
+        let chunk_size =
+            usize::from_str_radix(hex_part, 16).map_err(|_| HttpTransportError::Protocol {
+                message: format!("error: invalid HTTP chunk size '{hex_part}'"),
+            })?;
+
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let trailer = match read_line_bounded(reader, MAX_HTTP_HEADER_BYTES) {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(LineReadError::UnexpectedEof) => {
+                        return Err(HttpTransportError::PostSend {
+                            message: "unexpected EOF while reading HTTP chunk trailers".to_string(),
+                        });
+                    }
+                    Err(LineReadError::Io(err)) => {
+                        return Err(HttpTransportError::PostSend {
+                            message: format!("I/O error while reading HTTP chunk trailers: {err}"),
+                        });
+                    }
+                    Err(LineReadError::TooLong) => {
+                        return Err(HttpTransportError::Protocol {
+                            message: "error: HTTP chunk trailers exceeded header limit".to_string(),
+                        });
+                    }
+                };
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                if trailer_bytes > MAX_HTTP_HEADER_BYTES {
+                    return Err(HttpTransportError::Protocol {
+                        message: "error: HTTP chunk trailers exceeded header limit".to_string(),
+                    });
+                }
+                if trim_crlf(&trailer).is_empty() {
+                    break;
+                }
+            }
+            return Ok(body);
+        }
+
+        if body
+            .len()
+            .checked_add(chunk_size)
+            .is_none_or(|total| total > max_bytes)
+        {
+            return Err(HttpTransportError::Protocol {
+                message: format!("error: RPC response exceeded {max_bytes}-byte size limit"),
+            });
+        }
+
+        read_exact_bounded(reader, &mut body, chunk_size).map_err(|err| {
+            HttpTransportError::PostSend {
+                message: format!("connection error while reading HTTP chunk data: {err}"),
+            }
+        })?;
+
+        let trailing = match read_line_bounded(reader, 2) {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(LineReadError::UnexpectedEof) => {
+                return Err(HttpTransportError::PostSend {
+                    message: "unexpected EOF after HTTP chunk data".to_string(),
+                });
+            }
+            Err(LineReadError::Io(err)) => {
+                return Err(HttpTransportError::PostSend {
+                    message: format!("I/O error after HTTP chunk data: {err}"),
+                });
+            }
+            Err(LineReadError::TooLong) => {
+                return Err(HttpTransportError::Protocol {
+                    message: "error: malformed HTTP chunk delimiter".to_string(),
+                });
+            }
+        };
+        if !trim_crlf(&trailing).is_empty() {
+            return Err(HttpTransportError::Protocol {
+                message: "error: missing CRLF after HTTP chunk data".to_string(),
+            });
+        }
+    }
+}
+
+fn parse_http_status_line(line: &[u8]) -> Result<u16, HttpTransportError> {
+    let text = std::str::from_utf8(trim_crlf(line)).map_err(|_| HttpTransportError::Protocol {
+        message: "error: invalid UTF-8 in HTTP status line".to_string(),
+    })?;
+    let mut parts = text.split_ascii_whitespace();
+    let Some(version) = parts.next() else {
+        return Err(HttpTransportError::Protocol {
+            message: "error: empty HTTP status line".to_string(),
+        });
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(HttpTransportError::Protocol {
+            message: format!(
+                "error: invalid HTTP version in response status line: {}",
+                truncate_str_preview(text, MAX_ERROR_PREVIEW_CHARS)
+            ),
+        });
+    }
+    let Some(code_str) = parts.next() else {
+        return Err(HttpTransportError::Protocol {
+            message: "error: missing HTTP status code".to_string(),
+        });
+    };
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HttpTransportError::Protocol {
+            message: format!("error: invalid HTTP status code '{code_str}'"),
+        });
+    }
+    code_str
+        .parse::<u16>()
+        .map_err(|_| HttpTransportError::Protocol {
+            message: format!("error: invalid HTTP status code '{code_str}'"),
+        })
+}
+
+fn read_http_response<R: BufRead>(
+    reader: &mut R,
+    max_body_bytes: usize,
+) -> Result<HttpResponse, HttpTransportError> {
+    let mut informational_count = 0usize;
+    loop {
+        let status_line = match read_line_bounded(reader, MAX_HTTP_STATUS_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(LineReadError::UnexpectedEof) => {
+                return Err(HttpTransportError::PostSend {
+                    message: "server closed connection before sending HTTP response".to_string(),
+                });
+            }
+            Err(LineReadError::Io(err)) => {
+                return Err(HttpTransportError::PostSend {
+                    message: format!("I/O error while reading HTTP status line: {err}"),
+                });
+            }
+            Err(LineReadError::TooLong) => {
+                return Err(HttpTransportError::Protocol {
+                    message: "error: HTTP status line exceeded limit".to_string(),
+                });
+            }
+        };
+        let status_code = parse_http_status_line(&status_line)?;
+
+        let mut total_header_bytes = 0usize;
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut unsupported_te = false;
+
+        loop {
+            let line = match read_line_bounded(reader, MAX_HTTP_HEADER_BYTES) {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(LineReadError::UnexpectedEof) => {
+                    return Err(HttpTransportError::PostSend {
+                        message: "unexpected EOF while reading HTTP response headers".to_string(),
+                    });
+                }
+                Err(LineReadError::Io(err)) => {
+                    return Err(HttpTransportError::PostSend {
+                        message: format!("I/O error while reading HTTP response headers: {err}"),
+                    });
+                }
+                Err(LineReadError::TooLong) => {
+                    return Err(HttpTransportError::Protocol {
+                        message: "error: HTTP response headers exceeded size limit".to_string(),
+                    });
+                }
+            };
+            total_header_bytes = total_header_bytes.saturating_add(line.len());
+            if total_header_bytes > MAX_HTTP_HEADER_BYTES {
+                return Err(HttpTransportError::Protocol {
+                    message: "error: HTTP response headers exceeded size limit".to_string(),
+                });
+            }
+            let trimmed = trim_crlf(&line);
+            if trimmed.is_empty() {
+                break;
+            }
+            let header_str =
+                std::str::from_utf8(trimmed).map_err(|_| HttpTransportError::Protocol {
+                    message: "error: invalid UTF-8 in HTTP response header".to_string(),
+                })?;
+            let Some((name, value)) = header_str.split_once(':') else {
+                return Err(HttpTransportError::Protocol {
+                    message: "error: malformed HTTP response header".to_string(),
+                });
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HttpTransportError::Protocol {
+                        message: format!("error: invalid Content-Length header '{value}'"),
+                    });
+                }
+                let parsed_len =
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| HttpTransportError::Protocol {
+                            message: format!("error: invalid Content-Length header '{value}'"),
+                        })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed_len {
+                        return Err(HttpTransportError::Protocol {
+                            message: "error: conflicting Content-Length headers in HTTP response"
+                                .to_string(),
+                        });
+                    }
+                } else {
+                    content_length = Some(parsed_len);
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if token.eq_ignore_ascii_case("chunked") {
+                        is_chunked = true;
+                    } else if !token.eq_ignore_ascii_case("identity") {
+                        unsupported_te = true;
+                    }
+                }
+            }
+        }
+
+        if (100..=199).contains(&status_code) {
+            informational_count += 1;
+            if informational_count > 4 {
+                return Err(HttpTransportError::Protocol {
+                    message: "error: too many 1xx informational HTTP responses".to_string(),
+                });
+            }
+            continue;
+        }
+
+        // Never follow redirects and never waste time/memory buffering a redirect body.
+        if (300..=399).contains(&status_code) || status_code == 204 {
+            return Ok(HttpResponse {
+                status_code,
+                body: Vec::new(),
+            });
+        }
+
+        let body = if is_chunked {
+            read_chunked_body(reader, max_body_bytes)?
+        } else if unsupported_te {
+            return Err(HttpTransportError::Protocol {
+                message: "error: unsupported Transfer-Encoding in RPC HTTP response".to_string(),
+            });
+        } else if let Some(len) = content_length {
+            if len > max_body_bytes {
+                return Err(HttpTransportError::Protocol {
+                    message: format!(
+                        "error: RPC response exceeded {max_body_bytes}-byte size limit"
+                    ),
+                });
+            }
+            let mut body = Vec::new();
+            read_exact_bounded(reader, &mut body, len).map_err(|err| {
+                HttpTransportError::PostSend {
+                    message: format!("connection error while reading HTTP response body: {err}"),
+                }
+            })?;
+            body
+        } else {
+            read_to_end_capped(reader, max_body_bytes).map_err(|err| match err {
+                ReadCappedError::TooLarge => HttpTransportError::Protocol {
+                    message: format!(
+                        "error: RPC response exceeded {max_body_bytes}-byte size limit"
+                    ),
+                },
+                ReadCappedError::Io(io_err) => HttpTransportError::PostSend {
+                    message: format!("connection error while reading HTTP response body: {io_err}"),
+                },
+            })?
+        };
+
+        return Ok(HttpResponse { status_code, body });
+    }
+}
+
+fn is_retryable_connect_io_kind(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::TimedOut
+            | ErrorKind::AddrNotAvailable
+    )
+}
+
+fn send_http_post_tcp(
+    parsed: &ParsedHttpUrl,
+    url: &str,
+    body: &str,
+    auth: Option<&(String, String)>,
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<HttpResponse, HttpTransportError> {
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, parsed.port)]
+    } else {
+        (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|err| HttpTransportError::Connect {
+                message: format!("error: couldn't resolve server {url}: {err}"),
+                retryable: false,
+            })?
+            .collect()
+    };
+
+    if addrs.is_empty() {
+        return Err(HttpTransportError::Connect {
+            message: format!("error: couldn't resolve server {url}: no addresses returned"),
+            retryable: false,
+        });
+    }
+
+    let connect_timeout = timeout.min(Duration::from_secs(DEFAULT_RPC_CONNECT_TIMEOUT_SECS));
+    let mut connected: Option<TcpStream> = None;
+    let mut last_err: Option<io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, connect_timeout) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    let mut stream = match connected {
+        Some(s) => s,
+        None => {
+            let err = last_err.unwrap_or_else(|| {
+                io::Error::new(ErrorKind::NotConnected, "failed to connect to RPC server")
+            });
+            return Err(HttpTransportError::Connect {
+                message: format!("error: couldn't connect to server {url}: {err}"),
+                retryable: is_retryable_connect_io_kind(err.kind()),
+            });
+        }
+    };
+
+    let _ = stream.set_nodelay(true);
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|err| HttpTransportError::Connect {
+            message: format!("error: failed to configure socket read timeout: {err}"),
+            retryable: false,
+        })?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|err| HttpTransportError::Connect {
+            message: format!("error: failed to configure socket write timeout: {err}"),
+            retryable: false,
+        })?;
+
+    let mut raw_req = format!(
+        "POST {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n",
+        parsed.path,
+        parsed.host_header(),
+        body.len()
+    );
+    if let Some((user, pass)) = auth {
+        let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+        raw_req.push_str("Authorization: Basic ");
+        raw_req.push_str(&encoded);
+        raw_req.push_str("\r\n");
+    }
+    raw_req.push_str("\r\n");
+    raw_req.push_str(body);
+
+    stream
+        .write_all(raw_req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|err| HttpTransportError::PostSend {
+            message: format!("failed to write RPC request to {url}: {err}"),
+        })?;
+
+    let mut reader = BufReader::new(stream);
+    read_http_response(&mut reader, max_body_bytes)
+}
+
+fn send_https_post_minreq(
+    url: &str,
+    body: &str,
+    auth: Option<&(String, String)>,
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<HttpResponse, HttpTransportError> {
+    let mut req = minreq::post(url)
+        .with_timeout(timeout.as_secs().max(1))
+        .with_follow_redirects(false)
+        .with_max_redirects(0)
+        .with_max_headers_size(Some(MAX_HTTP_HEADER_BYTES))
+        .with_max_status_line_length(Some(MAX_HTTP_STATUS_LINE_BYTES))
+        .with_header("Content-Type", "application/json")
+        .with_body(body);
+
+    if let Some((user, pass)) = auth {
+        let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+        req = req.with_header("Authorization", format!("Basic {encoded}"));
+    }
+
+    let mut resp = req.send_lazy().map_err(|err| match err {
+        minreq::Error::TooManyRedirections | minreq::Error::RedirectLocationMissing => {
+            HttpTransportError::Protocol {
+                message:
+                    "error: server returned HTTP redirect (redirects are disabled for RPC requests)"
+                        .to_string(),
+            }
+        }
+        minreq::Error::IoError(io_err)
+            if matches!(
+                io_err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            HttpTransportError::Connect {
+                message: format!("error: couldn't connect to server {url}: {io_err}"),
+                retryable: true,
+            }
+        }
+        minreq::Error::IoError(io_err) => HttpTransportError::PostSend {
+            message: format!("connection error communicating with {url}: {io_err}"),
+        },
+        other => HttpTransportError::Connect {
+            message: format!("error: couldn't connect to server {url}: {other}"),
+            retryable: false,
+        },
+    })?;
+
+    let status_code = resp.status_code;
+    if (300..=399).contains(&status_code) || status_code == 204 {
+        return Ok(HttpResponse {
+            status_code,
+            body: Vec::new(),
+        });
+    }
+
+    let body = read_to_end_capped(&mut resp, max_body_bytes).map_err(|err| match err {
+        ReadCappedError::TooLarge => HttpTransportError::Protocol {
+            message: format!("error: RPC response exceeded {max_body_bytes}-byte size limit"),
+        },
+        ReadCappedError::Io(io_err) => HttpTransportError::PostSend {
+            message: format!("connection error while reading HTTP response body: {io_err}"),
+        },
+    })?;
+
+    Ok(HttpResponse { status_code, body })
+}
+
+fn send_http_post(
+    url: &str,
+    body: &str,
+    auth: Option<&(String, String)>,
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<HttpResponse, HttpTransportError> {
+    let parsed = parse_http_url(url).map_err(|message| HttpTransportError::Protocol { message })?;
+    match parsed.scheme {
+        HttpScheme::Http => send_http_post_tcp(&parsed, url, body, auth, timeout, max_body_bytes),
+        HttpScheme::Https => send_https_post_minreq(url, body, auth, timeout, max_body_bytes),
+    }
+}
+
+fn truncate_str_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    if max_chars >= 3 {
+        out.push_str("...");
+    }
+    out
+}
+
+fn truncate_bytes_preview(raw: &[u8], max_chars: usize) -> String {
+    let start = raw
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(raw.len());
+    let slice = &raw[start..];
+    let byte_cap = max_chars.saturating_mul(4).saturating_add(32);
+    let truncated_bytes = slice.len() > byte_cap;
+    let window = &slice[..slice.len().min(byte_cap)];
+    let lossy = String::from_utf8_lossy(window);
+    let trimmed = lossy.trim();
+    if !truncated_bytes && trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    if max_chars >= 3 {
+        out.push_str("...");
+    }
+    out
+}
+
+#[derive(Debug)]
+enum RpcFailure {
+    Connect { error: CliError, retryable: bool },
+    Indeterminate { error: CliError },
+    Unauthorized { error: CliError },
+    Warmup { error: CliError },
+    Fatal { error: CliError },
+}
+
+impl RpcFailure {
+    fn into_cli_error(self) -> CliError {
+        match self {
+            RpcFailure::Connect { error, .. }
+            | RpcFailure::Indeterminate { error }
+            | RpcFailure::Unauthorized { error }
+            | RpcFailure::Warmup { error }
+            | RpcFailure::Fatal { error } => error,
+        }
+    }
+}
+
+fn parse_rpc_response(status_code: u16, raw_bytes: &[u8]) -> Result<Value, RpcFailure> {
+    if (300..=399).contains(&status_code) {
+        return Err(RpcFailure::Fatal {
+            error: CliError::Other(format!(
+                "error: server returned HTTP redirect {status_code} (redirects are disabled for RPC requests)"
+            )),
+        });
+    }
+
+    if status_code == 401 {
+        return Err(RpcFailure::Unauthorized {
+            error: CliError::Other(
+                "error: Authorization failed: Incorrect rpcuser or rpcpassword".to_string(),
+            ),
+        });
+    }
+
+    let parsed: Value = match serde_json::from_slice(raw_bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            let preview = truncate_bytes_preview(raw_bytes, MAX_ERROR_PREVIEW_CHARS);
+            return Err(RpcFailure::Fatal {
+                error: CliError::Other(format!(
+                    "error: server returned HTTP {status_code} with non-JSON response ({err}): {preview}"
+                )),
+            });
+        }
+    };
+
+    let Some(obj) = parsed.as_object() else {
+        let preview = truncate_bytes_preview(raw_bytes, MAX_ERROR_PREVIEW_CHARS);
+        return Err(RpcFailure::Fatal {
+            error: CliError::Other(format!(
+                "error: malformed JSON-RPC response (expected JSON object): {preview}"
+            )),
+        });
+    };
+
+    let id_matches = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id == RPC_REQUEST_ID);
+    if !id_matches {
+        let preview = truncate_bytes_preview(raw_bytes, MAX_ERROR_PREVIEW_CHARS);
+        return Err(RpcFailure::Fatal {
+            error: CliError::Other(format!(
+                "error: malformed JSON-RPC response (missing or mismatched 'id'): {preview}"
+            )),
+        });
+    }
+
+    let has_result = obj.contains_key("result");
+    let has_error = obj.contains_key("error");
+    if !has_result && !has_error {
+        let preview = truncate_bytes_preview(raw_bytes, MAX_ERROR_PREVIEW_CHARS);
+        return Err(RpcFailure::Fatal {
+            error: CliError::Other(format!(
+                "error: malformed JSON-RPC response (missing 'result' and 'error'): {preview}"
+            )),
+        });
+    }
+
+    if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+        if let Some(err_obj) = err_val.as_object() {
+            let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            let message = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown RPC error")
+                .to_string();
+            let rpc_err = CliError::Rpc { code, message };
+            if status_code == 500 && code == RPC_IN_WARMUP_CODE {
+                return Err(RpcFailure::Warmup { error: rpc_err });
+            }
+            return Err(RpcFailure::Fatal { error: rpc_err });
+        }
+        let preview = truncate_str_preview(&err_val.to_string(), MAX_ERROR_PREVIEW_CHARS);
+        return Err(RpcFailure::Fatal {
+            error: CliError::Other(format!(
+                "error: malformed JSON-RPC error payload: {preview}"
+            )),
+        });
+    }
+
+    if !(200..300).contains(&status_code) {
+        let preview = truncate_bytes_preview(raw_bytes, MAX_ERROR_PREVIEW_CHARS);
+        let suffix = if preview.is_empty() {
+            String::new()
+        } else {
+            format!(": {preview}")
+        };
+        return Err(RpcFailure::Fatal {
+            error: CliError::Other(format!("error: server returned HTTP {status_code}{suffix}")),
+        });
+    }
+
+    let Some(result) = obj.get("result") else {
+        let preview = truncate_bytes_preview(raw_bytes, MAX_ERROR_PREVIEW_CHARS);
+        return Err(RpcFailure::Fatal {
+            error: CliError::Other(format!(
+                "error: malformed JSON-RPC response (missing 'result' key): {preview}"
+            )),
+        });
+    };
+
+    Ok(result.clone())
 }
 
 fn execute_rpc_once(
     target: &ResolvedTarget,
     method: &str,
     params: &[Value],
-) -> Result<Value, (CliError, bool)> {
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<Value, RpcFailure> {
     let body = serde_json::to_string(&json!({
         "jsonrpc": "1.0",
-        "id": "fluxd-cli",
+        "id": RPC_REQUEST_ID,
         "method": method,
         "params": params,
     }))
-    .map_err(|err| {
-        (
-            CliError::Other(format!("error: failed to serialize RPC request: {err}")),
-            false,
-        )
+    .map_err(|err| RpcFailure::Fatal {
+        error: CliError::Other(format!("error: failed to serialize RPC request: {err}")),
     })?;
 
-    let mut req = minreq::post(&target.url)
-        .with_timeout(DEFAULT_RPC_TIMEOUT_SECS)
-        .with_header("Content-Type", "application/json")
-        .with_body(body);
-
-    if let Some((user, pass)) = &target.auth {
-        let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
-        req = req.with_header("Authorization", format!("Basic {encoded}"));
-    }
-
-    let resp = req.send().map_err(|err| {
-        let retryable = is_retryable_connect_error(&err);
-        (
-            CliError::Other(format!(
-                "error: couldn't connect to server {}: {err}",
+    let resp = send_http_post(
+        &target.url,
+        &body,
+        target.auth.as_ref(),
+        timeout,
+        max_body_bytes,
+    )
+    .map_err(|err| match err {
+        HttpTransportError::Connect { message, retryable } => RpcFailure::Connect {
+            error: CliError::Other(message),
+            retryable,
+        },
+        HttpTransportError::PostSend { message } => RpcFailure::Indeterminate {
+            error: CliError::Other(format!(
+                "error: connection lost after sending '{method}' request to {} ({message}); outcome is indeterminate — check node state before retrying",
                 target.url
             )),
-            retryable,
-        )
+        },
+        HttpTransportError::Protocol { message } => RpcFailure::Fatal {
+            error: CliError::Other(message),
+        },
     })?;
 
-    if resp.status_code == 401 {
-        let retryable = !target.explicit_auth;
-        return Err((
-            CliError::Other(
-                "error: Authorization failed: Incorrect rpcuser or rpcpassword".to_string(),
-            ),
-            retryable,
-        ));
-    }
+    parse_rpc_response(resp.status_code, &resp.body)
+}
 
-    let raw_bytes = resp.as_bytes();
-    let parsed: Value = match serde_json::from_slice(raw_bytes) {
-        Ok(v) => v,
-        Err(err) => {
-            let body_preview = String::from_utf8_lossy(raw_bytes);
-            return Err((
-                CliError::Other(format!(
-                    "error: server returned HTTP {} with non-JSON response ({err}): {}",
-                    resp.status_code,
-                    body_preview.trim()
-                )),
-                false,
-            ));
+fn wait_for_rpc_ready(
+    opts: &CliOptions,
+    timeout: Duration,
+    poll_interval: Duration,
+    max_body_bytes: usize,
+) -> Result<(ResolvedTarget, Value), CliError> {
+    let mut consecutive_401 = 0usize;
+    let mut current_target: Option<ResolvedTarget> = None;
+
+    loop {
+        let target = match current_target.take() {
+            Some(t) => t,
+            None => resolve_target(opts).map_err(CliError::Other)?,
+        };
+
+        match execute_rpc_once(&target, "getblockcount", &[], timeout, max_body_bytes) {
+            Ok(val) => return Ok((target, val)),
+            Err(RpcFailure::Connect {
+                retryable: true, ..
+            })
+            | Err(RpcFailure::Warmup { .. }) => {
+                consecutive_401 = 0;
+                thread::sleep(poll_interval);
+            }
+            Err(RpcFailure::Unauthorized { error }) => {
+                let AuthSource::Cookie {
+                    raw_bytes: prev_bytes,
+                } = &target.auth_source
+                else {
+                    return Err(error);
+                };
+                if consecutive_401 >= MAX_RPCWAIT_401_RETRIES {
+                    return Err(error);
+                }
+                thread::sleep(poll_interval);
+                let next_target = resolve_target(opts).map_err(CliError::Other)?;
+                let next_bytes = match &next_target.auth_source {
+                    AuthSource::Cookie { raw_bytes } => raw_bytes,
+                    AuthSource::ExplicitUserPass => return Err(error),
+                };
+                if next_bytes == prev_bytes {
+                    return Err(error);
+                }
+                consecutive_401 += 1;
+                current_target = Some(next_target);
+            }
+            Err(other) => return Err(other.into_cli_error()),
         }
+    }
+}
+
+fn execute_rpc_with_config(
+    opts: &CliOptions,
+    method: &str,
+    raw_params: &[String],
+    timeout: Duration,
+    poll_interval: Duration,
+    max_body_bytes: usize,
+) -> Result<Value, CliError> {
+    let params: Vec<Value> = raw_params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| parse_rpc_param_for_method(method, idx, p))
+        .collect();
+
+    let target = if opts.rpc_wait {
+        let (ready_target, block_count_result) =
+            wait_for_rpc_ready(opts, timeout, poll_interval, max_body_bytes)?;
+        if method == "getblockcount" && params.is_empty() {
+            return Ok(block_count_result);
+        }
+        ready_target
+    } else {
+        resolve_target(opts).map_err(CliError::Other)?
     };
 
-    if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
-        let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        let message = err_obj
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown RPC error")
-            .to_string();
-        let retryable = code == RPC_IN_WARMUP_CODE;
-        return Err((CliError::Rpc { code, message }, retryable));
-    }
-
-    if resp.status_code < 200 || resp.status_code >= 300 {
-        return Err((
-            CliError::Other(format!("error: server returned HTTP {}", resp.status_code)),
-            false,
-        ));
-    }
-
-    Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+    // Execute the user's actual RPC command EXACTLY ONCE with no automatic retry after send.
+    execute_rpc_once(&target, method, &params, timeout, max_body_bytes)
+        .map_err(RpcFailure::into_cli_error)
 }
 
 fn execute_rpc(opts: &CliOptions, method: &str, raw_params: &[String]) -> Result<Value, CliError> {
-    let params: Vec<Value> = raw_params.iter().map(|p| parse_rpc_param(p)).collect();
-    loop {
-        let target = resolve_target(opts).map_err(CliError::Other)?;
-        match execute_rpc_once(&target, method, &params) {
-            Ok(val) => return Ok(val),
-            Err((_err, true)) if opts.rpc_wait => {
-                thread::sleep(RPC_WAIT_POLL_INTERVAL);
-                continue;
-            }
-            Err((err, _)) => return Err(err),
-        }
-    }
+    execute_rpc_with_config(
+        opts,
+        method,
+        raw_params,
+        Duration::from_secs(DEFAULT_RPC_TIMEOUT_SECS),
+        RPC_WAIT_POLL_INTERVAL,
+        MAX_RPC_RESPONSE_BYTES,
+    )
 }
 
 fn format_rpc_result(value: &Value) -> Option<String> {
@@ -826,9 +1801,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Cursor;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDirGuard {
@@ -1223,5 +2199,915 @@ mod tests {
             Some("100".to_string())
         );
         handle.join().expect("server thread");
+    }
+
+    fn read_http_request_text(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
+
+        loop {
+            let n = stream.read(&mut tmp).expect("read mock http request");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn parse_rpc_body_from_http(raw_req: &str) -> Value {
+        let (_, body) = raw_req
+            .split_once("\r\n\r\n")
+            .expect("http request has body delimiter");
+        serde_json::from_str(body).expect("valid json-rpc request body")
+    }
+
+    #[test]
+    fn rejects_http_redirects_without_following_or_leaking_auth() {
+        let sink_listener = TcpListener::bind("127.0.0.1:0").expect("bind sink");
+        let sink_port = sink_listener.local_addr().expect("sink addr").port();
+        sink_listener
+            .set_nonblocking(true)
+            .expect("set sink nonblocking");
+
+        let sink_hit = Arc::new(AtomicBool::new(false));
+        let sink_hit_clone = Arc::clone(&sink_hit);
+        let sink_done = Arc::new(AtomicBool::new(false));
+        let sink_done_clone = Arc::clone(&sink_done);
+
+        let sink_handle = thread::spawn(move || {
+            while !sink_done_clone.load(Ordering::Relaxed) {
+                match sink_listener.accept() {
+                    Ok(_) => {
+                        sink_hit_clone.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect");
+        let redirect_port = redirect_listener
+            .local_addr()
+            .expect("redirect addr")
+            .port();
+
+        let redirect_handle = thread::spawn(move || {
+            for status in ["307 Temporary Redirect", "301 Moved Permanently"] {
+                let (mut stream, _) = redirect_listener.accept().expect("accept redirect");
+                let _ = read_http_request_text(&mut stream);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nLocation: http://127.0.0.1:{sink_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(resp.as_bytes()).expect("write redirect");
+            }
+        });
+
+        for expected_code in ["307", "301"] {
+            let err = run(&[
+                format!("-rpcport={redirect_port}"),
+                "-rpcuser=secretuser".to_string(),
+                "-rpcpassword=secretpass".to_string(),
+                "getinfo".to_string(),
+            ])
+            .expect_err("redirect must fail");
+            let msg = err.format_stderr();
+            assert!(
+                msg.contains("redirect") && msg.contains(expected_code),
+                "unexpected redirect error message: {msg}"
+            );
+        }
+
+        redirect_handle.join().expect("redirect server thread");
+        sink_done.store(true, Ordering::SeqCst);
+        sink_handle.join().expect("sink thread");
+
+        assert!(
+            !sink_hit.load(Ordering::SeqCst),
+            "redirect destination must NEVER be contacted"
+        );
+    }
+
+    #[test]
+    fn rpcwait_polls_getblockcount_then_sends_mutating_rpc_exactly_once_on_midflight_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+        let port = listener.local_addr().expect("local addr").port();
+        let send_count = Arc::new(AtomicUsize::new(0));
+        let send_count_clone = Arc::clone(&send_count);
+
+        let handle = thread::spawn(move || {
+            // 1. Readiness poll: warmup -28.
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            let req1 = parse_rpc_body_from_http(&read_http_request_text(&mut s1));
+            assert_eq!(req1["method"], "getblockcount");
+            let b1 = r#"{"result":null,"error":{"code":-28,"message":"Loading block index..."},"id":"fluxd-cli"}"#;
+            let r1 = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b1}",
+                b1.len()
+            );
+            s1.write_all(r1.as_bytes()).expect("write r1");
+            drop(s1);
+
+            // 2. Readiness poll: succeeds.
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            let req2 = parse_rpc_body_from_http(&read_http_request_text(&mut s2));
+            assert_eq!(req2["method"], "getblockcount");
+            let b2 = r#"{"result":500,"error":null,"id":"fluxd-cli"}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b2}",
+                b2.len()
+            );
+            s2.write_all(r2.as_bytes()).expect("write r2");
+            drop(s2);
+
+            // 3. Actual mutating RPC arrives, server drops connection mid-flight (EOF).
+            let (mut s3, _) = listener.accept().expect("accept 3");
+            let req3 = parse_rpc_body_from_http(&read_http_request_text(&mut s3));
+            assert_eq!(req3["method"], "sendtoaddress");
+            assert_eq!(req3["params"], json!(["t1dest", 1.5, "12345"]));
+            send_count_clone.fetch_add(1, Ordering::SeqCst);
+            drop(s3);
+        });
+
+        let opts = CliOptions {
+            rpc_port: Some(port),
+            rpc_user: Some("u".to_string()),
+            rpc_password: Some("p".to_string()),
+            rpc_wait: true,
+            ..CliOptions::default()
+        };
+        let err = execute_rpc_with_config(
+            &opts,
+            "sendtoaddress",
+            &s(&["t1dest", "1.5", "12345"]),
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            MAX_RPC_RESPONSE_BYTES,
+        )
+        .expect_err("mid-flight EOF must error without retrying");
+
+        handle.join().expect("server thread");
+        assert_eq!(
+            send_count.load(Ordering::SeqCst),
+            1,
+            "mutating RPC must be sent exactly once"
+        );
+        let msg = err.format_stderr().to_ascii_lowercase();
+        assert!(
+            msg.contains("indeterminate") && msg.contains("sendtoaddress"),
+            "expected indeterminate outcome message, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn rpcwait_does_not_retry_mutating_rpc_on_midflight_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind timeout mock");
+        let port = listener.local_addr().expect("local addr").port();
+        let send_count = Arc::new(AtomicUsize::new(0));
+        let send_count_clone = Arc::clone(&send_count);
+
+        let handle = thread::spawn(move || {
+            // 1. Readiness probe succeeds immediately.
+            let (mut s1, _) = listener.accept().expect("accept probe");
+            let req1 = parse_rpc_body_from_http(&read_http_request_text(&mut s1));
+            assert_eq!(req1["method"], "getblockcount");
+            let b1 = r#"{"result":1,"error":null,"id":"fluxd-cli"}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b1}",
+                b1.len()
+            );
+            s1.write_all(r1.as_bytes()).expect("write probe ok");
+            drop(s1);
+
+            // 2. Actual mutating RPC arrives; server hangs past client's read timeout.
+            let (mut s2, _) = listener.accept().expect("accept sendtoaddress");
+            let req2 = parse_rpc_body_from_http(&read_http_request_text(&mut s2));
+            assert_eq!(req2["method"], "sendtoaddress");
+            send_count_clone.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(350));
+            drop(s2);
+        });
+
+        let opts = CliOptions {
+            rpc_port: Some(port),
+            rpc_user: Some("u".to_string()),
+            rpc_password: Some("p".to_string()),
+            rpc_wait: true,
+            ..CliOptions::default()
+        };
+        let err = execute_rpc_with_config(
+            &opts,
+            "sendtoaddress",
+            &s(&["t1dest", "2.0"]),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            MAX_RPC_RESPONSE_BYTES,
+        )
+        .expect_err("mid-flight timeout must error without retrying");
+
+        handle.join().expect("server thread");
+        assert_eq!(send_count.load(Ordering::SeqCst), 1);
+        let msg = err.format_stderr().to_ascii_lowercase();
+        assert!(
+            msg.contains("indeterminate") && msg.contains("sendtoaddress"),
+            "expected indeterminate outcome message, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn rpcwait_401_retries_only_on_cookie_change_and_caps_at_five() {
+        let write_401 = |stream: &mut TcpStream| {
+            let resp =
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).expect("write 401");
+        };
+
+        // A. Unchanged cookie (e.g. wrong datadir) stops after 1 attempt.
+        {
+            let dir = TempDirGuard::new("401-static");
+            fs::write(dir.path.join(".cookie"), "__cookie__:stale\n").expect("write stale cookie");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind static 401");
+            let port = listener.local_addr().expect("addr").port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+            let h = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = read_http_request_text(&mut stream);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                write_401(&mut stream);
+            });
+            let opts = CliOptions {
+                datadir: Some(dir.path.clone()),
+                rpc_port: Some(port),
+                rpc_wait: true,
+                ..CliOptions::default()
+            };
+            let err = execute_rpc_with_config(
+                &opts,
+                "getblockcount",
+                &[],
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                MAX_RPC_RESPONSE_BYTES,
+            )
+            .expect_err("static cookie 401 must stop");
+            h.join().expect("server");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(err.format_stderr().contains("Authorization failed"));
+        }
+
+        // B. Missing cookie (empty datadir) stops after 1 attempt.
+        {
+            let dir = TempDirGuard::new("401-missing");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind missing 401");
+            let port = listener.local_addr().expect("addr").port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+            let h = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = read_http_request_text(&mut stream);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                write_401(&mut stream);
+            });
+            let opts = CliOptions {
+                datadir: Some(dir.path.clone()),
+                rpc_port: Some(port),
+                rpc_wait: true,
+                ..CliOptions::default()
+            };
+            let err = execute_rpc_with_config(
+                &opts,
+                "getblockcount",
+                &[],
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                MAX_RPC_RESPONSE_BYTES,
+            )
+            .expect_err("missing cookie 401 must stop");
+            h.join().expect("server");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(err.format_stderr().contains("Authorization failed"));
+        }
+
+        // C. Cookie rotates once during daemon startup -> retries once and succeeds.
+        {
+            let dir = TempDirGuard::new("401-rotate-ok");
+            let cookie_path = dir.path.join(".cookie");
+            fs::write(&cookie_path, "__cookie__:old_token\n").expect("write old cookie");
+            let cookie_for_srv = cookie_path.clone();
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind rotate ok");
+            let port = listener.local_addr().expect("addr").port();
+            let expected_new_auth = format!(
+                "authorization: basic {}",
+                BASE64_STANDARD
+                    .encode("__cookie__:new_token")
+                    .to_ascii_lowercase()
+            );
+            let h = thread::spawn(move || {
+                let (mut s1, _) = listener.accept().expect("accept 1");
+                let _ = read_http_request_text(&mut s1);
+                fs::write(&cookie_for_srv, "__cookie__:new_token\n").expect("rotate cookie");
+                write_401(&mut s1);
+                drop(s1);
+
+                let (mut s2, _) = listener.accept().expect("accept 2");
+                let req2 = read_http_request_text(&mut s2);
+                assert!(req2.to_ascii_lowercase().contains(&expected_new_auth));
+                let body = r#"{"result":77,"error":null,"id":"fluxd-cli"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s2.write_all(resp.as_bytes()).expect("write ok");
+            });
+
+            let opts = CliOptions {
+                datadir: Some(dir.path.clone()),
+                rpc_port: Some(port),
+                rpc_wait: true,
+                ..CliOptions::default()
+            };
+            let val = execute_rpc_with_config(
+                &opts,
+                "getblockcount",
+                &[],
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                MAX_RPC_RESPONSE_BYTES,
+            )
+            .expect("rotated cookie must succeed");
+            h.join().expect("server");
+            assert_eq!(val, json!(77));
+        }
+
+        // D. Continuously rotating cookie is capped at MAX_RPCWAIT_401_RETRIES (5 retries = 6 total tries).
+        {
+            let dir = TempDirGuard::new("401-rotate-cap");
+            let cookie_path = dir.path.join(".cookie");
+            fs::write(&cookie_path, "__cookie__:tok0\n").expect("write tok0");
+            let cookie_for_srv = cookie_path.clone();
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind cap");
+            let port = listener.local_addr().expect("addr").port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+
+            let h = thread::spawn(move || {
+                for i in 1..=(MAX_RPCWAIT_401_RETRIES + 1) {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    let _ = read_http_request_text(&mut stream);
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    fs::write(&cookie_for_srv, format!("__cookie__:tok{i}\n"))
+                        .expect("rotate cookie");
+                    write_401(&mut stream);
+                }
+            });
+
+            let opts = CliOptions {
+                datadir: Some(dir.path.clone()),
+                rpc_port: Some(port),
+                rpc_wait: true,
+                ..CliOptions::default()
+            };
+            let err = execute_rpc_with_config(
+                &opts,
+                "getblockcount",
+                &[],
+                Duration::from_secs(2),
+                Duration::from_millis(15),
+                MAX_RPC_RESPONSE_BYTES,
+            )
+            .expect_err("must stop after 5 consecutive 401 retries");
+            h.join().expect("server");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                MAX_RPCWAIT_401_RETRIES + 1,
+                "expected 1 initial attempt + 5 retries"
+            );
+            assert!(err.format_stderr().contains("Authorization failed"));
+        }
+
+        // E. Explicit -rpcuser/-rpcpassword 401 never retries.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind explicit 401");
+            let port = listener.local_addr().expect("addr").port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+            let h = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = read_http_request_text(&mut stream);
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                write_401(&mut stream);
+            });
+            let opts = CliOptions {
+                rpc_port: Some(port),
+                rpc_user: Some("baduser".to_string()),
+                rpc_password: Some("badpass".to_string()),
+                rpc_wait: true,
+                ..CliOptions::default()
+            };
+            let err = execute_rpc_with_config(
+                &opts,
+                "getblockcount",
+                &[],
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                MAX_RPC_RESPONSE_BYTES,
+            )
+            .expect_err("explicit auth 401 must fail immediately");
+            h.join().expect("server");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(err.format_stderr().contains("Authorization failed"));
+        }
+    }
+
+    #[test]
+    fn explicit_conf_resolves_relative_to_datadir_and_errors_when_missing() {
+        let dir = TempDirGuard::new("explicit-conf");
+        fs::write(
+            dir.path.join("custom.conf"),
+            "rpcport=29111\nrpcuser=cu\nrpcpassword=cp\n",
+        )
+        .expect("write custom.conf");
+
+        // Relative -conf resolves inside selected data_dir.
+        let target = resolve_target(&CliOptions {
+            datadir: Some(dir.path.clone()),
+            conf: Some(PathBuf::from("custom.conf")),
+            ..CliOptions::default()
+        })
+        .expect("resolve relative -conf in datadir");
+        assert_eq!(target.url, "http://127.0.0.1:29111/");
+        assert_eq!(target.auth, Some(("cu".to_string(), "cp".to_string())));
+
+        // Missing explicit -conf must return an explicit error instead of falling back to defaults.
+        let missing_err = resolve_target(&CliOptions {
+            datadir: Some(dir.path.clone()),
+            conf: Some(PathBuf::from("does-not-exist.conf")),
+            ..CliOptions::default()
+        })
+        .expect_err("missing explicit -conf must fail");
+        assert!(
+            missing_err.contains("does not exist"),
+            "unexpected missing conf error: {missing_err}"
+        );
+
+        // Relative -conf MUST NOT fall back to CWD even if a file with that name exists in CWD.
+        assert!(
+            Path::new("Cargo.toml").exists(),
+            "test expects Cargo.toml to exist in cargo test CWD"
+        );
+        let cwd_err = load_conf_for_options(&dir.path, Some(Path::new("Cargo.toml")))
+            .expect_err("relative -conf must not read from CWD");
+        assert!(
+            cwd_err.contains("does not exist"),
+            "unexpected cwd conf error: {cwd_err}"
+        );
+
+        // Default datadir resolution ignores CWD pointer files and resolves to $HOME/.fluxd-rust.
+        let default_dir = resolve_default_data_dir();
+        if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+            if !home.is_empty() {
+                assert_eq!(default_dir, PathBuf::from(home).join(".fluxd-rust"));
+            }
+        }
+    }
+
+    #[test]
+    fn strict_json_rpc_envelope_and_truncated_error_previews() {
+        // Legitimate null result is preserved.
+        assert_eq!(
+            parse_rpc_response(200, br#"{"result":null,"error":null,"id":"fluxd-cli"}"#)
+                .expect("valid null result"),
+            Value::Null
+        );
+
+        // Legitimate JSON-RPC 2.0 response without error key is preserved.
+        assert_eq!(
+            parse_rpc_response(200, br#"{"result":42,"id":"fluxd-cli"}"#)
+                .expect("valid 2.0 result"),
+            json!(42)
+        );
+
+        // Empty object `{}` MUST be rejected as malformed (never silent null success).
+        let err_empty = parse_rpc_response(200, b"{}").expect_err("empty object must fail");
+        assert!(err_empty
+            .into_cli_error()
+            .format_stderr()
+            .contains("malformed JSON-RPC response"));
+
+        // Missing id MUST be rejected.
+        let err_no_id = parse_rpc_response(200, br#"{"result":1,"error":null}"#)
+            .expect_err("missing id must fail");
+        assert!(err_no_id
+            .into_cli_error()
+            .format_stderr()
+            .contains("missing or mismatched 'id'"));
+
+        // Mismatched id MUST be rejected.
+        let err_bad_id = parse_rpc_response(200, br#"{"result":1,"error":null,"id":"other"}"#)
+            .expect_err("mismatched id must fail");
+        assert!(err_bad_id
+            .into_cli_error()
+            .format_stderr()
+            .contains("missing or mismatched 'id'"));
+
+        // Object with matching id but neither result nor error MUST be rejected.
+        let err_no_keys =
+            parse_rpc_response(200, br#"{"id":"fluxd-cli"}"#).expect_err("missing keys must fail");
+        assert!(err_no_keys
+            .into_cli_error()
+            .format_stderr()
+            .contains("missing 'result' and 'error'"));
+
+        // Object with matching id and `"error": null` but missing `"result"` MUST be rejected.
+        let err_no_result = parse_rpc_response(200, br#"{"error":null,"id":"fluxd-cli"}"#)
+            .expect_err("missing result key must fail");
+        assert!(err_no_result
+            .into_cli_error()
+            .format_stderr()
+            .contains("missing 'result' key"));
+
+        // Non-JSON diagnostic preview is truncated to <= 256 chars.
+        let huge_non_json = "X".repeat(2000);
+        let preview = truncate_bytes_preview(huge_non_json.as_bytes(), MAX_ERROR_PREVIEW_CHARS);
+        assert_eq!(preview.chars().count(), MAX_ERROR_PREVIEW_CHARS);
+        assert!(preview.ends_with("..."));
+
+        let err_non_json = parse_rpc_response(502, huge_non_json.as_bytes())
+            .expect_err("non-json must fail")
+            .into_cli_error()
+            .format_stderr();
+        assert!(err_non_json.contains("non-JSON response"));
+        assert!(
+            err_non_json.len() < 400,
+            "expected truncated error diagnostic, got len={}",
+            err_non_json.len()
+        );
+    }
+
+    #[test]
+    fn http_transport_chunked_encoding_and_response_size_cap() {
+        // 1. Chunked Transfer-Encoding across multiple chunks + chunk extension over real TCP.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked server");
+        let port = listener.local_addr().expect("addr").port();
+        let h = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept chunked");
+            let _ = read_http_request_text(&mut stream);
+            let c1 = r#"{"result":"chunked""#;
+            let c2 = r#","error":null,"id":"fluxd-cli"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/json\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n\
+                 {:x};ext=1\r\n{c1}\r\n\
+                 {:x}\r\n{c2}\r\n\
+                 0\r\n\r\n",
+                c1.len(),
+                c2.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write chunked");
+        });
+
+        let out = run(&[
+            format!("-rpcport={port}"),
+            "-rpcuser=u".to_string(),
+            "-rpcpassword=p".to_string(),
+            "getbestblockhash".to_string(),
+        ])
+        .expect("chunked rpc succeeds");
+        h.join().expect("chunked server");
+        assert_eq!(out, Some("chunked".to_string()));
+
+        // 2. Content-Length exceeding 64 MiB cap is rejected immediately without buffering.
+        let oversized_len = MAX_RPC_RESPONSE_BYTES + 1;
+        let raw_oversized = format!("HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\n\r\n");
+        let mut cursor = Cursor::new(raw_oversized.as_bytes());
+        match read_http_response(&mut cursor, MAX_RPC_RESPONSE_BYTES) {
+            Err(HttpTransportError::Protocol { message }) => {
+                assert!(message.contains("size limit"), "got: {message}");
+            }
+            other => panic!("expected Protocol size-limit error, got: {other:?}"),
+        }
+
+        // 3. Chunked body exceeding cap is rejected cleanly.
+        let raw_chunked_overflow =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n";
+        let mut cursor2 = Cursor::new(&raw_chunked_overflow[..]);
+        match read_http_response(&mut cursor2, 16) {
+            Err(HttpTransportError::Protocol { message }) => {
+                assert!(message.contains("size limit"), "got: {message}");
+            }
+            other => panic!("expected Protocol size-limit error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ipv6_loopback_http_rpc_roundtrip() {
+        let listener = TcpListener::bind("[::1]:0").expect("bind IPv6 loopback [::1]:0");
+        let port = listener.local_addr().expect("ipv6 local addr").port();
+
+        let expected_host = format!("host: [::1]:{port}");
+        let expected_auth = format!(
+            "authorization: basic {}",
+            BASE64_STANDARD.encode("v6user:v6pass").to_ascii_lowercase()
+        );
+
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept ipv6");
+                let req = read_http_request_text(&mut stream);
+                let lower = req.to_ascii_lowercase();
+                assert!(
+                    lower.contains(&expected_host),
+                    "expected Host header '{expected_host}' in:\n{req}"
+                );
+                assert!(
+                    lower.contains(&expected_auth),
+                    "expected Basic Auth header in:\n{req}"
+                );
+                let rpc = parse_rpc_body_from_http(&req);
+                assert_eq!(rpc["method"], "getblockcount");
+                let body = r#"{"result":123456,"error":null,"id":"fluxd-cli"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).expect("write ipv6 resp");
+            }
+        });
+
+        // Bracketed IPv6 with port in -rpcconnect=[::1]:PORT.
+        let out1 = run(&[
+            format!("-rpcconnect=[::1]:{port}"),
+            "-rpcuser=v6user".to_string(),
+            "-rpcpassword=v6pass".to_string(),
+            "getblockcount".to_string(),
+        ])
+        .expect("bracketed ipv6 rpc");
+        assert_eq!(out1, Some("123456".to_string()));
+
+        // Bare IPv6 in -rpcconnect=::1 with separate -rpcport=PORT.
+        let out2 = run(&[
+            "-rpcconnect=::1".to_string(),
+            format!("-rpcport={port}"),
+            "-rpcuser=v6user".to_string(),
+            "-rpcpassword=v6pass".to_string(),
+            "getblockcount".to_string(),
+        ])
+        .expect("bare ipv6 rpc");
+        assert_eq!(out2, Some("123456".to_string()));
+
+        handle.join().expect("ipv6 server thread");
+    }
+
+    #[test]
+    fn method_aware_param_conversion_preserves_string_positions() {
+        // Passphrases, keys, scripts, raw hex, addresses, messages, comments, paths stay JSON strings.
+        assert_eq!(
+            parse_rpc_param_for_method("walletpassphrase", 0, "123456"),
+            Value::String("123456".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("walletpassphrase", 0, "true"),
+            Value::String("true".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("walletpassphrase", 1, "60"),
+            json!(60)
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("walletpassphrasechange", 0, "111111"),
+            Value::String("111111".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("walletpassphrasechange", 1, "222222"),
+            Value::String("222222".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("encryptwallet", 0, "999999"),
+            Value::String("999999".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("importprivkey", 0, "12345"),
+            Value::String("12345".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("importprivkey", 1, "42"),
+            Value::String("42".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("importprivkey", 2, "false"),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("dumpprivkey", 0, "12345"),
+            Value::String("12345".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("getblock", 0, "100"),
+            Value::String("100".to_string())
+        );
+        assert_eq!(parse_rpc_param_for_method("getblock", 1, "2"), json!(2));
+        assert_eq!(
+            parse_rpc_param_for_method("decodescript", 0, "51"),
+            Value::String("51".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("decoderawtransaction", 0, "123456"),
+            Value::String("123456".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("sendrawtransaction", 0, "123456"),
+            Value::String("123456".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("sendrawtransaction", 1, "true"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("validateaddress", 0, "12345"),
+            Value::String("12345".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("signmessage", 0, "123"),
+            Value::String("123".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("signmessage", 1, "456"),
+            Value::String("456".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("verifymessage", 0, "1"),
+            Value::String("1".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("verifymessage", 1, "2"),
+            Value::String("2".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("verifymessage", 2, "3"),
+            Value::String("3".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("sendtoaddress", 0, "123"),
+            Value::String("123".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("sendtoaddress", 1, "1.5"),
+            json!(1.5)
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("sendtoaddress", 2, "456"),
+            Value::String("456".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("sendtoaddress", 3, "789"),
+            Value::String("789".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("sendtoaddress", 4, "true"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("getreceivedbyaddress", 0, "123"),
+            Value::String("123".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("getreceivedbyaddress", 1, "6"),
+            json!(6)
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("setlabel", 0, "123"),
+            Value::String("123".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("setlabel", 1, "456"),
+            Value::String("456".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("importaddress", 0, "123"),
+            Value::String("123".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("importaddress", 1, "456"),
+            Value::String("456".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("importaddress", 2, "false"),
+            Value::Bool(false)
+        );
+        for method in [
+            "backupwallet",
+            "dumpwallet",
+            "importwallet",
+            "z_importkey",
+            "z_exportkey",
+            "recoverpqvaults",
+        ] {
+            assert_eq!(
+                parse_rpc_param_for_method(method, 0, "123456"),
+                Value::String("123456".to_string()),
+                "method {method} arg 0 must remain a string"
+            );
+        }
+
+        // Heuristic coercion remains active for other methods/positions.
+        assert_eq!(
+            parse_rpc_param_for_method("getblockhash", 0, "100"),
+            json!(100)
+        );
+    }
+
+    #[test]
+    fn testnet_cookie_prefers_testnet_over_testnet3_and_blocks_mainnet_fallthrough() {
+        // 1. Both testnet/.cookie and testnet3/.cookie exist -> testnet/.cookie wins.
+        let dir1 = TempDirGuard::new("testnet-order");
+        fs::create_dir_all(dir1.path.join("testnet")).expect("mkdir testnet");
+        fs::create_dir_all(dir1.path.join("testnet3")).expect("mkdir testnet3");
+        fs::write(
+            dir1.path.join("testnet").join(".cookie"),
+            "__cookie__:flux_testnet_cookie\n",
+        )
+        .expect("write testnet cookie");
+        fs::write(
+            dir1.path.join("testnet3").join(".cookie"),
+            "__cookie__:btc_testnet3_cookie\n",
+        )
+        .expect("write testnet3 cookie");
+        fs::write(dir1.path.join(".cookie"), "__cookie__:mainnet_cookie\n")
+            .expect("write mainnet cookie");
+
+        let t1 = resolve_target(&CliOptions {
+            datadir: Some(dir1.path.clone()),
+            testnet: true,
+            ..CliOptions::default()
+        })
+        .expect("resolve testnet");
+        assert_eq!(
+            t1.auth,
+            Some(("__cookie__".to_string(), "flux_testnet_cookie".to_string()))
+        );
+
+        // 2. Explicit -testnet or -regtest MUST NOT fall through to base mainnet .cookie / rpc.cookie.
+        let dir2 = TempDirGuard::new("no-mainnet-fallthrough");
+        fs::write(dir2.path.join(".cookie"), "__cookie__:mainnet_secret\n")
+            .expect("write mainnet .cookie");
+        fs::write(dir2.path.join("rpc.cookie"), "__cookie__:mainnet_rpc\n")
+            .expect("write mainnet rpc.cookie");
+
+        let t_testnet = resolve_target(&CliOptions {
+            datadir: Some(dir2.path.clone()),
+            testnet: true,
+            ..CliOptions::default()
+        })
+        .expect("resolve explicit testnet without subdir cookie");
+        assert_eq!(t_testnet.auth, None);
+
+        let t_regtest = resolve_target(&CliOptions {
+            datadir: Some(dir2.path.clone()),
+            regtest: true,
+            ..CliOptions::default()
+        })
+        .expect("resolve explicit regtest without subdir cookie");
+        assert_eq!(t_regtest.auth, None);
+
+        // Mainnet still discovers the base .cookie.
+        let t_mainnet = resolve_target(&CliOptions {
+            datadir: Some(dir2.path.clone()),
+            ..CliOptions::default()
+        })
+        .expect("resolve mainnet");
+        assert_eq!(
+            t_mainnet.auth,
+            Some(("__cookie__".to_string(), "mainnet_secret".to_string()))
+        );
     }
 }
