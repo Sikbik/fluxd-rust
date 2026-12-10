@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fluxd_chainstate::assumeutxo::{
     format_block_hash_hex, AssumeUtxoError, AssumeUtxoState, BackgroundChainValidator,
@@ -40,6 +40,10 @@ const BG_PROGRESS_LOG_INTERVAL: i32 = 5_000;
 const BG_YIELD_DELAY: Duration = Duration::from_millis(20);
 const BG_RETRY_MIN: Duration = Duration::from_secs(2);
 const BG_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Fail-closed deadline when AssumeUTXO background validation makes zero block progress
+/// (e.g. a malicious snapshot pointing to unfetchable or missing historical blocks).
+const BG_MAX_STALL_DURATION: Duration = Duration::from_secs(30 * 60);
+const SHADOW_SNAPSHOT_MARKER: &str = "snapshot.meta";
 
 pub(crate) struct BackgroundVerifyConfig {
     pub primary_chainstate: Arc<ChainState<Store>>,
@@ -56,6 +60,8 @@ pub(crate) struct BackgroundVerifyConfig {
     pub shutdown_rx: watch::Receiver<bool>,
     pub activate_notify: Arc<Notify>,
     pub mismatch_detected: Arc<AtomicBool>,
+    /// Optional override for the no-progress stall deadline (defaults to 30 minutes).
+    pub max_stall_duration: Option<Duration>,
 }
 
 fn trigger_mismatch_fail_closed(cfg: &BackgroundVerifyConfig, snapshot_height: i32, reason: &str) {
@@ -85,10 +91,40 @@ fn shadow_fjall_options() -> FjallOptions {
     }
 }
 
+fn expected_shadow_marker(state: &AssumeUtxoState) -> String {
+    format!(
+        "{}:{}:{}",
+        state.snapshot_height,
+        format_block_hash_hex(&state.snapshot_block_hash),
+        fluxd_chainstate::snapshot::format_sha256_hex(&state.snapshot_file_sha256),
+    )
+}
+
 fn open_shadow_chainstate(
     backend: Backend,
     verify_root: &std::path::Path,
+    state: &AssumeUtxoState,
 ) -> Result<ChainState<Store>, String> {
+    let expected_marker = expected_shadow_marker(state);
+    let marker_path = verify_root.join(SHADOW_SNAPSHOT_MARKER);
+    if verify_root.exists() {
+        let matches = fs::read_to_string(&marker_path)
+            .map(|raw| raw.trim() == expected_marker)
+            .unwrap_or(false);
+        if !matches {
+            log_warn!(
+                "Resetting stale AssumeUTXO verification directory {} before validating snapshot at height {}",
+                verify_root.display(),
+                state.snapshot_height
+            );
+            fs::remove_dir_all(verify_root).map_err(|err| {
+                format!(
+                    "failed to reset stale AssumeUTXO verification dir {}: {err}",
+                    verify_root.display()
+                )
+            })?;
+        }
+    }
     let db_dir = verify_root.join("db");
     let blocks_dir = verify_root.join("blocks");
     fs::create_dir_all(&db_dir).map_err(|err| {
@@ -101,6 +137,12 @@ fn open_shadow_chainstate(
         format!(
             "failed to create AssumeUTXO verification blocks dir {}: {err}",
             blocks_dir.display()
+        )
+    })?;
+    fs::write(&marker_path, format!("{expected_marker}\n")).map_err(|err| {
+        format!(
+            "failed to write AssumeUTXO shadow marker {}: {err}",
+            marker_path.display()
         )
     })?;
 
@@ -230,7 +272,7 @@ async fn run_validation_session(
         if *cfg.shutdown_rx.borrow() {
             return;
         }
-        match open_shadow_chainstate(cfg.backend, verify_root) {
+        match open_shadow_chainstate(cfg.backend, verify_root, &initial_state) {
             Ok(shadow) => break shadow,
             Err(err) => {
                 log_warn!(
@@ -269,10 +311,36 @@ async fn run_validation_session(
         format_block_hash_hex(&initial_state.snapshot_block_hash)
     );
 
+    let max_stall = cfg.max_stall_duration.unwrap_or(BG_MAX_STALL_DURATION);
+    let min_retry = BG_RETRY_MIN.min(max_stall.max(Duration::from_millis(20)));
+    let max_retry = BG_RETRY_MAX.min(max_stall.max(Duration::from_millis(50)));
     let mut validator_opt = Some(validator);
     let mut peer_opt: Option<Peer> = None;
-    let mut retry_delay = BG_RETRY_MIN;
+    let mut retry_delay = min_retry;
     let mut last_logged_height: i32 = resume_height.saturating_sub(1);
+    let mut last_progress = Instant::now();
+
+    let escalate_if_stalled =
+        |cfg: &BackgroundVerifyConfig,
+         validator_opt: &mut Option<BackgroundChainValidator<Store, Store>>,
+         last_progress: Instant,
+         max_stall: Duration,
+         target_height: i32,
+         reason: &str|
+         -> bool {
+            if last_progress.elapsed() < max_stall {
+                return false;
+            }
+            let full_reason = format!(
+                "background validation stalled without progress for {}s: {reason}",
+                last_progress.elapsed().as_secs()
+            );
+            if let Some(mut v) = validator_opt.take() {
+                let _ = v.record_stall_mismatch(full_reason.clone());
+            }
+            trigger_mismatch_fail_closed(cfg, target_height, &full_reason);
+            true
+        };
 
     loop {
         if *cfg.shutdown_rx.borrow() {
@@ -284,50 +352,65 @@ async fn run_validation_session(
             return;
         }
 
-        let (next_height, target_height, planned_hashes) = {
+        let plan_result = {
             let v = validator_opt.as_ref().expect("validator active");
-            let next_h = match v.next_height() {
-                Ok(h) => h,
-                Err(err) => {
-                    log_warn!("AssumeUTXO failed to read shadow tip: {err}");
-                    if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
-                        break;
-                    }
-                    retry_delay = retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
-                    continue;
-                }
-            };
             let target_h = v.state().snapshot_height;
-            let end_h = next_h
-                .saturating_add((BG_BLOCK_BATCH as i32) - 1)
-                .min(target_h);
-            let mut hashes = Vec::with_capacity(BG_BLOCK_BATCH);
-            let mut missing_index = false;
-            for h in next_h..=end_h {
-                match v.expected_block_hash(h) {
-                    Ok(Some(hash)) => hashes.push((h, hash)),
-                    Ok(None) => {
-                        log_error!(
-                            "AssumeUTXO background validator missing height index entry at height {h}"
-                        );
-                        missing_index = true;
-                        break;
+            match v.next_height() {
+                Err(err) => Err((target_h, format!("failed to read shadow tip: {err}"))),
+                Ok(next_h) => {
+                    let end_h = next_h
+                        .saturating_add((BG_BLOCK_BATCH as i32) - 1)
+                        .min(target_h);
+                    let mut hashes = Vec::with_capacity(BG_BLOCK_BATCH);
+                    let mut missing_reason: Option<String> = None;
+                    for h in next_h..=end_h {
+                        match v.expected_block_hash(h) {
+                            Ok(Some(hash)) => hashes.push((h, hash)),
+                            Ok(None) => {
+                                log_error!(
+                                    "AssumeUTXO background validator missing height index entry at height {h}"
+                                );
+                                missing_reason =
+                                    Some(format!("missing height index entry at height {h}"));
+                                break;
+                            }
+                            Err(err) => {
+                                log_warn!(
+                                    "AssumeUTXO height index lookup failed at height {h}: {err}"
+                                );
+                                missing_reason = Some(format!(
+                                    "height index lookup failed at height {h}: {err}"
+                                ));
+                                break;
+                            }
+                        }
                     }
-                    Err(err) => {
-                        log_warn!("AssumeUTXO height index lookup failed at height {h}: {err}");
-                        missing_index = true;
-                        break;
+                    match missing_reason {
+                        Some(reason) => Err((target_h, reason)),
+                        None => Ok((next_h, target_h, hashes)),
                     }
                 }
             }
-            if missing_index {
+        };
+        let (next_height, target_height, planned_hashes) = match plan_result {
+            Ok(tuple) => tuple,
+            Err((target_h, reason)) => {
+                if escalate_if_stalled(
+                    cfg,
+                    &mut validator_opt,
+                    last_progress,
+                    max_stall,
+                    target_h,
+                    &reason,
+                ) {
+                    return;
+                }
                 if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                     break;
                 }
-                retry_delay = retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
+                retry_delay = retry_delay.saturating_mul(2).min(max_retry);
                 continue;
             }
-            (next_h, target_h, hashes)
         };
 
         if planned_hashes.is_empty() && next_height > target_height {
@@ -407,21 +490,47 @@ async fn run_validation_session(
                 {
                     Ok(mut peers) if !peers.is_empty() => {
                         peer_opt = Some(peers.remove(0));
-                        retry_delay = BG_RETRY_MIN;
+                        retry_delay = min_retry;
                     }
                     Ok(_) => {
+                        let stall_reason = format!(
+                            "no archival peer able to supply snapshot ancestor block at height {next_height}"
+                        );
+                        if escalate_if_stalled(
+                            cfg,
+                            &mut validator_opt,
+                            last_progress,
+                            max_stall,
+                            target_height,
+                            &stall_reason,
+                        ) {
+                            return;
+                        }
                         if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                             break;
                         }
-                        retry_delay = retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
+                        retry_delay = retry_delay.saturating_mul(2).min(max_retry);
                         continue;
                     }
                     Err(err) => {
                         log_warn!("AssumeUTXO background peer connect retrying: {err}");
+                        let stall_reason = format!(
+                            "peer connect failed while fetching block {next_height}: {err}"
+                        );
+                        if escalate_if_stalled(
+                            cfg,
+                            &mut validator_opt,
+                            last_progress,
+                            max_stall,
+                            target_height,
+                            &stall_reason,
+                        ) {
+                            return;
+                        }
                         if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                             break;
                         }
-                        retry_delay = retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
+                        retry_delay = retry_delay.saturating_mul(2).min(max_retry);
                         continue;
                     }
                 }
@@ -442,10 +551,23 @@ async fn run_validation_session(
                         peer.display_addr()
                     );
                     peer_opt = None;
+                    let stall_reason = format!(
+                        "archival peer could not serve snapshot ancestor block {next_height}: {err}"
+                    );
+                    if escalate_if_stalled(
+                        cfg,
+                        &mut validator_opt,
+                        last_progress,
+                        max_stall,
+                        target_height,
+                        &stall_reason,
+                    ) {
+                        return;
+                    }
                     if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                         break;
                     }
-                    retry_delay = retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
+                    retry_delay = retry_delay.saturating_mul(2).min(max_retry);
                     continue;
                 }
             }
@@ -463,10 +585,23 @@ async fn run_validation_session(
         }
         if ordered_batch.is_empty() {
             peer_opt = None;
+            let stall_reason = format!(
+                "snapshot ancestor block at height {next_height} could not be fetched from any peer"
+            );
+            if escalate_if_stalled(
+                cfg,
+                &mut validator_opt,
+                last_progress,
+                max_stall,
+                target_height,
+                &stall_reason,
+            ) {
+                return;
+            }
             if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                 break;
             }
-            retry_delay = retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
+            retry_delay = retry_delay.saturating_mul(2).min(max_retry);
             continue;
         }
 
@@ -555,7 +690,8 @@ async fn run_validation_session(
                     height,
                     target_height,
                 } => {
-                    retry_delay = BG_RETRY_MIN;
+                    retry_delay = min_retry;
+                    last_progress = Instant::now();
                     if height.saturating_sub(last_logged_height) >= BG_PROGRESS_LOG_INTERVAL {
                         let pct = v.state().progress() * 100.0;
                         log_info!(
@@ -582,10 +718,21 @@ async fn run_validation_session(
                 log_warn!("AssumeUTXO background batch error: {err}");
                 peer_opt = None;
             }
+            let stall_reason = format!("repeated batch failure: {err}");
+            if escalate_if_stalled(
+                cfg,
+                &mut validator_opt,
+                last_progress,
+                max_stall,
+                target_height,
+                &stall_reason,
+            ) {
+                return;
+            }
             if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                 break;
             }
-            retry_delay = retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
+            retry_delay = retry_delay.saturating_mul(2).min(max_retry);
             continue;
         }
 
@@ -680,6 +827,7 @@ mod tests {
             shutdown_rx,
             activate_notify: Arc::new(Notify::new()),
             mismatch_detected,
+            max_stall_duration: None,
         }
     }
 
@@ -922,5 +1070,65 @@ mod tests {
 
         assert!(mismatch_detected.load(Ordering::Acquire));
         assert!(*shutdown_rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn assumeutxo_background_loop_escalates_persistent_stall_to_fail_closed_mismatch() {
+        let dir = TempDirGuard::new("stall-mismatch");
+        let store = Arc::new(Store::memory());
+        let cs = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            FlatFileStore::new(dir.path().join("blocks"), 1024 * 1024).expect("blocks"),
+            FlatFileStore::new_with_prefix(dir.path().join("blocks"), "undo", 1024 * 1024)
+                .expect("undo"),
+            1024,
+            ChainStateOptions::standard(),
+        ));
+        // ActiveValidating snapshot at height 5 with NO HeightIndex entries at all -> unfetchable stall.
+        cs.save_assumeutxo_state(&AssumeUtxoState {
+            snapshot_height: 5,
+            snapshot_block_hash: [0xaa; 32],
+            snapshot_file_sha256: [0xbb; 32],
+            snapshot_state_commitment: [0xcc; 32],
+            background_validated_height: 0,
+            status: AssumeUtxoStatus::ActiveValidating,
+            started_at_unix: 1_700_000_000,
+            verified_at_unix: None,
+        })
+        .expect("save validating state");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mismatch_detected = Arc::new(AtomicBool::new(false));
+        let mut cfg = make_bg_config(
+            Arc::clone(&cs),
+            Arc::clone(&store),
+            Arc::new(chain_params(Network::Regtest)),
+            ValidationFlags::default(),
+            dir.path().to_path_buf(),
+            shutdown_tx,
+            shutdown_rx.clone(),
+            Arc::clone(&mismatch_detected),
+        );
+        cfg.max_stall_duration = Some(Duration::from_millis(80));
+
+        tokio::time::timeout(Duration::from_secs(5), assumeutxo_background_loop(cfg))
+            .await
+            .expect("stalled validation must fail closed promptly");
+
+        assert!(mismatch_detected.load(Ordering::Acquire));
+        assert!(*shutdown_rx.borrow());
+        let persisted = cs
+            .assumeutxo_state()
+            .expect("read persisted state")
+            .expect("state present");
+        match persisted.status {
+            AssumeUtxoStatus::Mismatch(reason) => {
+                assert!(
+                    reason.contains("stalled without progress"),
+                    "unexpected mismatch reason: {reason}"
+                );
+            }
+            other => panic!("expected persisted Mismatch on stall, got {other:?}"),
+        }
     }
 }

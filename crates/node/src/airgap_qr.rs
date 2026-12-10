@@ -704,19 +704,24 @@ pub fn inspect_envelope_with_keys(
             if prevout_matches_vin && p2sh_redeem_ok {
                 if let Some(spk_bytes) = spk.as_deref() {
                     let trusted_input = match local_keys {
-                        Some(_) => {
-                            script_verified
-                                || input_owned_by_local_keys(
-                                    spk_bytes,
-                                    redeem.as_deref(),
-                                    &local_p2pkh_spks,
-                                    &local_compressed_pks,
-                                )
-                        }
+                        // Security invariant (H1): When local signing keys are supplied, prove
+                        // ownership strictly from those keys. Never trust a pre-signed foreign
+                        // input (`script_verified`) as evidence that an output back to that
+                        // script belongs to the operator's wallet.
+                        Some(_) => input_owned_by_local_keys(
+                            spk_bytes,
+                            redeem.as_deref(),
+                            &local_p2pkh_spks,
+                            &local_compressed_pks,
+                        ),
                         None => true,
                     };
                     if trusted_input {
                         known_input_spks.insert(spk_bytes.to_vec());
+                    } else {
+                        warnings.push(format!(
+                            "Input #{idx} is NOT owned by the provided local signing keys (foreign/external input); verify all outputs carefully"
+                        ));
                     }
                 }
             }
@@ -2913,5 +2918,120 @@ mod tests {
             local_consensus_branch_id(network),
         )
         .expect("signature must verify under real local mainnet branch ID, not 0xdeadbeef");
+    }
+
+    #[test]
+    fn airgap_foreign_presigned_input_cannot_spoof_verified_change() {
+        let network = Network::Mainnet;
+        let branch_id = local_consensus_branch_id(network);
+        let secp = Secp256k1::new();
+
+        let attacker_key = ZeroizingSecretKey::from_raw_bytes([0x41u8; 32], true).unwrap();
+        let victim_key = ZeroizingSecretKey::from_raw_bytes([0x42u8; 32], true).unwrap();
+
+        let attacker_pub = attacker_key.pubkey_bytes().unwrap();
+        let victim_pub = victim_key.pubkey_bytes().unwrap();
+        let attacker_spk = p2pkh_spk(&attacker_pub);
+        let victim_spk = p2pkh_spk(&victim_pub);
+
+        let attacker_prev = OutPoint {
+            hash: [0x11; 32],
+            index: 0,
+        };
+        let victim_prev = OutPoint {
+            hash: [0x22; 32],
+            index: 1,
+        };
+
+        // Compromised online host builds a 2-input tx:
+        //   Input #0: attacker dust UTXO (pre-signed with valid SIGHASH_ALL scriptSig)
+        //   Input #1: victim 10 FLUX UTXO (unsigned)
+        //   Output #0: 9.9999 FLUX paying attacker's scriptPubKey, falsely marked as [CHANGE]!
+        let mut tx = build_sapling_tx(
+            vec![attacker_prev.clone(), victim_prev.clone()],
+            vec![(999_990_000, attacker_spk.clone())],
+        );
+        let attacker_sighash = signature_hash(
+            &tx,
+            Some(0),
+            &attacker_spk,
+            10_000,
+            SighashType(SIGHASH_ALL),
+            branch_id,
+        )
+        .expect("attacker sighash");
+        let attacker_sig = sign_low_s_der_all(
+            &secp,
+            &attacker_sighash,
+            &attacker_key.secret_key().unwrap(),
+        );
+        let mut attacker_script_sig = Vec::new();
+        push_minimal_data(&mut attacker_script_sig, &attacker_sig).unwrap();
+        push_minimal_data(&mut attacker_script_sig, &attacker_pub).unwrap();
+        tx.vin[0].script_sig = attacker_script_sig;
+
+        // Confirm the attacker's pre-signed input genuinely passes verify_script.
+        verify_script(
+            &tx.vin[0].script_sig,
+            &attacker_spk,
+            &tx,
+            0,
+            10_000,
+            STANDARD_SCRIPT_VERIFY_FLAGS,
+            branch_id,
+        )
+        .expect("attacker pre-signed input must verify");
+
+        let envelope = AirGapEnvelope {
+            version: FXPS_VERSION,
+            network: "mainnet".to_string(),
+            consensus_branch_id: Some(branch_id),
+            unsigned_tx_hex: hex_bytes(&tx.consensus_encode().unwrap()),
+            inputs: vec![
+                AirGapInputMeta {
+                    txid: hash256_to_hex(&attacker_prev.hash),
+                    vout: attacker_prev.index,
+                    value_zat: 10_000,
+                    script_pubkey_hex: hex_bytes(&attacker_spk),
+                    redeem_script_hex: None,
+                    script_kind: Some("p2pkh".to_string()),
+                    signatures: Vec::new(),
+                },
+                AirGapInputMeta {
+                    txid: hash256_to_hex(&victim_prev.hash),
+                    vout: victim_prev.index,
+                    value_zat: 1_000_000_000,
+                    script_pubkey_hex: hex_bytes(&victim_spk),
+                    redeem_script_hex: None,
+                    script_kind: Some("p2pkh".to_string()),
+                    signatures: Vec::new(),
+                },
+            ],
+            signed: false,
+            change_output_indices: vec![0],
+        };
+
+        // Cold signer inspects using ONLY victim's signing keys: attacker output #0 MUST be classified
+        // as an EXTERNAL recipient with warnings for BOTH foreign input #0 and unverified change #0.
+        let victim_keys = [ZeroizingSecretKey::from_raw_bytes([0x42u8; 32], true).unwrap()];
+        let insp =
+            inspect_envelope_with_keys(&envelope, Some(network), Some(&victim_keys)).expect("insp");
+        assert!(insp.inputs[0].script_verified);
+        assert_eq!(
+            insp.change_outputs.len(),
+            0,
+            "pre-signed foreign attacker input must never validate attacker output as change"
+        );
+        assert_eq!(insp.external_outputs.len(), 1);
+        assert_eq!(insp.external_outputs[0].index, 0);
+        assert!(!insp.external_outputs[0].is_change);
+        assert!(insp
+            .warnings
+            .iter()
+            .any(|w| w.contains("Input #0 is NOT owned by the provided local signing keys")));
+        assert!(insp
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unverified change claim on output #0")));
     }
 }

@@ -1028,20 +1028,35 @@ fn build_address_search_json<S: KeyValueStore>(
     }
 
     let script_hash = sha256(script_pubkey);
-    let outpoints = chainstate
-        .address_outpoints_by_script_hash(&script_hash)
-        .map_err(|err| err.to_string())?;
-
-    let mut confirmed_utxos: HashMap<OutPoint, UtxoEntry> = HashMap::with_capacity(outpoints.len());
+    let mut confirmed_utxos: HashMap<OutPoint, UtxoEntry> = HashMap::new();
     let mut confirmed_balance_zat = 0i64;
-    for outpoint in outpoints {
-        if let Some(entry) = chainstate
-            .utxo_entry(&outpoint)
-            .map_err(|err| err.to_string())?
-        {
-            confirmed_balance_zat = confirmed_balance_zat.saturating_add(entry.value);
-            confirmed_utxos.insert(outpoint, entry);
+    let mut truncated = false;
+    let mut utxo_lookup_err: Option<String> = None;
+    let mut outpoint_visitor = |outpoint: OutPoint| {
+        if confirmed_utxos.len() >= crate::electrum::MAX_SCRIPTHASH_UTXOS {
+            truncated = true;
+            return Err(fluxd_storage::StoreError::Backend(String::new()));
         }
+        match chainstate.utxo_entry(&outpoint) {
+            Ok(Some(entry)) => {
+                confirmed_balance_zat = confirmed_balance_zat.saturating_add(entry.value);
+                confirmed_utxos.insert(outpoint, entry);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                utxo_lookup_err = Some(err.to_string());
+                Err(fluxd_storage::StoreError::Backend(String::new()))
+            }
+        }
+    };
+    let outpoint_scan =
+        chainstate.for_each_address_outpoint_by_script_hash(&script_hash, &mut outpoint_visitor);
+    if let Some(msg) = utxo_lookup_err {
+        return Err(msg);
+    }
+    if !truncated {
+        outpoint_scan.map_err(|err| err.to_string())?;
     }
 
     let mut total_received_zat = 0i64;
@@ -1049,8 +1064,15 @@ fn build_address_search_json<S: KeyValueStore>(
     let mut confirmed_tx_count = 0u64;
     let mut last_seen_tx: Option<(u32, u32, Hash256)> = None;
     let mut recent_confirmed: BTreeSet<(u32, u32, Hash256)> = BTreeSet::new();
+    let mut scanned_deltas: usize = 0;
+    let mut delta_truncated = false;
 
     let mut visitor = |delta: fluxd_chainstate::address_deltas::AddressDeltaEntry| {
+        scanned_deltas = scanned_deltas.saturating_add(1);
+        if scanned_deltas > crate::electrum::MAX_SCRIPTHASH_DELTA_SCAN {
+            delta_truncated = true;
+            return Err(fluxd_storage::StoreError::Backend(String::new()));
+        }
         if delta.spending {
             total_sent_zat = total_sent_zat.saturating_add(delta.satoshis.saturating_abs());
         } else {
@@ -1067,9 +1089,12 @@ fn build_address_search_json<S: KeyValueStore>(
         }
         Ok(())
     };
-    chainstate
-        .for_each_address_delta_by_script_hash(&script_hash, &mut visitor)
-        .map_err(|err| err.to_string())?;
+    let delta_scan = chainstate.for_each_address_delta_by_script_hash(&script_hash, &mut visitor);
+    if delta_truncated {
+        truncated = true;
+    } else {
+        delta_scan.map_err(|err| err.to_string())?;
+    }
 
     let mut unconfirmed_balance_zat = 0i64;
     let mut mempool_spent: HashSet<OutPoint> = HashSet::new();
@@ -1195,6 +1220,7 @@ fn build_address_search_json<S: KeyValueStore>(
         "total_sent_zat": total_sent_zat,
         "tx_count": total_tx_count,
         "utxo_count": active_utxo_count,
+        "truncated": truncated,
         "utxos": utxos_json,
         "recent_txids": recent_txs_json,
     }))
