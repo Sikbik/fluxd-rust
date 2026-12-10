@@ -16,6 +16,15 @@ use base64::Engine;
 use fluxd_consensus::params::Network;
 use fluxd_shielded::default_params_dir;
 use serde_json::{json, Value};
+use zeroize::Zeroize;
+
+use crate::airgap_qr::{
+    crc32_ieee, encode_fxqr_frames, extract_fxqr_frames_from_text, finalize_airgap_envelope,
+    format_inspection_summary, inspect_envelope, reassemble_fxqr_envelope,
+    render_fxqr_terminal_styled, sign_airgap_envelope, SigningMaterial, ZeroizingPreimage,
+    ZeroizingSecretKey, DEFAULT_FXQR_CHUNK_BYTES, MAX_FXQR_CHUNK_BYTES, MAX_FXQR_PAYLOAD_BYTES,
+    MIN_FXQR_CHUNK_BYTES,
+};
 
 use crate::rpc::{RPC_COOKIE_FILE, STANDARD_RPC_COOKIE_FILE};
 use crate::{
@@ -124,9 +133,37 @@ pub enum SimpleCommand {
         subcommand: String,
         args: Vec<String>,
     },
+    Cold(ColdCommand),
     BackgroundStart {
         data_dir: PathBuf,
         forward_args: Vec<String>,
+    },
+}
+
+/// Strictly offline air-gapped cold signer commands.
+/// Never touches network sockets, DNS, RPC cookies, config files, or node databases.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ColdCommand {
+    Help,
+    Inspect {
+        frame_sources: Vec<String>,
+        json: bool,
+    },
+    Sign {
+        frame_sources: Vec<String>,
+        key_stdin: bool,
+        key_file: Option<PathBuf>,
+        pq_preimage_stdin: bool,
+        pq_preimage_file: Option<PathBuf>,
+        render_qr: bool,
+        out_path: Option<PathBuf>,
+        max_chunk_bytes: usize,
+        json: bool,
+    },
+    Finalize {
+        frame_sources: Vec<String>,
+        out_path: Option<PathBuf>,
+        json: bool,
     },
 }
 
@@ -230,6 +267,10 @@ pub fn short_usage() -> String {
         format!(
             "  {}  Dry-run a raw transaction through the consensus VM (--offline | --json)",
             col("tx simulate <hex|@file>")
+        ),
+        format!(
+            "  {}  Air-gapped offline cold signer (inspect | sign | finalize)",
+            col("cold [subcmd]")
         ),
         format!(
             "  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)",
@@ -831,6 +872,7 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
                 args: rest,
             }))
         }
+        "cold" => Ok(Some(SimpleCommand::Cold(parse_cold_command(rest)?))),
         _ => Ok(None),
     }
 }
@@ -1079,6 +1121,7 @@ pub fn run_simple_command(cmd: SimpleCommand) -> Result<(), String> {
             subcommand,
             args,
         } => run_tx_cli(&opts, &subcommand, &args),
+        SimpleCommand::Cold(cold_cmd) => run_cold_cli(cold_cmd),
         SimpleCommand::BackgroundStart {
             data_dir,
             forward_args,
@@ -3590,8 +3633,502 @@ fn run_tx_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
     }
 }
 
+fn cold_usage() -> String {
+    [
+        format!("{} — Strictly offline air-gapped QR signer (zero network/DB/RPC access)", bold("fluxd-rust cold")),
+        String::new(),
+        bold(&cyan("SUBCOMMANDS")),
+        format!(
+            "  {}  Reassemble FXQR frames and verify destinations, amounts, change, and fees",
+            green("cold inspect <frames-or-@file> [--json]")
+        ),
+        format!(
+            "  {}  Sign offline using WIF / PQ preimage from stdin or file (never CLI argv)",
+            green("cold sign <frames-or-@file> [--key-stdin | --key-file <path>] [--pq-preimage-stdin] [--qr] [--out <file>]")
+        ),
+        format!(
+            "  {}  Reassemble signed FXQR frames, verify all scripts, and output raw tx hex",
+            green("cold finalize <signed-frames-or-@file> [--out <file>] [--json]")
+        ),
+        String::new(),
+        bold(&cyan("EXAMPLES")),
+        "  fluxd-rust cold inspect @unsigned.fxqr".to_string(),
+        "  fluxd-rust cold sign @unsigned.fxqr --key-stdin --qr --out signed.fxqr < wif.txt".to_string(),
+        "  fluxd-rust cold sign @vault.fxqr --key-stdin --pq-preimage-stdin < secrets.txt".to_string(),
+        "  fluxd-rust cold finalize @signed.fxqr".to_string(),
+    ]
+    .join("\n")
+}
+
+fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
+    let Some(first) = rest.first().map(String::as_str) else {
+        return Ok(ColdCommand::Help);
+    };
+    if matches!(first, "help" | "-h" | "--help") {
+        return Ok(ColdCommand::Help);
+    }
+    let tail = &rest[1..];
+    match first.to_ascii_lowercase().as_str() {
+        "inspect" => {
+            let mut frame_sources = Vec::new();
+            let mut json = false;
+            for arg in tail {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(ColdCommand::Help),
+                    "--json" => json = true,
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown option '{other}' for `fluxd-rust cold inspect`"
+                        ));
+                    }
+                    _ => frame_sources.push(arg.clone()),
+                }
+            }
+            if frame_sources.is_empty() {
+                return Err(
+                    "Missing FXQR frame input.\n  Usage: fluxd-rust cold inspect <fxqr-frames-or-@file> [--json]"
+                        .to_string(),
+                );
+            }
+            Ok(ColdCommand::Inspect {
+                frame_sources,
+                json,
+            })
+        }
+        "sign" => {
+            let mut frame_sources = Vec::new();
+            let mut key_stdin = false;
+            let mut key_file: Option<PathBuf> = None;
+            let mut pq_preimage_stdin = false;
+            let mut pq_preimage_file: Option<PathBuf> = None;
+            let mut render_qr = false;
+            let mut out_path: Option<PathBuf> = None;
+            let mut max_chunk_bytes = DEFAULT_FXQR_CHUNK_BYTES;
+            let mut json = false;
+
+            let mut i = 0usize;
+            while i < tail.len() {
+                let raw = tail[i].as_str();
+                let (flag, inline_val) = if raw.starts_with("--") {
+                    match raw.split_once('=') {
+                        Some((f, v)) => (f, Some(v)),
+                        None => (raw, None),
+                    }
+                } else {
+                    (raw, None)
+                };
+                let take_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+                    if let Some(v) = inline_val {
+                        return Ok(v.to_string());
+                    }
+                    *idx += 1;
+                    tail.get(*idx)
+                        .cloned()
+                        .ok_or_else(|| format!("missing value for {name}"))
+                };
+
+                match flag {
+                    "-h" | "--help" => return Ok(ColdCommand::Help),
+                    "--key" | "--privkey" | "--wif" | "--pq-preimage" => {
+                        return Err(
+                            "refusing to accept secrets on command-line arguments (visible in shell history and ps); use --key-stdin, --key-file <path>, --pq-preimage-stdin, or --pq-preimage-file <path>"
+                                .to_string(),
+                        );
+                    }
+                    "--key-stdin" => key_stdin = true,
+                    "--key-file" => {
+                        let v = take_val(&mut i, "--key-file")?;
+                        key_file = Some(PathBuf::from(v));
+                    }
+                    "--pq-preimage-stdin" => pq_preimage_stdin = true,
+                    "--pq-preimage-file" => {
+                        let v = take_val(&mut i, "--pq-preimage-file")?;
+                        pq_preimage_file = Some(PathBuf::from(v));
+                    }
+                    "--qr" => render_qr = true,
+                    "--out" | "-o" => {
+                        let v = take_val(&mut i, "--out")?;
+                        out_path = Some(PathBuf::from(v));
+                    }
+                    "--max-chunk-bytes" => {
+                        let v = take_val(&mut i, "--max-chunk-bytes")?;
+                        let parsed = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --max-chunk-bytes '{v}'"))?;
+                        if !(MIN_FXQR_CHUNK_BYTES..=MAX_FXQR_CHUNK_BYTES).contains(&parsed) {
+                            return Err(format!(
+                                "--max-chunk-bytes must be between {MIN_FXQR_CHUNK_BYTES} and {MAX_FXQR_CHUNK_BYTES}"
+                            ));
+                        }
+                        max_chunk_bytes = parsed;
+                    }
+                    "--json" => json = true,
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown option '{other}' for `fluxd-rust cold sign`"
+                        ));
+                    }
+                    _ => frame_sources.push(tail[i].clone()),
+                }
+                i += 1;
+            }
+
+            if frame_sources.is_empty() {
+                return Err(
+                    "Missing FXQR frame input.\n  Usage: fluxd-rust cold sign <fxqr-frames-or-@file> [--key-stdin | --key-file <path>] [--pq-preimage-stdin] [--qr] [--out <file>]"
+                        .to_string(),
+                );
+            }
+            if !key_stdin && key_file.is_none() {
+                return Err(
+                    "Missing signing key source: pass --key-stdin or --key-file <path> (secrets are never passed on CLI argv)."
+                        .to_string(),
+                );
+            }
+            if frame_sources.iter().any(|s| s == "-") && (key_stdin || pq_preimage_stdin) {
+                return Err(
+                    "cannot read both FXQR frames ('-') and secrets from stdin simultaneously; pass frames as arguments or @file"
+                        .to_string(),
+                );
+            }
+
+            Ok(ColdCommand::Sign {
+                frame_sources,
+                key_stdin,
+                key_file,
+                pq_preimage_stdin,
+                pq_preimage_file,
+                render_qr,
+                out_path,
+                max_chunk_bytes,
+                json,
+            })
+        }
+        "finalize" => {
+            let mut frame_sources = Vec::new();
+            let mut out_path: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < tail.len() {
+                let raw = tail[i].as_str();
+                let (flag, inline_val) = if raw.starts_with("--") {
+                    match raw.split_once('=') {
+                        Some((f, v)) => (f, Some(v)),
+                        None => (raw, None),
+                    }
+                } else {
+                    (raw, None)
+                };
+                match flag {
+                    "-h" | "--help" => return Ok(ColdCommand::Help),
+                    "--json" => json = true,
+                    "--out" | "-o" => {
+                        let v = if let Some(val) = inline_val {
+                            val.to_string()
+                        } else {
+                            i += 1;
+                            tail.get(i)
+                                .cloned()
+                                .ok_or_else(|| "missing value for --out".to_string())?
+                        };
+                        out_path = Some(PathBuf::from(v));
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown option '{other}' for `fluxd-rust cold finalize`"
+                        ));
+                    }
+                    _ => frame_sources.push(tail[i].clone()),
+                }
+                i += 1;
+            }
+            if frame_sources.is_empty() {
+                return Err(
+                    "Missing signed FXQR frame input.\n  Usage: fluxd-rust cold finalize <signed-fxqr-frames-or-@file> [--out <file>] [--json]"
+                        .to_string(),
+                );
+            }
+            Ok(ColdCommand::Finalize {
+                frame_sources,
+                out_path,
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown cold subcommand '{other}' (expected: inspect | sign | finalize)"
+        )),
+    }
+}
+
+fn read_bounded_utf8<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read {label}: {err}"))?;
+    if buf.len() > max_bytes {
+        buf.zeroize();
+        return Err(format!("{label} exceeds maximum size ({max_bytes} bytes)"));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        let mut raw = err.into_bytes();
+        raw.zeroize();
+        format!("{label} is not valid UTF-8")
+    })
+}
+
+fn load_fxqr_frames_from_sources(sources: &[String]) -> Result<Vec<String>, String> {
+    const MAX_FRAME_TEXT_BYTES: usize = MAX_FXQR_PAYLOAD_BYTES * 4;
+    let mut all_frames = Vec::new();
+    for src in sources {
+        if src == "-" {
+            let text = read_bounded_utf8(std::io::stdin().lock(), MAX_FRAME_TEXT_BYTES, "stdin")?;
+            all_frames.extend(extract_fxqr_frames_from_text(&text)?);
+        } else if let Some(path) = src.strip_prefix('@') {
+            if path.is_empty() {
+                return Err("empty file path after '@'".to_string());
+            }
+            let file = File::open(path)
+                .map_err(|err| format!("failed to open FXQR frame file '{path}': {err}"))?;
+            let text = read_bounded_utf8(file, MAX_FRAME_TEXT_BYTES, path)?;
+            all_frames.extend(extract_fxqr_frames_from_text(&text)?);
+        } else {
+            all_frames.extend(extract_fxqr_frames_from_text(src)?);
+        }
+    }
+    if all_frames.is_empty() {
+        return Err("no FXQR frames supplied".to_string());
+    }
+    Ok(all_frames)
+}
+
+fn parse_secret_material_text(
+    raw: &mut String,
+    network: Network,
+    accept_keys: bool,
+    accept_preimages: bool,
+    out: &mut SigningMaterial,
+) -> Result<(), String> {
+    let mut parsed_any = false;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(wif) = trimmed.strip_prefix("wif:") {
+            if !accept_keys {
+                return Err("unexpected WIF key line when reading PQ preimages".to_string());
+            }
+            out.keys.push(ZeroizingSecretKey::from_wif(wif, network)?);
+            parsed_any = true;
+            continue;
+        }
+        if let Some(hex) = trimmed.strip_prefix("preimage:") {
+            if !accept_preimages {
+                return Err("unexpected PQ preimage line when reading WIF keys".to_string());
+            }
+            out.pq_preimages.push(ZeroizingPreimage::from_hex(hex)?);
+            parsed_any = true;
+            continue;
+        }
+
+        let is_64_hex = trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+        if accept_keys && accept_preimages {
+            if is_64_hex {
+                out.pq_preimages.push(ZeroizingPreimage::from_hex(trimmed)?);
+            } else {
+                out.keys
+                    .push(ZeroizingSecretKey::from_wif(trimmed, network)?);
+            }
+            parsed_any = true;
+        } else if accept_keys {
+            out.keys
+                .push(ZeroizingSecretKey::from_wif(trimmed, network)?);
+            parsed_any = true;
+        } else if accept_preimages {
+            out.pq_preimages.push(ZeroizingPreimage::from_hex(trimmed)?);
+            parsed_any = true;
+        }
+    }
+    raw.zeroize();
+    if !parsed_any {
+        return Err("no non-empty secret lines found".to_string());
+    }
+    Ok(())
+}
+
+fn run_cold_cli(cmd: ColdCommand) -> Result<(), String> {
+    const MAX_SECRET_INPUT_BYTES: usize = 64 * 1024;
+    match cmd {
+        ColdCommand::Help => {
+            println!("{}", cold_usage());
+            Ok(())
+        }
+        ColdCommand::Inspect {
+            frame_sources,
+            json: as_json,
+        } => {
+            let frames = load_fxqr_frames_from_sources(&frame_sources)?;
+            let envelope = reassemble_fxqr_envelope(&frames)?;
+            let inspection = inspect_envelope(&envelope)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&inspection)
+                        .map_err(|err| format!("failed to format inspection JSON: {err}"))?
+                );
+            } else {
+                println!("{}", format_inspection_summary(&inspection));
+            }
+            Ok(())
+        }
+        ColdCommand::Sign {
+            frame_sources,
+            key_stdin,
+            key_file,
+            pq_preimage_stdin,
+            pq_preimage_file,
+            render_qr,
+            out_path,
+            max_chunk_bytes,
+            json: as_json,
+        } => {
+            let frames = load_fxqr_frames_from_sources(&frame_sources)?;
+            let mut envelope = reassemble_fxqr_envelope(&frames)?;
+            let network = envelope.parse_network()?;
+
+            let mut material = SigningMaterial::default();
+            if let Some(path) = key_file.as_deref() {
+                let file = File::open(path).map_err(|err| {
+                    format!("failed to open key file '{}': {err}", path.display())
+                })?;
+                let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "key file")?;
+                let res = parse_secret_material_text(&mut raw, network, true, false, &mut material);
+                raw.zeroize();
+                res?;
+            }
+            if let Some(path) = pq_preimage_file.as_deref() {
+                let file = File::open(path).map_err(|err| {
+                    format!(
+                        "failed to open PQ preimage file '{}': {err}",
+                        path.display()
+                    )
+                })?;
+                let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "PQ preimage file")?;
+                let res = parse_secret_material_text(&mut raw, network, false, true, &mut material);
+                raw.zeroize();
+                res?;
+            }
+            if key_stdin || pq_preimage_stdin {
+                let mut raw =
+                    read_bounded_utf8(std::io::stdin().lock(), MAX_SECRET_INPUT_BYTES, "stdin")?;
+                let res = parse_secret_material_text(
+                    &mut raw,
+                    network,
+                    key_stdin,
+                    pq_preimage_stdin,
+                    &mut material,
+                );
+                raw.zeroize();
+                res?;
+            }
+
+            let outcome = sign_airgap_envelope(&mut envelope, &material)?;
+            drop(material);
+
+            let compact = envelope.to_compact_bytes()?;
+            let crc32_hex = format!("{:08X}", crc32_ieee(&compact));
+            let signed_frames = encode_fxqr_frames(&envelope, max_chunk_bytes)?;
+
+            if let Some(path) = out_path.as_deref() {
+                let mut body = signed_frames.join("\n");
+                body.push('\n');
+                fs::write(path, body).map_err(|err| {
+                    format!(
+                        "failed to write signed FXQR frames to '{}': {err}",
+                        path.display()
+                    )
+                })?;
+            }
+
+            if as_json {
+                let payload = json!({
+                    "txid": outcome.txid,
+                    "complete": outcome.complete,
+                    "signed_inputs_now": outcome.signed_inputs_now,
+                    "verified_inputs": outcome.verified_inputs,
+                    "total_inputs": outcome.total_inputs,
+                    "frame_count": signed_frames.len(),
+                    "crc32": crc32_hex,
+                    "frames": signed_frames,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|err| format!("failed to format sign JSON: {err}"))?
+                );
+            } else if render_qr {
+                let ansi = use_color();
+                let total = signed_frames.len();
+                for (idx, frame) in signed_frames.iter().enumerate() {
+                    let rendered = render_fxqr_terminal_styled(frame, idx + 1, total, ansi)?;
+                    println!("{rendered}");
+                    println!("{frame}");
+                    if idx + 1 < total {
+                        println!();
+                    }
+                }
+            } else {
+                for frame in &signed_frames {
+                    println!("{frame}");
+                }
+            }
+            Ok(())
+        }
+        ColdCommand::Finalize {
+            frame_sources,
+            out_path,
+            json: as_json,
+        } => {
+            let frames = load_fxqr_frames_from_sources(&frame_sources)?;
+            let envelope = reassemble_fxqr_envelope(&frames)?;
+            let (txid, raw_hex) = finalize_airgap_envelope(&envelope)?;
+            if let Some(path) = out_path.as_deref() {
+                fs::write(path, format!("{raw_hex}\n")).map_err(|err| {
+                    format!(
+                        "failed to write finalized raw tx hex to '{}': {err}",
+                        path.display()
+                    )
+                })?;
+            }
+            if as_json {
+                let payload = json!({
+                    "txid": txid,
+                    "hex": raw_hex,
+                    "size_bytes": raw_hex.len() / 2,
+                    "complete": true,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|err| format!("failed to format finalize JSON: {err}"))?
+                );
+            } else {
+                println!("{raw_hex}");
+            }
+            Ok(())
+        }
+    }
+}
+
 fn render_completions(shell: &str) -> Result<String, String> {
-    let cmds = "start lite tui status stop peers balance ssp pq tx fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
+    let cmds = "start lite tui status stop peers balance ssp pq tx cold fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_fluxd_rust_completions() {{
@@ -3621,6 +4158,7 @@ _fluxd_rust() {
         'ssp:Manage 2-of-2 mobile multisig (SSP-compatible)'
         'pq:Manage Post Quantum Hash Vaults'
         'tx:Dry-run raw transactions through consensus VM'
+        'cold:Air-gapped offline QR cold signer'
         'fluxnodes:Show FluxNode counts'
         'logs:View node logs'
         'setup:Generate flux.conf'
@@ -3648,6 +4186,7 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("ssp", "Manage 2-of-2 mobile multisig (SSP-compatible)"),
                 ("pq", "Manage Post Quantum Hash Vaults"),
                 ("tx", "Dry-run raw transactions through consensus VM"),
+                ("cold", "Air-gapped offline QR cold signer"),
                 ("fluxnodes", "Show FluxNode counts"),
                 ("logs", "View node logs"),
                 ("setup", "Generate flux.conf"),
@@ -3765,12 +4304,15 @@ mod tests {
         assert!(bash.contains("ssp"));
         assert!(bash.contains("pq"));
         assert!(bash.contains("tx"));
+        assert!(bash.contains("cold"));
         assert!(bash.contains("--offline"));
         assert!(bash.contains("--prevout"));
         let zsh = render_completions("zsh").expect("zsh completions");
         assert!(zsh.contains("'tx:"));
+        assert!(zsh.contains("'cold:"));
         let fish = render_completions("fish").expect("fish completions");
         assert!(fish.contains("-a 'tx'"));
+        assert!(fish.contains("-a 'cold'"));
         assert!(bash.contains("--tor"));
         assert!(bash.contains("--tor-listen"));
         assert!(bash.contains("--tor-control"));
@@ -4084,5 +4626,166 @@ mod tests {
         assert_eq!(parsed_json["inputs"][0]["vm_status"], json!("PASS"));
 
         let _ = fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn parse_and_run_cold_cli_offline_end_to_end() {
+        use crate::airgap_qr::{AirGapEnvelope, AirGapInputMeta, FXPS_VERSION};
+        use fluxd_primitives::address::secret_key_to_wif;
+        use fluxd_primitives::hash::hash160;
+        use fluxd_primitives::outpoint::OutPoint;
+        use fluxd_primitives::transaction::{Transaction, TxIn, TxOut, SAPLING_VERSION_GROUP_ID};
+
+        // Refuses secrets passed directly on CLI argv.
+        assert!(try_parse_simple_command(&[
+            "cold".to_string(),
+            "sign".to_string(),
+            "@in.fxqr".to_string(),
+            "--wif".to_string(),
+            "secret".to_string(),
+        ])
+        .is_err());
+
+        // Refuses reading both frames ('-') and secrets from stdin simultaneously.
+        assert!(try_parse_simple_command(&[
+            "cold".to_string(),
+            "sign".to_string(),
+            "-".to_string(),
+            "--key-stdin".to_string(),
+        ])
+        .is_err());
+
+        // Parses inspect / sign / finalize commands cleanly.
+        let parsed = try_parse_simple_command(&[
+            "cold".to_string(),
+            "sign".to_string(),
+            "@unsigned.fxqr".to_string(),
+            "--key-stdin".to_string(),
+            "--pq-preimage-stdin".to_string(),
+            "--qr".to_string(),
+            "--out=/tmp/signed.fxqr".to_string(),
+        ])
+        .expect("parse cold sign")
+        .expect("matched cold");
+        match parsed {
+            SimpleCommand::Cold(cmd) => assert_eq!(
+                cmd,
+                ColdCommand::Sign {
+                    frame_sources: vec!["@unsigned.fxqr".to_string()],
+                    key_stdin: true,
+                    key_file: None,
+                    pq_preimage_stdin: true,
+                    pq_preimage_file: None,
+                    render_qr: true,
+                    out_path: Some(PathBuf::from("/tmp/signed.fxqr")),
+                    max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+                    json: false,
+                }
+            ),
+            _ => panic!("expected SimpleCommand::Cold"),
+        }
+
+        // Full offline sign + finalize via temp files (zero network/RPC/DB access).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-cold-cli-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let sk_raw = [0x19u8; 32];
+        let wif = secret_key_to_wif(&sk_raw, Network::Regtest, true);
+        let key = ZeroizingSecretKey::from_wif(&wif, Network::Regtest).expect("wif");
+        let pkh = hash160(&key.pubkey_bytes().unwrap());
+        let mut spk = vec![0x76, 0xa9, 0x14];
+        spk.extend_from_slice(&pkh);
+        spk.extend_from_slice(&[0x88, 0xac]);
+
+        let prevout = OutPoint {
+            hash: [0x21; 32],
+            index: 0,
+        };
+        let tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: prevout.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 99_990_000,
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let env = AirGapEnvelope {
+            version: FXPS_VERSION,
+            network: "regtest".to_string(),
+            consensus_branch_id: None,
+            unsigned_tx_hex: crate::airgap_qr::hex_bytes(&tx.consensus_encode().unwrap()),
+            inputs: vec![AirGapInputMeta {
+                txid: crate::stats::hash256_to_hex(&prevout.hash),
+                vout: prevout.index,
+                value_zat: 100_000_000,
+                script_pubkey_hex: crate::airgap_qr::hex_bytes(&spk),
+                redeem_script_hex: None,
+                script_kind: Some("p2pkh".to_string()),
+                signatures: Vec::new(),
+            }],
+            signed: false,
+            change_output_indices: Vec::new(),
+        };
+        let unsigned_frames = encode_fxqr_frames(&env, DEFAULT_FXQR_CHUNK_BYTES).unwrap();
+        let unsigned_path = dir.join("unsigned.fxqr");
+        let key_path = dir.join("key.wif");
+        let signed_path = dir.join("signed.fxqr");
+        let final_path = dir.join("final.hex");
+        fs::write(&unsigned_path, unsigned_frames.join("\n")).unwrap();
+        fs::write(&key_path, format!("{wif}\n")).unwrap();
+
+        run_cold_cli(ColdCommand::Inspect {
+            frame_sources: vec![format!("@{}", unsigned_path.display())],
+            json: true,
+        })
+        .expect("cold inspect");
+
+        run_cold_cli(ColdCommand::Sign {
+            frame_sources: vec![format!("@{}", unsigned_path.display())],
+            key_stdin: false,
+            key_file: Some(key_path.clone()),
+            pq_preimage_stdin: false,
+            pq_preimage_file: None,
+            render_qr: false,
+            out_path: Some(signed_path.clone()),
+            max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+            json: false,
+        })
+        .expect("cold sign");
+
+        run_cold_cli(ColdCommand::Finalize {
+            frame_sources: vec![format!("@{}", signed_path.display())],
+            out_path: Some(final_path.clone()),
+            json: false,
+        })
+        .expect("cold finalize");
+
+        let final_hex = fs::read_to_string(&final_path).unwrap();
+        let final_bytes = crate::airgap_qr::decode_hex(final_hex.trim()).unwrap();
+        let decoded_tx = Transaction::consensus_decode(&final_bytes).unwrap();
+        assert!(!decoded_tx.vin[0].script_sig.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

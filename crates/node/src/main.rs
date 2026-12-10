@@ -40,6 +40,7 @@ macro_rules! log_trace {
 }
 
 mod active_fluxnode;
+pub mod airgap_qr;
 mod assumeutxo_bg;
 pub mod bip324;
 pub mod bip324_transport;
@@ -12518,6 +12519,11 @@ where
     I: IntoIterator<Item = String>,
 {
     let raw_vec: Vec<String> = raw_args.into_iter().collect();
+    if raw_vec.first().map(String::as_str) == Some("cold") {
+        if let Some(simple_cmd) = cli::try_parse_simple_command(&raw_vec)? {
+            return Ok(CliAction::Simple(simple_cmd));
+        }
+    }
     let normalized_args = normalize_cli_args(&raw_vec)?;
     if let Some(simple_cmd) = cli::try_parse_simple_command(&normalized_args)? {
         return Ok(CliAction::Simple(simple_cmd));
