@@ -1141,6 +1141,7 @@ mod liveness_tests {
             fee,
             value_in: 10_000,
             modified_size: 250,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,

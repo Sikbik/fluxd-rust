@@ -2925,6 +2925,20 @@ fn copy_feedback(state: &mut TuiState, payload: &str, what: &str) {
 }
 
 fn explorer_feedback(state: &mut TuiState, url: &str) {
+    if state.proxy_endpoint().is_some() || crate::configured_p2p_proxy().is_some() {
+        if clipboard_copy(url).is_ok() {
+            state.toast(
+                ToastTone::Warning,
+                "Explorer URL copied (clearnet browser disabled in Tor/proxy mode)",
+            );
+        } else {
+            state.toast(
+                ToastTone::Warning,
+                "Explorer open disabled in Tor/proxy mode (clipboard unavailable)",
+            );
+        }
+        return;
+    }
     match open_or_copy_url(url) {
         Some(message) => state.toast(ToastTone::Success, message),
         None => state.toast(ToastTone::Error, "Explorer open failed"),
@@ -17719,6 +17733,7 @@ fn sanitize_log_message(msg: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if crate::p2p::is_unsafe_terminal_char(c) => {}
             _ => out.push(ch),
         }
     }
@@ -19782,7 +19797,7 @@ mod tests {
         assert_eq!(
             h.state
                 .pq_sweep_source_record()
-                .map(|record| record.address),
+                .map(|record| record.address.clone()),
             Ok(first.address.clone()),
             "the sweep still resolves the vault it was opened for"
         );
@@ -21266,5 +21281,19 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("disabled"));
+
+        // 8. Tor/proxy mode disables clearnet browser launching in explorer_feedback, and
+        //    sanitize_log_message strips ANSI/OSC/C1/BiDi escape sequences.
+        h.state.toasts.clear();
+        explorer_feedback(&mut h.state, "https://explorer.runonflux.io/tx/deadbeef");
+        let last_toast = h.state.toasts.back().expect("toast expected");
+        assert_eq!(last_toast.tone, ToastTone::Warning);
+        assert!(last_toast.text.contains("Tor/proxy mode"));
+
+        let cleaned = sanitize_log_message("peer \x1b[31mred\u{202E}bidi\u{009B}2J\nline2");
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains('\u{009B}'));
+        assert!(cleaned.contains("\\nline2"));
     }
 }

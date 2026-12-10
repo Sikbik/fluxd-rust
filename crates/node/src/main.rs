@@ -355,6 +355,7 @@ struct Config {
     db_info_keys: bool,
     db_integrity: bool,
     snapshot_action: Option<SnapshotAction>,
+    snapshot_expected_checksum: Option<String>,
     miner_address: Option<String>,
     tx_confirm_target: u32,
     scan_flatfiles: bool,
@@ -893,7 +894,7 @@ impl AddrBook {
                     .or_insert(0) += 1;
             }
             for addr in addrs.into_iter().take(MAX_GOSSIP_ADDRS_PER_BATCH) {
-                if addr.port() == 0 {
+                if addr.port() == 0 || !p2p::is_globally_routable_ip(addr.ip()) {
                     continue;
                 }
                 if book.contains_key(&addr) {
@@ -906,7 +907,12 @@ impl AddrBook {
                     continue;
                 }
                 if book.len() >= ADDR_BOOK_MAX {
-                    prune_addr_book(&mut book, now);
+                    for evicted in prune_addr_book_for_insert(&mut book, now) {
+                        let evicted_group = addr_bucket_key(&evicted);
+                        if let Some(count) = netgroup_counts.get_mut(&evicted_group) {
+                            *count = count.saturating_sub(1);
+                        }
+                    }
                     if book.len() >= ADDR_BOOK_MAX {
                         break;
                     }
@@ -938,7 +944,7 @@ impl AddrBook {
                     .or_insert(0) += 1;
             }
             for (addr, mut entry) in entries {
-                if addr.port() == 0 {
+                if addr.port() == 0 || !p2p::is_globally_routable_ip(addr.ip()) {
                     continue;
                 }
                 entry.last_attempt = 0;
@@ -948,7 +954,12 @@ impl AddrBook {
                         continue;
                     }
                     if book.len() >= ADDR_BOOK_MAX {
-                        prune_addr_book(&mut book, now);
+                        for evicted in prune_addr_book_for_insert(&mut book, now) {
+                            let evicted_group = addr_bucket_key(&evicted);
+                            if let Some(count) = netgroup_counts.get_mut(&evicted_group) {
+                                *count = count.saturating_sub(1);
+                            }
+                        }
                         if book.len() >= ADDR_BOOK_MAX {
                             break;
                         }
@@ -1242,7 +1253,7 @@ fn addr_bucket_key(addr: &SocketAddr) -> u64 {
         IpAddr::V4(ip) => {
             let octets = ip.octets();
             let group = u64::from(octets[0]) << 8 | u64::from(octets[1]);
-            (1u64 << 63) | group
+            (1u64 << 62) | group
         }
         IpAddr::V6(ip) => {
             let octets = ip.octets();
@@ -1279,40 +1290,66 @@ fn merge_addr_entry(existing: &mut AddrBookEntry, incoming: &AddrBookEntry) {
 }
 
 fn prune_addr_book(book: &mut HashMap<SocketAddr, AddrBookEntry>, now: u64) {
+    let _ = prune_addr_book_to(book, now, ADDR_BOOK_MAX, false);
+}
+
+fn prune_addr_book_for_insert(
+    book: &mut HashMap<SocketAddr, AddrBookEntry>,
+    now: u64,
+) -> Vec<SocketAddr> {
+    prune_addr_book_to(book, now, ADDR_BOOK_MAX.saturating_sub(1), true)
+}
+
+fn prune_addr_book_to(
+    book: &mut HashMap<SocketAddr, AddrBookEntry>,
+    now: u64,
+    target_len: usize,
+    untried_only: bool,
+) -> Vec<SocketAddr> {
     let stale_cutoff = now.saturating_sub(14 * 86_400);
-    book.retain(|_addr, entry| {
+    let mut evicted = Vec::new();
+    book.retain(|addr, entry| {
         let last_activity = entry
             .last_success
             .max(entry.last_failure)
             .max(entry.last_seen);
-        if last_activity == 0 {
-            return true;
+        let keep = if last_activity == 0 {
+            true
+        } else if entry.successes == 0 && last_activity < stale_cutoff {
+            false
+        } else {
+            !(entry.failures >= 8
+                && entry.last_success == 0
+                && last_activity < now.saturating_sub(86_400))
+        };
+        if !keep {
+            evicted.push(*addr);
         }
-        if entry.successes == 0 && last_activity < stale_cutoff {
-            return false;
-        }
-        if entry.failures >= 8
-            && entry.last_success == 0
-            && last_activity < now.saturating_sub(86_400)
-        {
-            return false;
-        }
-        true
+        keep
     });
 
-    if book.len() <= ADDR_BOOK_MAX {
-        return;
+    if book.len() <= target_len {
+        return evicted;
     }
 
-    let mut scored: Vec<(SocketAddr, i64)> = book
+    // Prefer evicting untried entries (`successes == 0`) first so gossip spam cannot displace
+    // proven peers, while still preventing the table from permanently freezing at ADDR_BOOK_MAX.
+    let mut scored: Vec<(SocketAddr, u8, i64)> = book
         .iter()
-        .map(|(addr, entry)| (*addr, addr_score(entry, now, i32::MIN)))
+        .filter(|(_, entry)| !untried_only || entry.successes == 0)
+        .map(|(addr, entry)| {
+            let untried_rank = if entry.successes == 0 { 0u8 } else { 1u8 };
+            (*addr, untried_rank, addr_score(entry, now, i32::MIN))
+        })
         .collect();
-    scored.sort_by_key(|a| a.1);
-    let excess = book.len().saturating_sub(ADDR_BOOK_MAX);
-    for (addr, _) in scored.into_iter().take(excess) {
-        book.remove(&addr);
+    scored.sort_by_key(|(_, rank, score)| (*rank, *score));
+    let excess = book.len().saturating_sub(target_len);
+    for (addr, _, _) in scored.into_iter().take(excess) {
+        if book.remove(&addr).is_some() {
+            evicted.push(addr);
+        }
     }
+    evicted
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1880,11 +1917,30 @@ pub(crate) fn trim_process_memory() {
 
 #[cfg(unix)]
 fn set_restrictive_umask() {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    type ModeT = u16;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    type ModeT = u32;
+
     extern "C" {
-        fn umask(mask: u32) -> u32;
+        fn umask(mask: ModeT) -> ModeT;
     }
     unsafe {
-        let _ = umask(0o077);
+        let _ = umask(0o077 as ModeT);
     }
 }
 
@@ -2314,7 +2370,11 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     format!("failed to open snapshot {}: {err}", in_path.display())
                 })?;
                 let summary = chainstate
-                    .import_snapshot(network, file)
+                    .import_snapshot_with_checksum(
+                        &params,
+                        file,
+                        config.snapshot_expected_checksum.as_deref(),
+                    )
                     .map_err(|err| err.to_string())?;
                 // Mark blocks dir as pruned so `--reindex` refuses destructive re-index
                 // when historical block flatfiles are not present.
@@ -4773,16 +4833,7 @@ fn save_mempool_file(path: &Path, entries: &[(Hash256, Vec<u8>)]) -> Result<usiz
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|err| err.to_string())?;
-    }
-    Ok(())
+    wallet::write_private_file_atomic(path, bytes).map_err(|err| err.to_string())
 }
 
 fn persist_peers_loop(addr_book: Arc<AddrBook>, path: PathBuf) {
@@ -5427,13 +5478,7 @@ async fn resolve_seed_addresses(params: &ChainParams) -> Result<Vec<SocketAddr>,
 }
 
 pub(crate) fn is_routable_peer_addr(addr: SocketAddr, default_port: u16) -> bool {
-    if addr.port() != default_port {
-        return false;
-    }
-    match addr.ip() {
-        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast(),
-        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast(),
-    }
+    addr.port() == default_port && p2p::is_globally_routable_ip(addr.ip())
 }
 
 pub(crate) fn harvest_addr_payload(
@@ -11208,9 +11253,6 @@ fn purge_mempool_for_connected_block(
     block: &Block,
     txids: &[Hash256],
 ) -> Result<MempoolPurgeOutcome, String> {
-    if block.transactions.len() <= 1 {
-        return Ok(MempoolPurgeOutcome::default());
-    }
     if txids.len() != block.transactions.len() {
         return Err("transaction id cache mismatch".to_string());
     }
@@ -11218,30 +11260,12 @@ fn purge_mempool_for_connected_block(
     let mut guard = mempool
         .lock()
         .map_err(|_| "mempool lock poisoned".to_string())?;
-    let mut mined: HashSet<Hash256> = HashSet::new();
-    let mut conflicts: HashSet<Hash256> = HashSet::new();
-    for (txid, tx) in txids
-        .iter()
-        .copied()
-        .skip(1)
-        .zip(block.transactions.iter().skip(1))
-    {
-        mined.insert(txid);
-        for input in &tx.vin {
-            if let Some(conflict) = guard.spender(&input.prevout) {
-                if !mined.contains(&conflict) {
-                    conflicts.insert(conflict);
-                }
-            }
-        }
-    }
+    let next_height = block_height.saturating_add(1);
+    let purged = guard.purge_for_block(block, Some(txids), next_height);
 
     let mut outcome = MempoolPurgeOutcome::default();
-    for txid in mined {
-        let Some(entry) = guard.remove(&txid) else {
-            continue;
-        };
-        outcome.removed_txids.push(txid);
+    for entry in purged.mined {
+        outcome.removed_txids.push(entry.txid);
         outcome.mined_entries.push(fee_estimator::BlockTxInfo {
             fee: entry.fee,
             size: entry.size(),
@@ -11250,15 +11274,12 @@ fn purge_mempool_for_connected_block(
             was_clear_at_entry: entry.was_clear_at_entry,
         });
     }
-    for txid in conflicts {
-        let removed = guard.remove_with_descendants(&txid);
-        if removed.is_empty() {
-            continue;
-        }
-        outcome
-            .removed_txids
-            .extend(removed.iter().map(|entry| entry.txid));
-    }
+    outcome
+        .removed_txids
+        .extend(purged.conflicted.into_iter().map(|entry| entry.txid));
+    outcome
+        .removed_txids
+        .extend(purged.expired.into_iter().map(|entry| entry.txid));
 
     Ok(outcome)
 }
@@ -11643,6 +11664,7 @@ where
     let mut db_info_keys = false;
     let mut db_integrity = false;
     let mut snapshot_action: Option<SnapshotAction> = None;
+    let mut snapshot_expected_checksum: Option<String> = None;
     let mut scan_flatfiles = false;
     let mut scan_supply = false;
     let mut scan_fluxnodes = false;
@@ -11902,6 +11924,22 @@ where
                     .next()
                     .ok_or_else(|| format!("missing value for --params-dir\n{}", usage()))?;
                 params_dir = Some(PathBuf::from(value));
+            }
+            "--expected-checksum" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --expected-checksum\n{}", usage()))?;
+                snapshot_expected_checksum = Some(value);
+            }
+            arg if arg.starts_with("--expected-checksum=") => {
+                let value = arg.trim_start_matches("--expected-checksum=");
+                if value.is_empty() {
+                    return Err(format!(
+                        "missing value for --expected-checksum\n{}",
+                        usage()
+                    ));
+                }
+                snapshot_expected_checksum = Some(value.to_string());
             }
             "--profile" => {
                 let value = args
@@ -13752,6 +13790,7 @@ where
         db_info_keys,
         db_integrity,
         snapshot_action,
+        snapshot_expected_checksum,
         miner_address,
         tx_confirm_target,
         scan_flatfiles,
@@ -15190,11 +15229,23 @@ mod tests {
             }
             _ => panic!("expected Run"),
         }
-        match parse(&["snapshot", "import", "/tmp/snap.fluxsnap"]).expect("snapshot import") {
+        match parse(&[
+            "snapshot",
+            "import",
+            "/tmp/snap.fluxsnap",
+            "--expected-checksum",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ])
+        .expect("snapshot import")
+        {
             CliAction::Run(cfg) => {
                 assert_eq!(
                     cfg.snapshot_action,
                     Some(SnapshotAction::Import(PathBuf::from("/tmp/snap.fluxsnap")))
+                );
+                assert_eq!(
+                    cfg.snapshot_expected_checksum.as_deref(),
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
                 );
             }
             _ => panic!("expected Run"),
@@ -15523,6 +15574,7 @@ mod tests {
                 txid,
                 tx,
                 modified_size: raw.len(),
+                sigops: 0,
                 raw,
                 time: 100,
                 height: 10,
@@ -15838,5 +15890,73 @@ mod tests {
             _ => panic!("expected CliAction::Run"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn addr_book_rejects_unroutable_separates_v4_v6_buckets_and_evicts_untried_at_cap() {
+        assert!(!is_routable_peer_addr(
+            "10.0.0.1:16125".parse().unwrap(),
+            16125
+        ));
+        assert!(!is_routable_peer_addr(
+            "192.168.1.5:16125".parse().unwrap(),
+            16125
+        ));
+        assert!(!is_routable_peer_addr(
+            "[fc00::1]:16125".parse().unwrap(),
+            16125
+        ));
+        assert!(is_routable_peer_addr(
+            "45.33.32.156:16125".parse().unwrap(),
+            16125
+        ));
+
+        // IPv4 and IPv6 netgroup keys must never collide even when low bits match.
+        let v4: SocketAddr = "32.1.0.1:16125".parse().unwrap(); // 0x2001
+        let v6: SocketAddr = "[0000:2001::1]:16125".parse().unwrap();
+        assert_ne!(addr_bucket_key(&v4), addr_bucket_key(&v6));
+
+        let book = AddrBook::default();
+        assert_eq!(
+            book.insert_many(vec![
+                "10.0.0.1:16125".parse().unwrap(),
+                "127.0.0.1:16125".parse().unwrap(),
+                "192.168.1.1:16125".parse().unwrap(),
+                "[fd00::1]:16125".parse().unwrap(),
+            ]),
+            0
+        );
+
+        // Fill table to ADDR_BOOK_MAX with untried entries plus one proven entry, then verify
+        // a newly learned peer can evict an untried entry while preserving the proven peer.
+        let proven: SocketAddr = "1.1.1.1:16125".parse().unwrap();
+        book.record_success_raw(proven, 3_200_000, 170021);
+        {
+            let mut guard = book.entries.lock().unwrap();
+            let now = unix_now_secs();
+            for i in 0..(ADDR_BOOK_MAX - 1) {
+                let a = ((i / 250) % 100) as u8 + 11; // 11..=110 (skip 10, 100.64)
+                let a = if a == 100 || a == 127 { 111 } else { a };
+                let b = ((i / 10) % 250) as u8 + 1;
+                let c = (i % 10) as u8 + 1;
+                let d = ((i / 25000) % 250) as u8 + 1;
+                let addr = SocketAddr::from(([a, b, c, d], 16125));
+                guard.insert(
+                    addr,
+                    AddrBookEntry {
+                        last_seen: now,
+                        failures: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(guard.len(), ADDR_BOOK_MAX);
+        }
+        let fresh: SocketAddr = "8.8.8.8:16125".parse().unwrap();
+        assert_eq!(book.insert_many(vec![fresh]), 1);
+        let guard = book.entries.lock().unwrap();
+        assert_eq!(guard.len(), ADDR_BOOK_MAX);
+        assert!(guard.contains_key(&fresh));
+        assert!(guard.contains_key(&proven));
     }
 }

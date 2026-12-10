@@ -164,6 +164,7 @@ const RPC_METHODS: &[&str] = &[
     "getblockchaininfo",
     "getdifficulty",
     "getchaintips",
+    "reconsiderblock",
     "getblocksubsidy",
     "getblockhashes",
     "createrawtransaction",
@@ -1098,6 +1099,17 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
             write_http_response(&mut stream, &response).await?;
             return Ok(());
         }
+        if request.method == "GET" && !is_read_only_daemon_get_method(&method) {
+            let body = rpc_error(
+                Value::Null,
+                RPC_INVALID_REQUEST,
+                "GET is only allowed for read-only /daemon/ methods; use POST",
+            )
+            .to_string();
+            let response = build_response("405 Method Not Allowed", "application/json", &body);
+            write_http_response(&mut stream, &response).await?;
+            return Ok(());
+        }
         let rpc_response = if method == "getblocktemplate" {
             let params = if request.method == "GET" {
                 parse_query_params(request.query.as_deref().unwrap_or(""))
@@ -1346,12 +1358,81 @@ async fn handle_json_rpc_getblocktemplate_longpoll<
     Ok(Some(rpc_response))
 }
 
+fn is_read_only_daemon_get_method(method: &str) -> bool {
+    matches!(
+        method,
+        "getinfo"
+            | "getblockchaininfo"
+            | "getblockcount"
+            | "getbestblockhash"
+            | "getblockhash"
+            | "getblock"
+            | "getblockheader"
+            | "getblocktemplate"
+            | "getrawtransaction"
+            | "gettxout"
+            | "gettxoutsetinfo"
+            | "getmempoolinfo"
+            | "getrawmempool"
+            | "getmempoolentry"
+            | "getmempoolancestors"
+            | "getmempooldescendants"
+            | "getnetworkinfo"
+            | "getpeerinfo"
+            | "getconnectioncount"
+            | "getnettotals"
+            | "getmininginfo"
+            | "getdifficulty"
+            | "getnetworkhashps"
+            | "getnetworksolps"
+            | "getlocalsolps"
+            | "getblocksubsidy"
+            | "getfluxnodecount"
+            | "getfluxnodestatus"
+            | "listfluxnodes"
+            | "viewdeterministiczelnodelist"
+            | "getzelnodestatus"
+            | "listzelnodes"
+            | "getdoslist"
+            | "getstartlist"
+            | "getbenchmarks"
+            | "getbenchstatus"
+            | "validateaddress"
+            | "z_validateaddress"
+            | "estimatesmartfee"
+            | "estimatefee"
+            | "getaddressbalance"
+            | "getaddressutxos"
+            | "getaddresstxids"
+            | "getaddressdeltas"
+            | "getaddressmempool"
+            | "getspentinfo"
+            | "help"
+            | "uptime"
+            | "ping"
+            | "getchainwork"
+            | "getchaintips"
+            | "getdeprecationinfo"
+            | "getmemoryinfo"
+            | "gettxoutproof"
+            | "verifytxoutproof"
+            | "decoderawtransaction"
+            | "decodescript"
+    )
+}
+
 fn handle_daemon_request<S: fluxd_storage::KeyValueStore + 'static>(
     method: &str,
     request: &HttpRequest,
     ctx: &RpcContext<S>,
 ) -> Result<Value, RpcError> {
     let params = if request.method == "GET" {
+        if !is_read_only_daemon_get_method(method) {
+            return Err(RpcError::new(
+                RPC_INVALID_REQUEST,
+                "GET is only allowed for read-only /daemon/ methods; use POST",
+            ));
+        }
         parse_query_params(request.query.as_deref().unwrap_or(""))?
     } else if request.method == "POST" {
         parse_body_params(&request.body)?
@@ -1645,6 +1726,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "getblockchaininfo" => rpc_getblockchaininfo(chainstate, params, chain_params, data_dir),
         "getdifficulty" => rpc_getdifficulty(chainstate, params, chain_params),
         "getchaintips" => rpc_getchaintips(chainstate, params),
+        "reconsiderblock" => rpc_reconsiderblock(chainstate, write_lock, params),
         "getblocksubsidy" => rpc_getblocksubsidy(chainstate, params, chain_params),
         "getblockhashes" => rpc_getblockhashes(chainstate, params),
         "createrawtransaction" => rpc_createrawtransaction(chainstate, params, chain_params),
@@ -6808,6 +6890,32 @@ fn rpc_getdifficulty<S: fluxd_storage::KeyValueStore>(
         .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "difficulty out of range"))
 }
 
+fn rpc_reconsiderblock<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if params.len() != 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "reconsiderblock expects 1 parameter: blockhash",
+        ));
+    }
+    let hash = parse_hash(&params[0])?;
+    let _write_guard = write_lock
+        .lock()
+        .map_err(|_| map_internal("chainstate write lock poisoned"))?;
+    if chainstate
+        .header_entry(&hash)
+        .map_err(map_internal)?
+        .is_none()
+    {
+        return Err(RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"));
+    }
+    chainstate.reconsider_block(&hash).map_err(map_internal)?;
+    Ok(Value::Null)
+}
+
 fn rpc_getchaintips<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     params: Vec<Value>,
@@ -11682,13 +11790,14 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let mut total_unconfirmed_zat: i64 = 0;
     let mut funded_count: usize = 0;
 
-    let upsert = |vaults: &mut Vec<crate::ssp::PqVaultRecord>, rec: crate::ssp::PqVaultRecord| {
+    let upsert = |vaults: &mut Vec<crate::ssp::PqVaultRecord>,
+                  mut rec: crate::ssp::PqVaultRecord| {
         if let Some(prev) = vaults.iter_mut().find(|v| v.address == rec.address) {
             prev.derivation_index = rec.derivation_index;
-            prev.redeem_script_hex = rec.redeem_script_hex;
-            prev.commits_hex = rec.commits_hex;
-            prev.pubkeys_hex = rec.pubkeys_hex;
-            prev.preimages_hex = rec.preimages_hex;
+            prev.redeem_script_hex = std::mem::take(&mut rec.redeem_script_hex);
+            prev.commits_hex = std::mem::take(&mut rec.commits_hex);
+            prev.pubkeys_hex = std::mem::take(&mut rec.pubkeys_hex);
+            prev.preimages_hex = std::mem::take(&mut rec.preimages_hex);
             if rec.archived {
                 prev.archived = true;
             }
@@ -12497,7 +12606,7 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
     let pq_vaults = crate::pq_vault::PqVaultStore::load_readonly(&data_dir)
         .ok()
         .flatten()
-        .map(|s| s.vaults)
+        .map(|mut s| std::mem::take(&mut s.vaults))
         .unwrap_or_default();
 
     Ok(json!({
@@ -23647,6 +23756,7 @@ mod tests {
                 fee: 0,
                 value_in: 0,
                 modified_size: 0,
+                sigops: 0,
                 priority: 0.0,
                 was_clear_at_entry: true,
                 fee_delta: 0,
@@ -23665,6 +23775,7 @@ mod tests {
                 fee: 0,
                 value_in: 0,
                 modified_size: 0,
+                sigops: 0,
                 priority: 0.0,
                 was_clear_at_entry: false,
                 fee_delta: 0,
@@ -23766,6 +23877,7 @@ mod tests {
             fee: 0,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -24059,6 +24171,7 @@ mod tests {
                 fee: 100,
                 value_in: 0,
                 modified_size: 0,
+                sigops: 0,
                 priority: 0.0,
                 was_clear_at_entry: true,
                 fee_delta: 0,
@@ -27453,6 +27566,7 @@ mod tests {
             fee: 0,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -31231,6 +31345,7 @@ mod tests {
                 fee: 0,
                 value_in: 0,
                 modified_size: 0,
+                sigops: 0,
                 priority: 0.0,
                 was_clear_at_entry: true,
                 fee_delta: 0,
@@ -31331,6 +31446,7 @@ mod tests {
                 fee: 0,
                 value_in: 0,
                 modified_size: 0,
+                sigops: 0,
                 priority: 0.0,
                 was_clear_at_entry: false,
                 fee_delta: 0,
@@ -31444,6 +31560,7 @@ mod tests {
                 fee: 0,
                 value_in: 0,
                 modified_size: 0,
+                sigops: 0,
                 priority: 0.0,
                 was_clear_at_entry: true,
                 fee_delta: 0,
@@ -32021,6 +32138,7 @@ mod tests {
             fee: 0,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -32128,6 +32246,7 @@ mod tests {
             fee: 100,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -32237,6 +32356,7 @@ mod tests {
             fee: 0,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -32351,6 +32471,7 @@ mod tests {
             fee: 100,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -32513,6 +32634,7 @@ mod tests {
             fee: 0,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -32621,6 +32743,7 @@ mod tests {
             fee: 0,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -32759,6 +32882,7 @@ mod tests {
             fee: 100,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -32849,6 +32973,7 @@ mod tests {
             fee: 0,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -33022,6 +33147,7 @@ mod tests {
             fee: 0,
             value_in: 0,
             modified_size: 0,
+            sigops: 0,
             priority: 0.0,
             was_clear_at_entry: true,
             fee_delta: 0,
@@ -34400,6 +34526,7 @@ mod tests {
                     fee: 0,
                     value_in: 0,
                     modified_size: 0,
+                    sigops: 0,
                     priority,
                     was_clear_at_entry: true,
                     fee_delta: 0,
@@ -36713,6 +36840,104 @@ mod hardening_tests {
             vec![json!(first_bak.to_string_lossy().to_string())]
         )
         .is_err());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn daemon_get_allowlist_blocks_secret_and_mutating_methods() {
+        assert!(is_read_only_daemon_get_method("getinfo"));
+        assert!(is_read_only_daemon_get_method("getblockchaininfo"));
+        assert!(is_read_only_daemon_get_method("getblockcount"));
+        assert!(is_read_only_daemon_get_method("getfluxnodecount"));
+
+        for forbidden in [
+            "getpqseed",
+            "dumpprivkey",
+            "dumpwallet",
+            "sendtoaddress",
+            "z_sendmany",
+            "encryptwallet",
+            "walletpassphrase",
+            "spendpqvault",
+            "sspsend",
+            "stop",
+            "setban",
+            "addnode",
+            "submitblock",
+            "invalidateblock",
+            "reconsiderblock",
+        ] {
+            assert!(
+                !is_read_only_daemon_get_method(forbidden),
+                "GET /daemon/{forbidden} must be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_reconsiderblock_clears_failed_header_and_rejects_unknown_hash() {
+        let (chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+        let write_lock = Mutex::new(());
+
+        let unknown = hash256_to_hex(&[0xab; 32]);
+        let err = rpc_reconsiderblock(&chainstate, &write_lock, vec![json!(unknown)])
+            .expect_err("unknown hash must return Block not found");
+        assert_eq!(err.code, RPC_INVALID_ADDRESS_OR_KEY);
+
+        let genesis_tip = chainstate.best_block().unwrap().expect("genesis tip");
+        let genesis_entry = chainstate
+            .header_entry(&genesis_tip.hash)
+            .unwrap()
+            .expect("genesis header entry");
+        let child = fluxd_primitives::block::BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: genesis_tip.hash,
+            merkle_root: [0x22; 32],
+            final_sapling_root: [0u8; 32],
+            time: genesis_entry.time + 120,
+            bits: genesis_entry.bits,
+            nonce: [0x01; 32],
+            solution: vec![0xaa; 32],
+            nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let child_hash = child.hash();
+        let mut insert_batch = fluxd_storage::WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[child], &params.consensus, &mut insert_batch, false)
+            .expect("insert child header");
+        chainstate
+            .commit_batch(insert_batch)
+            .expect("commit child header");
+        let mut fail_batch = fluxd_storage::WriteBatch::new();
+        chainstate
+            .mark_header_failed(&mut fail_batch, &child_hash)
+            .expect("mark header failed");
+        chainstate
+            .commit_batch(fail_batch)
+            .expect("commit failed flag");
+        assert!(chainstate
+            .header_entry(&child_hash)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+
+        let result = rpc_reconsiderblock(
+            &chainstate,
+            &write_lock,
+            vec![json!(hash256_to_hex(&child_hash))],
+        )
+        .expect("reconsiderblock");
+        assert_eq!(result, Value::Null);
+        assert!(
+            !chainstate
+                .header_entry(&child_hash)
+                .unwrap()
+                .unwrap()
+                .is_failed(),
+            "reconsiderblock must clear the validation-failed header flag"
+        );
 
         let _ = fs::remove_dir_all(&data_dir);
     }

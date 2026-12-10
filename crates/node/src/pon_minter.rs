@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fluxd_chainstate::state::ChainState;
+use fluxd_chainstate::state::{ChainState, ChainStateError};
 use fluxd_chainstate::validation::{validate_block_with_txids, ValidationFlags};
 use fluxd_consensus::constants::{MAX_BLOCK_SIGOPS, MAX_BLOCK_SIZE};
 use fluxd_consensus::money::CENT;
@@ -32,13 +32,14 @@ use fluxd_primitives::block::{Block, BlockHeader, PON_VERSION};
 use fluxd_primitives::hash::sha256d;
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{Transaction, TxIn, TxOut, SAPLING_VERSION_GROUP_ID};
-use fluxd_script::interpreter::script_sigop_count;
 use fluxd_storage::KeyValueStore;
 use tokio::sync::{broadcast, watch, Notify};
 
 use crate::active_fluxnode::ActiveFluxnodeIdentity;
 use crate::fee_estimator::FeeEstimator;
-use crate::mempool::{Mempool, MempoolPolicy};
+use crate::mempool::{
+    fluxnode_tx_collateral, revalidate_mempool_tx_for_block, Mempool, MempoolPolicy, MempoolPrevout,
+};
 use crate::p2p::PeerRegistry;
 use crate::stats::hash256_to_hex;
 
@@ -180,7 +181,7 @@ pub fn select_mempool_txs_cpfp(
         if entry.tx.fluxnode.is_some() {
             modified_fee = modified_fee.max(CENT);
         }
-        let sigops = tx_legacy_sigops(&entry.tx);
+        let sigops = entry.sigops;
         raw_nodes.insert(
             entry.txid,
             CandidateNode {
@@ -423,6 +424,7 @@ fn collect_ancestors_topo(
 /// - `vout[0]` = `dev_fund_address` receiving `(block_subsidy - sum(fluxnode_payouts)) + total_fees`
 /// - `vout[1..]` = deterministic FluxNode tier payouts (Cumulus, Nimbus, Stratus), followed by
 ///   exchange / foundation / swap-pool outputs if active at `next_height`.
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn build_pon_block<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -433,6 +435,33 @@ pub fn build_pon_block<S: KeyValueStore>(
     next_height: i32,
     block_time: u32,
     bits: u32,
+) -> Result<(Block, Vec<Hash256>, i64), String> {
+    build_pon_block_inner(
+        chainstate,
+        mempool,
+        mempool_policy,
+        chain_params,
+        identity,
+        prev_hash,
+        next_height,
+        block_time,
+        bits,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pon_block_inner<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    chain_params: &ChainParams,
+    identity: &ActiveFluxnodeIdentity,
+    prev_hash: Hash256,
+    next_height: i32,
+    block_time: u32,
+    bits: u32,
+    include_mempool: bool,
 ) -> Result<(Block, Vec<Hash256>, i64), String> {
     let sapling_active = network_upgrade_active(
         next_height,
@@ -550,7 +579,7 @@ pub fn build_pon_block<S: KeyValueStore>(
         .saturating_sub(COINBASE_SIZE_OVERHEAD);
     let max_tx_sigops = MAX_BLOCK_SIGOPS.saturating_sub(COINBASE_SIGOP_RESERVE);
 
-    let selection = {
+    let selection = if include_mempool {
         let guard = mempool
             .lock()
             .map_err(|_| "mempool lock poisoned".to_string())?;
@@ -563,6 +592,12 @@ pub fn build_pon_block<S: KeyValueStore>(
             max_tx_sigops,
             0,
         )?
+    } else {
+        CpfpSelection {
+            mempool_revision: 0,
+            transactions: Vec::new(),
+            total_fees: 0,
+        }
     };
 
     let coinbase = build_coinbase(selection.total_fees)?;
@@ -612,8 +647,106 @@ pub fn build_pon_block<S: KeyValueStore>(
     Ok((block, txids, selection.total_fees))
 }
 
+/// Revalidates every non-coinbase transaction from a failed PoN candidate block against the
+/// current `chainstate` in block order, evicting every failing transaction (and its mempool
+/// descendants) from `mempool` and `fee_estimator`. Returns the total number of evicted entries.
+#[allow(clippy::too_many_arguments)]
+fn evict_invalid_template_txs<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    fee_estimator: &Mutex<FeeEstimator>,
+    chain_params: &ChainParams,
+    flags: &ValidationFlags,
+    block: &Block,
+    txids: &[Hash256],
+    next_height: i32,
+    block_time: u32,
+) -> usize {
+    let mut in_block_prevouts: HashMap<OutPoint, MempoolPrevout> = HashMap::new();
+    let mut in_block_spent: HashSet<OutPoint> = HashSet::new();
+    let mut in_block_sprout_nullifiers: HashSet<Hash256> = HashSet::new();
+    let mut in_block_sapling_nullifiers: HashSet<Hash256> = HashSet::new();
+    let mut in_block_fluxnode_collaterals: HashSet<OutPoint> = HashSet::new();
+    let mut cumulative_sigops: u32 = COINBASE_SIGOP_RESERVE;
+    let mut bad_txids: Vec<Hash256> = Vec::new();
+
+    for (tx, &txid) in block.transactions.iter().skip(1).zip(txids.iter().skip(1)) {
+        match revalidate_mempool_tx_for_block(
+            chainstate,
+            &in_block_prevouts,
+            &in_block_spent,
+            &in_block_sprout_nullifiers,
+            &in_block_sapling_nullifiers,
+            &in_block_fluxnode_collaterals,
+            chain_params,
+            flags,
+            tx,
+            &txid,
+            next_height,
+            block_time as i64,
+        ) {
+            Ok(tx_sigops) if cumulative_sigops.saturating_add(tx_sigops) <= MAX_BLOCK_SIGOPS => {
+                cumulative_sigops = cumulative_sigops.saturating_add(tx_sigops);
+                for input in &tx.vin {
+                    in_block_spent.insert(input.prevout.clone());
+                }
+                for joinsplit in &tx.join_splits {
+                    for nullifier in &joinsplit.nullifiers {
+                        in_block_sprout_nullifiers.insert(*nullifier);
+                    }
+                }
+                for spend in &tx.shielded_spends {
+                    in_block_sapling_nullifiers.insert(spend.nullifier);
+                }
+                if let Some(collateral) = fluxnode_tx_collateral(tx) {
+                    in_block_fluxnode_collaterals.insert(collateral.clone());
+                }
+                for (vout_idx, output) in tx.vout.iter().enumerate() {
+                    if let Ok(index) = u32::try_from(vout_idx) {
+                        in_block_prevouts.insert(
+                            OutPoint { hash: txid, index },
+                            MempoolPrevout {
+                                value: output.value,
+                                script_pubkey: output.script_pubkey.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {
+                bad_txids.push(txid);
+            }
+        }
+    }
+
+    if bad_txids.is_empty() {
+        return 0;
+    }
+
+    let mut evicted_txids: Vec<Hash256> = Vec::new();
+    if let Ok(mut guard) = mempool.lock() {
+        for bad_txid in &bad_txids {
+            let removed = guard.remove_with_descendants(bad_txid);
+            evicted_txids.extend(removed.into_iter().map(|entry| entry.txid));
+        }
+    }
+    if !evicted_txids.is_empty() {
+        if let Ok(mut estimator) = fee_estimator.lock() {
+            for txid in &evicted_txids {
+                estimator.remove_transaction(txid);
+            }
+        }
+    }
+    evicted_txids.len()
+}
+
 /// Validates, connects, commits, purges mempool, updates fee estimator, emits ZMQ, and announces
 /// a newly minted PON block to connected P2P peers.
+///
+/// If connecting a mempool-backed candidate block fails due to a stale or invalid mempool
+/// transaction, invalid template transactions are evicted from the mempool and block assembly is
+/// retried — falling back to a coinbase-only block if necessary so the validator never loses its
+/// minting slot to a broken mempool transaction.
 #[allow(clippy::too_many_arguments)]
 pub fn mint_and_connect_pon_block<S: KeyValueStore>(
     chainstate: &ChainState<S>,
@@ -630,50 +763,97 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
     block_time: u32,
     bits: u32,
 ) -> Result<Hash256, String> {
-    let (block, txids, total_fees) = build_pon_block(
-        chainstate,
-        mempool,
-        mempool_policy,
-        chain_params,
-        identity,
-        prev_hash,
-        next_height,
-        block_time,
-        bits,
-    )?;
+    const MAX_MEMPOOL_TEMPLATE_ATTEMPTS: usize = 2;
 
-    let block_hash = block.header.hash();
-    let block_bytes = block
-        .consensus_encode()
-        .map_err(|err| format!("pon block encode failed: {err}"))?;
+    let mut include_mempool = true;
+    let mut mempool_attempts = 0usize;
 
-    // Full structural validation before taking write lock.
-    let validated_txids =
-        validate_block_with_txids(&block, next_height, &chain_params.consensus, flags)
-            .map_err(|err| format!("pon block self-validation failed: {err}"))?;
+    let (block, txids, block_hash, block_bytes, total_fees) = loop {
+        let (block, txids, total_fees) = build_pon_block_inner(
+            chainstate,
+            mempool,
+            mempool_policy,
+            chain_params,
+            identity,
+            prev_hash,
+            next_height,
+            block_time,
+            bits,
+            include_mempool,
+        )?;
 
-    // Hold write_lock across connect + tip re-check + commit so sync_chain and PONMinter never race.
-    {
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "chainstate write lock poisoned".to_string())?;
-        let current_tip = chainstate
-            .best_block()
-            .map_err(|err| format!("best_block read failed: {err}"))?;
-        if let Some(tip) = current_tip {
-            if tip.hash != prev_hash {
-                return Err(format!(
-                    "tip moved before commit (expected {}, now {})",
-                    hash256_to_hex(&prev_hash),
-                    hash256_to_hex(&tip.hash)
-                ));
+        let block_hash = block.header.hash();
+        let block_bytes = block
+            .consensus_encode()
+            .map_err(|err| format!("pon block encode failed: {err}"))?;
+
+        // Full structural validation before taking write lock.
+        let validated_txids = match validate_block_with_txids(
+            &block,
+            next_height,
+            &chain_params.consensus,
+            flags,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => {
+                if include_mempool && block.transactions.len() > 1 {
+                    mempool_attempts += 1;
+                    let evicted = evict_invalid_template_txs(
+                        chainstate,
+                        mempool,
+                        fee_estimator,
+                        chain_params,
+                        flags,
+                        &block,
+                        txids.as_slice(),
+                        next_height,
+                        block_time,
+                    );
+                    log_warn!(
+                            "PONMinter: candidate block self-validation failed at height {} ({err}); evicted {} bad mempool tx(s)",
+                            next_height,
+                            evicted
+                        );
+                    if evicted == 0 || mempool_attempts >= MAX_MEMPOOL_TEMPLATE_ATTEMPTS {
+                        log_warn!(
+                            "PONMinter: falling back to coinbase-only block at height {}",
+                            next_height
+                        );
+                        include_mempool = false;
+                    }
+                    continue;
+                }
+                return Err(format!("pon block self-validation failed: {err}"));
             }
-        } else if next_height != 0 {
-            return Err("missing best block tip for non-genesis PON block".to_string());
+        };
+
+        // Hold write_lock across connect + tip re-check + commit so sync_chain and PONMinter never race.
+        enum ConnectAttempt {
+            Committed,
+            RetryableTxFailure(String),
+            Fatal(String),
         }
 
-        let mut batch = chainstate
-            .connect_block(
+        let attempt = {
+            let _guard = write_lock
+                .lock()
+                .map_err(|_| "chainstate write lock poisoned".to_string())?;
+            let current_tip = chainstate
+                .best_block()
+                .map_err(|err| format!("best_block read failed: {err}"))?;
+            if let Some(tip) = current_tip {
+                if tip.hash != prev_hash {
+                    return Err(format!(
+                        "tip moved before commit (expected {}, now {})",
+                        hash256_to_hex(&prev_hash),
+                        hash256_to_hex(&tip.hash)
+                    ));
+                }
+            } else if next_height != 0 {
+                return Err("missing best block tip for non-genesis PON block".to_string());
+            }
+
+            match chainstate.connect_block(
                 &block,
                 next_height,
                 chain_params,
@@ -683,13 +863,61 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
                 None,
                 Some(block_bytes.as_slice()),
                 None,
-            )
-            .map_err(|err| format!("pon connect_block failed: {err}"))?;
-        chainstate.delete_unconnected_block(&mut batch, &block_hash);
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| format!("pon commit_batch failed: {err}"))?;
-    }
+            ) {
+                Ok(mut batch) => {
+                    chainstate.delete_unconnected_block(&mut batch, &block_hash);
+                    match chainstate.commit_batch(batch) {
+                        Ok(()) => ConnectAttempt::Committed,
+                        Err(err) => {
+                            ConnectAttempt::Fatal(format!("pon commit_batch failed: {err}"))
+                        }
+                    }
+                }
+                Err(
+                    err @ (ChainStateError::Store(_)
+                    | ChainStateError::FlatFile(_)
+                    | ChainStateError::CorruptIndex(_)),
+                ) => ConnectAttempt::Fatal(format!("pon connect_block failed: {err}")),
+                Err(err) if include_mempool && block.transactions.len() > 1 => {
+                    ConnectAttempt::RetryableTxFailure(err.to_string())
+                }
+                Err(err) => ConnectAttempt::Fatal(format!("pon connect_block failed: {err}")),
+            }
+        };
+
+        match attempt {
+            ConnectAttempt::Committed => {
+                break (block, txids, block_hash, block_bytes, total_fees);
+            }
+            ConnectAttempt::Fatal(msg) => return Err(msg),
+            ConnectAttempt::RetryableTxFailure(err_msg) => {
+                mempool_attempts += 1;
+                let evicted = evict_invalid_template_txs(
+                    chainstate,
+                    mempool,
+                    fee_estimator,
+                    chain_params,
+                    flags,
+                    &block,
+                    txids.as_slice(),
+                    next_height,
+                    block_time,
+                );
+                log_warn!(
+                    "PONMinter: candidate block connect_block failed at height {} ({err_msg}); evicted {} bad mempool tx(s)",
+                    next_height,
+                    evicted
+                );
+                if evicted == 0 || mempool_attempts >= MAX_MEMPOOL_TEMPLATE_ATTEMPTS {
+                    log_warn!(
+                        "PONMinter: falling back to coinbase-only block at height {}",
+                        next_height
+                    );
+                    include_mempool = false;
+                }
+            }
+        }
+    };
 
     // Purge mined txs from mempool and feed fee estimator.
     if let Ok(purge) =
@@ -706,6 +934,22 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
                     purge.mined_entries.as_slice(),
                     current_estimate,
                 );
+            }
+        }
+    }
+    // Also purge any remaining nullifier / FluxNode collateral conflicts and transactions expired
+    // at `next_height + 1`.
+    if let Ok(mut guard) = mempool.lock() {
+        let extra = guard.purge_for_block(
+            &block,
+            Some(txids.as_slice()),
+            next_height.saturating_add(1),
+        );
+        if !extra.conflicted.is_empty() || !extra.expired.is_empty() {
+            if let Ok(mut estimator) = fee_estimator.lock() {
+                for entry in extra.conflicted.iter().chain(extra.expired.iter()) {
+                    estimator.remove_transaction(&entry.txid);
+                }
             }
         }
     }
@@ -1401,24 +1645,6 @@ fn tx_is_expired(tx: &Transaction, height: i32) -> bool {
     (height as u32) > tx.expiry_height
 }
 
-fn tx_legacy_sigops(tx: &Transaction) -> u32 {
-    let input_ops: u32 = tx
-        .vin
-        .iter()
-        .map(|input| {
-            u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX)
-        })
-        .sum();
-    let output_ops: u32 = tx
-        .vout
-        .iter()
-        .map(|output| {
-            u32::try_from(script_sigop_count(&output.script_pubkey, false)).unwrap_or(u32::MAX)
-        })
-        .sum();
-    input_ops.saturating_add(output_ops)
-}
-
 fn compute_merkle_root(txids: &[Hash256]) -> Hash256 {
     if txids.is_empty() {
         return [0u8; 32];
@@ -1605,6 +1831,7 @@ mod tests {
                     hash: [0x11; 32],
                     index: 0,
                 }],
+                sigops: 0,
             })
             .expect("insert low");
         mempool
@@ -1626,6 +1853,7 @@ mod tests {
                     hash: [0x22; 32],
                     index: 0,
                 }],
+                sigops: 0,
             })
             .expect("insert parent");
         mempool
@@ -1647,6 +1875,7 @@ mod tests {
                     hash: parent_txid,
                     index: 0,
                 }],
+                sigops: 0,
             })
             .expect("insert child");
 
@@ -2307,6 +2536,582 @@ mod tests {
                 rank: 1,
             }
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cpfp_selector_caps_p2sh_sigops_at_max_block_sigops() {
+        use crate::mempool::build_mempool_entry;
+        use fluxd_chainstate::utxo::UtxoEntry;
+        use fluxd_primitives::hash::hash160;
+
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+
+        let store = Arc::new(MemoryStore::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fluxd-pon-minter-p2sh-sigops-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let blocks_store =
+            FlatFileStore::new(tmp_dir.join("blocks"), 16 * 1024 * 1024).expect("blocks store");
+        let undo_store =
+            FlatFileStore::new(tmp_dir.join("undo"), 16 * 1024 * 1024).expect("undo store");
+        let chainstate = ChainState::new(store, blocks_store, undo_store);
+
+        let genesis_coinbase = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: genesis_coinbase.txid().expect("genesis txid"),
+                final_sapling_root: [0u8; 32],
+                time: params.consensus.genesis_time as u32,
+                bits: 0x200f_0f0f,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![genesis_coinbase],
+        };
+        let genesis_bytes = genesis.consensus_encode().expect("encode genesis");
+        params.consensus.hash_genesis_block = genesis.header.hash();
+
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_script: true,
+            check_shielded: false,
+            ..Default::default()
+        };
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate.commit_batch(hdr_batch).expect("commit header");
+        let conn = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&genesis_bytes),
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(conn).expect("commit genesis");
+
+        // Build a valid P2SH redeem script carrying 3,000 P2SH sigops and 0 legacy sigops:
+        // OP_1 OP_IF OP_1 OP_ELSE <150x OP_CHECKMULTISIG> OP_ENDIF.
+        let mut redeem = vec![0x51, 0x63, 0x51, 0x67];
+        redeem.extend(std::iter::repeat_n(0xaeu8, 150));
+        redeem.push(0x68);
+        let mut p2sh_spk = Vec::with_capacity(23);
+        p2sh_spk.push(0xa9);
+        p2sh_spk.push(0x14);
+        p2sh_spk.extend_from_slice(&hash160(&redeem));
+        p2sh_spk.push(0x87);
+
+        let mut script_sig = Vec::with_capacity(2 + redeem.len());
+        script_sig.push(0x4c); // OP_PUSHDATA1
+        script_sig.push(redeem.len() as u8);
+        script_sig.extend_from_slice(&redeem);
+
+        let policy = MempoolPolicy::standard(1_000, false);
+        let mut mempool = Mempool::new(10 * 1024 * 1024);
+
+        // Insert 3 transactions, each spending 3 P2SH inputs = 9,000 P2SH sigops (0 legacy sigops).
+        // Total across all 3 = 27,000 > MAX_BLOCK_SIGOPS (20,000).
+        for tx_idx in 0u8..3u8 {
+            let mut vin = Vec::new();
+            let mut utxo_batch = WriteBatch::new();
+            for inp_idx in 0u32..3u32 {
+                let outpoint = OutPoint {
+                    hash: [0x40 + tx_idx; 32],
+                    index: inp_idx,
+                };
+                let utxo = UtxoEntry {
+                    value: 50_000,
+                    script_pubkey: p2sh_spk.clone(),
+                    height: 0,
+                    is_coinbase: false,
+                };
+                utxo_batch.put(
+                    Column::Utxo,
+                    OutPointKey::new(&outpoint).as_bytes(),
+                    utxo.encode(),
+                );
+                vin.push(TxIn {
+                    prevout: outpoint,
+                    script_sig: script_sig.clone(),
+                    sequence: u32::MAX,
+                });
+            }
+            chainstate.commit_batch(utxo_batch).expect("commit utxos");
+
+            let tx = Transaction {
+                f_overwintered: false,
+                version: 1,
+                version_group_id: 0,
+                vin,
+                vout: vec![TxOut {
+                    value: 140_000 - i64::from(tx_idx) * 1_000,
+                    script_pubkey: vec![0x51], // 0 legacy sigops
+                }],
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: None,
+            };
+            let raw = tx.consensus_encode().expect("encode tx");
+            let entry = build_mempool_entry(
+                &chainstate,
+                &HashMap::new(),
+                &params,
+                &flags,
+                &policy,
+                tx,
+                raw,
+                false,
+            )
+            .expect("build P2SH mempool entry");
+            assert_eq!(entry.sigops, 9_000);
+            mempool.insert(entry).expect("insert into mempool");
+        }
+
+        let selection = select_mempool_txs_cpfp(
+            &mempool,
+            &policy,
+            1,
+            i64::from(params.consensus.genesis_time) + 30,
+            1_000_000,
+            MAX_BLOCK_SIGOPS,
+            0,
+        )
+        .expect("cpfp selection");
+
+        // Must select at most 2 txs (18,000 <= 20,000), NEVER all 3 (27,000 > 20,000).
+        assert_eq!(selection.transactions.len(), 2);
+        let total_selected_sigops: u32 = selection.transactions.iter().map(|t| t.sigops).sum();
+        assert_eq!(total_selected_sigops, 18_000);
+        assert!(total_selected_sigops <= MAX_BLOCK_SIGOPS);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pon_minter_evicts_bad_mempool_tx_and_falls_back_to_coinbase_only() {
+        use crate::mempool::build_mempool_entry;
+        use fluxd_chainstate::utxo::UtxoEntry;
+
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+        params.consensus.checkpoints.clear();
+
+        let store = Arc::new(MemoryStore::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fluxd-pon-minter-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let blocks_store =
+            FlatFileStore::new(tmp_dir.join("blocks"), 16 * 1024 * 1024).expect("blocks store");
+        let undo_store =
+            FlatFileStore::new(tmp_dir.join("undo"), 16 * 1024 * 1024).expect("undo store");
+        let chainstate = ChainState::new(store, blocks_store, undo_store);
+
+        let genesis_coinbase = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let genesis_time = params.consensus.genesis_time as u32;
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: genesis_coinbase.txid().expect("genesis txid"),
+                final_sapling_root: [0u8; 32],
+                time: genesis_time,
+                bits: 0x200f_0f0f,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![genesis_coinbase],
+        };
+        let genesis_hash = genesis.header.hash();
+        let genesis_bytes = genesis.consensus_encode().expect("encode genesis");
+        params.consensus.hash_genesis_block = genesis_hash;
+
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_script: true,
+            check_shielded: false,
+            ..Default::default()
+        };
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate.commit_batch(hdr_batch).expect("commit header");
+        let conn = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&genesis_bytes),
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(conn).expect("commit genesis");
+
+        // Register active confirmed FluxNode.
+        let secret = [0x42u8; 32];
+        let wif = secret_key_to_wif(&secret, Network::Regtest, true);
+        let collateral = OutPoint {
+            hash: [0x99u8; 32],
+            index: 0,
+        };
+        let cfg = ActiveFluxnodeConfig {
+            enabled: true,
+            privkey_wif: Some(wif),
+            outpoint_hash: Some(hash256_to_hex(&collateral.hash)),
+            outpoint_index: Some(collateral.index),
+            arcane: false,
+            pon_minter: true,
+        };
+        let identity =
+            ActiveFluxnodeIdentity::from_config(&cfg, Network::Regtest).expect("active identity");
+        let rec = make_record(
+            collateral.clone(),
+            &identity.public_key_bytes,
+            FluxnodeStatus::Confirmed,
+        );
+        let mut fn_batch = WriteBatch::new();
+        fn_batch.put(
+            Column::FluxnodeKey,
+            rec.operator_pubkey.0,
+            identity.public_key_bytes.clone(),
+        );
+        fn_batch.put(
+            Column::Fluxnode,
+            OutPointKey::new(&collateral).as_bytes(),
+            rec.encode(),
+        );
+
+        // Seed a valid spendable UTXO for `good_tx`.
+        let good_prevout = OutPoint {
+            hash: [0x55; 32],
+            index: 0,
+        };
+        fn_batch.put(
+            Column::Utxo,
+            OutPointKey::new(&good_prevout).as_bytes(),
+            UtxoEntry {
+                value: 100_000,
+                script_pubkey: vec![0x51],
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate
+            .commit_batch(fn_batch)
+            .expect("commit fluxnode + utxo");
+
+        let write_lock = Mutex::new(());
+        let policy = MempoolPolicy::standard(1_000, false);
+        let mempool = Mutex::new(Mempool::new(10 * 1024 * 1024));
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let (block_announce, _rx) = broadcast::channel(8);
+
+        // 1. Mixed mempool: 1 valid tx + 1 stale/broken tx spending a nonexistent UTXO.
+        let good_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: good_prevout,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 95_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let good_raw = good_tx.consensus_encode().expect("encode good_tx");
+        let good_entry = build_mempool_entry(
+            &chainstate,
+            &HashMap::new(),
+            &params,
+            &flags,
+            &policy,
+            good_tx,
+            good_raw,
+            false,
+        )
+        .expect("build good_tx");
+        let good_txid = good_entry.txid;
+
+        let bad_prevout = OutPoint {
+            hash: [0xde; 32],
+            index: 0,
+        };
+        let bad_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: bad_prevout.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 90_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let bad_txid = bad_tx.txid().expect("bad txid");
+        let bad_raw = bad_tx.consensus_encode().expect("bad raw");
+        {
+            let mut guard = mempool.lock().expect("lock mempool");
+            guard.insert(good_entry).expect("insert good");
+            guard
+                .insert(MempoolEntry {
+                    txid: bad_txid,
+                    tx: bad_tx,
+                    raw: bad_raw.clone(),
+                    time: genesis_time as u64,
+                    height: 0,
+                    fee: 20_000, // high fee so CPFP definitely picks it!
+                    value_in: 110_000,
+                    modified_size: bad_raw.len(),
+                    priority: 0.0,
+                    was_clear_at_entry: true,
+                    fee_delta: 0,
+                    priority_delta: 0.0,
+                    spent_outpoints: vec![bad_prevout],
+                    parents: Vec::new(),
+                    sigops: 0,
+                })
+                .expect("insert bad");
+        }
+
+        let b1_time = genesis_time + 30;
+        let b1_bits = chainstate
+            .next_work_required_bits(&genesis_hash, 1, b1_time as i64, &params.consensus)
+            .expect("b1 bits");
+        let minted_b1 = mint_and_connect_pon_block(
+            &chainstate,
+            &write_lock,
+            &mempool,
+            &policy,
+            &fee_estimator,
+            &params,
+            &flags,
+            &identity,
+            &block_announce,
+            genesis_hash,
+            1,
+            b1_time,
+            b1_bits,
+        )
+        .expect("minting must recover by evicting broken tx and mining good tx");
+
+        let loc1 = chainstate
+            .block_location(&minted_b1)
+            .expect("loc1")
+            .expect("some loc1");
+        let decoded1 = Block::consensus_decode(&chainstate.read_block(loc1).expect("read b1"))
+            .expect("decode b1");
+        // Block 1 contains coinbase + good_tx (bad_tx evicted!).
+        assert_eq!(decoded1.transactions.len(), 2);
+        assert_eq!(decoded1.transactions[1].txid().expect("txid"), good_txid);
+        {
+            let guard = mempool.lock().expect("lock mempool");
+            assert!(!guard.contains(&bad_txid), "bad_tx must be evicted");
+            assert!(
+                !guard.contains(&good_txid),
+                "good_tx must be purged as mined"
+            );
+            assert_eq!(guard.size(), 0);
+        }
+
+        // 2. Broken-only mempool tx (with zero valid txs): minter evicts it and mints a
+        //    coinbase-only block at height 2 without losing the slot!
+        let bad2_prevout = OutPoint {
+            hash: [0xdf; 32],
+            index: 0,
+        };
+        let bad2_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: bad2_prevout.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 80_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let bad2_txid = bad2_tx.txid().expect("bad2 txid");
+        let bad2_raw = bad2_tx.consensus_encode().expect("bad2 raw");
+        {
+            let mut guard = mempool.lock().expect("lock mempool");
+            guard
+                .insert(MempoolEntry {
+                    txid: bad2_txid,
+                    tx: bad2_tx,
+                    raw: bad2_raw.clone(),
+                    time: b1_time as u64,
+                    height: 1,
+                    fee: 25_000,
+                    value_in: 105_000,
+                    modified_size: bad2_raw.len(),
+                    priority: 0.0,
+                    was_clear_at_entry: true,
+                    fee_delta: 0,
+                    priority_delta: 0.0,
+                    spent_outpoints: vec![bad2_prevout],
+                    parents: Vec::new(),
+                    sigops: 0,
+                })
+                .expect("insert bad2");
+        }
+
+        let b2_time = b1_time + 30;
+        let b2_bits = chainstate
+            .next_work_required_bits(&minted_b1, 2, b2_time as i64, &params.consensus)
+            .expect("b2 bits");
+        let minted_b2 = mint_and_connect_pon_block(
+            &chainstate,
+            &write_lock,
+            &mempool,
+            &policy,
+            &fee_estimator,
+            &params,
+            &flags,
+            &identity,
+            &block_announce,
+            minted_b1,
+            2,
+            b2_time,
+            b2_bits,
+        )
+        .expect("minting must fall back to coinbase-only block without losing slot");
+
+        let loc2 = chainstate
+            .block_location(&minted_b2)
+            .expect("loc2")
+            .expect("some loc2");
+        let decoded2 = Block::consensus_decode(&chainstate.read_block(loc2).expect("read b2"))
+            .expect("decode b2");
+        assert_eq!(decoded2.transactions.len(), 1);
+        assert_eq!(identity.pon_blocks_minted(), 2);
+        assert!(!mempool.lock().expect("lock").contains(&bad2_txid));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

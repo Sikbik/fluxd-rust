@@ -11,10 +11,14 @@ use fluxd_consensus::money::{money_range, MAX_MONEY};
 use fluxd_consensus::params::ChainParams;
 use fluxd_consensus::upgrades::{current_epoch_branch_id, network_upgrade_active, UpgradeIndex};
 use fluxd_consensus::Hash256;
+use fluxd_primitives::block::Block;
 use fluxd_primitives::outpoint::OutPoint;
-use fluxd_primitives::transaction::Transaction;
+use fluxd_primitives::transaction::{
+    FluxnodeStartVariantV6, FluxnodeTx, FluxnodeTxV5, FluxnodeTxV6, Transaction,
+};
 use fluxd_script::interpreter::{
-    verify_script_with_precomputed, BLOCK_SCRIPT_VERIFY_FLAGS, STANDARD_SCRIPT_VERIFY_FLAGS,
+    is_p2sh, p2sh_sigop_count, script_sigop_count, verify_script_with_precomputed,
+    BLOCK_SCRIPT_VERIFY_FLAGS, STANDARD_SCRIPT_VERIFY_FLAGS,
 };
 use fluxd_script::sighash::PrecomputedTransactionData;
 use fluxd_script::standard::{classify_script_pubkey, ScriptType};
@@ -70,6 +74,72 @@ impl std::fmt::Display for MempoolError {
 impl std::error::Error for MempoolError {}
 
 pub const BIP125_MAX_REPLACEMENT_CANDIDATES: usize = 100;
+pub const MAX_MEMPOOL_ANCESTORS: usize = 25;
+pub const MAX_MEMPOOL_DESCENDANTS: usize = 25;
+pub const MAX_ANCESTOR_PACKAGE_BYTES: usize = 101 * 1024;
+pub const MAX_DESCENDANT_PACKAGE_BYTES: usize = 101 * 1024;
+
+const _: () = assert!(
+    (STANDARD_SCRIPT_VERIFY_FLAGS & BLOCK_SCRIPT_VERIFY_FLAGS) == BLOCK_SCRIPT_VERIFY_FLAGS,
+    "STANDARD_SCRIPT_VERIFY_FLAGS must be a superset of BLOCK_SCRIPT_VERIFY_FLAGS"
+);
+
+/// Returns the collateral `OutPoint` for a FluxNode START/CONFIRM transaction, or `None` for normal txs.
+pub fn fluxnode_tx_collateral(tx: &Transaction) -> Option<&OutPoint> {
+    match tx.fluxnode.as_ref()? {
+        FluxnodeTx::V5(FluxnodeTxV5::Start(start)) => Some(&start.collateral),
+        FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm)) => Some(&confirm.collateral),
+        FluxnodeTx::V6(FluxnodeTxV6::Start(start)) => match &start.variant {
+            FluxnodeStartVariantV6::Normal { collateral, .. }
+            | FluxnodeStartVariantV6::P2sh { collateral, .. } => Some(collateral),
+        },
+        FluxnodeTx::V6(FluxnodeTxV6::Confirm(confirm)) => Some(&confirm.collateral),
+    }
+}
+
+/// Returns the `sig_time` for a FluxNode START/CONFIRM transaction, or `None` for normal txs.
+pub fn fluxnode_tx_sig_time(tx: &Transaction) -> Option<u32> {
+    match tx.fluxnode.as_ref()? {
+        FluxnodeTx::V5(FluxnodeTxV5::Start(start)) => Some(start.sig_time),
+        FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm)) => Some(confirm.sig_time),
+        FluxnodeTx::V6(FluxnodeTxV6::Start(start)) => match &start.variant {
+            FluxnodeStartVariantV6::Normal { sig_time, .. }
+            | FluxnodeStartVariantV6::P2sh { sig_time, .. } => Some(*sig_time),
+        },
+        FluxnodeTx::V6(FluxnodeTxV6::Confirm(confirm)) => Some(confirm.sig_time),
+    }
+}
+
+/// Computes total consensus sigops (`legacy_sigops + p2sh_sigops`) for `tx` given each input's
+/// `prevout.script_pubkey` (matching `connect_block` in `fluxd-chainstate`).
+pub fn tx_total_sigops(tx: &Transaction, prev_scripts: &[Vec<u8>]) -> u32 {
+    let mut sigops = 0u32;
+    for input in &tx.vin {
+        sigops = sigops.saturating_add(
+            u32::try_from(script_sigop_count(&input.script_sig, false)).unwrap_or(u32::MAX),
+        );
+    }
+    for output in &tx.vout {
+        sigops = sigops.saturating_add(
+            u32::try_from(script_sigop_count(&output.script_pubkey, false)).unwrap_or(u32::MAX),
+        );
+    }
+    for (input, prev_script) in tx.vin.iter().zip(prev_scripts.iter()) {
+        if is_p2sh(prev_script) {
+            sigops = sigops.saturating_add(
+                u32::try_from(p2sh_sigop_count(prev_script, &input.script_sig)).unwrap_or(u32::MAX),
+            );
+        }
+    }
+    sigops
+}
+
+fn tx_is_expired_at_height(tx: &Transaction, next_height: i32) -> bool {
+    if tx.expiry_height == 0 || next_height < 0 {
+        return false;
+    }
+    (next_height as u32) > tx.expiry_height
+}
 
 /// Returns `true` if `tx` directly signals opt-in Replace-By-Fee per BIP 125 (`nSequence < 0xfffffffe`).
 pub fn signals_opt_in_rbf(tx: &Transaction) -> bool {
@@ -94,6 +164,7 @@ pub struct MempoolEntry {
     pub priority_delta: f64,
     pub spent_outpoints: Vec<OutPoint>,
     pub parents: Vec<Hash256>,
+    pub sigops: u32,
 }
 
 impl MempoolEntry {
@@ -155,6 +226,7 @@ pub struct Mempool {
     spent: HashMap<OutPoint, Hash256>,
     sprout_nullifiers: HashMap<Hash256, Hash256>,
     sapling_nullifiers: HashMap<Hash256, Hash256>,
+    fluxnode_by_collateral: HashMap<OutPoint, Hash256>,
     children: HashMap<Hash256, Vec<Hash256>>,
     prioritisations: HashMap<Hash256, Prioritisation>,
     orphans: HashMap<Hash256, OrphanTx>,
@@ -163,6 +235,13 @@ pub struct Mempool {
     total_bytes: usize,
     max_bytes: usize,
     revision: u64,
+}
+
+#[derive(Default)]
+pub struct BlockPurgeOutcome {
+    pub mined: Vec<MempoolEntry>,
+    pub conflicted: Vec<MempoolEntry>,
+    pub expired: Vec<MempoolEntry>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -178,6 +257,7 @@ impl Mempool {
             spent: HashMap::new(),
             sprout_nullifiers: HashMap::new(),
             sapling_nullifiers: HashMap::new(),
+            fluxnode_by_collateral: HashMap::new(),
             children: HashMap::new(),
             prioritisations: HashMap::new(),
             orphans: HashMap::new(),
@@ -187,6 +267,27 @@ impl Mempool {
             max_bytes,
             revision: 0,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.spent.clear();
+        self.sprout_nullifiers.clear();
+        self.sapling_nullifiers.clear();
+        self.fluxnode_by_collateral.clear();
+        self.children.clear();
+        self.prioritisations.clear();
+        self.orphans.clear();
+        self.orphans_by_parent.clear();
+        self.orphan_bytes = 0;
+        self.total_bytes = 0;
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    #[allow(dead_code)]
+    pub fn fluxnode_tx_for_collateral(&self, collateral: &OutPoint) -> Option<Hash256> {
+        self.fluxnode_by_collateral.get(collateral).copied()
     }
 
     pub fn revision(&self) -> u64 {
@@ -406,6 +507,97 @@ impl Mempool {
         self.revision = self.revision.saturating_add(1);
     }
 
+    fn check_package_limits(&self, entry: &MempoolEntry) -> Result<(), MempoolError> {
+        let mut ancestors: HashSet<Hash256> = HashSet::new();
+        let mut stack: Vec<Hash256> = entry
+            .parents
+            .iter()
+            .copied()
+            .filter(|parent| self.entries.contains_key(parent))
+            .collect();
+
+        let mut ancestor_bytes = entry.size();
+        while let Some(cur) = stack.pop() {
+            if !ancestors.insert(cur) {
+                continue;
+            }
+            let Some(anc_entry) = self.entries.get(&cur) else {
+                continue;
+            };
+            ancestor_bytes = ancestor_bytes.saturating_add(anc_entry.size());
+            if ancestors.len().saturating_add(1) > MAX_MEMPOOL_ANCESTORS {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::InvalidTransaction,
+                    format!(
+                        "too-long-mempool-chain: ancestor count {} exceeds limit {}",
+                        ancestors.len().saturating_add(1),
+                        MAX_MEMPOOL_ANCESTORS
+                    ),
+                ));
+            }
+            if ancestor_bytes > MAX_ANCESTOR_PACKAGE_BYTES {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::InvalidTransaction,
+                    format!(
+                        "too-long-mempool-chain: ancestor package size {} exceeds limit {}",
+                        ancestor_bytes, MAX_ANCESTOR_PACKAGE_BYTES
+                    ),
+                ));
+            }
+            for &parent in &anc_entry.parents {
+                if !ancestors.contains(&parent) && self.entries.contains_key(&parent) {
+                    stack.push(parent);
+                }
+            }
+        }
+
+        if ancestors.is_empty() {
+            return Ok(());
+        }
+
+        for &anc_txid in &ancestors {
+            let mut descendants: HashSet<Hash256> = HashSet::new();
+            let mut desc_stack: Vec<Hash256> = vec![anc_txid];
+            let mut descendant_bytes = entry.size();
+            while let Some(cur) = desc_stack.pop() {
+                if !descendants.insert(cur) {
+                    continue;
+                }
+                if let Some(desc_entry) = self.entries.get(&cur) {
+                    descendant_bytes = descendant_bytes.saturating_add(desc_entry.size());
+                }
+                if descendants.len().saturating_add(1) > MAX_MEMPOOL_DESCENDANTS {
+                    return Err(MempoolError::new(
+                        MempoolErrorKind::InvalidTransaction,
+                        format!(
+                            "too-long-mempool-chain: descendant count {} exceeds limit {}",
+                            descendants.len().saturating_add(1),
+                            MAX_MEMPOOL_DESCENDANTS
+                        ),
+                    ));
+                }
+                if descendant_bytes > MAX_DESCENDANT_PACKAGE_BYTES {
+                    return Err(MempoolError::new(
+                        MempoolErrorKind::InvalidTransaction,
+                        format!(
+                            "too-long-mempool-chain: descendant package size {} exceeds limit {}",
+                            descendant_bytes, MAX_DESCENDANT_PACKAGE_BYTES
+                        ),
+                    ));
+                }
+                if let Some(children) = self.children.get(&cur) {
+                    for &child in children {
+                        if !descendants.contains(&child) && self.entries.contains_key(&child) {
+                            desc_stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn insert(&mut self, entry: MempoolEntry) -> Result<MempoolInsertOutcome, MempoolError> {
         let mut entry = entry;
         if let Some(priority) = self.prioritisations.get(&entry.txid) {
@@ -426,6 +618,24 @@ impl Mempool {
                 MempoolErrorKind::AlreadyInMempool,
                 "transaction already in mempool",
             ));
+        }
+        let fluxnode_collateral = fluxnode_tx_collateral(&entry.tx).cloned();
+        let mut replaced_fluxnode_txid: Option<Hash256> = None;
+        if let Some(ref collateral) = fluxnode_collateral {
+            if let Some(&existing_txid) = self.fluxnode_by_collateral.get(collateral) {
+                if let Some(existing_entry) = self.entries.get(&existing_txid) {
+                    let incoming_sig_time = fluxnode_tx_sig_time(&entry.tx).unwrap_or(0);
+                    let existing_sig_time = fluxnode_tx_sig_time(&existing_entry.tx).unwrap_or(0);
+                    if incoming_sig_time > existing_sig_time {
+                        replaced_fluxnode_txid = Some(existing_txid);
+                    } else {
+                        return Err(MempoolError::new(
+                            MempoolErrorKind::ConflictingInput,
+                            "fluxnode-tx-outpoint-sigTime-older-cant-replace",
+                        ));
+                    }
+                }
+            }
         }
         for outpoint in &entry.spent_outpoints {
             if let Some(conflict) = self.spent.get(outpoint) {
@@ -466,13 +676,28 @@ impl Mempool {
                 ));
             }
         }
+        self.check_package_limits(&entry)?;
+        let mut excluded: HashSet<Hash256> = HashSet::new();
+        if let Some(old_txid) = replaced_fluxnode_txid {
+            excluded.insert(old_txid);
+        }
         if self.max_bytes > 0
-            && !self.can_fit_with_eviction(&entry, entry.modified_fee(), &HashSet::new())
+            && !self.can_fit_with_eviction(&entry, entry.modified_fee(), &excluded)
         {
             return Err(MempoolError::new(
                 MempoolErrorKind::MempoolFull,
                 "mempool full",
             ));
+        }
+
+        let mut outcome = MempoolInsertOutcome::default();
+        if let Some(old_txid) = replaced_fluxnode_txid {
+            let removed = self.remove_with_descendants(&old_txid);
+            for rem in removed {
+                outcome.evicted = outcome.evicted.saturating_add(1);
+                outcome.evicted_bytes = outcome.evicted_bytes.saturating_add(rem.size() as u64);
+                outcome.evicted_txids.push(rem.txid);
+            }
         }
 
         for outpoint in &entry.spent_outpoints {
@@ -486,6 +711,9 @@ impl Mempool {
         for spend in &entry.tx.shielded_spends {
             self.sapling_nullifiers.insert(spend.nullifier, entry.txid);
         }
+        if let Some(collateral) = fluxnode_collateral {
+            self.fluxnode_by_collateral.insert(collateral, entry.txid);
+        }
         self.total_bytes = self.total_bytes.saturating_add(entry.raw.len());
         self.entries.insert(entry.txid, entry);
         for parent in parents {
@@ -496,9 +724,11 @@ impl Mempool {
         }
         self.revision = self.revision.saturating_add(1);
 
-        let mut outcome = MempoolInsertOutcome::default();
         if self.max_bytes > 0 && self.total_bytes > self.max_bytes {
-            outcome = self.evict_to_fit();
+            let extra = self.evict_to_fit();
+            outcome.evicted = outcome.evicted.saturating_add(extra.evicted);
+            outcome.evicted_bytes = outcome.evicted_bytes.saturating_add(extra.evicted_bytes);
+            outcome.evicted_txids.extend(extra.evicted_txids);
         }
 
         if self.max_bytes > 0 && !self.entries.contains_key(&inserted_txid) {
@@ -591,6 +821,9 @@ impl Mempool {
         }
         for spend in &entry.tx.shielded_spends {
             self.sapling_nullifiers.insert(spend.nullifier, txid);
+        }
+        if let Some(collateral) = fluxnode_tx_collateral(&entry.tx) {
+            self.fluxnode_by_collateral.insert(collateral.clone(), txid);
         }
         for &parent in &entry.parents {
             let children = self.children.entry(parent).or_default();
@@ -892,6 +1125,11 @@ impl Mempool {
                 self.sapling_nullifiers.remove(&spend.nullifier);
             }
         }
+        if let Some(collateral) = fluxnode_tx_collateral(&entry.tx) {
+            if self.fluxnode_by_collateral.get(collateral) == Some(txid) {
+                self.fluxnode_by_collateral.remove(collateral);
+            }
+        }
         for parent in &entry.parents {
             let should_remove_parent = match self.children.get_mut(parent) {
                 Some(children) => {
@@ -946,6 +1184,114 @@ impl Mempool {
             }
         }
         removed
+    }
+
+    /// Removes all mempool transactions expired at `next_height`
+    /// (`expiry_height > 0 && next_height > expiry_height`) together with their descendants.
+    pub fn remove_expired(&mut self, next_height: i32) -> Vec<MempoolEntry> {
+        let expired_ids: Vec<Hash256> = self
+            .entries
+            .iter()
+            .filter_map(|(txid, entry)| {
+                if tx_is_expired_at_height(&entry.tx, next_height) {
+                    Some(*txid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut removed = Vec::new();
+        for txid in expired_ids {
+            let entries = self.remove_with_descendants(&txid);
+            for entry in entries {
+                self.prioritisations.remove(&entry.txid);
+                removed.push(entry);
+            }
+        }
+        removed
+    }
+
+    /// Purges mined transactions, conflicting transactions (transparent `vin` outpoints, Sprout
+    /// JoinSplit nullifiers, Sapling spend nullifiers, FluxNode collateral outpoints, and any
+    /// FluxNode tx whose collateral was spent by a mined transparent input) with their descendants,
+    /// plus transactions expired at `next_height` (with their descendants).
+    pub fn purge_for_block(
+        &mut self,
+        block: &Block,
+        txids: Option<&[Hash256]>,
+        next_height: i32,
+    ) -> BlockPurgeOutcome {
+        let mut outcome = BlockPurgeOutcome::default();
+
+        // 1. Remove mined transactions first (detaching unconfirmed children rather than dropping them).
+        let mut mined_ids = Vec::with_capacity(block.transactions.len());
+        for (idx, tx) in block.transactions.iter().enumerate() {
+            let txid = txids
+                .and_then(|cached| cached.get(idx).copied())
+                .or_else(|| tx.txid().ok());
+            if let Some(txid) = txid {
+                mined_ids.push(txid);
+            }
+        }
+        for txid in mined_ids {
+            if let Some(entry) = self.remove(&txid) {
+                self.prioritisations.remove(&entry.txid);
+                outcome.mined.push(entry);
+            }
+        }
+
+        // 2. Collect all remaining conflicting transactions across transparent inputs,
+        //    Sprout/Sapling nullifiers, and FluxNode collateral outpoints.
+        let mut conflicts: HashSet<Hash256> = HashSet::new();
+        for tx in &block.transactions {
+            for input in &tx.vin {
+                if let Some(&cid) = self.spent.get(&input.prevout) {
+                    conflicts.insert(cid);
+                }
+                if let Some(&cid) = self.fluxnode_by_collateral.get(&input.prevout) {
+                    conflicts.insert(cid);
+                }
+            }
+            for joinsplit in &tx.join_splits {
+                for nullifier in &joinsplit.nullifiers {
+                    if let Some(&cid) = self.sprout_nullifiers.get(nullifier) {
+                        conflicts.insert(cid);
+                    }
+                }
+            }
+            for spend in &tx.shielded_spends {
+                if let Some(&cid) = self.sapling_nullifiers.get(&spend.nullifier) {
+                    conflicts.insert(cid);
+                }
+            }
+            if let Some(collateral) = fluxnode_tx_collateral(tx) {
+                if let Some(&cid) = self.fluxnode_by_collateral.get(collateral) {
+                    conflicts.insert(cid);
+                }
+            }
+        }
+
+        for cid in conflicts {
+            let entries = self.remove_with_descendants(&cid);
+            for entry in entries {
+                self.prioritisations.remove(&entry.txid);
+                outcome.conflicted.push(entry);
+            }
+        }
+
+        // 3. Always purge transactions expired at `next_height`, even on coinbase-only blocks.
+        outcome.expired = self.remove_expired(next_height);
+
+        outcome
+    }
+
+    /// Purges mined transactions, input/nullifier/FluxNode-collateral conflicts (and descendants),
+    /// and expired transactions at `next_height` (and descendants). Returns total entries removed.
+    #[allow(dead_code)]
+    pub fn remove_conflicts_for_block(&mut self, block: &Block, next_height: i32) -> usize {
+        let outcome = self.purge_for_block(block, None, next_height);
+        outcome.mined.len() + outcome.conflicted.len() + outcome.expired.len()
     }
 
     pub fn max_bytes(&self) -> usize {
@@ -1197,13 +1543,8 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         return Err(MempoolError::missing_inputs(missing_inputs));
     }
 
-    let precomputed = if flags.check_script && tx.f_overwintered {
-        PrecomputedTransactionData::new(&tx).ok()
-    } else {
-        None
-    };
-
-    for (input_index, input) in tx.vin.iter().enumerate() {
+    let mut prev_values = Vec::with_capacity(tx.vin.len());
+    for input in &tx.vin {
         let previnfo = previnfos
             .get(&input.prevout)
             .ok_or_else(|| MempoolError::new(MempoolErrorKind::Internal, "missing prevout info"))?;
@@ -1233,55 +1574,21 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         transparent_in = transparent_in.checked_add(prev_value).ok_or_else(|| {
             MempoolError::new(MempoolErrorKind::InvalidTransaction, "value out of range")
         })?;
-        if flags.check_script {
-            let script_flags = if require_standard {
-                STANDARD_SCRIPT_VERIFY_FLAGS
-            } else {
-                BLOCK_SCRIPT_VERIFY_FLAGS
-            };
-            verify_script_with_precomputed(
-                &input.script_sig,
-                prev_script_pubkey,
-                &tx,
-                input_index,
-                prev_value,
-                script_flags,
-                branch_id,
-                precomputed.as_ref(),
-            )
-            .map_err(|err| MempoolError::new(MempoolErrorKind::InvalidScript, err.to_string()))?;
-
-            if require_standard {
-                verify_script_with_precomputed(
-                    &input.script_sig,
-                    prev_script_pubkey,
-                    &tx,
-                    input_index,
-                    prev_value,
-                    BLOCK_SCRIPT_VERIFY_FLAGS,
-                    branch_id,
-                    precomputed.as_ref(),
-                )
-                .map_err(|err| {
-                    MempoolError::new(
-                        MempoolErrorKind::InvalidScript,
-                        format!(
-                            "BUG: failed against mandatory script flags but passed standard flags: {err}"
-                        ),
-                    )
-                })?;
-            }
-        }
+        prev_values.push(prev_value);
         prev_scripts.push(prev_script_pubkey.clone());
         spent_outpoints.push(input.prevout.clone());
     }
 
+    let sigops = tx_total_sigops(&tx, &prev_scripts);
     if require_standard {
         enforce_standard_inputs(&tx, &prev_scripts, policy)?;
-    }
-
-    if require_standard {
         enforce_standard_outputs(&tx, policy)?;
+    }
+    if sigops > MAX_BLOCK_SIGOPS {
+        return Err(MempoolError::new(
+            MempoolErrorKind::InvalidTransaction,
+            "bad-txns-too-many-sigops",
+        ));
     }
 
     let value_out = tx_value_out(&tx)?;
@@ -1342,6 +1649,66 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         }
     }
 
+    // Run expensive ECDSA script verification ONLY after all cheap standardness,
+    // sigops, value-range, and fee/rate-limit checks pass.
+    // Because `STANDARD_SCRIPT_VERIFY_FLAGS` is a strict superset of
+    // `BLOCK_SCRIPT_VERIFY_FLAGS`, verify once on the happy path; only check
+    // `BLOCK_SCRIPT_VERIFY_FLAGS` on failure to distinguish `NonStandard` from
+    // consensus-invalid `InvalidScript` for peer ban scoring.
+    if flags.check_script {
+        let precomputed = if tx.f_overwintered {
+            PrecomputedTransactionData::new(&tx).ok()
+        } else {
+            None
+        };
+        let script_flags = if require_standard {
+            STANDARD_SCRIPT_VERIFY_FLAGS
+        } else {
+            BLOCK_SCRIPT_VERIFY_FLAGS
+        };
+        for (input_index, ((input, prev_script_pubkey), &prev_value)) in tx
+            .vin
+            .iter()
+            .zip(prev_scripts.iter())
+            .zip(prev_values.iter())
+            .enumerate()
+        {
+            if let Err(err) = verify_script_with_precomputed(
+                &input.script_sig,
+                prev_script_pubkey,
+                &tx,
+                input_index,
+                prev_value,
+                script_flags,
+                branch_id,
+                precomputed.as_ref(),
+            ) {
+                if require_standard
+                    && verify_script_with_precomputed(
+                        &input.script_sig,
+                        prev_script_pubkey,
+                        &tx,
+                        input_index,
+                        prev_value,
+                        BLOCK_SCRIPT_VERIFY_FLAGS,
+                        branch_id,
+                        precomputed.as_ref(),
+                    )
+                    .is_ok()
+                {
+                    return Err(MempoolError::new(
+                        MempoolErrorKind::NonStandard,
+                        err.to_string(),
+                    ));
+                }
+                return Err(MempoolError::new(
+                    MempoolErrorKind::InvalidScript,
+                    err.to_string(),
+                ));
+            }
+        }
+    }
+
     if flags.check_shielded && tx_needs_shielded(&tx) {
         let params = flags.shielded_params.as_ref().ok_or_else(|| {
             MempoolError::new(
@@ -1372,7 +1739,202 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         priority_delta: 0.0,
         spent_outpoints,
         parents,
+        sigops,
     })
+}
+
+/// Consensus-revalidates a mempool transaction for inclusion in a candidate block at
+/// `(next_height, block_time)` against current `chainstate` plus prior validated transactions in
+/// the same block. Returns the transaction's total `(legacy + P2SH)` sigops on success.
+#[allow(clippy::too_many_arguments)]
+pub fn revalidate_mempool_tx_for_block<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    in_block_prevouts: &HashMap<OutPoint, MempoolPrevout>,
+    in_block_spent: &HashSet<OutPoint>,
+    in_block_sprout_nullifiers: &HashSet<Hash256>,
+    in_block_sapling_nullifiers: &HashSet<Hash256>,
+    in_block_fluxnode_collaterals: &HashSet<OutPoint>,
+    chain_params: &ChainParams,
+    flags: &ValidationFlags,
+    tx: &Transaction,
+    txid: &Hash256,
+    next_height: i32,
+    block_time: i64,
+) -> Result<u32, MempoolError> {
+    let branch_id = current_epoch_branch_id(next_height, &chain_params.consensus.upgrades);
+
+    let mut tx_flags = flags.clone();
+    tx_flags.check_shielded = false;
+    validate_mempool_transaction(
+        tx,
+        next_height,
+        block_time,
+        &chain_params.consensus,
+        &tx_flags,
+    )
+    .map_err(|err| MempoolError::new(MempoolErrorKind::InvalidTransaction, err.to_string()))?;
+
+    chainstate
+        .validate_fluxnode_tx_for_mempool(tx, txid, next_height, chain_params)
+        .map_err(|err| MempoolError::new(MempoolErrorKind::InvalidTransaction, err.to_string()))?;
+
+    if let Some(collateral) = fluxnode_tx_collateral(tx) {
+        if in_block_fluxnode_collaterals.contains(collateral) || in_block_spent.contains(collateral)
+        {
+            return Err(MempoolError::new(
+                MempoolErrorKind::ConflictingInput,
+                "duplicate or spent fluxnode collateral in block template",
+            ));
+        }
+    }
+
+    validate_shielded_state(chainstate, tx)?;
+    for joinsplit in &tx.join_splits {
+        for nullifier in &joinsplit.nullifiers {
+            if in_block_sprout_nullifiers.contains(nullifier) {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::ConflictingInput,
+                    "duplicate sprout nullifier in block template",
+                ));
+            }
+        }
+    }
+    for spend in &tx.shielded_spends {
+        if in_block_sapling_nullifiers.contains(&spend.nullifier) {
+            return Err(MempoolError::new(
+                MempoolErrorKind::ConflictingInput,
+                "duplicate sapling nullifier in block template",
+            ));
+        }
+    }
+
+    let flux_rebrand_active = network_upgrade_active(
+        next_height,
+        &chain_params.consensus.upgrades,
+        UpgradeIndex::Flux,
+    );
+    let mut transparent_in = 0i64;
+    let mut prev_scripts = Vec::with_capacity(tx.vin.len());
+    let mut prev_values = Vec::with_capacity(tx.vin.len());
+    let mut tx_seen_inputs: HashSet<OutPoint> = HashSet::with_capacity(tx.vin.len());
+
+    for input in &tx.vin {
+        if !tx_seen_inputs.insert(input.prevout.clone())
+            || in_block_spent.contains(&input.prevout)
+            || in_block_fluxnode_collaterals.contains(&input.prevout)
+        {
+            return Err(MempoolError::new(
+                MempoolErrorKind::ConflictingInput,
+                "conflicting input in block template",
+            ));
+        }
+        let (prev_value, prev_script_pubkey, prev_is_coinbase, prev_height) = match chainstate
+            .utxo_entry(&input.prevout)
+            .map_err(|err| MempoolError::new(MempoolErrorKind::Internal, err.to_string()))?
+        {
+            Some(entry) => (
+                entry.value,
+                entry.script_pubkey,
+                entry.is_coinbase,
+                entry.height,
+            ),
+            None => match in_block_prevouts.get(&input.prevout) {
+                Some(prevout) => (
+                    prevout.value,
+                    prevout.script_pubkey.clone(),
+                    false,
+                    MEMPOOL_HEIGHT,
+                ),
+                None => return Err(MempoolError::missing_inputs(vec![input.prevout.clone()])),
+            },
+        };
+
+        if prev_is_coinbase {
+            let spend_height = i64::from(next_height).saturating_sub(i64::from(prev_height));
+            if spend_height < COINBASE_MATURITY as i64 {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::InvalidTransaction,
+                    "premature spend of coinbase",
+                ));
+            }
+            if chain_params.consensus.coinbase_must_be_protected
+                && !flux_rebrand_active
+                && !tx.vout.is_empty()
+            {
+                return Err(MempoolError::new(
+                    MempoolErrorKind::InvalidTransaction,
+                    "coinbase spend has transparent outputs",
+                ));
+            }
+        }
+        transparent_in = transparent_in.checked_add(prev_value).ok_or_else(|| {
+            MempoolError::new(MempoolErrorKind::InvalidTransaction, "value out of range")
+        })?;
+        prev_values.push(prev_value);
+        prev_scripts.push(prev_script_pubkey);
+    }
+
+    let sigops = tx_total_sigops(tx, &prev_scripts);
+    if sigops > MAX_BLOCK_SIGOPS {
+        return Err(MempoolError::new(
+            MempoolErrorKind::InvalidTransaction,
+            "bad-txns-too-many-sigops",
+        ));
+    }
+
+    let value_out = tx_value_out(tx)?;
+    let shielded_value_in = tx_shielded_value_in(tx)?;
+    let value_in = shielded_value_in
+        .checked_add(transparent_in)
+        .ok_or_else(|| {
+            MempoolError::new(MempoolErrorKind::InvalidTransaction, "value out of range")
+        })?;
+    if value_in < value_out {
+        return Err(MempoolError::new(
+            MempoolErrorKind::InvalidTransaction,
+            "value out of range",
+        ));
+    }
+
+    if flags.check_script {
+        let precomputed = if tx.f_overwintered {
+            PrecomputedTransactionData::new(tx).ok()
+        } else {
+            None
+        };
+        for (input_index, ((input, prev_script_pubkey), &prev_value)) in tx
+            .vin
+            .iter()
+            .zip(prev_scripts.iter())
+            .zip(prev_values.iter())
+            .enumerate()
+        {
+            verify_script_with_precomputed(
+                &input.script_sig,
+                prev_script_pubkey,
+                tx,
+                input_index,
+                prev_value,
+                BLOCK_SCRIPT_VERIFY_FLAGS,
+                branch_id,
+                precomputed.as_ref(),
+            )
+            .map_err(|err| MempoolError::new(MempoolErrorKind::InvalidScript, err.to_string()))?;
+        }
+    }
+
+    if flags.check_shielded && tx_needs_shielded(tx) {
+        let params = flags.shielded_params.as_ref().ok_or_else(|| {
+            MempoolError::new(
+                MempoolErrorKind::InvalidShielded,
+                "shielded parameters not loaded",
+            )
+        })?;
+        verify_transaction(tx, branch_id, params)
+            .map_err(|err| MempoolError::new(MempoolErrorKind::InvalidShielded, err.to_string()))?;
+    }
+
+    Ok(sigops)
 }
 
 const DEFAULT_LIMIT_FREE_RELAY_KB_PER_MINUTE: u64 = 500;
@@ -2071,8 +2633,9 @@ mod tests {
                 priority_delta: 0.0,
                 spent_outpoints: vec![prevout],
                 parents: if i > 0 { vec![prev_txid] } else { Vec::new() },
+                sigops: 0,
             };
-            let _ = mempool.insert(entry);
+            mempool.restore_entry_directly(entry);
             prev_txid = txid;
         }
 
@@ -2112,6 +2675,7 @@ mod tests {
             priority_delta: 0.0,
             spent_outpoints: Vec::new(),
             parents: Vec::new(),
+            sigops: 0,
         };
         let child_entry = MempoolEntry {
             txid: child_txid,
@@ -2138,6 +2702,7 @@ mod tests {
             priority_delta: 0.0,
             spent_outpoints: vec![parent_outpoint],
             parents: vec![parent_txid],
+            sigops: 0,
         };
 
         let mut mempool = Mempool::new(0);
@@ -2187,6 +2752,7 @@ mod tests {
             priority_delta: 0.0,
             spent_outpoints: Vec::new(),
             parents: Vec::new(),
+            sigops: 0,
         };
         let child_entry = MempoolEntry {
             txid: child_txid,
@@ -2213,6 +2779,7 @@ mod tests {
             priority_delta: 0.0,
             spent_outpoints: vec![parent_outpoint],
             parents: vec![parent_txid],
+            sigops: 0,
         };
 
         let mut mempool = Mempool::new(0);
@@ -2360,6 +2927,7 @@ mod rbf_tests {
             priority_delta: 0.0,
             spent_outpoints: vec![outpoint],
             parents,
+            sigops: 0,
         }
     }
 
@@ -2504,5 +3072,953 @@ mod rbf_tests {
             .children
             .get(&[40; 32])
             .is_some_and(|c| c.contains(&[41; 32])));
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use fluxd_chainstate::flatfiles::FlatFileStore;
+    use fluxd_chainstate::utxo::{OutPointKey, UtxoEntry};
+    use fluxd_consensus::block_subsidy;
+    use fluxd_consensus::params::{chain_params, Network};
+    use fluxd_primitives::block::{Block, BlockHeader};
+    use fluxd_primitives::hash::hash160;
+    use fluxd_primitives::transaction::{
+        FluxnodeStartV5, JoinSplit, SpendDescription, SproutProof, TxIn, TxOut,
+        FLUXNODE_TX_VERSION, GROTH_PROOF_SIZE, ZC_NOTE_CIPHERTEXT_SIZE,
+    };
+    use fluxd_storage::memory::MemoryStore;
+    use fluxd_storage::{Column, WriteBatch};
+
+    fn setup_regtest_chainstate(
+        tag: &str,
+    ) -> (ChainState<MemoryStore>, ChainParams, std::path::PathBuf) {
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+
+        let store = Arc::new(MemoryStore::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fluxd-mempool-sec-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let blocks_store =
+            FlatFileStore::new(tmp_dir.join("blocks"), 16 * 1024 * 1024).expect("blocks store");
+        let undo_store =
+            FlatFileStore::new(tmp_dir.join("undo"), 16 * 1024 * 1024).expect("undo store");
+        let chainstate = ChainState::new(store, blocks_store, undo_store);
+
+        let genesis_coinbase = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let genesis_txid = genesis_coinbase.txid().expect("genesis txid");
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: genesis_txid,
+                final_sapling_root: [0u8; 32],
+                time: params.consensus.genesis_time as u32,
+                bits: 0x200f_0f0f,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![genesis_coinbase],
+        };
+        let genesis_bytes = genesis.consensus_encode().expect("encode genesis");
+        params.consensus.hash_genesis_block = genesis.header.hash();
+
+        let flags = ValidationFlags {
+            check_pow: false,
+            ..Default::default()
+        };
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate.commit_batch(hdr_batch).expect("commit header");
+        let conn = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&genesis_bytes),
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(conn).expect("commit genesis");
+        (chainstate, params, tmp_dir)
+    }
+
+    fn seed_utxo(
+        chainstate: &ChainState<MemoryStore>,
+        outpoint: &OutPoint,
+        value: i64,
+        script_pubkey: Vec<u8>,
+    ) {
+        let entry = UtxoEntry {
+            value,
+            script_pubkey,
+            height: 0,
+            is_coinbase: false,
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Column::Utxo,
+            OutPointKey::new(outpoint).as_bytes(),
+            entry.encode(),
+        );
+        chainstate.commit_batch(batch).expect("commit utxo");
+    }
+
+    fn make_p2sh_script_pubkey(redeem_script: &[u8]) -> Vec<u8> {
+        let mut spk = Vec::with_capacity(23);
+        spk.push(0xa9); // OP_HASH160
+        spk.push(0x14); // push 20 bytes
+        spk.extend_from_slice(&hash160(redeem_script));
+        spk.push(0x87); // OP_EQUAL
+        spk
+    }
+
+    fn push_script_bytes(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if data.len() <= 0x4b {
+            out.push(data.len() as u8);
+        } else if data.len() <= 0xff {
+            out.push(0x4c); // OP_PUSHDATA1
+            out.push(data.len() as u8);
+        } else {
+            out.push(0x4d); // OP_PUSHDATA2
+            out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        }
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn make_p2pkh_script(hash: [u8; 20]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(25);
+        out.push(0x76); // OP_DUP
+        out.push(0xa9); // OP_HASH160
+        out.push(0x14);
+        out.extend_from_slice(&hash);
+        out.push(0x88); // OP_EQUALVERIFY
+        out.push(0xac); // OP_CHECKSIG
+        out
+    }
+
+    fn make_base_tx(vin: Vec<TxIn>, vout: Vec<TxOut>, expiry_height: u32) -> Transaction {
+        Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin,
+            vout,
+            lock_time: 0,
+            expiry_height,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        }
+    }
+
+    fn make_fluxnode_start_entry(
+        txid_byte: u8,
+        collateral: OutPoint,
+        sig_time: u32,
+        size: usize,
+    ) -> MempoolEntry {
+        let tx = Transaction {
+            f_overwintered: false,
+            version: FLUXNODE_TX_VERSION,
+            version_group_id: 0,
+            vin: Vec::new(),
+            vout: Vec::new(),
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: Some(FluxnodeTx::V5(FluxnodeTxV5::Start(FluxnodeStartV5 {
+                collateral,
+                collateral_pubkey: vec![0x02; 33],
+                pubkey: vec![0x03; 33],
+                sig_time,
+                sig: vec![0x30; 64],
+            }))),
+        };
+        let txid = [txid_byte; 32];
+        MempoolEntry {
+            txid,
+            tx,
+            raw: vec![0u8; size],
+            time: 1_700_000_000,
+            height: 100,
+            fee: 0,
+            value_in: 0,
+            modified_size: size,
+            priority: 0.0,
+            was_clear_at_entry: true,
+            fee_delta: 0,
+            priority_delta: 0.0,
+            spent_outpoints: Vec::new(),
+            parents: Vec::new(),
+            sigops: 0,
+        }
+    }
+
+    #[test]
+    fn build_mempool_entry_counts_p2sh_sigops_unconditionally() {
+        let (chainstate, params, tmp_dir) = setup_regtest_chainstate("p2sh-sigops");
+
+        // Redeem script: OP_1 OP_IF OP_1 OP_ELSE <150x OP_CHECKMULTISIG> OP_ENDIF
+        // Executes OP_1 (passes script check), 153 ops <= 201, 155 bytes <= 520,
+        // and carries 150 * 20 = 3,000 P2SH sigops with 0 legacy input sigops.
+        let mut redeem = vec![0x51, 0x63, 0x51, 0x67];
+        redeem.extend(std::iter::repeat_n(0xaeu8, 150));
+        redeem.push(0x68);
+        let prev_spk = make_p2sh_script_pubkey(&redeem);
+        let outpoint = OutPoint {
+            hash: [0x11; 32],
+            index: 0,
+        };
+        seed_utxo(&chainstate, &outpoint, 50_000, prev_spk);
+
+        let tx = make_base_tx(
+            vec![TxIn {
+                prevout: outpoint,
+                script_sig: push_script_bytes(&redeem),
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 40_000,
+                script_pubkey: make_p2pkh_script([0x22; 20]), // +1 legacy sigop
+            }],
+            0,
+        );
+        let raw = tx.consensus_encode().expect("encode tx");
+        let policy = MempoolPolicy::standard(1_000, false);
+        let flags = ValidationFlags {
+            check_script: true,
+            check_shielded: false,
+            ..Default::default()
+        };
+
+        let entry = build_mempool_entry(
+            &chainstate,
+            &HashMap::new(),
+            &params,
+            &flags,
+            &policy,
+            tx,
+            raw,
+            false,
+        )
+        .expect("build mempool entry with P2SH sigops");
+        assert_eq!(entry.sigops, 3_001);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn build_mempool_entry_rejects_value_and_fee_before_script_verification() {
+        let (chainstate, params, tmp_dir) = setup_regtest_chainstate("pre-fee-script");
+
+        // UTXO with OP_FALSE scriptPubKey: script verification ALWAYS fails if reached!
+        let bad_script_outpoint = OutPoint {
+            hash: [0x31; 32],
+            index: 0,
+        };
+        seed_utxo(&chainstate, &bad_script_outpoint, 50_000, vec![0x00]);
+
+        let policy = MempoolPolicy::standard(1_000, false);
+        let flags = ValidationFlags {
+            check_script: true,
+            check_shielded: false,
+            ..Default::default()
+        };
+
+        // 1. value_in < value_out must fail with InvalidTransaction BEFORE script verification.
+        let over_spend_tx = make_base_tx(
+            vec![TxIn {
+                prevout: bad_script_outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 60_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let over_spend_raw = over_spend_tx.consensus_encode().expect("encode");
+        let err = build_mempool_entry(
+            &chainstate,
+            &HashMap::new(),
+            &params,
+            &flags,
+            &policy,
+            over_spend_tx,
+            over_spend_raw,
+            true,
+        )
+        .err()
+        .expect("must reject value_in < value_out");
+        assert_eq!(err.kind, MempoolErrorKind::InvalidTransaction);
+
+        // 2. Insufficient fee (size >= FREE_TX_SIZE_LIMIT, fee = 0) must fail with InsufficientFee
+        //    BEFORE running script verification on the OP_FALSE input.
+        let low_fee_tx = make_base_tx(
+            vec![TxIn {
+                prevout: bad_script_outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 50_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let err = build_mempool_entry(
+            &chainstate,
+            &HashMap::new(),
+            &params,
+            &flags,
+            &policy,
+            low_fee_tx,
+            vec![0u8; FREE_TX_SIZE_LIMIT],
+            true,
+        )
+        .err()
+        .expect("must reject insufficient fee");
+        assert_eq!(err.kind, MempoolErrorKind::InsufficientFee);
+
+        // 3. With valid value & fee, script verification runs and returns InvalidScript.
+        let valid_fee_tx = make_base_tx(
+            vec![TxIn {
+                prevout: bad_script_outpoint,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 40_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let valid_fee_raw = valid_fee_tx.consensus_encode().expect("encode");
+        let err = build_mempool_entry(
+            &chainstate,
+            &HashMap::new(),
+            &params,
+            &flags,
+            &policy,
+            valid_fee_tx,
+            valid_fee_raw,
+            false,
+        )
+        .err()
+        .expect("must reject invalid script once fee passes");
+        assert_eq!(err.kind, MempoolErrorKind::InvalidScript);
+
+        // 4. Standard-only script violation (CLEANSTACK fails under STANDARD_SCRIPT_VERIFY_FLAGS,
+        //    but passes BLOCK_SCRIPT_VERIFY_FLAGS) must be classified as NonStandard (not InvalidScript).
+        let dirty_redeem = vec![0x51, 0x51]; // leaves [1, 1] on stack -> CLEANSTACK fail only
+        let dirty_outpoint = OutPoint {
+            hash: [0x32; 32],
+            index: 0,
+        };
+        seed_utxo(
+            &chainstate,
+            &dirty_outpoint,
+            50_000,
+            make_p2sh_script_pubkey(&dirty_redeem),
+        );
+        let dirty_tx = make_base_tx(
+            vec![TxIn {
+                prevout: dirty_outpoint,
+                script_sig: push_script_bytes(&dirty_redeem),
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 40_000,
+                script_pubkey: make_p2pkh_script([0x44; 20]),
+            }],
+            0,
+        );
+        let dirty_raw = dirty_tx.consensus_encode().expect("encode");
+        let std_policy = MempoolPolicy::standard(1_000, true);
+        let err = build_mempool_entry(
+            &chainstate,
+            &HashMap::new(),
+            &params,
+            &flags,
+            &std_policy,
+            dirty_tx,
+            dirty_raw,
+            false,
+        )
+        .err()
+        .expect("must reject CLEANSTACK under standard policy");
+        assert_eq!(err.kind, MempoolErrorKind::NonStandard);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fluxnode_collateral_uniqueness_replaces_newer_sig_time_and_rejects_older_or_equal() {
+        let mut pool = Mempool::new(10 * 1024 * 1024);
+        let collateral = OutPoint {
+            hash: [0xaa; 32],
+            index: 0,
+        };
+
+        let tx1 = make_fluxnode_start_entry(1, collateral.clone(), 1_000, 200);
+        pool.insert(tx1).expect("insert initial fluxnode START");
+        assert_eq!(pool.fluxnode_tx_for_collateral(&collateral), Some([1; 32]));
+        assert_eq!(pool.size(), 1);
+        assert_eq!(pool.bytes(), 200);
+
+        // Equal sig_time must be rejected.
+        let tx_eq = make_fluxnode_start_entry(2, collateral.clone(), 1_000, 210);
+        let err = pool
+            .insert(tx_eq)
+            .expect_err("equal sig_time must be rejected");
+        assert_eq!(err.kind, MempoolErrorKind::ConflictingInput);
+        assert_eq!(
+            err.message,
+            "fluxnode-tx-outpoint-sigTime-older-cant-replace"
+        );
+        assert_eq!(pool.fluxnode_tx_for_collateral(&collateral), Some([1; 32]));
+        assert!(pool.contains(&[1; 32]));
+        assert!(!pool.contains(&[2; 32]));
+
+        // Older sig_time must be rejected.
+        let tx_older = make_fluxnode_start_entry(3, collateral.clone(), 999, 210);
+        let err = pool
+            .insert(tx_older)
+            .expect_err("older sig_time must be rejected");
+        assert_eq!(err.kind, MempoolErrorKind::ConflictingInput);
+        assert_eq!(pool.fluxnode_tx_for_collateral(&collateral), Some([1; 32]));
+
+        // Strictly newer sig_time replaces the existing mempool tx for that collateral.
+        let tx_newer = make_fluxnode_start_entry(4, collateral.clone(), 1_001, 240);
+        let outcome = pool
+            .insert(tx_newer)
+            .expect("newer sig_time must replace older entry");
+        assert_eq!(outcome.evicted, 1);
+        assert_eq!(outcome.evicted_bytes, 200);
+        assert_eq!(outcome.evicted_txids, vec![[1; 32]]);
+        assert!(!pool.contains(&[1; 32]));
+        assert!(pool.contains(&[4; 32]));
+        assert_eq!(pool.fluxnode_tx_for_collateral(&collateral), Some([4; 32]));
+        assert_eq!(pool.size(), 1);
+        assert_eq!(pool.bytes(), 240);
+
+        // Removing the entry cleans up `fluxnode_by_collateral`.
+        pool.remove(&[4; 32]).expect("remove fluxnode tx");
+        assert_eq!(pool.fluxnode_tx_for_collateral(&collateral), None);
+        assert_eq!(pool.bytes(), 0);
+
+        // `clear` also cleans up `fluxnode_by_collateral`.
+        let tx_again = make_fluxnode_start_entry(5, collateral.clone(), 500, 180);
+        pool.insert(tx_again).expect("insert after remove");
+        assert_eq!(pool.fluxnode_tx_for_collateral(&collateral), Some([5; 32]));
+        pool.clear();
+        assert_eq!(pool.fluxnode_tx_for_collateral(&collateral), None);
+        assert_eq!(pool.size(), 0);
+        assert_eq!(pool.bytes(), 0);
+    }
+
+    #[test]
+    fn remove_conflicts_for_block_purges_nullifiers_collaterals_and_expired() {
+        let mut pool = Mempool::new(10 * 1024 * 1024);
+
+        let dummy_entry_for_tx =
+            |tx: Transaction, fee: i64, parents: Vec<Hash256>| -> (Hash256, MempoolEntry) {
+                let txid = tx.txid().expect("txid");
+                let spent_outpoints = tx.vin.iter().map(|i| i.prevout.clone()).collect();
+                let entry = MempoolEntry {
+                    txid,
+                    tx,
+                    raw: vec![0u8; 100],
+                    time: 1_700_000_000,
+                    height: 99,
+                    fee,
+                    value_in: 10_000 + fee,
+                    modified_size: 100,
+                    priority: 0.0,
+                    was_clear_at_entry: parents.is_empty(),
+                    fee_delta: 0,
+                    priority_delta: 0.0,
+                    spent_outpoints,
+                    parents,
+                    sigops: 0,
+                };
+                (txid, entry)
+            };
+
+        // 1. Mined parent + unconfirmed child (child must survive, detached).
+        let mined_parent_tx = make_base_tx(
+            vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x01; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 10_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let (mined_parent_id, mined_parent_entry) =
+            dummy_entry_for_tx(mined_parent_tx.clone(), 1_000, vec![]);
+        let child_of_mined_tx = make_base_tx(
+            vec![TxIn {
+                prevout: OutPoint {
+                    hash: mined_parent_id,
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 9_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let (child_of_mined_id, child_of_mined_entry) =
+            dummy_entry_for_tx(child_of_mined_tx, 1_000, vec![mined_parent_id]);
+
+        // 2. Conflicting Sprout nullifier + descendant.
+        let sprout_nf: Hash256 = [0x55; 32];
+        let mut mempool_sprout_tx = make_base_tx(
+            Vec::new(),
+            vec![TxOut {
+                value: 5_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        mempool_sprout_tx.f_overwintered = true;
+        mempool_sprout_tx.version = 4;
+        mempool_sprout_tx.version_group_id =
+            fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID;
+        mempool_sprout_tx.join_splits.push(JoinSplit {
+            vpub_old: 0,
+            vpub_new: 6_000,
+            anchor: [0x12; 32],
+            nullifiers: [sprout_nf, [0x56; 32]],
+            commitments: [[0u8; 32]; 2],
+            ephemeral_key: [0u8; 32],
+            random_seed: [0u8; 32],
+            macs: [[0u8; 32]; 2],
+            proof: SproutProof::Groth([0u8; GROTH_PROOF_SIZE]),
+            ciphertexts: [[0u8; ZC_NOTE_CIPHERTEXT_SIZE]; 2],
+        });
+        let (sprout_conflict_id, sprout_conflict_entry) =
+            dummy_entry_for_tx(mempool_sprout_tx, 1_000, vec![]);
+        let sprout_child_tx = make_base_tx(
+            vec![TxIn {
+                prevout: OutPoint {
+                    hash: sprout_conflict_id,
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 4_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let (sprout_child_id, sprout_child_entry) =
+            dummy_entry_for_tx(sprout_child_tx, 1_000, vec![sprout_conflict_id]);
+
+        // 3. Conflicting Sapling nullifier + descendant.
+        let sapling_nf: Hash256 = [0x66; 32];
+        let mut mempool_sapling_tx = make_base_tx(
+            Vec::new(),
+            vec![TxOut {
+                value: 5_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        mempool_sapling_tx.f_overwintered = true;
+        mempool_sapling_tx.version = 4;
+        mempool_sapling_tx.version_group_id =
+            fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID;
+        mempool_sapling_tx.shielded_spends.push(SpendDescription {
+            cv: [0u8; 32],
+            anchor: [0x13; 32],
+            nullifier: sapling_nf,
+            rk: [0u8; 32],
+            zkproof: [0u8; GROTH_PROOF_SIZE],
+            spend_auth_sig: [0u8; 64],
+        });
+        let (sapling_conflict_id, sapling_conflict_entry) =
+            dummy_entry_for_tx(mempool_sapling_tx, 1_000, vec![]);
+        let sapling_child_tx = make_base_tx(
+            vec![TxIn {
+                prevout: OutPoint {
+                    hash: sapling_conflict_id,
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 4_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let (sapling_child_id, sapling_child_entry) =
+            dummy_entry_for_tx(sapling_child_tx, 1_000, vec![sapling_conflict_id]);
+
+        // 4. Conflicting FluxNode collateral (mined different FluxNode tx for same collateral)
+        //    + FluxNode tx whose collateral UTXO was spent by a mined transparent tx.
+        let fn_collateral_a = OutPoint {
+            hash: [0x77; 32],
+            index: 0,
+        };
+        let fn_collateral_b = OutPoint {
+            hash: [0x78; 32],
+            index: 1,
+        };
+        let fn_mempool_a = make_fluxnode_start_entry(0x7a, fn_collateral_a.clone(), 2_000, 150);
+        let fn_mempool_b = make_fluxnode_start_entry(0x7b, fn_collateral_b.clone(), 2_000, 150);
+
+        // 5. Expired tx (expiry_height = 100) + its child, plus unexpired boundary tx (expiry = 101).
+        let expired_tx = make_base_tx(
+            vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x88; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 8_000,
+                script_pubkey: vec![0x51],
+            }],
+            100,
+        );
+        let (expired_id, expired_entry) = dummy_entry_for_tx(expired_tx, 1_000, vec![]);
+        let expired_child_tx = make_base_tx(
+            vec![TxIn {
+                prevout: OutPoint {
+                    hash: expired_id,
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 7_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let (expired_child_id, expired_child_entry) =
+            dummy_entry_for_tx(expired_child_tx, 1_000, vec![expired_id]);
+
+        let boundary_tx = make_base_tx(
+            vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x89; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 8_000,
+                script_pubkey: vec![0x51],
+            }],
+            101,
+        );
+        let (boundary_id, boundary_entry) = dummy_entry_for_tx(boundary_tx, 1_000, vec![]);
+
+        for entry in [
+            mined_parent_entry,
+            child_of_mined_entry,
+            sprout_conflict_entry,
+            sprout_child_entry,
+            sapling_conflict_entry,
+            sapling_child_entry,
+            fn_mempool_a,
+            fn_mempool_b,
+            expired_entry,
+            expired_child_entry,
+            boundary_entry,
+        ] {
+            pool.insert(entry).expect("insert mempool entry");
+        }
+        assert_eq!(pool.size(), 11);
+
+        // Build mined block containing conflicting Sprout tx, conflicting Sapling tx,
+        // competing FluxNode tx for `fn_collateral_a`, and transparent tx spending `fn_collateral_b`.
+        let mut mined_sprout_tx = make_base_tx(
+            Vec::new(),
+            vec![TxOut {
+                value: 4_500,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        mined_sprout_tx.f_overwintered = true;
+        mined_sprout_tx.version = 4;
+        mined_sprout_tx.version_group_id = fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID;
+        mined_sprout_tx.join_splits.push(JoinSplit {
+            vpub_old: 0,
+            vpub_new: 6_000,
+            anchor: [0x12; 32],
+            nullifiers: [sprout_nf, [0x99; 32]],
+            commitments: [[0u8; 32]; 2],
+            ephemeral_key: [0u8; 32],
+            random_seed: [0u8; 32],
+            macs: [[0u8; 32]; 2],
+            proof: SproutProof::Groth([0u8; GROTH_PROOF_SIZE]),
+            ciphertexts: [[0u8; ZC_NOTE_CIPHERTEXT_SIZE]; 2],
+        });
+
+        let mut mined_sapling_tx = make_base_tx(
+            Vec::new(),
+            vec![TxOut {
+                value: 4_500,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        mined_sapling_tx.f_overwintered = true;
+        mined_sapling_tx.version = 4;
+        mined_sapling_tx.version_group_id = fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID;
+        mined_sapling_tx.shielded_spends.push(SpendDescription {
+            cv: [0u8; 32],
+            anchor: [0x13; 32],
+            nullifier: sapling_nf,
+            rk: [0u8; 32],
+            zkproof: [0u8; GROTH_PROOF_SIZE],
+            spend_auth_sig: [0u8; 64],
+        });
+
+        let mined_fn_tx = make_fluxnode_start_entry(0x7c, fn_collateral_a.clone(), 1_500, 150).tx;
+        let mined_spend_fn_collateral = make_base_tx(
+            vec![TxIn {
+                prevout: fn_collateral_b.clone(),
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+        let coinbase = make_base_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        );
+
+        let block = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: [0u8; 32],
+                final_sapling_root: [0u8; 32],
+                time: 1_700_000_000,
+                bits: 0x200f_0f0f,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![
+                coinbase.clone(),
+                mined_parent_tx,
+                mined_sprout_tx,
+                mined_sapling_tx,
+                mined_fn_tx,
+                mined_spend_fn_collateral,
+            ],
+        };
+
+        let removed = pool.remove_conflicts_for_block(&block, 101);
+        assert_eq!(removed, 9);
+        // Survivors: child_of_mined (detached) + boundary_tx (expiry == 101, valid at height 101).
+        assert_eq!(pool.size(), 2);
+        assert!(pool.contains(&child_of_mined_id));
+        assert!(pool.get(&child_of_mined_id).unwrap().parents.is_empty());
+        assert!(pool.contains(&boundary_id));
+
+        assert!(!pool.contains(&mined_parent_id));
+        assert!(!pool.contains(&sprout_conflict_id));
+        assert!(!pool.contains(&sprout_child_id));
+        assert!(!pool.contains(&sapling_conflict_id));
+        assert!(!pool.contains(&sapling_child_id));
+        assert!(!pool.contains(&[0x7a; 32]));
+        assert!(!pool.contains(&[0x7b; 32]));
+        assert!(!pool.contains(&expired_id));
+        assert!(!pool.contains(&expired_child_id));
+        assert_eq!(pool.sprout_nullifier_spender(&sprout_nf), None);
+        assert_eq!(pool.sapling_nullifier_spender(&sapling_nf), None);
+        assert_eq!(pool.fluxnode_tx_for_collateral(&fn_collateral_a), None);
+        assert_eq!(pool.fluxnode_tx_for_collateral(&fn_collateral_b), None);
+
+        // Even on a coinbase-only block at next_height = 102, boundary_tx (expiry 101) is purged!
+        let coinbase_only = Block {
+            header: block.header,
+            transactions: vec![coinbase],
+        };
+        let expired_removed = pool.remove_conflicts_for_block(&coinbase_only, 102);
+        assert_eq!(expired_removed, 1);
+        assert!(!pool.contains(&boundary_id));
+        assert!(pool.contains(&child_of_mined_id));
+    }
+
+    #[test]
+    fn mempool_enforces_ancestor_and_descendant_package_limits() {
+        let mut pool = Mempool::new(64 * 1024 * 1024);
+
+        let mk_chain_entry = |id: u64, parent: Option<Hash256>, size: usize| -> MempoolEntry {
+            let mut txid = [0u8; 32];
+            txid[..8].copy_from_slice(&id.to_le_bytes());
+            let prevout = OutPoint {
+                hash: parent.unwrap_or([0xff; 32]),
+                index: id as u32,
+            };
+            let tx = make_base_tx(
+                vec![TxIn {
+                    prevout: prevout.clone(),
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                }],
+                vec![TxOut {
+                    value: 10_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            );
+            MempoolEntry {
+                txid,
+                tx,
+                raw: vec![0u8; size],
+                time: 1_700_000_000,
+                height: 100,
+                fee: 1_000,
+                value_in: 11_000,
+                modified_size: size,
+                priority: 0.0,
+                was_clear_at_entry: parent.is_none(),
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints: vec![prevout],
+                parents: parent.into_iter().collect(),
+                sigops: 0,
+            }
+        };
+
+        // 1. Linear chain of MAX_MEMPOOL_ANCESTORS (25) succeeds; 26th tx is rejected.
+        let mut prev: Option<Hash256> = None;
+        for i in 1..=(MAX_MEMPOOL_ANCESTORS as u64) {
+            let entry = mk_chain_entry(i, prev, 200);
+            let txid = entry.txid;
+            pool.insert(entry).expect("within ancestor limit");
+            prev = Some(txid);
+        }
+        let too_deep = mk_chain_entry((MAX_MEMPOOL_ANCESTORS + 1) as u64, prev, 200);
+        let err = pool
+            .insert(too_deep)
+            .expect_err("26th tx in chain must be rejected");
+        assert_eq!(err.kind, MempoolErrorKind::InvalidTransaction);
+        assert!(err.message.contains("too-long-mempool-chain"));
+
+        // 2. Fan-out of > MAX_MEMPOOL_DESCENDANTS (25) off one parent is rejected.
+        let mut pool2 = Mempool::new(64 * 1024 * 1024);
+        let root = mk_chain_entry(100, None, 200);
+        let root_id = root.txid;
+        pool2.insert(root).expect("insert root");
+        for i in 1..(MAX_MEMPOOL_DESCENDANTS as u64) {
+            let child = mk_chain_entry(100 + i, Some(root_id), 200);
+            pool2.insert(child).expect("within descendant limit");
+        }
+        let extra_child = mk_chain_entry(200, Some(root_id), 200);
+        let err = pool2
+            .insert(extra_child)
+            .expect_err("exceeding descendant limit must be rejected");
+        assert_eq!(err.kind, MempoolErrorKind::InvalidTransaction);
+        assert!(err.message.contains("too-long-mempool-chain"));
+
+        // 3. Ancestor package byte limit (> MAX_ANCESTOR_PACKAGE_BYTES = 101 KiB) is rejected.
+        let mut pool3 = Mempool::new(64 * 1024 * 1024);
+        let big_parent = mk_chain_entry(300, None, 60 * 1024);
+        let big_parent_id = big_parent.txid;
+        pool3.insert(big_parent).expect("insert 60 KiB parent");
+        let big_child = mk_chain_entry(301, Some(big_parent_id), 50 * 1024);
+        let err = pool3
+            .insert(big_child)
+            .expect_err("110 KiB ancestor package must be rejected");
+        assert_eq!(err.kind, MempoolErrorKind::InvalidTransaction);
+        assert!(err.message.contains("too-long-mempool-chain"));
     }
 }

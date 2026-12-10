@@ -743,6 +743,14 @@ pub struct PqVaultRecord {
     pub derivation_index: Option<u32>,
 }
 
+impl Drop for PqVaultRecord {
+    fn drop(&mut self) {
+        for pre in &mut self.preimages_hex {
+            pre.zeroize();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SspVaultState {
     /// Hex-encoded 32-byte master seed for BIP 48 SSP derivation.
@@ -776,6 +784,17 @@ pub struct SspVaultState {
     /// Legacy migration field (PQ vaults are auto-migrated into `pq_vault.json`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pq_vaults: Vec<PqVaultRecord>,
+}
+
+impl Drop for SspVaultState {
+    fn drop(&mut self) {
+        self.master_seed_hex.zeroize();
+        for vault in &mut self.pq_vaults {
+            for pre in &mut vault.preimages_hex {
+                pre.zeroize();
+            }
+        }
+    }
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -849,6 +868,10 @@ impl SspVaultState {
 
     pub fn is_sealed(&self) -> bool {
         self.master_seed_hex.starts_with("enc:v1:")
+            || self
+                .pq_vaults
+                .iter()
+                .any(|v| v.preimages_hex.iter().any(|p| p.starts_with("enc:v1:")))
     }
 
     pub fn seal_secrets_with_key(
@@ -857,13 +880,30 @@ impl SspVaultState {
         key: &[u8; 32],
     ) -> Result<(), String> {
         if !self.master_seed_hex.starts_with("enc:v1:") {
-            self.master_seed_hex = crate::wallet::Wallet::seal_secret_with_key(
+            let ct = crate::wallet::Wallet::seal_secret_with_key(
                 network,
                 key,
                 SSP_VAULT_SEAL_AAD,
                 self.master_seed_hex.as_bytes(),
             )
             .map_err(|e| e.to_string())?;
+            self.master_seed_hex.zeroize();
+            self.master_seed_hex = ct;
+        }
+        for vault in &mut self.pq_vaults {
+            for pre in &mut vault.preimages_hex {
+                if !pre.starts_with("enc:v1:") {
+                    let ct = crate::wallet::Wallet::seal_secret_with_key(
+                        network,
+                        key,
+                        SSP_VAULT_SEAL_AAD,
+                        pre.as_bytes(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    pre.zeroize();
+                    *pre = ct;
+                }
+            }
         }
         Ok(())
     }
@@ -874,16 +914,34 @@ impl SspVaultState {
         key: &[u8; 32],
     ) -> Result<(), String> {
         if self.master_seed_hex.starts_with("enc:v1:") {
-            let mut pt = crate::wallet::Wallet::unseal_secret_with_key(
+            let pt = crate::wallet::Wallet::unseal_secret_with_key(
                 network,
                 key,
                 SSP_VAULT_SEAL_AAD,
                 &self.master_seed_hex,
             )
             .map_err(|e| e.to_string())?;
-            self.master_seed_hex =
-                String::from_utf8(pt.clone()).map_err(|_| "invalid utf8 in sealed ssp seed")?;
-            pt.zeroize();
+            self.master_seed_hex = String::from_utf8(pt).map_err(|err| {
+                err.into_bytes().zeroize();
+                "invalid utf8 in sealed ssp seed".to_string()
+            })?;
+        }
+        for vault in &mut self.pq_vaults {
+            for pre in &mut vault.preimages_hex {
+                if pre.starts_with("enc:v1:") {
+                    let pt = crate::wallet::Wallet::unseal_secret_with_key(
+                        network,
+                        key,
+                        SSP_VAULT_SEAL_AAD,
+                        pre,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    *pre = String::from_utf8(pt).map_err(|err| {
+                        err.into_bytes().zeroize();
+                        "invalid utf8 in sealed ssp pq preimage".to_string()
+                    })?;
+                }
+            }
         }
         Ok(())
     }
@@ -892,12 +950,28 @@ impl SspVaultState {
         if !self.is_sealed() {
             return Ok(());
         }
-        let mut pt = wallet
-            .unseal_external_secret(SSP_VAULT_SEAL_AAD, &self.master_seed_hex)
-            .map_err(|e| e.to_string())?;
-        self.master_seed_hex =
-            String::from_utf8(pt.clone()).map_err(|_| "invalid utf8 in sealed ssp seed")?;
-        pt.zeroize();
+        if self.master_seed_hex.starts_with("enc:v1:") {
+            let pt = wallet
+                .unseal_external_secret(SSP_VAULT_SEAL_AAD, &self.master_seed_hex)
+                .map_err(|e| e.to_string())?;
+            self.master_seed_hex = String::from_utf8(pt).map_err(|err| {
+                err.into_bytes().zeroize();
+                "invalid utf8 in sealed ssp seed".to_string()
+            })?;
+        }
+        for vault in &mut self.pq_vaults {
+            for pre in &mut vault.preimages_hex {
+                if pre.starts_with("enc:v1:") {
+                    let pt = wallet
+                        .unseal_external_secret(SSP_VAULT_SEAL_AAD, pre)
+                        .map_err(|e| e.to_string())?;
+                    *pre = String::from_utf8(pt).map_err(|err| {
+                        err.into_bytes().zeroize();
+                        "invalid utf8 in sealed ssp pq preimage".to_string()
+                    })?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -944,7 +1018,21 @@ impl SspVaultState {
                 .seal_external_secret(SSP_VAULT_SEAL_AAD, sealed.master_seed_hex.as_bytes())
                 .map_err(|e| e.to_string())?
             {
+                sealed.master_seed_hex.zeroize();
                 sealed.master_seed_hex = ct;
+            }
+        }
+        for vault in &mut sealed.pq_vaults {
+            for pre in &mut vault.preimages_hex {
+                if !pre.starts_with("enc:v1:") {
+                    if let Some(ct) = wallet
+                        .seal_external_secret(SSP_VAULT_SEAL_AAD, pre.as_bytes())
+                        .map_err(|e| e.to_string())?
+                    {
+                        pre.zeroize();
+                        *pre = ct;
+                    }
+                }
             }
         }
         sealed.save(data_dir)
@@ -1243,5 +1331,78 @@ mod tests {
             &addr_w.redeem_script,
         )
         .expect("complete SSP 2-of-2 Flux spend must pass full standard script verification");
+    }
+
+    #[test]
+    fn ssp_vault_seals_and_unseals_legacy_pq_vault_preimages() {
+        let mut state = SspVaultState::from_seed(&[0x5a; 32], None).unwrap();
+        let orig_seed = state.master_seed_hex.clone();
+        let pre1 = "11".repeat(32);
+        let pre2 = "22".repeat(32);
+        let pre3 = "33".repeat(32);
+        state.pq_vaults.push(PqVaultRecord {
+            kind: "pq_1of1".to_string(),
+            address: "t3LegacySingle".to_string(),
+            redeem_script_hex: "00".to_string(),
+            commits_hex: vec!["aa".repeat(32)],
+            pubkeys_hex: vec!["02".to_string() + &"bb".repeat(32)],
+            preimages_hex: vec![pre1.clone()],
+            created_at: 100,
+            archived: false,
+            spent_txid: None,
+            derivation_index: None,
+        });
+        state.pq_vaults.push(PqVaultRecord {
+            kind: "pq_2of2_multisig".to_string(),
+            address: "t3LegacyMulti".to_string(),
+            redeem_script_hex: "00".to_string(),
+            commits_hex: vec!["cc".repeat(32), "dd".repeat(32)],
+            pubkeys_hex: vec![
+                "02".to_string() + &"ee".repeat(32),
+                "03".to_string() + &"ff".repeat(32),
+            ],
+            preimages_hex: vec![pre2.clone(), pre3.clone()],
+            created_at: 101,
+            archived: false,
+            spent_txid: None,
+            derivation_index: Some(0),
+        });
+        assert!(!state.is_sealed());
+
+        let key = [0x42u8; 32];
+        let wrong_key = [0x99u8; 32];
+        state
+            .seal_secrets_with_key(Network::Mainnet, &key)
+            .expect("seal ssp and legacy pq preimages");
+
+        assert!(state.is_sealed());
+        assert!(state.master_seed_hex.starts_with("enc:v1:"));
+        assert_ne!(state.master_seed_hex, orig_seed);
+        assert!(state.pq_vaults[0].preimages_hex[0].starts_with("enc:v1:"));
+        assert_ne!(state.pq_vaults[0].preimages_hex[0], pre1);
+        assert!(state.pq_vaults[1].preimages_hex[0].starts_with("enc:v1:"));
+        assert_ne!(state.pq_vaults[1].preimages_hex[0], pre2);
+        assert!(state.pq_vaults[1].preimages_hex[1].starts_with("enc:v1:"));
+        assert_ne!(state.pq_vaults[1].preimages_hex[1], pre3);
+
+        // Even if master_seed_hex were plaintext, any sealed pq_vault preimage marks state sealed.
+        let mut partial = state.clone();
+        partial.master_seed_hex = orig_seed.clone();
+        assert!(partial.is_sealed());
+
+        // Wrong key must fail to unseal.
+        let mut wrong = state.clone();
+        assert!(wrong
+            .unseal_secrets_with_key(Network::Mainnet, &wrong_key)
+            .is_err());
+
+        // Correct key restores exact seed and every legacy PQ preimage.
+        state
+            .unseal_secrets_with_key(Network::Mainnet, &key)
+            .expect("unseal ssp and legacy pq preimages");
+        assert!(!state.is_sealed());
+        assert_eq!(state.master_seed_hex, orig_seed);
+        assert_eq!(state.pq_vaults[0].preimages_hex, vec![pre1]);
+        assert_eq!(state.pq_vaults[1].preimages_hex, vec![pre2, pre3]);
     }
 }

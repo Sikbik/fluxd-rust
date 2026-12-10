@@ -803,6 +803,17 @@ pub struct PqVaultStore {
     pub vaults: Vec<crate::ssp::PqVaultRecord>,
 }
 
+impl Drop for PqVaultStore {
+    fn drop(&mut self) {
+        self.master_seed_hex.zeroize();
+        for vault in &mut self.vaults {
+            for pre in &mut vault.preimages_hex {
+                pre.zeroize();
+            }
+        }
+    }
+}
+
 fn default_pq_store_version() -> u32 {
     1
 }
@@ -865,6 +876,7 @@ impl PqVaultStore {
                     .seal_external_secret(PQ_VAULT_SEAL_AAD, sealed.master_seed_hex.as_bytes())
                     .map_err(|e| e.to_string())?
                 {
+                    sealed.master_seed_hex.zeroize();
                     sealed.master_seed_hex = ct;
                 }
             }
@@ -875,6 +887,7 @@ impl PqVaultStore {
                             .seal_external_secret(PQ_VAULT_SEAL_AAD, preimage.as_bytes())
                             .map_err(|e| e.to_string())?
                         {
+                            preimage.zeroize();
                             *preimage = ct;
                         }
                     }
@@ -931,6 +944,7 @@ impl PqVaultStore {
     pub fn rotate_new_seed(&mut self) -> Result<(), String> {
         let mut seed = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut seed);
+        self.master_seed_hex.zeroize();
         self.master_seed_hex = crate::ssp::hex_encode(&seed);
         seed.zeroize();
         self.next_single_index = 0;
@@ -958,7 +972,7 @@ impl PqVaultStore {
         if let Some(existing) = Self::load(data_dir)? {
             return Ok(Some(existing));
         }
-        let Some(ssp) = crate::ssp::SspVaultState::load(data_dir)? else {
+        let Some(mut ssp) = crate::ssp::SspVaultState::load(data_dir)? else {
             return Ok(None);
         };
         if ssp.pq_vaults.is_empty() {
@@ -966,10 +980,10 @@ impl PqVaultStore {
         }
         Ok(Some(Self {
             version: 1,
-            master_seed_hex: ssp.master_seed_hex,
+            master_seed_hex: std::mem::take(&mut ssp.master_seed_hex),
             next_single_index: ssp.next_pq_single_index,
             next_multisig_index: ssp.next_pq_multisig_index,
-            vaults: ssp.pq_vaults,
+            vaults: std::mem::take(&mut ssp.pq_vaults),
         }))
     }
 
@@ -1090,24 +1104,28 @@ impl PqVaultStore {
         key: &[u8; 32],
     ) -> Result<(), String> {
         if !self.master_seed_hex.starts_with("enc:v1:") {
-            self.master_seed_hex = crate::wallet::Wallet::seal_secret_with_key(
+            let ct = crate::wallet::Wallet::seal_secret_with_key(
                 network,
                 key,
                 PQ_VAULT_SEAL_AAD,
                 self.master_seed_hex.as_bytes(),
             )
             .map_err(|e| e.to_string())?;
+            self.master_seed_hex.zeroize();
+            self.master_seed_hex = ct;
         }
         for vault in &mut self.vaults {
             for pre in &mut vault.preimages_hex {
                 if !pre.starts_with("enc:v1:") {
-                    *pre = crate::wallet::Wallet::seal_secret_with_key(
+                    let ct = crate::wallet::Wallet::seal_secret_with_key(
                         network,
                         key,
                         PQ_VAULT_SEAL_AAD,
                         pre.as_bytes(),
                     )
                     .map_err(|e| e.to_string())?;
+                    pre.zeroize();
+                    *pre = ct;
                 }
             }
         }
@@ -1120,30 +1138,32 @@ impl PqVaultStore {
         key: &[u8; 32],
     ) -> Result<(), String> {
         if self.master_seed_hex.starts_with("enc:v1:") {
-            let mut pt = crate::wallet::Wallet::unseal_secret_with_key(
+            let pt = crate::wallet::Wallet::unseal_secret_with_key(
                 network,
                 key,
                 PQ_VAULT_SEAL_AAD,
                 &self.master_seed_hex,
             )
             .map_err(|e| e.to_string())?;
-            self.master_seed_hex =
-                String::from_utf8(pt.clone()).map_err(|_| "invalid utf8 in sealed pq seed")?;
-            pt.zeroize();
+            self.master_seed_hex = String::from_utf8(pt).map_err(|err| {
+                err.into_bytes().zeroize();
+                "invalid utf8 in sealed pq seed".to_string()
+            })?;
         }
         for vault in &mut self.vaults {
             for pre in &mut vault.preimages_hex {
                 if pre.starts_with("enc:v1:") {
-                    let mut pt = crate::wallet::Wallet::unseal_secret_with_key(
+                    let pt = crate::wallet::Wallet::unseal_secret_with_key(
                         network,
                         key,
                         PQ_VAULT_SEAL_AAD,
                         pre,
                     )
                     .map_err(|e| e.to_string())?;
-                    *pre = String::from_utf8(pt.clone())
-                        .map_err(|_| "invalid utf8 in sealed pq preimage")?;
-                    pt.zeroize();
+                    *pre = String::from_utf8(pt).map_err(|err| {
+                        err.into_bytes().zeroize();
+                        "invalid utf8 in sealed pq preimage".to_string()
+                    })?;
                 }
             }
         }
@@ -1155,22 +1175,24 @@ impl PqVaultStore {
             return Ok(());
         }
         if self.master_seed_hex.starts_with("enc:v1:") {
-            let mut pt = wallet
+            let pt = wallet
                 .unseal_external_secret(PQ_VAULT_SEAL_AAD, &self.master_seed_hex)
                 .map_err(|e| e.to_string())?;
-            self.master_seed_hex =
-                String::from_utf8(pt.clone()).map_err(|_| "invalid utf8 in sealed pq seed")?;
-            pt.zeroize();
+            self.master_seed_hex = String::from_utf8(pt).map_err(|err| {
+                err.into_bytes().zeroize();
+                "invalid utf8 in sealed pq seed".to_string()
+            })?;
         }
         for vault in &mut self.vaults {
             for pre in &mut vault.preimages_hex {
                 if pre.starts_with("enc:v1:") {
-                    let mut pt = wallet
+                    let pt = wallet
                         .unseal_external_secret(PQ_VAULT_SEAL_AAD, pre)
                         .map_err(|e| e.to_string())?;
-                    *pre = String::from_utf8(pt.clone())
-                        .map_err(|_| "invalid utf8 in sealed pq preimage")?;
-                    pt.zeroize();
+                    *pre = String::from_utf8(pt).map_err(|err| {
+                        err.into_bytes().zeroize();
+                        "invalid utf8 in sealed pq preimage".to_string()
+                    })?;
                 }
             }
         }
@@ -1191,6 +1213,7 @@ impl PqVaultStore {
                 .seal_external_secret(PQ_VAULT_SEAL_AAD, sealed.master_seed_hex.as_bytes())
                 .map_err(|e| e.to_string())?
             {
+                sealed.master_seed_hex.zeroize();
                 sealed.master_seed_hex = ct;
             }
         }
@@ -1201,6 +1224,7 @@ impl PqVaultStore {
                         .seal_external_secret(PQ_VAULT_SEAL_AAD, pre.as_bytes())
                         .map_err(|e| e.to_string())?
                     {
+                        pre.zeroize();
                         *pre = ct;
                     }
                 }
@@ -1769,6 +1793,67 @@ mod tests {
             "corrupt ssp_vault.json must block load_or_create_with_wallet"
         );
         assert!(!PqVaultStore::path_for(&dir).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_legacy_ssp_pq_preimages_migrate_cleanly_to_sealed_pq_vault() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-pq-sealed-legacy-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut wallet = crate::wallet::Wallet::load_or_create(&dir, Network::Mainnet).unwrap();
+        let preimage_plain = "77".repeat(32);
+        let mut ssp = crate::ssp::SspVaultState::generate_new(None).unwrap();
+        ssp.pq_vaults.push(crate::ssp::PqVaultRecord {
+            kind: "pq_1of1".to_string(),
+            address: "t3SealedLegacyAddr".to_string(),
+            redeem_script_hex: "00".to_string(),
+            commits_hex: vec!["11".repeat(32)],
+            pubkeys_hex: vec!["02".to_string() + &"22".repeat(32)],
+            preimages_hex: vec![preimage_plain.clone()],
+            created_at: 456,
+            archived: false,
+            spent_txid: None,
+            derivation_index: None,
+        });
+        ssp.save(&dir).unwrap();
+
+        wallet
+            .encryptwallet("strong-test-passphrase-1234")
+            .expect("encrypt wallet and seal ssp legacy pq preimages");
+
+        let on_disk_ssp = crate::ssp::SspVaultState::load(&dir)
+            .unwrap()
+            .expect("ssp on disk");
+        assert!(on_disk_ssp.master_seed_hex.starts_with("enc:v1:"));
+        assert!(on_disk_ssp.pq_vaults[0].preimages_hex[0].starts_with("enc:v1:"));
+        assert_ne!(on_disk_ssp.pq_vaults[0].preimages_hex[0], preimage_plain);
+
+        wallet
+            .walletpassphrase("strong-test-passphrase-1234", 60)
+            .expect("unlock wallet");
+
+        let migrated = PqVaultStore::load_or_create_with_wallet(&dir, &wallet)
+            .expect("migrate sealed legacy pq vault");
+        assert_eq!(migrated.vaults.len(), 1);
+        assert_eq!(
+            migrated.vaults[0].preimages_hex,
+            vec![preimage_plain.clone()]
+        );
+
+        let on_disk_pq = PqVaultStore::load(&dir).unwrap().expect("pq on disk");
+        assert!(on_disk_pq.master_seed_hex.starts_with("enc:v1:"));
+        assert!(on_disk_pq.vaults[0].preimages_hex[0].starts_with("enc:v1:"));
+        assert_ne!(on_disk_pq.vaults[0].preimages_hex[0], preimage_plain);
 
         let _ = fs::remove_dir_all(&dir);
     }
