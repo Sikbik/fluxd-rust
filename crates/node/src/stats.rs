@@ -132,6 +132,10 @@ pub struct StatsSnapshot {
     /// keeps attach mode compatible with daemons that predate this field.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Active Tor v3 hidden service endpoint (`<56-char>.onion:<port>`) when `--tor-listen` is
+    /// enabled; `serde(default)` keeps `--tui-attach` compatible with older daemons.
+    #[serde(default)]
+    pub local_onion: Option<String>,
 }
 
 impl StatsSnapshot {
@@ -376,6 +380,11 @@ impl StatsSnapshot {
         json.push_str(&self.ibd_overlay_absorbed_ops.to_string());
         json.push_str(",\"proxy\":");
         match &self.proxy {
+            Some(value) => json.push_str(&json_string(value)),
+            None => json.push_str("null"),
+        }
+        json.push_str(",\"local_onion\":");
+        match &self.local_onion {
             Some(value) => json.push_str(&json_string(value)),
             None => json.push_str("null"),
         }
@@ -1017,6 +1026,7 @@ pub fn snapshot_stats<S: KeyValueStore>(
         ibd_overlay_coalesced_ops: overlay.total_coalesced_ops,
         ibd_overlay_absorbed_ops: overlay.total_absorbed_ops,
         proxy: crate::configured_p2p_proxy().map(|addr| addr.to_string()),
+        local_onion: crate::configured_local_onion(),
     })
 }
 
@@ -1069,4 +1079,32 @@ fn json_i64_opt(value: Option<i64>) -> String {
     value
         .map(|value| value.to_string())
         .unwrap_or_else(|| "null".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_snapshot_local_onion_json_roundtrip_and_serde_default() {
+        let onion = format!(
+            "{}:16125",
+            crate::tor_control::tor_v3_pubkey_to_onion(&[0x2au8; 32])
+        );
+        let snap = StatsSnapshot {
+            proxy: Some("127.0.0.1:9050".to_string()),
+            local_onion: Some(onion.clone()),
+            ..StatsSnapshot::default()
+        };
+        let json = snap.to_json();
+        let decoded: StatsSnapshot = serde_json::from_str(&json).expect("decode snapshot json");
+        assert_eq!(decoded.proxy.as_deref(), Some("127.0.0.1:9050"));
+        assert_eq!(decoded.local_onion.as_deref(), Some(onion.as_str()));
+
+        // Legacy daemon JSON omitting `local_onion` must still deserialize cleanly.
+        let legacy = json.replace(&format!(",\"local_onion\":\"{onion}\""), "");
+        let decoded_legacy: StatsSnapshot =
+            serde_json::from_str(&legacy).expect("decode legacy snapshot json");
+        assert_eq!(decoded_legacy.local_onion, None);
+    }
 }

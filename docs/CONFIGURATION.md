@@ -20,6 +20,8 @@ and how they affect behavior.
     - `db/` - Fjall keyspace.
     - `blocks/` - flatfile block store.
     - `peers.dat` - persisted peer address manager (success/fail stats, last-seen, last-height).
+    - `onion_peers.dat` - isolated Tor v3 `.onion` peer book learned via BIP 155 `addrv2` (Tor/proxy mode only; mode `0600`).
+    - `onion_v3_private_key` - persistent Ed25519-V3 Tor hidden service key created by `--tor-listen` (mode `0600`).
     - `banlist.dat` - persisted peer bans (best-effort).
     - `mempool.dat` - persisted mempool transactions (when enabled).
     - `fee_estimates.dat` - persisted fee estimator samples (when enabled).
@@ -65,6 +67,10 @@ Currently supported keys:
 - `port` (TCP port for inbound P2P listener)
 - `externalip` (public IPv4/IPv6 to advertise to clearnet P2P peers; ignored under `tor`/`proxy`)
 - `tor` (`1|0`; fail-closed Tor SOCKS5 privacy mode auto-detecting `127.0.0.1:9050` / `9150`)
+- `torlisten` (`1|0`; implies `tor=1`, binds inbound P2P strictly to `127.0.0.1`, registers a persistent Tor v3 hidden service via ControlPort, and participates in the BIP 155 `addrv2` `.onion` mesh)
+- `torcontrol` (`host:port`; Tor ControlPort endpoint for `torlisten=1`, default `127.0.0.1:9051`)
+- `torpassword` (optional `HASHEDPASSWORD` credential for Tor ControlPort authentication)
+- `torcookie` (optional explicit path to Tor's `SAFECOOKIE` auth cookie file)
 - `proxy` (`host:port`; explicit SOCKS5 proxy for all outbound P2P with RFC 1929 stream isolation; disables clearnet DNS seeds, external-IP gossip, remote SSP relay calls, and clearnet shielded param downloads)
 - `lite` / `prune` (`1|0` or MB; enables lightweight pruned node mode)
 - `daemon` (`1|0`; starts plain `fluxd-rust start` in background mode when not running under systemd / `--headless`)
@@ -181,6 +187,12 @@ RPC defaults:
 
 - `--p2p-addr IP:PORT` - bind address for inbound P2P connections (default: `0.0.0.0:<net p2p port>`).
 - `--no-p2p-listen` - disable inbound P2P listener (useful for running multiple local instances).
+- `--tor` - route all outbound P2P through a local Tor SOCKS5 proxy (`127.0.0.1:9050` / `9150`, fail-closed).
+- `--tor-listen` - automatically create/reload a persistent Tor v3 hidden service via Tor ControlPort (`ADD_ONION`), bind inbound P2P strictly to `127.0.0.1`, and exchange `.onion` peers via BIP 155 `addrv2` (implies `--tor`).
+- `--tor-control IP:PORT` - Tor ControlPort address for `--tor-listen` (default: `127.0.0.1:9051`).
+- `--tor-password PASS` - Tor ControlPort `HASHEDPASSWORD` credential (optional; defaults to `SAFECOOKIE` / `NULL` via `PROTOCOLINFO`).
+- `--tor-cookie PATH` - explicit path to Tor's `SAFECOOKIE` authentication cookie file (optional).
+- `--proxy IP:PORT` - explicit SOCKS5 proxy for all outbound P2P (fail-closed).
 - `--addnode HOST[:PORT]` - add a manual peer (repeatable; can also be set via `flux.conf` `addnode=...`).
 - `--maxconnections N` - maximum total peer connections (inbound + outbound) (default: 125).
 - `--getdata-batch N` - max blocks per getdata request (default: 128).

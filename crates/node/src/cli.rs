@@ -283,6 +283,10 @@ pub fn short_usage() -> String {
             cmd("--tor | --proxy <addr>  ")
         ),
         format!(
+            "  {}  Auto-create a Tor v3 hidden service and join the .onion mesh",
+            cmd("--tor-listen            ")
+        ),
+        format!(
             "  {}  Use a custom data directory",
             cmd("--data-dir <path>       ")
         ),
@@ -1183,6 +1187,9 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
                     dim(subver),
                     proto
                 );
+                if let Some(local_onion) = net.get("local_onion").and_then(Value::as_str) {
+                    println!("  Onion:     {}", cyan(local_onion));
+                }
             }
             if let Some(mp) = &mempool {
                 let size = mp.get("size").and_then(Value::as_u64).unwrap_or(0);
@@ -1580,6 +1587,15 @@ fn run_doctor(
         .as_ref()
         .and_then(|map| map.get("proxy").and_then(|v| v.last()).cloned())
         .filter(|s| !s.trim().is_empty());
+    let configured_tor_listen = conf_map
+        .as_ref()
+        .and_then(|map| map.get("torlisten").and_then(|v| v.last()))
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
     let configured_tor = conf_map
         .as_ref()
         .and_then(|map| map.get("tor").and_then(|v| v.last()))
@@ -1588,7 +1604,8 @@ fn run_doctor(
                 raw.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             )
-        });
+        })
+        || configured_tor_listen;
     if let Some(proxy_raw) = configured_proxy {
         match proxy_raw.trim().parse::<SocketAddr>() {
             Ok(proxy_addr) => {
@@ -1643,6 +1660,44 @@ fn run_doctor(
                 "  {} Tor SOCKS5 proxy: not running (optional — install tor to use `--tor` privacy mode)",
                 dim("[INFO]")
             );
+        }
+    }
+
+    if configured_tor_listen {
+        let control_raw = conf_map
+            .as_ref()
+            .and_then(|map| map.get("torcontrol").and_then(|v| v.last()).cloned())
+            .filter(|s| !s.trim().is_empty());
+        let control_addr = match control_raw.as_deref() {
+            Some(raw) => match raw.trim().parse::<SocketAddr>() {
+                Ok(addr) => Some(addr),
+                Err(_) => {
+                    println!(
+                        "  {} Tor ControlPort: invalid torcontrol='{}' in flux.conf (expected host:port)",
+                        yellow("[WARN]"),
+                        raw
+                    );
+                    warnings += 1;
+                    None
+                }
+            },
+            None => Some(crate::tor_control::default_tor_control_addr()),
+        };
+        if let Some(addr) = control_addr {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+                println!(
+                    "  {} Tor ControlPort: {} reachable (required by torlisten=1)",
+                    green("[OK]"),
+                    addr
+                );
+            } else {
+                println!(
+                    "  {} Tor ControlPort: {} NOT reachable (required by torlisten=1)",
+                    yellow("[WARN]"),
+                    addr
+                );
+                warnings += 1;
+            }
         }
     }
 
@@ -2725,7 +2780,7 @@ fn render_completions(shell: &str) -> Result<String, String> {
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
     else
-        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --proxy --external-ip --watch --json --data-dir --help --help-all" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --tor-password --tor-cookie --proxy --external-ip --watch --json --data-dir --help --help-all" -- "$cur") )
     fi
 }}
 complete -F _fluxd_rust_completions fluxd-rust
@@ -2783,6 +2838,16 @@ compdef _fluxd_rust fluxd-rust fluxd"#
             }
             for (flag, desc) in [
                 ("tor", "Route outbound P2P through Tor SOCKS5"),
+                (
+                    "tor-listen",
+                    "Auto-create a Tor v3 hidden service and join the .onion mesh",
+                ),
+                (
+                    "tor-control",
+                    "Tor ControlPort host:port (default 127.0.0.1:9051)",
+                ),
+                ("tor-password", "Tor ControlPort password"),
+                ("tor-cookie", "Tor ControlPort SAFECOOKIE file path"),
                 ("proxy", "Route outbound P2P through a SOCKS5 proxy"),
                 ("external-ip", "Public IP to advertise to P2P peers"),
             ] {
@@ -2874,6 +2939,8 @@ mod tests {
         assert!(bash.contains("ssp"));
         assert!(bash.contains("pq"));
         assert!(bash.contains("--tor"));
+        assert!(bash.contains("--tor-listen"));
+        assert!(bash.contains("--tor-control"));
         assert!(bash.contains("--proxy"));
         assert!(run_completions("zsh").is_ok());
         assert!(run_completions("fish").is_ok());

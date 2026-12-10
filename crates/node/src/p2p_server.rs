@@ -19,11 +19,20 @@ use tokio::time::{timeout, Duration};
 use crate::mempool;
 use crate::p2p::{
     build_addr_payload, build_addrv2_payload, build_blocktxn_payload, build_cmpctblock_payload,
-    build_cmpheaders_payload, build_headers_payload, build_inv_payload, parse_addr, parse_addrv2,
-    parse_feefilter, parse_getblocktxn, parse_getheaders, parse_inv, parse_reject, parse_sendcmpct,
-    Peer, PeerKind, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
+    build_cmpheaders_payload, build_headers_payload, build_inv_payload,
+    build_tor_v3_addrv2_payload, parse_addr, parse_addrv2_full, parse_feefilter, parse_getblocktxn,
+    parse_getheaders, parse_inv, parse_reject, parse_sendcmpct, Peer, PeerKind,
+    MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
 };
 use crate::stats::MempoolMetrics;
+
+/// Optional Tor onion mesh context passed to the inbound P2P server ONLY when Tor/proxy mode is
+/// active. Clearnet runs pass `None` so `.onion` peers are never read, stored, or gossiped.
+#[derive(Clone)]
+pub struct InboundOnionContext {
+    pub onion_book: Arc<crate::tor_control::OnionAddrBook>,
+    pub local_onion: Option<crate::tor_control::LocalOnionEndpoint>,
+}
 
 const INBOUND_PING_INTERVAL_SECS: u64 = 120;
 const INBOUND_READ_TIMEOUT_SECS: u64 = 240;
@@ -261,11 +270,13 @@ impl InboundMisbehavior {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
     listener: TcpListener,
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     addr_book: Arc<crate::AddrBook>,
+    onion_ctx: Option<InboundOnionContext>,
     peer_book: Arc<crate::peer_book::HeaderPeerBook>,
     peer_registry: Arc<crate::p2p::PeerRegistry>,
     net_totals: Arc<crate::p2p::NetTotals>,
@@ -356,6 +367,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let chainstate = Arc::clone(&chainstate);
         let params = Arc::clone(&params);
         let addr_book = Arc::clone(&addr_book);
+        let onion_ctx = onion_ctx.clone();
         let peer_book = Arc::clone(&peer_book);
         let peer_registry = Arc::clone(&peer_registry);
         let net_totals = Arc::clone(&net_totals);
@@ -378,6 +390,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 chainstate,
                 params,
                 addr_book,
+                onion_ctx,
                 peer_book,
                 peer_registry,
                 net_totals,
@@ -419,6 +432,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     addr_book: Arc<crate::AddrBook>,
+    onion_ctx: Option<InboundOnionContext>,
     peer_book: Arc<crate::peer_book::HeaderPeerBook>,
     peer_registry: Arc<crate::p2p::PeerRegistry>,
     net_totals: Arc<crate::p2p::NetTotals>,
@@ -467,6 +481,19 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     let _ = peer
         .send_feefilter(mempool_policy.min_relay_fee_per_kb)
         .await;
+    if let Some(ctx) = onion_ctx.as_ref() {
+        if peer.wants_addrv2() {
+            if let Some(local_onion) = ctx.local_onion.as_ref() {
+                let _ = peer
+                    .send_self_onion_addr(
+                        &local_onion.pubkey,
+                        local_onion.port,
+                        peer.local_services(),
+                    )
+                    .await;
+            }
+        }
+    }
 
     let mut ping_sent = false;
     let mut ping_deadline =
@@ -512,6 +539,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &chainstate,
                     &params,
                     addr_book.as_ref(),
+                    onion_ctx.as_ref(),
                     &mempool,
                     &mempool_policy,
                     &mempool_metrics,
@@ -609,6 +637,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: &Arc<ChainState<S>>,
     params: &Arc<ChainParams>,
     addr_book: &crate::AddrBook,
+    onion_ctx: Option<&InboundOnionContext>,
     mempool: &Arc<Mutex<mempool::Mempool>>,
     mempool_policy: &Arc<mempool::MempoolPolicy>,
     mempool_metrics: &Arc<MempoolMetrics>,
@@ -631,14 +660,28 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 return Ok(());
             }
             *sent_getaddr = true;
-            let mut sample = addr_book.sample(MAX_INBOUND_ADDR);
-            if sample.len() > MAX_INBOUND_ADDR {
-                sample.truncate(MAX_INBOUND_ADDR);
-            }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|value| value.as_secs() as u32)
                 .unwrap_or(0);
+            if let Some(ctx) = onion_ctx {
+                if peer.wants_addrv2() {
+                    let exclude_self = ctx.local_onion.as_ref().map(|ep| ep.pubkey);
+                    let mut entries: Vec<([u8; 32], u16)> = Vec::new();
+                    if let Some(ep) = ctx.local_onion.as_ref() {
+                        entries.push((ep.pubkey, ep.port));
+                    }
+                    let remaining = MAX_INBOUND_ADDR.saturating_sub(entries.len());
+                    entries.extend(ctx.onion_book.sample_pubkeys(remaining, exclude_self));
+                    let payload = build_tor_v3_addrv2_payload(&entries, peer.local_services(), now);
+                    send_message_limited(peer, limiter, "addrv2", &payload).await?;
+                    return Ok(());
+                }
+            }
+            let mut sample = addr_book.sample(MAX_INBOUND_ADDR);
+            if sample.len() > MAX_INBOUND_ADDR {
+                sample.truncate(MAX_INBOUND_ADDR);
+            }
             if peer.wants_addrv2() {
                 let payload = build_addrv2_payload(&sample, now);
                 send_message_limited(peer, limiter, "addrv2", &payload).await?;
@@ -668,9 +711,10 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 misbehavior.record(20, "malformed addr payload")?;
             }
         },
-        "addrv2" => match parse_addrv2(payload) {
-            Ok(addrs) => {
-                let mut routable: Vec<SocketAddr> = addrs
+        "addrv2" => match parse_addrv2_full(payload) {
+            Ok(parsed) => {
+                let mut routable: Vec<SocketAddr> = parsed
+                    .clearnet
                     .into_iter()
                     .filter(|addr| crate::is_routable_peer_addr(*addr, params.default_port))
                     .collect();
@@ -683,6 +727,22 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                         inserted,
                         remote_addr
                     );
+                }
+                if let Some(ctx) = onion_ctx {
+                    if !parsed.tor_v3.is_empty() {
+                        let allowed_onion = addr_limiter.allow(parsed.tor_v3.len());
+                        let exclude_self = ctx.local_onion.as_ref().map(|ep| ep.pubkey);
+                        let inserted_onion = ctx
+                            .onion_book
+                            .insert_many_addrv2(&parsed.tor_v3[..allowed_onion], exclude_self);
+                        if inserted_onion > 0 {
+                            log_debug!(
+                                "Addr discovery: learned {} .onion v3 peer(s) from {} (inbound)",
+                                inserted_onion,
+                                remote_addr
+                            );
+                        }
+                    }
                 }
             }
             Err(_) => {
@@ -1537,5 +1597,148 @@ mod tests {
         // After 50s at 0.1 addr/s, 5 tokens refill.
         assert_eq!(limiter.allow_at(20, start + Duration::from_secs(50)), 5);
         assert_eq!(limiter.allow_at(20, start + Duration::from_secs(50)), 0);
+    }
+
+    #[tokio::test]
+    async fn loopback_p2p_sendaddrv2_exchanges_tor_v3_onions_without_clearnet_leak() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_consensus::params::{chain_params, Network};
+        use fluxd_storage::memory::MemoryStore;
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "fluxd-p2p-server-onion-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_path);
+        std::fs::create_dir_all(&tmp_path).expect("create tempdir");
+        let blocks = FlatFileStore::new(tmp_path.join("blocks"), 1024 * 1024).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(tmp_path.join("blocks"), "undo", 1024 * 1024)
+            .expect("undo");
+        let store = Arc::new(MemoryStore::new());
+        let chainstate = Arc::new(ChainState::new(store, blocks, undo));
+        let params = Arc::new(chain_params(Network::Regtest));
+        let addr_book = Arc::new(crate::AddrBook::default());
+        let onion_book = Arc::new(crate::tor_control::OnionAddrBook::default());
+
+        let local_pk = [0x11u8; 32];
+        let known_pk = [0x22u8; 32];
+        let incoming_pk = [0x33u8; 32];
+        let local_service_id = crate::tor_control::tor_v3_pubkey_to_service_id(&local_pk);
+        let local_onion =
+            crate::tor_control::LocalOnionEndpoint::from_service_id(local_service_id, 16125)
+                .expect("local onion");
+        assert!(onion_book.insert_pubkey(known_pk, 16125, crate::p2p::NODE_NETWORK, 1_700_000_000));
+
+        let listener = bind_inbound_p2p("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind loopback");
+        let bound_addr = listener.local_addr().expect("bound addr");
+        assert_eq!(bound_addr.ip(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+        let (tx_announce, _) = broadcast::channel(16);
+        let (block_announce, _) = broadcast::channel(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server_onion_book = Arc::clone(&onion_book);
+        let server_addr_book = Arc::clone(&addr_book);
+        let server_task = tokio::spawn(serve_inbound_p2p(
+            listener,
+            chainstate,
+            Arc::clone(&params),
+            server_addr_book,
+            Some(InboundOnionContext {
+                onion_book: server_onion_book,
+                local_onion: Some(local_onion.clone()),
+            }),
+            Arc::new(crate::peer_book::HeaderPeerBook::default()),
+            Arc::new(crate::p2p::PeerRegistry::default()),
+            Arc::new(crate::p2p::NetTotals::default()),
+            16,
+            Arc::new(Mutex::new(mempool::Mempool::new(1024 * 1024))),
+            Arc::new(mempool::MempoolPolicy::standard(100, false)),
+            Arc::new(MempoolMetrics::default()),
+            Arc::new(Mutex::new(crate::fee_estimator::FeeEstimator::new(100))),
+            ValidationFlags::default(),
+            tx_announce,
+            block_announce,
+            shutdown_rx,
+        ));
+
+        let mut client = Peer::connect(
+            bound_addr,
+            params.message_start,
+            PeerKind::Relay,
+            Arc::new(crate::p2p::PeerRegistry::default()),
+            Arc::new(crate::p2p::NetTotals::default()),
+        )
+        .await
+        .expect("connect loopback");
+        client.handshake(0).await.expect("handshake");
+        assert!(client.wants_addrv2(), "server must negotiate sendaddrv2");
+
+        // Server should self-advertise its local Tor v3 onion over addrv2 after handshake.
+        let mut saw_self_onion = false;
+        for _ in 0..8 {
+            let (cmd, payload) = timeout(Duration::from_secs(2), client.read_message())
+                .await
+                .expect("read timeout")
+                .expect("read message");
+            if cmd == "addrv2" {
+                let parsed = parse_addrv2_full(&payload).expect("parse self addrv2");
+                assert!(
+                    parsed.clearnet.is_empty(),
+                    "Tor hidden service must never advertise clearnet IPs"
+                );
+                assert_eq!(parsed.tor_v3.len(), 1);
+                assert_eq!(parsed.tor_v3[0].pubkey, local_pk);
+                assert_eq!(parsed.tor_v3[0].port, 16125);
+                saw_self_onion = true;
+                break;
+            }
+        }
+        assert!(
+            saw_self_onion,
+            "expected self .onion addrv2 after handshake"
+        );
+
+        // Send a new Tor v3 peer to the server via addrv2, then ask for getaddr.
+        let gossip = build_tor_v3_addrv2_payload(
+            &[(incoming_pk, 16125)],
+            crate::p2p::NODE_NETWORK,
+            1_700_000_100,
+        );
+        client
+            .send_message("addrv2", &gossip)
+            .await
+            .expect("send gossip addrv2");
+        client.send_getaddr().await.expect("send getaddr");
+
+        let mut reply_pubkeys = Vec::new();
+        for _ in 0..8 {
+            let (cmd, payload) = timeout(Duration::from_secs(2), client.read_message())
+                .await
+                .expect("read timeout")
+                .expect("read message");
+            if cmd == "addrv2" {
+                let parsed = parse_addrv2_full(&payload).expect("parse getaddr addrv2");
+                assert!(parsed.clearnet.is_empty());
+                reply_pubkeys = parsed.tor_v3.into_iter().map(|e| e.pubkey).collect();
+                break;
+            }
+        }
+        assert!(reply_pubkeys.contains(&local_pk));
+        assert!(reply_pubkeys.contains(&known_pk));
+        assert!(reply_pubkeys.contains(&incoming_pk));
+        assert_eq!(
+            addr_book.len(),
+            0,
+            "clearnet AddrBook must stay completely isolated from .onion peers"
+        );
+        assert_eq!(onion_book.len(), 2);
+
+        let _ = shutdown_tx.send(true);
+        drop(client);
+        server_task.await.expect("server join").expect("server ok");
+        let _ = std::fs::remove_dir_all(&tmp_path);
     }
 }

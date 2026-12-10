@@ -21516,20 +21516,36 @@ fn rpc_getnetworkinfo(
     mempool_policy: &MempoolPolicy,
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
+    Ok(build_getnetworkinfo_value(
+        peer_registry,
+        net_totals,
+        mempool_policy,
+        crate::configured_p2p_proxy(),
+        crate::advertised_external_addr(),
+        crate::configured_local_onion_endpoint(),
+    ))
+}
+
+fn build_getnetworkinfo_value(
+    peer_registry: &PeerRegistry,
+    net_totals: &NetTotals,
+    mempool_policy: &MempoolPolicy,
+    proxy: Option<SocketAddr>,
+    external_addr: Option<SocketAddr>,
+    local_onion: Option<&crate::tor_control::LocalOnionEndpoint>,
+) -> Value {
     let local_services: u64 = peer_registry.local_services();
     let local_services_hex = format!("{:016x}", local_services);
     let snapshot = net_totals.snapshot();
     let connections = snapshot.connections.max(peer_registry.count());
-    let proxy_str = crate::configured_p2p_proxy()
-        .map(|addr| addr.to_string())
-        .unwrap_or_default();
+    let proxy_str = proxy.map(|addr| addr.to_string()).unwrap_or_default();
     let tor_enabled = !proxy_str.is_empty();
     let networks = json!([
         {"name": "ipv4", "limited": false, "reachable": true, "proxy": proxy_str},
         {"name": "ipv6", "limited": false, "reachable": true, "proxy": proxy_str},
         {"name": "onion", "limited": !tor_enabled, "reachable": tor_enabled, "proxy": proxy_str}
     ]);
-    let localaddresses: Vec<Value> = crate::advertised_external_addr()
+    let mut localaddresses: Vec<Value> = external_addr
         .into_iter()
         .map(|addr| {
             json!({
@@ -21539,7 +21555,14 @@ fn rpc_getnetworkinfo(
             })
         })
         .collect();
-    Ok(json!({
+    if let Some(ep) = local_onion {
+        localaddresses.push(json!({
+            "address": ep.host,
+            "port": ep.port,
+            "score": 4
+        }));
+    }
+    json!({
         "version": node_version(),
         "subversion": format!("/FluxdRust:{}/", env!("CARGO_PKG_VERSION")),
         "protocolversion": PROTOCOL_VERSION,
@@ -21550,8 +21573,9 @@ fn rpc_getnetworkinfo(
         "networks": networks,
         "relayfee": amount_to_value(mempool_policy.min_relay_fee_per_kb),
         "localaddresses": localaddresses,
+        "local_onion": local_onion.map(|ep| ep.display_addr()),
         "warnings": ""
-    }))
+    })
 }
 
 fn rpc_getconnectioncount(
@@ -23254,6 +23278,7 @@ mod tests {
             "networks",
             "relayfee",
             "localaddresses",
+            "local_onion",
             "warnings",
         ] {
             assert!(obj.contains_key(key), "missing key {key}");
@@ -23268,6 +23293,37 @@ mod tests {
         for key in ["name", "limited", "reachable", "proxy"] {
             assert!(network.contains_key(key), "missing networks key {key}");
         }
+
+        // Verify local_onion populates both `local_onion` and `localaddresses` when active.
+        let pk = [0x44u8; 32];
+        let service_id = crate::tor_control::tor_v3_pubkey_to_service_id(&pk);
+        let ep = crate::tor_control::LocalOnionEndpoint::from_service_id(service_id, 16125)
+            .expect("local onion");
+        let tor_info = build_getnetworkinfo_value(
+            &peer_registry,
+            &net_totals,
+            &mempool_policy,
+            Some("127.0.0.1:9050".parse().unwrap()),
+            None,
+            Some(&ep),
+        );
+        assert_eq!(
+            tor_info.get("local_onion").and_then(Value::as_str),
+            Some(ep.display_addr().as_str())
+        );
+        let localaddrs = tor_info
+            .get("localaddresses")
+            .and_then(Value::as_array)
+            .expect("localaddresses");
+        assert_eq!(localaddrs.len(), 1);
+        assert_eq!(
+            localaddrs[0].get("address").and_then(Value::as_str),
+            Some(ep.host.as_str())
+        );
+        assert_eq!(
+            localaddrs[0].get("port").and_then(Value::as_u64),
+            Some(16125)
+        );
     }
 
     #[test]

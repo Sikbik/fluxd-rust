@@ -857,6 +857,10 @@ impl Peer {
         self.peer_wants_addrv2
     }
 
+    pub fn local_services(&self) -> u64 {
+        self.registry.local_services()
+    }
+
     pub fn remote_user_agent(&self) -> &str {
         &self.remote_user_agent
     }
@@ -911,6 +915,32 @@ impl Peer {
             let payload = build_single_addr_payload(ip, port, services, now);
             self.send_message("addr", &payload).await
         }
+    }
+
+    /// Advertises our listening Tor v3 hidden service (`network_id = 0x04`, 32-byte Ed25519 pubkey)
+    /// to an `addrv2`-capable peer (BIP 155). Refuses legacy non-`addrv2` peers so `.onion`
+    /// addresses are never leaked onto clearnet `addr` v1.
+    pub async fn send_self_onion_addr(
+        &mut self,
+        pubkey: &[u8; 32],
+        port: u16,
+        services: u64,
+    ) -> Result<(), String> {
+        if !self.peer_wants_addrv2 {
+            return Err("peer does not support BIP 155 addrv2".to_string());
+        }
+        if port == 0 {
+            return Err("cannot advertise self .onion address with port 0".to_string());
+        }
+        if *pubkey == [0u8; 32] {
+            return Err("cannot advertise all-zero Tor v3 pubkey".to_string());
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs().min(u64::from(u32::MAX)) as u32)
+            .unwrap_or(0);
+        let payload = build_single_tor_v3_addrv2_payload(pubkey, port, services, now);
+        self.send_message("addrv2", &payload).await
     }
 
     pub async fn send_getheaders(
@@ -1199,19 +1229,38 @@ const BIP155_NET_I2P: u8 = 0x05;
 const BIP155_NET_CJDNS: u8 = 0x06;
 const BIP155_MAX_ADDR_LEN: usize = 512;
 
-/// Parses a BIP 155 `addrv2` message payload, returning routable IPv4/IPv6 `SocketAddr`s
-/// while validating and skipping non-IP overlay network entries (Tor/I2P/CJDNS) per spec.
-pub fn parse_addrv2(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
+/// Decoded BIP 155 Tor v3 (`network_id == 0x04`) peer address entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TorV3AddrV2 {
+    pub pubkey: [u8; 32],
+    pub port: u16,
+    pub services: u64,
+    pub time: u32,
+}
+
+/// Decoded BIP 155 `addrv2` payload split cleanly between clearnet IPv4/IPv6 peers and Tor v3
+/// `.onion` peers so clearnet and onion peer books remain strictly isolated.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ParsedAddrV2 {
+    pub clearnet: Vec<SocketAddr>,
+    pub tor_v3: Vec<TorV3AddrV2>,
+}
+
+/// Parses a BIP 155 `addrv2` message payload, returning both clearnet IPv4/IPv6 `SocketAddr`s
+/// and validated 32-byte Tor v3 (`network_id == 0x04`) entries while skipping unsupported overlay
+/// networks (TorV2/I2P/CJDNS) after length validation per spec.
+pub fn parse_addrv2_full(payload: &[u8]) -> Result<ParsedAddrV2, String> {
     let mut decoder = Decoder::new(payload);
     let count = decoder.read_varint().map_err(|err| err.to_string())?;
     let count = usize::try_from(count).map_err(|_| "addrv2 count too large".to_string())?;
     if count > MAX_ADDR_RESULTS {
         return Err("addrv2 count too large".to_string());
     }
-    let mut addrs = Vec::with_capacity(decoder.bounded_capacity(count, 10));
+    let mut clearnet = Vec::with_capacity(decoder.bounded_capacity(count, 10));
+    let mut tor_v3 = Vec::new();
     for _ in 0..count {
-        let _time = decoder.read_u32_le().map_err(|err| err.to_string())?;
-        let _services = decoder.read_varint().map_err(|err| err.to_string())?;
+        let time = decoder.read_u32_le().map_err(|err| err.to_string())?;
+        let services = decoder.read_varint().map_err(|err| err.to_string())?;
         let net_id = decoder.read_u8().map_err(|err| err.to_string())?;
         let addr_len = decoder.read_varint().map_err(|err| err.to_string())?;
         let addr_len =
@@ -1245,12 +1294,15 @@ pub fn parse_addrv2(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
         if port == 0 {
             continue;
         }
-        let ip = match net_id {
+        match net_id {
             BIP155_NET_IPV4 => {
                 let octets: [u8; 4] = addr_bytes
                     .try_into()
                     .map_err(|_| "invalid ipv4 length".to_string())?;
-                IpAddr::V4(Ipv4Addr::from(octets))
+                let ip = IpAddr::V4(Ipv4Addr::from(octets));
+                if !ip.is_unspecified() && !ip.is_loopback() {
+                    clearnet.push(SocketAddr::new(ip, port));
+                }
             }
             BIP155_NET_IPV6 => {
                 let octets: [u8; 16] = addr_bytes
@@ -1261,16 +1313,70 @@ pub fn parse_addrv2(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
                     // BIP 155: IPv4-mapped IPv6 addresses are invalid in addrv2; ignore.
                     continue;
                 }
-                IpAddr::V6(ip6)
+                let ip = IpAddr::V6(ip6);
+                if !ip.is_unspecified() && !ip.is_loopback() {
+                    clearnet.push(SocketAddr::new(ip, port));
+                }
+            }
+            BIP155_NET_TORV3 => {
+                let pubkey: [u8; 32] = addr_bytes
+                    .try_into()
+                    .map_err(|_| "invalid torv3 pubkey length".to_string())?;
+                if pubkey == [0u8; 32] {
+                    continue;
+                }
+                tor_v3.push(TorV3AddrV2 {
+                    pubkey,
+                    port,
+                    services,
+                    time,
+                });
             }
             _ => continue,
-        };
-        if ip.is_unspecified() || ip.is_loopback() {
-            continue;
         }
-        addrs.push(SocketAddr::new(ip, port));
     }
-    Ok(addrs)
+    Ok(ParsedAddrV2 { clearnet, tor_v3 })
+}
+
+/// Parses a BIP 155 `addrv2` message payload, returning routable IPv4/IPv6 `SocketAddr`s
+/// while validating and skipping non-IP overlay network entries (Tor/I2P/CJDNS) per spec.
+#[cfg(test)]
+pub fn parse_addrv2(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
+    parse_addrv2_full(payload).map(|parsed| parsed.clearnet)
+}
+
+/// Encodes Tor v3 (`network_id == 0x04`) 32-byte Ed25519 pubkey endpoints into a BIP 155
+/// `addrv2` payload.
+pub fn build_tor_v3_addrv2_payload(
+    entries: &[([u8; 32], u16)],
+    services: u64,
+    now: u32,
+) -> Vec<u8> {
+    let valid: Vec<&([u8; 32], u16)> = entries
+        .iter()
+        .filter(|(pk, port)| *port != 0 && *pk != [0u8; 32])
+        .take(MAX_ADDR_RESULTS)
+        .collect();
+    let mut encoder = Encoder::with_capacity(9 + valid.len().saturating_mul(42));
+    encoder.write_varint(valid.len() as u64);
+    for (pubkey, port) in valid {
+        encoder.write_u32_le(now);
+        encoder.write_varint(services);
+        encoder.write_u8(BIP155_NET_TORV3);
+        encoder.write_varint(32);
+        encoder.write_bytes(pubkey);
+        encoder.write_bytes(&port.to_be_bytes());
+    }
+    encoder.into_inner()
+}
+
+pub fn build_single_tor_v3_addrv2_payload(
+    pubkey: &[u8; 32],
+    port: u16,
+    services: u64,
+    now: u32,
+) -> Vec<u8> {
+    build_tor_v3_addrv2_payload(&[(*pubkey, port)], services, now)
 }
 
 /// Encodes IPv4/IPv6 peer addresses into a BIP 155 `addrv2` payload.
@@ -2401,5 +2507,122 @@ mod tests {
             peer.read_buf.capacity()
         );
         server.await.expect("server");
+    }
+
+    #[test]
+    fn bip155_tor_v3_addrv2_roundtrip_and_clearnet_separation() {
+        let pk1 = [0x42u8; 32];
+        let pk2 = [0x9au8; 32];
+        let payload =
+            build_tor_v3_addrv2_payload(&[(pk1, 16125), (pk2, 26125)], NODE_NETWORK, 1_700_000_123);
+
+        // Legacy clearnet-only view ignores Tor v3 entries.
+        assert!(parse_addrv2(&payload).expect("clearnet view").is_empty());
+
+        // Full BIP 155 parser extracts validated Tor v3 entries cleanly.
+        let parsed = parse_addrv2_full(&payload).expect("full parse");
+        assert!(parsed.clearnet.is_empty());
+        assert_eq!(parsed.tor_v3.len(), 2);
+        assert_eq!(parsed.tor_v3[0].pubkey, pk1);
+        assert_eq!(parsed.tor_v3[0].port, 16125);
+        assert_eq!(parsed.tor_v3[0].services, NODE_NETWORK);
+        assert_eq!(parsed.tor_v3[0].time, 1_700_000_123);
+        assert_eq!(parsed.tor_v3[1].pubkey, pk2);
+        assert_eq!(parsed.tor_v3[1].port, 26125);
+
+        // Derived `.onion` hostname roundtrips back to the exact same 32-byte pubkey.
+        let onion = crate::tor_control::tor_v3_pubkey_to_onion(&parsed.tor_v3[0].pubkey);
+        assert_eq!(
+            crate::tor_control::onion_v3_host_to_pubkey(&onion).expect("valid onion"),
+            pk1
+        );
+
+        // Wrong Tor v3 payload length (31 bytes instead of 32) must fail BIP 155 validation.
+        let mut bad = Encoder::new();
+        bad.write_varint(1);
+        bad.write_u32_le(1_700_000_123);
+        bad.write_varint(NODE_NETWORK);
+        bad.write_u8(BIP155_NET_TORV3);
+        bad.write_varint(31);
+        bad.write_bytes(&[0x11u8; 31]);
+        bad.write_bytes(&16125u16.to_be_bytes());
+        assert!(parse_addrv2_full(&bad.into_inner()).is_err());
+    }
+
+    #[tokio::test]
+    async fn send_self_onion_addr_requires_addrv2_and_sends_bip155_tor_v3() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let pubkey = [0x55u8; 32];
+
+        for negotiate_addrv2 in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let registry = Arc::new(PeerRegistry::default());
+            let net_totals = Arc::new(NetTotals::default());
+
+            let server = tokio::spawn(async move {
+                let (sock, peer_addr) = listener.accept().await.expect("accept");
+                let mut remote = Peer::from_inbound(
+                    sock,
+                    peer_addr,
+                    magic,
+                    PeerKind::Relay,
+                    Arc::new(PeerRegistry::default()),
+                    Arc::new(NetTotals::default()),
+                );
+                let (cmd, _) = remote.read_message().await.expect("client version");
+                assert_eq!(cmd, "version");
+                let ver = build_version_payload(100, true, NODE_NETWORK);
+                remote.send_message("version", &ver).await.expect("ver");
+                if negotiate_addrv2 {
+                    remote
+                        .send_message("sendaddrv2", &[])
+                        .await
+                        .expect("sendaddrv2");
+                }
+                remote.send_message("verack", &[]).await.expect("verack");
+                loop {
+                    let (cmd, _) = remote.read_message().await.expect("handshake read");
+                    if cmd == "verack" {
+                        break;
+                    }
+                }
+                if negotiate_addrv2 {
+                    loop {
+                        let (cmd, payload) = remote.read_message().await.expect("post handshake");
+                        if cmd == "addrv2" {
+                            return Some(payload);
+                        }
+                    }
+                }
+                None
+            });
+
+            let mut client = Peer::connect(addr, magic, PeerKind::Relay, registry, net_totals)
+                .await
+                .expect("connect");
+            client.handshake(100).await.expect("handshake");
+            assert_eq!(client.wants_addrv2(), negotiate_addrv2);
+
+            let send_res = client
+                .send_self_onion_addr(&pubkey, 16125, NODE_NETWORK)
+                .await;
+            if negotiate_addrv2 {
+                send_res.expect("addrv2 peer accepts self onion");
+                let payload = server.await.expect("join").expect("received addrv2");
+                let parsed = parse_addrv2_full(&payload).expect("parse addrv2");
+                assert!(parsed.clearnet.is_empty());
+                assert_eq!(parsed.tor_v3.len(), 1);
+                assert_eq!(parsed.tor_v3[0].pubkey, pubkey);
+                assert_eq!(parsed.tor_v3[0].port, 16125);
+            } else {
+                assert!(
+                    send_res.is_err(),
+                    "legacy non-addrv2 peer must never receive .onion self-advertisement"
+                );
+                drop(client);
+                let _ = server.await;
+            }
+        }
     }
 }

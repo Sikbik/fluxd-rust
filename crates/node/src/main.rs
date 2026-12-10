@@ -56,6 +56,7 @@ mod socks5;
 pub mod ssp;
 pub mod ssp_relay;
 mod stats;
+mod tor_control;
 mod tui;
 mod tx_relay;
 mod verify_chain;
@@ -372,6 +373,10 @@ struct Config {
     p2p_listen: bool,
     p2p_addr: Option<SocketAddr>,
     tor: bool,
+    tor_listen: bool,
+    tor_control: Option<SocketAddr>,
+    tor_password: Option<String>,
+    tor_cookie: Option<PathBuf>,
     proxy: Option<SocketAddr>,
     external_ip: Option<IpAddr>,
     rpc_addr: Option<SocketAddr>,
@@ -425,6 +430,10 @@ static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeI
 static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 static P2P_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static LOCAL_ONION: std::sync::OnceLock<tor_control::LocalOnionEndpoint> =
+    std::sync::OnceLock::new();
+static ONION_ADDR_BOOK: std::sync::OnceLock<Arc<tor_control::OnionAddrBook>> =
+    std::sync::OnceLock::new();
 static ONION_ADDNODES: std::sync::OnceLock<Mutex<Vec<(String, u16)>>> = std::sync::OnceLock::new();
 static EXTERNAL_IP_TRACKER: std::sync::OnceLock<Mutex<ExternalIpTracker>> =
     std::sync::OnceLock::new();
@@ -541,6 +550,19 @@ impl ExternalIpTracker {
 
 pub(crate) fn configured_p2p_proxy() -> Option<SocketAddr> {
     P2P_PROXY.get().copied()
+}
+
+pub(crate) fn configured_local_onion() -> Option<String> {
+    LOCAL_ONION.get().map(|ep| ep.display_addr())
+}
+
+pub(crate) fn configured_local_onion_endpoint() -> Option<&'static tor_control::LocalOnionEndpoint>
+{
+    LOCAL_ONION.get()
+}
+
+pub(crate) fn global_onion_addr_book() -> Option<&'static Arc<tor_control::OnionAddrBook>> {
+    ONION_ADDR_BOOK.get()
 }
 
 pub(crate) fn register_onion_addnode(host: String, port: u16) {
@@ -2498,6 +2520,32 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         None
     };
 
+    let onion_book_opt: Option<(Arc<tor_control::OnionAddrBook>, PathBuf)> =
+        if !is_offline_tool && active_proxy.is_some() {
+            let onion_book = Arc::new(tor_control::OnionAddrBook::default());
+            let onion_peers_path = data_dir.join(tor_control::ONION_PEERS_FILE_NAME);
+            match onion_book.load_file(&onion_peers_path) {
+                Ok(loaded) => {
+                    if loaded > 0 {
+                        log_info!(
+                            "Loaded {loaded} .onion v3 peer(s) from {}",
+                            onion_peers_path.display()
+                        );
+                    }
+                }
+                Err(err) => log_warn!("failed to load {}: {err}", onion_peers_path.display()),
+            }
+            let _ = ONION_ADDR_BOOK.set(Arc::clone(&onion_book));
+            {
+                let book_for_persist = Arc::clone(&onion_book);
+                let path_for_persist = onion_peers_path.clone();
+                thread::spawn(move || persist_onion_peers_loop(book_for_persist, path_for_persist));
+            }
+            Some((onion_book, onion_peers_path))
+        } else {
+            None
+        };
+
     if !is_offline_tool && !config.addnode_nodes.is_empty() {
         if let Ok(mut guard) = added_nodes.lock() {
             guard.extend(config.addnode_nodes.iter().cloned());
@@ -3187,7 +3235,101 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         None
     };
 
-    if config.p2p_listen && active_proxy.is_none() {
+    let mut tor_hidden_service_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if config.tor_listen && active_proxy.is_some() {
+        // Hard privacy invariant: when --tor-listen is active, bind inbound P2P strictly to
+        // 127.0.0.1:<port> (never 0.0.0.0 or any public interface) and never initialize
+        // clearnet external IP discovery.
+        let local_port = config
+            .p2p_addr
+            .map(|a| a.port())
+            .unwrap_or(params.default_port);
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
+        let listener = p2p_server::bind_inbound_p2p(bind_addr).await?;
+        let bound_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(local_port);
+        let control_addr = config
+            .tor_control
+            .unwrap_or_else(tor_control::default_tor_control_addr);
+        let hs_cfg = tor_control::TorHiddenServiceConfig::new(
+            control_addr,
+            tor_control::TorControlAuth {
+                password: config.tor_password.clone(),
+                cookie_file: config.tor_cookie.clone(),
+            },
+            params.default_port,
+            bound_port,
+            Some(data_dir.join(tor_control::ONION_KEY_FILE_NAME)),
+        );
+        let (local_onion, hs_handle) =
+            tor_control::start_tor_hidden_service(hs_cfg, shutdown_rx.clone())
+                .await
+                .map_err(|err| {
+                    format!(
+                        "Failed to establish Tor v3 hidden service (--tor-listen) via ControlPort {control_addr}: {err}\n\
+                         Refusing to start without an active Tor hidden service. \
+                         Ensure Tor ControlPort is enabled (`ControlPort 9051` and `CookieAuthentication 1` in torrc) \
+                         or pass --tor-control / --tor-cookie / --tor-password."
+                    )
+                })?;
+        let _ = LOCAL_ONION.set(local_onion.clone());
+        tor_hidden_service_handle = Some(hs_handle);
+        log_info!(
+            "Tor v3 hidden service active: {} (forwarding port {} -> 127.0.0.1:{})",
+            local_onion.display_addr(),
+            local_onion.port,
+            bound_port
+        );
+
+        let onion_ctx = onion_book_opt
+            .as_ref()
+            .map(|(book, _)| p2p_server::InboundOnionContext {
+                onion_book: Arc::clone(book),
+                local_onion: Some(local_onion),
+            });
+        let chainstate = Arc::clone(&chainstate);
+        let params = Arc::clone(&params);
+        let addr_book = Arc::clone(&addr_book);
+        let peer_book = Arc::clone(&header_peer_book);
+        let peer_registry = Arc::clone(&peer_registry);
+        let net_totals = Arc::clone(&net_totals);
+        let max_connections = config.max_connections;
+        let mempool = Arc::clone(&mempool);
+        let mempool_policy = Arc::clone(&mempool_policy);
+        let mempool_metrics = Arc::clone(&mempool_metrics);
+        let fee_estimator = Arc::clone(&fee_estimator);
+        let flags = flags.clone();
+        let tx_announce = tx_announce.clone();
+        let block_announce = block_announce.clone();
+        let p2p_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = p2p_server::serve_inbound_p2p(
+                listener,
+                chainstate,
+                params,
+                addr_book,
+                onion_ctx,
+                peer_book,
+                peer_registry,
+                net_totals,
+                max_connections,
+                mempool,
+                mempool_policy,
+                mempool_metrics,
+                fee_estimator,
+                flags,
+                tx_announce,
+                block_announce,
+                p2p_shutdown,
+            )
+            .await
+            {
+                log_warn!("p2p listener stopped: {err}");
+            }
+        });
+    } else if config.p2p_listen && active_proxy.is_none() {
         let bind_addr = config.p2p_addr.unwrap_or_else(|| {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), params.default_port)
         });
@@ -3226,6 +3368,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 chainstate,
                 params,
                 addr_book,
+                None,
                 peer_book,
                 peer_registry,
                 net_totals,
@@ -3581,7 +3724,21 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
     }
 
+    if let Some((onion_book, onion_peers_path)) = &onion_book_opt {
+        if !onion_book.is_empty() {
+            if let Err(err) = onion_book.save_file(onion_peers_path) {
+                log_warn!(
+                    "failed to save {} on shutdown: {err}",
+                    onion_peers_path.display()
+                );
+            }
+        }
+    }
+
     if *shutdown_rx.borrow() {
+        if let Some(handle) = tor_hidden_service_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
         if let Some(handle) = pon_minter_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
@@ -4717,7 +4874,12 @@ fn select_anchor_peers(peer_registry: &PeerRegistry) -> Vec<SocketAddr> {
     let mut outbound: Vec<_> = peer_registry
         .snapshot()
         .into_iter()
-        .filter(|peer| !peer.inbound && peer.addr.port() != 0)
+        .filter(|peer| {
+            !peer.inbound
+                && peer.addr.port() != 0
+                && peer.remote_host.is_none()
+                && p2p::is_globally_routable_ip(peer.addr.ip())
+        })
         .collect();
     outbound.sort_by_key(|peer| peer.connected_since);
     let mut out = Vec::new();
@@ -4867,6 +5029,22 @@ fn persist_banlist_loop(peer_book: Arc<HeaderPeerBook>, path: PathBuf) {
             continue;
         }
         if let Err(err) = peer_book.save_banlist(&path) {
+            log_warn!("failed to persist {}: {err}", path.display());
+            continue;
+        }
+        last_revision = revision;
+    }
+}
+
+fn persist_onion_peers_loop(onion_book: Arc<tor_control::OnionAddrBook>, path: PathBuf) {
+    let mut last_revision = onion_book.revision();
+    loop {
+        thread::sleep(Duration::from_secs(PEERS_PERSIST_INTERVAL_SECS));
+        let revision = onion_book.revision();
+        if revision == last_revision {
+            continue;
+        }
+        if let Err(err) = onion_book.save_file(&path) {
             log_warn!("failed to persist {}: {err}", path.display());
             continue;
         }
@@ -5104,11 +5282,9 @@ async fn connect_to_peers(
         .into_iter()
         .map(|p| p.display_addr())
         .collect();
+    let max_onion_candidates = count.saturating_mul(3).clamp(6, 18);
     let onion_candidates: Vec<(String, u16)> = if configured_p2p_proxy().is_some() {
-        onion_addnodes_snapshot()
-            .into_iter()
-            .filter(|(host, port)| !already_connected_display.contains(&format!("{host}:{port}")))
-            .collect()
+        collect_onion_candidates(&already_connected_display, max_onion_candidates)
     } else {
         Vec::new()
     };
@@ -5133,11 +5309,20 @@ async fn connect_to_peers(
     let mut failures_logged = 0usize;
     const MAX_CONNECT_ERRORS_LOGGED: usize = 8;
     let mut join_set = JoinSet::new();
+    let mut next_onion_index = 0usize;
+    let max_onion_parallel = onion_candidates
+        .len()
+        .min(count.saturating_mul(2).clamp(4, 12));
     if let Some(proxy) = configured_p2p_proxy() {
-        for (onion_host, onion_port) in onion_candidates {
+        while next_onion_index < onion_candidates.len() && join_set.len() < max_onion_parallel {
+            let (onion_host, onion_port) = onion_candidates[next_onion_index].clone();
+            if let Some(onion_book) = global_onion_addr_book() {
+                onion_book.record_attempt(&onion_host, onion_port);
+            }
             let magic = params.message_start;
             let peer_ctx = peer_ctx.clone();
             join_set.spawn(async move {
+                let host_tag = onion_host.clone();
                 match connect_and_handshake_onion(
                     onion_host,
                     onion_port,
@@ -5148,14 +5333,20 @@ async fn connect_to_peers(
                 )
                 .await
                 {
-                    Ok((addr, peer)) => (addr, Ok(peer)),
-                    Err(err) => (SocketAddr::from(([0, 0, 0, 0], onion_port)), Err(err)),
+                    Ok((addr, peer)) => (addr, Some((host_tag, onion_port)), Ok(peer)),
+                    Err(err) => (
+                        SocketAddr::from(([0, 0, 0, 0], onion_port)),
+                        Some((host_tag, onion_port)),
+                        Err(err),
+                    ),
                 }
             });
+            next_onion_index += 1;
         }
     }
     let mut next_index = 0usize;
-    let max_parallel = candidates.len().min(count.saturating_mul(4).clamp(12, 28));
+    let max_parallel =
+        (candidates.len() + max_onion_parallel).min(count.saturating_mul(4).clamp(12, 28));
 
     while next_index < candidates.len() && join_set.len() < max_parallel {
         let addr = candidates[next_index];
@@ -5166,16 +5357,19 @@ async fn connect_to_peers(
         }
         join_set.spawn(async move {
             let result = connect_and_handshake(addr, magic, start_height, peer_ctx).await;
-            (addr, result.map(|(_addr, peer)| peer))
+            (addr, None, result.map(|(_addr, peer)| peer))
         });
         next_index += 1;
     }
 
     while let Some(result) = join_set.join_next().await {
         match result {
-            Ok((addr, Ok(peer))) => {
-                let is_routable = p2p::is_globally_routable_ip(addr.ip());
-                if is_routable {
+            Ok((addr, onion_meta, Ok(peer))) => {
+                if let Some((ref onion_host, onion_port)) = onion_meta {
+                    if let Some(onion_book) = global_onion_addr_book() {
+                        onion_book.record_success(onion_host, onion_port);
+                    }
+                } else if p2p::is_globally_routable_ip(addr.ip()) {
                     if let Some(addr_book) = addr_book {
                         addr_book.record_success(addr, &peer);
                     }
@@ -5209,7 +5403,8 @@ async fn connect_to_peers(
                     limited_fallback.push(peer);
                 } else if connected_addrs.insert(addr) {
                     log_debug!(
-                        "Connected to {addr} (height {} rtt {}ms ver {} ua {})",
+                        "Connected to {} (height {} rtt {}ms ver {} ua {})",
+                        peer.display_addr(),
                         remote_height,
                         peer.handshake_rtt_ms(),
                         remote_version,
@@ -5222,8 +5417,12 @@ async fn connect_to_peers(
                     break;
                 }
             }
-            Ok((addr, Err(err))) => {
-                if p2p::is_globally_routable_ip(addr.ip()) {
+            Ok((addr, onion_meta, Err(err))) => {
+                if let Some((ref onion_host, onion_port)) = onion_meta {
+                    if let Some(onion_book) = global_onion_addr_book() {
+                        onion_book.record_failure(onion_host, onion_port);
+                    }
+                } else if p2p::is_globally_routable_ip(addr.ip()) {
                     if let Some(addr_book) = addr_book {
                         addr_book.record_failure(addr);
                     }
@@ -5239,6 +5438,39 @@ async fn connect_to_peers(
             }
         }
 
+        if next_onion_index < onion_candidates.len() {
+            if let Some(proxy) = configured_p2p_proxy() {
+                let (onion_host, onion_port) = onion_candidates[next_onion_index].clone();
+                if let Some(onion_book) = global_onion_addr_book() {
+                    onion_book.record_attempt(&onion_host, onion_port);
+                }
+                let magic = params.message_start;
+                let peer_ctx = peer_ctx.clone();
+                join_set.spawn(async move {
+                    let host_tag = onion_host.clone();
+                    match connect_and_handshake_onion(
+                        onion_host,
+                        onion_port,
+                        proxy,
+                        magic,
+                        start_height,
+                        peer_ctx,
+                    )
+                    .await
+                    {
+                        Ok((addr, peer)) => (addr, Some((host_tag, onion_port)), Ok(peer)),
+                        Err(err) => (
+                            SocketAddr::from(([0, 0, 0, 0], onion_port)),
+                            Some((host_tag, onion_port)),
+                            Err(err),
+                        ),
+                    }
+                });
+                next_onion_index += 1;
+                continue;
+            }
+        }
+
         if next_index < candidates.len() {
             let addr = candidates[next_index];
             let magic = params.message_start;
@@ -5248,7 +5480,7 @@ async fn connect_to_peers(
             }
             join_set.spawn(async move {
                 let result = connect_and_handshake(addr, magic, start_height, peer_ctx).await;
-                (addr, result.map(|(_addr, peer)| peer))
+                (addr, None, result.map(|(_addr, peer)| peer))
             });
             next_index += 1;
         }
@@ -5299,6 +5531,53 @@ async fn connect_to_peers(
     }
 }
 
+fn collect_onion_candidates(
+    already_connected_display: &HashSet<String>,
+    limit: usize,
+) -> Vec<(String, u16)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let self_onion = configured_local_onion();
+    let self_pubkey = configured_local_onion_endpoint().map(|ep| ep.pubkey);
+    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut out = Vec::new();
+
+    for (host, port) in onion_addnodes_snapshot() {
+        let display = format!("{host}:{port}");
+        if self_onion.as_deref() == Some(display.as_str())
+            || already_connected_display.contains(&display)
+        {
+            continue;
+        }
+        if seen.insert((host.clone(), port)) {
+            out.push((host, port));
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+
+    if let Some(onion_book) = global_onion_addr_book() {
+        let remaining = limit.saturating_sub(out.len());
+        for (host, port) in onion_book.sample_hosts(remaining.saturating_mul(2), self_pubkey) {
+            let display = format!("{host}:{port}");
+            if self_onion.as_deref() == Some(display.as_str())
+                || already_connected_display.contains(&display)
+            {
+                continue;
+            }
+            if seen.insert((host.clone(), port)) {
+                out.push((host, port));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn connect_and_handshake(
     addr: SocketAddr,
     magic: [u8; 4],
@@ -5346,6 +5625,15 @@ async fn connect_and_handshake(
                     )
                     .await;
                 }
+            } else if peer.wants_addrv2() {
+                if let Some(local_onion) = configured_local_onion_endpoint() {
+                    let services = peer_ctx.registry.local_services();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer.send_self_onion_addr(&local_onion.pubkey, local_onion.port, services),
+                    )
+                    .await;
+                }
             }
             Ok((addr, peer))
         }
@@ -5378,7 +5666,19 @@ async fn connect_and_handshake_onion(
     };
     let synthetic_addr = peer.addr();
     match tokio::time::timeout(Duration::from_secs(45), peer.handshake(start_height)).await {
-        Ok(Ok(())) => Ok((synthetic_addr, peer)),
+        Ok(Ok(())) => {
+            if peer.wants_addrv2() {
+                if let Some(local_onion) = configured_local_onion_endpoint() {
+                    let services = peer_ctx.registry.local_services();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer.send_self_onion_addr(&local_onion.pubkey, local_onion.port, services),
+                    )
+                    .await;
+                }
+            }
+            Ok((synthetic_addr, peer))
+        }
         Ok(Err(err)) => Err(format!("handshake failed for {onion_host}:{port}: {err}")),
         Err(_) => Err(format!("handshake timed out for {onion_host}:{port}")),
     }
@@ -5501,19 +5801,50 @@ pub(crate) fn harvest_addr_payload(
     addr_book.insert_many(filtered)
 }
 
+pub(crate) fn harvest_addrv2_payload_with_onion(
+    addr_book: &AddrBook,
+    onion_book: Option<&tor_control::OnionAddrBook>,
+    exclude_local_onion: Option<[u8; 32]>,
+    payload: &[u8],
+    default_port: u16,
+) -> (usize, usize) {
+    let Ok(parsed) = p2p::parse_addrv2_full(payload) else {
+        return (0, 0);
+    };
+    let filtered: Vec<SocketAddr> = parsed
+        .clearnet
+        .into_iter()
+        .filter(|addr| is_routable_peer_addr(*addr, default_port))
+        .collect();
+    let clearnet_added = addr_book.insert_many(filtered);
+    let onion_added = match onion_book {
+        Some(book) if !parsed.tor_v3.is_empty() => {
+            book.insert_many_addrv2(&parsed.tor_v3, exclude_local_onion)
+        }
+        _ => 0,
+    };
+    (clearnet_added, onion_added)
+}
+
 pub(crate) fn harvest_addrv2_payload(
     addr_book: &AddrBook,
     payload: &[u8],
     default_port: u16,
 ) -> usize {
-    let Ok(addrs) = p2p::parse_addrv2(payload) else {
-        return 0;
+    let onion_book = if configured_p2p_proxy().is_some() {
+        global_onion_addr_book().map(|b| b.as_ref())
+    } else {
+        None
     };
-    let filtered: Vec<SocketAddr> = addrs
-        .into_iter()
-        .filter(|addr| is_routable_peer_addr(*addr, default_port))
-        .collect();
-    addr_book.insert_many(filtered)
+    let exclude_local = configured_local_onion_endpoint().map(|ep| ep.pubkey);
+    let (clearnet_added, onion_added) = harvest_addrv2_payload_with_onion(
+        addr_book,
+        onion_book,
+        exclude_local,
+        payload,
+        default_port,
+    );
+    clearnet_added + onion_added
 }
 
 async fn addr_discovery_loop(
@@ -5542,7 +5873,12 @@ async fn addr_discovery_loop(
                 candidates.push(addr);
             }
         }
-        if candidates.is_empty() {
+        let onion_probes = if configured_p2p_proxy().is_some() {
+            collect_onion_candidates(&HashSet::new(), 2)
+        } else {
+            Vec::new()
+        };
+        if candidates.is_empty() && onion_probes.is_empty() {
             tokio::time::sleep(sleep_dur).await;
             continue;
         }
@@ -5574,6 +5910,31 @@ async fn addr_discovery_loop(
                 }
             });
         }
+        if let Some(proxy) = configured_p2p_proxy() {
+            for (onion_host, onion_port) in onion_probes {
+                let addr_book = Arc::clone(&addr_book);
+                let default_port = params.default_port;
+                let peer_ctx = peer_ctx.clone();
+                join_set.spawn(async move {
+                    if let Err(err) = discover_addrs_from_onion_peer(
+                        onion_host.clone(),
+                        onion_port,
+                        proxy,
+                        magic,
+                        start_height,
+                        default_port,
+                        addr_book,
+                        peer_ctx,
+                    )
+                    .await
+                    {
+                        log_debug!(
+                            "onion addr discovery failed for {onion_host}:{onion_port}: {err}"
+                        );
+                    }
+                });
+            }
+        }
         while join_set.join_next().await.is_some() {}
         tokio::time::sleep(sleep_dur).await;
     }
@@ -5596,9 +5957,59 @@ async fn discover_addrs_from_peer(
         }
     };
     addr_book.record_success(addr, &peer);
+    collect_getaddr_responses(&mut peer, &addr.to_string(), default_port, &addr_book).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_addrs_from_onion_peer(
+    onion_host: String,
+    onion_port: u16,
+    proxy: SocketAddr,
+    magic: [u8; 4],
+    start_height: i32,
+    default_port: u16,
+    addr_book: Arc<AddrBook>,
+    peer_ctx: PeerContext,
+) -> Result<(), String> {
+    if let Some(onion_book) = global_onion_addr_book() {
+        onion_book.record_attempt(&onion_host, onion_port);
+    }
+    let (_addr, mut peer) = match connect_and_handshake_onion(
+        onion_host.clone(),
+        onion_port,
+        proxy,
+        magic,
+        start_height,
+        peer_ctx,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            if let Some(onion_book) = global_onion_addr_book() {
+                onion_book.record_failure(&onion_host, onion_port);
+            }
+            return Err(err);
+        }
+    };
+    if let Some(onion_book) = global_onion_addr_book() {
+        onion_book.record_success(&onion_host, onion_port);
+    }
+    let label = format!("{onion_host}:{onion_port}");
+    collect_getaddr_responses(&mut peer, &label, default_port, &addr_book).await
+}
+
+async fn collect_getaddr_responses(
+    peer: &mut Peer,
+    peer_label: &str,
+    default_port: u16,
+    addr_book: &AddrBook,
+) -> Result<(), String> {
     peer.send_getaddr().await?;
     let deadline = Instant::now() + Duration::from_secs(ADDR_DISCOVERY_TIMEOUT_SECS);
     let mut new_addrs = Vec::new();
+    let mut new_onions = Vec::new();
+    let tor_active = configured_p2p_proxy().is_some();
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -5616,12 +6027,18 @@ async fn discover_addrs_from_peer(
                     ),
                     Err(err) => return Err(err),
                 },
-                "addrv2" => match p2p::parse_addrv2(&payload) {
-                    Ok(addrs) => new_addrs.extend(
-                        addrs
-                            .into_iter()
-                            .filter(|addr| is_routable_peer_addr(*addr, default_port)),
-                    ),
+                "addrv2" => match p2p::parse_addrv2_full(&payload) {
+                    Ok(parsed) => {
+                        new_addrs.extend(
+                            parsed
+                                .clearnet
+                                .into_iter()
+                                .filter(|addr| is_routable_peer_addr(*addr, default_port)),
+                        );
+                        if tor_active {
+                            new_onions.extend(parsed.tor_v3);
+                        }
+                    }
                     Err(err) => return Err(err),
                 },
                 "ping" => {
@@ -5634,7 +6051,7 @@ async fn discover_addrs_from_peer(
         }
         // Don't stop on a 1-address post-verack self-announcement; wait for the bulk
         // `getaddr` reply (typically 100-1000 addrs) or deadline.
-        if new_addrs.len() >= ADDR_DISCOVERY_MIN_BULK_ADDRS {
+        if new_addrs.len() + new_onions.len() >= ADDR_DISCOVERY_MIN_BULK_ADDRS {
             break;
         }
     }
@@ -5643,9 +6060,23 @@ async fn discover_addrs_from_peer(
         log_debug!(
             "Addr discovery: learned {} addrs from {} (book {})",
             added,
-            addr,
+            peer_label,
             addr_book.len()
         );
+    }
+    if tor_active && !new_onions.is_empty() {
+        if let Some(onion_book) = global_onion_addr_book() {
+            let exclude_local = configured_local_onion_endpoint().map(|ep| ep.pubkey);
+            let added_onions = onion_book.insert_many_addrv2(&new_onions, exclude_local);
+            if added_onions > 0 {
+                log_debug!(
+                    "Addr discovery: learned {} .onion v3 peer(s) from {} (onion book {})",
+                    added_onions,
+                    peer_label,
+                    onion_book.len()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -7326,6 +7757,38 @@ async fn connect_to_cached_seed(
         }
     }
     if candidates.is_empty() {
+        if let Some(proxy) = configured_p2p_proxy() {
+            let onion_candidates =
+                collect_onion_candidates(&HashSet::new(), target_peers.clamp(1, 4));
+            if !onion_candidates.is_empty() {
+                let mut onion_peers = Vec::new();
+                for (host, port) in onion_candidates {
+                    if let Ok((_addr, peer)) = connect_and_handshake_onion(
+                        host.clone(),
+                        port,
+                        proxy,
+                        params.message_start,
+                        start_height,
+                        peer_ctx.clone(),
+                    )
+                    .await
+                    {
+                        if let Some(onion_book) = global_onion_addr_book() {
+                            onion_book.record_success(&host, port);
+                        }
+                        onion_peers.push(peer);
+                        if onion_peers.len() >= target_peers.max(1) {
+                            break;
+                        }
+                    } else if let Some(onion_book) = global_onion_addr_book() {
+                        onion_book.record_failure(&host, port);
+                    }
+                }
+                if let Some(best) = pick_best_height_peer(onion_peers) {
+                    return Ok(best);
+                }
+            }
+        }
         return Err("no cached peer addresses available".to_string());
     }
     candidates.shuffle(&mut rand::thread_rng());
@@ -11522,6 +11985,16 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
                     out.push("--no-tor".to_string());
                 }
             }
+            "tor-listen" | "torlisten" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--tor-listen".to_string());
+                } else {
+                    out.push("--no-tor-listen".to_string());
+                }
+            }
+            "tor-control" | "torcontrol" => push_kv("--tor-control"),
+            "tor-password" | "torpassword" => push_kv("--tor-password"),
+            "tor-cookie" | "torcookie" => push_kv("--tor-cookie"),
             "proxy" => push_kv("--proxy"),
             "externalip" | "external-ip" => push_kv("--external-ip"),
             "port" => push_kv("--port"),
@@ -11690,9 +12163,18 @@ where
     let mut p2p_listen_set = false;
     let mut p2p_addr: Option<SocketAddr> = None;
     let mut p2p_addr_set = false;
+    let mut p2p_bind_explicit = false;
     let mut p2p_port_cli: Option<u16> = None;
     let mut tor = false;
     let mut tor_set = false;
+    let mut tor_listen = false;
+    let mut tor_listen_set = false;
+    let mut tor_control: Option<SocketAddr> = None;
+    let mut tor_control_set = false;
+    let mut tor_password: Option<String> = None;
+    let mut tor_password_set = false;
+    let mut tor_cookie: Option<PathBuf> = None;
+    let mut tor_cookie_set = false;
     let mut proxy: Option<SocketAddr> = None;
     let mut proxy_set = false;
     let mut external_ip: Option<IpAddr> = None;
@@ -12167,6 +12649,7 @@ where
                         .ok_or_else(|| format!("invalid p2p addr '{value}'\n{}", usage()))?,
                 );
                 p2p_addr_set = true;
+                p2p_bind_explicit = true;
             }
             "--port" => {
                 let value = args
@@ -12185,6 +12668,44 @@ where
             "--no-tor" => {
                 tor = false;
                 tor_set = true;
+            }
+            "--tor-listen" => {
+                tor_listen = true;
+                tor_listen_set = true;
+            }
+            "--no-tor-listen" => {
+                tor_listen = false;
+                tor_listen_set = true;
+            }
+            "--tor-control" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --tor-control\n{}", usage()))?;
+                tor_control = Some(value.parse::<SocketAddr>().map_err(|_| {
+                    format!(
+                        "invalid --tor-control '{value}' (expected host:port, e.g. 127.0.0.1:9051)\n{}",
+                        usage()
+                    )
+                })?);
+                tor_control_set = true;
+            }
+            "--tor-password" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --tor-password\n{}", usage()))?;
+                tor_password = Some(value);
+                tor_password_set = true;
+            }
+            "--tor-cookie" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --tor-cookie\n{}", usage()))?;
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("invalid empty --tor-cookie path\n{}", usage()));
+                }
+                tor_cookie = Some(PathBuf::from(trimmed));
+                tor_cookie_set = true;
             }
             "--proxy" => {
                 let value = args
@@ -12768,8 +13289,8 @@ where
     let data_dir_for_attach = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
     if let Some(endpoint) = tui_attach {
         let mut attach_proxy = proxy;
-        let mut attach_tor = tor;
-        if !proxy_set && !tor_set {
+        let mut attach_tor = tor || tor_listen;
+        if !proxy_set && !tor_set && !tor_listen_set {
             let attach_conf = conf_path
                 .clone()
                 .unwrap_or_else(|| data_dir_for_attach.join("flux.conf"));
@@ -12781,6 +13302,11 @@ where
                 }
                 if attach_proxy.is_none() {
                     if let Some(raw) = conf.get("tor").and_then(|v| v.last()) {
+                        if matches!(parse_conf_bool(raw), Some(true)) {
+                            attach_tor = true;
+                        }
+                    }
+                    if let Some(raw) = conf.get("torlisten").and_then(|v| v.last()) {
                         if matches!(parse_conf_bool(raw), Some(true)) {
                             attach_tor = true;
                         }
@@ -12992,6 +13518,7 @@ where
                             || format!("invalid bind '{raw}' in {}", conf_file.display()),
                         )?,
                     );
+                    p2p_bind_explicit = true;
                 }
             }
             if let Some(values) = conf.get("port") {
@@ -13057,6 +13584,48 @@ where
                             conf_file.display()
                         ));
                     }
+                }
+            }
+        }
+        if !tor_listen_set {
+            if let Some(raw) = conf.get("torlisten").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => tor_listen = v,
+                    None => {
+                        return Err(format!(
+                            "invalid torlisten value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if !tor_control_set {
+            if let Some(raw) = conf.get("torcontrol").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<SocketAddr>().map_err(|_| {
+                        format!(
+                            "invalid torcontrol '{trimmed}' in {} (expected host:port)",
+                            conf_file.display()
+                        )
+                    })?;
+                    tor_control = Some(parsed);
+                }
+            }
+        }
+        if !tor_password_set {
+            if let Some(raw) = conf.get("torpassword").and_then(|v| v.last()) {
+                if !raw.is_empty() {
+                    tor_password = Some(raw.clone());
+                }
+            }
+        }
+        if !tor_cookie_set {
+            if let Some(raw) = conf.get("torcookie").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    tor_cookie = Some(PathBuf::from(trimmed));
                 }
             }
         }
@@ -13499,6 +14068,10 @@ where
             "testnet",
             "timestampindex",
             "tor",
+            "torcontrol",
+            "torcookie",
+            "torlisten",
+            "torpassword",
             "txconfirmtarget",
             "txindex",
             "zelnode",
@@ -13540,7 +14113,36 @@ where
         let port = rpc_port_cli.unwrap_or_else(|| base.port());
         rpc_addr = Some(SocketAddr::new(ip, port));
     }
-    if (tor || proxy.is_some()) && !p2p_listen_set {
+    if tor_listen {
+        if tor_set && !tor && proxy.is_none() {
+            return Err(format!(
+                "--tor-listen requires Tor privacy mode and cannot be combined with --no-tor\n{}",
+                usage()
+            ));
+        }
+        if p2p_listen_set && !p2p_listen {
+            return Err(format!(
+                "--tor-listen requires inbound P2P listening and cannot be combined with --no-p2p-listen\n{}",
+                usage()
+            ));
+        }
+        if p2p_bind_explicit && p2p_addr.is_some_and(|a| !a.ip().is_loopback()) {
+            return Err(format!(
+                "--tor-listen requires a loopback P2P bind address (127.0.0.1); refusing non-loopback bind\n{}",
+                usage()
+            ));
+        }
+        if let Some(addr) = p2p_addr {
+            p2p_addr = Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                addr.port(),
+            ));
+        }
+        if proxy.is_none() {
+            tor = true;
+        }
+        p2p_listen = true;
+    } else if (tor || proxy.is_some()) && !p2p_listen_set {
         p2p_listen = false;
     }
 
@@ -13812,6 +14414,10 @@ where
         p2p_listen,
         p2p_addr,
         tor,
+        tor_listen,
+        tor_control,
+        tor_password,
+        tor_cookie,
         proxy,
         external_ip,
         rpc_addr,
@@ -14241,6 +14847,13 @@ fn usage() -> String {
         "  --txconfirmtarget  Fee estimation target in blocks when paytxfee is unset (default: 2)",
         "  --p2p-addr  Bind P2P listener (default: 0.0.0.0:16125 mainnet, 26125 testnet)",
         "  --no-p2p-listen  Disable inbound P2P listener",
+        "  --tor  Fail-closed Tor SOCKS5 privacy mode (auto-detects 127.0.0.1:9050/9150)",
+        "  --tor-listen  Auto-create a Tor v3 hidden service via ControlPort (implies --tor; loopback P2P bind only)",
+        "  --tor-control  Tor ControlPort address (default: 127.0.0.1:9051)",
+        "  --tor-password  Tor ControlPort HASHEDPASSWORD credential",
+        "  --tor-cookie  Explicit Tor ControlPort SAFECOOKIE file path",
+        "  --proxy  Explicit SOCKS5 proxy HOST:PORT for outbound P2P (fail-closed)",
+        "  --external-ip  Public IPv4/IPv6 to advertise to clearnet P2P peers",
         "  --addnode  Add a manual peer (HOST[:PORT], repeatable)",
         "  --rpc-addr  Bind JSON-RPC server (default: 127.0.0.1:16124 mainnet, 26124 testnet)",
         "  --rpc-user  JSON-RPC basic auth username (required unless cookie exists)",
@@ -15899,6 +16512,179 @@ mod tests {
             _ => panic!("expected CliAction::Run"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tor_listen_cli_and_conf_enforce_privacy_invariants() {
+        let empty_dir = std::env::temp_dir().join(format!(
+            "fluxd-tor-listen-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&empty_dir);
+        fs::create_dir_all(&empty_dir).expect("create empty tempdir");
+        let empty_dir_arg = format!("--data-dir={}", empty_dir.display());
+
+        // --tor-listen implies --tor and inbound P2P listening.
+        let run = parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+            ],
+            false,
+        )
+        .expect("--tor-listen");
+        match run {
+            CliAction::Run(cfg) => {
+                assert!(cfg.tor_listen);
+                assert!(cfg.tor, "--tor-listen must imply --tor");
+                assert!(cfg.p2p_listen, "--tor-listen must keep inbound P2P enabled");
+                assert_eq!(cfg.tor_control, None);
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        // --tor-listen with --port normalizes bind IP to 127.0.0.1.
+        let with_port = parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--port=16129".to_string(),
+                "--tor-control=127.0.0.1:9151".to_string(),
+                "--tor-password=secret".to_string(),
+                "--tor-cookie=/tmp/tor.cookie".to_string(),
+            ],
+            false,
+        )
+        .expect("--tor-listen with port and control flags");
+        match with_port {
+            CliAction::Run(cfg) => {
+                assert!(cfg.tor_listen && cfg.tor && cfg.p2p_listen);
+                assert_eq!(
+                    cfg.p2p_addr,
+                    Some(SocketAddr::from(([127, 0, 0, 1], 16129)))
+                );
+                assert_eq!(
+                    cfg.tor_control,
+                    Some(SocketAddr::from(([127, 0, 0, 1], 9151)))
+                );
+                assert_eq!(cfg.tor_password.as_deref(), Some("secret"));
+                assert_eq!(cfg.tor_cookie, Some(PathBuf::from("/tmp/tor.cookie")));
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        // Invalid boolean typo, --no-tor conflict, --no-p2p-listen conflict, and non-loopback
+        // explicit bind must all fail closed.
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen=tru".to_string(),
+            ],
+            false
+        )
+        .is_err());
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--no-tor".to_string(),
+            ],
+            false,
+        )
+        .is_err());
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--no-p2p-listen".to_string(),
+            ],
+            false,
+        )
+        .is_err());
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--p2p-addr=0.0.0.0:16125".to_string(),
+            ],
+            false,
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        // flux.conf torlisten / torcontrol / torpassword / torcookie parity.
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-tor-listen-conf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create tempdir");
+        fs::write(
+            dir.join("flux.conf"),
+            "torlisten=1\ntorcontrol=127.0.0.1:9051\ntorpassword=confpass\ntorcookie=/run/tor/control.authcookie\n",
+        )
+        .unwrap();
+        let from_conf = parse_args_from(
+            vec!["start".to_string(), format!("--data-dir={}", dir.display())],
+            false,
+        )
+        .expect("torlisten from flux.conf");
+        match from_conf {
+            CliAction::Run(cfg) => {
+                assert!(cfg.tor_listen && cfg.tor && cfg.p2p_listen);
+                assert_eq!(
+                    cfg.tor_control,
+                    Some(SocketAddr::from(([127, 0, 0, 1], 9051)))
+                );
+                assert_eq!(cfg.tor_password.as_deref(), Some("confpass"));
+                assert_eq!(
+                    cfg.tor_cookie,
+                    Some(PathBuf::from("/run/tor/control.authcookie"))
+                );
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn harvest_addrv2_isolates_tor_v3_peers_from_clearnet_addr_book() {
+        let addr_book = AddrBook::default();
+        let onion_book = tor_control::OnionAddrBook::default();
+        let local_pk = [0xaau8; 32];
+        let peer_pk = [0xbbu8; 32];
+
+        let payload = p2p::build_tor_v3_addrv2_payload(
+            &[(local_pk, 16125), (peer_pk, 16125)],
+            NODE_NETWORK,
+            1_700_000_000,
+        );
+
+        // Clearnet mode (onion_book = None) ignores Tor v3 entries completely.
+        let (clearnet_n, onion_n) =
+            harvest_addrv2_payload_with_onion(&addr_book, None, None, &payload, 16125);
+        assert_eq!((clearnet_n, onion_n), (0, 0));
+        assert_eq!(addr_book.len(), 0);
+        assert_eq!(onion_book.len(), 0);
+
+        // Tor mode stores only remote Tor v3 peers into OnionAddrBook (skipping self) and
+        // never pollutes clearnet AddrBook.
+        let (clearnet_n, onion_n) = harvest_addrv2_payload_with_onion(
+            &addr_book,
+            Some(&onion_book),
+            Some(local_pk),
+            &payload,
+            16125,
+        );
+        assert_eq!(clearnet_n, 0);
+        assert_eq!(onion_n, 1);
+        assert_eq!(addr_book.len(), 0);
+        assert_eq!(onion_book.len(), 1);
+        assert_eq!(onion_book.sample_pubkeys(4, None), vec![(peer_pk, 16125)]);
     }
 
     #[test]
