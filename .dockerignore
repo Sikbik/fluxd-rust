@@ -10,10 +10,8 @@ CLAUDE.md
 **/*.tmp
 
 fluxd/
-fluxd_rust/data*
-fluxd_rust/logs/
-fluxd_rust/.cargo/
-fluxd_rust/.cargo-home/
-fluxd_rust/.cargo_home/
+data*
+logs/
 .cargo-home/
 .cargo_home/
+.cargo/credentials*

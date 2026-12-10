@@ -19,11 +19,8 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: fluxd_rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -32,17 +29,12 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: fluxd_rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fluxd_rust
       - name: Run cargo clippy
         run: >
           cargo clippy --workspace --all-targets --all-features --locked --
@@ -58,15 +50,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    defaults:
-      run:
-        working-directory: fluxd_rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fluxd_rust
       - name: Run workspace tests
         run: cargo test --workspace --locked
       - name: Run Fjall storage durability tests
@@ -76,15 +63,10 @@ jobs:
     name: Release Build Check
     needs: [fmt, clippy]
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: fluxd_rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fluxd_rust
       - name: Build release binaries
         run: cargo build -p fluxd --release --locked --bins
       - name: Smoke-test CLI help

@@ -7,17 +7,15 @@
 *.dll
 *.exe
 
-# Rust local caches
-/fluxd_rust/.cargo/*
-!/fluxd_rust/.cargo/config.toml
-/fluxd_rust/.cargo-home/
-/fluxd_rust/.cargo_home/
-/.cargo_home/
+# Rust local caches (keep tracked .cargo/config.toml)
+/.cargo/*
+!/.cargo/config.toml
 /.cargo-home/
+/.cargo_home/
 
 # Chain data and logs
-/fluxd_rust/data*/
-/fluxd_rust/logs/
+/data*/
+/logs/
 *.log
 
 # Local environment files
@@ -48,10 +46,8 @@
 # Markdown policy: ignore all .md by default, whitelist public docs
 *.md
 !README.md
+!ROADMAP.md
 !SECURITY.md
 !.github/**
 !docs/
 !docs/**
-!fluxd_rust/ROADMAP.md
-!fluxd_rust/docs/
-!fluxd_rust/docs/**

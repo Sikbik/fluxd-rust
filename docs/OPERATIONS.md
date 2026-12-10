@@ -16,8 +16,8 @@ Replace placeholder values (e.g., `<remote-repo-path>`) with your environment pa
 From your local machine (repo root):
 
 ```bash
-rsync -az --exclude '.cargo' --exclude 'target' --exclude 'data*' --exclude 'logs' \
-  <local-repo-path>/fluxd_rust/ \
+rsync -az --exclude '.cargo-home' --exclude 'target' --exclude 'data*' --exclude 'logs' \
+  <local-repo-path>/ \
   <vps-user>@<vps-host>:<remote-repo-path>/
 ```
 
@@ -230,7 +230,7 @@ Use the cookie with curl from a trusted host.
 Shielded proof verification tests are marked `#[ignore]` because they require Sapling/Sprout params
 and are CPU-heavy.
 
-Run them locally from `fluxd_rust/`:
+Run them locally from the repository root:
 
 ```bash
 ./scripts/run_shielded_tests.sh
@@ -239,7 +239,7 @@ Run them locally from `fluxd_rust/`:
 Run them on the VPS (recommended; CPU heavy):
 
 ```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd /srv/fluxd_rust && ./scripts/run_shielded_tests.sh\"'"
+ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd /srv/fluxd-rust && ./scripts/run_shielded_tests.sh\"'"
 ```
 
 Override the params location:
@@ -251,5 +251,5 @@ Override the params location:
 If params are already staged on the VPS, you can skip downloads:
 
 ```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd /srv/fluxd_rust && ./scripts/run_shielded_tests.sh --no-fetch\"'"
+ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd /srv/fluxd-rust && ./scripts/run_shielded_tests.sh --no-fetch\"'"
 ```

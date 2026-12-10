@@ -10,10 +10,10 @@ This guide covers a clean local run of the Rust daemon and basic sanity checks.
 
 ## Build
 
-From `fluxd_rust/`:
+From the repository root:
 
 ```bash
-cargo build -p fluxd --release
+cargo build -p fluxd --release --locked --bins
 ```
 
 ## First run (mainnet)

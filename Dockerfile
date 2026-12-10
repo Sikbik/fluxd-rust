@@ -9,9 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 
 # Copy only the Rust workspace to keep Docker build context minimal.
-COPY fluxd_rust/ ./fluxd_rust/
+COPY .cargo/ ./.cargo/
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
 
-WORKDIR /src/fluxd_rust
 RUN cargo build -p fluxd --release --locked --bins
 
 FROM debian:bookworm-slim
@@ -23,9 +24,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN useradd -r -u 10001 -m -d /home/fluxd fluxd
 
-COPY --from=builder /src/fluxd_rust/target/release/fluxd-rust /usr/local/bin/fluxd-rust
-COPY --from=builder /src/fluxd_rust/target/release/fluxd /usr/local/bin/fluxd
-COPY --from=builder /src/fluxd_rust/target/release/fluxd-cli /usr/local/bin/fluxd-cli
+COPY --from=builder /src/target/release/fluxd-rust /usr/local/bin/fluxd-rust
+COPY --from=builder /src/target/release/fluxd /usr/local/bin/fluxd
+COPY --from=builder /src/target/release/fluxd-cli /usr/local/bin/fluxd-cli
 
 USER fluxd
 WORKDIR /data
