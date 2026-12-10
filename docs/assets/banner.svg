@@ -61,7 +61,7 @@
     <text x="382" y="85.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" fill="#93c5fd">PURE RUST</text>
 
     <text x="2" y="144" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="21" font-weight="500" fill="#cbd5e1">High-Performance Flux Full Node · Consensus Parity with C++ fluxd v9.1.0</text>
-    <text x="2" y="172" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14.5" fill="#94a3b8">Fjall 3.1 LSM Storage · Parallel PoN &amp; FluxNode Pipeline · Native SSP 2-of-2 &amp; Post-Quantum Vaults · Interactive TUI</text>
+    <text x="2" y="172" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14.5" fill="#94a3b8">Fjall 3.1 LSM Storage · Parallel PoN &amp; FluxNode Pipeline · Native SSP 2-of-2 &amp; Post Quantum Hash Vaults · Interactive TUI</text>
 
     <!-- Metric pills -->
     <g transform="translate(0, 198)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">
