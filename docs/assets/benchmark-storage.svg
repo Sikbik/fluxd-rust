@@ -87,9 +87,9 @@
     <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#cbd5e1" letter-spacing="0.04em">STEADY-STATE MEMORY AT TIP (GiB)</text>
 
     <g transform="translate(0, 36)">
-      <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#f1f5f9">fluxd-rust (synced, post-IBD trim)</text>
-      <rect x="0" y="22" width="48" height="22" rx="5" fill="url(#ramRust)"/>
-      <text x="58" y="38" font-family="ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#22c55e">~0.4–0.6 GiB (367 MiB idle)</text>
+      <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#f1f5f9">fluxd-rust (synced at tip, TUI + P2P)</text>
+      <rect x="0" y="22" width="24" height="22" rx="5" fill="url(#ramRust)"/>
+      <text x="34" y="38" font-family="ui-monospace, monospace" font-size="13.5" font-weight="700" fill="#22c55e">0.16 GiB (163 MiB measured)</text>
 
       <text x="0" y="72" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#94a3b8">C++ fluxd (typical synced)</text>
       <rect x="0" y="80" width="265" height="22" rx="5" fill="url(#cppBar)"/>

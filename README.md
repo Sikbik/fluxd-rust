@@ -24,7 +24,7 @@
 
 - **Zero-to-tip Mainnet sync in 34m 46s** across all **3.20M+ blocks** (1,534 blocks/sec average, peaking above 4,300 b/s in the PoN era) with full PoW, PoN, FluxNode, and Sapling/Sprout verification.
 - **35.8 GiB full archive footprint** (`33.0 GiB` raw blocks + `2.8 GiB` compressed Fjall 3.1 state DB) — keeping 100% of historical blocks with zero data loss while eliminating ~29 GiB of dead historical undo bloat.
-- **~367 MiB steady-state RAM at tip**, with automatic glibc arena capping and post-IBD cache/allocator trimming so memory drops automatically once sync finishes.
+- **~163 MiB steady-state RAM at tip** (full mainnet + TUI + P2P active), with startup glibc arena capping (`M_ARENA_MAX = 4`) and automatic post-IBD cache/allocator trimming so memory drops automatically once sync finishes.
 - **One-command UX** (`fluxd-rust start`, `fluxd-rust status`, `fluxd-rust tui`, `fluxd-rust stop`) with a mouse-driven TUI, animated Flux startup logo, live `/logs` streaming, native **SSP 2-of-2 mobile multisig**, and **zero-fork post-quantum vaults**.
 
 ---
@@ -78,7 +78,7 @@ fluxd-rust stop
 | **FluxNode Mode (`--txindex`)** | **~43 GiB** (compressed Fjall + selective indexer) | **~65 GiB** |
 | **Full Insight Explorer Mode** | **~58 GiB** (add/remove indexes offline without resync) | **~125 GiB** (full `-reindex` required to add indexes) |
 | **State Database Engine** | **Fjall 3.1 LSM** (pure Rust, LZ4, partitioned bloom/index) | **LevelDB** (C++, uncompressed/Snappy, high write amp) |
-| **Steady-State RAM at Tip** | **~367–560 MiB** (auto post-IBD cache & arena trim) | **~2.8–4.0 GiB** |
+| **Steady-State RAM at Tip** | **~163–350 MiB** (`163 MiB` measured idle w/ TUI) | **~2.8–4.0 GiB** |
 | **FluxNode & PoN Verification** | **Multi-core parallel** (`0.00s` serial FluxNode ECDSA) | Predominantly serial block connect loop |
 | **P2P Transport Security** | **BIP 324 v2 encrypted transport** + v1 fallback + BIP 152 | Cleartext v1 P2P |
 | **Mobile 2-of-2 Multisig (SSP)** | **Native** (public `relay.sspwallet.io` OR built-in self-hosted relay) | External wallet only |
@@ -106,7 +106,7 @@ All measurements below were captured live on **Flux Mainnet from Genesis (block 
 | **Header Sync (`0 → 3.20M`)** | **`12m 16s`** (parallel Equihash + PoN) | Serial header chain sync | **Multi-core parallel** |
 | **Serial FluxNode ECDSA Time** | **`0.000s`** (`259.6M` sigs pre-verified in parallel) | Serial verification during connect | **Zero serial stall** |
 | **Full Archive Disk Footprint** | **`35.87 GiB`** (`33.0 GiB` blocks + `2.8 GiB` Fjall) | `~47 GiB` (bare) / `~65 GiB` (`txindex`) / `~125 GiB` (explorer) | **-24% to -54% smaller** |
-| **Steady-State RAM at Tip** | **`~367–560 MiB`** (auto post-IBD trim) | `~2.8–4.0 GiB` | **~5–8x lower idle RAM** |
+| **Steady-State RAM at Tip** | **`163 MiB`** (`0.16 GiB` measured idle w/ TUI) | `~2.8–4.0 GiB` | **~15–24x lower idle RAM** |
 
 ### Storage & Memory Footprint
 
