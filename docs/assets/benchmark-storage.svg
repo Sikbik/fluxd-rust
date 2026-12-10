@@ -1,122 +1,221 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 410" width="1200" height="410" role="img" aria-label="fluxd-rust vs C++ fluxd Storage and Memory Footprint Comparison">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-label="fluxd-rust vs C++ fluxd Storage and Memory Footprint Deep Dive">
   <defs>
-    <linearGradient id="sbg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1120"/>
-      <stop offset="100%" stop-color="#0f172a"/>
+    <linearGradient id="canvasBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b0f"/>
+      <stop offset="55%" stop-color="#0a1116"/>
+      <stop offset="100%" stop-color="#081317"/>
     </linearGradient>
-    <linearGradient id="rustBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#2b61d1"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+    <radialGradient id="glowEmerald" cx="88%" cy="6%" r="48%">
+      <stop offset="0%" stop-color="#2eeaa6" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#2eeaa6" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#2eeaa6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="8%" cy="94%" r="44%">
+      <stop offset="0%" stop-color="#a88bfa" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#a88bfa" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="topAccentLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2eeaa6"/>
+      <stop offset="48%" stop-color="#38d6e8"/>
+      <stop offset="100%" stop-color="#a88bfa"/>
     </linearGradient>
-    <linearGradient id="cppBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#475569"/>
-      <stop offset="100%" stop-color="#64748b"/>
+    <linearGradient id="rustGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#19b885"/>
+      <stop offset="55%" stop-color="#2eeaa6"/>
+      <stop offset="100%" stop-color="#52f6c6"/>
     </linearGradient>
-    <linearGradient id="ramRust" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#16a34a"/>
-      <stop offset="100%" stop-color="#22c55e"/>
+    <linearGradient id="rustCyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2eeaa6"/>
+      <stop offset="100%" stop-color="#38d6e8"/>
     </linearGradient>
+    <linearGradient id="rustArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2eeaa6" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#38d6e8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#2eeaa6" stop-opacity="0.01"/>
+    </linearGradient>
+    <linearGradient id="cppGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#435463"/>
+      <stop offset="100%" stop-color="#6b8091"/>
+    </linearGradient>
+    <linearGradient id="cppArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fb7185" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#fb7185" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c5dfa"/>
+      <stop offset="100%" stop-color="#a88bfa"/>
+    </linearGradient>
+    <linearGradient id="coralGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+    <filter id="neonGlow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <style>
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #e8f4f2; letter-spacing: -0.2px; }
+      .sub { font: 500 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; }
+      .k-lbl { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; letter-spacing: 0.9px; }
+      .k-val { font: 800 24px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e8f4f2; }
+      .k-sub { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #52f6c6; }
+      .k-sub-m { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #7c9c9a; }
+      .c-head { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #e8f4f2; }
+      .c-sub { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; }
+      .row-t { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e8f4f2; }
+      .row-m { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; }
+      .ax { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #6c8c8c; }
+      .tag { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .pill { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .foot { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; }
+    </style>
   </defs>
 
-  <rect x="2" y="2" width="1196" height="406" rx="16" fill="url(#sbg)" stroke="#1e293b" stroke-width="2"/>
+  <rect x="1" y="1" width="1198" height="578" rx="16" fill="url(#canvasBg)" stroke="#1e383a" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1198" height="578" rx="16" fill="url(#glowEmerald)"/>
+  <rect x="1" y="1" width="1198" height="578" rx="16" fill="url(#glowViolet)"/>
+  <rect x="18" y="1" width="1164" height="3" rx="1.5" fill="url(#topAccentLine)"/>
 
-  <!-- Header -->
-  <text x="34" y="44" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Storage &amp; Memory Footprint at 3.20M Mainnet Blocks</text>
-  <text x="34" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#94a3b8">Full archival blocks (33 GiB raw chain data preserved) · Fjall 3.1 LZ4 + dead undo pruning vs C++ LevelDB</text>
+  <g transform="translate(28, 22)">
+    <rect width="34" height="34" rx="9" fill="#0d2621" stroke="#2eeaa6" stroke-opacity="0.55" stroke-width="1.2"/>
+    <polygon points="17,6 27,12 27,22 17,28 7,22 7,12" fill="none" stroke="#2eeaa6" stroke-width="1.8" stroke-linejoin="round"/>
+    <polygon points="17,11.5 22.5,14.7 22.5,20.5 17,23.6 11.5,20.5 11.5,14.7" fill="#2eeaa6" fill-opacity="0.22" stroke="#52f6c6" stroke-width="1.3"/>
+    <circle cx="17" cy="17.5" r="2.2" fill="#52f6c6"/>
+  </g>
+  <text x="74" y="38" class="title">Storage, Database &amp; Memory Footprint at 3.20M Mainnet Blocks</text>
+  <text x="74" y="56" class="sub">Measured live side-by-side at block 3,201,557 · 100% raw mainnet blocks preserved verbatim in both nodes</text>
 
-  <!-- Legend -->
-  <g transform="translate(795, 28)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">
-    <rect x="0" y="0" width="16" height="12" rx="3" fill="url(#rustBar)"/>
-    <text x="23" y="10.5" fill="#e2e8f0">fluxd-rust (measured)</text>
-    <rect x="195" y="0" width="16" height="12" rx="3" fill="url(#cppBar)"/>
-    <text x="218" y="10.5" fill="#94a3b8">C++ fluxd (typical)</text>
+  <!-- LEFT PANEL: Storage Breakdown & Modes -->
+  <rect x="28" y="80" width="584" height="458" rx="12" fill="#0b1216" stroke="#1e383a"/>
+  <text x="46" y="106" class="c-head">Exact On-Disk Breakdown (Full Archive Node)</text>
+  <text x="594" y="106" text-anchor="end" class="c-sub">Measured via du · GiB</text>
+
+  <!-- Stacked Bar 1: fluxd-rust -->
+  <g transform="translate(46, 126)">
+    <text x="0" y="12" class="row-t">fluxd-rust (Pure Rust · Fjall 3.1)</text>
+    <text x="548" y="12" text-anchor="end" class="tag" fill="#52f6c6">35.6 GiB total (-13.7 GiB / -28%)</text>
+    <rect x="0" y="20" width="548" height="24" rx="6" fill="#0e1b20" stroke="#1b3235"/>
+    <rect x="1" y="21" width="356" height="22" rx="5" fill="url(#rustCyanGrad)"/>
+    <rect x="359" y="21" width="28" height="22" rx="4" fill="url(#violetGrad)"/>
+    <text x="14" y="36" class="pill" fill="#05100e">Raw Blocks: 33.0 GiB (100% intact)</text>
+    <text x="396" y="36" class="ax" fill="#c4b5fd">DB 2.6G · Log 352K</text>
   </g>
 
-  <line x1="34" y1="88" x2="1166" y2="88" stroke="#1e293b" stroke-width="1.5"/>
-
-  <!-- Left column: Disk Footprints (max scale = 140 GiB => 470px) -->
-  <g transform="translate(34, 112)">
-    <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#cbd5e1" letter-spacing="0.04em">DISK FOOTPRINT BY NODE MODE (GiB, LOWER IS BETTER)</text>
-
-    <!-- Row 1: Bare Archive -->
-    <g transform="translate(0, 36)">
-      <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600" fill="#f1f5f9">Full Archive Node</text>
-      <text x="0" y="32" font-family="ui-monospace, monospace" font-size="11.5" fill="#64748b">standard (txindex=0)</text>
-      <rect x="180" y="2" width="120" height="15" rx="4" fill="url(#rustBar)"/>
-      <text x="310" y="14" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#38bdf8">35.8 GiB</text>
-      <rect x="180" y="21" width="158" height="15" rx="4" fill="url(#cppBar)"/>
-      <text x="348" y="33" font-family="ui-monospace, monospace" font-size="12" fill="#94a3b8">~47 GiB</text>
-    </g>
-
-    <!-- Row 2: FluxNode (txindex) -->
-    <g transform="translate(0, 102)">
-      <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600" fill="#f1f5f9">FluxNode Ready</text>
-      <text x="0" y="32" font-family="ui-monospace, monospace" font-size="11.5" fill="#64748b">--txindex enabled</text>
-      <rect x="180" y="2" width="144" height="15" rx="4" fill="url(#rustBar)"/>
-      <text x="334" y="14" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#38bdf8">~43 GiB</text>
-      <rect x="180" y="21" width="218" height="15" rx="4" fill="url(#cppBar)"/>
-      <text x="408" y="33" font-family="ui-monospace, monospace" font-size="12" fill="#94a3b8">~65 GiB</text>
-    </g>
-
-    <!-- Row 3: Explorer (insight indexes) -->
-    <g transform="translate(0, 168)">
-      <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600" fill="#f1f5f9">Full Insight Explorer</text>
-      <text x="0" y="32" font-family="ui-monospace, monospace" font-size="11.5" fill="#64748b">tx + addr + spent + ts</text>
-      <rect x="180" y="2" width="194" height="15" rx="4" fill="url(#rustBar)"/>
-      <text x="384" y="14" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#38bdf8">~58 GiB</text>
-      <rect x="180" y="21" width="420" height="15" rx="4" fill="url(#cppBar)"/>
-      <text x="608" y="33" font-family="ui-monospace, monospace" font-size="12" fill="#94a3b8">~125 GiB</text>
-    </g>
-
-    <!-- Row 4: Embedded State DB only -->
-    <g transform="translate(0, 234)">
-      <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600" fill="#f1f5f9">State DB Only</text>
-      <text x="0" y="32" font-family="ui-monospace, monospace" font-size="11.5" fill="#64748b">UTXO + headers + FN</text>
-      <rect x="180" y="2" width="14" height="15" rx="4" fill="url(#rustBar)"/>
-      <text x="204" y="14" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700" fill="#38bdf8">2.8 GiB (Fjall 3.1)</text>
-      <rect x="180" y="21" width="54" height="15" rx="4" fill="url(#cppBar)"/>
-      <text x="244" y="33" font-family="ui-monospace, monospace" font-size="12" fill="#94a3b8">~15 GiB (LevelDB)</text>
-    </g>
+  <!-- Stacked Bar 2: C++ fluxd -->
+  <g transform="translate(46, 186)">
+    <text x="0" y="12" class="row-t" fill="#cbd5e1">C++ fluxd v9.1.0 (LevelDB + Undo Bloat)</text>
+    <text x="548" y="12" text-anchor="end" class="tag" fill="#fb7185">49.3 GiB total</text>
+    <rect x="0" y="20" width="548" height="24" rx="6" fill="#0e1b20" stroke="#1b3235"/>
+    <rect x="1" y="21" width="388" height="22" rx="5" fill="url(#cppGrad)"/>
+    <rect x="391" y="21" width="129" height="22" rx="3" fill="url(#coralGrad)"/>
+    <rect x="522" y="21" width="10" height="22" rx="2" fill="#f8c042"/>
+    <rect x="534" y="21" width="12" height="22" rx="2" fill="#fb923c"/>
+    <text x="14" y="36" class="pill" fill="#f1f5f9">Blocks + rev*.dat Undo: 36.0 GiB</text>
+    <text x="401" y="36" class="pill" fill="#fff1f2">FN DB: 12.0G</text>
   </g>
 
-  <!-- Vertical divider -->
-  <line x1="726" y1="108" x2="726" y2="386" stroke="#1e293b" stroke-width="1.5"/>
-
-  <!-- Right column: Steady-state RAM + Disk Composition Card -->
-  <g transform="translate(756, 112)">
-    <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#cbd5e1" letter-spacing="0.04em">STEADY-STATE MEMORY AT TIP (GiB)</text>
-
-    <g transform="translate(0, 36)">
-      <text x="0" y="14" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#f1f5f9">fluxd-rust (synced, warm default + TUI + Tor)</text>
-      <rect x="0" y="22" width="24" height="22" rx="5" fill="url(#ramRust)"/>
-      <text x="34" y="38" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#22c55e">0.28 GiB (288 MiB; ~160 MiB --low-ram)</text>
-
-      <text x="0" y="72" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#94a3b8">C++ fluxd (typical synced)</text>
-      <rect x="0" y="80" width="265" height="22" rx="5" fill="url(#cppBar)"/>
-      <text x="275" y="96" font-family="ui-monospace, monospace" font-size="13" fill="#94a3b8">~2.8–4.0 GiB</text>
-    </g>
-
-    <!-- Composition box -->
-    <g transform="translate(0, 168)">
-      <rect x="0" y="0" width="408" height="104" rx="10" fill="#111c33" stroke="#1e3a5f" stroke-width="1.2"/>
-      <text x="16" y="25" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700" fill="#e2e8f0">35.8 GiB Full Archive Breakdown</text>
-
-      <!-- Stacked composition bar -->
-      <rect x="16" y="38" width="340" height="14" rx="4" fill="#2b61d1"/>
-      <rect x="358" y="38" width="30" height="14" rx="3" fill="#a855f7"/>
-      <rect x="390" y="38" width="4" height="14" rx="2" fill="#22c55e"/>
-
-      <g transform="translate(16, 72)" font-family="ui-monospace, monospace" font-size="11.5">
-        <rect x="0" y="-9" width="10" height="10" rx="2" fill="#2b61d1"/>
-        <text x="15" y="0" fill="#cbd5e1">Raw Blocks 33.0 GiB</text>
-
-        <rect x="165" y="-9" width="10" height="10" rx="2" fill="#a855f7"/>
-        <text x="180" y="0" fill="#cbd5e1">Fjall DB 2.8 GiB</text>
-      </g>
-      <g transform="translate(16, 91)" font-family="ui-monospace, monospace" font-size="11.5">
-        <rect x="0" y="-9" width="10" height="10" rx="2" fill="#22c55e"/>
-        <text x="15" y="0" fill="#94a3b8">Active Undo ~0.1 GiB (100% raw blocks kept, 0 data lost)</text>
-      </g>
-    </g>
+  <g transform="translate(46, 246)" class="ax">
+    <rect x="0" y="-8" width="10" height="10" rx="2" fill="#2eeaa6"/><text x="15" y="1" fill="#cbd5e1">Rust raw blocks (33.0G)</text>
+    <rect x="176" y="-8" width="10" height="10" rx="2" fill="#a88bfa"/><text x="191" y="1" fill="#cbd5e1">Fjall DB (2.6G)</text>
+    <rect x="298" y="-8" width="10" height="10" rx="2" fill="#fb7185"/><text x="313" y="1" fill="#fda4af">C++ determ_zelnodes (12.0G!)</text>
   </g>
+  <g transform="translate(46, 264)" class="ax">
+    <rect x="0" y="-8" width="10" height="10" rx="2" fill="#6b8091"/><text x="15" y="1" fill="#94a3b8">C++ blocks+undo (36.0G)</text>
+    <rect x="176" y="-8" width="10" height="10" rx="2" fill="#f8c042"/><text x="191" y="1" fill="#fde68a">chainstate (0.6G)</text>
+    <rect x="312" y="-8" width="10" height="10" rx="2" fill="#fb923c"/><text x="327" y="1" fill="#fed7aa">debug.log (467 MiB vs 352 KiB)</text>
+  </g>
+
+  <line x1="46" y1="284" x2="594" y2="284" stroke="#172c2e"/>
+
+  <text x="46" y="306" class="k-lbl">TOTAL DISK BY OPERATOR MODE (GiB, LOWER IS BETTER)</text>
+
+  <g transform="translate(46, 322)">
+    <text x="0" y="12" class="row-t">Standard Archive</text>
+    <text x="0" y="27" class="ax">txindex=0 (measured)</text>
+    <rect x="148" y="1" width="94" height="13" rx="3.5" fill="url(#rustGrad)"/>
+    <text x="250" y="12" class="tag" fill="#52f6c6">35.6 GiB</text>
+    <rect x="148" y="17" width="131" height="11" rx="3" fill="url(#cppGrad)"/>
+    <text x="287" y="27" class="ax" fill="#94a3b8">49.3 GiB (measured)</text>
+  </g>
+
+  <g transform="translate(46, 370)">
+    <text x="0" y="12" class="row-t">FluxNode Ready</text>
+    <text x="0" y="27" class="ax">txindex=1</text>
+    <rect x="148" y="1" width="114" height="13" rx="3.5" fill="url(#rustGrad)"/>
+    <text x="270" y="12" class="tag" fill="#52f6c6">~43 GiB</text>
+    <rect x="148" y="17" width="172" height="11" rx="3" fill="url(#cppGrad)"/>
+    <text x="328" y="27" class="ax" fill="#94a3b8">~65 GiB</text>
+  </g>
+
+  <g transform="translate(46, 418)">
+    <text x="0" y="12" class="row-t">Full Explorer</text>
+    <text x="0" y="27" class="ax">tx+addr+spent+ts</text>
+    <rect x="148" y="1" width="154" height="13" rx="3.5" fill="url(#rustGrad)"/>
+    <text x="310" y="12" class="tag" fill="#52f6c6">~58 GiB (offline rebuild)</text>
+    <rect x="148" y="17" width="332" height="11" rx="3" fill="url(#cppGrad)"/>
+    <text x="488" y="27" class="ax" fill="#94a3b8">~125 GiB</text>
+  </g>
+
+  <g transform="translate(46, 468)">
+    <text x="0" y="12" class="row-t">Lite Pruned Node</text>
+    <text x="0" y="27" class="ax">fluxd-rust lite</text>
+    <rect x="148" y="1" width="18" height="13" rx="3.5" fill="url(#violetGrad)"/>
+    <text x="174" y="12" class="tag" fill="#c4b5fd">~5–8 GiB</text>
+    <text x="148" y="28" class="ax">Full verification + compact VPS footprint</text>
+  </g>
+
+  <!-- RIGHT PANEL: Memory Deep Dive -->
+  <rect x="630" y="80" width="542" height="458" rx="12" fill="#0b1216" stroke="#1e383a"/>
+  <text x="648" y="106" class="c-head">Steady-State Memory at Tip (Live /proc)</text>
+  <text x="1154" y="106" text-anchor="end" class="c-sub">MiB / GiB · Lower is better</text>
+
+  <!-- Row 1: low ram / clearnet -->
+  <g transform="translate(648, 128)">
+    <text x="0" y="12" class="row-t">fluxd-rust (clearnet / low-ram profile)</text>
+    <rect x="0" y="20" width="19" height="18" rx="4" fill="url(#rustGrad)"/>
+    <text x="27" y="33" class="tag" fill="#2eeaa6">~160 MiB RSS (0.16 GiB)</text>
+  </g>
+
+  <!-- Row 2: default + TUI + Tor v3 + BIP324 + Esplora -->
+  <g transform="translate(648, 182)">
+    <text x="0" y="12" class="row-t">fluxd-rust LIVE (TUI + Tor v3 + BIP 324 + Esplora)</text>
+    <rect x="0" y="20" width="24" height="18" rx="4" fill="url(#rustCyanGrad)" filter="url(#neonGlow)"/>
+    <rect x="25" y="20" width="3" height="18" rx="1.5" fill="#f8c042"/>
+    <text x="36" y="33" class="tag" fill="#52f6c6">200 MiB RSS + 14 MiB swap (214 MiB · 0.6% RAM)</text>
+  </g>
+
+  <!-- Row 3: C++ fluxd settled idle at tip -->
+  <g transform="translate(648, 240)">
+    <text x="0" y="12" class="row-t" fill="#fda4af">C++ fluxd v9.1.0 LIVE (idle @ tip, 0.1% CPU)</text>
+    <rect x="0" y="20" width="232" height="22" rx="4" fill="url(#cppGrad)"/>
+    <rect x="234" y="20" width="211" height="22" rx="4" fill="url(#coralGrad)"/>
+    <text x="10" y="35" class="pill" fill="#f8fafc">VmRSS: 1,977 MiB (1.93 GiB)</text>
+    <text x="244" y="35" class="pill" fill="#fff1f2">VmSwap: 1,800 MiB (1.76 GiB)</text>
+    <text x="0" y="58" class="tag" fill="#fb7185">3,777 MiB total committed (3.69 GiB) · 17.6× heavier than fluxd-rust</text>
+  </g>
+
+  <line x1="648" y1="316" x2="1154" y2="316" stroke="#172c2e"/>
+
+  <g transform="translate(648, 330)">
+    <rect width="506" height="98" rx="10" fill="#0d181e" stroke="#1e383a"/>
+    <text x="14" y="22" class="k-lbl" fill="#38d6e8">FULL TRANSPARENCY · PEAK MEMORY DURING INITIAL SYNC (IBD)</text>
+    <text x="14" y="42" class="ax" fill="#e8f4f2">• fluxd-rust balanced IBD peak: 5.71 GiB RSS (write-back overlay</text>
+    <text x="26" y="57" class="ax" fill="#94a3b8">coalesces 255M ops → finishes 3.20M blocks in 34m 46s, then trims)</text>
+    <text x="14" y="75" class="ax" fill="#e8f4f2">• C++ fluxd v9.1.0 IBD peak:   4.00 GiB RSS + 1.9 GiB swap (5.1G)</text>
+    <text x="26" y="90" class="ax" fill="#94a3b8">held for 22h 20m — remains 3.69 GiB committed when idle at tip</text>
+  </g>
+
+  <g transform="translate(648, 442)">
+    <rect width="506" height="82" rx="10" fill="#0a201b" stroke="#2eeaa6" stroke-opacity="0.5"/>
+    <text x="14" y="22" class="k-lbl" fill="#52f6c6">LIVE CONSENSUS PARITY CHECK · BLOCK 3,201,550</text>
+    <text x="14" y="41" class="ax" fill="#e8f4f2">Best Hash: c1f2e140711dc80d…04e5780b5f649952   [IDENTICAL]</text>
+    <text x="14" y="57" class="ax" fill="#e8f4f2">UTXO Sum:  433,239,414.08141937 FLUX           [0 ZAT DIFF]</text>
+    <text x="14" y="73" class="ax" fill="#7c9c9a">Shielded:  19,291.18 Sprout · 77,188.76 Sapling FLUX</text>
+  </g>
+
+  <text x="28" y="560" class="foot">C++ fluxd holds 3.2M CBlockIndex structs + LevelDB caches + glibc arenas · fluxd-rust caps arenas (M_ARENA_MAX=4) &amp; trims post-IBD</text>
+  <text x="1172" y="560" text-anchor="end" class="tag" fill="#2eeaa6">fluxd-rust</text>
 </svg>
