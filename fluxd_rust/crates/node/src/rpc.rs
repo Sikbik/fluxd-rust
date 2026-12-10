@@ -2734,32 +2734,208 @@ struct WalletUtxoRow {
     confirmations: i32,
 }
 
+struct CachedUtxoScanEntry {
+    store_id: usize,
+    scripts_key: Vec<Vec<u8>>,
+    tip_height: i32,
+    tip_hash: Hash256,
+    utxos: HashMap<OutPoint, fluxd_chainstate::utxo::UtxoEntry>,
+}
+
+static WALLET_UTXO_SCAN_CACHE: std::sync::OnceLock<Mutex<Vec<CachedUtxoScanEntry>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn confirmed_utxos_without_address_index<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    scripts: &[Vec<u8>],
+    tip: Option<fluxd_chainstate::index::ChainTip>,
+) -> Result<Vec<(OutPoint, fluxd_chainstate::utxo::UtxoEntry)>, String> {
+    if scripts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(tip) = tip.filter(|t| t.height > 0) else {
+        return chainstate
+            .scan_utxos_for_scripts(scripts)
+            .map_err(|e| e.to_string());
+    };
+
+    let mut scripts_key: Vec<Vec<u8>> = scripts.to_vec();
+    scripts_key.sort();
+    scripts_key.dedup();
+    let store_id = chainstate as *const ChainState<S> as usize;
+
+    let cache = WALLET_UTXO_SCAN_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let cached_snapshot = cache.lock().ok().and_then(|entries| {
+        entries
+            .iter()
+            .find(|e| e.store_id == store_id && e.scripts_key == scripts_key)
+            .map(|e| (e.tip_height, e.tip_hash, e.utxos.clone()))
+    });
+
+    if let Some((cached_height, mut prev_hash, mut utxos)) = cached_snapshot {
+        if cached_height == tip.height && prev_hash == tip.hash {
+            return Ok(utxos.into_iter().collect());
+        }
+        if tip.height > cached_height && tip.height.saturating_sub(cached_height) <= 64 {
+            let needles: HashSet<&[u8]> = scripts_key.iter().map(Vec::as_slice).collect();
+            let mut incremental_ok = true;
+            for h in (cached_height + 1)..=tip.height {
+                let Some(hash) = chainstate.height_hash(h).map_err(|e| e.to_string())? else {
+                    incremental_ok = false;
+                    break;
+                };
+                let Some(loc) = chainstate
+                    .block_location(&hash)
+                    .map_err(|e| e.to_string())?
+                else {
+                    incremental_ok = false;
+                    break;
+                };
+                let raw = match chainstate.read_block(loc) {
+                    Ok(raw) => raw,
+                    Err(_) => {
+                        incremental_ok = false;
+                        break;
+                    }
+                };
+                let block = match Block::consensus_decode(&raw) {
+                    Ok(block) => block,
+                    Err(_) => {
+                        incremental_ok = false;
+                        break;
+                    }
+                };
+                if block.header.prev_block != prev_hash {
+                    incremental_ok = false;
+                    break;
+                }
+                for (tx_idx, tx) in block.transactions.iter().enumerate() {
+                    if tx_idx > 0 {
+                        for input in &tx.vin {
+                            utxos.remove(&input.prevout);
+                        }
+                    }
+                    let txid = match tx.txid() {
+                        Ok(id) => id,
+                        Err(_) => {
+                            incremental_ok = false;
+                            break;
+                        }
+                    };
+                    for (vout_idx, output) in tx.vout.iter().enumerate() {
+                        if needles.contains(output.script_pubkey.as_slice()) {
+                            utxos.insert(
+                                OutPoint {
+                                    hash: txid,
+                                    index: vout_idx as u32,
+                                },
+                                fluxd_chainstate::utxo::UtxoEntry {
+                                    value: output.value,
+                                    script_pubkey: output.script_pubkey.clone(),
+                                    height: h as u32,
+                                    is_coinbase: tx_idx == 0,
+                                },
+                            );
+                        }
+                    }
+                }
+                if !incremental_ok {
+                    break;
+                }
+                prev_hash = hash;
+            }
+            if incremental_ok && prev_hash == tip.hash {
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some(entry) = guard
+                        .iter_mut()
+                        .find(|e| e.store_id == store_id && e.scripts_key == scripts_key)
+                    {
+                        entry.tip_height = tip.height;
+                        entry.tip_hash = tip.hash;
+                        entry.utxos = utxos.clone();
+                    }
+                }
+                return Ok(utxos.into_iter().collect());
+            }
+        }
+    }
+
+    let scanned = chainstate
+        .scan_utxos_for_scripts(&scripts_key)
+        .map_err(|e| e.to_string())?;
+    let utxo_map: HashMap<OutPoint, fluxd_chainstate::utxo::UtxoEntry> =
+        scanned.iter().cloned().collect();
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(entry) = guard
+            .iter_mut()
+            .find(|e| e.store_id == store_id && e.scripts_key == scripts_key)
+        {
+            entry.tip_height = tip.height;
+            entry.tip_hash = tip.hash;
+            entry.utxos = utxo_map;
+        } else {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push(CachedUtxoScanEntry {
+                store_id,
+                scripts_key,
+                tip_height: tip.height,
+                tip_hash: tip.hash,
+                utxos: utxo_map,
+            });
+        }
+    }
+    Ok(scanned)
+}
+
 fn collect_wallet_utxos<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
     scripts: &[Vec<u8>],
     include_mempool_outputs: bool,
 ) -> Result<Vec<WalletUtxoRow>, RpcError> {
-    let best_height = chainstate
-        .best_block()
-        .map_err(map_internal)?
-        .map(|tip| tip.height)
-        .unwrap_or(0);
+    let tip = chainstate.best_block().map_err(map_internal)?;
+    let best_height = tip.as_ref().map(|t| t.height).unwrap_or(0);
 
     let mut seen: HashSet<OutPoint> = HashSet::new();
     let mut out = Vec::new();
-    for script_pubkey in scripts {
-        let outpoints = chainstate
-            .address_outpoints(script_pubkey)
-            .map_err(map_internal)?;
-        for outpoint in outpoints {
+    if chainstate.options().index_address {
+        for script_pubkey in scripts {
+            let outpoints = chainstate
+                .address_outpoints(script_pubkey)
+                .map_err(map_internal)?;
+            for outpoint in outpoints {
+                if !seen.insert(outpoint.clone()) {
+                    continue;
+                }
+                let entry = chainstate
+                    .utxo_entry(&outpoint)
+                    .map_err(map_internal)?
+                    .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "missing utxo entry"))?;
+                let height_i32 = i32::try_from(entry.height).unwrap_or(0);
+                let confirmations = if best_height >= height_i32 {
+                    best_height.saturating_sub(height_i32).saturating_add(1)
+                } else {
+                    0
+                };
+                out.push(WalletUtxoRow {
+                    outpoint,
+                    value: entry.value,
+                    script_pubkey: entry.script_pubkey,
+                    height: entry.height,
+                    is_coinbase: entry.is_coinbase,
+                    confirmations,
+                });
+            }
+        }
+    } else {
+        for (outpoint, entry) in confirmed_utxos_without_address_index(chainstate, scripts, tip)
+            .map_err(|msg| RpcError::new(RPC_INTERNAL_ERROR, msg))?
+        {
             if !seen.insert(outpoint.clone()) {
                 continue;
             }
-            let entry = chainstate
-                .utxo_entry(&outpoint)
-                .map_err(map_internal)?
-                .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "missing utxo entry"))?;
             let height_i32 = i32::try_from(entry.height).unwrap_or(0);
             let confirmations = if best_height >= height_i32 {
                 best_height.saturating_sub(height_i32).saturating_add(1)
@@ -9247,6 +9423,8 @@ fn rpc_createpqvault(
             pubkeys_hex: vec![hex_bytes(&vault.pubkey)],
             preimages_hex: vec![hex_bytes(&vault.preimage)],
             created_at: unix_now_secs(),
+            archived: false,
+            spent_txid: None,
         },
     );
 
@@ -9461,6 +9639,15 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
             true,
             raw,
         )?;
+        if let Some(addr) = script_pubkey_to_address(&expected_spk, chain_params.network) {
+            if let Ok(guard) = wallet.lock() {
+                mark_pq_vault_spent_in_store(
+                    &guard.data_dir(),
+                    &addr,
+                    &hash256_to_hex(&spend_txid),
+                );
+            }
+        }
     }
 
     Ok(json!({
@@ -9492,6 +9679,355 @@ fn record_pq_vault_in_store(data_dir: &Path, rec: crate::ssp::PqVaultRecord) {
     store.pq_vaults.retain(|v| v.address != rec.address);
     store.pq_vaults.push(rec);
     let _ = store.save(data_dir);
+}
+
+pub(crate) fn mark_pq_vault_spent_in_store(data_dir: &Path, address: &str, txid: &str) {
+    let Ok(Some(mut store)) = crate::ssp::SspVaultState::load(data_dir) else {
+        return;
+    };
+    let mut changed = false;
+    for vault in &mut store.pq_vaults {
+        if vault.address == address {
+            vault.archived = true;
+            vault.spent_txid = Some(txid.to_string());
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = store.save(data_dir);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PqVaultBalance {
+    pub confirmed_zat: i64,
+    pub unconfirmed_zat: i64,
+    pub utxo_count: usize,
+}
+
+impl PqVaultBalance {
+    pub(crate) fn total_zat(self) -> i64 {
+        self.confirmed_zat.saturating_add(self.unconfirmed_zat)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PqSweepOutcome {
+    pub txid: String,
+    pub sent_zat: i64,
+    pub inputs_swept: usize,
+}
+
+pub(crate) fn pq_vault_balances<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    vaults: &[crate::ssp::PqVaultRecord],
+    network: Network,
+) -> Result<HashMap<String, PqVaultBalance>, String> {
+    if vaults.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut spk_to_addr: HashMap<Vec<u8>, String> = HashMap::with_capacity(vaults.len());
+    let mut scripts: Vec<Vec<u8>> = Vec::with_capacity(vaults.len());
+    for vault in vaults {
+        if let Ok(spk) = address_to_script_pubkey(&vault.address, network) {
+            if spk_to_addr
+                .insert(spk.clone(), vault.address.clone())
+                .is_none()
+            {
+                scripts.push(spk);
+            }
+        }
+    }
+    if scripts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true).map_err(|e| e.message)?;
+    let mut out: HashMap<String, PqVaultBalance> = HashMap::new();
+    for utxo in utxos {
+        if utxo.is_coinbase && utxo.confirmations < fluxd_consensus::constants::COINBASE_MATURITY {
+            continue;
+        }
+        if let Some(addr) = spk_to_addr.get(&utxo.script_pubkey) {
+            let entry = out.entry(addr.clone()).or_default();
+            entry.utxo_count = entry.utxo_count.saturating_add(1);
+            if utxo.confirmations > 0 {
+                entry.confirmed_zat = entry.confirmed_zat.saturating_add(utxo.value);
+            } else {
+                entry.unconfirmed_zat = entry.unconfirmed_zat.saturating_add(utxo.value);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    wallet: &Mutex<Wallet>,
+    record: &crate::ssp::PqVaultRecord,
+    to_addr: &str,
+    amount_zat: Option<i64>,
+    fee_zat: i64,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<PqSweepOutcome, String> {
+    if fee_zat < 0 {
+        return Err("fee cannot be negative".to_string());
+    }
+    let to_script = address_to_script_pubkey(to_addr, chain_params.network)
+        .map_err(|_| "invalid destination address".to_string())?;
+    let redeem_script = bytes_from_hex(&record.redeem_script_hex)
+        .ok_or_else(|| "vault has invalid redeem script hex".to_string())?;
+    let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
+
+    let all_utxos = collect_wallet_utxos(
+        chainstate,
+        mempool,
+        std::slice::from_ref(&expected_spk),
+        true,
+    )
+    .map_err(|e| e.message)?;
+    let spendable: Vec<WalletUtxoRow> = all_utxos
+        .into_iter()
+        .filter(|u| {
+            !u.is_coinbase || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY
+        })
+        .collect();
+    if spendable.is_empty() {
+        return Err("PQ vault has no spendable UTXOs yet".to_string());
+    }
+    let total_in: i64 = spendable
+        .iter()
+        .try_fold(0i64, |acc, u| acc.checked_add(u.value))
+        .ok_or_else(|| "UTXO sum overflow".to_string())?;
+    let max_send = total_in.saturating_sub(fee_zat);
+    if max_send < 546 {
+        return Err("PQ vault balance is too small to cover transaction fee".to_string());
+    }
+    let send_zat = match amount_zat {
+        Some(v) if v > 0 => v,
+        Some(_) => return Err("amount must be greater than zero".to_string()),
+        None => max_send,
+    };
+    if send_zat.checked_add(fee_zat).is_none_or(|t| t > total_in) {
+        return Err(format!(
+            "insufficient PQ vault balance ({} FLUX available minus fee)",
+            crate::format_amount(max_send as i128)
+        ));
+    }
+
+    let mut outputs = vec![TxOut {
+        value: send_zat,
+        script_pubkey: to_script,
+    }];
+    let change = total_in - send_zat - fee_zat;
+    if change >= 546 {
+        let change_addr = {
+            let mut guard = wallet
+                .lock()
+                .map_err(|_| "wallet lock poisoned".to_string())?;
+            guard
+                .generate_new_change_address(true)
+                .map_err(|e| e.to_string())?
+        };
+        let change_script = address_to_script_pubkey(&change_addr, chain_params.network)
+            .map_err(|_| "failed to derive change script".to_string())?;
+        outputs.push(TxOut {
+            value: change,
+            script_pubkey: change_script,
+        });
+    }
+
+    let tip_height = chainstate
+        .best_block()
+        .map_err(|e| e.to_string())?
+        .map(|tip| tip.height)
+        .unwrap_or(0);
+    let next_height = tip_height.saturating_add(1);
+    let branch_id = current_epoch_branch_id(next_height, &chain_params.consensus.upgrades);
+    let expiry_height = if network_upgrade_active(
+        next_height,
+        &chain_params.consensus.upgrades,
+        UpgradeIndex::Acadia,
+    ) {
+        (next_height.saturating_add(40)) as u32
+    } else {
+        0
+    };
+
+    let mut tx = Transaction {
+        f_overwintered: true,
+        version: 4,
+        version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
+        vin: spendable
+            .iter()
+            .map(|u| TxIn {
+                prevout: u.outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+            })
+            .collect(),
+        vout: outputs,
+        lock_time: 0,
+        expiry_height,
+        value_balance: 0,
+        shielded_spends: Vec::new(),
+        shielded_outputs: Vec::new(),
+        join_splits: Vec::new(),
+        join_split_pub_key: [0u8; 32],
+        join_split_sig: [0u8; 64],
+        binding_sig: [0u8; 64],
+        fluxnode: None,
+    };
+
+    let is_multisig = record.kind == "pq_2of2_multisig";
+    if is_multisig {
+        let parsed = crate::pq_vault::parse_pq_multisig_redeem_script(&redeem_script)
+            .ok_or_else(|| "invalid 2-of-2 PQ multisig redeemScript".to_string())?;
+        let pk0 = secp256k1::PublicKey::from_slice(&parsed.pubkeys[0])
+            .map_err(|_| "invalid vault pubkey[0]".to_string())?;
+        let pk1 = secp256k1::PublicKey::from_slice(&parsed.pubkeys[1])
+            .map_err(|_| "invalid vault pubkey[1]".to_string())?;
+        if record.preimages_hex.len() < 2 {
+            return Err("2-of-2 PQ vault is missing one or both secret preimages".to_string());
+        }
+        let mut pre_a: [u8; 32] = bytes_from_hex(&record.preimages_hex[0])
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| "invalid PQ preimage[0]".to_string())?;
+        let mut pre_b: [u8; 32] = bytes_from_hex(&record.preimages_hex[1])
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| "invalid PQ preimage[1]".to_string())?;
+        let (sk0, sk1) = {
+            let guard = wallet
+                .lock()
+                .map_err(|_| "wallet lock poisoned".to_string())?;
+            let s0 = guard
+                .signing_key_for_pubkey(&pk0)
+                .map_err(|e| e.to_string())?;
+            let s1 = guard
+                .signing_key_for_pubkey(&pk1)
+                .map_err(|e| e.to_string())?;
+            (s0, s1)
+        };
+        let (Some(sk0), Some(sk1)) = (sk0, sk1) else {
+            zeroize::Zeroize::zeroize(&mut pre_a);
+            zeroize::Zeroize::zeroize(&mut pre_b);
+            return Err(
+                "wallet does not hold both signing keys for this 2-of-2 PQ vault".to_string(),
+            );
+        };
+        for (idx, utxo) in spendable.iter().enumerate() {
+            let sig0 = crate::pq_vault::sign_pq_multisig_partial(
+                &tx,
+                idx,
+                utxo.value,
+                branch_id,
+                &sk0,
+                &redeem_script,
+            )?;
+            let sig1 = crate::pq_vault::sign_pq_multisig_partial(
+                &tx,
+                idx,
+                utxo.value,
+                branch_id,
+                &sk1,
+                &redeem_script,
+            )?;
+            if let Err(err) = crate::pq_vault::assemble_pq_multisig_input(
+                &mut tx,
+                idx,
+                utxo.value,
+                branch_id,
+                (&sig0.0, &sig0.1),
+                (&sig1.0, &sig1.1),
+                &pre_a,
+                &pre_b,
+                &redeem_script,
+            ) {
+                zeroize::Zeroize::zeroize(&mut pre_a);
+                zeroize::Zeroize::zeroize(&mut pre_b);
+                return Err(err);
+            }
+        }
+        zeroize::Zeroize::zeroize(&mut pre_a);
+        zeroize::Zeroize::zeroize(&mut pre_b);
+    } else {
+        let (_commit, pk_bytes) = crate::pq_vault::parse_pq_vault_redeem_script(&redeem_script)
+            .ok_or_else(|| "invalid 1-of-1 PQ redeemScript".to_string())?;
+        let pubkey = secp256k1::PublicKey::from_slice(&pk_bytes)
+            .map_err(|_| "invalid vault pubkey".to_string())?;
+        let pre_hex = record
+            .preimages_hex
+            .first()
+            .ok_or_else(|| "1-of-1 PQ vault is missing secret preimage".to_string())?;
+        let mut preimage: [u8; 32] = bytes_from_hex(pre_hex)
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| "invalid PQ preimage".to_string())?;
+        let secret_key = {
+            let guard = wallet
+                .lock()
+                .map_err(|_| "wallet lock poisoned".to_string())?;
+            guard
+                .signing_key_for_pubkey(&pubkey)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "wallet does not hold signing key for this PQ vault".to_string())?
+        };
+        for (idx, utxo) in spendable.iter().enumerate() {
+            if let Err(err) = crate::pq_vault::sign_pq_vault_input(
+                &mut tx,
+                idx,
+                utxo.value,
+                branch_id,
+                &secret_key,
+                &preimage,
+                &redeem_script,
+            ) {
+                zeroize::Zeroize::zeroize(&mut preimage);
+                return Err(err);
+            }
+        }
+        zeroize::Zeroize::zeroize(&mut preimage);
+    }
+
+    let raw = tx
+        .consensus_encode()
+        .map_err(|_| "failed to encode signed PQ sweep tx".to_string())?;
+    let spend_txid = tx
+        .txid()
+        .map_err(|_| "failed to hash signed PQ sweep tx".to_string())?;
+    let txid_hex = hash256_to_hex(&spend_txid);
+
+    submit_raw_transaction(
+        chainstate,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        mempool_flags,
+        chain_params,
+        tx_announce,
+        true,
+        raw,
+    )
+    .map_err(|e| e.message)?;
+
+    let wallet_data_dir = wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?
+        .data_dir();
+    mark_pq_vault_spent_in_store(&wallet_data_dir, &record.address, &txid_hex);
+
+    Ok(PqSweepOutcome {
+        txid: txid_hex,
+        sent_zat: send_zat,
+        inputs_swept: spendable.len(),
+    })
 }
 
 fn generate_compressed_wallet_pubkey(
@@ -9581,6 +10117,8 @@ fn rpc_createpqmultisigvault(
                 .map(|p| hex_bytes(p))
                 .collect(),
             created_at: unix_now_secs(),
+            archived: false,
+            spent_txid: None,
         },
     );
 
@@ -9841,6 +10379,15 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
             true,
             raw,
         )?;
+        if let Some(addr) = script_pubkey_to_address(&expected_spk, chain_params.network) {
+            if let Ok(guard) = wallet.lock() {
+                mark_pq_vault_spent_in_store(
+                    &guard.data_dir(),
+                    &addr,
+                    &hash256_to_hex(&spend_txid),
+                );
+            }
+        }
     }
 
     Ok(json!({

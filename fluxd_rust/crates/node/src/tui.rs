@@ -1525,6 +1525,9 @@ enum UiButtonAction {
     SspCycleQr,
     PqNewSingle,
     PqNewMultisig,
+    PqOpenSweep,
+    PqToggleArchive,
+    PqToggleShowArchived,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1742,6 +1745,25 @@ fn execute_ui_button(
         }
         UiButtonAction::PqNewMultisig => {
             tui_pq_create_multisig(state, wallet_ops);
+            Ok(false)
+        }
+        UiButtonAction::PqOpenSweep => {
+            tui_pq_open_sweep_modal(state);
+            Ok(false)
+        }
+        UiButtonAction::PqToggleArchive => {
+            tui_pq_toggle_archive(state);
+            Ok(false)
+        }
+        UiButtonAction::PqToggleShowArchived => {
+            state.pq_show_archived = !state.pq_show_archived;
+            state.clamp_pq_selection();
+            state.wallet_status = Some(if state.pq_show_archived {
+                "Showing archived / spent PQ vaults (read-only; never reuse spent addresses)."
+                    .to_string()
+            } else {
+                "Hiding archived / spent PQ vaults.".to_string()
+            });
             Ok(false)
         }
     }
@@ -2277,10 +2299,12 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             pubkeys_hex: vec![crate::ssp::hex_encode(&vault.pubkey)],
             preimages_hex: vec![crate::ssp::hex_encode(&vault.preimage)],
             created_at: unix_seconds(),
+            archived: false,
+            spent_txid: None,
         });
         let _ = store.save(&state.data_dir);
-        state.pq_selected = store.pq_vaults.len().saturating_sub(1);
     }
+    state.select_pq_vault_by_address(&vault.address);
     state.wallet_status = Some(format!(
         "Created 1-of-1 PQ Hash-Vault (70B P2SH): {}",
         vault.address
@@ -2345,15 +2369,78 @@ fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWal
                 .map(|p| crate::ssp::hex_encode(p))
                 .collect(),
             created_at: unix_seconds(),
+            archived: false,
+            spent_txid: None,
         });
         let _ = store.save(&state.data_dir);
-        state.pq_selected = store.pq_vaults.len().saturating_sub(1);
     }
+    state.select_pq_vault_by_address(&vault.address);
     state.wallet_status = Some(format!(
         "Created 2-of-2 Quantum Multisig Vault (141B P2SH): {}",
         vault.address
     ));
     state.wallet_force_refresh = true;
+}
+
+fn tui_pq_open_sweep_modal(state: &mut TuiState) {
+    if state.is_remote {
+        state.wallet_status =
+            Some("Remote attach mode: PQ vault sweep requires local TUI.".to_string());
+        return;
+    }
+    let Some(rec) = state.selected_pq_vault().cloned() else {
+        state.wallet_status = Some("Create or select a PQ vault first (press n).".to_string());
+        return;
+    };
+    let bal = state.pq_balance_for(&rec.address);
+    let total = bal.total_zat();
+    if total <= 10_000 {
+        state.wallet_status = Some(
+            "Selected PQ vault has no spendable balance yet (deposit FLUX to its t3… address first)."
+                .to_string(),
+        );
+        return;
+    }
+    let max_sweep = total.saturating_sub(10_000);
+    state.wallet_modal = Some(WalletModal::PqSweep);
+    state.wallet_send_form = WalletSendForm {
+        focus: WalletSendField::To,
+        to: String::new(),
+        amount: crate::format_amount(max_sweep as i128),
+        subtract_fee: false,
+    };
+}
+
+fn tui_pq_toggle_archive(state: &mut TuiState) {
+    if state.is_remote {
+        state.wallet_status =
+            Some("Remote attach mode: archiving PQ vaults requires local TUI.".to_string());
+        return;
+    }
+    let Some(real_idx) = state.selected_pq_vault_index() else {
+        state.wallet_status = Some("No PQ vault selected.".to_string());
+        return;
+    };
+    let mut updated_msg = None;
+    if let Some(store) = state.ssp_vault.as_mut() {
+        if let Some(rec) = store.pq_vaults.get_mut(real_idx) {
+            rec.archived = !rec.archived;
+            let addr_short = shorten(&rec.address, 22);
+            updated_msg = Some(if rec.archived {
+                format!("Archived PQ vault {addr_short} (press u to view archived).")
+            } else {
+                format!("Restored PQ vault {addr_short} to active inventory.")
+            });
+            if let Err(err) = store.save(&state.data_dir) {
+                state.wallet_status = Some(format!("Failed to save PQ vault archive state: {err}"));
+                return;
+            }
+        }
+    }
+    state.clamp_pq_selection();
+    if let Some(msg) = updated_msg {
+        state.wallet_status = Some(msg);
+    }
 }
 
 fn header_tab_at(state: &TuiState, area: Rect, column: u16, row: u16) -> Option<Screen> {
@@ -2544,6 +2631,7 @@ struct WalletAddressRow {
 enum WalletModal {
     Send,
     SspSend,
+    PqSweep,
     ImportWatch,
 }
 
@@ -3199,6 +3287,8 @@ struct TuiState {
     ssp_tx: crossbeam_channel::Sender<SspAsyncEvent>,
     ssp_rx: crossbeam_channel::Receiver<SspAsyncEvent>,
     pq_selected: usize,
+    pq_show_archived: bool,
+    pq_balances: std::collections::HashMap<String, crate::rpc::PqVaultBalance>,
     setup: Option<SetupWizard>,
     bps_history: RateHistory,
     hps_history: RateHistory,
@@ -3282,6 +3372,8 @@ impl TuiState {
             ssp_tx,
             ssp_rx,
             pq_selected: 0,
+            pq_show_archived: false,
+            pq_balances: std::collections::HashMap::new(),
             setup: None,
             bps_history: RateHistory::new(HISTORY_SAMPLES),
             hps_history: RateHistory::new(HISTORY_SAMPLES),
@@ -3309,17 +3401,68 @@ impl TuiState {
         !self.is_remote || self.local_ssp_enabled
     }
 
+    fn visible_pq_vault_indices(&self) -> Vec<usize> {
+        let Some(store) = self.ssp_vault.as_ref() else {
+            return Vec::new();
+        };
+        store
+            .pq_vaults
+            .iter()
+            .enumerate()
+            .filter(|(_, rec)| self.pq_show_archived || !rec.archived)
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    fn clamp_pq_selection(&mut self) {
+        let visible = self.visible_pq_vault_indices();
+        if visible.is_empty() {
+            self.pq_selected = 0;
+        } else if self.pq_selected >= visible.len() {
+            self.pq_selected = visible.len() - 1;
+        }
+    }
+
+    fn selected_pq_vault_index(&self) -> Option<usize> {
+        let visible = self.visible_pq_vault_indices();
+        if visible.is_empty() {
+            return None;
+        }
+        visible
+            .get(self.pq_selected.min(visible.len() - 1))
+            .copied()
+    }
+
+    fn selected_pq_vault(&self) -> Option<&crate::ssp::PqVaultRecord> {
+        let idx = self.selected_pq_vault_index()?;
+        self.ssp_vault.as_ref()?.pq_vaults.get(idx)
+    }
+
+    fn select_pq_vault_by_address(&mut self, address: &str) {
+        let visible = self.visible_pq_vault_indices();
+        if let Some(store) = self.ssp_vault.as_ref() {
+            if let Some(pos) = visible
+                .iter()
+                .position(|&real_idx| store.pq_vaults[real_idx].address == address)
+            {
+                self.pq_selected = pos;
+                return;
+            }
+        }
+        self.clamp_pq_selection();
+    }
+
+    fn pq_balance_for(&self, address: &str) -> crate::rpc::PqVaultBalance {
+        self.pq_balances.get(address).copied().unwrap_or_default()
+    }
+
     fn reload_ssp_vault(&mut self) {
         if !self.can_use_ssp() {
             return;
         }
         if let Ok(loaded) = crate::ssp::SspVaultState::load(&self.data_dir) {
-            if let Some(ref v) = loaded {
-                if self.pq_selected >= v.pq_vaults.len() && !v.pq_vaults.is_empty() {
-                    self.pq_selected = v.pq_vaults.len() - 1;
-                }
-            }
             self.ssp_vault = loaded;
+            self.clamp_pq_selection();
         }
     }
 
@@ -3361,18 +3504,16 @@ impl TuiState {
                 }
             }
             WalletMode::PqVault => {
-                let vault = self.ssp_vault.as_ref()?;
-                let idx = self
-                    .pq_selected
-                    .min(vault.pq_vaults.len().saturating_sub(1));
-                vault.pq_vaults.get(idx).map(|rec| {
-                    let title = if rec.kind == "pq_2of2_multisig" {
-                        "2-of-2 Quantum Multisig Vault"
-                    } else {
-                        "1-of-1 PQ Hash-Vault"
-                    };
-                    (title.to_string(), rec.address.clone())
-                })
+                let rec = self.selected_pq_vault()?;
+                if rec.archived {
+                    return None;
+                }
+                let title = if rec.kind == "pq_2of2_multisig" {
+                    "2-of-2 Quantum Multisig Vault"
+                } else {
+                    "1-of-1 PQ Hash-Vault"
+                };
+                Some((title.to_string(), rec.address.clone()))
             }
         }
     }
@@ -3938,6 +4079,19 @@ pub fn run_tui(
                                     None
                                 }
                             });
+                            state.pq_balances = state
+                                .ssp_vault
+                                .as_ref()
+                                .and_then(|v| {
+                                    crate::rpc::pq_vault_balances(
+                                        runtime.chainstate.as_ref(),
+                                        runtime.mempool.as_ref(),
+                                        &v.pq_vaults,
+                                        state.network,
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_default();
                         }
                         Err(err) => {
                             state.wallet_transparent = None;
@@ -4627,26 +4781,46 @@ fn collect_wallet_utxos(
         return Ok(Vec::new());
     }
 
-    let best_height = chainstate
-        .best_block()
-        .map_err(|err| err.to_string())?
-        .map(|tip| tip.height)
-        .unwrap_or(0);
+    let tip = chainstate.best_block().map_err(|err| err.to_string())?;
+    let best_height = tip.as_ref().map(|t| t.height).unwrap_or(0);
 
     let mut seen: HashSet<OutPoint> = HashSet::new();
     let mut out = Vec::new();
-    for script_pubkey in scripts {
-        let outpoints = chainstate
-            .address_outpoints(script_pubkey)
-            .map_err(|err| err.to_string())?;
-        for outpoint in outpoints {
+    if chainstate.options().index_address {
+        for script_pubkey in scripts {
+            let outpoints = chainstate
+                .address_outpoints(script_pubkey)
+                .map_err(|err| err.to_string())?;
+            for outpoint in outpoints {
+                if !seen.insert(outpoint.clone()) {
+                    continue;
+                }
+                let entry = chainstate
+                    .utxo_entry(&outpoint)
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| "missing utxo entry".to_string())?;
+                let height_i32 = i32::try_from(entry.height).unwrap_or(0);
+                let confirmations = if best_height >= height_i32 {
+                    best_height.saturating_sub(height_i32).saturating_add(1)
+                } else {
+                    0
+                };
+                out.push(WalletUtxoRow {
+                    outpoint,
+                    value: entry.value,
+                    script_pubkey: entry.script_pubkey,
+                    is_coinbase: entry.is_coinbase,
+                    confirmations,
+                });
+            }
+        }
+    } else {
+        for (outpoint, entry) in
+            crate::rpc::confirmed_utxos_without_address_index(chainstate, scripts, tip)?
+        {
             if !seen.insert(outpoint.clone()) {
                 continue;
             }
-            let entry = chainstate
-                .utxo_entry(&outpoint)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| "missing utxo entry".to_string())?;
             let height_i32 = i32::try_from(entry.height).unwrap_or(0);
             let confirmations = if best_height >= height_i32 {
                 best_height.saturating_sub(height_i32).saturating_add(1)
@@ -5394,6 +5568,115 @@ fn handle_key(
                 }
                 _ => return Ok(false),
             },
+            WalletModal::PqSweep => match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => {
+                    state.wallet_modal = None;
+                    return Ok(false);
+                }
+                (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                    return ctrl_c_exit(state, shutdown_tx);
+                }
+                (KeyCode::Tab, _)
+                | (KeyCode::BackTab, _)
+                | (KeyCode::Up, _)
+                | (KeyCode::Down, _) => {
+                    state.wallet_send_form.focus = match state.wallet_send_form.focus {
+                        WalletSendField::To => WalletSendField::Amount,
+                        WalletSendField::Amount => WalletSendField::To,
+                    };
+                    return Ok(false);
+                }
+                (KeyCode::Backspace, _) => {
+                    let field = match state.wallet_send_form.focus {
+                        WalletSendField::To => &mut state.wallet_send_form.to,
+                        WalletSendField::Amount => &mut state.wallet_send_form.amount,
+                    };
+                    field.pop();
+                    return Ok(false);
+                }
+                (KeyCode::Enter, _) => {
+                    let Some(ops) = wallet_ops else {
+                        state.wallet_status = Some(wallet_send_unavailable(state.is_remote));
+                        return Ok(false);
+                    };
+                    let Some(record) = state.selected_pq_vault().cloned() else {
+                        state.wallet_status = Some("No PQ vault selected.".to_string());
+                        return Ok(false);
+                    };
+                    let to = state.wallet_send_form.to.trim().to_string();
+                    if to.is_empty() {
+                        state.wallet_status = Some("Enter a destination Flux address.".to_string());
+                        return Ok(false);
+                    }
+                    let amt_raw = state.wallet_send_form.amount.trim().to_string();
+                    let amount_zat = if amt_raw.is_empty() {
+                        None
+                    } else {
+                        match parse_flux_zatoshis(&amt_raw) {
+                            Ok(v) => Some(v),
+                            Err(err) => {
+                                state.wallet_status = Some(format!("Invalid amount: {err}"));
+                                return Ok(false);
+                            }
+                        }
+                    };
+                    match crate::rpc::sweep_pq_vault_record(
+                        ops.chainstate,
+                        ops.mempool,
+                        ops.mempool_policy,
+                        ops.mempool_metrics,
+                        ops.fee_estimator,
+                        ops.mempool_flags,
+                        ops.wallet,
+                        &record,
+                        &to,
+                        amount_zat,
+                        10_000,
+                        ops.chain_params,
+                        ops.tx_announce,
+                    ) {
+                        Ok(outcome) => {
+                            state.wallet_modal = None;
+                            state.wallet_send_form = WalletSendForm::default();
+                            state.reload_ssp_vault();
+                            state.wallet_force_refresh = true;
+                            state.wallet_status = Some(format!(
+                                "✓ Swept {} FLUX ({} input) · tx {} · Vault auto-archived!",
+                                crate::format_amount(outcome.sent_zat as i128),
+                                outcome.inputs_swept,
+                                shorten(&outcome.txid, 18),
+                            ));
+                        }
+                        Err(err) => {
+                            state.wallet_status = Some(format!("PQ sweep failed: {err}"));
+                        }
+                    }
+                    return Ok(false);
+                }
+                (KeyCode::Char(ch), _) => {
+                    let field = match state.wallet_send_form.focus {
+                        WalletSendField::To => &mut state.wallet_send_form.to,
+                        WalletSendField::Amount => &mut state.wallet_send_form.amount,
+                    };
+                    if field.len() >= 128 {
+                        return Ok(false);
+                    }
+                    match state.wallet_send_form.focus {
+                        WalletSendField::To => {
+                            if ch.is_ascii_alphanumeric() {
+                                field.push(ch);
+                            }
+                        }
+                        WalletSendField::Amount => {
+                            if ch.is_ascii_digit() || (ch == '.' && !field.contains('.')) {
+                                field.push(ch);
+                            }
+                        }
+                    }
+                    return Ok(false);
+                }
+                _ => return Ok(false),
+            },
             WalletModal::ImportWatch => match (key.code, key.modifiers) {
                 (KeyCode::Esc, _) => {
                     state.wallet_modal = None;
@@ -5688,6 +5971,8 @@ fn handle_key(
             if matches!(state.screen, Screen::Wallet) {
                 if matches!(state.wallet_mode, WalletMode::SspMultisig) {
                     tui_ssp_open_send_modal(state);
+                } else if matches!(state.wallet_mode, WalletMode::PqVault) {
+                    tui_pq_open_sweep_modal(state);
                 } else if state.is_remote {
                     state.wallet_status =
                         Some("Remote attach mode: wallet send unavailable.".to_string());
@@ -5695,6 +5980,29 @@ fn handle_key(
                     state.wallet_modal = Some(WalletModal::Send);
                     state.wallet_send_form = WalletSendForm::default();
                 }
+            }
+            Ok(false)
+        }
+        (KeyCode::Char('z'), _) | (KeyCode::Delete, _) => {
+            if matches!(state.screen, Screen::Wallet)
+                && matches!(state.wallet_mode, WalletMode::PqVault)
+            {
+                tui_pq_toggle_archive(state);
+            }
+            Ok(false)
+        }
+        (KeyCode::Char('u'), _) => {
+            if matches!(state.screen, Screen::Wallet)
+                && matches!(state.wallet_mode, WalletMode::PqVault)
+            {
+                state.pq_show_archived = !state.pq_show_archived;
+                state.clamp_pq_selection();
+                state.wallet_status = Some(if state.pq_show_archived {
+                    "Showing archived / spent PQ vaults (read-only; never reuse spent addresses)."
+                        .to_string()
+                } else {
+                    "Hiding archived / spent PQ vaults.".to_string()
+                });
             }
             Ok(false)
         }
@@ -5769,11 +6077,7 @@ fn handle_key(
                         state.ssp_selected_addr = (state.ssp_selected_addr + 1).min(max_idx);
                     }
                     WalletMode::PqVault => {
-                        let max_idx = state
-                            .ssp_vault
-                            .as_ref()
-                            .map(|v| v.pq_vaults.len().saturating_sub(1))
-                            .unwrap_or(0);
+                        let max_idx = state.visible_pq_vault_indices().len().saturating_sub(1);
                         state.pq_selected = (state.pq_selected + 1).min(max_idx);
                     }
                 }
@@ -6170,14 +6474,24 @@ fn handle_mouse(
             if rect_contains(left[0], event.column, event.row) {
                 let inner = panel_block("").inner(left[0]);
                 let row_idx = event.row.saturating_sub(inner.y) as usize;
-                if let Some(vault) = state.ssp_vault.as_ref() {
-                    if row_idx < vault.pq_vaults.len() {
-                        state.pq_selected = row_idx;
-                        if clipboard_copy(&vault.pq_vaults[row_idx].address).is_ok() {
+                let visible = state.visible_pq_vault_indices();
+                if let Some(&real_idx) = visible.get(row_idx) {
+                    state.pq_selected = row_idx;
+                    if let Some(rec) = state
+                        .ssp_vault
+                        .as_ref()
+                        .and_then(|v| v.pq_vaults.get(real_idx))
+                    {
+                        if rec.archived {
+                            state.wallet_status = Some(
+                                "Archived / spent PQ vault — do not reuse this address!"
+                                    .to_string(),
+                            );
+                        } else if clipboard_copy(&rec.address).is_ok() {
                             state.wallet_status = Some("PQ vault address copied".to_string());
                         }
-                        return Ok(false);
                     }
+                    return Ok(false);
                 }
             }
             if rect_contains(lower[1], event.column, event.row) {
@@ -9550,6 +9864,8 @@ fn draw_wallet(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
         draw_wallet_send_modal(frame, state);
     } else if state.wallet_modal == Some(WalletModal::SspSend) {
         draw_wallet_ssp_send_modal(frame, state);
+    } else if state.wallet_modal == Some(WalletModal::PqSweep) {
+        draw_wallet_pq_sweep_modal(frame, state);
     } else if state.wallet_modal == Some(WalletModal::ImportWatch) {
         draw_wallet_import_watch_modal(frame, state);
     }
@@ -10050,16 +10366,34 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
         ])
         .split(area);
 
-    let vault_list = state
+    let all_vaults = state
         .ssp_vault
         .as_ref()
         .map(|v| v.pq_vaults.clone())
         .unwrap_or_default();
-    let multi_count = vault_list
+    let visible_indices = state.visible_pq_vault_indices();
+    let active_count = all_vaults.iter().filter(|v| !v.archived).count();
+    let archived_count = all_vaults.len().saturating_sub(active_count);
+    let total_confirmed_zat: i64 = all_vaults
         .iter()
-        .filter(|v| v.kind == "pq_2of2_multisig")
-        .count();
-    let single_count = vault_list.len().saturating_sub(multi_count);
+        .map(|v| state.pq_balance_for(&v.address).confirmed_zat)
+        .fold(0i64, |acc, v| acc.saturating_add(v));
+    let total_unconfirmed_zat: i64 = all_vaults
+        .iter()
+        .map(|v| state.pq_balance_for(&v.address).unconfirmed_zat)
+        .fold(0i64, |acc, v| acc.saturating_add(v));
+
+    let selected_vis = state
+        .pq_selected
+        .min(visible_indices.len().saturating_sub(1));
+    let selected_rec = visible_indices
+        .get(selected_vis)
+        .and_then(|&idx| all_vaults.get(idx))
+        .cloned();
+    let selected_has_funds = selected_rec
+        .as_ref()
+        .is_some_and(|r| state.pq_balance_for(&r.address).total_zat() > 10_000);
+    let selected_is_archived = selected_rec.as_ref().is_some_and(|r| r.archived);
 
     let summary_block = panel_block_accent(
         "Zero-Fork Post-Quantum Vaults (128-bit SHA-256 + ECDSA)",
@@ -10070,22 +10404,32 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
 
     if summary_inner.width > 0 && summary_inner.height > 0 {
         let mut lines: Vec<Line<'static>> = Vec::new();
-        lines.push(Line::from(vec![
-            Span::styled("Security  ", style_muted()),
+        let mut row1 = vec![
+            Span::styled("Balance   ", style_muted()),
             Span::styled(
-                "● ZERO-FORK QUANTUM SAFE",
+                format!("{} FLUX", crate::format_amount(total_confirmed_zat as i128)),
                 Style::default()
-                    .fg(THEME.accent_alt)
+                    .fg(THEME.success)
                     .bg(THEME.panel)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
+        ];
+        if total_unconfirmed_zat > 0 {
+            row1.push(Span::styled(
                 format!(
-                    "   1-of-1: {single_count} (70B) · 2-of-2: {multi_count} (141B) · Mainnet Std"
+                    " (+{} pending)",
+                    crate::format_amount(total_unconfirmed_zat as i128)
                 ),
-                style_muted(),
+                Style::default().fg(THEME.warning).bg(THEME.panel),
+            ));
+        }
+        row1.push(Span::styled(
+            format!(
+                "   Active: {active_count} · Archived: {archived_count} · Auto-archive on spend"
             ),
-        ]));
+            style_muted(),
+        ));
+        lines.push(Line::from(row1));
 
         let mut btn_spans: Vec<Span<'static>> = Vec::new();
         let mut cx = summary_inner.x;
@@ -10097,7 +10441,21 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
             &mut cx,
             btn_y,
             max_x,
-            "+ 1-of-1 PQ Vault (n)",
+            "Sweep / Send (x)",
+            UiButtonAction::PqOpenSweep,
+            if selected_has_funds {
+                PillTone::Accent
+            } else {
+                PillTone::Normal
+            },
+        );
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "+ 1-of-1 PQ (n)",
             UiButtonAction::PqNewSingle,
             PillTone::Active,
         );
@@ -10107,9 +10465,9 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
             &mut cx,
             btn_y,
             max_x,
-            "+ 2-of-2 Quantum Multisig (N)",
+            "+ 2-of-2 PQ (N)",
             UiButtonAction::PqNewMultisig,
-            PillTone::Accent,
+            PillTone::Normal,
         );
         push_pill_button(
             &mut btn_spans,
@@ -10117,7 +10475,39 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
             &mut cx,
             btn_y,
             max_x,
-            "Expand QR (Enter)",
+            if selected_is_archived {
+                "Restore (z)"
+            } else {
+                "Archive (z)"
+            },
+            UiButtonAction::PqToggleArchive,
+            PillTone::Normal,
+        );
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            if state.pq_show_archived {
+                "Archived:ON (u)"
+            } else {
+                "Archived:OFF (u)"
+            },
+            UiButtonAction::PqToggleShowArchived,
+            if state.pq_show_archived {
+                PillTone::Active
+            } else {
+                PillTone::Normal
+            },
+        );
+        push_pill_button(
+            &mut btn_spans,
+            state,
+            &mut cx,
+            btn_y,
+            max_x,
+            "QR (Enter)",
             UiButtonAction::WalletExpandQr,
             PillTone::Normal,
         );
@@ -10132,7 +10522,7 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
             lines.push(Line::from(vec![
                 Span::styled("Policy    ", style_muted()),
                 Span::raw(
-                    "Single-use vaults: SHA-256 preimage commitment hides pubkey & resists Grover/Shor until spend.",
+                    "Single-use vaults: sweeping broadcasts PQ spend & auto-archives the address to prevent reuse.",
                 ),
             ]));
         }
@@ -10141,7 +10531,7 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
 
     let lower = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
         .split(chunks[1]);
 
     let left = Layout::default()
@@ -10149,36 +10539,62 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(lower[0]);
 
-    // Left Top: Quantum Vault Inventory
+    // Left Top: Quantum Vault Inventory (with live FLUX balances)
     let mut inv_lines: Vec<Line<'static>> = Vec::new();
-    let sel_idx = state.pq_selected.min(vault_list.len().saturating_sub(1));
-    if vault_list.is_empty() {
-        inv_lines.push(Line::styled(
-            "No Post-Quantum Vaults created yet.",
-            style_muted(),
-        ));
-        inv_lines.push(Line::raw(""));
-        inv_lines.push(Line::from(vec![
-            Span::styled("• Press ", style_muted()),
-            Span::styled("n", style_key()),
-            Span::raw(" for a 1-of-1 PQ Hash-Vault (70B P2SH)"),
-        ]));
-        inv_lines.push(Line::from(vec![
-            Span::styled("• Press ", style_muted()),
-            Span::styled("N", style_key()),
-            Span::raw(" for a 2-of-2 Quantum Multisig Vault (141B P2SH)"),
-        ]));
+    if visible_indices.is_empty() {
+        if all_vaults.is_empty() {
+            inv_lines.push(Line::styled(
+                "No Post-Quantum Vaults created yet.",
+                style_muted(),
+            ));
+            inv_lines.push(Line::raw(""));
+            inv_lines.push(Line::from(vec![
+                Span::styled("• Press ", style_muted()),
+                Span::styled("n", style_key()),
+                Span::raw(" for a 1-of-1 PQ Hash-Vault (70B P2SH)"),
+            ]));
+            inv_lines.push(Line::from(vec![
+                Span::styled("• Press ", style_muted()),
+                Span::styled("N", style_key()),
+                Span::raw(" for a 2-of-2 Quantum Multisig Vault (141B P2SH)"),
+            ]));
+        } else {
+            inv_lines.push(Line::styled(
+                format!("All {archived_count} vault(s) are archived/spent."),
+                style_muted(),
+            ));
+            inv_lines.push(Line::raw(""));
+            inv_lines.push(Line::from(vec![
+                Span::styled("• Press ", style_muted()),
+                Span::styled("n", style_key()),
+                Span::raw(" to create a fresh single-use PQ vault"),
+            ]));
+            inv_lines.push(Line::from(vec![
+                Span::styled("• Press ", style_muted()),
+                Span::styled("u", style_key()),
+                Span::raw(" to inspect archived / spent vaults"),
+            ]));
+        }
     } else {
-        let max_addr_w = left[0].width.saturating_sub(22).max(16) as usize;
-        for (idx, rec) in vault_list.iter().enumerate() {
-            let selected = idx == sel_idx;
+        let max_addr_w = left[0].width.saturating_sub(36).max(14) as usize;
+        for (vis_idx, &real_idx) in visible_indices.iter().enumerate() {
+            let rec = &all_vaults[real_idx];
+            let selected = vis_idx == selected_vis;
             let is_ms = rec.kind == "pq_2of2_multisig";
-            let badge = if is_ms {
-                "[2-of-2 141B]"
+            let bal = state.pq_balance_for(&rec.address);
+            let total_bal = bal.total_zat();
+            let badge = if rec.spent_txid.is_some() {
+                "[SPENT]"
+            } else if rec.archived {
+                "[ARCH]"
+            } else if is_ms {
+                "[2of2]"
             } else {
-                "[1-of-1  70B]"
+                "[1of1]"
             };
-            let badge_style = if is_ms {
+            let badge_style = if rec.spent_txid.is_some() || rec.archived {
+                style_muted()
+            } else if is_ms {
                 Style::default()
                     .fg(THEME.accent_alt)
                     .bg(THEME.panel)
@@ -10189,7 +10605,9 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
                     .bg(THEME.panel)
                     .add_modifier(Modifier::BOLD)
             };
-            let addr_style = if selected {
+            let addr_style = if rec.archived {
+                style_muted()
+            } else if selected {
                 Style::default()
                     .fg(THEME.text)
                     .bg(THEME.panel)
@@ -10197,143 +10615,241 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
             } else {
                 style_panel()
             };
+            let bal_text = if bal.unconfirmed_zat > 0 && bal.confirmed_zat == 0 {
+                format!(
+                    " {} FLUX*",
+                    crate::format_amount(bal.unconfirmed_zat as i128)
+                )
+            } else {
+                format!(" {} FLUX", crate::format_amount(total_bal as i128))
+            };
+            let bal_style = if total_bal > 0 {
+                Style::default()
+                    .fg(if bal.confirmed_zat > 0 {
+                        THEME.success
+                    } else {
+                        THEME.warning
+                    })
+                    .bg(THEME.panel)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                style_muted()
+            };
             inv_lines.push(Line::from(vec![
                 Span::styled(if selected { "▶ " } else { "  " }, badge_style),
                 Span::styled(badge, badge_style),
                 Span::raw(" "),
                 Span::styled(shorten(&rec.address, max_addr_w), addr_style),
+                Span::styled(bal_text, bal_style),
             ]));
         }
     }
+    let inv_title = if state.pq_show_archived {
+        format!("Quantum Vault Inventory (All: {})", visible_indices.len())
+    } else {
+        format!(
+            "Quantum Vault Inventory (Active: {})",
+            visible_indices.len()
+        )
+    };
     frame.render_widget(
         Paragraph::new(inv_lines)
-            .block(panel_block("Quantum Vault Inventory"))
+            .block(panel_block(&inv_title))
             .style(style_panel()),
         left[0],
     );
 
-    // Left Bottom: Selected Vault Cryptographic Specification
+    // Left Bottom: Selected Vault Balance & Cryptographic Specification
     let mut spec_lines: Vec<Line<'static>> = Vec::new();
-    if let Some(rec) = vault_list.get(sel_idx) {
+    if let Some(rec) = selected_rec.as_ref() {
         let is_ms = rec.kind == "pq_2of2_multisig";
+        let bal = state.pq_balance_for(&rec.address);
         let field_w = left[1].width.saturating_sub(18).max(14) as usize;
         spec_lines.push(Line::from(vec![
-            Span::styled("Type       ", style_muted()),
+            Span::styled("Balance    ", style_muted()),
             Span::styled(
-                if is_ms {
-                    "2-of-2 Quantum Multisig (dual SHA-256)"
-                } else {
-                    "1-of-1 PQ Hash-Vault (SHA-256 + ECDSA)"
-                },
+                format!("{} FLUX", crate::format_amount(bal.confirmed_zat as i128)),
                 Style::default()
-                    .fg(if is_ms {
-                        THEME.accent_alt
+                    .fg(if bal.confirmed_zat > 0 {
+                        THEME.success
                     } else {
-                        THEME.accent
+                        THEME.muted
                     })
                     .bg(THEME.panel)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(
+                if bal.unconfirmed_zat > 0 {
+                    format!(
+                        " (+{} unconfirmed · {} UTXO)",
+                        crate::format_amount(bal.unconfirmed_zat as i128),
+                        bal.utxo_count
+                    )
+                } else {
+                    format!(" ({} UTXO)", bal.utxo_count)
+                },
+                style_muted(),
+            ),
         ]));
-        spec_lines.push(Line::from(vec![
-            Span::styled("P2SH Spec  ", style_muted()),
-            Span::raw(if is_ms {
-                "141B redeem · 2 sigops · ~357B scriptSig"
-            } else {
-                "70B redeem · 1 sigop · ~180B scriptSig"
-            }),
-        ]));
+        if let Some(txid) = rec.spent_txid.as_ref() {
+            spec_lines.push(Line::from(vec![
+                Span::styled("Status     ", style_muted()),
+                Span::styled(
+                    "⚠ SPENT & AUTO-ARCHIVED (DO NOT REUSE)",
+                    Style::default()
+                        .fg(THEME.danger)
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            spec_lines.push(Line::from(vec![
+                Span::styled("Spend Tx   ", style_muted()),
+                Span::styled(shorten(txid, field_w), style_muted()),
+            ]));
+        } else if rec.archived {
+            spec_lines.push(Line::from(vec![
+                Span::styled("Status     ", style_muted()),
+                Span::styled("ARCHIVED (press z to restore)", style_warn()),
+            ]));
+        } else {
+            spec_lines.push(Line::from(vec![
+                Span::styled("Type       ", style_muted()),
+                Span::styled(
+                    if is_ms {
+                        "2-of-2 Quantum Multisig (141B P2SH)"
+                    } else {
+                        "1-of-1 PQ Hash-Vault (70B P2SH)"
+                    },
+                    Style::default()
+                        .fg(if is_ms {
+                            THEME.accent_alt
+                        } else {
+                            THEME.accent
+                        })
+                        .bg(THEME.panel)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
         for (i, c) in rec.commits_hex.iter().enumerate() {
             spec_lines.push(Line::from(vec![
                 Span::styled(format!("Commit[{i}]  "), style_muted()),
                 Span::styled(shorten(c, field_w), style_panel()),
             ]));
         }
-        for (i, pk) in rec.pubkeys_hex.iter().enumerate() {
-            spec_lines.push(Line::from(vec![
-                Span::styled(format!("Pubkey[{i}]  "), style_muted()),
-                Span::styled(shorten(pk, field_w), style_muted()),
-            ]));
-        }
         spec_lines.push(Line::from(vec![
-            Span::styled("Spend RPC  ", style_muted()),
-            Span::styled(
-                if is_ms {
-                    "spendpqmultisigvault (ssp_vault.json)"
-                } else {
-                    "spendpqvault (ssp_vault.json)"
-                },
-                Style::default().fg(THEME.success).bg(THEME.panel),
-            ),
+            Span::styled("Actions    ", style_muted()),
+            Span::styled("x", style_key()),
+            Span::raw(" sweep/send  "),
+            Span::styled("c", style_key()),
+            Span::raw(" copy  "),
+            Span::styled("z", style_key()),
+            Span::raw(" archive  "),
+            Span::styled("u", style_key()),
+            Span::raw(" archived  "),
+            Span::styled("o", style_key()),
+            Span::raw(" explorer"),
         ]));
     } else {
         spec_lines.push(Line::styled(
-            "How 2-of-2 Quantum Multisig works (Zero Hard Fork):",
+            "How Zero-Fork Post-Quantum Vaults work:",
             Style::default()
                 .fg(THEME.accent_alt)
                 .bg(THEME.panel)
                 .add_modifier(Modifier::BOLD),
         ));
-        spec_lines.push(Line::raw("  OP_SHA256 <commit_1> OP_EQUALVERIFY"));
-        spec_lines.push(Line::raw("  OP_SHA256 <commit_2> OP_EQUALVERIFY"));
         spec_lines.push(Line::raw(
-            "  OP_2 <sorted_pk1> <sorted_pk2> OP_2 OP_CHECKMULTISIG",
+            "  OP_SHA256 <32B commit> OP_EQUALVERIFY <pubkey> OP_CHECKSIG",
         ));
         spec_lines.push(Line::raw(""));
         spec_lines.push(Line::styled(
-            "Both 256-bit secret preimages AND both ECDSA signatures are required to spend.",
+            "Deposit to t3… address, then press x to sweep & auto-archive once spent.",
             style_muted(),
         ));
     }
     frame.render_widget(
         Paragraph::new(spec_lines)
-            .block(panel_block("Cryptographic Specification"))
+            .block(panel_block("Vault Details & Cryptographic Spec"))
             .style(style_panel())
             .wrap(Wrap { trim: false }),
         left[1],
     );
 
-    // Right Full Height: Selected PQ Vault Receive QR
+    // Right Full Height: Selected PQ Vault Receive QR (disabled when archived/spent!)
     let qr_block = panel_block_accent("Vault Receive QR", THEME.accent_alt);
     let qr_inner = qr_block.inner(lower[1]);
     frame.render_widget(qr_block, lower[1]);
 
     if qr_inner.width > 0 && qr_inner.height > 0 {
         let mut qr_lines: Vec<Line<'static>> = Vec::new();
-        if let Some(rec) = vault_list.get(sel_idx) {
-            let is_ms = rec.kind == "pq_2of2_multisig";
-            let w = qr_inner.width.saturating_sub(2).max(16) as usize;
-            qr_lines.push(Line::from(vec![
-                Span::styled(
-                    if is_ms {
-                        "◈ 2-of-2 PQ  "
+        if let Some(rec) = selected_rec.as_ref() {
+            if rec.archived {
+                qr_lines.push(Line::raw(""));
+                qr_lines.push(Line::styled(
+                    if rec.spent_txid.is_some() {
+                        "  ⚠ SPENT & AUTO-ARCHIVED VAULT"
                     } else {
-                        "◈ 1-of-1 PQ  "
+                        "  ARCHIVED PQ VAULT"
                     },
                     Style::default()
-                        .fg(THEME.accent_alt)
+                        .fg(THEME.danger)
                         .bg(THEME.panel)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    shorten(&rec.address, w.saturating_sub(13).max(12)),
-                    Style::default()
-                        .fg(THEME.accent)
-                        .bg(THEME.panel)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            let budget_h = (qr_inner.height as usize)
-                .saturating_sub(qr_lines.len())
-                .max(1);
-            let rendered = build_qr_lines(&rec.address, qr_inner.width as usize, budget_h);
-            if rendered.is_empty() {
+                ));
+                qr_lines.push(Line::raw(""));
                 qr_lines.push(Line::styled(
-                    "Press Enter to open full-size QR.",
+                    "  Deposit QR is intentionally disabled.",
+                    style_warn(),
+                ));
+                qr_lines.push(Line::styled(
+                    "  Spending exposes the SHA-256 preimage & pubkey on-chain,",
                     style_muted(),
                 ));
+                qr_lines.push(Line::styled(
+                    "  so PQ vaults must NEVER be reused after spending.",
+                    style_muted(),
+                ));
+                qr_lines.push(Line::raw(""));
+                qr_lines.push(Line::from(vec![
+                    Span::raw("  Press "),
+                    Span::styled("n", style_key()),
+                    Span::raw(" to create a fresh single-use PQ vault."),
+                ]));
             } else {
-                qr_lines.extend(rendered);
+                let is_ms = rec.kind == "pq_2of2_multisig";
+                let w = qr_inner.width.saturating_sub(2).max(16) as usize;
+                qr_lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_ms {
+                            "◈ 2-of-2 PQ  "
+                        } else {
+                            "◈ 1-of-1 PQ  "
+                        },
+                        Style::default()
+                            .fg(THEME.accent_alt)
+                            .bg(THEME.panel)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        shorten(&rec.address, w.saturating_sub(13).max(12)),
+                        Style::default()
+                            .fg(THEME.accent)
+                            .bg(THEME.panel)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                let budget_h = (qr_inner.height as usize)
+                    .saturating_sub(qr_lines.len())
+                    .max(1);
+                let rendered = build_qr_lines(&rec.address, qr_inner.width as usize, budget_h);
+                if rendered.is_empty() {
+                    qr_lines.push(Line::styled(
+                        "Press Enter to open full-size QR.",
+                        style_muted(),
+                    ));
+                } else {
+                    qr_lines.extend(rendered);
+                }
             }
         } else {
             qr_lines.push(Line::raw(""));
@@ -11099,6 +11615,101 @@ fn draw_wallet_ssp_send_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) 
     frame.render_widget(widget, area);
 }
 
+fn draw_wallet_pq_sweep_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
+    let area = centered_rect(82, 54, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    let rec = state.selected_pq_vault();
+    let addr_str = rec.map(|r| r.address.as_str()).unwrap_or("-");
+    let bal = rec
+        .map(|r| state.pq_balance_for(&r.address))
+        .unwrap_or_default();
+    let total_str = format!("{} FLUX", crate::format_amount(bal.total_zat() as i128));
+
+    lines.push(Line::from(vec![
+        Span::styled("From PQ Vault: ", style_muted()),
+        Span::styled(
+            shorten(addr_str, 40),
+            Style::default()
+                .fg(THEME.accent_alt)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Available:     ", style_muted()),
+        Span::styled(
+            total_str,
+            Style::default()
+                .fg(THEME.success)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  ({} UTXO · fee 0.0001 FLUX)", bal.utxo_count),
+            style_muted(),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Keys: ", style_muted()),
+        Span::styled("Tab/↑/↓", style_key()),
+        Span::raw(" switch field  "),
+        Span::styled("Enter", style_key()),
+        Span::raw(" sign, broadcast & auto-archive  "),
+        Span::styled("Esc", style_key()),
+        Span::raw(" cancel"),
+    ]));
+    lines.push(Line::raw(""));
+
+    let to_focused = state.wallet_send_form.focus == WalletSendField::To;
+    let amount_focused = state.wallet_send_form.focus == WalletSendField::Amount;
+    let to = input_with_cursor(&state.wallet_send_form.to, to_focused);
+    let amount = input_with_cursor(&state.wallet_send_form.amount, amount_focused);
+    let field_style = |focused: bool| {
+        if focused {
+            Style::default()
+                .fg(THEME.accent)
+                .bg(THEME.panel)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            style_panel()
+        }
+    };
+
+    lines.push(Line::from(vec![
+        Span::styled("To:      ", style_muted()),
+        Span::styled(to, field_style(to_focused)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Amount:  ", style_muted()),
+        Span::styled(amount, field_style(amount_focused)),
+        Span::raw(" FLUX   (pre-filled MAX sweep)"),
+    ]));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "Sweeping reveals the SHA-256 preimage & pubkey on-chain and automatically archives this single-use vault.",
+        style_muted(),
+    ));
+
+    if let Some(status) = state.wallet_status.as_ref() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("Status: ", style_warn()),
+            Span::raw(status),
+        ]));
+    }
+
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(panel_block_accent(
+            "Sweep / Send from Post-Quantum Vault",
+            THEME.accent_alt,
+        ))
+        .style(style_panel());
+    frame.render_widget(widget, area);
+}
+
 fn draw_wallet_import_watch_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
     let area = centered_rect(80, 55, frame.area());
     frame.render_widget(Clear, area);
@@ -11826,6 +12437,42 @@ mod tests {
         let (label, qr_pq) = state.active_wallet_qr_payload().expect("pq qr");
         assert!(label.contains("2-of-2"));
         assert_eq!(qr_pq, vaults[1].address);
+
+        // Archiving selected PQ vault hides it from active list; toggling Archived shows it with QR disabled.
+        execute_ui_button(
+            UiButtonAction::PqToggleArchive,
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("archive pq");
+        assert_eq!(state.visible_pq_vault_indices().len(), 1);
+        assert!(state.ssp_vault.as_ref().unwrap().pq_vaults[1].archived);
+
+        execute_ui_button(
+            UiButtonAction::PqToggleShowArchived,
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("show archived");
+        assert_eq!(state.visible_pq_vault_indices().len(), 2);
+        state.pq_selected = 1;
+        assert!(
+            state.active_wallet_qr_payload().is_none(),
+            "archived PQ vault must disable deposit QR"
+        );
+
+        // Restoring re-enables QR and active inventory membership.
+        execute_ui_button(
+            UiButtonAction::PqToggleArchive,
+            &mut state,
+            &shutdown_tx,
+            None,
+        )
+        .expect("restore pq");
+        assert!(!state.ssp_vault.as_ref().unwrap().pq_vaults[1].archived);
+        assert!(state.active_wallet_qr_payload().is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

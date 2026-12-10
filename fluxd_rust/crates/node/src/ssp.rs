@@ -689,6 +689,10 @@ pub struct PqVaultRecord {
     pub pubkeys_hex: Vec<String>,
     pub preimages_hex: Vec<String>,
     pub created_at: u64,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub spent_txid: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
