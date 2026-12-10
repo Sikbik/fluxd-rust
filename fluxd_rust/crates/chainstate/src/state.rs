@@ -5825,6 +5825,13 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(self.index.scan_headers()?)
     }
 
+    pub fn for_each_header<F>(&self, visitor: F) -> Result<(), ChainStateError>
+    where
+        F: FnMut(Hash256, HeaderEntry) -> Result<(), StoreError>,
+    {
+        Ok(self.index.for_each_header(visitor)?)
+    }
+
     pub fn block_header_bytes(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, ChainStateError> {
         Ok(self.store.get(Column::BlockHeader, hash)?)
     }

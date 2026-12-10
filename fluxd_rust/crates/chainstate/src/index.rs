@@ -131,6 +131,19 @@ impl<S: KeyValueStore> ChainIndex<S> {
         Ok(out)
     }
 
+    pub fn for_each_header<F>(&self, mut visitor: F) -> Result<(), StoreError>
+    where
+        F: FnMut(Hash256, HeaderEntry) -> Result<(), StoreError>,
+    {
+        let mut raw_visitor = |key: &[u8], value: &[u8]| -> Result<(), StoreError> {
+            let hash = decode_hash(key).map_err(StoreError::Backend)?;
+            let entry = decode_header_entry(value).map_err(StoreError::Backend)?;
+            visitor(hash, entry)
+        };
+        self.store
+            .for_each_prefix(Column::HeaderIndex, &[], &mut raw_visitor)
+    }
+
     pub fn set_height_hash(&self, batch: &mut WriteBatch, height: i32, hash: &Hash256) {
         let key = height_key(height);
         batch.put(Column::HeightIndex, key, *hash);
