@@ -6746,6 +6746,24 @@ impl<S: KeyValueStore> ChainState<S> {
             .clone())
     }
 
+    pub fn empty_sprout_root() -> Hash256 {
+        sprout_root_hash(&empty_sprout_tree())
+    }
+
+    pub fn current_sprout_root(&self) -> Result<Hash256, ChainStateError> {
+        let mut cache = self
+            .shielded_cache
+            .lock()
+            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
+        if cache.is_none() {
+            *cache = Some(ShieldedTreesCache::load(&self.store)?);
+        }
+        let cache = cache
+            .as_ref()
+            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?;
+        Ok(cache.sprout_root)
+    }
+
     pub fn sprout_commitment_count(&self) -> Result<u64, ChainStateError> {
         let mut cache = self
             .shielded_cache
