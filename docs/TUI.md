@@ -17,19 +17,19 @@
 The shell adapts to the terminal width and stays usable at `80x24`:
 
 - **Compact** (under 96 columns): tabs collapse to numbers, badges shorten, no telemetry rail.
-- **Standard** (96 to 139 columns) and **Wide** (140+ columns): a telemetry rail (node, meters, FluxNode & PoN) sits beside the active tab. `b` toggles it.
+- **Standard** (96 to 139 columns) and **Wide** (140+ columns): a clickable telemetry rail (node, meters & live sub-block pulse sparkline, network, FluxNode & PoN quick-action dock) sits beside the active tab. `b` toggles it.
+- The Emerald-Obsidian palette matches the high-density 2x2 quadrant-rendered startup medallion, with 1/8th-block gradient gauges, zero-gap 2x2 sub-pixel truecolor waveforms, dual-row gradient bar charts, and hover-reactive tiles/pills. Colors degrade cleanly to 256-color and monochrome terminals, and `NO_COLOR` is respected.
 - The header shows the network, sync state, process RAM, and a `TOR` badge whenever P2P traffic goes through a SOCKS5 proxy (in-process and attach mode).
-- Colors degrade to 256-color and monochrome terminals, and `NO_COLOR` is respected.
 - Status messages appear as toasts that clear after 4 seconds.
 
 ## Navigation
 
 - `1` to `8`: jump directly to a tab:
-  1. **Monitor**: sync progress with block and header throughput during initial sync; recent block charts, a live tip card, and an activity feed once near the tip
+  1. **Monitor**: sync progress gauge, a 4-tile clickable KPI strip (PoN Pulse / Sync Rate, Network Mesh, Mempool, Footprint), zero-gap 2x2 sub-pixel block/header throughput waveforms during initial sync, high-density dual-row gradient block-cadence and tx-count charts with missed-slot amber highlights and a live tip card once near the tip (plus pipeline validation latency when Advanced mode is on), and a live activity feed
   2. **FluxNode**: FluxNode tier counts (Cumulus, Nimbus, Stratus), PoN validator readiness, benchmark and operator status
-  3. **Peers**: connected P2P peers in a sortable table (role, direction, height, RTT when reported, client), with `/FluxdRust:0.1.0/` and `.onion` peers highlighted
+  3. **Peers**: connected P2P peers with direct clickable sort pills (`Height`, `RTT`, `Role`, `Client`, `Traffic`), a stacked outbound/inbound ratio bar, and `/FluxdRust:0.1.0/`, BIP 324 `v2`, and `.onion` peers highlighted
   4. **DB**: Fjall 3.1 telemetry (memory budget, journals, compactions, per-keyspace segments & sealed memtables)
-  5. **Pool**: mempool utilization, a sortable transaction table, and a fee / size / age breakdown
+  5. **Pool**: mempool utilization with direct clickable sort pills (`FeeRate`, `Fee`, `Size`, `Age`) and a sortable transaction table
   6. **Wallet**: Standard (`t`/`z`) wallet, **2-of-2 Mobile Multisig (SSP-Compatible)**, and **Post Quantum Hash Vaults** (1-of-1 & 2-of-2 P2SH)
   7. **Logs**: in-TUI log ring buffer (and live `/logs` streaming in attach mode) with level filter, pause/follow, and live search
   8. **Stats**: coin supply (Transparent, Sprout, Sapling) and validation latency by stage (header, script, shielded, connect, storage)
@@ -42,7 +42,7 @@ The shell adapts to the terminal width and stays usable at `80x24`:
 - `q`: quit, after a confirmation (requests graceful shutdown in in-process mode). Inside text-entry modals `q` is just a letter.
 - `Ctrl+C` twice within 2 seconds: graceful exit from anywhere, including modals
 - `Esc`: close the active modal, overlay, or command palette
-- Mouse: click tabs, pills, and rows; the wheel scrolls the pane under the cursor; right-click an address or txid to open it in the explorer. While a modal or overlay is open, clicks and wheel events never reach the view behind it.
+- Mouse: click tabs, KPI tiles, right-rail cards, direct sort pills, footer pills, and table rows; hovering highlights only the exact control or row under the pointer; the wheel scrolls the pane under the cursor; right-click an address or txid to open it in the explorer. While a modal or overlay is open, clicks and wheel events never reach the view behind it.
 - Shielded params: in-process TUI auto-downloads missing params (same as `--fetch-params`; disabled in Tor/proxy privacy mode so no clearnet downloads occur).
 
 ### Tables (Peers, Pool, Wallet)

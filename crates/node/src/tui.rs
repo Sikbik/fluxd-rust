@@ -31,9 +31,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Bar, BarChart, BarGroup, Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row,
-    Scrollbar, ScrollbarOrientation, ScrollbarState, Sparkline, SparklineBar, Table, TableState,
-    Wrap,
+    Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Table, TableState, Wrap,
 };
 use ratatui::Terminal;
 use serde::de::DeserializeOwned;
@@ -65,6 +64,7 @@ use crate::splash::{
     SPLASH_FRAME_INTERVAL,
 };
 use crate::stats::{self, HeaderMetrics, MempoolMetrics, StatsSnapshot, SyncMetrics};
+use crate::tui_visuals::{self, GradientBarItem};
 use crate::wallet::{SaplingAddressInfo, TransparentAddressInfo, Wallet};
 use crate::watchtower::{
     format_eta_compact, AlertSeverity, WatchNodeStatus, WatchtowerEngine, WatchtowerSnapshot,
@@ -332,7 +332,7 @@ fn rgb(r: u8, g: u8, b: u8) -> Color {
 
 #[derive(Clone, Copy, Debug)]
 struct Theme {
-    /// Deepest canvas layer.
+    /// Deepest obsidian-emerald canvas layer.
     bg: Color,
     /// Card / panel surface (elevation 1).
     panel: Color,
@@ -346,27 +346,29 @@ struct Theme {
     select: Color,
     border: Color,
     text: Color,
-    /// Cool slate for metadata and labels.
+    /// Cool sea-glass slate for metadata and labels.
     muted: Color,
     faint: Color,
-    /// Official Flux blue (`#2b61d1`) for the brand badge and primary actions.
+    /// Signature luminous Flux emerald (`#2eeaa6`) for the medallion badge and primary actions.
     brand: Color,
-    /// Flux Electric-Cyan accent.
+    /// Crystal mint-emerald primary accent (`#52f6c6`).
     accent: Color,
     accent_bg: Color,
-    /// Emerald: synced / healthy.
+    /// Glacier cyan secondary telemetry highlight (`#38d6e8`).
+    cyan: Color,
+    /// Neon emerald: synced / healthy.
     success: Color,
     success_bg: Color,
-    /// Amber: syncing / caution.
+    /// Warm gold-amber: syncing / caution / slow PoN slots.
     warning: Color,
     warning_bg: Color,
-    /// Rose: danger / destructive.
+    /// Coral rose: danger / destructive.
     danger: Color,
     danger_bg: Color,
-    /// Violet: post-quantum, shielded, and privacy surfaces.
+    /// Amethyst violet: post-quantum, shielded, and Tor surfaces.
     violet: Color,
     violet_bg: Color,
-    /// Foreground used on saturated accent backgrounds.
+    /// Deep obsidian ink used on saturated luminous emerald backgrounds.
     on_accent: Color,
     scrim_fg: Color,
     scrim_bg: Color,
@@ -376,30 +378,31 @@ struct Theme {
 
 const fn build_theme(mode: ColorMode) -> Theme {
     Theme {
-        bg: tone(mode, 9, 13, 20),
-        panel: tone(mode, 13, 18, 28),
-        surface: tone(mode, 21, 29, 44),
-        raised: tone(mode, 30, 41, 61),
-        zebra: tone(mode, 16, 22, 34),
-        select: tone(mode, 22, 44, 72),
-        border: tone(mode, 38, 51, 74),
-        text: tone(mode, 229, 236, 246),
-        muted: tone(mode, 124, 141, 168),
-        faint: tone(mode, 78, 92, 116),
-        brand: tone(mode, 43, 97, 209),
-        accent: tone(mode, 34, 211, 238),
-        accent_bg: tone(mode, 9, 44, 56),
-        success: tone(mode, 52, 211, 153),
-        success_bg: tone(mode, 9, 42, 34),
-        warning: tone(mode, 251, 191, 36),
+        bg: tone(mode, 8, 12, 16),
+        panel: tone(mode, 11, 18, 22),
+        surface: tone(mode, 17, 29, 34),
+        raised: tone(mode, 23, 44, 48),
+        zebra: tone(mode, 13, 22, 26),
+        select: tone(mode, 16, 56, 48),
+        border: tone(mode, 30, 56, 58),
+        text: tone(mode, 232, 244, 242),
+        muted: tone(mode, 124, 156, 154),
+        faint: tone(mode, 70, 98, 100),
+        brand: tone(mode, 46, 234, 166),
+        accent: tone(mode, 82, 246, 198),
+        accent_bg: tone(mode, 12, 46, 39),
+        cyan: tone(mode, 56, 214, 232),
+        success: tone(mode, 56, 242, 176),
+        success_bg: tone(mode, 10, 42, 34),
+        warning: tone(mode, 248, 192, 66),
         warning_bg: tone(mode, 48, 36, 12),
         danger: tone(mode, 251, 113, 133),
         danger_bg: tone(mode, 76, 20, 34),
-        violet: tone(mode, 167, 139, 250),
-        violet_bg: tone(mode, 36, 28, 70),
-        on_accent: tone(mode, 6, 16, 24),
-        scrim_fg: tone(mode, 62, 74, 96),
-        scrim_bg: tone(mode, 5, 7, 11),
+        violet: tone(mode, 168, 139, 250),
+        violet_bg: tone(mode, 34, 26, 66),
+        on_accent: tone(mode, 5, 16, 14),
+        scrim_fg: tone(mode, 56, 76, 78),
+        scrim_bg: tone(mode, 4, 7, 9),
         qr_light: tone(mode, 255, 255, 255),
         qr_dark: tone(mode, 0, 0, 0),
     }
@@ -540,6 +543,13 @@ fn panel_block_accent(title: impl Into<String>, accent: Color) -> Block<'static>
 fn panel_block_focus(title: impl Into<String>, accent: Color, focused: bool) -> Block<'static> {
     let border = if focused { accent } else { th().border };
     titled_block(title.into(), accent, border, th().panel)
+}
+
+/// Interactive panel whose border and surface brighten subtly on mouse hover.
+fn panel_block_hover(title: impl Into<String>, accent: Color, hovered: bool) -> Block<'static> {
+    let border = if hovered { accent } else { th().border };
+    let surface = if hovered { th().raised } else { th().panel };
+    titled_block(title.into(), accent, border, surface)
 }
 
 fn modal_block(title: impl Into<String>, accent: Color) -> Block<'static> {
@@ -755,33 +765,31 @@ fn render_meter_spans(ratio: f64, width: usize, fill_color: Color) -> Vec<Span<'
     spans
 }
 
-/// Solid block gauge (`████▌░░░`) used for hero progress bars.
+/// Solid 1/8th-block horizontal gradient gauge used for hero progress bars.
 fn render_block_gauge(ratio: f64, width: usize, fill_color: Color) -> Vec<Span<'static>> {
-    if width == 0 {
-        return Vec::new();
-    }
-    let clamped = if ratio.is_finite() {
-        ratio.clamp(0.0, 1.0)
+    let theme = th();
+    let (low, high, tip) = if fill_color == theme.danger {
+        ((152, 34, 54), (251, 113, 133), (255, 190, 200))
+    } else if fill_color == theme.warning {
+        ((156, 102, 18), (248, 192, 66), (255, 234, 152))
+    } else if fill_color == theme.violet {
+        ((96, 68, 178), (168, 139, 250), (226, 210, 255))
+    } else if fill_color == theme.cyan {
+        ((16, 116, 146), (56, 214, 232), (176, 248, 255))
     } else {
-        0.0
+        ((14, 118, 88), (46, 234, 166), (174, 255, 228))
     };
-    let eighths = (clamped * width as f64 * 8.0).round() as usize;
-    let full = (eighths / 8).min(width);
-    let partial = if full < width { eighths % 8 } else { 0 };
-    const PARTIALS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
-    let mut spans = Vec::with_capacity(3);
-    if full > 0 {
-        spans.push(Span::styled("█".repeat(full), fg(fill_color)));
-    }
-    let mut used = full;
-    if partial > 0 {
-        spans.push(Span::styled(PARTIALS[partial], fg(fill_color)));
-        used += 1;
-    }
-    if used < width {
-        spans.push(Span::styled("░".repeat(width - used), style_faint()));
-    }
-    spans
+    tui_visuals::render_gradient_gauge(
+        ratio,
+        width,
+        low,
+        high,
+        tip,
+        theme.border,
+        theme.panel,
+        is_mono(),
+        rgb,
+    )
 }
 
 /// `Label ........ value` row: label left, value right-aligned within `width` cells.
@@ -1924,8 +1932,10 @@ enum UiButtonAction {
     LogsClear,
     LogsSearch,
     PeersCycleSort,
+    PeersSetSort(PeerSort),
     PeerSelect(usize),
     PoolCycleSort,
+    PoolSetSort(PoolSort),
     PoolSelect(usize),
     WalletSetMode(WalletMode),
     WalletNewTransparent,
@@ -2065,11 +2075,15 @@ impl FrameHitMap {
     }
 
     fn action_at(&self, col: u16, row: u16) -> Option<UiButtonAction> {
+        self.button_at(col, row).map(|btn| btn.action)
+    }
+
+    fn button_at(&self, col: u16, row: u16) -> Option<UiButton> {
         self.buttons
             .iter()
             .rev()
             .find(|btn| rect_contains(btn.rect, col, row))
-            .map(|btn| btn.action)
+            .copied()
     }
 
     fn scroll_target_at(&self, col: u16, row: u16) -> Option<ScrollTarget> {
@@ -2124,7 +2138,7 @@ fn pill_style(tone: PillTone, hovered: bool) -> Style {
             .bg(t.accent_bg)
             .add_modifier(Modifier::BOLD),
         PillTone::Primary => Style::default()
-            .fg(t.text)
+            .fg(t.on_accent)
             .bg(t.brand)
             .add_modifier(Modifier::BOLD),
         PillTone::Success => Style::default()
@@ -2232,8 +2246,9 @@ impl PillRow {
         if width > self.remaining() {
             return false;
         }
-        let hovered = state.hovered_button == Some(action);
-        state.register_button(Rect::new(self.x, self.y, width, 1), action);
+        let rect = Rect::new(self.x, self.y, width, 1);
+        let hovered = state.is_hovered(rect, action);
+        state.register_button(rect, action);
         self.spans
             .push(Span::styled(text, pill_style(tone, hovered)));
         self.x = self.x.saturating_add(width);
@@ -2521,8 +2536,24 @@ fn execute_ui_click(
         UiButtonAction::LogsClear => state.clear_logs(),
         UiButtonAction::LogsSearch => state.open_logs_search(),
         UiButtonAction::PeersCycleSort => state.cycle_peers_sort(),
+        UiButtonAction::PeersSetSort(sort) => {
+            if state.peers_sort == sort {
+                state.peers_sort_desc = !state.peers_sort_desc;
+            } else {
+                state.peers_sort = sort;
+                state.peers_sort_desc = matches!(sort, PeerSort::Height);
+            }
+        }
         UiButtonAction::PeerSelect(index) => state.peers_table.select(Some(index)),
         UiButtonAction::PoolCycleSort => state.cycle_pool_sort(),
+        UiButtonAction::PoolSetSort(sort) => {
+            if state.pool_sort == sort {
+                state.pool_sort_desc = !state.pool_sort_desc;
+            } else {
+                state.pool_sort = sort;
+                state.pool_sort_desc = true;
+            }
+        }
         UiButtonAction::PoolSelect(index) => {
             state.pool_table.select(Some(index));
             if let Some(row) = state.sorted_mempool_rows().get(index) {
@@ -6436,6 +6467,7 @@ struct TuiState {
     toasted_setup_status: Option<String>,
     hit: FrameHitMap,
     hovered_button: Option<UiButtonAction>,
+    hovered_rect: Option<Rect>,
 }
 
 impl TuiState {
@@ -6570,6 +6602,7 @@ impl TuiState {
             toasted_setup_status: None,
             hit: FrameHitMap::default(),
             hovered_button: None,
+            hovered_rect: None,
         }
     }
 
@@ -6874,17 +6907,31 @@ impl TuiState {
         self.hit.push(rect, action);
     }
 
+    #[cfg(test)]
     fn button_at(&self, col: u16, row: u16) -> Option<UiButtonAction> {
         self.hit.action_at(col, row)
     }
 
     fn update_hover(&mut self, col: u16, row: u16) -> bool {
-        let next = self.button_at(col, row);
-        if next != self.hovered_button {
-            self.hovered_button = next;
+        let hit = self.hit.button_at(col, row);
+        let next_action = hit.map(|btn| btn.action);
+        let next_rect = hit.map(|btn| btn.rect);
+        if next_action != self.hovered_button || next_rect != self.hovered_rect {
+            self.hovered_button = next_action;
+            self.hovered_rect = next_rect;
             true
         } else {
             false
+        }
+    }
+
+    fn is_hovered(&self, rect: Rect, action: UiButtonAction) -> bool {
+        if self.hovered_button != Some(action) {
+            return false;
+        }
+        match self.hovered_rect {
+            Some(hovered) => hovered == rect,
+            None => true,
         }
     }
 
@@ -10704,9 +10751,29 @@ fn draw_footer(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     } else {
         vec![
             (
-                "/ Commands".to_string(),
+                "⌘ Commands".to_string(),
                 UiButtonAction::OpenCommands,
                 PillTone::Normal,
+            ),
+            (
+                "⚙ Setup".to_string(),
+                UiButtonAction::ToggleSetup,
+                PillTone::Normal,
+            ),
+            (
+                format!("✦ Adv:{}", on_off(state.advanced)),
+                UiButtonAction::ToggleAdvanced,
+                active_if(state.advanced),
+            ),
+            (
+                format!("▤ Rail:{}", on_off(rail)),
+                UiButtonAction::ToggleRail,
+                active_if(rail),
+            ),
+            (
+                format!("Mouse:{}", on_off(state.mouse_capture)),
+                UiButtonAction::ToggleMouse,
+                active_if(state.mouse_capture),
             ),
             (
                 "? Help".to_string(),
@@ -10714,27 +10781,7 @@ fn draw_footer(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 PillTone::Normal,
             ),
             (
-                "Setup".to_string(),
-                UiButtonAction::ToggleSetup,
-                PillTone::Normal,
-            ),
-            (
-                format!("Adv:{}", on_off(state.advanced)),
-                UiButtonAction::ToggleAdvanced,
-                active_if(state.advanced),
-            ),
-            (
-                format!("Rail:{}", on_off(rail)),
-                UiButtonAction::ToggleRail,
-                active_if(rail),
-            ),
-            (
-                format!("Mouse:{}", on_off(state.mouse_capture)),
-                UiButtonAction::ToggleMouse,
-                PillTone::Normal,
-            ),
-            (
-                "Quit".to_string(),
+                "⏻ Quit".to_string(),
                 UiButtonAction::PromptQuit,
                 PillTone::Normal,
             ),
@@ -10961,8 +11008,9 @@ fn draw_rail(
 ) {
     let theme = th();
     let wide = area.width >= 40;
-    let mut constraints = vec![Constraint::Length(10), Constraint::Length(6)];
-    if wide && area.height >= 32 {
+    let meters_h: u16 = if area.height >= 30 { 7 } else { 6 };
+    let mut constraints = vec![Constraint::Length(10), Constraint::Length(meters_h)];
+    if wide && area.height >= 33 {
         constraints.push(Constraint::Length(6));
     }
     constraints.push(Constraint::Min(0));
@@ -10970,7 +11018,8 @@ fn draw_rail(
     let label_w = 9usize;
 
     // --- Node card -------------------------------------------------------------------------
-    let node_block = panel_block("Node");
+    let node_hovered = state.is_hovered(chunks[0], UiButtonAction::Screen(Screen::Monitor));
+    let node_block = panel_block_hover("Node", theme.brand, node_hovered);
     let node_inner = node_block.inner(chunks[0]);
     frame.render_widget(node_block, chunks[0]);
     state.register_button(chunks[0], UiButtonAction::Screen(Screen::Monitor));
@@ -11101,10 +11150,20 @@ fn draw_rail(
             style_warn(),
         )));
     }
-    render_lines(frame, node_inner, lines, style_panel());
+    render_lines(
+        frame,
+        node_inner,
+        lines,
+        if node_hovered {
+            Style::default().fg(theme.text).bg(theme.raised)
+        } else {
+            style_panel()
+        },
+    );
 
     // --- Meters card -----------------------------------------------------------------------
-    let meters_block = panel_block_accent("Meters", theme.accent);
+    let meters_hovered = state.is_hovered(chunks[1], UiButtonAction::Screen(Screen::Mempool));
+    let meters_block = panel_block_hover("Meters & Pulse", theme.accent, meters_hovered);
     let meters_inner = meters_block.inner(chunks[1]);
     frame.render_widget(meters_block, chunks[1]);
     state.register_button(chunks[1], UiButtonAction::Screen(Screen::Mempool));
@@ -11124,7 +11183,7 @@ fn draw_rail(
             fg_bold(sync_color),
             bar_w,
         ));
-        lines.push(Line::from(render_meter_spans(ratio, bar_w, sync_color)));
+        lines.push(Line::from(render_block_gauge(ratio, bar_w, sync_color)));
         let pool_ratio = if snapshot.mempool_max_bytes > 0 {
             snapshot.mempool_bytes as f64 / snapshot.mempool_max_bytes as f64
         } else {
@@ -11141,25 +11200,65 @@ fn draw_rail(
             style_text(),
             bar_w,
         ));
-        lines.push(Line::from(render_meter_spans(
+        lines.push(Line::from(render_block_gauge(
             pool_ratio,
             bar_w,
-            theme.success,
+            load_color(pool_ratio),
         )));
+        if meters_inner.height >= 5 && bar_w >= 12 {
+            // Live single-row Braille pulse showing recent block/sync cadence.
+            let pulse_vals: Vec<f64> = if !state.recent_blocks.is_empty() {
+                state
+                    .recent_blocks
+                    .iter()
+                    .map(|b| f64::from(b.tx_count.unwrap_or(b.interval_secs.max(1))))
+                    .collect()
+            } else {
+                state
+                    .bps_history
+                    .as_vec()
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .collect()
+            };
+            let prefix = "Pulse ";
+            let spark_w = bar_w.saturating_sub(prefix.len());
+            let mut spans = vec![Span::styled(prefix, style_faint())];
+            spans.extend(tui_visuals::render_mini_braille_spark(
+                &pulse_vals,
+                spark_w,
+                (14, 126, 96),
+                (92, 255, 206),
+                theme.border,
+                is_mono(),
+                rgb,
+            ));
+            lines.push(Line::from(spans));
+        }
     } else {
         lines.push(Line::from(Span::styled(
             "Waiting for telemetry...",
             style_muted(),
         )));
     }
-    render_lines(frame, meters_inner, lines, style_panel());
+    render_lines(
+        frame,
+        meters_inner,
+        lines,
+        if meters_hovered {
+            Style::default().fg(theme.text).bg(theme.raised)
+        } else {
+            style_panel()
+        },
+    );
 
     let mut next = 2;
     // --- Network card (widescreen) -----------------------------------------------------------
     if chunks.len() == 4 {
         let rows = collect_peer_rows(state, peer_registry);
         let summary = peer_summary(state, &rows, peer_registry, net_totals);
-        let block = panel_block_accent("Network", theme.success);
+        let net_hovered = state.is_hovered(chunks[next], UiButtonAction::Screen(Screen::Peers));
+        let block = panel_block_hover("Network", theme.success, net_hovered);
         let inner = block.inner(chunks[next]);
         frame.render_widget(block, chunks[next]);
         state.register_button(chunks[next], UiButtonAction::Screen(Screen::Peers));
@@ -11215,7 +11314,16 @@ fn draw_rail(
                 )],
             ),
         ];
-        render_lines(frame, inner, lines, style_panel());
+        render_lines(
+            frame,
+            inner,
+            lines,
+            if net_hovered {
+                Style::default().fg(theme.text).bg(theme.raised)
+            } else {
+                style_panel()
+            },
+        );
         next += 1;
     }
 
@@ -11312,16 +11420,21 @@ fn draw_rail(
         let mut row = PillRow::new(Rect::new(fn_inner.x, pill_y, fn_inner.width, 1));
         for (label, action, active) in [
             (
-                "FluxNode",
+                "⬡ Node",
                 UiButtonAction::Screen(Screen::Fluxnode),
                 state.screen == Screen::Fluxnode,
             ),
             (
-                "Wallet",
+                "◈ Wallet",
                 UiButtonAction::Screen(Screen::Wallet),
                 state.screen == Screen::Wallet,
             ),
-            ("Setup", UiButtonAction::ToggleSetup, false),
+            ("⚙ Setup", UiButtonAction::ToggleSetup, false),
+            (
+                if state.advanced { "✦ Adv" } else { "Adv" },
+                UiButtonAction::ToggleAdvanced,
+                state.advanced,
+            ),
         ] {
             let tone = if active {
                 PillTone::Active
@@ -11656,7 +11769,7 @@ fn draw_command_palette(frame: Frame<'_, '_>, state: &mut TuiState) {
         let action = UiButtonAction::PaletteRun(index);
         state.register_button(row_rect, action);
         let is_selected = index == selected;
-        let hovered = state.hovered_button == Some(action);
+        let hovered = state.is_hovered(row_rect, action);
         let rest = (content.width as usize).saturating_sub(command_width + 3);
         let detail = shorten(&format!("{} · {}", spec.category, spec.description), rest);
         let line = Line::from(vec![
@@ -12459,7 +12572,8 @@ fn draw_throughput_panel(
     // Adaptive window: fills the chart from the first seconds of uptime up to six minutes.
     let window_secs = (now_t - first_t).max(0.0).clamp(12.0, 360.0);
     let window_start_t = now_t - window_secs;
-    let visible = resample_window_smooth(&points, window_start_t, window_secs, width);
+    // Sample directly at 2x horizontal sub-pixel resolution for flush 2x2 quadrant waveforms.
+    let visible = resample_window_smooth(&points, window_start_t, window_secs, width * 2);
 
     let mut sorted = visible.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -12469,35 +12583,25 @@ fn draw_throughput_panel(
         .unwrap_or(0.0);
     let display_max = p95.max(avg).max(now).max(1.0);
 
+    let chart_max = display_max.max(1.0);
+    let ridge_rgb = (
+        high_rgb.0.saturating_add(72),
+        high_rgb.1.saturating_add(58),
+        high_rgb.2.saturating_add(64),
+    );
     let theme = th();
-    let bars: Vec<SparklineBar> = visible
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let mut bar_value = value.round().max(0.0) as u64;
-            if *value > 0.0 && bar_value == 0 {
-                bar_value = 1;
-            }
-            let color = if bar_value == 0 {
-                theme.border
-            } else {
-                gradient_bar_color(low_rgb, high_rgb, (*value / display_max).clamp(0.0, 1.0))
-            };
-            let style = if index + 1 == width && bar_value > 0 {
-                fg_bold(color)
-            } else {
-                fg(color)
-            };
-            SparklineBar::from(bar_value).style(style)
-        })
-        .collect();
-    frame.render_widget(
-        Sparkline::default()
-            .style(Style::default().fg(accent).bg(theme.panel))
-            .max(display_max.ceil() as u64)
-            .data(bars)
-            .bar_set(symbols::bar::NINE_LEVELS),
+    tui_visuals::render_braille_area_chart(
+        frame,
         chart_area,
+        &visible,
+        chart_max,
+        low_rgb,
+        high_rgb,
+        ridge_rgb,
+        theme.border,
+        theme.panel,
+        is_mono(),
+        rgb,
     );
 
     let has_y_axis = y_axis_area.is_some();
@@ -12585,8 +12689,8 @@ fn compact_count(value: u64) -> String {
     }
 }
 
-/// Bar chart over the newest blocks that fit: one three-cell bar per block, labelled with the
-/// last three digits of its height.
+/// Bar chart over the newest blocks that fit: smooth 1/8th vertical sub-block gradient bars
+/// with crisp value badges, last-three-digit height labels, and an optional PoN target guide.
 fn draw_block_bar_chart(
     frame: Frame<'_, '_>,
     area: Rect,
@@ -12602,7 +12706,7 @@ fn draw_block_bar_chart(
     if inner.width < 4 || inner.height < 3 || blocks.is_empty() {
         return;
     }
-    const BAR_WIDTH: u16 = 3;
+    const BAR_WIDTH: u16 = 2;
     const BAR_GAP: u16 = 1;
     let capacity = ((inner.width + BAR_GAP) / (BAR_WIDTH + BAR_GAP)).max(1) as usize;
     let shown = &blocks[blocks.len().saturating_sub(capacity)..];
@@ -12613,40 +12717,46 @@ fn draw_block_bar_chart(
     let max = sorted.last().copied().unwrap_or(1).max(1);
     let theme = th();
 
-    let bars: Vec<Bar<'static>> = shown
+    let (low_rgb, high_rgb) = if accent == theme.violet {
+        ((62, 74, 152), (186, 152, 255))
+    } else if accent == theme.cyan {
+        ((14, 114, 138), (82, 232, 248))
+    } else {
+        ((14, 126, 94), (92, 252, 202))
+    };
+
+    let items: Vec<GradientBarItem> = shown
         .iter()
         .zip(values.iter())
-        .map(|(entry, &value)| {
-            let color = if flag_outliers && value > median.saturating_mul(3) {
-                theme.warning
-            } else {
-                accent
-            };
-            let value_style = if is_mono() {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-                    .fg(theme.on_accent)
-                    .bg(color)
-                    .add_modifier(Modifier::BOLD)
-            };
-            Bar::default()
-                .value(value)
-                .label(Line::from(format!("{:03}", entry.height.rem_euclid(1000))))
-                .text_value(compact_count(value))
-                .style(fg(color))
-                .value_style(value_style)
+        .map(|(entry, &value)| GradientBarItem {
+            value,
+            label: format!("{:02}", entry.height.rem_euclid(100)),
+            badge: compact_count(value),
+            outlier: flag_outliers && value > median.saturating_mul(2).max(60),
         })
         .collect();
-    frame.render_widget(
-        BarChart::default()
-            .data(BarGroup::default().bars(&bars))
-            .bar_width(BAR_WIDTH)
-            .bar_gap(BAR_GAP)
-            .max(max)
-            .label_style(style_faint())
-            .style(style_panel()),
+
+    let target_guide = if flag_outliers && max >= 30 {
+        Some(30u64)
+    } else {
+        None
+    };
+
+    tui_visuals::render_gradient_bars(
+        frame,
         inner,
+        &items,
+        max,
+        target_guide,
+        low_rgb,
+        high_rgb,
+        (178, 112, 18),
+        (251, 198, 72),
+        theme.text,
+        theme.faint,
+        theme.panel,
+        is_mono(),
+        rgb,
     );
 }
 
@@ -12815,7 +12925,7 @@ fn draw_tip_card(frame: Frame<'_, '_>, state: &TuiState, summary: &PeerSummary, 
             label_w,
             vec![
                 Span::styled(format!("{}s", last.interval_secs), style_value()),
-                Span::styled(format!(" · avg {avg}s / {count} blk"), style_muted()),
+                Span::styled(format!(" · avg {avg}s ({count})"), style_muted()),
             ],
         ));
         if let Some(tx_count) = last.tx_count {
@@ -12867,25 +12977,254 @@ fn draw_tip_card(frame: Frame<'_, '_>, state: &TuiState, summary: &PeerSummary, 
             ),
             Span::styled(
                 format!(
-                    "  ↑ {}",
+                    " · ↑ {}",
                     summary
                         .bytes_sent
                         .map(fmt_bytes_short)
                         .unwrap_or_else(|| NA.to_string())
                 ),
-                style_accent(),
+                fg(theme.cyan),
             ),
         ],
     ));
+    if state.advanced {
+        let stages = latency_stages(snapshot);
+        let script_avg = stages
+            .get(1)
+            .filter(|s| s.samples > 0)
+            .map(|s| fmt_duration_us(s.total_us as f64 / s.samples as f64))
+            .unwrap_or_else(|| NA.to_string());
+        let connect_avg = stages
+            .get(3)
+            .filter(|s| s.samples > 0)
+            .map(|s| fmt_duration_us(s.total_us as f64 / s.samples as f64))
+            .unwrap_or_else(|| NA.to_string());
+        lines.push(kv_line(
+            "Pipeline",
+            label_w,
+            vec![
+                Span::styled(format!("script {script_avg}"), style_accent()),
+                Span::styled(format!(" · conn {connect_avg}"), style_muted()),
+            ],
+        ));
+    }
     render_lines(frame, inner, lines, style_panel());
 }
 
-/// Monitor tab. During initial block download it shows a hero sync bar above throughput
-/// sparklines; within `NEAR_TIP_GAP` blocks of the tip it switches to recent-block cadence
-/// charts and a live tip card. An activity feed sits underneath when there is room.
+/// Four-tile interactive emerald KPI strip on the Monitor tab. Each tile highlights on mouse
+/// hover and navigates directly to its corresponding screen on click.
+fn draw_monitor_kpi_strip(
+    frame: Frame<'_, '_>,
+    state: &mut TuiState,
+    summary: &PeerSummary,
+    area: Rect,
+) {
+    let theme = th();
+    let cols = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .split(area);
+
+    let snapshot = state.last_snapshot.as_ref();
+    let near_tip =
+        snapshot.is_some_and(|snap| snap.header_gap <= NEAR_TIP_GAP && snap.best_header_height > 0);
+
+    // Tile 1: PoN Cadence (near tip) or Sync Rate (IBD) -> FluxNode
+    let tile1 = cols[0];
+    let action1 = UiButtonAction::Screen(Screen::Fluxnode);
+    let hov1 = state.is_hovered(tile1, action1);
+    let inner_w1 = tile1.width.saturating_sub(4) as usize;
+    let (title1, hero1, sub1) = if near_tip {
+        let avg_s = if !state.recent_blocks.is_empty() {
+            let sum: u64 = state
+                .recent_blocks
+                .iter()
+                .map(|b| u64::from(b.interval_secs))
+                .sum();
+            sum / state.recent_blocks.len() as u64
+        } else {
+            30
+        };
+        let elapsed_slot = (unix_seconds() % 30) as f64;
+        let slot_ratio = elapsed_slot / 30.0;
+        let lbl = format!("slot {:02}s ", elapsed_slot as u64);
+        let meter_w = inner_w1.saturating_sub(lbl.len());
+        let mut spans = vec![Span::styled(lbl, style_muted())];
+        spans.extend(render_block_gauge(slot_ratio, meter_w, theme.success));
+        ("PoN Pulse", format!("{avg_s}s / 30s"), Line::from(spans))
+    } else {
+        let bps = state.blocks_per_sec.unwrap_or(0.0);
+        let vals: Vec<f64> = state
+            .bps_history
+            .as_vec()
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        let spark = tui_visuals::render_mini_braille_spark(
+            &vals,
+            inner_w1,
+            (14, 126, 94),
+            (92, 255, 206),
+            theme.border,
+            is_mono(),
+            rgb,
+        );
+        (
+            "Sync Rate",
+            format!("{} blk/s", format_rate(bps)),
+            Line::from(spark),
+        )
+    };
+    tui_visuals::render_kpi_tile(
+        frame,
+        tile1,
+        title1,
+        hero1,
+        sub1,
+        theme.success,
+        theme.border,
+        theme.panel,
+        theme.raised,
+        theme.text,
+        hov1,
+        is_mono(),
+    );
+
+    // Tile 2: Network Mesh -> Peers
+    let tile2 = cols[2];
+    let action2 = UiButtonAction::Screen(Screen::Peers);
+    let hov2 = state.is_hovered(tile2, action2);
+    let mesh_tag = if state.proxy_endpoint().is_some() {
+        "TOR"
+    } else if summary.v2 > 0 {
+        "BIP324 v2"
+    } else {
+        "P2P"
+    };
+    let sub2 = Line::from(vec![
+        Span::styled(
+            format!("{}↑ {}↓ · ", summary.outbound, summary.inbound),
+            style_muted(),
+        ),
+        Span::styled(
+            mesh_tag,
+            if state.proxy_endpoint().is_some() {
+                style_violet()
+            } else {
+                fg_bold(theme.cyan)
+            },
+        ),
+    ]);
+    tui_visuals::render_kpi_tile(
+        frame,
+        tile2,
+        "Network Mesh",
+        format!("{} peers", summary.total),
+        sub2,
+        theme.cyan,
+        theme.border,
+        theme.panel,
+        theme.raised,
+        theme.text,
+        hov2,
+        is_mono(),
+    );
+
+    // Tile 3: Mempool -> Mempool
+    let tile3 = cols[4];
+    let action3 = UiButtonAction::Screen(Screen::Mempool);
+    let hov3 = state.is_hovered(tile3, action3);
+    let (hero3, sub3) = if let Some(snap) = snapshot {
+        let ratio = if snap.mempool_max_bytes > 0 {
+            (snap.mempool_bytes as f64 / snap.mempool_max_bytes as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let sz = format!("{} ", fmt_bytes_short(snap.mempool_bytes));
+        let bar_w = (tile3.width.saturating_sub(4) as usize).saturating_sub(sz.len());
+        let mut spans = vec![Span::styled(sz, style_muted())];
+        spans.extend(render_block_gauge(ratio, bar_w, load_color(ratio)));
+        (
+            format!("{} tx", fmt_int(snap.mempool_size as i64)),
+            Line::from(spans),
+        )
+    } else {
+        (
+            NA.to_string(),
+            Line::from(Span::styled("waiting...", style_faint())),
+        )
+    };
+    tui_visuals::render_kpi_tile(
+        frame,
+        tile3,
+        "Mempool",
+        hero3,
+        sub3,
+        theme.violet,
+        theme.border,
+        theme.panel,
+        theme.raised,
+        theme.text,
+        hov3,
+        is_mono(),
+    );
+
+    // Tile 4: Footprint -> DB
+    let tile4 = cols[6];
+    let action4 = UiButtonAction::Screen(Screen::Db);
+    let hov4 = state.is_hovered(tile4, action4);
+    let (hero4, sub4) = if let Some(snap) = snapshot {
+        let rss = snap
+            .process_rss_bytes
+            .map(fmt_mib)
+            .unwrap_or_else(|| NA.to_string());
+        let hits = snap.utxo_cache_hits;
+        let total_cache = hits.saturating_add(snap.utxo_cache_misses);
+        let cache_str = if total_cache > 0 {
+            format!("cache {:.1}%", hits as f64 / total_cache as f64 * 100.0)
+        } else {
+            format!("backend {}", snap.backend)
+        };
+        (rss, Line::from(Span::styled(cache_str, style_muted())))
+    } else {
+        (
+            NA.to_string(),
+            Line::from(Span::styled("Fjall LSM", style_faint())),
+        )
+    };
+    tui_visuals::render_kpi_tile(
+        frame,
+        tile4,
+        "Footprint",
+        hero4,
+        sub4,
+        theme.brand,
+        theme.border,
+        theme.panel,
+        theme.raised,
+        theme.text,
+        hov4,
+        is_mono(),
+    );
+    state.register_button(tile1, action1);
+    state.register_button(tile2, action2);
+    state.register_button(tile3, action3);
+    state.register_button(tile4, action4);
+}
+
+/// Monitor tab. During initial block download it shows a hero sync bar above Braille throughput
+/// waveforms; within `NEAR_TIP_GAP` blocks of the tip it switches to smooth gradient block-cadence
+/// charts and a live tip card. A clickable four-tile emerald KPI strip and activity feed frame the
+/// view whenever terminal height permits.
 fn draw_monitor(
     frame: Frame<'_, '_>,
-    state: &TuiState,
+    state: &mut TuiState,
     peer_registry: &PeerRegistry,
     net_totals: &NetTotals,
     area: Rect,
@@ -12896,21 +13235,30 @@ fn draw_monitor(
     let theme = th();
     let rows = collect_peer_rows(state, peer_registry);
     let summary = peer_summary(state, &rows, peer_registry, net_totals);
-    let feed_rows: u16 = if area.height >= 30 {
+    let kpi_rows: u16 = if area.height >= 26 && area.width >= 74 {
+        4
+    } else {
+        0
+    };
+    let feed_rows: u16 = if area.height >= 34 {
         8
-    } else if area.height >= 20 {
+    } else if area.height >= 22 {
         6
     } else {
         0
     };
-    let [hero, middle, feed] = Layout::vertical([
+    let [hero, kpi_area, middle, feed] = Layout::vertical([
         Constraint::Length(5),
+        Constraint::Length(kpi_rows),
         Constraint::Min(0),
         Constraint::Length(feed_rows),
     ])
     .areas(area);
 
     draw_sync_hero(frame, state, &summary, hero);
+    if kpi_rows > 0 {
+        draw_monitor_kpi_strip(frame, state, &summary, kpi_area);
+    }
 
     let near_tip = state
         .last_snapshot
@@ -12919,7 +13267,13 @@ fn draw_monitor(
     if middle.height >= 4 {
         if near_tip {
             if middle.width >= 72 {
-                let card_width = if middle.width >= 110 { 40 } else { 32 };
+                let card_width = if middle.width >= 100 {
+                    36
+                } else if middle.width >= 82 {
+                    34
+                } else {
+                    31
+                };
                 let [charts, _gap, card] = Layout::horizontal([
                     Constraint::Min(0),
                     Constraint::Length(1),
@@ -12939,9 +13293,9 @@ fn draw_monitor(
                     "Block Throughput",
                     &state.bps_history,
                     state.blocks_per_sec,
-                    theme.accent,
-                    (43, 97, 209),
-                    (125, 211, 252),
+                    theme.brand,
+                    (14, 114, 86),
+                    (52, 240, 178),
                     true,
                 );
             };
@@ -12952,9 +13306,9 @@ fn draw_monitor(
                     "Header Throughput",
                     &state.hps_history,
                     state.headers_per_sec,
-                    theme.success,
-                    (16, 128, 110),
-                    (110, 231, 183),
+                    theme.cyan,
+                    (16, 112, 138),
+                    (66, 224, 242),
                     false,
                 );
             };
@@ -12989,6 +13343,7 @@ fn draw_monitor(
             &entries,
             "Listening for network and consensus events...",
         );
+        state.register_button(feed, UiButtonAction::Screen(Screen::Logs));
     }
 }
 
@@ -14374,27 +14729,17 @@ fn peer_direction_bar(summary: &PeerSummary, width: usize) -> Line<'static> {
     let left = format!("out {} ", summary.outbound);
     let right = format!(" in {}", summary.inbound);
     let bar = width.saturating_sub(text_width(&left) + text_width(&right));
-    let mut spans = vec![Span::styled(left, style_accent())];
-    if summary.total == 0 || bar == 0 {
-        spans.push(Span::styled("─".repeat(bar), style_faint()));
-    } else {
-        let mut out_cells =
-            ((summary.outbound as f64 / summary.total as f64) * bar as f64).round() as usize;
-        if summary.outbound > 0 && out_cells == 0 {
-            out_cells = 1;
-        }
-        if summary.inbound > 0 && out_cells >= bar {
-            out_cells = bar.saturating_sub(1);
-        }
-        let out_cells = out_cells.min(bar);
-        if out_cells > 0 {
-            spans.push(Span::styled("█".repeat(out_cells), fg(theme.accent)));
-        }
-        if bar > out_cells {
-            spans.push(Span::styled("█".repeat(bar - out_cells), fg(theme.success)));
-        }
-    }
-    spans.push(Span::styled(right, fg(theme.success)));
+    let mut spans = vec![Span::styled(left, fg_bold(theme.cyan))];
+    spans.extend(tui_visuals::render_stacked_bar(
+        &[
+            (summary.outbound as f64, theme.cyan),
+            (summary.inbound as f64, theme.success),
+        ],
+        bar,
+        theme.border,
+        is_mono(),
+    ));
+    spans.push(Span::styled(right, fg_bold(theme.success)));
     Line::from(spans)
 }
 
@@ -14444,13 +14789,40 @@ fn draw_peers(
         let mut stack = RowStack::new(inner);
         if let Some(rect) = stack.next_row() {
             let mut row = PillRow::new(rect);
-            let label = format!("Sort: {} {arrow} (s)", sort.label());
-            row.pill(
-                state,
-                &label,
-                UiButtonAction::PeersCycleSort,
-                PillTone::Active,
-            );
+            if rect.width >= 56 {
+                for option in [
+                    PeerSort::Height,
+                    PeerSort::Rtt,
+                    PeerSort::Role,
+                    PeerSort::Dir,
+                    PeerSort::Client,
+                ] {
+                    let active = option == sort;
+                    let lbl = if active {
+                        format!("{} {arrow}", option.label())
+                    } else {
+                        option.label().to_string()
+                    };
+                    row.pill(
+                        state,
+                        &lbl,
+                        UiButtonAction::PeersSetSort(option),
+                        if active {
+                            PillTone::Active
+                        } else {
+                            PillTone::Normal
+                        },
+                    );
+                }
+            } else {
+                let label = format!("Sort: {} {arrow} (s)", sort.label());
+                row.pill(
+                    state,
+                    &label,
+                    UiButtonAction::PeersCycleSort,
+                    PillTone::Active,
+                );
+            }
             let fmt_bytes =
                 |value: Option<u64>| value.map(fmt_bytes_short).unwrap_or_else(|| NA.to_string());
             row.text(
@@ -14641,7 +15013,12 @@ fn draw_peers(
                 cells.push(Cell::from(fmt_bytes_short(peer.bytes_recv)));
                 cells.push(Cell::from(fmt_bytes_short(peer.bytes_sent)));
             }
-            Row::new(cells).style(Style::default().fg(theme.text).bg(zebra_bg(index)))
+            let bg = if state.hovered_button == Some(UiButtonAction::PeerSelect(index)) {
+                theme.raised
+            } else {
+                zebra_bg(index)
+            };
+            Row::new(cells).style(Style::default().fg(theme.text).bg(bg))
         })
         .collect();
 
@@ -15443,17 +15820,40 @@ fn draw_pool_table(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let arrow = sort_arrow(state.pool_sort_desc);
     {
         let mut row = PillRow::new(toolbar);
-        let label = format!("Sort: {} {arrow} (s)", sort.label());
-        row.pill(
-            state,
-            &label,
-            UiButtonAction::PoolCycleSort,
-            PillTone::Active,
-        );
-        row.text(
-            "S reverses · ↑ ↓ select · o opens in explorer",
-            style_faint(),
-        );
+        if toolbar.width >= 42 {
+            for option in [
+                PoolSort::FeeRate,
+                PoolSort::Fee,
+                PoolSort::Size,
+                PoolSort::Age,
+            ] {
+                let active = option == sort;
+                let lbl = if active {
+                    format!("{} {arrow}", option.label())
+                } else {
+                    option.label().to_string()
+                };
+                row.pill(
+                    state,
+                    &lbl,
+                    UiButtonAction::PoolSetSort(option),
+                    if active {
+                        PillTone::Active
+                    } else {
+                        PillTone::Normal
+                    },
+                );
+            }
+        } else {
+            let label = format!("Sort: {} {arrow} (s)", sort.label());
+            row.pill(
+                state,
+                &label,
+                UiButtonAction::PoolCycleSort,
+                PillTone::Active,
+            );
+        }
+        row.text("click row to copy · right-click explorer", style_faint());
         frame.render_widget(Paragraph::new(row.line()).style(style_panel()), toolbar);
     }
 
@@ -15497,6 +15897,11 @@ fn draw_pool_table(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         .enumerate()
         .map(|(index, row)| {
             let txid = stats::hash256_to_hex(&row.txid);
+            let row_bg = if state.hovered_button == Some(UiButtonAction::PoolSelect(index)) {
+                theme.raised
+            } else {
+                zebra_bg(index)
+            };
             Row::new(vec![
                 Cell::from(Span::styled(
                     shorten_middle(&txid, txid_w.max(12)),
@@ -15515,7 +15920,7 @@ fn draw_pool_table(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 Cell::from(format_age(now.saturating_sub(row.time))),
                 Cell::from(Span::styled(format!("v{}", row.version), style_muted())),
             ])
-            .style(Style::default().fg(theme.text).bg(zebra_bg(index)))
+            .style(Style::default().fg(theme.text).bg(row_bg))
         })
         .collect();
     clamp_table_selection(&mut state.pool_table, total);
@@ -16130,8 +16535,11 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             Span::raw(" ".repeat(pad + 1)),
             Span::styled(balance, fg(theme.success)),
         ]);
+        let hovered = state.hovered_button == Some(UiButtonAction::WalletSelectAddress(index));
         lines.push(if selected {
             line.style(style_selected())
+        } else if hovered {
+            line.style(Style::default().fg(theme.text).bg(theme.raised))
         } else {
             line
         });
@@ -16210,8 +16618,11 @@ fn draw_wallet_txs(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 style_text(),
             ),
         ]);
+        let hovered = state.hovered_button == Some(UiButtonAction::WalletSelectTx(index));
         lines.push(if is_selected {
             line.style(style_selected())
+        } else if hovered {
+            line.style(Style::default().fg(theme.text).bg(theme.raised))
         } else {
             line
         });
@@ -16227,7 +16638,8 @@ fn draw_wallet_txs(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 }
 
 fn draw_wallet_receive_qr(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
-    let block = panel_block_accent("Receive QR", th().accent);
+    let hovered = state.is_hovered(area, UiButtonAction::WalletExpandQr);
+    let block = panel_block_hover("Receive QR (click to zoom)", th().accent, hovered);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 12 || inner.height < 2 {
@@ -16950,8 +17362,11 @@ fn draw_ssp_addresses(
             Span::styled(pad_right(&format!("#{address_index}"), 7), style_muted()),
             Span::styled(shorten_middle(address, address_w), style_text()),
         ]);
+        let hovered = state.hovered_button == Some(UiButtonAction::SspSelectAddress(index));
         lines.push(if is_selected {
             line.style(style_selected())
+        } else if hovered {
+            line.style(Style::default().fg(th().text).bg(th().raised))
         } else {
             line
         });
@@ -17276,8 +17691,11 @@ fn draw_pq_inventory(
             Span::raw(" ".repeat(pad + 1)),
             Span::styled(amount, amount_style),
         ]);
+        let hovered = state.hovered_button == Some(UiButtonAction::PqSelectVault(position));
         lines.push(if is_selected {
             line.style(style_selected())
+        } else if hovered {
+            line.style(Style::default().fg(theme.text).bg(theme.raised))
         } else {
             line
         });
@@ -19068,14 +19486,9 @@ fn resample_window_smooth(
         return vec![0.0; width];
     }
     let raw_max = resample_window_max(points, window_start_t, window_secs, width);
-    // If we have enough distinct points to populate most columns directly, keep exact bucket max.
-    let populated = raw_max.iter().filter(|v| **v > 0.0).count();
-    if populated * 2 >= width {
-        return raw_max;
-    }
 
-    // Smooth linear interpolation across columns between observed samples so the chart
-    // renders as a continuous, lush wave even during the first seconds of startup.
+    // Always linearly interpolate across every sub-column between observed samples while
+    // preserving direct bucket peaks so waveforms never drop to zero-gaps between samples.
     let first_t = points.first().map(|(t, _)| *t).unwrap_or(window_start_t);
     let last_t = points.last().map(|(t, _)| *t).unwrap_or(window_start_t);
     let mut out = vec![0.0; width];
@@ -19085,7 +19498,7 @@ fn resample_window_smooth(
         if t_col < first_t || t_col > last_t + step {
             continue;
         }
-        // Preserve any direct spike that landed in this column.
+        // Preserve any direct spike that landed in this sub-column.
         let mut val = raw_max[col];
         let idx = points.partition_point(|(t, _)| *t < t_col);
         let interp = if idx == 0 {
@@ -19105,14 +19518,6 @@ fn resample_window_smooth(
         *slot = val;
     }
     out
-}
-
-fn gradient_bar_color(low: (u8, u8, u8), high: (u8, u8, u8), ratio: f64) -> Color {
-    let t = ratio.clamp(0.0, 1.0);
-    let r = (low.0 as f64 + (high.0 as f64 - low.0 as f64) * t).round() as u8;
-    let g = (low.1 as f64 + (high.1 as f64 - low.1 as f64) * t).round() as u8;
-    let b = (low.2 as f64 + (high.2 as f64 - low.2 as f64) * t).round() as u8;
-    rgb(r, g, b)
 }
 
 fn wallet_address_kind_sort_key(kind: WalletAddressKind) -> u8 {
@@ -22458,7 +22863,8 @@ mod tests {
         assert_eq!(detect_color_mode(Some("true"), None), ColorMode::Mono);
 
         set_color_mode(ColorMode::TrueColor);
-        assert!(matches!(th().accent, Color::Rgb(34, 211, 238)));
+        assert!(matches!(th().accent, Color::Rgb(82, 246, 198)));
+        assert!(matches!(th().brand, Color::Rgb(46, 234, 166)));
         assert!(matches!(rgb(1, 2, 3), Color::Rgb(1, 2, 3)));
         set_color_mode(ColorMode::Ansi256);
         assert!(matches!(th().accent, Color::Indexed(_)));
@@ -23271,5 +23677,81 @@ mod tests {
         // Pressing `u` closes Coin Control view and returns to normal Addresses/Transactions view.
         h.key(KeyCode::Char('u'));
         assert!(!h.state.wallet_coin_control_open);
+    }
+
+    #[test]
+    fn monitor_kpi_tiles_hover_and_direct_sort_pills_drive_mouse_first_navigation() {
+        let mut h = Harness::new("mouse-first-emerald");
+        populate(&mut h.state, 0);
+        set_color_mode(ColorMode::TrueColor);
+
+        // Monitor renders all four clickable emerald KPI tiles when height >= 26.
+        let text = h.render(160, 44);
+        for title in ["PoN Pulse", "Network Mesh", "Mempool", "Footprint"] {
+            assert!(
+                text.contains(title),
+                "Monitor should render KPI tile {title}"
+            );
+        }
+
+        // Hovering and clicking the Network Mesh KPI tile switches directly to Peers.
+        let peers_tile = h
+            .state
+            .hit
+            .buttons
+            .iter()
+            .find(|b| {
+                b.action == UiButtonAction::Screen(Screen::Peers)
+                    && b.rect.y > 0
+                    && b.rect.height >= 4
+            })
+            .expect("Network Mesh KPI tile hit-box")
+            .rect;
+        assert!(h.state.update_hover(peers_tile.x + 2, peers_tile.y + 1));
+        assert_eq!(
+            h.state.hovered_button,
+            Some(UiButtonAction::Screen(Screen::Peers))
+        );
+        assert!(h
+            .state
+            .is_hovered(peers_tile, UiButtonAction::Screen(Screen::Peers)));
+        let header_peers_tab = h
+            .state
+            .hit
+            .buttons
+            .iter()
+            .find(|b| b.action == UiButtonAction::Screen(Screen::Peers) && b.rect.y == 0)
+            .expect("header Peers tab")
+            .rect;
+        assert!(
+            !h.state
+                .is_hovered(header_peers_tab, UiButtonAction::Screen(Screen::Peers)),
+            "hovering a KPI tile must not falsely highlight a header tab sharing the same action"
+        );
+        h.click(peers_tile.x + 2, peers_tile.y + 1);
+        assert_eq!(h.state.screen, Screen::Peers);
+
+        // Direct sort pills on Peers select and toggle sort order on single click.
+        h.render(160, 44);
+        let client_pill = h.button_rect(UiButtonAction::PeersSetSort(PeerSort::Client));
+        h.click(client_pill.x + 1, client_pill.y);
+        assert_eq!(h.state.peers_sort, PeerSort::Client);
+        let dir_before = h.state.peers_sort_desc;
+        h.render(160, 44);
+        let client_pill = h.button_rect(UiButtonAction::PeersSetSort(PeerSort::Client));
+        h.click(client_pill.x + 1, client_pill.y);
+        assert_eq!(h.state.peers_sort_desc, !dir_before);
+
+        // Direct sort pills on Mempool select and reverse cleanly.
+        h.state.set_screen(Screen::Mempool);
+        h.render(160, 44);
+        let size_pill = h.button_rect(UiButtonAction::PoolSetSort(PoolSort::Size));
+        h.click(size_pill.x + 1, size_pill.y);
+        assert_eq!(h.state.pool_sort, PoolSort::Size);
+        let pool_desc = h.state.pool_sort_desc;
+        h.render(160, 44);
+        let size_pill = h.button_rect(UiButtonAction::PoolSetSort(PoolSort::Size));
+        h.click(size_pill.x + 1, size_pill.y);
+        assert_eq!(h.state.pool_sort_desc, !pool_desc);
     }
 }
