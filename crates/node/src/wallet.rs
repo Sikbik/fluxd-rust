@@ -42,6 +42,8 @@ use fluxd_script::message::signed_message_hash;
 use fluxd_storage::KeyValueStore;
 use zeroize::Zeroize;
 
+use crate::coin_control::CoinControlStore;
+
 pub const WALLET_FILE_NAME: &str = "wallet.dat";
 
 pub const WALLET_FILE_VERSION: u32 = 16;
@@ -293,7 +295,7 @@ pub struct Wallet {
     sapling_tree: SaplingCommitmentTree,
     sapling_witnesses: BTreeMap<SaplingNoteKey, SaplingIncrementalWitness>,
     revision: u64,
-    locked_outpoints: HashSet<OutPoint>,
+    coin_control: CoinControlStore,
     pay_tx_fee_per_kb: i64,
     encrypted_secrets: Option<WalletEncryptedSecrets>,
     unlocked_key: Option<[u8; 32]>,
@@ -345,6 +347,7 @@ impl Wallet {
                         "wallet.dat is missing while a temporary wallet file exists; inspect data_dir before continuing",
                     ));
                 }
+                let coin_control = CoinControlStore::load_or_default(data_dir)?;
                 Ok(Self {
                     path,
                     network,
@@ -367,7 +370,7 @@ impl Wallet {
                     sapling_tree: SaplingCommitmentTree::empty(),
                     sapling_witnesses: BTreeMap::new(),
                     revision: 0,
-                    locked_outpoints: HashSet::new(),
+                    coin_control,
                     pay_tx_fee_per_kb: 0,
                     encrypted_secrets: None,
                     unlocked_key: None,
@@ -1065,20 +1068,119 @@ impl Wallet {
         Ok(())
     }
 
-    pub fn lock_outpoint(&mut self, outpoint: OutPoint) {
-        self.locked_outpoints.insert(outpoint);
+    pub fn coin_control(&self) -> &CoinControlStore {
+        &self.coin_control
     }
 
-    pub fn unlock_outpoint(&mut self, outpoint: &OutPoint) {
-        self.locked_outpoints.remove(outpoint);
+    pub fn auto_lock_collaterals(&self) -> bool {
+        self.coin_control.auto_lock_collaterals
     }
 
-    pub fn unlock_all_outpoints(&mut self) {
-        self.locked_outpoints.clear();
+    fn save_coin_control(&self) -> Result<(), WalletError> {
+        let data_dir = self.data_dir();
+        self.coin_control.save(&data_dir).map_err(WalletError::Io)
+    }
+
+    pub fn set_auto_lock_collaterals(&mut self, enabled: bool) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        self.coin_control.auto_lock_collaterals = enabled;
+        if let Err(err) = self.save_coin_control() {
+            self.coin_control = prev;
+            return Err(err);
+        }
+        self.revision = self.revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn lock_outpoint_with_reason(
+        &mut self,
+        outpoint: OutPoint,
+        reason: impl Into<String>,
+    ) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        if self.coin_control.lock_outpoint(&outpoint, reason) {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn lock_outpoints_with_reason(
+        &mut self,
+        outpoints: impl IntoIterator<Item = OutPoint>,
+        reason: impl Into<String>,
+    ) -> Result<(), WalletError> {
+        let reason = reason.into();
+        let prev = self.coin_control.clone();
+        let mut changed = false;
+        for outpoint in outpoints {
+            if self.coin_control.lock_outpoint(&outpoint, reason.clone()) {
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn relock_collateral_outpoint(&mut self, outpoint: &OutPoint) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        if self.coin_control.relock_collateral(outpoint) {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn unlock_outpoints_with_overrides(
+        &mut self,
+        outpoints: impl IntoIterator<Item = (OutPoint, bool)>,
+    ) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        let mut changed = false;
+        for (outpoint, record_collateral_override) in outpoints {
+            if self
+                .coin_control
+                .unlock_outpoint(&outpoint, record_collateral_override)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn unlock_all_manual_outpoints(&mut self) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        if self.coin_control.unlock_all_manual() {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
     }
 
     pub fn locked_outpoints(&self) -> Vec<OutPoint> {
-        self.locked_outpoints.iter().cloned().collect()
+        self.coin_control.manual_locked_outpoints()
     }
 
     pub fn default_address(&self) -> Result<Option<String>, WalletError> {
@@ -2605,7 +2707,11 @@ impl Wallet {
                 sapling_tree,
                 sapling_witnesses,
                 revision: 0,
-                locked_outpoints: HashSet::new(),
+                coin_control: CoinControlStore::load_or_default(
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new(".")),
+                )?,
                 pay_tx_fee_per_kb,
                 encrypted_secrets: None,
                 unlocked_key: None,
@@ -2910,7 +3016,11 @@ impl Wallet {
             sapling_tree,
             sapling_witnesses,
             revision: 0,
-            locked_outpoints: HashSet::new(),
+            coin_control: CoinControlStore::load_or_default(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+            )?,
             pay_tx_fee_per_kb,
             encrypted_secrets,
             unlocked_key: None,

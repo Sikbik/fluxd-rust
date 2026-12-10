@@ -19,6 +19,7 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **Background-Verified AssumeUTXO Snapshots:** Boot from an authenticated state snapshot with `--background-verify` or `loadtxoutset`, serve tip blocks and RPCs right away, verify every historical block from genesis in an isolated background validator against a deterministic UTXO and FluxNode state commitment, and monitor progress via `getchainstates` and node stats.
 - **Encrypted P2P Transport (BIP 324):** Encrypt peer connections by default using ephemeral secp256k1 key exchange and forward-secret ChaCha20-Poly1305 framing, with automatic v1 cleartext detection and fallback for legacy Flux nodes, configurable via `--v2transport` and `--v2-only`.
 - **FluxNode Fleet Watchtower and Payout Predictor:** Monitor FluxNode fleets directly from local chainstate with deterministic payout queue rank, payout time estimates, confirmation expiry tracking, JSON-RPC management, terminal UI status cards, and fail-closed webhook alerts.
+- **FluxNode Collateral Lock Guard and Coin Control:** Automatically protect active FluxNode collaterals and exact 1,000, 12,500, and 40,000 FLUX collateral UTXOs from accidental spending across wallet sends and funding RPCs, persist coin locks in `coin_control.json`, add `getcoincontrol` and `setautolockcollaterals` RPCs, and add an interactive UTXO Coin Control view inside the TUI Wallet tab.
 
 ### Updated
 
