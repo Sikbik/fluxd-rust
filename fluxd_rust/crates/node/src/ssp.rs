@@ -10,6 +10,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -31,6 +32,45 @@ use zeroize::Zeroize;
 
 pub const DEFAULT_SSP_RELAY_URL: &str = "https://relay.sspwallet.io";
 pub const SSP_VAULT_FILE_NAME: &str = "ssp_vault.json";
+const SSP_VAULT_SEAL_AAD: &[u8] = b"fluxd-ssp-vault-v1";
+
+/// Process-wide serialization lock for `ssp_vault.json` read-modify-write operations.
+pub fn ssp_vault_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn encrypt_ssp_vault_file_on_disk(
+    data_dir: &Path,
+    network: Network,
+    key: &[u8; 32],
+) -> Result<(), String> {
+    let _lock = ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
+    let Some(mut state) = SspVaultState::load(data_dir)? else {
+        return Ok(());
+    };
+    state.seal_secrets_with_key(network, key)?;
+    state.save(data_dir)
+}
+
+pub fn reencrypt_ssp_vault_file_on_disk(
+    data_dir: &Path,
+    network: Network,
+    old_key: &[u8; 32],
+    new_key: &[u8; 32],
+) -> Result<(), String> {
+    let _lock = ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
+    let Some(mut state) = SspVaultState::load(data_dir)? else {
+        return Ok(());
+    };
+    state.unseal_secrets_with_key(network, old_key)?;
+    state.seal_secrets_with_key(network, new_key)?;
+    state.save(data_dir)
+}
 
 const BIP32_MAINNET_XPUB: [u8; 4] = [0x04, 0x88, 0xb2, 0x1e];
 const HARDENED_BIT: u32 = 0x8000_0000;
@@ -802,20 +842,88 @@ impl SspVaultState {
         Ok(Some(state))
     }
 
+    pub fn is_sealed(&self) -> bool {
+        self.master_seed_hex.starts_with("enc:v1:")
+    }
+
+    pub fn seal_secrets_with_key(
+        &mut self,
+        network: Network,
+        key: &[u8; 32],
+    ) -> Result<(), String> {
+        if !self.master_seed_hex.starts_with("enc:v1:") {
+            self.master_seed_hex = crate::wallet::Wallet::seal_secret_with_key(
+                network,
+                key,
+                SSP_VAULT_SEAL_AAD,
+                self.master_seed_hex.as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn unseal_secrets_with_key(
+        &mut self,
+        network: Network,
+        key: &[u8; 32],
+    ) -> Result<(), String> {
+        if self.master_seed_hex.starts_with("enc:v1:") {
+            let mut pt = crate::wallet::Wallet::unseal_secret_with_key(
+                network,
+                key,
+                SSP_VAULT_SEAL_AAD,
+                &self.master_seed_hex,
+            )
+            .map_err(|e| e.to_string())?;
+            self.master_seed_hex =
+                String::from_utf8(pt.clone()).map_err(|_| "invalid utf8 in sealed ssp seed")?;
+            pt.zeroize();
+        }
+        Ok(())
+    }
+
+    pub fn unseal_with_wallet(&mut self, wallet: &crate::wallet::Wallet) -> Result<(), String> {
+        if !self.is_sealed() {
+            return Ok(());
+        }
+        let mut pt = wallet
+            .unseal_external_secret(SSP_VAULT_SEAL_AAD, &self.master_seed_hex)
+            .map_err(|e| e.to_string())?;
+        self.master_seed_hex =
+            String::from_utf8(pt.clone()).map_err(|_| "invalid utf8 in sealed ssp seed")?;
+        pt.zeroize();
+        Ok(())
+    }
+
+    pub fn save_with_wallet(
+        &self,
+        data_dir: &Path,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<(), String> {
+        if !wallet.is_encrypted() {
+            return self.save(data_dir);
+        }
+        let mut sealed = self.clone();
+        if !sealed.master_seed_hex.starts_with("enc:v1:") {
+            if let Some(ct) = wallet
+                .seal_external_secret(SSP_VAULT_SEAL_AAD, sealed.master_seed_hex.as_bytes())
+                .map_err(|e| e.to_string())?
+            {
+                sealed.master_seed_hex = ct;
+            }
+        }
+        sealed.save(data_dir)
+    }
+
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
         fs::create_dir_all(data_dir)
             .map_err(|e| format!("failed to create {}: {e}", data_dir.display()))?;
         let path = Self::path_for(data_dir);
-        let tmp = data_dir.join(format!("{SSP_VAULT_FILE_NAME}.tmp"));
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize ssp vault: {e}"))?;
-        fs::write(&tmp, json).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp, &path).map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+        crate::wallet::write_private_file_atomic(&path, json.as_bytes())
+            .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
         Ok(())
     }
 
