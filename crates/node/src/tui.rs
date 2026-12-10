@@ -1,5 +1,5 @@
 use std::cell::Cell as StdCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -51,6 +51,11 @@ use fluxd_consensus::params::Network;
 use fluxd_consensus::Hash256;
 use fluxd_primitives::{address_to_script_pubkey, script_pubkey_to_address, OutPoint};
 
+use crate::coin_control::{
+    classify_collateral, lookup_active_fluxnode, ActiveFluxNodeInfo, CoinControlUtxo,
+    CoinSelectionOptions, CollateralKind, LockReason, OutPointKey, UtxoHealthReport,
+    DEFAULT_DUST_THRESHOLD_ZAT, SMALL_UTXO_THRESHOLD_ZAT,
+};
 use crate::fee_estimator::FeeEstimator;
 use crate::mempool::Mempool;
 use crate::mempool::MempoolPolicy;
@@ -986,6 +991,7 @@ enum CommandAction {
     WalletNewTransparent,
     WalletNewSapling,
     WalletToggleQr,
+    WalletToggleCoinControl,
     LogsClear,
     LogsPause,
     LogsFollow,
@@ -1147,6 +1153,14 @@ const COMMANDS: &[CommandSpec] = &[
         category: "Wallet",
         quick: false,
         action: CommandAction::WalletToggleQr,
+    },
+    CommandSpec {
+        command: "/utxos",
+        aliases: &["/coin-control", "/coins"],
+        description: "Toggle UTXOs and Coin Control",
+        category: "Wallet",
+        quick: false,
+        action: CommandAction::WalletToggleCoinControl,
     },
     CommandSpec {
         command: "/log",
@@ -2081,6 +2095,11 @@ enum UiButtonAction {
     WalletOpenSend,
     WalletOpenWatch,
     WalletExpandQr,
+    WalletToggleCoinControl,
+    WalletToggleAutoLock,
+    WalletClearSelectedInputs,
+    /// Index into `TuiState::wallet_utxos`.
+    WalletSelectUtxo(usize),
     /// Index into `TuiState::wallet_addresses`.
     WalletSelectAddress(usize),
     /// Index into `TuiState::wallet_recent_txs`.
@@ -2153,6 +2172,7 @@ enum ScrollTarget {
     Pool,
     WalletAddresses,
     WalletTxs,
+    WalletUtxos,
     SspAddresses,
     PqVaults,
     SetupDataSets,
@@ -2682,6 +2702,26 @@ fn execute_ui_click(
         UiButtonAction::WalletOpenSend => open_send_modal(state),
         UiButtonAction::WalletOpenWatch => open_watch_modal(state),
         UiButtonAction::WalletExpandQr => state.toggle_qr_popup(),
+        UiButtonAction::WalletToggleCoinControl => state.toggle_wallet_coin_control(),
+        UiButtonAction::WalletToggleAutoLock => tui_wallet_toggle_auto_lock(state, wallet_ops),
+        UiButtonAction::WalletClearSelectedInputs => {
+            if !state.wallet_selected_inputs.is_empty() {
+                state.wallet_selected_inputs.clear();
+                state.toast(ToastTone::Info, "Cleared selected UTXOs");
+            }
+        }
+        UiButtonAction::WalletSelectUtxo(index) => {
+            if let Some(row) = state.wallet_utxos.get(index) {
+                let txid = stats::hash256_to_hex(&row.outpoint.hash);
+                let outpoint_str = format!("{txid}:{}", row.outpoint.index);
+                state.wallet_utxo_selected = index;
+                if link_click {
+                    explorer_feedback(state, &explorer_tx_url(&txid));
+                } else {
+                    copy_feedback(state, &outpoint_str, "OutPoint");
+                }
+            }
+        }
         UiButtonAction::WalletSelectAddress(index) => {
             if let Some(row) = state.wallet_addresses.get(index) {
                 let address = row.address.clone();
@@ -3115,6 +3155,11 @@ fn run_command(
             state.set_screen(Screen::Wallet);
             state.toggle_qr_popup();
         }
+        CommandAction::WalletToggleCoinControl => {
+            state.set_screen(Screen::Wallet);
+            state.set_wallet_mode(WalletMode::Standard);
+            state.toggle_wallet_coin_control();
+        }
         CommandAction::Hint(message) => state.toast(ToastTone::Info, message),
     }
     Ok(false)
@@ -3138,6 +3183,9 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         },
         Some(WalletModal::PqRecover) => submit_pq_recover(state, wallet_ops),
         Some(WalletModal::ImportWatch) => submit_import_watch(state, wallet_ops),
+        Some(WalletModal::ConfirmCollateralUnlock) => {
+            tui_wallet_confirm_unlock_collateral(state, wallet_ops);
+        }
         Some(WalletModal::PqSeed) => {
             if !state.pq_seed_revealed {
                 tui_pq_reveal_seed(state, wallet_ops);
@@ -3245,7 +3293,24 @@ fn submit_wallet_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
         params.push(serde_json::Value::Bool(true));
     }
 
-    match crate::rpc::rpc_sendtoaddress(
+    let selected_inputs = if state.wallet_selected_inputs.is_empty() {
+        None
+    } else {
+        Some(
+            state
+                .wallet_selected_inputs
+                .iter()
+                .filter_map(OutPointKey::to_outpoint)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let coin_selection = CoinSelectionOptions {
+        selected_inputs,
+        allow_locked: false,
+        prefer_consolidate: false,
+    };
+
+    match crate::rpc::rpc_sendtoaddress_with_coin_selection(
         ops.chainstate,
         ops.mempool,
         ops.mempool_policy,
@@ -3257,6 +3322,7 @@ fn submit_wallet_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
         params,
         ops.chain_params,
         ops.tx_announce,
+        coin_selection,
     ) {
         Ok(value) => {
             let txid = value
@@ -3266,12 +3332,231 @@ fn submit_wallet_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
             state.wallet_status = Some(format!("Sent {txid}"));
             state.wallet_modal = None;
             state.wallet_send_form = WalletSendForm::default();
+            state.wallet_selected_inputs.clear();
             state.wallet_force_refresh = true;
         }
         Err(err) => {
             state.wallet_status = Some(format!("Send failed: {err}"));
         }
     }
+}
+
+fn tui_wallet_toggle_utxo_lock(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let idx = state.wallet_utxo_selected;
+    let Some(row) = state.wallet_utxos.get(idx).cloned() else {
+        return;
+    };
+
+    if row.lock_reason.is_some() {
+        if let Some(collateral_kind) = row.collateral_kind {
+            state.wallet_confirm_unlock_collateral = Some(WalletCollateralUnlockPrompt {
+                outpoint: row.outpoint,
+                address: row.address,
+                value_zat: row.value_zat,
+                collateral_kind,
+            });
+            state.wallet_modal = Some(WalletModal::ConfirmCollateralUnlock);
+            return;
+        }
+
+        if let Some(ops) = wallet_ops {
+            let res = ops
+                .wallet
+                .lock()
+                .map_err(|_| "wallet lock poisoned".to_string())
+                .and_then(|mut guard| {
+                    guard
+                        .unlock_outpoints_with_overrides([(row.outpoint.clone(), false)])
+                        .map_err(|err| err.to_string())
+                });
+            if let Err(err) = res {
+                state.toast(ToastTone::Error, format!("Unlock failed: {err}"));
+                return;
+            }
+        }
+        if let Some(target) = state.wallet_utxos.get_mut(idx) {
+            target.lock_reason = None;
+        }
+        state.recompute_wallet_utxo_health();
+        state.wallet_force_refresh = true;
+        state.toast(ToastTone::Success, "Unlocked UTXO");
+        return;
+    }
+
+    if let Some(ops) = wallet_ops {
+        let res = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())
+            .and_then(|mut guard| {
+                if row.collateral_kind.is_some() && state.wallet_auto_lock_collaterals {
+                    guard
+                        .relock_collateral_outpoint(&row.outpoint)
+                        .map_err(|err| err.to_string())
+                } else {
+                    guard
+                        .lock_outpoint_with_reason(row.outpoint.clone(), "manual lock (TUI)")
+                        .map_err(|err| err.to_string())
+                }
+            });
+        if let Err(err) = res {
+            state.toast(ToastTone::Error, format!("Lock failed: {err}"));
+            return;
+        }
+    }
+    let new_reason = match row.collateral_kind {
+        Some(CollateralKind::ActiveFluxNodeCollateral { tier, status })
+            if state.wallet_auto_lock_collaterals =>
+        {
+            LockReason::ActiveFluxNodeCollateral { tier, status }
+        }
+        Some(CollateralKind::ExactTierAmountCollateral { tier })
+            if state.wallet_auto_lock_collaterals =>
+        {
+            LockReason::ExactTierAmountCollateral { tier }
+        }
+        _ => LockReason::Manual {
+            reason: "manual lock (TUI)".to_string(),
+            locked_at_unix: unix_seconds(),
+        },
+    };
+    if let Some(target) = state.wallet_utxos.get_mut(idx) {
+        target.lock_reason = Some(new_reason);
+    }
+    state
+        .wallet_selected_inputs
+        .remove(&OutPointKey::from_outpoint(&row.outpoint));
+    state.recompute_wallet_utxo_health();
+    state.wallet_force_refresh = true;
+    state.toast(ToastTone::Info, "Locked UTXO");
+}
+
+fn tui_wallet_confirm_unlock_collateral(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) {
+    let Some(prompt) = state.wallet_confirm_unlock_collateral.take() else {
+        state.wallet_modal = None;
+        return;
+    };
+    state.wallet_modal = None;
+
+    if let Some(ops) = wallet_ops {
+        let res = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())
+            .and_then(|mut guard| {
+                guard
+                    .unlock_outpoints_with_overrides([(prompt.outpoint.clone(), true)])
+                    .map_err(|err| err.to_string())
+            });
+        if let Err(err) = res {
+            state.toast(ToastTone::Error, format!("Collateral unlock failed: {err}"));
+            return;
+        }
+    }
+    for row in &mut state.wallet_utxos {
+        if row.outpoint == prompt.outpoint {
+            row.lock_reason = None;
+        }
+    }
+    state.recompute_wallet_utxo_health();
+    state.wallet_force_refresh = true;
+    state.toast(
+        ToastTone::Warning,
+        "Unlocked FluxNode collateral; handle carefully",
+    );
+}
+
+fn tui_wallet_toggle_utxo_select(state: &mut TuiState) {
+    let Some(row) = state.wallet_utxos.get(state.wallet_utxo_selected).cloned() else {
+        return;
+    };
+    if row.lock_reason.is_some() {
+        state.toast(
+            ToastTone::Warning,
+            "Unlock UTXO with Space before selecting for spend",
+        );
+        return;
+    }
+    if !row.spendable_keys {
+        state.toast(
+            ToastTone::Warning,
+            "Watch-only UTXO cannot be selected for spend",
+        );
+        return;
+    }
+    if row.is_coinbase && row.confirmations < COINBASE_MATURITY {
+        state.toast(
+            ToastTone::Warning,
+            "Immature coinbase UTXO cannot be spent yet",
+        );
+        return;
+    }
+    let key = OutPointKey::from_outpoint(&row.outpoint);
+    if !state.wallet_selected_inputs.remove(&key) {
+        state.wallet_selected_inputs.insert(key);
+    }
+}
+
+fn tui_wallet_toggle_auto_lock(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let next = !state.wallet_auto_lock_collaterals;
+    if let Some(ops) = wallet_ops {
+        let res = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())
+            .and_then(|mut guard| {
+                guard
+                    .set_auto_lock_collaterals(next)
+                    .map_err(|err| err.to_string())
+            });
+        if let Err(err) = res {
+            state.toast(ToastTone::Error, format!("Auto-lock update failed: {err}"));
+            return;
+        }
+    }
+    state.wallet_auto_lock_collaterals = next;
+    for row in &mut state.wallet_utxos {
+        if !next {
+            if row
+                .lock_reason
+                .as_ref()
+                .is_some_and(|reason| !reason.is_manual())
+            {
+                row.lock_reason = None;
+            }
+        } else if row.lock_reason.is_none() {
+            if let Some(kind) = row.collateral_kind {
+                row.lock_reason = Some(match kind {
+                    CollateralKind::ActiveFluxNodeCollateral { tier, status } => {
+                        LockReason::ActiveFluxNodeCollateral { tier, status }
+                    }
+                    CollateralKind::ExactTierAmountCollateral { tier } => {
+                        LockReason::ExactTierAmountCollateral { tier }
+                    }
+                });
+                state
+                    .wallet_selected_inputs
+                    .remove(&OutPointKey::from_outpoint(&row.outpoint));
+            }
+        }
+    }
+    state.recompute_wallet_utxo_health();
+    state.wallet_force_refresh = true;
+    state.toast(
+        if next {
+            ToastTone::Success
+        } else {
+            ToastTone::Warning
+        },
+        if next {
+            "Auto-Lock Collaterals: ON"
+        } else {
+            "Auto-Lock Collaterals: OFF"
+        },
+    );
 }
 
 fn submit_ssp_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
@@ -5077,6 +5362,27 @@ enum WalletModal {
     PqSeed,
     PqRecover,
     ImportWatch,
+    ConfirmCollateralUnlock,
+}
+
+#[derive(Clone, Debug)]
+struct WalletUtxoDisplayRow {
+    outpoint: OutPoint,
+    address: String,
+    value_zat: i64,
+    confirmations: i32,
+    is_coinbase: bool,
+    spendable_keys: bool,
+    collateral_kind: Option<CollateralKind>,
+    lock_reason: Option<LockReason>,
+}
+
+#[derive(Clone, Debug)]
+struct WalletCollateralUnlockPrompt {
+    outpoint: OutPoint,
+    address: String,
+    value_zat: i64,
+    collateral_kind: CollateralKind,
 }
 
 #[derive(Clone, Debug)]
@@ -6214,6 +6520,13 @@ struct TuiState {
     wallet_selected_address: usize,
     wallet_tx_selected: usize,
     wallet_pane: WalletPane,
+    wallet_coin_control_open: bool,
+    wallet_utxos: Vec<WalletUtxoDisplayRow>,
+    wallet_utxo_selected: usize,
+    wallet_selected_inputs: BTreeSet<OutPointKey>,
+    wallet_auto_lock_collaterals: bool,
+    wallet_utxo_health: UtxoHealthReport,
+    wallet_confirm_unlock_collateral: Option<WalletCollateralUnlockPrompt>,
     wallet_view_rows: usize,
     wallet_qr_expanded: bool,
     /// `(title, payload)` captured when the QR popup opened. The popup renders this frozen copy
@@ -6342,6 +6655,13 @@ impl TuiState {
             wallet_selected_address: 0,
             wallet_tx_selected: 0,
             wallet_pane: WalletPane::Addresses,
+            wallet_coin_control_open: false,
+            wallet_utxos: Vec::new(),
+            wallet_utxo_selected: 0,
+            wallet_selected_inputs: BTreeSet::new(),
+            wallet_auto_lock_collaterals: true,
+            wallet_utxo_health: UtxoHealthReport::default(),
+            wallet_confirm_unlock_collateral: None,
             wallet_view_rows: 8,
             wallet_qr_expanded: false,
             qr_frozen: None,
@@ -6458,7 +6778,10 @@ impl TuiState {
                     }
                 })
             }
-            Layer::Wallet(WalletModal::PqSeed) | Layer::Qr | Layer::Help => None,
+            Layer::Wallet(WalletModal::PqSeed)
+            | Layer::Wallet(WalletModal::ConfirmCollateralUnlock)
+            | Layer::Qr
+            | Layer::Help => None,
             Layer::Setup => self
                 .setup
                 .as_mut()
@@ -6484,6 +6807,10 @@ impl TuiState {
             }
             Layer::Wallet(WalletModal::PqRecover) => {
                 self.pq_recover_seed_input.clear();
+                self.wallet_modal = None;
+            }
+            Layer::Wallet(WalletModal::ConfirmCollateralUnlock) => {
+                self.wallet_confirm_unlock_collateral = None;
                 self.wallet_modal = None;
             }
             Layer::Wallet(_) => self.wallet_modal = None,
@@ -7145,6 +7472,84 @@ impl TuiState {
             .clamp(0, max.max(0)) as usize;
     }
 
+    fn wallet_utxo_move_selection(&mut self, delta: isize) {
+        let max = self.wallet_utxos.len().saturating_sub(1) as isize;
+        self.wallet_utxo_selected = (self.wallet_utxo_selected as isize)
+            .saturating_add(delta)
+            .clamp(0, max.max(0)) as usize;
+    }
+
+    fn toggle_wallet_coin_control(&mut self) {
+        self.wallet_coin_control_open = !self.wallet_coin_control_open;
+        if self.wallet_coin_control_open {
+            self.wallet_force_refresh = true;
+            self.wallet_utxo_move_selection(0);
+        }
+    }
+
+    fn wallet_selected_inputs_summary(&self) -> (usize, i64) {
+        let mut count = 0usize;
+        let mut total_zat = 0i64;
+        for row in &self.wallet_utxos {
+            let key = OutPointKey::from_outpoint(&row.outpoint);
+            if self.wallet_selected_inputs.contains(&key) && row.lock_reason.is_none() {
+                count += 1;
+                total_zat = total_zat.saturating_add(row.value_zat);
+            }
+        }
+        (count, total_zat)
+    }
+
+    fn recompute_wallet_utxo_health(&mut self) {
+        let mut valid_selectable = BTreeSet::new();
+        let mut report = UtxoHealthReport {
+            total_utxos: self.wallet_utxos.len(),
+            ..UtxoHealthReport::default()
+        };
+        for row in &self.wallet_utxos {
+            let mature = !row.is_coinbase || row.confirmations >= COINBASE_MATURITY;
+            if let Some(kind) = row.collateral_kind {
+                report.collateral_count += 1;
+                report.collateral_balance_zat =
+                    report.collateral_balance_zat.saturating_add(row.value_zat);
+                match kind {
+                    CollateralKind::ActiveFluxNodeCollateral { .. } => {
+                        report.active_collateral_count += 1;
+                    }
+                    CollateralKind::ExactTierAmountCollateral { .. } => {
+                        report.exact_amount_collateral_count += 1;
+                    }
+                }
+            }
+            if let Some(reason) = &row.lock_reason {
+                report.locked_count += 1;
+                report.locked_balance_zat = report.locked_balance_zat.saturating_add(row.value_zat);
+                if reason.is_manual() {
+                    report.manual_locked_count += 1;
+                }
+            } else if row.spendable_keys && mature && row.value_zat > 0 {
+                report.spendable_count += 1;
+                report.spendable_balance_zat =
+                    report.spendable_balance_zat.saturating_add(row.value_zat);
+                valid_selectable.insert(OutPointKey::from_outpoint(&row.outpoint));
+            }
+            if row.value_zat > 0 && row.value_zat <= DEFAULT_DUST_THRESHOLD_ZAT {
+                report.dust_count += 1;
+                report.dust_balance_zat = report.dust_balance_zat.saturating_add(row.value_zat);
+            } else if row.value_zat > DEFAULT_DUST_THRESHOLD_ZAT
+                && row.value_zat < SMALL_UTXO_THRESHOLD_ZAT
+            {
+                report.small_utxo_count += 1;
+                report.small_utxo_balance_zat =
+                    report.small_utxo_balance_zat.saturating_add(row.value_zat);
+            }
+        }
+        self.wallet_selected_inputs
+            .retain(|key| valid_selectable.contains(key));
+        self.wallet_utxo_health = report;
+        self.wallet_utxo_move_selection(0);
+    }
+
     fn ssp_address_count(&self) -> usize {
         self.ssp_vault
             .as_ref()
@@ -7170,6 +7575,9 @@ impl TuiState {
     /// Moves the selection of whichever wallet table currently owns the keyboard.
     fn wallet_move_focused(&mut self, delta: isize) {
         match self.wallet_mode {
+            WalletMode::Standard if self.wallet_coin_control_open => {
+                self.wallet_utxo_move_selection(delta);
+            }
             WalletMode::Standard => match self.wallet_pane {
                 WalletPane::Addresses => self.wallet_move_selection(delta),
                 WalletPane::Transactions => self.wallet_tx_move_selection(delta),
@@ -7859,6 +8267,24 @@ pub fn run_tui(
                             state.wallet_recent_txs = details.recent_txs;
                             state.wallet_tx_move_selection(0);
                             state.wallet_pending_ops = details.pending_ops;
+                            state.wallet_utxos = details.utxos;
+                            state.wallet_auto_lock_collaterals = details.auto_lock_collaterals;
+                            state.wallet_utxo_health = details.utxo_health;
+                            state.wallet_utxo_move_selection(0);
+                            let valid_keys: BTreeSet<OutPointKey> = state
+                                .wallet_utxos
+                                .iter()
+                                .filter(|row| {
+                                    row.lock_reason.is_none()
+                                        && row.spendable_keys
+                                        && (!row.is_coinbase
+                                            || row.confirmations >= COINBASE_MATURITY)
+                                })
+                                .map(|row| OutPointKey::from_outpoint(&row.outpoint))
+                                .collect();
+                            state
+                                .wallet_selected_inputs
+                                .retain(|key| valid_keys.contains(key));
                             state.wallet_detail_error = None;
                             state.ssp_balance_zat = state.ssp_vault.as_ref().and_then(|v| {
                                 if v.is_paired_flux() {
@@ -7897,6 +8323,8 @@ pub fn run_tui(
                             state.wallet_addresses.clear();
                             state.wallet_recent_txs.clear();
                             state.wallet_pending_ops.clear();
+                            state.wallet_utxos.clear();
+                            state.wallet_utxo_health = UtxoHealthReport::default();
                             state.wallet_detail_error = Some(err);
                         }
                     }
@@ -8420,6 +8848,9 @@ struct WalletDetails {
     addresses: Vec<WalletAddressRow>,
     recent_txs: Vec<WalletTxRow>,
     pending_ops: Vec<crate::rpc::AsyncOpSnapshot>,
+    utxos: Vec<WalletUtxoDisplayRow>,
+    auto_lock_collaterals: bool,
+    utxo_health: UtxoHealthReport,
 }
 
 fn refresh_wallet_details(
@@ -8436,6 +8867,7 @@ fn refresh_wallet_details(
         sapling_note_count,
         sapling_notes,
         mut addresses,
+        coin_control,
     ) = {
         let guard = wallet
             .lock()
@@ -8453,6 +8885,7 @@ fn refresh_wallet_details(
         let sapling_scan_height = guard.sapling_scan_height();
         let sapling_note_count = guard.sapling_note_count();
         let wallet_network = guard.network();
+        let coin_control = guard.coin_control().clone();
         let mut sapling_notes = Vec::new();
         if guard.has_sapling_keys() {
             for note in guard.sapling_note_map().values() {
@@ -8550,6 +8983,7 @@ fn refresh_wallet_details(
             sapling_note_count,
             sapling_notes,
             addresses,
+            coin_control,
         )
     };
 
@@ -8674,6 +9108,48 @@ fn refresh_wallet_details(
         }
     }
 
+    let mut cc_utxos = Vec::with_capacity(utxos.len());
+    let mut display_utxos = Vec::with_capacity(utxos.len());
+    for utxo in &utxos {
+        let spendable_keys = !watch_script_set.contains(&utxo.script_pubkey);
+        let active_fluxnode: Option<ActiveFluxNodeInfo> =
+            lookup_active_fluxnode(chainstate, &utxo.outpoint).map_err(|err| err.to_string())?;
+        let collateral_kind = classify_collateral(utxo.value, active_fluxnode);
+        let lock_reason =
+            coin_control.is_locked_with_info(&utxo.outpoint, utxo.value, |_| active_fluxnode);
+        let address = script_pubkey_to_address(&utxo.script_pubkey, wallet_network)
+            .unwrap_or_else(|| "unknown".to_string());
+        cc_utxos.push(CoinControlUtxo {
+            outpoint: utxo.outpoint.clone(),
+            value: utxo.value,
+            confirmations: utxo.confirmations,
+            is_coinbase: utxo.is_coinbase,
+            address: Some(address.clone()),
+            spendable_keys,
+            active_fluxnode,
+        });
+        display_utxos.push(WalletUtxoDisplayRow {
+            outpoint: utxo.outpoint.clone(),
+            address,
+            value_zat: utxo.value,
+            confirmations: utxo.confirmations,
+            is_coinbase: utxo.is_coinbase,
+            spendable_keys,
+            collateral_kind,
+            lock_reason,
+        });
+    }
+    display_utxos.sort_by(|a, b| {
+        b.collateral_kind
+            .is_some()
+            .cmp(&a.collateral_kind.is_some())
+            .then_with(|| b.lock_reason.is_some().cmp(&a.lock_reason.is_some()))
+            .then_with(|| b.value_zat.cmp(&a.value_zat))
+            .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
+            .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
+    });
+    let utxo_health = coin_control.analyze_fragmentation(&cc_utxos);
+
     let pending_ops = crate::rpc::tui_async_ops_snapshot(WALLET_PENDING_OPS);
 
     Ok(WalletDetails {
@@ -8686,6 +9162,9 @@ fn refresh_wallet_details(
         addresses,
         recent_txs,
         pending_ops,
+        utxos: display_utxos,
+        auto_lock_collaterals: coin_control.auto_lock_collaterals,
+        utxo_health,
     })
 }
 
@@ -8986,6 +9465,19 @@ fn handle_wallet_modal_key(
     state: &mut TuiState,
     wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) {
+    if modal == WalletModal::ConfirmCollateralUnlock {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                tui_wallet_confirm_unlock_collateral(state, wallet_ops);
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                state.close_top_layer();
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if modal == WalletModal::PqSeed {
         match key.code {
             KeyCode::Esc => {
@@ -9269,8 +9761,31 @@ fn handle_base_key(
             Screen::Wallet if state.wallet_mode == WalletMode::PqVault => {
                 tui_pq_open_seed_modal(state, wallet_ops);
             }
+            Screen::Wallet
+                if state.wallet_mode == WalletMode::Standard && state.wallet_coin_control_open =>
+            {
+                open_send_modal(state);
+            }
             _ => {}
         },
+        KeyCode::Char('A') => {
+            if on_wallet
+                && state.wallet_mode == WalletMode::Standard
+                && state.wallet_coin_control_open
+            {
+                tui_wallet_toggle_auto_lock(state, wallet_ops);
+            }
+        }
+        KeyCode::Char('C') => {
+            if on_wallet
+                && state.wallet_mode == WalletMode::Standard
+                && state.wallet_coin_control_open
+                && !state.wallet_selected_inputs.is_empty()
+            {
+                state.wallet_selected_inputs.clear();
+                state.toast(ToastTone::Info, "Cleared selected UTXOs");
+            }
+        }
         KeyCode::Tab | KeyCode::Right => state.cycle_screen(),
         KeyCode::BackTab | KeyCode::Left => state.cycle_screen_reverse(),
         KeyCode::Char('a') => state.toggle_advanced(),
@@ -9280,15 +9795,28 @@ fn handle_base_key(
                 state.cycle_logs_min_level();
             }
         }
-        KeyCode::Char(' ') => {
-            if state.screen == Screen::Logs {
-                state.toggle_logs_pause();
+        KeyCode::Char(' ') => match state.screen {
+            Screen::Logs => state.toggle_logs_pause(),
+            Screen::Wallet
+                if state.wallet_mode == WalletMode::Standard && state.wallet_coin_control_open =>
+            {
+                tui_wallet_toggle_utxo_lock(state, wallet_ops);
             }
-        }
+            _ => {}
+        },
         KeyCode::Char('c') => match state.screen {
             Screen::Logs => state.clear_logs(),
             Screen::Wallet => {
-                if state.wallet_mode == WalletMode::Standard
+                if state.wallet_mode == WalletMode::Standard && state.wallet_coin_control_open {
+                    if let Some(row) = state.wallet_utxos.get(state.wallet_utxo_selected) {
+                        let outpoint = format!(
+                            "{}:{}",
+                            stats::hash256_to_hex(&row.outpoint.hash),
+                            row.outpoint.index
+                        );
+                        copy_feedback(state, &outpoint, "OutPoint");
+                    }
+                } else if state.wallet_mode == WalletMode::Standard
                     && state.wallet_pane == WalletPane::Transactions
                 {
                     if let Some(entry) = state.wallet_recent_txs.get(state.wallet_tx_selected) {
@@ -9340,7 +9868,12 @@ fn handle_base_key(
         }
         KeyCode::Char('o') => {
             if on_wallet {
-                if state.wallet_mode == WalletMode::Standard
+                if state.wallet_mode == WalletMode::Standard && state.wallet_coin_control_open {
+                    if let Some(row) = state.wallet_utxos.get(state.wallet_utxo_selected) {
+                        let txid = stats::hash256_to_hex(&row.outpoint.hash);
+                        explorer_feedback(state, &explorer_tx_url(&txid));
+                    }
+                } else if state.wallet_mode == WalletMode::Standard
                     && state.wallet_pane == WalletPane::Transactions
                 {
                     if let Some(entry) = state.wallet_recent_txs.get(state.wallet_tx_selected) {
@@ -9358,6 +9891,9 @@ fn handle_base_key(
         KeyCode::Char('x') => {
             if on_wallet {
                 match state.wallet_mode {
+                    WalletMode::Standard if state.wallet_coin_control_open => {
+                        tui_wallet_toggle_utxo_select(state);
+                    }
                     WalletMode::Standard => open_send_modal(state),
                     WalletMode::SspMultisig => tui_ssp_open_send_modal(state),
                     WalletMode::PqVault => tui_pq_open_sweep_modal(state),
@@ -9370,8 +9906,12 @@ fn handle_base_key(
             }
         }
         KeyCode::Char('u') => {
-            if on_wallet && state.wallet_mode == WalletMode::PqVault {
-                toggle_pq_show_archived(state);
+            if on_wallet {
+                match state.wallet_mode {
+                    WalletMode::Standard => state.toggle_wallet_coin_control(),
+                    WalletMode::PqVault => toggle_pq_show_archived(state),
+                    WalletMode::SspMultisig => {}
+                }
             }
         }
         // Watch-only import exists in the Standard (t/z) wallet only.
@@ -9490,6 +10030,7 @@ fn action_supports_link(action: UiButtonAction) -> bool {
         action,
         UiButtonAction::WalletSelectAddress(_)
             | UiButtonAction::WalletSelectTx(_)
+            | UiButtonAction::WalletSelectUtxo(_)
             | UiButtonAction::SspSelectAddress(_)
             | UiButtonAction::PqSelectVault(_)
             | UiButtonAction::PoolSelect(_)
@@ -9517,6 +10058,7 @@ fn apply_scroll(state: &mut TuiState, target: ScrollTarget, up: bool) {
         }
         ScrollTarget::WalletAddresses => state.wallet_move_selection(step),
         ScrollTarget::WalletTxs => state.wallet_tx_move_selection(step),
+        ScrollTarget::WalletUtxos => state.wallet_utxo_move_selection(step),
         ScrollTarget::SspAddresses => state.ssp_move_selection(step),
         ScrollTarget::PqVaults => state.pq_move_selection(step),
         ScrollTarget::SetupDataSets => {
@@ -9851,6 +10393,9 @@ fn draw(
         Layer::Wallet(WalletModal::PqSeed) => draw_wallet_pq_seed_modal(frame, state),
         Layer::Wallet(WalletModal::PqRecover) => draw_wallet_pq_recover_modal(frame, state),
         Layer::Wallet(WalletModal::ImportWatch) => draw_wallet_import_watch_modal(frame, state),
+        Layer::Wallet(WalletModal::ConfirmCollateralUnlock) => {
+            draw_wallet_confirm_collateral_unlock_modal(frame, state);
+        }
     }
 
     // Suppress floating toasts while the QR popup is open so they never cover the QR quiet zone.
@@ -11028,6 +11573,8 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("x", "Send / sweep"),
             ("n  N", "New address / vault"),
             ("i", "Watch-only (Standard)"),
+            ("u", "UTXOs / Coin Control"),
+            ("Space  x", "Lock / select UTXO"),
             ("T", "Focus txs (Standard)"),
             ("r  k", "Relay / QR step (2-of-2)"),
             ("S  R", "Seed / recover (PQ)"),
@@ -15543,9 +16090,19 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
             );
             row.pill(
                 state,
-                "Send (x)",
+                if state.wallet_coin_control_open {
+                    "Send (S)"
+                } else {
+                    "Send (x)"
+                },
                 UiButtonAction::WalletOpenSend,
                 PillTone::Active,
+            );
+            row.pill(
+                state,
+                "UTXOs (u)",
+                UiButtonAction::WalletToggleCoinControl,
+                tone_if(state.wallet_coin_control_open, PillTone::Active),
             );
             row.pill(
                 state,
@@ -15573,6 +16130,10 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
     }
 
     if lower.height < 3 {
+        return;
+    }
+    if state.wallet_coin_control_open {
+        draw_wallet_coin_control(frame, state, lower);
         return;
     }
     if lower.width >= 96 {
@@ -15895,6 +16456,255 @@ fn draw_wallet_ops(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         })
         .collect();
     render_lines(frame, inner, lines, style_panel());
+}
+
+fn format_compact_flux(value_zat: i64) -> String {
+    let full = crate::format_amount(i128::from(value_zat));
+    if let Some((whole, frac)) = full.split_once('.') {
+        let trimmed = frac.trim_end_matches('0');
+        let kept = if trimmed.len() < 2 {
+            &frac[..2]
+        } else {
+            trimmed
+        };
+        format!("{whole}.{kept}")
+    } else {
+        full
+    }
+}
+
+fn draw_wallet_coin_control(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
+    let theme = th();
+    let total = state.wallet_utxos.len();
+    let title = if area.width >= 68 {
+        format!("UTXOs & Coin Control ({total}) · Space lock · x select · u back")
+    } else {
+        format!("UTXOs ({total}) · u back")
+    };
+    let block = panel_block_focus(title, theme.accent, true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 16 || inner.height == 0 {
+        return;
+    }
+    if state.is_remote {
+        panel_message(
+            frame,
+            inner,
+            vec![muted_line(
+                "Remote attach mode: coin control stays on the node.",
+            )],
+        );
+        return;
+    }
+
+    let header_rows: u16 = if inner.height >= 5 {
+        2
+    } else if inner.height >= 3 {
+        1
+    } else {
+        0
+    };
+    let [header_area, list_area] =
+        Layout::vertical([Constraint::Length(header_rows), Constraint::Min(0)]).areas(inner);
+
+    if header_rows > 0 {
+        let health = &state.wallet_utxo_health;
+        let spendable_str = format_compact_flux(health.spendable_balance_zat);
+        let locked_str = format_compact_flux(health.locked_balance_zat);
+        let locked_style = if health.locked_count > 0 {
+            style_warn()
+        } else {
+            style_muted()
+        };
+        let dust_style = if health.dust_count > 0 {
+            style_warn()
+        } else {
+            style_muted()
+        };
+
+        let meter_rect = Rect::new(header_area.x, header_area.y, header_area.width, 1);
+        let meter_line = Line::from(vec![
+            Span::styled("Spendable ", style_muted()),
+            Span::styled(format!("{spendable_str} FLUX"), fg_bold(theme.success)),
+            Span::styled(" · Locked/Collateral ", style_muted()),
+            Span::styled(
+                format!("{locked_str} FLUX ({})", health.locked_count),
+                locked_style,
+            ),
+            Span::styled(" · Dust UTXOs ", style_muted()),
+            Span::styled(health.dust_count.to_string(), dust_style),
+        ]);
+        render_lines(frame, meter_rect, vec![meter_line], style_panel());
+
+        if header_rows >= 2 {
+            let controls_rect = Rect::new(header_area.x, header_area.y + 1, header_area.width, 1);
+            let mut row = PillRow::new(controls_rect);
+            let auto_label = if state.wallet_auto_lock_collaterals {
+                "Auto-Lock Collaterals: ON"
+            } else {
+                "Auto-Lock Collaterals: OFF"
+            };
+            row.pill(
+                state,
+                auto_label,
+                UiButtonAction::WalletToggleAutoLock,
+                if state.wallet_auto_lock_collaterals {
+                    PillTone::Success
+                } else {
+                    PillTone::Warning
+                },
+            );
+            let (selected_count, selected_total) = state.wallet_selected_inputs_summary();
+            if selected_count > 0 {
+                row.text(
+                    format!(
+                        "Selected: {selected_count} ({} FLUX) ",
+                        format_compact_flux(selected_total)
+                    ),
+                    fg_bold(theme.success),
+                );
+                row.pill(
+                    state,
+                    "Send (S)",
+                    UiButtonAction::WalletOpenSend,
+                    PillTone::Primary,
+                );
+                row.pill(
+                    state,
+                    "Clear (C)",
+                    UiButtonAction::WalletClearSelectedInputs,
+                    PillTone::Normal,
+                );
+            } else if row.remaining() >= 14 {
+                row.text("(A) auto-lock · Space lock · x select", style_faint());
+            }
+            frame.render_widget(
+                Paragraph::new(row.line()).style(style_panel()),
+                controls_rect,
+            );
+        }
+    }
+
+    if list_area.height == 0 {
+        return;
+    }
+    if total == 0 {
+        panel_message(
+            frame,
+            list_area,
+            vec![muted_line("No transparent wallet UTXOs found.")],
+        );
+        return;
+    }
+
+    let (content, bar) = split_scrollbar(list_area);
+    state.hit.push_scroll(list_area, ScrollTarget::WalletUtxos);
+    let view = content.height as usize;
+    state.wallet_view_rows = view.max(1);
+
+    let selected = state.wallet_utxo_selected.min(total - 1);
+    state.wallet_utxo_selected = selected;
+    let start = list_window_start(selected, total, view);
+    let width = content.width as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(view);
+    let mut hits: Vec<(Rect, UiButtonAction)> = Vec::with_capacity(view);
+    for (offset, row) in state.wallet_utxos.iter().skip(start).take(view).enumerate() {
+        let index = start + offset;
+        let is_cursor = index == selected;
+        let key = OutPointKey::from_outpoint(&row.outpoint);
+        let is_selected_input = state.wallet_selected_inputs.contains(&key);
+        let is_locked = row.lock_reason.is_some();
+
+        let amount_text = format!("{} FLUX", format_compact_flux(row.value_zat));
+        let amount_col_w = if width >= 72 { 15 } else { 12 };
+        let amount_padded = pad_left(&shorten(&amount_text, amount_col_w), amount_col_w);
+        let conf_text = if row.confirmations <= 0 {
+            "0c".to_string()
+        } else {
+            format!("{}c", row.confirmations)
+        };
+        let conf_padded = pad_left(&conf_text, 6);
+
+        let mut badge_spans: Vec<Span<'static>> = Vec::new();
+        let mut badge_width: usize = 0;
+        if let Some(tier) = row.collateral_kind.and_then(CollateralKind::tier) {
+            let badge = tier.badge();
+            let style = match tier {
+                crate::coin_control::CollateralTier::Cumulus => fg_bold(theme.brand),
+                crate::coin_control::CollateralTier::Nimbus => fg_bold(theme.violet),
+                crate::coin_control::CollateralTier::Stratus => fg_bold(theme.accent),
+            };
+            badge_spans.push(Span::raw(" "));
+            badge_spans.push(Span::styled(badge, style));
+            badge_width += 1 + text_width(badge);
+        }
+        if is_locked {
+            badge_spans.push(Span::raw(" "));
+            badge_spans.push(Span::styled("[LOCKED]", style_warn()));
+            badge_width += 1 + text_width("[LOCKED]");
+        }
+        if is_selected_input {
+            badge_spans.push(Span::raw(" "));
+            badge_spans.push(Span::styled("[SELECTED]", style_ok()));
+            badge_width += 1 + text_width("[SELECTED]");
+        }
+
+        let fixed_left = 2 + amount_col_w + 1 + 6 + 1;
+        let addr_budget = width.saturating_sub(fixed_left + badge_width + 1);
+        let short_addr = if addr_budget >= 6 {
+            shorten_middle(&row.address, addr_budget)
+        } else {
+            String::new()
+        };
+        let addr_pad = addr_budget.saturating_sub(text_width(&short_addr));
+
+        let mut spans = vec![
+            Span::styled(if is_cursor { "▸ " } else { "  " }, style_key()),
+            Span::styled(
+                amount_padded,
+                if is_locked {
+                    style_warn()
+                } else {
+                    fg(theme.success)
+                },
+            ),
+            Span::raw(" "),
+            Span::styled(conf_padded, style_muted()),
+            Span::raw(" "),
+            Span::styled(short_addr, style_text()),
+        ];
+        if addr_pad > 0 {
+            spans.push(Span::raw(" ".repeat(addr_pad)));
+        }
+        spans.extend(badge_spans);
+
+        let line = Line::from(spans);
+        lines.push(if is_cursor {
+            line.style(style_selected())
+        } else {
+            line
+        });
+        hits.push((
+            Rect::new(content.x, content.y + offset as u16, content.width, 1),
+            UiButtonAction::WalletSelectUtxo(index),
+        ));
+    }
+    for (rect, action) in hits {
+        state.register_button(rect, action);
+    }
+    render_lines(frame, content, lines, style_panel());
+    render_vertical_scrollbar(frame, bar, total, start, view);
+}
+
+fn pad_left(text: &str, width: usize) -> String {
+    let w = text_width(text);
+    if w >= width {
+        text.to_string()
+    } else {
+        format!("{}{text}", " ".repeat(width - w))
+    }
 }
 
 // --- 2-of-2 Mobile Multisig (SSP-Compatible) -------------------------------------------------
@@ -16984,22 +17794,31 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let form = state.wallet_send_form.clone();
     let body_w = areas.body.width as usize;
     let mut stack = RowStack::new(areas.body);
+    let (selected_count, selected_total) = state.wallet_selected_inputs_summary();
+    let from_summary = if selected_count > 0 {
+        format!(
+            "Manual Coin Control · {selected_count} selected ({} FLUX)",
+            crate::format_amount(i128::from(selected_total))
+        )
+    } else {
+        let spendable_zat = if state.wallet_utxo_health.total_utxos > 0 {
+            Some(state.wallet_utxo_health.spendable_balance_zat)
+        } else {
+            state
+                .wallet_transparent
+                .as_ref()
+                .map(|bucket| bucket.confirmed)
+        };
+        format!(
+            "Standard wallet · {} FLUX spendable",
+            fmt_opt_amount(spendable_zat)
+        )
+    };
     stack.push(kv_line(
         "From",
         FORM_LABEL_W,
         vec![Span::styled(
-            shorten(
-                &format!(
-                    "Standard wallet · {} FLUX spendable",
-                    fmt_opt_amount(
-                        state
-                            .wallet_transparent
-                            .as_ref()
-                            .map(|bucket| bucket.confirmed)
-                    )
-                ),
-                body_w.saturating_sub(FORM_LABEL_W),
-            ),
+            shorten(&from_summary, body_w.saturating_sub(FORM_LABEL_W)),
             style_text(),
         )],
     ));
@@ -17052,6 +17871,110 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
         "Tab switches field",
+    );
+}
+
+fn draw_wallet_confirm_collateral_unlock_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let (width, height) = modal_dimensions(frame.area(), 76, 14);
+    let inner = begin_modal(
+        frame,
+        state,
+        "Unlock FluxNode Collateral?",
+        th().warning,
+        width,
+        height,
+        false,
+    );
+    if inner.width < 24 || inner.height < 4 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    let mut stack = RowStack::new(areas.body);
+    stack.push(Line::from(Span::styled(
+        shorten(
+            "WARNING: Unlocking a FluxNode collateral allows it to be spent.",
+            body_w,
+        ),
+        style_warn(),
+    )));
+    stack.push(Line::from(Span::styled(
+        shorten(
+            "Spending an active collateral takes your FluxNode offline.",
+            body_w,
+        ),
+        style_muted(),
+    )));
+    stack.blank();
+    if let Some(prompt) = state.wallet_confirm_unlock_collateral.as_ref() {
+        let tier_label = prompt
+            .collateral_kind
+            .tier()
+            .map(|tier| format!("{} {}", tier.label(), tier.badge()))
+            .unwrap_or_else(|| "FluxNode Collateral".to_string());
+        let protection = match prompt.collateral_kind {
+            CollateralKind::ActiveFluxNodeCollateral { .. } => "Active on-chain FluxNode",
+            CollateralKind::ExactTierAmountCollateral { .. } => "Exact tier collateral amount",
+        };
+        let outpoint_str = format!(
+            "{}:{}",
+            stats::hash256_to_hex(&prompt.outpoint.hash),
+            prompt.outpoint.index
+        );
+        stack.push(kv_line(
+            "Tier",
+            FORM_LABEL_W,
+            vec![Span::styled(
+                shorten(
+                    &format!("{tier_label} ({protection})"),
+                    body_w.saturating_sub(FORM_LABEL_W),
+                ),
+                style_text(),
+            )],
+        ));
+        stack.push(kv_line(
+            "Amount",
+            FORM_LABEL_W,
+            vec![Span::styled(
+                format!(
+                    "{} FLUX",
+                    crate::format_amount(i128::from(prompt.value_zat))
+                ),
+                style_warn(),
+            )],
+        ));
+        stack.push(kv_line(
+            "OutPoint",
+            FORM_LABEL_W,
+            vec![Span::styled(
+                shorten_middle(&outpoint_str, body_w.saturating_sub(FORM_LABEL_W)),
+                style_muted(),
+            )],
+        ));
+        stack.push(kv_line(
+            "Address",
+            FORM_LABEL_W,
+            vec![Span::styled(
+                shorten_middle(&prompt.address, body_w.saturating_sub(FORM_LABEL_W)),
+                style_text(),
+            )],
+        ));
+    }
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &[
+            (
+                "Unlock Collateral (y)",
+                UiButtonAction::ModalSubmit,
+                PillTone::Danger,
+            ),
+            ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ],
+        "Press y to confirm unlock",
     );
 }
 
@@ -19809,6 +20732,7 @@ mod tests {
                         WalletModal::PqSeed,
                         WalletModal::PqRecover,
                         WalletModal::ImportWatch,
+                        WalletModal::ConfirmCollateralUnlock,
                     ] {
                         h.state.wallet_modal = Some(modal);
                         h.state.wallet_status = Some("Invalid amount: example status".to_string());
@@ -22168,5 +23092,195 @@ mod tests {
             text.contains("v2 (a1b2c3d4e5f60718)"),
             "detail footer missing v2 session_id:\n{text}"
         );
+    }
+
+    #[test]
+    fn wallet_coin_control_renders_badges_and_handles_lock_select_and_confirm_modal() {
+        use crate::coin_control::{
+            CollateralTier, CUMULUS_COLLATERAL_ZAT, NIMBUS_COLLATERAL_ZAT, STRATUS_COLLATERAL_ZAT,
+        };
+        use fluxd_fluxnode::storage::FluxnodeStatus;
+
+        let mut h = Harness::new("wallet-coin-control");
+        populate(&mut h.state, 0);
+        h.state.set_screen(Screen::Wallet);
+        h.state.wallet_mode = WalletMode::Standard;
+        h.state.wallet_auto_lock_collaterals = true;
+        h.state.wallet_utxos = vec![
+            WalletUtxoDisplayRow {
+                outpoint: OutPoint {
+                    hash: [0x11; 32],
+                    index: 0,
+                },
+                address: sample_address(1),
+                value_zat: CUMULUS_COLLATERAL_ZAT,
+                confirmations: 240,
+                is_coinbase: false,
+                spendable_keys: true,
+                collateral_kind: Some(CollateralKind::ActiveFluxNodeCollateral {
+                    tier: Some(CollateralTier::Cumulus),
+                    status: FluxnodeStatus::Confirmed,
+                }),
+                lock_reason: Some(LockReason::ActiveFluxNodeCollateral {
+                    tier: Some(CollateralTier::Cumulus),
+                    status: FluxnodeStatus::Confirmed,
+                }),
+            },
+            WalletUtxoDisplayRow {
+                outpoint: OutPoint {
+                    hash: [0x22; 32],
+                    index: 0,
+                },
+                address: sample_address(2),
+                value_zat: NIMBUS_COLLATERAL_ZAT,
+                confirmations: 80,
+                is_coinbase: false,
+                spendable_keys: true,
+                collateral_kind: Some(CollateralKind::ExactTierAmountCollateral {
+                    tier: CollateralTier::Nimbus,
+                }),
+                lock_reason: Some(LockReason::ExactTierAmountCollateral {
+                    tier: CollateralTier::Nimbus,
+                }),
+            },
+            WalletUtxoDisplayRow {
+                outpoint: OutPoint {
+                    hash: [0x33; 32],
+                    index: 0,
+                },
+                address: sample_address(3),
+                value_zat: STRATUS_COLLATERAL_ZAT,
+                confirmations: 12,
+                is_coinbase: false,
+                spendable_keys: true,
+                collateral_kind: Some(CollateralKind::ExactTierAmountCollateral {
+                    tier: CollateralTier::Stratus,
+                }),
+                lock_reason: Some(LockReason::ExactTierAmountCollateral {
+                    tier: CollateralTier::Stratus,
+                }),
+            },
+            WalletUtxoDisplayRow {
+                outpoint: OutPoint {
+                    hash: [0x44; 32],
+                    index: 1,
+                },
+                address: sample_address(4),
+                value_zat: 500, // dust
+                confirmations: 5,
+                is_coinbase: false,
+                spendable_keys: true,
+                collateral_kind: None,
+                lock_reason: None,
+            },
+            WalletUtxoDisplayRow {
+                outpoint: OutPoint {
+                    hash: [0x55; 32],
+                    index: 0,
+                },
+                address: sample_address(5),
+                value_zat: 25 * fluxd_consensus::money::COIN,
+                confirmations: 10,
+                is_coinbase: false,
+                spendable_keys: true,
+                collateral_kind: None,
+                lock_reason: None,
+            },
+        ];
+        h.state.recompute_wallet_utxo_health();
+
+        // Press `u` to open the UTXOs / Coin Control view.
+        h.key(KeyCode::Char('u'));
+        assert!(h.state.wallet_coin_control_open);
+
+        // Render across narrow, standard, and wide breakpoints and verify header meter + badges.
+        for (width, height) in [(80u16, 24u16), (120, 32), (160, 48)] {
+            let text = h.render(width, height);
+            assert!(
+                text.contains("Spendable") && text.contains("Locked/Collateral"),
+                "header meter missing at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("Dust UTXOs"),
+                "dust meter missing at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("Auto-Lock Collaterals: ON"),
+                "auto-lock indicator missing at {width}x{height}:\n{text}"
+            );
+            for badge in ["[CUMULUS]", "[NIMBUS]", "[STRATUS]", "[LOCKED]"] {
+                assert!(
+                    text.contains(badge),
+                    "badge {badge} missing at {width}x{height}:\n{text}"
+                );
+            }
+        }
+
+        // Trying to select a locked FluxNode collateral with `x` is refused.
+        assert_eq!(h.state.wallet_utxo_selected, 0);
+        h.key(KeyCode::Char('x'));
+        assert!(h.state.wallet_selected_inputs.is_empty());
+
+        // Pressing Space on a FluxNode collateral opens the confirmation modal rather than unlocking immediately.
+        h.key(KeyCode::Char(' '));
+        assert_eq!(
+            h.state.wallet_modal,
+            Some(WalletModal::ConfirmCollateralUnlock)
+        );
+        assert!(h.state.wallet_utxos[0].lock_reason.is_some());
+        let modal_text = h.render(100, 28);
+        assert!(modal_text.contains("Unlock FluxNode Collateral?"));
+        assert!(modal_text.contains("[CUMULUS]"));
+
+        // Pressing `n` or `Esc` cancels and preserves the lock (modal isolation).
+        h.key(KeyCode::Char('n'));
+        assert_eq!(h.state.wallet_modal, None);
+        assert!(h.state.wallet_utxos[0].lock_reason.is_some());
+
+        // Pressing Space again and confirming with `y` unlocks the collateral.
+        h.key(KeyCode::Char(' '));
+        assert_eq!(
+            h.state.wallet_modal,
+            Some(WalletModal::ConfirmCollateralUnlock)
+        );
+        h.key(KeyCode::Char('y'));
+        assert_eq!(h.state.wallet_modal, None);
+        assert!(h.state.wallet_utxos[0].lock_reason.is_none());
+
+        // Move down to the regular spendable 25 FLUX UTXO (index 4), select with `x`, then lock with `Space`.
+        h.key(KeyCode::End);
+        assert_eq!(h.state.wallet_utxo_selected, 4);
+        h.key(KeyCode::Char('x'));
+        assert_eq!(h.state.wallet_selected_inputs.len(), 1);
+        let selected_render = h.render(100, 28);
+        assert!(selected_render.contains("[SELECTED]"));
+
+        // Opening Send modal (`S`) displays manual coin control selection summary.
+        h.key(KeyCode::Char('S'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::Send));
+        let send_modal_text = h.render(100, 28);
+        assert!(send_modal_text.contains("Manual Coin Control"));
+        h.key(KeyCode::Esc);
+        assert_eq!(h.state.wallet_modal, None);
+
+        // Locking the selected regular UTXO with `Space` locks it immediately and clears its selection.
+        h.key(KeyCode::Char(' '));
+        assert!(h.state.wallet_utxos[4].lock_reason.is_some());
+        assert!(h.state.wallet_selected_inputs.is_empty());
+
+        // Unlocking a regular (non-collateral) UTXO with `Space` unlocks immediately without collateral modal.
+        h.key(KeyCode::Char(' '));
+        assert_eq!(h.state.wallet_modal, None);
+        assert!(h.state.wallet_utxos[4].lock_reason.is_none());
+
+        // `A` toggles Auto-Lock Collaterals OFF and reflects immediately in the header.
+        h.key(KeyCode::Char('A'));
+        assert!(!h.state.wallet_auto_lock_collaterals);
+        let off_render = h.render(100, 28);
+        assert!(off_render.contains("Auto-Lock Collaterals: OFF"));
+
+        // Pressing `u` closes Coin Control view and returns to normal Addresses/Transactions view.
+        h.key(KeyCode::Char('u'));
+        assert!(!h.state.wallet_coin_control_open);
     }
 }

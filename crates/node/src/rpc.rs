@@ -76,6 +76,11 @@ use fluxd_script::standard::{classify_script_pubkey, ScriptType};
 use primitive_types::U256;
 use secp256k1::{ecdsa::RecoverableSignature, Message, PublicKey, Secp256k1, SecretKey};
 
+use crate::coin_control::{
+    classify_collateral, lookup_active_fluxnode, CoinControlStore, CoinControlUtxo,
+    CoinSelectionOptions, CollateralKind, CollateralTier, LockReason, DEFAULT_DUST_THRESHOLD_ZAT,
+    SMALL_UTXO_THRESHOLD_ZAT,
+};
 use crate::fee_estimator::FeeEstimator;
 use crate::mempool::{build_mempool_entry, Mempool, MempoolErrorKind, MempoolPolicy};
 use crate::p2p::{NetTotals, PeerKind, PeerRegistry};
@@ -141,6 +146,8 @@ const RPC_METHODS: &[&str] = &[
     "listunspent",
     "lockunspent",
     "listlockunspent",
+    "getcoincontrol",
+    "setautolockcollaterals",
     "listaddressgroupings",
     "getwalletinfo",
     "encryptwallet",
@@ -1724,8 +1731,17 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             rpc_getreceivedbyaddress(chainstate, mempool, wallet, params, chain_params)
         }
         "listunspent" => rpc_listunspent(chainstate, mempool, wallet, params, chain_params),
-        "lockunspent" => rpc_lockunspent(wallet, params),
-        "listlockunspent" => rpc_listlockunspent(wallet, params),
+        "lockunspent" => rpc_lockunspent(chainstate, mempool, wallet, params),
+        "listlockunspent" => rpc_listlockunspent(chainstate, mempool, wallet, params),
+        "getcoincontrol" => rpc_getcoincontrol(
+            chainstate,
+            mempool,
+            mempool_policy,
+            wallet,
+            params,
+            chain_params,
+        ),
+        "setautolockcollaterals" => rpc_setautolockcollaterals(wallet, params),
         "listaddressgroupings" => {
             rpc_listaddressgroupings(chainstate, mempool, wallet, params, chain_params)
         }
@@ -2796,7 +2812,86 @@ fn parse_outpoint_list(value: &Value) -> Result<Vec<OutPoint>, RpcError> {
     Ok(out)
 }
 
-fn rpc_lockunspent(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, RpcError> {
+fn lock_reason_for_utxo<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    coin_control: &CoinControlStore,
+    outpoint: &OutPoint,
+    value: i64,
+) -> Result<Option<LockReason>, RpcError> {
+    let mut lookup_err: Option<RpcError> = None;
+    let reason =
+        coin_control.is_locked_with_info(outpoint, value, |op| {
+            match lookup_active_fluxnode(chainstate, op) {
+                Ok(info) => info,
+                Err(err) => {
+                    lookup_err = Some(map_internal(err));
+                    None
+                }
+            }
+        });
+    if let Some(err) = lookup_err {
+        return Err(err);
+    }
+    Ok(reason)
+}
+
+fn outpoint_is_collateral<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    outpoint: &OutPoint,
+) -> Result<bool, RpcError> {
+    if lookup_active_fluxnode(chainstate, outpoint)
+        .map_err(map_internal)?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    if let Some(entry) = chainstate.utxo_entry(outpoint).map_err(map_internal)? {
+        if CollateralTier::from_amount(entry.value).is_some() {
+            return Ok(true);
+        }
+    }
+    let mempool_guard = mempool
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
+    if mempool_guard.fluxnode_tx_for_collateral(outpoint).is_some() {
+        return Ok(true);
+    }
+    Ok(mempool_guard
+        .prevout(outpoint)
+        .is_some_and(|prevout| CollateralTier::from_amount(prevout.value).is_some()))
+}
+
+fn build_coin_control_utxos<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    utxos: &[WalletUtxoRow],
+    owned_script_set: &HashSet<Vec<u8>>,
+    network: Network,
+) -> Result<Vec<CoinControlUtxo>, RpcError> {
+    let mut out = Vec::with_capacity(utxos.len());
+    for row in utxos {
+        let active_fluxnode =
+            lookup_active_fluxnode(chainstate, &row.outpoint).map_err(map_internal)?;
+        let address = script_pubkey_to_address(&row.script_pubkey, network);
+        out.push(CoinControlUtxo {
+            outpoint: row.outpoint.clone(),
+            value: row.value,
+            confirmations: row.confirmations,
+            is_coinbase: row.is_coinbase,
+            address,
+            spendable_keys: owned_script_set.contains(&row.script_pubkey),
+            active_fluxnode,
+        });
+    }
+    Ok(out)
+}
+
+fn rpc_lockunspent<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
     if params.is_empty() || params.len() > 2 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -2810,12 +2905,13 @@ fn rpc_lockunspent(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, 
         Some(value) => parse_outpoint_list(value)?,
     };
 
-    let mut guard = wallet
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-
     if unlock && outputs.is_empty() {
-        guard.unlock_all_outpoints();
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard
+            .unlock_all_manual_outpoints()
+            .map_err(map_wallet_error)?;
         return Ok(Value::Bool(true));
     }
     if !unlock && outputs.is_empty() {
@@ -2826,35 +2922,277 @@ fn rpc_lockunspent(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, 
     }
 
     if unlock {
+        let mut unlock_specs = Vec::with_capacity(outputs.len());
         for outpoint in outputs {
-            guard.unlock_outpoint(&outpoint);
+            let is_collateral = outpoint_is_collateral(chainstate, mempool, &outpoint)?;
+            unlock_specs.push((outpoint, is_collateral));
         }
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard
+            .unlock_outpoints_with_overrides(unlock_specs)
+            .map_err(map_wallet_error)?;
     } else {
-        for outpoint in outputs {
-            guard.lock_outpoint(outpoint);
-        }
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard
+            .lock_outpoints_with_reason(outputs, "manual lock")
+            .map_err(map_wallet_error)?;
     }
     Ok(Value::Bool(true))
 }
 
-fn rpc_listlockunspent(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, RpcError> {
-    ensure_no_params(&params)?;
-    let mut locked = wallet
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?
-        .locked_outpoints();
-    locked.sort_by(|a, b| a.hash.cmp(&b.hash).then_with(|| a.index.cmp(&b.index)));
+fn rpc_listlockunspent<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "listlockunspent expects 0 or 1 parameter",
+        ));
+    }
+    let include_metadata = match params.first() {
+        Some(value) if !value.is_null() => parse_bool(value)?,
+        _ => false,
+    };
+
+    let (scripts, owned_scripts, coin_control, network) = {
+        let guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        let scripts = guard
+            .all_script_pubkeys_including_watchonly()
+            .map_err(map_wallet_error)?;
+        let owned_scripts = guard.all_script_pubkeys().map_err(map_wallet_error)?;
+        (
+            scripts,
+            owned_scripts,
+            guard.coin_control().clone(),
+            guard.network(),
+        )
+    };
+    let owned_script_set: HashSet<Vec<u8>> = owned_scripts.into_iter().collect();
+    let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true)?;
+    let cc_utxos = build_coin_control_utxos(chainstate, &utxos, &owned_script_set, network)?;
+    let locked = coin_control.list_locked(&cc_utxos);
+
     Ok(Value::Array(
         locked
             .into_iter()
-            .map(|outpoint| {
-                json!({
-                    "txid": hash256_to_hex(&outpoint.hash),
-                    "vout": outpoint.index,
-                })
+            .map(|entry| {
+                if !include_metadata {
+                    return json!({
+                        "txid": hash256_to_hex(&entry.outpoint.hash),
+                        "vout": entry.outpoint.index,
+                    });
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "txid".to_string(),
+                    Value::String(hash256_to_hex(&entry.outpoint.hash)),
+                );
+                obj.insert(
+                    "vout".to_string(),
+                    Value::Number(entry.outpoint.index.into()),
+                );
+                obj.insert(
+                    "reason".to_string(),
+                    Value::String(entry.reason.description()),
+                );
+                obj.insert(
+                    "reason_code".to_string(),
+                    Value::String(entry.reason.code().to_string()),
+                );
+                obj.insert(
+                    "auto_locked".to_string(),
+                    Value::Bool(!entry.reason.is_manual()),
+                );
+                obj.insert(
+                    "active_fluxnode".to_string(),
+                    Value::Bool(entry.active_fluxnode),
+                );
+                if let Some(tier) = entry.collateral_tier {
+                    obj.insert(
+                        "collateral_tier".to_string(),
+                        Value::String(tier.as_str().to_string()),
+                    );
+                }
+                if let Some(value_zat) = entry.value_zat {
+                    obj.insert("amount".to_string(), amount_to_value(value_zat));
+                    obj.insert("amount_zat".to_string(), Value::Number(value_zat.into()));
+                }
+                if let Some(locked_at) = entry.reason.locked_at_unix() {
+                    obj.insert("locked_at".to_string(), Value::Number(locked_at.into()));
+                }
+                Value::Object(obj)
             })
             .collect(),
     ))
+}
+
+fn rpc_setautolockcollaterals(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if params.len() != 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "setautolockcollaterals expects 1 parameter",
+        ));
+    }
+    let enabled = parse_bool(&params[0])?;
+    wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?
+        .set_auto_lock_collaterals(enabled)
+        .map_err(map_wallet_error)?;
+    Ok(json!({ "auto_lock_collaterals": enabled }))
+}
+
+fn rpc_getcoincontrol<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "getcoincontrol expects 0 or 1 parameter",
+        ));
+    }
+    let include_watchonly = match params.first() {
+        Some(value) if !value.is_null() => parse_bool(value)?,
+        _ => false,
+    };
+
+    let (scripts, owned_scripts, coin_control) = {
+        let guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        let scripts = if include_watchonly {
+            guard
+                .all_script_pubkeys_including_watchonly()
+                .map_err(map_wallet_error)?
+        } else {
+            guard.all_script_pubkeys().map_err(map_wallet_error)?
+        };
+        let owned_scripts = guard.all_script_pubkeys().map_err(map_wallet_error)?;
+        (scripts, owned_scripts, guard.coin_control().clone())
+    };
+    let owned_script_set: HashSet<Vec<u8>> = owned_scripts.into_iter().collect();
+
+    let mut utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true)?;
+    utxos.sort_by(|a, b| {
+        a.height
+            .cmp(&b.height)
+            .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
+            .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
+    });
+    let cc_utxos =
+        build_coin_control_utxos(chainstate, &utxos, &owned_script_set, chain_params.network)?;
+    let report = coin_control
+        .analyze_fragmentation_with_fee_rate(&cc_utxos, mempool_policy.min_relay_fee_per_kb);
+
+    let mut utxo_entries = Vec::with_capacity(cc_utxos.len());
+    for utxo in &cc_utxos {
+        let collateral = classify_collateral(utxo.value, utxo.active_fluxnode);
+        let lock_reason =
+            coin_control.is_locked_with_info(&utxo.outpoint, utxo.value, |_| utxo.active_fluxnode);
+        let locked = lock_reason.is_some();
+        let spendable = utxo.spendable_keys && !locked && utxo.is_mature() && utxo.value > 0;
+        let is_dust = utxo.value > 0 && utxo.value <= DEFAULT_DUST_THRESHOLD_ZAT;
+        let is_small =
+            utxo.value > DEFAULT_DUST_THRESHOLD_ZAT && utxo.value < SMALL_UTXO_THRESHOLD_ZAT;
+
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "txid".to_string(),
+            Value::String(hash256_to_hex(&utxo.outpoint.hash)),
+        );
+        obj.insert(
+            "vout".to_string(),
+            Value::Number(utxo.outpoint.index.into()),
+        );
+        if let Some(address) = &utxo.address {
+            obj.insert("address".to_string(), Value::String(address.clone()));
+        }
+        obj.insert("amount".to_string(), amount_to_value(utxo.value));
+        obj.insert("amount_zat".to_string(), Value::Number(utxo.value.into()));
+        obj.insert(
+            "confirmations".to_string(),
+            Value::Number(utxo.confirmations.into()),
+        );
+        obj.insert("generated".to_string(), Value::Bool(utxo.is_coinbase));
+        obj.insert("spendable".to_string(), Value::Bool(spendable));
+        obj.insert("locked".to_string(), Value::Bool(locked));
+        if let Some(reason) = &lock_reason {
+            obj.insert(
+                "lock_reason".to_string(),
+                Value::String(reason.description()),
+            );
+            obj.insert(
+                "lock_reason_code".to_string(),
+                Value::String(reason.code().to_string()),
+            );
+            obj.insert("auto_locked".to_string(), Value::Bool(!reason.is_manual()));
+        } else {
+            obj.insert("auto_locked".to_string(), Value::Bool(false));
+        }
+        if let Some(kind) = collateral {
+            if let Some(tier) = kind.tier() {
+                obj.insert(
+                    "collateral_tier".to_string(),
+                    Value::String(tier.as_str().to_string()),
+                );
+            }
+            obj.insert(
+                "collateral_kind".to_string(),
+                Value::String(kind.kind_code().to_string()),
+            );
+            obj.insert("active_fluxnode".to_string(), Value::Bool(kind.is_active()));
+        } else {
+            obj.insert("active_fluxnode".to_string(), Value::Bool(false));
+        }
+        obj.insert("dust".to_string(), Value::Bool(is_dust));
+        obj.insert("small".to_string(), Value::Bool(is_small));
+        utxo_entries.push(Value::Object(obj));
+    }
+
+    Ok(json!({
+        "auto_lock_collaterals": coin_control.auto_lock_collaterals,
+        "total_utxos": report.total_utxos,
+        "locked_count": report.locked_count,
+        "manual_locked_count": report.manual_locked_count,
+        "collateral_count": report.collateral_count,
+        "active_collateral_count": report.active_collateral_count,
+        "exact_amount_collateral_count": report.exact_amount_collateral_count,
+        "spendable_count": report.spendable_count,
+        "dust_count": report.dust_count,
+        "small_utxo_count": report.small_utxo_count,
+        "locked_balance": amount_to_value(report.locked_balance_zat),
+        "locked_balance_zat": report.locked_balance_zat,
+        "collateral_balance": amount_to_value(report.collateral_balance_zat),
+        "collateral_balance_zat": report.collateral_balance_zat,
+        "spendable_balance": amount_to_value(report.spendable_balance_zat),
+        "spendable_balance_zat": report.spendable_balance_zat,
+        "dust_balance": amount_to_value(report.dust_balance_zat),
+        "dust_balance_zat": report.dust_balance_zat,
+        "small_utxo_balance": amount_to_value(report.small_utxo_balance_zat),
+        "small_utxo_balance_zat": report.small_utxo_balance_zat,
+        "consolidatable_count": report.consolidatable_count,
+        "consolidation_estimated_bytes": report.consolidation_estimated_bytes,
+        "consolidation_estimated_fee": amount_to_value(report.consolidation_estimated_fee_zat),
+        "consolidation_estimated_fee_zat": report.consolidation_estimated_fee_zat,
+        "utxos": utxo_entries,
+    }))
 }
 
 fn rpc_listaddressgroupings<S: fluxd_storage::KeyValueStore>(
@@ -3821,7 +4159,7 @@ fn rpc_getbalance<S: fluxd_storage::KeyValueStore>(
         Some(Value::Null) | None => false,
         Some(_) => false,
     };
-    let (scripts, locked_outpoints) = {
+    let (scripts, coin_control) = {
         let guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -3832,10 +4170,9 @@ fn rpc_getbalance<S: fluxd_storage::KeyValueStore>(
         } else {
             guard.all_script_pubkeys().map_err(map_wallet_error)?
         };
-        let locked = guard.locked_outpoints();
-        (scripts, locked)
+        let coin_control = guard.coin_control().clone();
+        (scripts, coin_control)
     };
-    let locked_set: HashSet<OutPoint> = locked_outpoints.into_iter().collect();
     let include_mempool_outputs = minconf == 0;
     let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, include_mempool_outputs)?;
     let mut total: i64 = 0;
@@ -3846,7 +4183,7 @@ fn rpc_getbalance<S: fluxd_storage::KeyValueStore>(
         if utxo.is_coinbase && utxo.confirmations < COINBASE_MATURITY {
             continue;
         }
-        if locked_set.contains(&utxo.outpoint) {
+        if lock_reason_for_utxo(chainstate, &coin_control, &utxo.outpoint, utxo.value)?.is_some() {
             continue;
         }
         total = total
@@ -3863,23 +4200,22 @@ fn rpc_getunconfirmedbalance<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
-    let (scripts, locked_outpoints) = {
+    let (scripts, coin_control) = {
         let guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         (
             guard.all_script_pubkeys().map_err(map_wallet_error)?,
-            guard.locked_outpoints(),
+            guard.coin_control().clone(),
         )
     };
-    let locked_set: HashSet<OutPoint> = locked_outpoints.into_iter().collect();
     let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true)?;
     let mut total: i64 = 0;
     for utxo in utxos {
         if utxo.confirmations != 0 {
             continue;
         }
-        if locked_set.contains(&utxo.outpoint) {
+        if lock_reason_for_utxo(chainstate, &coin_control, &utxo.outpoint, utxo.value)?.is_some() {
             continue;
         }
         total = total
@@ -5910,10 +6246,10 @@ fn rpc_listunspent<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
     chain_params: &ChainParams,
 ) -> Result<Value, RpcError> {
-    if params.len() > 3 {
+    if params.len() > 4 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "listunspent expects 0 to 3 parameters",
+            "listunspent expects 0 to 4 parameters",
         ));
     }
     let minconf = match params.first() {
@@ -5967,7 +6303,12 @@ fn rpc_listunspent<S: fluxd_storage::KeyValueStore>(
         }
     };
 
-    let (scripts, owned_scripts, locked_outpoints) = {
+    let include_locked = match params.get(3) {
+        None | Some(Value::Null) => false,
+        Some(value) => parse_bool(value)?,
+    };
+
+    let (scripts, owned_scripts, coin_control) = {
         let guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -5975,30 +6316,36 @@ fn rpc_listunspent<S: fluxd_storage::KeyValueStore>(
             .scripts_for_filter(&addresses)
             .map_err(map_wallet_error)?;
         let owned_scripts = guard.all_script_pubkeys().map_err(map_wallet_error)?;
-        let locked_outpoints = guard.locked_outpoints();
-        (scripts, owned_scripts, locked_outpoints)
+        let coin_control = guard.coin_control().clone();
+        (scripts, owned_scripts, coin_control)
     };
     let owned_script_set: HashSet<Vec<u8>> = owned_scripts.into_iter().collect();
-    let locked_set: HashSet<OutPoint> = locked_outpoints.into_iter().collect();
 
     let include_mempool_outputs = minconf == 0;
-    let mut utxos = collect_wallet_utxos(chainstate, mempool, &scripts, include_mempool_outputs)?;
-    utxos.retain(|utxo| {
-        if locked_set.contains(&utxo.outpoint) {
-            return false;
-        }
+    let raw_utxos = collect_wallet_utxos(chainstate, mempool, &scripts, include_mempool_outputs)?;
+    let mut annotated: Vec<(WalletUtxoRow, Option<LockReason>, Option<CollateralKind>)> =
+        Vec::with_capacity(raw_utxos.len());
+    for utxo in raw_utxos {
         if utxo.confirmations < minconf {
-            return false;
+            continue;
         }
         if utxo.confirmations > maxconf {
-            return false;
+            continue;
         }
         if utxo.is_coinbase && utxo.confirmations < COINBASE_MATURITY {
-            return false;
+            continue;
         }
-        true
-    });
-    utxos.sort_by(|a, b| {
+        let active_fluxnode =
+            lookup_active_fluxnode(chainstate, &utxo.outpoint).map_err(map_internal)?;
+        let collateral = classify_collateral(utxo.value, active_fluxnode);
+        let lock_reason =
+            coin_control.is_locked_with_info(&utxo.outpoint, utxo.value, |_| active_fluxnode);
+        if lock_reason.is_some() && !include_locked {
+            continue;
+        }
+        annotated.push((utxo, lock_reason, collateral));
+    }
+    annotated.sort_by(|(a, _, _), (b, _, _)| {
         a.height
             .cmp(&b.height)
             .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
@@ -6008,8 +6355,8 @@ fn rpc_listunspent<S: fluxd_storage::KeyValueStore>(
     let wallet_guard = wallet
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-    let mut out = Vec::with_capacity(utxos.len());
-    for row in utxos {
+    let mut out = Vec::with_capacity(annotated.len());
+    for (row, lock_reason, collateral) in annotated {
         let address = script_pubkey_to_address(&row.script_pubkey, chain_params.network)
             .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "invalid script_pubkey"))?;
         let owned = owned_script_set.contains(&row.script_pubkey);
@@ -6046,6 +6393,22 @@ fn rpc_listunspent<S: fluxd_storage::KeyValueStore>(
             );
         }
         entry.insert("spendable".to_string(), Value::Bool(spendable));
+        entry.insert("locked".to_string(), Value::Bool(lock_reason.is_some()));
+        if let Some(reason) = lock_reason {
+            entry.insert(
+                "lock_reason".to_string(),
+                Value::String(reason.description()),
+            );
+        }
+        if let Some(kind) = collateral {
+            if let Some(tier) = kind.tier() {
+                entry.insert(
+                    "collateral_tier".to_string(),
+                    Value::String(tier.as_str().to_string()),
+                );
+            }
+            entry.insert("active_fluxnode".to_string(), Value::Bool(kind.is_active()));
+        }
         out.push(Value::Object(entry));
     }
     Ok(Value::Array(out))
@@ -6424,7 +6787,7 @@ fn rpc_getinfo<S: fluxd_storage::KeyValueStore>(
     mempool_policy: &MempoolPolicy,
 ) -> Result<Value, RpcError> {
     ensure_no_params(&rpc_params)?;
-    let (scripts, locked_outpoints, keypool_oldest, keypool_size, unlocked_until, encrypted) = {
+    let (scripts, coin_control, keypool_oldest, keypool_size, unlocked_until, encrypted) = {
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -6432,14 +6795,13 @@ fn rpc_getinfo<S: fluxd_storage::KeyValueStore>(
         let unlocked_until = if encrypted { guard.unlocked_until() } else { 0 };
         (
             guard.all_script_pubkeys().map_err(map_wallet_error)?,
-            guard.locked_outpoints(),
+            guard.coin_control().clone(),
             guard.keypool_oldest(),
             guard.keypool_size(),
             unlocked_until,
             encrypted,
         )
     };
-    let locked_set: HashSet<OutPoint> = locked_outpoints.into_iter().collect();
     let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, false)?;
     let mut balance: i64 = 0;
     for utxo in utxos {
@@ -6449,7 +6811,7 @@ fn rpc_getinfo<S: fluxd_storage::KeyValueStore>(
         if utxo.is_coinbase && utxo.confirmations < COINBASE_MATURITY {
             continue;
         }
-        if locked_set.contains(&utxo.outpoint) {
+        if lock_reason_for_utxo(chainstate, &coin_control, &utxo.outpoint, utxo.value)?.is_some() {
             continue;
         }
         balance = balance
@@ -8498,7 +8860,7 @@ fn rpc_zgetbalance<S: fluxd_storage::KeyValueStore>(
     };
 
     if let Ok(script_pubkey) = address_to_script_pubkey(address, chain_params.network) {
-        let (scripts, locked_outpoints) = {
+        let (scripts, coin_control) = {
             let guard = wallet
                 .lock()
                 .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -8509,7 +8871,7 @@ fn rpc_zgetbalance<S: fluxd_storage::KeyValueStore>(
             } else {
                 guard.all_script_pubkeys().map_err(map_wallet_error)?
             };
-            (scripts, guard.locked_outpoints())
+            (scripts, guard.coin_control().clone())
         };
 
         if !scripts
@@ -8519,7 +8881,6 @@ fn rpc_zgetbalance<S: fluxd_storage::KeyValueStore>(
             return Ok(amount_to_value(0));
         }
 
-        let locked_set: HashSet<OutPoint> = locked_outpoints.into_iter().collect();
         let include_mempool_outputs = minconf == 0;
         let utxos = collect_wallet_utxos(
             chainstate,
@@ -8536,7 +8897,9 @@ fn rpc_zgetbalance<S: fluxd_storage::KeyValueStore>(
             if utxo.is_coinbase && utxo.confirmations < COINBASE_MATURITY {
                 continue;
             }
-            if locked_set.contains(&utxo.outpoint) {
+            if lock_reason_for_utxo(chainstate, &coin_control, &utxo.outpoint, utxo.value)?
+                .is_some()
+            {
                 continue;
             }
             total = total
@@ -8645,7 +9008,7 @@ fn rpc_zgettotalbalance<S: fluxd_storage::KeyValueStore>(
         }
     };
 
-    let (scripts, locked_outpoints, notes) = {
+    let (scripts, coin_control, notes) = {
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -8660,7 +9023,7 @@ fn rpc_zgettotalbalance<S: fluxd_storage::KeyValueStore>(
         } else {
             guard.all_script_pubkeys().map_err(map_wallet_error)?
         };
-        let locked_outpoints = guard.locked_outpoints();
+        let coin_control = guard.coin_control().clone();
 
         let mut notes = Vec::new();
         for note in guard.sapling_note_map().values() {
@@ -8675,10 +9038,9 @@ fn rpc_zgettotalbalance<S: fluxd_storage::KeyValueStore>(
             notes.push(note.clone());
         }
 
-        (scripts, locked_outpoints, notes)
+        (scripts, coin_control, notes)
     };
 
-    let locked_set: HashSet<OutPoint> = locked_outpoints.into_iter().collect();
     let include_mempool_outputs = minconf == 0;
     let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, include_mempool_outputs)?;
     let mut transparent_total = 0i64;
@@ -8689,7 +9051,7 @@ fn rpc_zgettotalbalance<S: fluxd_storage::KeyValueStore>(
         if utxo.is_coinbase && utxo.confirmations < COINBASE_MATURITY {
             continue;
         }
-        if locked_set.contains(&utxo.outpoint) {
+        if lock_reason_for_utxo(chainstate, &coin_control, &utxo.outpoint, utxo.value)?.is_some() {
             continue;
         }
         transparent_total = transparent_total
@@ -14240,6 +14602,7 @@ fn estimate_signed_tx_size_with_prevouts(
 struct FundTransactionControl {
     only_spend_script_pubkey: Option<Vec<u8>>,
     change_script_pubkey: Option<Vec<u8>>,
+    coin_selection: CoinSelectionOptions,
 }
 
 #[derive(Clone)]
@@ -14250,6 +14613,8 @@ struct FundRawTransactionOptions {
     change_position: Option<i32>,
     lock_unspents: bool,
     include_watching: bool,
+    selected_inputs: Option<Vec<OutPoint>>,
+    prefer_consolidate: bool,
 }
 
 impl Default for FundRawTransactionOptions {
@@ -14261,6 +14626,8 @@ impl Default for FundRawTransactionOptions {
             change_position: None,
             lock_unspents: false,
             include_watching: false,
+            selected_inputs: None,
+            prefer_consolidate: false,
         }
     }
 }
@@ -14348,6 +14715,18 @@ fn parse_fundrawtransaction_options(
         }
     }
 
+    if let Some(value) = obj.get("selectedInputs") {
+        if !value.is_null() {
+            options.selected_inputs = Some(parse_outpoint_list(value)?);
+        }
+    }
+
+    if let Some(value) = obj.get("preferConsolidate") {
+        if !value.is_null() {
+            options.prefer_consolidate = parse_bool(value)?;
+        }
+    }
+
     Ok(options)
 }
 
@@ -14422,7 +14801,17 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
         change_position,
         lock_unspents,
         include_watching,
+        selected_inputs: option_selected_inputs,
+        prefer_consolidate: option_prefer_consolidate,
     } = options;
+    let selected_inputs = fund_control
+        .coin_selection
+        .selected_inputs
+        .clone()
+        .or(option_selected_inputs);
+    let allow_locked = fund_control.coin_selection.allow_locked;
+    let prefer_consolidate =
+        fund_control.coin_selection.prefer_consolidate || option_prefer_consolidate;
     if minconf < 0 {
         return Err(RpcError::new(RPC_INVALID_PARAMETER, "minconf out of range"));
     }
@@ -14515,7 +14904,7 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
         prevouts.insert(input.prevout.clone(), prevout);
     }
 
-    let (wallet_scripts, pay_tx_fee_per_kb, locked_outpoints, change_ok) = {
+    let (wallet_scripts, pay_tx_fee_per_kb, coin_control, change_ok) = {
         let guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -14543,15 +14932,9 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
             Some(_) => Vec::new(),
             None => scripts,
         };
-        let locked_outpoints = guard.locked_outpoints();
-        (
-            wallet_scripts,
-            pay_tx_fee_per_kb,
-            locked_outpoints,
-            change_ok,
-        )
+        let coin_control = guard.coin_control().clone();
+        (wallet_scripts, pay_tx_fee_per_kb, coin_control, change_ok)
     };
-    let locked_set: HashSet<OutPoint> = locked_outpoints.into_iter().collect();
     let change_script_pubkey = if change_ok {
         fund_control
             .change_script_pubkey
@@ -14607,29 +14990,66 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
         Ok(fee)
     };
 
-    let mut candidates = collect_wallet_utxos(chainstate, mempool, &wallet_scripts, false)?;
-    candidates.retain(|utxo| {
+    let selected_set: Option<HashSet<OutPoint>> = selected_inputs
+        .as_ref()
+        .map(|inputs| inputs.iter().cloned().collect());
+    let raw_candidates = collect_wallet_utxos(chainstate, mempool, &wallet_scripts, false)?;
+    let mut candidates = Vec::with_capacity(raw_candidates.len());
+    let mut locked_excluded_count: usize = 0;
+    let mut locked_excluded_value: i64 = 0;
+    for utxo in raw_candidates {
         if used_outpoints.contains(&utxo.outpoint) {
-            return false;
+            continue;
         }
-        if locked_set.contains(&utxo.outpoint) {
-            return false;
+        if let Some(selected) = selected_set.as_ref() {
+            if !selected.contains(&utxo.outpoint) {
+                continue;
+            }
         }
         if utxo.is_coinbase && utxo.confirmations < COINBASE_MATURITY {
-            return false;
+            continue;
         }
         if utxo.confirmations < minconf {
-            return false;
+            continue;
         }
-        utxo.value > 0
-    });
-    candidates.sort_by(|a, b| {
-        a.value
-            .cmp(&b.value)
-            .then_with(|| a.confirmations.cmp(&b.confirmations))
-            .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
-            .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
-    });
+        if utxo.value <= 0 {
+            continue;
+        }
+        if !allow_locked
+            && lock_reason_for_utxo(chainstate, &coin_control, &utxo.outpoint, utxo.value)?
+                .is_some()
+        {
+            if selected_set.is_some() {
+                return Err(RpcError::new(
+                    RPC_WALLET_ERROR,
+                    "selected input is locked or protected as FluxNode collateral",
+                ));
+            }
+            locked_excluded_count += 1;
+            locked_excluded_value = locked_excluded_value.saturating_add(utxo.value);
+            continue;
+        }
+        candidates.push(utxo);
+    }
+    if prefer_consolidate {
+        // Descending order so `candidates.pop()` spends smallest UTXOs first.
+        candidates.sort_by(|a, b| {
+            b.value
+                .cmp(&a.value)
+                .then_with(|| a.confirmations.cmp(&b.confirmations))
+                .then_with(|| b.outpoint.hash.cmp(&a.outpoint.hash))
+                .then_with(|| b.outpoint.index.cmp(&a.outpoint.index))
+        });
+    } else {
+        // Ascending order so `candidates.pop()` spends largest UTXOs first.
+        candidates.sort_by(|a, b| {
+            a.value
+                .cmp(&b.value)
+                .then_with(|| a.confirmations.cmp(&b.confirmations))
+                .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
+                .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
+        });
+    }
 
     let mut selected_value: i64 = 0;
     let mut change_pos: i32 = -1;
@@ -14656,9 +15076,18 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
             .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "value out of range"))?;
 
         if total_inputs < required {
-            let next = candidates
-                .pop()
-                .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "insufficient funds"))?;
+            let next = candidates.pop().ok_or_else(|| {
+                if locked_excluded_count > 0
+                    && total_inputs.saturating_add(locked_excluded_value) >= required
+                {
+                    RpcError::new(
+                        RPC_WALLET_ERROR,
+                        "insufficient spendable funds (locked or FluxNode collateral UTXOs excluded; unlock explicitly with lockunspent)",
+                    )
+                } else {
+                    RpcError::new(RPC_WALLET_ERROR, "insufficient funds")
+                }
+            })?;
             used_outpoints.insert(next.outpoint.clone());
             selected_value = selected_value
                 .checked_add(next.value)
@@ -14859,9 +15288,9 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
             out.script_pubkey = change_script;
         }
         if lock_unspents {
-            for outpoint in locked_inputs {
-                guard.lock_outpoint(outpoint);
-            }
+            guard
+                .lock_outpoints_with_reason(locked_inputs, "fundrawtransaction")
+                .map_err(map_wallet_error)?;
         }
     }
 
@@ -14980,6 +15409,7 @@ fn rpc_sendfrom<S: fluxd_storage::KeyValueStore>(
         FundTransactionControl {
             only_spend_script_pubkey: Some(from_script.clone()),
             change_script_pubkey: Some(from_script),
+            ..FundTransactionControl::default()
         }
     };
 
@@ -15116,6 +15546,37 @@ pub(crate) fn rpc_sendtoaddress<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
+    rpc_sendtoaddress_with_coin_selection(
+        chainstate,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        tx_confirm_target,
+        mempool_flags,
+        wallet,
+        params,
+        chain_params,
+        tx_announce,
+        CoinSelectionOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rpc_sendtoaddress_with_coin_selection<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    tx_confirm_target: u32,
+    mempool_flags: &ValidationFlags,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+    coin_selection: CoinSelectionOptions,
+) -> Result<Value, RpcError> {
     const DEFAULT_TX_EXPIRY_DELTA: u32 = 20;
 
     if params.len() < 2 || params.len() > 5 {
@@ -15241,7 +15702,10 @@ pub(crate) fn rpc_sendtoaddress<S: fluxd_storage::KeyValueStore>(
         &unsigned_hex,
         fund_options,
         chain_params,
-        FundTransactionControl::default(),
+        FundTransactionControl {
+            coin_selection,
+            ..FundTransactionControl::default()
+        },
     )?;
     let funded_hex = funded
         .get("hex")
@@ -15378,6 +15842,7 @@ fn rpc_sendmany<S: fluxd_storage::KeyValueStore>(
         FundTransactionControl {
             only_spend_script_pubkey: Some(from_script.clone()),
             change_script_pubkey: Some(from_script),
+            ..FundTransactionControl::default()
         }
     };
 
@@ -30349,9 +30814,9 @@ mod tests {
             "txid": hash256_to_hex(&outpoint.hash),
             "vout": outpoint.index,
         }]);
-        rpc_lockunspent(&wallet, vec![json!(false), outputs]).expect("rpc");
+        rpc_lockunspent(&chainstate, &mempool, &wallet, vec![json!(false), outputs]).expect("rpc");
 
-        let value = rpc_listlockunspent(&wallet, Vec::new()).expect("rpc");
+        let value = rpc_listlockunspent(&chainstate, &mempool, &wallet, Vec::new()).expect("rpc");
         let locked = value.as_array().expect("array");
         assert_eq!(locked.len(), 1);
 
@@ -30399,7 +30864,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, RPC_WALLET_ERROR);
 
-        rpc_lockunspent(&wallet, vec![json!(true)]).expect("rpc unlockall");
+        rpc_lockunspent(&chainstate, &mempool, &wallet, vec![json!(true)]).expect("rpc unlockall");
 
         let value = rpc_fundrawtransaction(
             &chainstate,
@@ -38130,6 +38595,477 @@ mod hardening_tests {
             mismatch_cs["chainstates"][0]["mismatch_reason"],
             json!("tampered utxo detected")
         );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn collateral_auto_lock_protects_all_tiers_and_active_fluxnodes_from_accidental_spend() {
+        use crate::coin_control::{
+            CUMULUS_COLLATERAL_ZAT, NIMBUS_COLLATERAL_ZAT, STRATUS_COLLATERAL_ZAT,
+        };
+        use crate::rpc::tests::setup_regtest_chainstate;
+        use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus, KeyId};
+        use fluxd_storage::{Column, WriteBatch};
+
+        let (chainstate, params, data_dir) = setup_regtest_chainstate();
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
+
+        let from_address = rpc_getnewaddress(&wallet, Vec::new())
+            .expect("from addr")
+            .as_str()
+            .expect("str")
+            .to_string();
+        let to_address = rpc_getnewaddress(&wallet, Vec::new())
+            .expect("to addr")
+            .as_str()
+            .expect("str")
+            .to_string();
+        let from_script =
+            address_to_script_pubkey(&from_address, params.network).expect("from script");
+
+        let cumulus_op = OutPoint {
+            hash: [0xc1u8; 32],
+            index: 0,
+        };
+        let nimbus_op = OutPoint {
+            hash: [0xc2u8; 32],
+            index: 0,
+        };
+        let stratus_op = OutPoint {
+            hash: [0xc3u8; 32],
+            index: 0,
+        };
+        let active_legacy_op = OutPoint {
+            hash: [0xc4u8; 32],
+            index: 1,
+        };
+
+        let mut batch = WriteBatch::new();
+        for (op, value) in [
+            (&cumulus_op, CUMULUS_COLLATERAL_ZAT),
+            (&nimbus_op, NIMBUS_COLLATERAL_ZAT),
+            (&stratus_op, STRATUS_COLLATERAL_ZAT),
+            (&active_legacy_op, 10_000 * COIN),
+        ] {
+            let utxo_entry = fluxd_chainstate::utxo::UtxoEntry {
+                value,
+                script_pubkey: from_script.clone(),
+                height: 0,
+                is_coinbase: false,
+            };
+            let utxo_key = fluxd_chainstate::utxo::outpoint_key_bytes(op);
+            let addr_key = fluxd_chainstate::address_index::address_outpoint_key(&from_script, op)
+                .expect("addr key");
+            batch.put(Column::Utxo, utxo_key.as_bytes(), utxo_entry.encode());
+            batch.put(Column::AddressOutpoint, addr_key, []);
+        }
+
+        // Register cumulus_op and active_legacy_op in ChainState's deterministic FluxNode list.
+        for (op, value, tier) in [
+            (&cumulus_op, CUMULUS_COLLATERAL_ZAT, 1u8),
+            (&active_legacy_op, 10_000 * COIN, 1u8),
+        ] {
+            let record = FluxnodeRecord {
+                collateral: op.clone(),
+                status: FluxnodeStatus::Confirmed,
+                tier,
+                start_height: 0,
+                confirmed_height: 0,
+                last_confirmed_height: 0,
+                last_paid_height: 0,
+                collateral_value: value,
+                operator_pubkey: KeyId([0x11u8; 32]),
+                collateral_pubkey: Some(KeyId([0x22u8; 32])),
+                p2sh_script: None,
+                delegates: None,
+                ip: "127.0.0.1:16125".to_string(),
+                ip_raw: None,
+            };
+            let fn_key = fluxd_chainstate::utxo::outpoint_key_bytes(op);
+            batch.put(Column::Fluxnode, fn_key.as_bytes(), record.encode());
+        }
+        chainstate.commit_batch(batch).expect("commit collaterals");
+
+        let mempool = Mutex::new(Mempool::new(0));
+        let mempool_policy = MempoolPolicy::standard(1000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(mempool_policy.min_relay_fee_per_kb));
+        let mempool_flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(16);
+
+        // By default, listunspent hides all auto-protected collaterals.
+        let unspent = rpc_listunspent(&chainstate, &mempool, &wallet, Vec::new(), &params)
+            .expect("listunspent");
+        assert_eq!(unspent.as_array().expect("arr").len(), 0);
+
+        // listunspent with include_locked=true reveals them with locked + collateral_tier metadata.
+        let unspent_all = rpc_listunspent(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!(1), json!(9_999_999), json!([]), json!(true)],
+            &params,
+        )
+        .expect("listunspent include_locked");
+        let all_arr = unspent_all.as_array().expect("arr");
+        assert_eq!(all_arr.len(), 4);
+        assert!(all_arr
+            .iter()
+            .all(|row| row.get("locked").and_then(Value::as_bool) == Some(true)));
+
+        // listlockunspent lists all 4 auto-locked collaterals; `listlockunspent true` adds metadata.
+        let locked_list = rpc_listlockunspent(&chainstate, &mempool, &wallet, Vec::new())
+            .expect("listlockunspent");
+        assert_eq!(locked_list.as_array().expect("arr").len(), 4);
+        let locked_meta = rpc_listlockunspent(&chainstate, &mempool, &wallet, vec![json!(true)])
+            .expect("listlockunspent meta");
+        let meta_arr = locked_meta.as_array().expect("arr");
+        assert_eq!(meta_arr.len(), 4);
+        assert!(meta_arr
+            .iter()
+            .any(|row| row.get("reason_code").and_then(Value::as_str)
+                == Some("active_fluxnode_collateral")));
+        assert!(meta_arr
+            .iter()
+            .any(|row| row.get("reason_code").and_then(Value::as_str)
+                == Some("exact_tier_amount_collateral")));
+
+        // sendtoaddress, sendmany, and fundrawtransaction all refuse to touch protected collaterals.
+        let err = rpc_sendtoaddress(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            2,
+            &mempool_flags,
+            &wallet,
+            vec![json!(to_address.clone()), json!(10.0)],
+            &params,
+            &tx_announce,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RPC_WALLET_ERROR);
+        assert!(
+            err.message.contains("insufficient spendable funds"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let err_many = rpc_sendmany(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            2,
+            &mempool_flags,
+            &wallet,
+            vec![json!(""), json!({ to_address.clone(): 5.0 })],
+            &params,
+            &tx_announce,
+        )
+        .unwrap_err();
+        assert_eq!(err_many.code, RPC_WALLET_ERROR);
+
+        let to_script = address_to_script_pubkey(&to_address, params.network).expect("to script");
+        let raw_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: Vec::new(),
+            vout: vec![TxOut {
+                value: 10 * COIN,
+                script_pubkey: to_script,
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let raw_hex = hex_bytes(&raw_tx.consensus_encode().expect("encode raw tx"));
+        let err_fund = rpc_fundrawtransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &fee_estimator,
+            2,
+            &wallet,
+            vec![json!(raw_hex.clone())],
+            &params,
+            FundTransactionControl::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_fund.code, RPC_WALLET_ERROR);
+
+        // `lockunspent true` without outputs clears manual locks ONLY and must NOT unlock collaterals.
+        rpc_lockunspent(&chainstate, &mempool, &wallet, vec![json!(true)])
+            .expect("unlock all manual");
+        assert!(rpc_fundrawtransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &fee_estimator,
+            2,
+            &wallet,
+            vec![json!(raw_hex.clone())],
+            &params,
+            FundTransactionControl::default(),
+        )
+        .is_err());
+
+        // Explicit `lockunspent true [cumulus_op]` allows spending ONLY that collateral intentionally.
+        rpc_lockunspent(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![
+                json!(true),
+                json!([{ "txid": hash256_to_hex(&cumulus_op.hash), "vout": cumulus_op.index }]),
+            ],
+        )
+        .expect("explicit unlock cumulus");
+
+        // Reloading the wallet from disk preserves explicit collateral unlock & auto-lock state.
+        let reloaded_wallet =
+            Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("reload wallet"));
+        let locked_after = rpc_listlockunspent(&chainstate, &mempool, &reloaded_wallet, Vec::new())
+            .expect("listlockunspent after reload");
+        assert_eq!(
+            locked_after.as_array().expect("arr").len(),
+            3,
+            "the other 3 collaterals must stay locked across restart"
+        );
+
+        let sent = rpc_sendtoaddress(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            2,
+            &mempool_flags,
+            &reloaded_wallet,
+            vec![json!(to_address), json!(10.0)],
+            &params,
+            &tx_announce,
+        )
+        .expect("explicitly unlocked collateral can be spent");
+        assert!(sent.as_str().is_some());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn getcoincontrol_setautolockcollaterals_and_manual_coin_selection_rpcs() {
+        use crate::coin_control::CUMULUS_COLLATERAL_ZAT;
+        use crate::rpc::tests::setup_regtest_chainstate;
+        use fluxd_storage::{Column, WriteBatch};
+
+        let (chainstate, params, data_dir) = setup_regtest_chainstate();
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
+
+        let addr = rpc_getnewaddress(&wallet, Vec::new())
+            .expect("addr")
+            .as_str()
+            .expect("str")
+            .to_string();
+        let to_addr = rpc_getnewaddress(&wallet, Vec::new())
+            .expect("to")
+            .as_str()
+            .expect("str")
+            .to_string();
+        let script = address_to_script_pubkey(&addr, params.network).expect("script");
+        let to_script = address_to_script_pubkey(&to_addr, params.network).expect("to script");
+
+        let collat_op = OutPoint {
+            hash: [0xd1u8; 32],
+            index: 0,
+        };
+        let dust_op = OutPoint {
+            hash: [0xd2u8; 32],
+            index: 0,
+        };
+        let small_op = OutPoint {
+            hash: [0xd3u8; 32],
+            index: 0,
+        };
+        let med_op = OutPoint {
+            hash: [0xd4u8; 32],
+            index: 0,
+        };
+        let large_op = OutPoint {
+            hash: [0xd5u8; 32],
+            index: 0,
+        };
+
+        let mut batch = WriteBatch::new();
+        for (op, value) in [
+            (&collat_op, CUMULUS_COLLATERAL_ZAT),
+            (&dust_op, 500),
+            (&small_op, 50_000_000),
+            (&med_op, 3 * COIN),
+            (&large_op, 10 * COIN),
+        ] {
+            let entry = fluxd_chainstate::utxo::UtxoEntry {
+                value,
+                script_pubkey: script.clone(),
+                height: 0,
+                is_coinbase: false,
+            };
+            let utxo_key = fluxd_chainstate::utxo::outpoint_key_bytes(op);
+            let addr_key =
+                fluxd_chainstate::address_index::address_outpoint_key(&script, op).expect("key");
+            batch.put(Column::Utxo, utxo_key.as_bytes(), entry.encode());
+            batch.put(Column::AddressOutpoint, addr_key, []);
+        }
+        chainstate.commit_batch(batch).expect("commit");
+
+        let mempool = Mutex::new(Mempool::new(0));
+        let mempool_policy = MempoolPolicy::standard(1000, true);
+        let fee_estimator = Mutex::new(FeeEstimator::new(mempool_policy.min_relay_fee_per_kb));
+
+        let cc = rpc_getcoincontrol(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &wallet,
+            Vec::new(),
+            &params,
+        )
+        .expect("getcoincontrol");
+        assert_eq!(cc["auto_lock_collaterals"], json!(true));
+        assert_eq!(cc["collateral_count"], json!(1));
+        assert_eq!(cc["locked_count"], json!(1));
+        assert_eq!(cc["spendable_count"], json!(4));
+        assert_eq!(cc["dust_count"], json!(1));
+        assert_eq!(cc["small_utxo_count"], json!(1));
+        assert_eq!(cc["locked_balance_zat"], json!(CUMULUS_COLLATERAL_ZAT));
+        assert_eq!(
+            cc["spendable_balance_zat"],
+            json!(500 + 50_000_000 + 3 * COIN + 10 * COIN)
+        );
+        assert_eq!(cc["utxos"].as_array().expect("utxos").len(), 5);
+
+        // Manual coin control via `selectedInputs` forces spending med_op instead of large_op.
+        let raw_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: Vec::new(),
+            vout: vec![TxOut {
+                value: COIN,
+                script_pubkey: to_script,
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let raw_hex = hex_bytes(&raw_tx.consensus_encode().expect("encode"));
+        let funded_selected = rpc_fundrawtransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &fee_estimator,
+            2,
+            &wallet,
+            vec![
+                json!(raw_hex.clone()),
+                json!({
+                    "selectedInputs": [{ "txid": hash256_to_hex(&med_op.hash), "vout": med_op.index }]
+                }),
+            ],
+            &params,
+            FundTransactionControl::default(),
+        )
+        .expect("fund with selectedInputs");
+        let funded_tx = Transaction::consensus_decode(
+            &bytes_from_hex(funded_selected["hex"].as_str().expect("hex")).expect("bytes"),
+        )
+        .expect("decode");
+        assert_eq!(funded_tx.vin.len(), 1);
+        assert_eq!(funded_tx.vin[0].prevout, med_op);
+
+        // Selecting a locked collateral via `selectedInputs` must fail cleanly.
+        let err_collat = rpc_fundrawtransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &fee_estimator,
+            2,
+            &wallet,
+            vec![
+                json!(raw_hex.clone()),
+                json!({
+                    "selectedInputs": [{ "txid": hash256_to_hex(&collat_op.hash), "vout": collat_op.index }]
+                }),
+            ],
+            &params,
+            FundTransactionControl::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_collat.code, RPC_WALLET_ERROR);
+
+        // preferConsolidate picks smallest UTXOs first (dust + small + med instead of large).
+        let funded_consolidate = rpc_fundrawtransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &fee_estimator,
+            2,
+            &wallet,
+            vec![json!(raw_hex), json!({ "preferConsolidate": true })],
+            &params,
+            FundTransactionControl::default(),
+        )
+        .expect("fund with preferConsolidate");
+        let consolidated_tx = Transaction::consensus_decode(
+            &bytes_from_hex(funded_consolidate["hex"].as_str().expect("hex")).expect("bytes"),
+        )
+        .expect("decode");
+        assert!(consolidated_tx.vin.iter().any(|vin| vin.prevout == dust_op));
+        assert!(consolidated_tx
+            .vin
+            .iter()
+            .any(|vin| vin.prevout == small_op));
+        assert!(!consolidated_tx
+            .vin
+            .iter()
+            .any(|vin| vin.prevout == large_op));
+
+        // Disabling auto-lock via RPC persists and unlocks exact-tier collateral while keeping manual locks.
+        let toggled =
+            rpc_setautolockcollaterals(&wallet, vec![json!(false)]).expect("setautolock false");
+        assert_eq!(toggled["auto_lock_collaterals"], json!(false));
+
+        let reloaded =
+            Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("reload"));
+        let cc_after = rpc_getcoincontrol(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &reloaded,
+            Vec::new(),
+            &params,
+        )
+        .expect("getcoincontrol after disable");
+        assert_eq!(cc_after["auto_lock_collaterals"], json!(false));
+        assert_eq!(cc_after["locked_count"], json!(0));
+        assert_eq!(cc_after["spendable_count"], json!(5));
 
         let _ = fs::remove_dir_all(&data_dir);
     }
