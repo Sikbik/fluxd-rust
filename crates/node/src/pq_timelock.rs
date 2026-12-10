@@ -669,6 +669,118 @@ pub fn build_pq_clawback_vault_with_secrets(
     })
 }
 
+/// One-time offline recovery backup for the owner (inheritance) or hot (clawback) branch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BranchRecoveryBackup {
+    pub version: u32,
+    pub vault_address: String,
+    pub network: String,
+    pub branch: String,
+    pub locktime: u32,
+    pub locktime_kind: LocktimeKind,
+    pub redeem_script_hex: String,
+    pub pubkey_hex: String,
+    pub commit_hex: String,
+    pub wif: String,
+    pub preimage_hex: String,
+    pub warning: String,
+}
+
+impl Drop for BranchRecoveryBackup {
+    fn drop(&mut self) {
+        self.wif.zeroize();
+        self.preimage_hex.zeroize();
+    }
+}
+
+/// Builds a one-time offline recovery backup for an inheritance vault's owner branch.
+pub fn build_owner_recovery_backup(
+    spec: &PqInheritanceVaultSpec,
+    owner_wif: String,
+    network: Network,
+) -> BranchRecoveryBackup {
+    BranchRecoveryBackup {
+        version: 1,
+        vault_address: spec.address.clone(),
+        network: network_name(network).to_string(),
+        branch: TimelockSpendBranch::Owner.as_str().to_string(),
+        locktime: spec.locktime,
+        locktime_kind: spec.locktime_kind,
+        redeem_script_hex: hex_encode(&spec.redeem_script),
+        pubkey_hex: hex_encode(&spec.owner_pubkey),
+        commit_hex: hex_encode(&spec.owner_commit),
+        wif: owner_wif,
+        preimage_hex: hex_encode(&spec.owner_preimage),
+        warning: "One-time owner branch backup. Store offline in an encrypted backup; this WIF, preimage, and redeemScript can spend the vault immediately on any synced node even if local wallet files are lost.".to_string(),
+    }
+}
+
+/// Builds a one-time offline recovery backup for a clawback vault's hot branch.
+pub fn build_hot_recovery_backup(
+    spec: &PqClawbackVaultSpec,
+    hot_wif: String,
+    network: Network,
+) -> BranchRecoveryBackup {
+    BranchRecoveryBackup {
+        version: 1,
+        vault_address: spec.address.clone(),
+        network: network_name(network).to_string(),
+        branch: TimelockSpendBranch::HotDelayed.as_str().to_string(),
+        locktime: spec.unlock_locktime,
+        locktime_kind: LocktimeKind::BlockHeight,
+        redeem_script_hex: hex_encode(&spec.redeem_script),
+        pubkey_hex: hex_encode(&spec.hot_pubkey),
+        commit_hex: hex_encode(&spec.hot_commit),
+        wif: hot_wif,
+        preimage_hex: hex_encode(&spec.hot_preimage),
+        warning: format!(
+            "One-time hot branch backup. Store separately from the emergency cold kit; this WIF, preimage, and redeemScript can spend the vault after block {} on any synced node.",
+            spec.unlock_locktime
+        ),
+    }
+}
+
+/// Returns `true` when the vault's BIP 65 timelock has been reached or passed.
+pub fn is_timelock_expired(
+    locktime: u32,
+    locktime_kind: LocktimeKind,
+    current_height: u32,
+    current_time: u64,
+) -> bool {
+    match locktime_kind {
+        LocktimeKind::BlockHeight => current_height >= locktime,
+        LocktimeKind::UnixTimestamp => current_time >= u64::from(locktime),
+    }
+}
+
+/// Returns an operator warning for an unspent vault whose timelock has expired/unlocked.
+pub fn expired_vault_warning(
+    vault: &PqTimelockVaultRecord,
+    current_height: u32,
+    current_time: u64,
+) -> Option<String> {
+    if vault.spent_txid.is_some()
+        || !is_timelock_expired(
+            vault.locktime,
+            vault.locktime_kind,
+            current_height,
+            current_time,
+        )
+    {
+        return None;
+    }
+    match vault.kind {
+        PqTimelockVaultKind::Clawback => Some(format!(
+            "Clawback vault {} timelock expired at block {} (current height {}). Hot branch is now unlocked and anti-theft delay no longer applies; DO NOT deposit new funds into this address and move existing funds to a fresh vault before relying on clawback protection.",
+            vault.address, vault.locktime, current_height
+        )),
+        PqTimelockVaultKind::Inheritance => Some(format!(
+            "Inheritance vault {} timelock ({}) has expired/unlocked. The heir branch can now spend immediately; roll funds to a fresh inheritance vault if you are still active.",
+            vault.address, vault.locktime
+        )),
+    }
+}
+
 /// Builds a self-contained offline Heir Recovery Kit for an inheritance vault.
 pub fn build_heir_recovery_kit(
     spec: &PqInheritanceVaultSpec,
@@ -691,7 +803,7 @@ pub fn build_heir_recovery_kit(
         heir_privkey_wif,
         heir_preimage_hex: spec.heir_preimage.as_ref().map(|p| hex_encode(p)),
         spend_instructions: format!(
-            "Unspendable by the heir until {lock_desc} (BIP 65 OP_CHECKLOCKTIMEVERIFY). Once reached, sweep with: fluxd-rust pq timelock-spend {} heir <destination_address> --privkey-wif <heir_wif> --preimage <heir_preimage_hex>",
+            "Unspendable by the heir until {lock_desc} (BIP 65 OP_CHECKLOCKTIMEVERIFY). Once reached, store the WIF and preimage in 0600 files (never pass secrets on CLI argv) and sweep on any synced node with: fluxd-rust pq timelock-spend {} heir <destination_address> --privkey-file <heir.wif> --preimage-file <heir.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
             spec.address
         ),
     }
@@ -716,8 +828,8 @@ pub fn build_emergency_recovery_kit(
         emergency_privkey_wif,
         emergency_preimage_hex: spec.emergency_preimage.as_ref().map(|p| hex_encode(p)),
         clawback_instructions: format!(
-            "Cold emergency clawback key can sweep {} IMMEDIATELY at any block height. Hot branch is consensus-locked until block {}. Sweep immediately with: fluxd-rust pq timelock-spend {} emergency <safe_pq_address> --privkey-wif <emergency_wif> --preimage <emergency_preimage_hex>",
-            spec.address, spec.unlock_locktime, spec.address
+            "Cold emergency clawback key is NOT persisted on the hot node and can sweep {} IMMEDIATELY at any block height. Hot branch is consensus-locked until block {}; anti-theft protection ends at expiry (sweep before block {} and never deposit new funds after expiry). Store the WIF and preimage in offline 0600 files (never pass secrets on CLI argv) and sweep on any synced node with: fluxd-rust pq timelock-spend {} emergency <safe_pq_address> --privkey-file <emergency.wif> --preimage-file <emergency.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
+            spec.address, spec.unlock_locktime, spec.unlock_locktime, spec.address
         ),
     }
 }
@@ -1063,29 +1175,29 @@ where
                 TimelockSpendBranch::HotDelayed => (
                     "critical",
                     format!(
-                        "Hot delayed branch spend detected in mempool for clawback vault {}. Sweep immediately with the emergency cold key if unauthorized.",
-                        vault.address
+                        "Hot delayed branch spend detected in mempool for clawback vault {} (unlock locktime {} is already unlocked; tx lock_time {}). Flux mempool rejects conflicting spends, so an emergency transaction cannot replace an in-flight mempool spend. Clawback theft protection requires keeping the emergency key offline and sweeping before unlock locktime {} (or moving funds out before expiry); never deposit new funds into an expired clawback vault.",
+                        vault.address, vault.locktime, entry.tx.lock_time, vault.locktime
                     ),
                 ),
                 TimelockSpendBranch::Heir => (
                     "high",
                     format!(
-                        "Heir branch spend detected in mempool for inheritance vault {}. Owner branch can still override before confirmation if unintended.",
-                        vault.address
+                        "Heir branch spend detected in mempool for inheritance vault {} (locktime {} is already unlocked; tx lock_time {}). Flux mempool rejects conflicting spends, so an owner transaction cannot replace an already-broadcast mempool spend. Inheritance rollover must be completed with the owner branch before locktime {} expires.",
+                        vault.address, vault.locktime, entry.tx.lock_time, vault.locktime
                     ),
                 ),
                 TimelockSpendBranch::Emergency => (
                     "info",
                     format!(
-                        "Emergency clawback spend in mempool for clawback vault {}.",
-                        vault.address
+                        "Emergency cold branch spend detected in mempool for clawback vault {} (vault unlock locktime {}).",
+                        vault.address, vault.locktime
                     ),
                 ),
                 TimelockSpendBranch::Owner => (
                     "info",
                     format!(
-                        "Owner branch spend in mempool for inheritance vault {}.",
-                        vault.address
+                        "Owner immediate branch spend detected in mempool for inheritance vault {} (vault locktime {}).",
+                        vault.address, vault.locktime
                     ),
                 ),
             };
@@ -2096,6 +2208,8 @@ mod tests {
         assert_eq!(heir_alert.branch, TimelockSpendBranch::Heir);
         assert_eq!(heir_alert.severity, "high");
         assert_eq!(heir_alert.value_zat, Some(100_000_000));
+        assert!(heir_alert.message.contains("rejects conflicting spends"));
+        assert!(!heir_alert.message.contains("override before confirmation"));
 
         let hot_alert = alerts
             .iter()
@@ -2104,6 +2218,13 @@ mod tests {
         assert_eq!(hot_alert.branch, TimelockSpendBranch::HotDelayed);
         assert_eq!(hot_alert.severity, "critical");
         assert_eq!(hot_alert.value_zat, Some(50_000_000));
+        assert!(hot_alert.message.contains("rejects conflicting spends"));
+        assert!(hot_alert
+            .message
+            .contains("keeping the emergency key offline"));
+        assert!(!hot_alert
+            .message
+            .contains("Sweep immediately with the emergency cold key"));
     }
 
     #[test]

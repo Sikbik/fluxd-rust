@@ -194,6 +194,7 @@ const RPC_METHODS: &[&str] = &[
     "recoverpqvaults",
     "createpqinheritancevault",
     "createpqclawbackvault",
+    "importpqtimelockvault",
     "listpqtimelockvaults",
     "spendpqtimelockvault",
     "checkpqvaultalarms",
@@ -2143,6 +2144,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "createpqclawbackvault" => {
             rpc_createpqclawbackvault(chainstate, wallet, params, chain_params)
         }
+        "importpqtimelockvault" => rpc_importpqtimelockvault(wallet, params, chain_params),
         "listpqtimelockvaults" => {
             rpc_listpqtimelockvaults(chainstate, mempool, wallet, params, chain_params)
         }
@@ -4010,6 +4012,13 @@ fn rpc_dumpprivkey(
     }
 }
 
+fn sibling_backup_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(".");
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, RpcError> {
     if params.len() != 1 {
         return Err(RpcError::new(
@@ -4024,9 +4033,6 @@ fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value,
     if trimmed.is_empty() {
         return Err(RpcError::new(RPC_INVALID_PARAMETER, "destination is empty"));
     }
-    let mut guard = wallet
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
     let raw_path = Path::new(trimmed);
     if raw_path
         .components()
@@ -4037,12 +4043,115 @@ fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value,
             "destination must not contain parent directory traversal",
         ));
     }
+
+    // Acquire locks in strict global order: pq_vault_lock -> ssp_vault_lock -> wallet.
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+
+    let data_dir = guard.data_dir();
     let resolved = if raw_path.is_absolute() {
         raw_path.to_path_buf()
     } else {
-        guard.data_dir().join(raw_path)
+        data_dir.join(raw_path)
     };
+
+    // Prepare atomic 0600 sibling backups for any vault state files present beside wallet.dat,
+    // preserving their encrypted/sealed on-disk representation verbatim.
+    let vault_files = [
+        crate::pq_timelock::PQ_TIMELOCK_VAULTS_FILE_NAME,
+        crate::pq_vault::PQ_VAULT_FILE_NAME,
+        crate::ssp::SSP_VAULT_FILE_NAME,
+    ];
+    let mut staged_siblings: Vec<crate::wallet::StagedPrivateFile> = Vec::new();
+    for file_name in vault_files {
+        let src = data_dir.join(file_name);
+        if !src.exists() {
+            continue;
+        }
+        let dst = sibling_backup_path(&resolved, file_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+            if meta.file_type().is_symlink() {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("backup destination {} must not be a symlink", dst.display()),
+                ));
+            }
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!(
+                    "refusing to overwrite existing sibling backup {}",
+                    dst.display()
+                ),
+            ));
+        }
+        let src_canonical = std::fs::canonicalize(&src).map_err(|err| {
+            RpcError::new(
+                RPC_INTERNAL_ERROR,
+                format!("failed to resolve {}: {err}", src.display()),
+            )
+        })?;
+        let dst_parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if dst_parent.exists() {
+            if let (Ok(canon_parent), Some(fname)) =
+                (std::fs::canonicalize(dst_parent), dst.file_name())
+            {
+                if canon_parent.join(fname) == src_canonical {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        format!(
+                            "sibling backup destination must differ from {}",
+                            src.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        let bytes = zeroize::Zeroizing::new(std::fs::read(&src_canonical).map_err(|err| {
+            RpcError::new(
+                RPC_INTERNAL_ERROR,
+                format!("failed to read {} for backup: {err}", src.display()),
+            )
+        })?);
+        let staged = crate::wallet::StagedPrivateFile::stage(&dst, &bytes).map_err(|err| {
+            RpcError::new(
+                RPC_INTERNAL_ERROR,
+                format!("failed to stage sibling backup {}: {err}", dst.display()),
+            )
+        })?;
+        staged_siblings.push(staged);
+    }
+
+    // Write wallet.dat backup first; if it fails, all staged sibling temp files drop and clean up.
     guard.backup_to(&resolved).map_err(map_wallet_error)?;
+
+    // Commit all staged sibling backups atomically; rollback if any commit fails.
+    let mut committed = Vec::with_capacity(staged_siblings.len());
+    for staged in staged_siblings {
+        match staged.commit() {
+            Ok(done) => committed.push(done),
+            Err(err) => {
+                for prev in committed {
+                    let _ = prev.rollback();
+                }
+                let _ = std::fs::remove_file(&resolved);
+                return Err(RpcError::new(
+                    RPC_INTERNAL_ERROR,
+                    format!("failed to commit sibling vault backup: {err}"),
+                ));
+            }
+        }
+    }
+
     Ok(Value::Null)
 }
 
@@ -13004,10 +13113,18 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
     )
     .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
 
-    let owner_wif = crate::pq_timelock::encode_secret_key_wif(&owner_sk, chain_params.network);
+    let mut owner_wif = crate::pq_timelock::encode_secret_key_wif(&owner_sk, chain_params.network);
+    let mut heir_privkey_wif = heir_privkey_wif;
+    let mut owner_preimage = owner_preimage;
+    let mut heir_preimage = heir_preimage;
     let heir_kit = crate::pq_timelock::build_heir_recovery_kit(
         &spec,
         heir_privkey_wif.clone(),
+        chain_params.network,
+    );
+    let owner_backup = crate::pq_timelock::build_owner_recovery_backup(
+        &spec,
+        owner_wif.clone(),
         chain_params.network,
     );
 
@@ -13022,11 +13139,11 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         delay_blocks: None,
         immediate_pubkey_hex: hex_bytes(&spec.owner_pubkey),
         immediate_commit_hex: hex_bytes(&spec.owner_commit),
-        immediate_privkey_wif: Some(owner_wif),
+        immediate_privkey_wif: Some(owner_wif.clone()),
         immediate_preimage_hex: Some(hex_bytes(&spec.owner_preimage)),
         delayed_pubkey_hex: hex_bytes(&spec.heir_pubkey),
         delayed_commit_hex: hex_bytes(&spec.heir_commit),
-        delayed_privkey_wif: heir_privkey_wif,
+        delayed_privkey_wif: heir_privkey_wif.clone(),
         delayed_preimage_hex: spec.heir_preimage.as_ref().map(|p| hex_bytes(p)),
         created_at: unix_now_secs(),
         archived: false,
@@ -13061,7 +13178,7 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         crate::pq_timelock::LocktimeKind::UnixTimestamp => None,
     };
 
-    Ok(json!({
+    let response = json!({
         "kind": "inheritance",
         "address": spec.address,
         "label": label,
@@ -13080,9 +13197,24 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         "heirPubkey": hex_bytes(&spec.heir_pubkey),
         "heirCommit": hex_bytes(&spec.heir_commit),
         "externalHeir": external_heir,
-        "heirRecoveryKit": heir_kit,
-        "singleUseWarning": "Store the Heir Recovery Kit offline for your heir (unspendable until locktime). Never reuse this PQ vault address after spending."
-    }))
+        "ownerRecoveryBackup": &owner_backup,
+        "heirRecoveryKit": &heir_kit,
+        "singleUseWarning": "Store the Owner Recovery Backup and Heir Recovery Kit offline (heir branch is unspendable until locktime). Never reuse this PQ vault address after spending."
+    });
+
+    zeroize::Zeroize::zeroize(&mut owner_wif);
+    if let Some(ref mut wif) = heir_privkey_wif {
+        zeroize::Zeroize::zeroize(wif);
+    }
+    zeroize::Zeroize::zeroize(&mut owner_preimage);
+    if let Some(ref mut pre) = heir_preimage {
+        zeroize::Zeroize::zeroize(pre);
+    }
+    drop(owner_backup);
+    drop(heir_kit);
+    drop(spec);
+
+    Ok(response)
 }
 
 fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
@@ -13175,13 +13307,20 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     )
     .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
 
-    let hot_wif = crate::pq_timelock::encode_secret_key_wif(&hot_sk, chain_params.network);
+    let mut hot_wif = crate::pq_timelock::encode_secret_key_wif(&hot_sk, chain_params.network);
+    let mut emergency_privkey_wif = emergency_privkey_wif;
+    let mut emergency_preimage = emergency_preimage;
+    let mut hot_preimage = hot_preimage;
     let emergency_kit = crate::pq_timelock::build_emergency_recovery_kit(
         &spec,
         emergency_privkey_wif.clone(),
         chain_params.network,
     );
+    let hot_backup =
+        crate::pq_timelock::build_hot_recovery_backup(&spec, hot_wif.clone(), chain_params.network);
 
+    // Security invariant (anti-theft separation): NEVER persist emergency WIF or emergency
+    // preimage to pq_timelock_vaults.json on the hot node. Store ONLY public emergency metadata.
     let record = crate::pq_timelock::PqTimelockVaultRecord {
         kind: crate::pq_timelock::PqTimelockVaultKind::Clawback,
         address: spec.address.clone(),
@@ -13193,11 +13332,11 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         delay_blocks: Some(spec.delay_blocks),
         immediate_pubkey_hex: hex_bytes(&spec.emergency_pubkey),
         immediate_commit_hex: hex_bytes(&spec.emergency_commit),
-        immediate_privkey_wif: emergency_privkey_wif,
-        immediate_preimage_hex: spec.emergency_preimage.as_ref().map(|p| hex_bytes(p)),
+        immediate_privkey_wif: None,
+        immediate_preimage_hex: None,
         delayed_pubkey_hex: hex_bytes(&spec.hot_pubkey),
         delayed_commit_hex: hex_bytes(&spec.hot_commit),
-        delayed_privkey_wif: Some(hot_wif),
+        delayed_privkey_wif: Some(hot_wif.clone()),
         delayed_preimage_hex: Some(hex_bytes(&spec.hot_preimage)),
         created_at: unix_now_secs(),
         archived: false,
@@ -13225,7 +13364,7 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         let _ = guard.import_redeem_script(spec.redeem_script.clone());
     }
 
-    Ok(json!({
+    let response = json!({
         "kind": "clawback",
         "address": spec.address,
         "label": label,
@@ -13246,8 +13385,359 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         "hotPubkey": hex_bytes(&spec.hot_pubkey),
         "hotCommit": hex_bytes(&spec.hot_commit),
         "hotPreimage": hex_bytes(&spec.hot_preimage),
-        "emergencyRecoveryKit": emergency_kit,
-        "securityNote": "Enforced on live Flux mainnet via BIP 65 OP_CHECKLOCKTIMEVERIFY (0xb1): hot branch cannot spend before unlockLocktime, while the emergency cold key can claw back immediately at any height. Store the Emergency Recovery Kit offline."
+        "hotRecoveryBackup": &hot_backup,
+        "emergencyRecoveryKit": &emergency_kit,
+        "securityNote": "Enforced on live Flux mainnet via BIP 65 OP_CHECKLOCKTIMEVERIFY (0xb1): hot branch cannot spend before unlockLocktime, while the emergency cold key can claw back immediately at any height. Emergency secrets are NOT persisted on disk and are shown once in emergencyRecoveryKit; store them offline immediately. Anti-theft delay expires at unlockLocktime: move funds before expiry and never deposit into an expired clawback vault."
+    });
+
+    zeroize::Zeroize::zeroize(&mut hot_wif);
+    if let Some(ref mut wif) = emergency_privkey_wif {
+        zeroize::Zeroize::zeroize(wif);
+    }
+    if let Some(ref mut pre) = emergency_preimage {
+        zeroize::Zeroize::zeroize(pre);
+    }
+    zeroize::Zeroize::zeroize(&mut hot_preimage);
+    drop(hot_backup);
+    drop(emergency_kit);
+    drop(spec);
+
+    Ok(response)
+}
+
+fn parse_timelock_vault_kind_str(
+    raw: &str,
+) -> Result<crate::pq_timelock::PqTimelockVaultKind, RpcError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "inheritance" | "owner" | "heir" => {
+            Ok(crate::pq_timelock::PqTimelockVaultKind::Inheritance)
+        }
+        "clawback" | "emergency" | "hot" | "hot_delayed" => {
+            Ok(crate::pq_timelock::PqTimelockVaultKind::Clawback)
+        }
+        other => Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("invalid timelock vault kind '{other}' (expected inheritance | clawback)"),
+        )),
+    }
+}
+
+fn rpc_importpqtimelockvault(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 3 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "importpqtimelockvault expects 1 to 3 parameters: recovery_kit_or_redeem_script_hex [label] [kind]",
+        ));
+    }
+
+    let explicit_label = parse_optional_vault_label(params.get(1))?;
+    let explicit_kind = match params.get(2).filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "kind must be a string (inheritance | clawback)",
+                )
+            })?;
+            Some(parse_timelock_vault_kind_str(s)?)
+        }
+    };
+
+    let (
+        redeem_script_hex,
+        claimed_address,
+        kit_label,
+        inferred_kind,
+        creation_height,
+        delay_blocks,
+    ) = match &params[0] {
+        Value::String(hex_str) => (
+            hex_str.trim().to_string(),
+            None,
+            None,
+            crate::pq_timelock::PqTimelockVaultKind::Inheritance,
+            None,
+            None,
+        ),
+        Value::Object(obj) => {
+            if let Some(net_val) = obj.get("network").filter(|v| !v.is_null()) {
+                let net_str = net_val.as_str().ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "recovery kit 'network' must be a string",
+                    )
+                })?;
+                let expected_net = match chain_params.network {
+                    Network::Mainnet => "mainnet",
+                    Network::Testnet => "testnet",
+                    Network::Regtest => "regtest",
+                };
+                if !net_str.trim().eq_ignore_ascii_case(expected_net) {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        format!(
+                            "recovery kit network '{}' does not match node network '{expected_net}'",
+                            net_str.trim()
+                        ),
+                    ));
+                }
+            }
+            let rs_hex = obj
+                .get("redeem_script_hex")
+                .or_else(|| obj.get("redeemScript"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "recovery kit object must include non-empty 'redeem_script_hex'",
+                    )
+                })?;
+            let addr = obj
+                .get("vault_address")
+                .or_else(|| obj.get("address"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let lbl = parse_optional_vault_label(obj.get("label"))?;
+            let kind = if let Some(k) = obj.get("kind").and_then(|v| v.as_str()) {
+                parse_timelock_vault_kind_str(k)?
+            } else if let Some(b) = obj.get("branch").and_then(|v| v.as_str()) {
+                parse_timelock_vault_kind_str(b)?
+            } else if obj.contains_key("emergency_pubkey_hex")
+                || obj.contains_key("delay_blocks")
+                || obj.contains_key("unlock_locktime")
+            {
+                crate::pq_timelock::PqTimelockVaultKind::Clawback
+            } else {
+                crate::pq_timelock::PqTimelockVaultKind::Inheritance
+            };
+            let creation_h = match obj.get("creation_height").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => Some(v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(
+                    || {
+                        RpcError::new(
+                            RPC_INVALID_PARAMETER,
+                            "recovery kit 'creation_height' must be a u32 integer",
+                        )
+                    },
+                )?),
+            };
+            let delay_b = match obj.get("delay_blocks").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => Some(v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(
+                    || {
+                        RpcError::new(
+                            RPC_INVALID_PARAMETER,
+                            "recovery kit 'delay_blocks' must be a u32 integer",
+                        )
+                    },
+                )?),
+            };
+            (rs_hex, addr, lbl, kind, creation_h, delay_b)
+        }
+        _ => {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "first parameter must be a recovery kit JSON object or redeem_script_hex string",
+            ));
+        }
+    };
+
+    let redeem_script = bytes_from_hex(&redeem_script_hex)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid hex in redeem_script_hex"))?;
+    let parsed =
+        crate::pq_timelock::parse_pq_timelock_redeem_script(&redeem_script).ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "redeem_script_hex is not a canonical PQ timelock vault redeem script",
+            )
+        })?;
+
+    // Cross-check optional recovery kit metadata fields against the parsed redeem script.
+    if let Value::Object(obj) = &params[0] {
+        if let Some(lt_val) = obj
+            .get("locktime")
+            .or_else(|| obj.get("unlock_locktime"))
+            .filter(|v| !v.is_null())
+        {
+            let claimed_lt = lt_val
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    RpcError::new(RPC_INVALID_PARAMETER, "recovery kit locktime must be a u32")
+                })?;
+            if claimed_lt != parsed.locktime {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "recovery kit locktime ({claimed_lt}) does not match redeem script locktime ({})",
+                        parsed.locktime
+                    ),
+                ));
+            }
+        }
+        if let Some(pk) = parse_optional_pubkey_33(obj.get("heir_pubkey_hex"), "heir_pubkey_hex")? {
+            if pk != parsed.delayed_pubkey {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "recovery kit heir_pubkey_hex does not match redeem script",
+                ));
+            }
+        }
+        if let Some(cm) = parse_optional_hash_32(obj.get("heir_commit_hex"), "heir_commit_hex")? {
+            if cm != parsed.delayed_commit {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "recovery kit heir_commit_hex does not match redeem script",
+                ));
+            }
+        }
+        if let Some(pk) =
+            parse_optional_pubkey_33(obj.get("emergency_pubkey_hex"), "emergency_pubkey_hex")?
+        {
+            if pk != parsed.immediate_pubkey {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "recovery kit emergency_pubkey_hex does not match redeem script",
+                ));
+            }
+        }
+        if let Some(cm) =
+            parse_optional_hash_32(obj.get("emergency_commit_hex"), "emergency_commit_hex")?
+        {
+            if cm != parsed.immediate_commit {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "recovery kit emergency_commit_hex does not match redeem script",
+                ));
+            }
+        }
+    }
+    if let (Some(ch), Some(db)) = (creation_height, delay_blocks) {
+        if ch.checked_add(db) != Some(parsed.locktime) {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!(
+                    "recovery kit creation_height ({ch}) + delay_blocks ({db}) does not match redeem script locktime ({})",
+                    parsed.locktime
+                ),
+            ));
+        }
+    }
+
+    let script_pubkey = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
+    let address =
+        script_pubkey_to_address(&script_pubkey, chain_params.network).ok_or_else(|| {
+            RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "failed to derive P2SH address from redeem script",
+            )
+        })?;
+    if let Some(claimed) = claimed_address.as_deref() {
+        if claimed != address {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!(
+                    "recovery kit vault_address '{claimed}' does not match P2SH address '{address}' derived from redeem_script_hex"
+                ),
+            ));
+        }
+    }
+
+    let kind = explicit_kind.unwrap_or(inferred_kind);
+    let label = explicit_label.or(kit_label);
+    let canonical_redeem_hex = hex_bytes(&redeem_script);
+
+    // Store ONLY public watch/spend metadata under strict lock order:
+    // pq_vault_lock -> ssp_vault_lock -> wallet. Never persist private keys or preimages on import.
+    let already_existed = {
+        let _pq_lock = crate::pq_vault::pq_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        let data_dir = guard.data_dir();
+        let mut store =
+            crate::pq_timelock::PqTimelockVaultStore::load_or_create_with_wallet(&data_dir, &guard)
+                .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
+
+        let existing = store.vaults.iter_mut().find(|v| v.address == address);
+        let existed = if let Some(rec) = existing {
+            if !rec
+                .redeem_script_hex
+                .eq_ignore_ascii_case(&canonical_redeem_hex)
+            {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "refusing to overwrite existing PQ timelock vault '{address}' with a conflicting redeem script"
+                    ),
+                ));
+            }
+            if rec.label.is_none() && label.is_some() {
+                rec.label = label.clone();
+            }
+            true
+        } else {
+            store
+                .vaults
+                .push(crate::pq_timelock::PqTimelockVaultRecord {
+                    kind,
+                    address: address.clone(),
+                    label: label.clone(),
+                    redeem_script_hex: canonical_redeem_hex.clone(),
+                    locktime: parsed.locktime,
+                    locktime_kind: parsed.locktime_kind(),
+                    creation_height,
+                    delay_blocks,
+                    immediate_pubkey_hex: hex_bytes(&parsed.immediate_pubkey),
+                    immediate_commit_hex: hex_bytes(&parsed.immediate_commit),
+                    immediate_privkey_wif: None,
+                    immediate_preimage_hex: None,
+                    delayed_pubkey_hex: hex_bytes(&parsed.delayed_pubkey),
+                    delayed_commit_hex: hex_bytes(&parsed.delayed_commit),
+                    delayed_privkey_wif: None,
+                    delayed_preimage_hex: None,
+                    created_at: unix_now_secs(),
+                    archived: false,
+                    spent_txid: None,
+                    spent_branch: None,
+                });
+            false
+        };
+        store
+            .save_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        let _ = guard.import_redeem_script(redeem_script);
+        existed
+    };
+
+    Ok(json!({
+        "imported": true,
+        "alreadyExisted": already_existed,
+        "kind": kind.as_str(),
+        "address": address,
+        "label": label,
+        "scriptPubKey": hex_bytes(&script_pubkey),
+        "redeemScript": canonical_redeem_hex,
+        "locktime": parsed.locktime,
+        "locktimeKind": parsed.locktime_kind().as_str(),
+        "immediatePubkey": hex_bytes(&parsed.immediate_pubkey),
+        "immediateCommit": hex_bytes(&parsed.immediate_commit),
+        "delayedPubkey": hex_bytes(&parsed.delayed_pubkey),
+        "delayedCommit": hex_bytes(&parsed.delayed_commit),
+        "watchOnlyImported": true,
     }))
 }
 
@@ -13350,23 +13840,28 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
             total_confirmed_zat = total_confirmed_zat.saturating_add(bal.confirmed_zat);
             total_unconfirmed_zat = total_unconfirmed_zat.saturating_add(bal.unconfirmed_zat);
 
-            let (blocks_remaining, seconds_remaining, unlocked) = match v.locktime_kind {
+            let (blocks_remaining, seconds_remaining) = match v.locktime_kind {
                 crate::pq_timelock::LocktimeKind::BlockHeight => {
-                    let rem = v.locktime.saturating_sub(tip_height);
-                    (Some(rem), None, rem == 0)
+                    (Some(v.locktime.saturating_sub(tip_height)), None)
                 }
                 crate::pq_timelock::LocktimeKind::UnixTimestamp => {
-                    let rem = u64::from(v.locktime).saturating_sub(tip_time);
-                    (None, Some(rem), rem == 0)
+                    (None, Some(u64::from(v.locktime).saturating_sub(tip_time)))
                 }
             };
+            let timelock_expired = crate::pq_timelock::is_timelock_expired(
+                v.locktime,
+                v.locktime_kind,
+                tip_height,
+                tip_time,
+            );
             let status = if v.spent_txid.is_some() {
                 "spent"
-            } else if unlocked {
-                "unlocked"
+            } else if timelock_expired {
+                "unlocked_expired"
             } else {
                 "locked"
             };
+            let warning = crate::pq_timelock::expired_vault_warning(v, tip_height, tip_time);
 
             rows.push(json!({
                 "kind": v.kind.as_str(),
@@ -13378,7 +13873,9 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
                 "delayBlocks": v.delay_blocks,
                 "blocksRemaining": blocks_remaining,
                 "secondsRemaining": seconds_remaining,
+                "timelock_expired": timelock_expired,
                 "status": status,
+                "warning": warning,
                 "archived": is_arch,
                 "spentTxid": v.spent_txid,
                 "spentBranch": v.spent_branch.map(|b| b.as_str()),
@@ -13417,69 +13914,134 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
-    if params.len() < 3 || params.len() > 6 {
-        return Err(RpcError::new(
-            RPC_INVALID_PARAMETER,
-            "spendpqtimelockvault expects 3 to 6 parameters: address branch destination [fee_zat] [override_privkey_wif] [override_preimage_hex]",
-        ));
-    }
-    let vault_addr = params[0]
-        .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?
-        .trim();
-    let branch_str = params[1]
-        .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "branch must be a string"))?;
-    let branch = crate::pq_timelock::TimelockSpendBranch::parse(branch_str)
-        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
-    let destination = params[2]
-        .as_str()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "destination must be a string"))?
-        .trim();
-    let to_script = address_to_script_pubkey(destination, chain_params.network)
-        .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "invalid destination address"))?;
-    let requested_fee_zat = match params.get(3).filter(|v| !v.is_null()) {
-        None => 10_000i64,
-        Some(v) => v.as_i64().filter(|&f| f >= 0).ok_or_else(|| {
+    let parse_opt_str = |val: Option<&Value>, name: &str| -> Result<Option<String>, RpcError> {
+        val.filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| {
+                        RpcError::new(RPC_INVALID_PARAMETER, format!("{name} must be a string"))
+                    })
+                    .map(|s| s.trim().to_string())
+            })
+            .transpose()
+            .map(|o| o.filter(|s| !s.is_empty()))
+    };
+
+    let (
+        vault_addr,
+        branch,
+        destination,
+        requested_fee_zat,
+        override_wif,
+        override_preimage_hex,
+        override_redeem_script_hex,
+    ) = if params.len() == 1 && params[0].is_object() {
+        let obj = params[0].as_object().expect("checked object");
+        let addr = obj
+            .get("address")
+            .or_else(|| obj.get("vault_address"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "spendpqtimelockvault object requires 'address' (or 'vault_address')",
+                )
+            })?;
+        let branch_str = obj.get("branch").and_then(|v| v.as_str()).ok_or_else(|| {
             RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "fee_zat must be a non-negative integer amount in zatoshis",
+                "spendpqtimelockvault object requires 'branch'",
             )
-        })?,
+        })?;
+        let branch = crate::pq_timelock::TimelockSpendBranch::parse(branch_str)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+        let dest = obj
+            .get("destination")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "spendpqtimelockvault object requires 'destination'",
+                )
+            })?;
+        let fee_zat = match obj.get("fee_zat").filter(|v| !v.is_null()) {
+            None => 10_000i64,
+            Some(v) => v.as_i64().filter(|&f| f >= 0).ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "fee_zat must be a non-negative integer amount in zatoshis",
+                )
+            })?,
+        };
+        let wif = parse_opt_str(
+            obj.get("override_privkey_wif")
+                .or_else(|| obj.get("privkey_wif"))
+                .or_else(|| obj.get("wif")),
+            "override_privkey_wif",
+        )?
+        .map(zeroize::Zeroizing::new);
+        let pre = parse_opt_str(
+            obj.get("override_preimage_hex")
+                .or_else(|| obj.get("preimage_hex"))
+                .or_else(|| obj.get("preimage")),
+            "override_preimage_hex",
+        )?
+        .map(zeroize::Zeroizing::new);
+        let rs = parse_opt_str(
+            obj.get("redeem_script_hex")
+                .or_else(|| obj.get("redeemScript")),
+            "redeem_script_hex",
+        )?;
+        (addr, branch, dest, fee_zat, wif, pre, rs)
+    } else {
+        if params.len() < 3 || params.len() > 7 {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "spendpqtimelockvault expects 3 to 7 parameters: address branch destination [fee_zat] [override_privkey_wif] [override_preimage_hex] [redeem_script_hex] (or a single named-parameter JSON object)",
+            ));
+        }
+        let addr = params[0]
+            .as_str()
+            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?
+            .trim()
+            .to_string();
+        let branch_str = params[1]
+            .as_str()
+            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "branch must be a string"))?;
+        let branch = crate::pq_timelock::TimelockSpendBranch::parse(branch_str)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+        let dest = params[2]
+            .as_str()
+            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "destination must be a string"))?
+            .trim()
+            .to_string();
+        let fee_zat = match params.get(3).filter(|v| !v.is_null()) {
+            None => 10_000i64,
+            Some(v) => v.as_i64().filter(|&f| f >= 0).ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "fee_zat must be a non-negative integer amount in zatoshis",
+                )
+            })?,
+        };
+        let wif =
+            parse_opt_str(params.get(4), "override_privkey_wif")?.map(zeroize::Zeroizing::new);
+        let pre =
+            parse_opt_str(params.get(5), "override_preimage_hex")?.map(zeroize::Zeroizing::new);
+        let rs = parse_opt_str(params.get(6), "redeem_script_hex")?;
+        (addr, branch, dest, fee_zat, wif, pre, rs)
     };
-    let override_wif = params
-        .get(4)
-        .filter(|v| !v.is_null())
-        .map(|v| {
-            v.as_str()
-                .ok_or_else(|| {
-                    RpcError::new(
-                        RPC_INVALID_PARAMETER,
-                        "override_privkey_wif must be a string",
-                    )
-                })
-                .map(|s| s.trim().to_string())
-        })
-        .transpose()?
-        .filter(|s| !s.is_empty());
-    let override_preimage_hex = params
-        .get(5)
-        .filter(|v| !v.is_null())
-        .map(|v| {
-            v.as_str()
-                .ok_or_else(|| {
-                    RpcError::new(
-                        RPC_INVALID_PARAMETER,
-                        "override_preimage_hex must be a string",
-                    )
-                })
-                .map(|s| s.trim().to_string())
-        })
-        .transpose()?
-        .filter(|s| !s.is_empty());
 
-    // Load vault metadata and (when needed) unseal stored branch secrets under strict lock order.
-    let (record, secret_key, preimage) = {
+    let to_script = address_to_script_pubkey(&destination, chain_params.network)
+        .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "invalid destination address"))?;
+
+    // Resolve vault metadata and branch signing secrets. If `redeem_script_hex` is supplied,
+    // spending works cleanly on ANY fresh node even without a local `pq_timelock_vaults.json` entry.
+    let (vault_kind, vault_locktime, redeem_script, secret_key, preimage) = {
         let _pq_lock = crate::pq_vault::pq_vault_lock()
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
@@ -13488,53 +14050,140 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         let data_dir = guard.data_dir();
         let mut store = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
-            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
-            .ok_or_else(|| {
-                RpcError::new(
-                    RPC_INVALID_ADDRESS_OR_KEY,
-                    format!("PQ timelock vault '{vault_addr}' not found"),
-                )
-            })?;
-        let rec_idx = store
-            .vaults
-            .iter()
-            .position(|v| v.address == vault_addr)
-            .ok_or_else(|| {
-                RpcError::new(
-                    RPC_INVALID_ADDRESS_OR_KEY,
-                    format!("PQ timelock vault '{vault_addr}' not found"),
-                )
-            })?;
-        let kind = store.vaults[rec_idx].kind;
-        if !branch.matches_kind(kind) {
-            return Err(RpcError::new(
-                RPC_INVALID_PARAMETER,
-                format!(
-                    "branch '{}' is not valid for '{}' vault",
-                    branch.as_str(),
-                    kind.as_str()
-                ),
-            ));
-        }
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
 
-        let needs_stored_secrets = override_wif.is_none() || override_preimage_hex.is_none();
-        if needs_stored_secrets && store.vaults[rec_idx].is_sealed() {
-            guard.require_unlocked_mut().map_err(map_wallet_error)?;
-            store
-                .unseal_with_wallet(&guard)
-                .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
-        }
-        let rec = store.vaults[rec_idx].clone();
+        let local_rec_idx = store
+            .as_ref()
+            .and_then(|s| s.vaults.iter().position(|v| v.address == vault_addr));
+
+        let (kind, locktime, redeem_bytes, local_rec) = if let Some(rs_hex) =
+            override_redeem_script_hex.as_deref()
+        {
+            let rs_bytes = bytes_from_hex(rs_hex).ok_or_else(|| {
+                RpcError::new(RPC_INVALID_PARAMETER, "invalid hex in redeem_script_hex")
+            })?;
+            let parsed = crate::pq_timelock::parse_pq_timelock_redeem_script(&rs_bytes)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "redeem_script_hex is not a canonical PQ timelock vault redeem script",
+                    )
+                })?;
+            let derived_spk = crate::pq_vault::pq_vault_script_pubkey(&rs_bytes);
+            let derived_addr = script_pubkey_to_address(&derived_spk, chain_params.network)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INTERNAL_ERROR,
+                        "failed to derive P2SH address from redeem_script_hex",
+                    )
+                })?;
+            if derived_addr != vault_addr {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "redeem_script_hex derives P2SH address '{derived_addr}', which does not match vault_address '{vault_addr}'"
+                    ),
+                ));
+            }
+            if let (Some(st), Some(idx)) = (store.as_mut(), local_rec_idx) {
+                let rec = &st.vaults[idx];
+                if !rec
+                    .redeem_script_hex
+                    .eq_ignore_ascii_case(&hex_bytes(&rs_bytes))
+                {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "supplied redeem_script_hex conflicts with locally stored vault record",
+                    ));
+                }
+                if !branch.matches_kind(rec.kind) {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        format!(
+                            "branch '{}' is not valid for '{}' vault",
+                            branch.as_str(),
+                            rec.kind.as_str()
+                        ),
+                    ));
+                }
+                let needs_stored = override_wif.is_none() || override_preimage_hex.is_none();
+                if needs_stored && st.vaults[idx].is_sealed() {
+                    guard.require_unlocked_mut().map_err(map_wallet_error)?;
+                    st.unseal_with_wallet(&guard)
+                        .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
+                }
+                let rec_cloned = st.vaults[idx].clone();
+                (rec_cloned.kind, parsed.locktime, rs_bytes, Some(rec_cloned))
+            } else {
+                let inferred_kind = match branch {
+                    crate::pq_timelock::TimelockSpendBranch::Owner
+                    | crate::pq_timelock::TimelockSpendBranch::Heir => {
+                        crate::pq_timelock::PqTimelockVaultKind::Inheritance
+                    }
+                    crate::pq_timelock::TimelockSpendBranch::Emergency
+                    | crate::pq_timelock::TimelockSpendBranch::HotDelayed => {
+                        crate::pq_timelock::PqTimelockVaultKind::Clawback
+                    }
+                };
+                (inferred_kind, parsed.locktime, rs_bytes, None)
+            }
+        } else {
+            let st = store.as_mut().ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_ADDRESS_OR_KEY,
+                    format!(
+                        "PQ timelock vault '{vault_addr}' not found locally; supply redeem_script_hex or import the recovery kit with importpqtimelockvault"
+                    ),
+                )
+            })?;
+            let idx = local_rec_idx.ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_ADDRESS_OR_KEY,
+                    format!(
+                        "PQ timelock vault '{vault_addr}' not found locally; supply redeem_script_hex or import the recovery kit with importpqtimelockvault"
+                    ),
+                )
+            })?;
+            let kind = st.vaults[idx].kind;
+            if !branch.matches_kind(kind) {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "branch '{}' is not valid for '{}' vault",
+                        branch.as_str(),
+                        kind.as_str()
+                    ),
+                ));
+            }
+            let needs_stored_secrets = override_wif.is_none() || override_preimage_hex.is_none();
+            if needs_stored_secrets && st.vaults[idx].is_sealed() {
+                guard.require_unlocked_mut().map_err(map_wallet_error)?;
+                st.unseal_with_wallet(&guard)
+                    .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
+            }
+            let rec_cloned = st.vaults[idx].clone();
+            let rs_bytes = bytes_from_hex(&rec_cloned.redeem_script_hex).ok_or_else(|| {
+                RpcError::new(RPC_INTERNAL_ERROR, "vault has invalid redeemScript hex")
+            })?;
+            (
+                rec_cloned.kind,
+                rec_cloned.locktime,
+                rs_bytes,
+                Some(rec_cloned),
+            )
+        };
 
         let wif_to_use = match override_wif {
             Some(w) => w,
             None => {
-                let stored = if branch.is_immediate() {
-                    rec.immediate_privkey_wif.clone()
-                } else {
-                    rec.delayed_privkey_wif.clone()
-                };
-                stored.ok_or_else(|| {
+                let stored = local_rec.as_ref().and_then(|rec| {
+                    if branch.is_immediate() {
+                        rec.immediate_privkey_wif.clone()
+                    } else {
+                        rec.delayed_privkey_wif.clone()
+                    }
+                });
+                zeroize::Zeroizing::new(stored.ok_or_else(|| {
                     RpcError::new(
                         RPC_WALLET_ERROR,
                         format!(
@@ -13542,23 +14191,24 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                             branch.as_str()
                         ),
                     )
-                })?
+                })?)
             }
         };
         let sk = crate::pq_timelock::decode_secret_key_wif(&wif_to_use, chain_params.network)
             .map_err(|err| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, err))?;
-        let mut wif_to_use = wif_to_use;
-        zeroize::Zeroize::zeroize(&mut wif_to_use);
+        drop(wif_to_use);
 
         let pre_hex = match override_preimage_hex {
             Some(p) => p,
             None => {
-                let stored = if branch.is_immediate() {
-                    rec.immediate_preimage_hex.clone()
-                } else {
-                    rec.delayed_preimage_hex.clone()
-                };
-                stored.ok_or_else(|| {
+                let stored = local_rec.as_ref().and_then(|rec| {
+                    if branch.is_immediate() {
+                        rec.immediate_preimage_hex.clone()
+                    } else {
+                        rec.delayed_preimage_hex.clone()
+                    }
+                });
+                zeroize::Zeroizing::new(stored.ok_or_else(|| {
                     RpcError::new(
                         RPC_WALLET_ERROR,
                         format!(
@@ -13566,13 +14216,12 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                             branch.as_str()
                         ),
                     )
-                })?
+                })?)
             }
         };
         let mut pre_vec = bytes_from_hex(&pre_hex)
             .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid preimage hex"))?;
-        let mut pre_hex = pre_hex;
-        zeroize::Zeroize::zeroize(&mut pre_hex);
+        drop(pre_hex);
         let pre_arr: [u8; 32] = pre_vec.as_slice().try_into().map_err(|_| {
             zeroize::Zeroize::zeroize(&mut pre_vec);
             RpcError::new(
@@ -13581,11 +14230,15 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
             )
         })?;
         zeroize::Zeroize::zeroize(&mut pre_vec);
-        (rec, sk, zeroize::Zeroizing::new(pre_arr))
+        (
+            kind,
+            locktime,
+            redeem_bytes,
+            sk,
+            zeroize::Zeroizing::new(pre_arr),
+        )
     };
 
-    let redeem_script = bytes_from_hex(&record.redeem_script_hex)
-        .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "vault has invalid redeemScript hex"))?;
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
 
     let all_utxos = collect_wallet_utxos(
@@ -13653,7 +14306,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     };
 
     let tx_lock_time = if branch.is_delayed() {
-        record.locktime
+        vault_locktime
     } else {
         0
     };
@@ -13761,7 +14414,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         "hex": hex,
         "broadcast": true,
         "vaultAddress": vault_addr,
-        "kind": record.kind.as_str(),
+        "kind": vault_kind.as_str(),
         "branch": branch.as_str(),
         "destination": destination,
         "inputsSwept": spendable.len(),
@@ -13796,6 +14449,37 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
             .unwrap_or_default()
     };
 
+    let tip = chainstate.best_block().map_err(map_internal)?;
+    let tip_height_i32 = tip.as_ref().map(|t| t.height).unwrap_or(0);
+    let tip_height = tip_height_i32.max(0) as u32;
+    let tip_time = if tip.is_some() {
+        let mtp = median_time_past(chainstate, tip_height_i32).unwrap_or(0);
+        if mtp > 0 {
+            mtp as u64
+        } else {
+            unix_now_secs()
+        }
+    } else {
+        unix_now_secs()
+    };
+
+    let expired_vault_warnings: Vec<Value> = vaults
+        .iter()
+        .filter_map(|v| {
+            let warning = crate::pq_timelock::expired_vault_warning(v, tip_height, tip_time)?;
+            Some(json!({
+                "vault_address": v.address,
+                "label": v.label,
+                "vault_kind": v.kind.as_str(),
+                "locktime": v.locktime,
+                "locktime_kind": v.locktime_kind.as_str(),
+                "timelock_expired": true,
+                "status": "unlocked_expired",
+                "warning": warning,
+            }))
+        })
+        .collect();
+
     let (mempool_tx_count, alerts) = {
         let mp_guard = mempool
             .lock()
@@ -13817,11 +14501,16 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
         .any(|a| a.severity == "high" || a.severity == "critical");
 
     Ok(json!({
+        "currentHeight": tip_height,
+        "currentTime": tip_time,
         "trackedVaults": vaults.len(),
         "mempoolTxCount": mempool_tx_count,
         "alertCount": alerts.len(),
         "hasHighSeverity": has_high_severity,
         "alerts": alerts,
+        "expiredVaultCount": expired_vault_warnings.len(),
+        "hasExpiredVaults": !expired_vault_warnings.is_empty(),
+        "expiredVaultWarnings": expired_vault_warnings,
     }))
 }
 
@@ -16043,6 +16732,22 @@ fn rpc_exportunsignedtx<S: fluxd_storage::KeyValueStore>(
             "exportunsignedtx does not support fluxnode transactions",
         ));
     }
+    if !tx.f_overwintered {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "exportunsignedtx rejects legacy non-overwintered transactions (must be Overwinter/Sapling v4+)",
+        ));
+    }
+    if !tx.shielded_spends.is_empty()
+        || !tx.shielded_outputs.is_empty()
+        || !tx.join_splits.is_empty()
+        || tx.value_balance != 0
+    {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "exportunsignedtx rejects transactions containing shielded components or non-zero value_balance",
+        ));
+    }
     if tx.vin.is_empty() {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -16106,25 +16811,9 @@ fn rpc_exportunsignedtx<S: fluxd_storage::KeyValueStore>(
         }
     };
 
-    let best_block_height = chainstate
-        .best_block()
-        .map_err(map_internal)?
-        .map(|tip| tip.height)
-        .unwrap_or(0);
-    let best_header_height = chainstate
-        .best_header()
-        .map_err(map_internal)?
-        .map(|tip| tip.height)
-        .unwrap_or(best_block_height);
-    let next_height = best_block_height.max(best_header_height).saturating_add(1);
-    let branch_id = if tx.f_overwintered {
-        Some(current_epoch_branch_id(
-            next_height,
-            &chain_params.consensus.upgrades,
-        ))
-    } else {
-        Some(0)
-    };
+    let branch_id = Some(crate::airgap_qr::local_consensus_branch_id(
+        chain_params.network,
+    ));
 
     let wallet_guard = wallet
         .lock()
@@ -16228,8 +16917,9 @@ fn rpc_exportunsignedtx<S: fluxd_storage::KeyValueStore>(
         change_output_indices,
     };
 
-    let summary = crate::airgap_qr::inspect_envelope(&envelope)
-        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    let summary =
+        crate::airgap_qr::inspect_envelope_with_keys(&envelope, Some(chain_params.network), None)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
     let compact = envelope
         .to_compact_bytes()
         .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
@@ -16295,8 +16985,11 @@ fn rpc_importsignedqr(params: Vec<Value>, chain_params: &ChainParams) -> Result<
         ));
     }
 
-    let status = crate::airgap_qr::verify_airgap_envelope_status(&envelope)
-        .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+    let status = crate::airgap_qr::verify_airgap_envelope_status_for_network(
+        &envelope,
+        Some(chain_params.network),
+    )
+    .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
 
     Ok(json!({
         "txid": status.txid,
@@ -25223,7 +25916,7 @@ mod tests {
         (chainstate, params, data_dir, store)
     }
 
-    fn extend_regtest_chain_to_height(
+    pub(super) fn extend_regtest_chain_to_height(
         chainstate: &ChainState<MemoryStore>,
         params: &fluxd_consensus::params::ChainParams,
         target_height: i32,
@@ -41065,6 +41758,29 @@ mod hardening_tests {
         assert!(inh_future["scriptSize"].as_u64().unwrap() <= 520);
         let inh_future_addr = inh_future["address"].as_str().unwrap().to_string();
         let inh_future_spk = bytes_from_hex(inh_future["scriptPubKey"].as_str().unwrap()).unwrap();
+        // M3: One-time ownerRecoveryBackup is returned with WIF, preimage, redeem_script_hex, and warning.
+        assert_eq!(
+            inh_future["ownerRecoveryBackup"]["vault_address"],
+            json!(inh_future_addr)
+        );
+        assert_eq!(inh_future["ownerRecoveryBackup"]["branch"], json!("owner"));
+        assert!(inh_future["ownerRecoveryBackup"]["wif"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            inh_future["ownerRecoveryBackup"]["preimage_hex"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(
+            inh_future["ownerRecoveryBackup"]["redeem_script_hex"],
+            inh_future["redeemScript"]
+        );
+        assert!(inh_future["ownerRecoveryBackup"]["warning"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
 
         let validated = rpc_validateaddress(&wallet, vec![json!(inh_future_addr)], &params)
             .expect("validateaddress");
@@ -41104,6 +41820,44 @@ mod hardening_tests {
         assert_eq!(claw["unlockLocktime"], json!(100));
         let claw_addr = claw["address"].as_str().unwrap().to_string();
         let claw_spk = bytes_from_hex(claw["scriptPubKey"].as_str().unwrap()).unwrap();
+        // M3: One-time hotRecoveryBackup is returned.
+        assert_eq!(claw["hotRecoveryBackup"]["vault_address"], json!(claw_addr));
+        assert_eq!(claw["hotRecoveryBackup"]["branch"], json!("hot"));
+        assert!(claw["hotRecoveryBackup"]["wif"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            claw["hotRecoveryBackup"]["preimage_hex"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(
+            claw["hotRecoveryBackup"]["redeem_script_hex"],
+            claw["redeemScript"]
+        );
+        // H3: Emergency cold secrets MUST NOT be persisted in pq_timelock_vaults.json on the hot node!
+        let emerg_wif_check = claw["emergencyRecoveryKit"]["emergency_privkey_wif"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let emerg_pre_check = claw["emergencyRecoveryKit"]["emergency_preimage_hex"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let on_disk_timelock_raw = fs::read_to_string(
+            crate::pq_timelock::PqTimelockVaultStore::path_for(&data_dir),
+        )
+        .expect("read pq_timelock_vaults.json");
+        assert!(
+            !on_disk_timelock_raw.contains(&emerg_wif_check),
+            "emergency WIF must NEVER be persisted to pq_timelock_vaults.json"
+        );
+        assert!(
+            !on_disk_timelock_raw.contains(&emerg_pre_check),
+            "emergency preimage must NEVER be persisted to pq_timelock_vaults.json"
+        );
 
         // 4. Fund all three vaults in chainstate UTXO set.
         let mut batch = fluxd_storage::WriteBatch::new();
@@ -41134,6 +41888,43 @@ mod hardening_tests {
             .expect("listpqtimelockvaults");
         assert_eq!(listed["vaultCount"], json!(3));
         assert_eq!(listed["totalConfirmed"], json!(6.5));
+        let listed_arr = listed["vaults"].as_array().unwrap();
+        let claw_row = listed_arr
+            .iter()
+            .find(|v| v["address"] == json!(claw_addr))
+            .expect("claw row");
+        assert_eq!(claw_row["hasLocalImmediateKey"], json!(false));
+        assert_eq!(claw_row["hasLocalDelayedKey"], json!(true));
+        assert_eq!(claw_row["timelock_expired"], json!(false));
+        assert_eq!(claw_row["status"], json!("locked"));
+        // Matured inheritance vault (timestamp 1_000_000_000 < now) is explicitly marked unlocked_expired!
+        let inh_mature_row = listed_arr
+            .iter()
+            .find(|v| v["address"] == json!(inh_mature_addr))
+            .expect("inh_mature row");
+        assert_eq!(inh_mature_row["timelock_expired"], json!(true));
+        assert_eq!(inh_mature_row["status"], json!("unlocked_expired"));
+        assert!(inh_mature_row["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("expired/unlocked")));
+
+        // H3: Emergency spend WITHOUT overrides MUST fail because emergency secrets are NOT on disk!
+        assert!(
+            rpc_spendpqtimelockvault(
+                &chainstate,
+                &mempool,
+                &mempool_policy,
+                &mempool_metrics,
+                &fee_estimator,
+                &mempool_flags,
+                &wallet,
+                vec![json!(claw_addr), json!("emergency"), json!(dest_addr)],
+                &params,
+                &tx_announce,
+            )
+            .is_err(),
+            "emergency spend without offline kit keys must fail on hot node"
+        );
 
         // 5. Premature heir spend (locktime 500 > tip 0) MUST fail finality in mempool!
         assert!(
@@ -41296,6 +42087,461 @@ mod hardening_tests {
             .expect("checkpqvaultalarms works while wallet locked");
         assert_eq!(alarms_locked["alertCount"], json!(3));
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn rpc_pq_timelock_fresh_node_recovery_kit_spend_import_and_clawback_expiry() {
+        // Node A creates an inheritance vault and a clawback vault and exports ONLY recovery kits.
+        let data_dir_a = super::tests::temp_data_dir("fluxd-rpc-pq-fresh-a");
+        fs::create_dir_all(&data_dir_a).unwrap();
+        let blocks_dir = data_dir_a.join("blocks");
+        let store = Arc::new(fluxd_storage::memory::MemoryStore::new());
+        let blocks =
+            fluxd_chainstate::flatfiles::FlatFileStore::new(&blocks_dir, 1024 * 1024).unwrap();
+        let undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
+            &blocks_dir,
+            "undo",
+            1024 * 1024,
+        )
+        .unwrap();
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            store,
+            blocks,
+            undo,
+            1024,
+            fluxd_chainstate::state::ChainStateOptions::standard(),
+        );
+        let mut params = fluxd_consensus::params::chain_params(Network::Regtest);
+        let write_lock = Mutex::new(());
+        crate::ensure_genesis(
+            &chainstate,
+            &params,
+            &ValidationFlags::default(),
+            None,
+            &write_lock,
+        )
+        .expect("insert genesis");
+        for (idx, upgrade) in params.consensus.upgrades.iter_mut().enumerate() {
+            if idx != UpgradeIndex::Pon.as_usize() {
+                upgrade.activation_height = 0;
+            }
+        }
+        let wallet_a = Mutex::new(Wallet::load_or_create(&data_dir_a, params.network).unwrap());
+        let mempool = Mutex::new(Mempool::new(4 * 1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(1_000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let mempool_flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(16);
+
+        // Verify importpqtimelockvault is registered in RPC_METHODS / help.
+        let help_list = rpc_help(Vec::new()).expect("help");
+        assert!(help_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("importpqtimelockvault")));
+        assert!(rpc_help(vec![json!("importpqtimelockvault")]).is_ok());
+
+        let inh = rpc_createpqinheritancevault(
+            &chainstate,
+            &wallet_a,
+            vec![
+                json!(1_000_000_000u64),
+                Value::Null,
+                Value::Null,
+                json!("estate-fresh"),
+            ],
+            &params,
+        )
+        .expect("create inheritance vault");
+        let claw = rpc_createpqclawbackvault(
+            &chainstate,
+            &wallet_a,
+            vec![json!(2u64), Value::Null, Value::Null, json!("claw-fresh")],
+            &params,
+        )
+        .expect("create clawback vault");
+
+        let inh_kit = inh["heirRecoveryKit"].clone();
+        let claw_kit = claw["emergencyRecoveryKit"].clone();
+        let inh_addr = inh["address"].as_str().unwrap().to_string();
+        let claw_addr = claw["address"].as_str().unwrap().to_string();
+        let inh_spk = bytes_from_hex(inh["scriptPubKey"].as_str().unwrap()).unwrap();
+        let claw_spk = bytes_from_hex(claw["scriptPubKey"].as_str().unwrap()).unwrap();
+
+        // Fund BOTH vaults in chainstate UTXO set (2 UTXOs each so we can test direct spend AND import).
+        let mut batch = fluxd_storage::WriteBatch::new();
+        for (hb, val, spk) in [
+            (0x41u8, 120_000_000i64, inh_spk.clone()),
+            (0x42u8, 220_000_000i64, claw_spk.clone()),
+        ] {
+            let op = OutPoint {
+                hash: [hb; 32],
+                index: 0,
+            };
+            let utxo = fluxd_chainstate::utxo::UtxoEntry {
+                value: val,
+                script_pubkey: spk,
+                height: 0,
+                is_coinbase: false,
+            };
+            batch.put(
+                fluxd_storage::Column::Utxo,
+                fluxd_chainstate::utxo::OutPointKey::new(&op).as_bytes(),
+                utxo.encode(),
+            );
+        }
+        chainstate.commit_batch(batch).unwrap();
+
+        // Node B: COMPLETELY FRESH EMPTY data_dir (zero pq_timelock_vaults.json on disk!).
+        let data_dir_b = super::tests::temp_data_dir("fluxd-rpc-pq-fresh-b");
+        fs::create_dir_all(&data_dir_b).unwrap();
+        assert!(!crate::pq_timelock::PqTimelockVaultStore::path_for(&data_dir_b).exists());
+        let wallet_b = Mutex::new(Wallet::load_or_create(&data_dir_b, params.network).unwrap());
+        let dest_b = wallet_b.lock().unwrap().generate_new_address(true).unwrap();
+
+        // Spending without redeem_script_hex on fresh node fails with actionable hint.
+        let err_missing = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &wallet_b,
+            vec![
+                json!(inh_addr),
+                json!("heir"),
+                json!(dest_b),
+                json!(10_000),
+                inh_kit["heir_privkey_wif"].clone(),
+                inh_kit["heir_preimage_hex"].clone(),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect_err("missing redeem_script_hex on fresh node must fail");
+        assert!(err_missing.message.contains("redeem_script_hex"));
+
+        // Mismatched redeem_script_hex (clawback script passed for inheritance address) MUST fail!
+        assert!(rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &wallet_b,
+            vec![
+                json!(inh_addr),
+                json!("heir"),
+                json!(dest_b),
+                json!(10_000),
+                inh_kit["heir_privkey_wif"].clone(),
+                inh_kit["heir_preimage_hex"].clone(),
+                claw_kit["redeem_script_hex"].clone(),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .is_err());
+
+        // 1. Spend inheritance HEIR branch cleanly on fresh Node B using ONLY HeirRecoveryKit!
+        let heir_spent = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &wallet_b,
+            vec![
+                json!(inh_addr),
+                json!("heir"),
+                json!(dest_b),
+                json!(10_000),
+                inh_kit["heir_privkey_wif"].clone(),
+                inh_kit["heir_preimage_hex"].clone(),
+                inh_kit["redeem_script_hex"].clone(),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect("fresh node heir spend using recovery kit must succeed");
+        assert_eq!(heir_spent["broadcast"], json!(true));
+        assert_eq!(heir_spent["branch"], json!("heir"));
+        assert_eq!(heir_spent["kind"], json!("inheritance"));
+        assert_eq!(heir_spent["verifiedStandardFlags"], json!(true));
+
+        // 2. Spend clawback EMERGENCY branch cleanly on fresh Node B using named-object param!
+        let emerg_spent = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &wallet_b,
+            vec![json!({
+                "vault_address": claw_addr,
+                "branch": "emergency",
+                "destination": dest_b,
+                "fee_zat": 10_000,
+                "privkey_wif": claw_kit["emergency_privkey_wif"],
+                "preimage_hex": claw_kit["emergency_preimage_hex"],
+                "redeem_script_hex": claw_kit["redeem_script_hex"],
+            })],
+            &params,
+            &tx_announce,
+        )
+        .expect("fresh node emergency spend using recovery kit must succeed");
+        assert_eq!(emerg_spent["broadcast"], json!(true));
+        assert_eq!(emerg_spent["branch"], json!("emergency"));
+        assert_eq!(emerg_spent["kind"], json!("clawback"));
+        assert_eq!(emerg_spent["verifiedStandardFlags"], json!(true));
+        // Fresh Node B still has zero pq_timelock_vaults.json written!
+        assert!(!crate::pq_timelock::PqTimelockVaultStore::path_for(&data_dir_b).exists());
+
+        // 3. Node C: test `importpqtimelockvault` with recovery kit JSON object AND raw redeem_script_hex!
+        let data_dir_c = super::tests::temp_data_dir("fluxd-rpc-pq-fresh-c");
+        fs::create_dir_all(&data_dir_c).unwrap();
+        let wallet_c = Mutex::new(Wallet::load_or_create(&data_dir_c, params.network).unwrap());
+
+        let imp_claw = rpc_importpqtimelockvault(
+            &wallet_c,
+            vec![claw_kit.clone(), json!("imported-claw")],
+            &params,
+        )
+        .expect("import clawback recovery kit");
+        assert_eq!(imp_claw["imported"], json!(true));
+        assert_eq!(imp_claw["alreadyExisted"], json!(false));
+        assert_eq!(imp_claw["address"], json!(claw_addr));
+        assert_eq!(imp_claw["kind"], json!("clawback"));
+        assert_eq!(imp_claw["watchOnlyImported"], json!(true));
+
+        // Imported file MUST NOT contain any private key or preimage from the recovery kit!
+        let c_raw = fs::read_to_string(crate::pq_timelock::PqTimelockVaultStore::path_for(
+            &data_dir_c,
+        ))
+        .expect("read node c store");
+        assert!(!c_raw.contains(claw_kit["emergency_privkey_wif"].as_str().unwrap()));
+        assert!(!c_raw.contains(claw_kit["emergency_preimage_hex"].as_str().unwrap()));
+
+        // Import inheritance vault from raw redeem_script_hex + label + kind.
+        let imp_inh = rpc_importpqtimelockvault(
+            &wallet_c,
+            vec![
+                inh_kit["redeem_script_hex"].clone(),
+                json!("imported-inh"),
+                json!("inheritance"),
+            ],
+            &params,
+        )
+        .expect("import raw redeem_script_hex");
+        assert_eq!(imp_inh["imported"], json!(true));
+        assert_eq!(imp_inh["address"], json!(inh_addr));
+
+        // Idempotent re-import succeeds with alreadyExisted == true.
+        let imp_dup = rpc_importpqtimelockvault(&wallet_c, vec![claw_kit.clone()], &params)
+            .expect("idempotent re-import");
+        assert_eq!(imp_dup["alreadyExisted"], json!(true));
+
+        // Reject kit with mismatched vault_address!
+        let mut forged_kit = claw_kit.clone();
+        forged_kit["vault_address"] = json!(inh_addr);
+        assert!(rpc_importpqtimelockvault(&wallet_c, vec![forged_kit], &params).is_err());
+
+        // Refuse to overwrite an existing record with a conflicting redeem script!
+        {
+            let mut store_c = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir_c)
+                .unwrap()
+                .unwrap();
+            let orig_rs = store_c
+                .vaults
+                .iter()
+                .find(|v| v.address == inh_addr)
+                .unwrap()
+                .redeem_script_hex
+                .clone();
+            store_c
+                .vaults
+                .iter_mut()
+                .find(|v| v.address == inh_addr)
+                .unwrap()
+                .redeem_script_hex = "00".to_string();
+            store_c.save(&data_dir_c).unwrap();
+            assert!(
+                rpc_importpqtimelockvault(&wallet_c, vec![inh_kit.clone()], &params).is_err(),
+                "must refuse to overwrite existing record with conflicting redeem script"
+            );
+            // Restore original script for remaining assertions.
+            store_c
+                .vaults
+                .iter_mut()
+                .find(|v| v.address == inh_addr)
+                .unwrap()
+                .redeem_script_hex = orig_rs;
+            store_c.save(&data_dir_c).unwrap();
+        }
+
+        // Fund a new UTXO to the imported inheritance vault and spend on Node C WITHOUT passing redeem_script_hex!
+        {
+            let mut batch2 = fluxd_storage::WriteBatch::new();
+            let op2 = OutPoint {
+                hash: [0x43u8; 32],
+                index: 0,
+            };
+            let utxo2 = fluxd_chainstate::utxo::UtxoEntry {
+                value: 80_000_000,
+                script_pubkey: inh_spk,
+                height: 0,
+                is_coinbase: false,
+            };
+            batch2.put(
+                fluxd_storage::Column::Utxo,
+                fluxd_chainstate::utxo::OutPointKey::new(&op2).as_bytes(),
+                utxo2.encode(),
+            );
+            chainstate.commit_batch(batch2).unwrap();
+            let dest_c = wallet_c.lock().unwrap().generate_new_address(true).unwrap();
+            let spent_after_import = rpc_spendpqtimelockvault(
+                &chainstate,
+                &mempool,
+                &mempool_policy,
+                &mempool_metrics,
+                &fee_estimator,
+                &mempool_flags,
+                &wallet_c,
+                vec![
+                    json!(inh_addr),
+                    json!("heir"),
+                    json!(dest_c),
+                    json!(10_000),
+                    inh_kit["heir_privkey_wif"].clone(),
+                    inh_kit["heir_preimage_hex"].clone(),
+                ],
+                &params,
+                &tx_announce,
+            )
+            .expect("spend after importpqtimelockvault must succeed without redeem_script_hex");
+            assert_eq!(spent_after_import["broadcast"], json!(true));
+        }
+
+        // Advance chain past clawback unlock_locktime (2 blocks) -> H3 expired clawback status & warnings!
+        super::tests::extend_regtest_chain_to_height(&chainstate, &params, 3);
+        let list_c = rpc_listpqtimelockvaults(&chainstate, &mempool, &wallet_c, vec![], &params)
+            .expect("list expired clawback");
+        let claw_c_row = list_c["vaults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["address"] == json!(claw_addr))
+            .expect("claw_c_row");
+        assert_eq!(claw_c_row["timelock_expired"], json!(true));
+        assert_eq!(claw_c_row["status"], json!("unlocked_expired"));
+        assert!(claw_c_row["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("DO NOT deposit new funds")));
+
+        let alarms_c = rpc_checkpqvaultalarms(&chainstate, &mempool, &wallet_c, vec![])
+            .expect("checkpqvaultalarms expired");
+        assert_eq!(alarms_c["hasExpiredVaults"], json!(true));
+        assert!(alarms_c["expiredVaultCount"].as_u64().unwrap() >= 1);
+        assert!(alarms_c["expiredVaultWarnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| {
+                w["vault_address"] == json!(claw_addr)
+                    && w["timelock_expired"] == json!(true)
+                    && w["status"] == json!("unlocked_expired")
+                    && w["warning"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("DO NOT deposit new funds"))
+            }));
+
+        let _ = fs::remove_dir_all(&data_dir_a);
+        let _ = fs::remove_dir_all(&data_dir_b);
+        let _ = fs::remove_dir_all(&data_dir_c);
+    }
+
+    #[test]
+    fn backupwallet_backs_up_sibling_vault_files_and_preserves_encryption() {
+        let (chainstate, mut params, data_dir) = super::tests::setup_regtest_chainstate();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 0;
+        }
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
+
+        // Create PQ timelock vault, PQ hash vault, and SSP vault state in data_dir.
+        let _ = rpc_createpqinheritancevault(
+            &chainstate,
+            &wallet,
+            vec![json!(1_000), Value::Null, Value::Null, json!("backup-tl")],
+            &params,
+        )
+        .expect("create timelock vault");
+        let _ = rpc_createpqvault(&wallet, vec![], &params).expect("create pq vault");
+        let _ = rpc_sspinit(&wallet, vec![], &params).expect("sspinit");
+
+        let tl_path = data_dir.join(crate::pq_timelock::PQ_TIMELOCK_VAULTS_FILE_NAME);
+        let pq_path = data_dir.join(crate::pq_vault::PQ_VAULT_FILE_NAME);
+        let ssp_path = data_dir.join(crate::ssp::SSP_VAULT_FILE_NAME);
+        assert!(tl_path.exists());
+        assert!(pq_path.exists());
+        assert!(ssp_path.exists());
+
+        // 1. Plaintext backup writes wallet.bak AND all sibling vault backups atomically with 0600!
+        let backup_dir = super::tests::temp_data_dir("fluxd-wallet-sibling-backup");
+        let backup_1 = backup_dir.join("wallet1.bak");
+        let res1 = rpc_backupwallet(&wallet, vec![json!(backup_1.to_string_lossy().to_string())])
+            .expect("backupwallet 1");
+        assert_eq!(res1, Value::Null);
+
+        for (src, suffix) in [
+            (&tl_path, crate::pq_timelock::PQ_TIMELOCK_VAULTS_FILE_NAME),
+            (&pq_path, crate::pq_vault::PQ_VAULT_FILE_NAME),
+            (&ssp_path, crate::ssp::SSP_VAULT_FILE_NAME),
+        ] {
+            let dst = sibling_backup_path(&backup_1, suffix);
+            assert!(dst.exists(), "expected sibling backup {}", dst.display());
+            assert_eq!(fs::read(&dst).unwrap(), fs::read(src).unwrap());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "sibling backup {} must be 0600", dst.display());
+            }
+        }
+
+        // Refuses overwrite if backup or sibling already exists.
+        assert!(
+            rpc_backupwallet(&wallet, vec![json!(backup_1.to_string_lossy().to_string())]).is_err()
+        );
+
+        // 2. Encrypt wallet -> seals vault secrets at rest; second backup preserves encrypted state!
+        wallet
+            .lock()
+            .unwrap()
+            .encryptwallet("backup-vault-passphrase-1")
+            .expect("encryptwallet");
+        let sealed_tl = fs::read_to_string(&tl_path).unwrap();
+        assert!(sealed_tl.contains("enc:v1:"));
+
+        let backup_2 = backup_dir.join("wallet2.bak");
+        rpc_backupwallet(&wallet, vec![json!(backup_2.to_string_lossy().to_string())])
+            .expect("backupwallet encrypted");
+        let backed_tl = fs::read_to_string(sibling_backup_path(
+            &backup_2,
+            crate::pq_timelock::PQ_TIMELOCK_VAULTS_FILE_NAME,
+        ))
+        .unwrap();
+        assert_eq!(backed_tl, sealed_tl);
+        assert!(backed_tl.contains("enc:v1:"));
+
+        let _ = fs::remove_dir_all(&backup_dir);
         let _ = fs::remove_dir_all(&data_dir);
     }
 
@@ -41984,6 +43230,39 @@ mod hardening_tests {
         assert_eq!(frames.len(), frame_count);
         assert_eq!(exported["summary"]["fee_zat"], json!(20_000));
         assert_eq!(exported["summary"]["prevouts_verified"], json!(true));
+        assert_eq!(
+            exported["summary"]["summary_digest"]
+                .as_str()
+                .expect("summary_digest")
+                .len(),
+            64
+        );
+
+        // Reject legacy non-overwintered and shielded txs on exportunsignedtx.
+        let mut legacy_tx = unsigned_tx.clone();
+        legacy_tx.f_overwintered = false;
+        legacy_tx.version = 1;
+        legacy_tx.version_group_id = 0;
+        let legacy_hex = hex_bytes(&legacy_tx.consensus_encode().unwrap());
+        assert!(rpc_exportunsignedtx(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!(legacy_hex)],
+            &params,
+        )
+        .is_err());
+        let mut shielded_tx = unsigned_tx;
+        shielded_tx.value_balance = 1_000;
+        let shielded_hex = hex_bytes(&shielded_tx.consensus_encode().unwrap());
+        assert!(rpc_exportunsignedtx(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!(shielded_hex)],
+            &params,
+        )
+        .is_err());
 
         // 2. Offline cold signer reassembles, signs, and re-frames.
         let mut envelope = crate::airgap_qr::reassemble_fxqr_envelope(&frames).expect("reassemble");
