@@ -177,6 +177,42 @@ class ChangelogValidationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 changelog.git_show_optional("HEAD", "VERSION", cwd=tmp)
 
+    def test_git_helpers_reject_leading_dash_option_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp, check=True)
+            with open(os.path.join(tmp, "VERSION"), "w", encoding="utf-8") as handle:
+                handle.write("0.1.0\n")
+            subprocess.run(["git", "add", "VERSION"], cwd=tmp, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp, check=True)
+
+            # Leading-dash remotes must be rejected before invoking git fetch (blocking --upload-pack injection).
+            marker = os.path.join(tmp, "pwned")
+            ok, detail = changelog._git_fetch_main_ref_result(
+                "--upload-pack=touch %s" % marker,
+                cwd=tmp,
+            )
+            self.assertFalse(ok)
+            self.assertIn("invalid git remote", detail)
+            self.assertFalse(os.path.exists(marker))
+
+            # Leading-dash local_ref must also be rejected.
+            ok_ref, detail_ref = changelog._git_fetch_main_ref_result(
+                "origin",
+                local_ref="--all",
+                cwd=tmp,
+            )
+            self.assertFalse(ok_ref)
+            self.assertIn("invalid local git ref", detail_ref)
+
+            # Leading-dash refs must be rejected by _git_ref_exists, git_show_optional, and git_changed_files.
+            self.assertFalse(changelog._git_ref_exists("--all", cwd=tmp))
+            with self.assertRaises(RuntimeError):
+                changelog.git_show_optional("--all", "VERSION", cwd=tmp)
+            self.assertEqual(changelog.git_changed_files("--output=" + marker, "HEAD", cwd=tmp), [])
+            self.assertFalse(os.path.exists(marker))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -164,7 +164,7 @@ pub fn height_key(height: i32) -> [u8; 4] {
     height.to_le_bytes()
 }
 
-fn encode_header_entry(entry: &HeaderEntry) -> Vec<u8> {
+pub(crate) fn encode_header_entry(entry: &HeaderEntry) -> Vec<u8> {
     let mut encoder = Encoder::new();
     encoder.write_hash_le(&entry.prev_hash);
     encoder.write_i32_le(entry.height);

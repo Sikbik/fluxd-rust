@@ -90,9 +90,11 @@ use crossbeam_channel::{bounded, unbounded};
 use fluxd_chainstate::flatfiles::{FileLocation, FlatFileStore};
 use fluxd_chainstate::index::HeaderEntry;
 use fluxd_chainstate::metrics::ConnectMetrics;
-use fluxd_chainstate::state::{ChainState, ChainStateOptions, HeaderValidationCache};
+use fluxd_chainstate::state::{
+    BlockFailureClass, ChainState, ChainStateError, ChainStateOptions, HeaderValidationCache,
+};
 use fluxd_chainstate::validation::{
-    validate_block_with_txids_and_size, ValidationFlags, ValidationMetrics,
+    validate_block_with_txids_and_size, ValidationError, ValidationFlags, ValidationMetrics,
 };
 use fluxd_consensus::money::{money_range, COIN, MAX_MONEY};
 use fluxd_consensus::params::{chain_params, hash256_from_hex, ChainParams, Network};
@@ -374,6 +376,7 @@ struct Config {
     snapshot_action: Option<SnapshotAction>,
     snapshot_expected_checksum: Option<String>,
     snapshot_background_verify: bool,
+    snapshot_allow_unverified: bool,
     assumeutxo_checkpoints: Vec<fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint>,
     miner_address: Option<String>,
     tx_confirm_target: u32,
@@ -1691,7 +1694,7 @@ struct VerifyResult {
     txids: Vec<fluxd_consensus::Hash256>,
     preverified_fluxnode_sigs: fluxd_chainstate::state::PreverifiedFluxnodeSigs,
     needs_shielded: bool,
-    error: Option<(String, bool)>,
+    error: Option<(String, BlockFailureClass)>,
 }
 
 struct ShieldedJob {
@@ -1706,7 +1709,7 @@ struct ShieldedJob {
 
 struct ShieldedResult {
     hash: fluxd_consensus::Hash256,
-    error: Option<String>,
+    error: Option<(String, BlockFailureClass)>,
 }
 
 struct VerifiedBlock {
@@ -1759,7 +1762,7 @@ impl VerifyPool {
                                             error: Some((
                                                 "peer invalid block decode: header hash mismatch"
                                                     .to_string(),
-                                                true,
+                                                BlockFailureClass::NonCommitted,
                                             )),
                                         }));
                                     continue;
@@ -1777,7 +1780,7 @@ impl VerifyPool {
                                     needs_shielded: false,
                                     error: Some((
                                         format!("peer invalid block decode: {err}"),
-                                        true,
+                                        BlockFailureClass::NonCommitted,
                                     )),
                                 }));
                                 continue;
@@ -1794,10 +1797,8 @@ impl VerifyPool {
                             Ok(txids) => (txids, None),
                             Err(err) => {
                                 let msg = err.to_string();
-                                let non_poisoning =
-                                    fluxd_chainstate::state::ChainStateError::from(err)
-                                        .is_non_poisoning_block_error();
-                                (Vec::new(), Some((msg, non_poisoning)))
+                                let failure_class = ChainStateError::from(err).failure_class();
+                                (Vec::new(), Some((msg, failure_class)))
                             }
                         };
                         let preverified_fluxnode_sigs = if error.is_none() {
@@ -1837,7 +1838,7 @@ impl VerifyPool {
                                             needs_shielded,
                                             error: Some((
                                                 "shielded queue closed".to_string(),
-                                                true,
+                                                BlockFailureClass::LocalError,
                                             )),
                                         }));
                                     continue;
@@ -2855,10 +2856,18 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                 return Ok(());
             }
             SnapshotAction::Import(in_path) => {
+                if config.snapshot_background_verify && config.snapshot_allow_unverified {
+                    return Err(
+                        "--allow-unverified-snapshot cannot be combined with --background-verify; AssumeUTXO snapshots require --expected-checksum <sha256> or a matching --assumeutxo-checkpoint"
+                            .to_string(),
+                    );
+                }
                 let file = fs::File::open(in_path).map_err(|err| {
                     format!("failed to open snapshot {}: {err}", in_path.display())
                 })?;
-                let (summary, assumeutxo_state) = if config.snapshot_background_verify {
+                let (summary, assumeutxo_state, checksum_verified) = if config
+                    .snapshot_background_verify
+                {
                     let (summary, state) =
                         fluxd_chainstate::assumeutxo::activate_assumeutxo_snapshot(
                             chainstate.as_ref(),
@@ -2868,22 +2877,44 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                             &config.assumeutxo_checkpoints,
                         )
                         .map_err(|err| err.to_string())?;
-                    (summary, Some(state))
+                    (summary, Some(state), true)
                 } else {
-                    if config.snapshot_expected_checksum.is_none() {
-                        log_warn!(
-                            "Importing snapshot {} WITHOUT --expected-checksum: headers and consensus checkpoints are verified, but UTXO and FluxNode state is NOT authenticated against a trusted SHA-256 digest. Pass --expected-checksum <file_sha256> from a trusted source.",
-                            in_path.display()
-                        );
+                    match fluxd_chainstate::assumeutxo::import_authenticated_snapshot(
+                        chainstate.as_ref(),
+                        &params,
+                        file,
+                        config.snapshot_expected_checksum.as_deref(),
+                        &config.assumeutxo_checkpoints,
+                    ) {
+                        Ok(summary) => (summary, None, true),
+                        Err(
+                            fluxd_chainstate::assumeutxo::AssumeUtxoError::UnauthenticatedSnapshot(
+                                _,
+                            ),
+                        ) if config.snapshot_allow_unverified => {
+                            log_warn!(
+                                    "Importing snapshot {} WITHOUT checksum or checkpoint authentication (--allow-unverified-snapshot): headers and consensus checkpoints are verified, but UTXO and FluxNode state is NOT authenticated against a trusted SHA-256 digest.",
+                                    in_path.display()
+                                );
+                            let retry_file = fs::File::open(in_path).map_err(|err| {
+                                format!("failed to reopen snapshot {}: {err}", in_path.display())
+                            })?;
+                            let summary = chainstate
+                                .import_snapshot_unverified(&params, retry_file)
+                                .map_err(|err| err.to_string())?;
+                            (summary, None, false)
+                        }
+                        Err(
+                            fluxd_chainstate::assumeutxo::AssumeUtxoError::UnauthenticatedSnapshot(
+                                msg,
+                            ),
+                        ) => {
+                            return Err(format!(
+                                    "refusing unauthenticated snapshot import: {msg} (or pass --allow-unverified-snapshot only for trusted local/regtest tooling)"
+                                ));
+                        }
+                        Err(err) => return Err(err.to_string()),
                     }
-                    let summary = chainstate
-                        .import_snapshot_with_checksum(
-                            &params,
-                            file,
-                            config.snapshot_expected_checksum.as_deref(),
-                        )
-                        .map_err(|err| err.to_string())?;
-                    (summary, None)
                 };
                 // Mark blocks dir as pruned so `--reindex` refuses destructive re-index
                 // when historical block flatfiles are not present.
@@ -2906,7 +2937,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                     "header_records": summary.header_records,
                     "checksum": hash256_to_hex(&summary.checksum),
                     "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
-                    "checksum_verified": config.snapshot_expected_checksum.is_some() || assumeutxo_state.is_some(),
+                    "checksum_verified": checksum_verified,
                     "background_verify": assumeutxo_state.is_some(),
                     "elapsed_secs": elapsed,
                 });
@@ -3986,10 +4017,10 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         kind: PeerKind::Header,
     };
 
+    let assumeutxo_bg_health = Arc::new(assumeutxo_bg::AssumeUtxoBgHealth::default());
     let mut assumeutxo_bg_handle: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(
         assumeutxo_bg::assumeutxo_background_loop(assumeutxo_bg::BackgroundVerifyConfig {
             primary_chainstate: Arc::clone(&chainstate),
-            primary_store: Arc::clone(&store),
             write_lock: Arc::clone(&write_lock),
             params: Arc::clone(&params),
             flags: flags.clone(),
@@ -4002,7 +4033,10 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
             shutdown_rx: shutdown_rx.clone(),
             activate_notify: Arc::clone(&assumeutxo_activate_notify),
             mismatch_detected: Arc::clone(&assumeutxo_mismatch),
-            max_stall_duration: None,
+            health: Arc::clone(&assumeutxo_bg_health),
+            stall_warn_interval: None,
+            #[cfg(test)]
+            test_fault_hook: None,
         }),
     ));
 
@@ -6027,6 +6061,29 @@ async fn connect_to_peers(
     peer_ctx: &PeerContext,
     peer_book: Option<&HeaderPeerBook>,
 ) -> Result<Vec<Peer>, String> {
+    connect_to_peers_excluding(
+        params,
+        count,
+        start_height,
+        min_height,
+        addr_book,
+        peer_ctx,
+        peer_book,
+        &HashSet::new(),
+    )
+    .await
+}
+
+async fn connect_to_peers_excluding(
+    params: &ChainParams,
+    count: usize,
+    start_height: i32,
+    min_height: i32,
+    addr_book: Option<&AddrBook>,
+    peer_ctx: &PeerContext,
+    peer_book: Option<&HeaderPeerBook>,
+    excluded_addrs: &HashSet<String>,
+) -> Result<Vec<Peer>, String> {
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -6045,7 +6102,7 @@ async fn connect_to_peers(
         && min_height > start_height.saturating_add(288);
 
     let is_allowed = |addr: SocketAddr| peer_book.map(|book| !book.is_banned(addr)).unwrap_or(true);
-    let mut candidates = Vec::new();
+    let mut all_candidates = Vec::new();
     let mut seen = HashSet::new();
 
     if let Some(peer_book) = peer_book {
@@ -6053,7 +6110,7 @@ async fn connect_to_peers(
         let preferred = peer_book.preferred(HEADER_PEER_PROBE_COUNT);
         for addr in preferred {
             if seen.insert(addr) && is_allowed(addr) {
-                candidates.push(addr);
+                all_candidates.push(addr);
             }
         }
     }
@@ -6061,7 +6118,7 @@ async fn connect_to_peers(
     if let Some(addr_book) = addr_book {
         for addr in addr_book.sample_for_height(ADDR_BOOK_SAMPLE, min_height) {
             if seen.insert(addr) && is_allowed(addr) {
-                candidates.push(addr);
+                all_candidates.push(addr);
             }
         }
     }
@@ -6070,22 +6127,48 @@ async fn connect_to_peers(
     seed_addrs.shuffle(&mut rand::thread_rng());
     for addr in seed_addrs {
         if seen.insert(addr) && is_allowed(addr) {
-            candidates.push(addr);
+            all_candidates.push(addr);
         }
     }
 
-    let already_connected_display: HashSet<String> = peer_ctx
+    let mut candidates: Vec<SocketAddr> = if excluded_addrs.is_empty() {
+        all_candidates.clone()
+    } else {
+        all_candidates
+            .iter()
+            .copied()
+            .filter(|addr| !excluded_addrs.contains(&addr.to_string()))
+            .collect()
+    };
+
+    let mut skip_onion_display: HashSet<String> = peer_ctx
         .registry
         .snapshot()
         .into_iter()
         .map(|p| p.display_addr())
         .collect();
+    skip_onion_display.extend(excluded_addrs.iter().cloned());
     let max_onion_candidates = count.saturating_mul(3).clamp(6, 18);
-    let onion_candidates: Vec<(String, u16)> = if configured_p2p_proxy().is_some() {
-        collect_onion_candidates(&already_connected_display, max_onion_candidates)
+    let mut onion_candidates: Vec<(String, u16)> = if configured_p2p_proxy().is_some() {
+        collect_onion_candidates(&skip_onion_display, max_onion_candidates)
     } else {
         Vec::new()
     };
+
+    // If every candidate was deprioritized/excluded (e.g. small peer pool or transient outage),
+    // fall back to the unfiltered candidate set so validation can keep retrying cleanly.
+    if candidates.is_empty() && onion_candidates.is_empty() && !excluded_addrs.is_empty() {
+        candidates = all_candidates;
+        if configured_p2p_proxy().is_some() {
+            let connected_only: HashSet<String> = peer_ctx
+                .registry
+                .snapshot()
+                .into_iter()
+                .map(|p| p.display_addr())
+                .collect();
+            onion_candidates = collect_onion_candidates(&connected_only, max_onion_candidates);
+        }
+    }
 
     if candidates.is_empty() && onion_candidates.is_empty() {
         return Err("no peer addresses available".to_string());
@@ -10745,8 +10828,14 @@ fn verify_shielded_block(
     consensus: &fluxd_consensus::params::ConsensusParams,
     shielded_params: &ShieldedParams,
     metrics: Option<&ValidationMetrics>,
-) -> Result<(), String> {
+) -> Result<(), (String, BlockFailureClass)> {
     use rayon::prelude::*;
+
+    let map_shielded_err = |err: ShieldedError| -> (String, BlockFailureClass) {
+        let msg = err.to_string();
+        let failure_class = ChainStateError::from(ValidationError::from(err)).failure_class();
+        (msg, failure_class)
+    };
 
     let branch_id = current_epoch_branch_id(height, &consensus.upgrades);
     let shielded_txs: Vec<&Transaction> = block
@@ -10757,10 +10846,9 @@ fn verify_shielded_block(
     if shielded_txs.len() >= 2 {
         shielded_txs
             .par_iter()
-            .try_for_each(|tx| -> Result<(), String> {
+            .try_for_each(|tx| -> Result<(), (String, BlockFailureClass)> {
                 let start = Instant::now();
-                verify_transaction(tx, branch_id, shielded_params)
-                    .map_err(|err| err.to_string())?;
+                verify_transaction(tx, branch_id, shielded_params).map_err(map_shielded_err)?;
                 if let Some(metrics) = metrics {
                     metrics.record_shielded(start.elapsed());
                 }
@@ -10769,7 +10857,7 @@ fn verify_shielded_block(
     } else {
         for tx in shielded_txs {
             let start = Instant::now();
-            verify_transaction(tx, branch_id, shielded_params).map_err(|err| err.to_string())?;
+            verify_transaction(tx, branch_id, shielded_params).map_err(map_shielded_err)?;
             if let Some(metrics) = metrics {
                 metrics.record_shielded(start.elapsed());
             }
@@ -11206,12 +11294,18 @@ fn connect_stored_unconnected_blocks<S: KeyValueStore>(
         ) {
             Ok(txids) => txids,
             Err(err) => {
-                let non_poisoning = fluxd_chainstate::state::ChainStateError::from(err)
-                    .is_non_poisoning_block_error();
+                let failure_class = ChainStateError::from(err).failure_class();
+                if failure_class == BlockFailureClass::LocalError {
+                    return Err(format!(
+                        "local error validating stored block at height {} ({})",
+                        entry.height,
+                        hash256_to_hex(&hash)
+                    ));
+                }
                 if let Ok(_guard) = write_lock.lock() {
                     let mut clean_batch = WriteBatch::new();
                     chainstate.delete_unconnected_block(&mut clean_batch, &hash);
-                    if !non_poisoning {
+                    if failure_class == BlockFailureClass::ConsensusInvalid {
                         let _ = chainstate.mark_header_failed(&mut clean_batch, &hash);
                     }
                     let _ = chainstate.commit_batch(clean_batch);
@@ -11232,20 +11326,23 @@ fn connect_stored_unconnected_blocks<S: KeyValueStore>(
         ) {
             Ok(batch) => batch,
             Err(err) => {
-                let non_poisoning = err.is_non_poisoning_block_error();
+                let failure_class = err.failure_class();
+                if failure_class == BlockFailureClass::LocalError {
+                    if matches!(
+                        err,
+                        ChainStateError::InvalidHeader(
+                            "block does not extend best block tip"
+                                | "block height does not match header index"
+                        )
+                    ) {
+                        break;
+                    }
+                    return Err(err.to_string());
+                }
                 if let Ok(_guard) = write_lock.lock() {
                     let mut clean_batch = WriteBatch::new();
                     chainstate.delete_unconnected_block(&mut clean_batch, &hash);
-                    if !non_poisoning
-                        && !matches!(
-                            err,
-                            fluxd_chainstate::state::ChainStateError::InvalidHeader(
-                                "block does not extend best block tip"
-                            ) | fluxd_chainstate::state::ChainStateError::InvalidHeader(
-                                "block height does not match header index"
-                            )
-                        )
-                    {
+                    if failure_class == BlockFailureClass::ConsensusInvalid {
                         let _ = chainstate.mark_header_failed(&mut clean_batch, &hash);
                     }
                     let _ = chainstate.commit_batch(clean_batch);
@@ -12782,17 +12879,12 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 }
                 Err(err) => {
                     ibd_guard.flush_and_disable()?;
-                    let is_local_fatal = matches!(
-                        err,
-                        fluxd_chainstate::state::ChainStateError::Store(_)
-                            | fluxd_chainstate::state::ChainStateError::FlatFile(_)
-                            | fluxd_chainstate::state::ChainStateError::CorruptIndex(_)
-                    );
-                    if is_local_fatal {
+                    let failure_class = err.failure_class();
+                    if failure_class == BlockFailureClass::LocalError {
                         return Err(err.to_string());
                     }
-                    let non_poisoning = err.is_non_poisoning_block_error();
-                    if !non_poisoning {
+                    let non_poisoning = !failure_class.is_poisoning();
+                    if failure_class == BlockFailureClass::ConsensusInvalid {
                         if let Ok(_guard) = write_lock.lock() {
                             let mut fail_batch = WriteBatch::new();
                             if chainstate
@@ -12952,9 +13044,13 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         match event {
             PipelineEvent::Verify(result) => {
                 pending_verify = pending_verify.saturating_sub(1);
-                if let Some((error, non_poisoning)) = result.error {
+                if let Some((error, failure_class)) = result.error {
                     ibd_guard.flush_and_disable()?;
-                    if !non_poisoning {
+                    if failure_class == BlockFailureClass::LocalError {
+                        return Err(error);
+                    }
+                    let non_poisoning = !failure_class.is_poisoning();
+                    if failure_class == BlockFailureClass::ConsensusInvalid {
                         if let Ok(_guard) = write_lock.lock() {
                             let mut fail_batch = WriteBatch::new();
                             if chainstate
@@ -13006,15 +13102,20 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 }
             }
             PipelineEvent::Shielded(result) => {
-                if let Some(error) = result.error {
+                if let Some((error, failure_class)) = result.error {
                     ibd_guard.flush_and_disable()?;
-                    if let Ok(_guard) = write_lock.lock() {
-                        let mut fail_batch = WriteBatch::new();
-                        if chainstate
-                            .mark_header_failed(&mut fail_batch, &result.hash)
-                            .is_ok()
-                        {
-                            let _ = chainstate.commit_batch(fail_batch);
+                    if failure_class == BlockFailureClass::LocalError {
+                        return Err(error);
+                    }
+                    if failure_class == BlockFailureClass::ConsensusInvalid {
+                        if let Ok(_guard) = write_lock.lock() {
+                            let mut fail_batch = WriteBatch::new();
+                            if chainstate
+                                .mark_header_failed(&mut fail_batch, &result.hash)
+                                .is_ok()
+                            {
+                                let _ = chainstate.commit_batch(fail_batch);
+                            }
                         }
                     }
                     log_warn!(
@@ -13567,6 +13668,7 @@ where
     let mut snapshot_action: Option<SnapshotAction> = None;
     let mut snapshot_expected_checksum: Option<String> = None;
     let mut snapshot_background_verify = false;
+    let mut snapshot_allow_unverified = false;
     let mut assumeutxo_checkpoint_specs: Vec<String> = Vec::new();
     let mut assumeutxo_checkpoint_seen: HashSet<String> = HashSet::new();
     let mut scan_flatfiles = false;
@@ -13884,6 +13986,9 @@ where
             }
             "--background-verify" => {
                 snapshot_background_verify = true;
+            }
+            "--allow-unverified-snapshot" => {
+                snapshot_allow_unverified = true;
             }
             "--assumeutxo-checkpoint" => {
                 let value = args.next().ok_or_else(|| {
@@ -16201,6 +16306,13 @@ where
         }
     }
 
+    if snapshot_background_verify && snapshot_allow_unverified {
+        return Err(format!(
+            "--allow-unverified-snapshot cannot be combined with --background-verify; AssumeUTXO snapshots require --expected-checksum <sha256> or a matching --assumeutxo-checkpoint\n{}",
+            usage()
+        ));
+    }
+
     if rpc_user.is_some() ^ rpc_pass.is_some() {
         return Err(format!(
             "rpcuser and rpcpassword must both be set (via CLI or flux.conf)\n{}",
@@ -16326,6 +16438,7 @@ where
         snapshot_action,
         snapshot_expected_checksum,
         snapshot_background_verify,
+        snapshot_allow_unverified,
         assumeutxo_checkpoints,
         miner_address,
         tx_confirm_target,
@@ -16752,7 +16865,7 @@ fn usage() -> String {
         "  scan-supply     Alias for --scan-supply",
         "  scan-fluxnodes  Alias for --scan-fluxnodes",
         "  snapshot export <file>   Export a consensus snapshot (prints file_sha256 for verification)",
-        "  snapshot import <file> [--expected-checksum <sha256>] [--background-verify] [--assumeutxo-checkpoint <spec>]  Import a snapshot into an empty DB",
+        "  snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>] [--allow-unverified-snapshot]  Import a snapshot into an empty DB",
         "  snapshot inspect <file>  Inspect snapshot header metadata without modifying DB",
         "",
         "Options:",
@@ -16764,8 +16877,9 @@ fn usage() -> String {
         "  --data-dir  Base data directory (default: ./data)",
         "  --conf  Config file path (default: <data-dir>/flux.conf)",
         "  --params-dir    Shielded params directory (default: ~/.zcash-params)",
-        "  --expected-checksum <sha256>  Verify full-file SHA-256 (file_sha256 / sha256sum) during `snapshot import`",
+        "  --expected-checksum <sha256>  Verify full-file SHA-256 (file_sha256 / sha256sum) during `snapshot import` (required by default unless a matching --assumeutxo-checkpoint is configured)",
         "  --background-verify  Activate AssumeUTXO mode on `snapshot import` so startup verifies blocks 0..=snapshot_height in the background",
+        "  --allow-unverified-snapshot  Explicitly permit `snapshot import` without --expected-checksum or a matching checkpoint (local/regtest tooling only; refused with --background-verify)",
         "  --assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]  Pin a trusted AssumeUTXO snapshot checkpoint (repeatable)",
         "  --profile  Apply a preset for sync/DB/worker tuning (low|default|high)",
         "  --log-level  Log verbosity (error|warn|info|debug|trace) (default: info)",
@@ -19865,6 +19979,55 @@ mod tests {
     }
 
     #[test]
+    fn cli_allow_unverified_snapshot_parses_and_rejects_background_verify() {
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-cli-snap-unverified-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let ok_action = parse_args_from(
+            vec![
+                "snapshot".to_string(),
+                "import".to_string(),
+                dir.join("snap.bin").display().to_string(),
+                "--datadir".to_string(),
+                dir.display().to_string(),
+                "--allow-unverified-snapshot".to_string(),
+            ],
+            false,
+        )
+        .expect("parse --allow-unverified-snapshot");
+        match ok_action {
+            CliAction::Run(cfg) => {
+                assert!(cfg.snapshot_allow_unverified);
+                assert!(!cfg.snapshot_background_verify);
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        let err = parse_args_from(
+            vec![
+                "snapshot".to_string(),
+                "import".to_string(),
+                dir.join("snap.bin").display().to_string(),
+                "--datadir".to_string(),
+                dir.display().to_string(),
+                "--background-verify".to_string(),
+                "--allow-unverified-snapshot".to_string(),
+            ],
+            false,
+        )
+        .err()
+        .expect("--allow-unverified-snapshot + --background-verify must fail");
+        assert!(
+            err.contains("cannot be combined"),
+            "unexpected error message: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn addr_book_scores_only_verified_handshakes_and_bounds_record_attempt() {
         let now = 1_750_000_000u64;
         // Untrusted gossip claiming NODE_NETWORK | NODE_P2P_V2 must not receive verified bonus.
@@ -20040,6 +20203,408 @@ mod tests {
         let guard = mempool.lock().unwrap();
         assert!(guard.contains(&parent_txid));
         assert!(guard.contains(&child_txid));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_stored_unconnected_blocks_respects_3_way_failure_class() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::state::{ChainState, ChainStateOptions};
+        use fluxd_consensus::rewards::block_subsidy;
+        use fluxd_primitives::block::{Block, BlockHeader};
+        use fluxd_primitives::outpoint::OutPoint;
+        use fluxd_primitives::transaction::{SpendDescription, Transaction, TxIn, TxOut};
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::WriteBatch;
+
+        let dir = std::env::temp_dir().join(format!("fluxd-unconnected-m3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let make_cb = |height: i32, value: i64| -> Transaction {
+            Transaction {
+                f_overwintered: false,
+                version: 1,
+                version_group_id: 0,
+                vin: vec![TxIn {
+                    prevout: OutPoint::null(),
+                    script_sig: vec![0x50 + (height.max(1) as u8), 0x00],
+                    sequence: u32::MAX,
+                }],
+                vout: vec![TxOut {
+                    value,
+                    script_pubkey: vec![0x51],
+                }],
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: None,
+            }
+        };
+
+        let setup_chain = |label: &str, activate_sapling_h1: bool| {
+            let sub = dir.join(label);
+            fs::create_dir_all(&sub).expect("sub dir");
+            let store = Arc::new(MemoryStore::new());
+            let cs = ChainState::new_with_utxo_cache_capacity_and_options(
+                store,
+                FlatFileStore::new(sub.join("blocks"), 1024 * 1024).expect("blocks"),
+                FlatFileStore::new_with_prefix(sub.join("undo"), "undo", 1024 * 1024)
+                    .expect("undo"),
+                1024,
+                ChainStateOptions::standard(),
+            );
+            let mut params = chain_params(Network::Regtest);
+            params.consensus.checkpoints.clear();
+            for upgrade in &mut params.consensus.upgrades {
+                upgrade.activation_height = 100_000;
+            }
+            if activate_sapling_h1 {
+                params.consensus.upgrades[UpgradeIndex::Acadia.as_usize()].activation_height = 1;
+                params.consensus.upgrades[UpgradeIndex::Kamiooka.as_usize()].activation_height = 1;
+            }
+            let flags = ValidationFlags {
+                check_pow: false,
+                check_pon: false,
+                check_script: false,
+                check_shielded: false,
+                ..Default::default()
+            };
+            let cb0 = make_cb(0, block_subsidy(0, &params.consensus));
+            let txid0 = cb0.txid().expect("txid0");
+            let genesis = Block {
+                header: BlockHeader {
+                    version: 4,
+                    prev_block: [0u8; 32],
+                    merkle_root: txid0,
+                    final_sapling_root: [0u8; 32],
+                    time: params.consensus.genesis_time,
+                    bits: 0x207f_ffff,
+                    nonce: [0u8; 32],
+                    solution: Vec::new(),
+                    nodes_collateral: OutPoint::null(),
+                    block_sig: Vec::new(),
+                },
+                transactions: vec![cb0],
+            };
+            let h0 = genesis.header.hash();
+            params.consensus.hash_genesis_block = h0;
+            let raw0 = genesis.consensus_encode().expect("raw0");
+            let mut hb0 = WriteBatch::new();
+            cs.insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hb0,
+                false,
+            )
+            .expect("hdr0");
+            cs.commit_batch(hb0).expect("commit hdr0");
+            let conn0 = cs
+                .connect_block(
+                    &genesis,
+                    0,
+                    &params,
+                    &flags,
+                    false,
+                    None,
+                    None,
+                    Some(&raw0),
+                    None,
+                )
+                .expect("connect0");
+            cs.commit_batch(conn0).expect("commit0");
+            (cs, params, genesis)
+        };
+
+        let write_lock = Mutex::new(());
+        let mempool = Mutex::new(mempool::Mempool::new(1024 * 1024));
+        let fee_estimator = Mutex::new(fee_estimator::FeeEstimator::new(1_000));
+
+        // 1. LocalError (Shielded::MissingParams): MUST NOT mark header failed and MUST keep stored bytes.
+        {
+            let (cs, params, genesis) = setup_chain("local-error", true);
+            let h0 = genesis.header.hash();
+            let cb1 = Transaction {
+                f_overwintered: true,
+                version: 4,
+                version_group_id: 0x892f_2085,
+                ..make_cb(1, block_subsidy(1, &params.consensus))
+            };
+            let sapling_tx = Transaction {
+                f_overwintered: true,
+                version: 4,
+                version_group_id: 0x892f_2085,
+                vin: Vec::new(),
+                vout: vec![TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 1_000,
+                shielded_spends: vec![SpendDescription {
+                    cv: [0u8; 32],
+                    anchor: [0u8; 32],
+                    nullifier: [0x22; 32],
+                    rk: [0u8; 32],
+                    zkproof: [0u8; 192],
+                    spend_auth_sig: [0u8; 64],
+                }],
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: None,
+            };
+            let mut combined = [0u8; 64];
+            combined[..32].copy_from_slice(&cb1.txid().unwrap());
+            combined[32..].copy_from_slice(&sapling_tx.txid().unwrap());
+            let merkle = fluxd_primitives::hash::sha256d(&combined);
+            let time1 = genesis.header.time + 150;
+            let bits1 = cs
+                .next_work_required_bits(&h0, 1, time1 as i64, &params.consensus)
+                .unwrap();
+            let block1 = Block {
+                header: BlockHeader {
+                    version: 4,
+                    prev_block: h0,
+                    merkle_root: merkle,
+                    final_sapling_root: [0u8; 32],
+                    time: time1,
+                    bits: bits1,
+                    nonce: [0u8; 32],
+                    solution: Vec::new(),
+                    nodes_collateral: OutPoint::null(),
+                    block_sig: Vec::new(),
+                },
+                transactions: vec![cb1, sapling_tx],
+            };
+            let h1 = block1.header.hash();
+            let raw1 = block1.consensus_encode().unwrap();
+            let mut batch = WriteBatch::new();
+            cs.insert_headers_batch_with_pow(
+                std::slice::from_ref(&block1.header),
+                &params.consensus,
+                &mut batch,
+                false,
+            )
+            .unwrap();
+            cs.store_unconnected_block_bytes(&mut batch, &h1, &raw1);
+            cs.commit_batch(batch).unwrap();
+
+            // check_shielded = true with shielded_params = None -> Shielded(MissingParams) -> LocalError!
+            let flags = ValidationFlags {
+                check_pow: false,
+                check_pon: false,
+                check_script: false,
+                check_shielded: true,
+                assume_valid_checkpoints: false,
+                shielded_params: None,
+                metrics: None,
+            };
+            let res = connect_stored_unconnected_blocks(
+                &cs,
+                &write_lock,
+                &mempool,
+                &fee_estimator,
+                &params,
+                &flags,
+            );
+            assert!(res.is_err(), "LocalError must propagate as Err");
+            assert!(
+                !cs.header_entry(&h1).unwrap().unwrap().is_failed(),
+                "LocalError (MissingParams) must NEVER poison valid header hash"
+            );
+            assert!(
+                cs.unconnected_block_bytes(&h1).unwrap().is_some(),
+                "LocalError must preserve stored unconnected block bytes for retry"
+            );
+        }
+
+        // 2. NonCommitted (MerkleMismatch): MUST NOT mark header failed, DOES drop corrupted bytes.
+        {
+            let (cs, params, genesis) = setup_chain("non-committed", false);
+            let h0 = genesis.header.hash();
+            let cb1 = make_cb(1, block_subsidy(1, &params.consensus));
+            let time1 = genesis.header.time + 150;
+            let bits1 = cs
+                .next_work_required_bits(&h0, 1, time1 as i64, &params.consensus)
+                .unwrap();
+            let real_header = BlockHeader {
+                version: 4,
+                prev_block: h0,
+                merkle_root: cb1.txid().unwrap(),
+                final_sapling_root: [0u8; 32],
+                time: time1,
+                bits: bits1,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            let h1 = real_header.hash();
+            let stripped_block = Block {
+                header: real_header.clone(),
+                transactions: vec![make_cb(1, 1)], // mismatched merkle root
+            };
+            let raw_stripped = stripped_block.consensus_encode().unwrap();
+            let mut batch = WriteBatch::new();
+            cs.insert_headers_batch_with_pow(
+                std::slice::from_ref(&real_header),
+                &params.consensus,
+                &mut batch,
+                false,
+            )
+            .unwrap();
+            cs.store_unconnected_block_bytes(&mut batch, &h1, &raw_stripped);
+            cs.commit_batch(batch).unwrap();
+
+            let flags = ValidationFlags {
+                check_pow: false,
+                check_pon: false,
+                check_script: false,
+                check_shielded: false,
+                ..Default::default()
+            };
+            connect_stored_unconnected_blocks(
+                &cs,
+                &write_lock,
+                &mempool,
+                &fee_estimator,
+                &params,
+                &flags,
+            )
+            .expect("NonCommitted handled cleanly");
+            assert!(
+                !cs.header_entry(&h1).unwrap().unwrap().is_failed(),
+                "NonCommitted MerkleMismatch must NOT poison valid header hash"
+            );
+            assert!(
+                cs.unconnected_block_bytes(&h1).unwrap().is_none(),
+                "NonCommitted bad body must be dropped from UnconnectedBlock"
+            );
+        }
+
+        // 3. ConsensusInvalid (coinbase overpays subsidy at height 3): MUST mark header failed.
+        {
+            let (cs, params, genesis) = setup_chain("consensus-invalid", false);
+            let flags = ValidationFlags {
+                check_pow: false,
+                check_pon: false,
+                check_script: false,
+                check_shielded: false,
+                ..Default::default()
+            };
+            let mut prev_hash = genesis.header.hash();
+            let mut prev_time = genesis.header.time;
+            for h in 1..=2 {
+                let cb = make_cb(h, block_subsidy(h, &params.consensus));
+                let time = prev_time + 150;
+                let bits = cs
+                    .next_work_required_bits(&prev_hash, h, time as i64, &params.consensus)
+                    .unwrap();
+                let block = Block {
+                    header: BlockHeader {
+                        version: 4,
+                        prev_block: prev_hash,
+                        merkle_root: cb.txid().unwrap(),
+                        final_sapling_root: [0u8; 32],
+                        time,
+                        bits,
+                        nonce: [0u8; 32],
+                        solution: Vec::new(),
+                        nodes_collateral: OutPoint::null(),
+                        block_sig: Vec::new(),
+                    },
+                    transactions: vec![cb],
+                };
+                let raw = block.consensus_encode().unwrap();
+                let mut hb = WriteBatch::new();
+                cs.insert_headers_batch_with_pow(
+                    std::slice::from_ref(&block.header),
+                    &params.consensus,
+                    &mut hb,
+                    false,
+                )
+                .unwrap();
+                cs.commit_batch(hb).unwrap();
+                let conn = cs
+                    .connect_block(
+                        &block,
+                        h,
+                        &params,
+                        &flags,
+                        false,
+                        None,
+                        None,
+                        Some(&raw),
+                        None,
+                    )
+                    .unwrap();
+                cs.commit_batch(conn).unwrap();
+                prev_hash = block.header.hash();
+                prev_time = time;
+            }
+
+            let bad_cb3 = make_cb(3, block_subsidy(3, &params.consensus) + 100_000_000);
+            let time3 = prev_time + 150;
+            let bits3 = cs
+                .next_work_required_bits(&prev_hash, 3, time3 as i64, &params.consensus)
+                .unwrap();
+            let bad_block3 = Block {
+                header: BlockHeader {
+                    version: 4,
+                    prev_block: prev_hash,
+                    merkle_root: bad_cb3.txid().unwrap(),
+                    final_sapling_root: [0u8; 32],
+                    time: time3,
+                    bits: bits3,
+                    nonce: [0u8; 32],
+                    solution: Vec::new(),
+                    nodes_collateral: OutPoint::null(),
+                    block_sig: Vec::new(),
+                },
+                transactions: vec![bad_cb3],
+            };
+            let h3 = bad_block3.header.hash();
+            let raw3 = bad_block3.consensus_encode().unwrap();
+            let mut batch = WriteBatch::new();
+            cs.insert_headers_batch_with_pow(
+                std::slice::from_ref(&bad_block3.header),
+                &params.consensus,
+                &mut batch,
+                false,
+            )
+            .unwrap();
+            cs.store_unconnected_block_bytes(&mut batch, &h3, &raw3);
+            cs.commit_batch(batch).unwrap();
+
+            connect_stored_unconnected_blocks(
+                &cs,
+                &write_lock,
+                &mempool,
+                &fee_estimator,
+                &params,
+                &flags,
+            )
+            .expect("ConsensusInvalid handled cleanly");
+            assert!(
+                cs.header_entry(&h3).unwrap().unwrap().is_failed(),
+                "ConsensusInvalid coinbase inflation MUST mark header STATUS_FAILED"
+            );
+            assert!(
+                cs.unconnected_block_bytes(&h3).unwrap().is_none(),
+                "ConsensusInvalid block bytes must be removed"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
