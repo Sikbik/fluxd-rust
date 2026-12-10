@@ -1065,9 +1065,12 @@ pub struct WebhookConfig {
 pub struct ValidatedWebhookUrl {
     pub scheme: String,
     pub host: String,
+    pub port: u16,
     pub path: String,
     pub is_loopback: bool,
     pub is_literal_loopback_ip: bool,
+    pub literal_addr: Option<std::net::SocketAddr>,
+    pub is_bracketed_ipv6: bool,
 }
 
 /// Parses and validates webhook URL syntax + HTTPS requirement (ignoring Tor/proxy state).
@@ -1110,8 +1113,9 @@ pub fn validate_webhook_url_syntax(raw_url: &str) -> Result<ValidatedWebhookUrl,
         return Err("invalid watchtower webhook URL authority".to_string());
     }
 
-    let host = extract_authority_host(authority)
-        .ok_or_else(|| "invalid watchtower webhook URL host or port".to_string())?;
+    let (host, port, literal_ip, is_bracketed_ipv6) =
+        extract_authority_parts(authority, &scheme)
+            .ok_or_else(|| "invalid watchtower webhook URL host or port".to_string())?;
     let is_literal_loopback = is_literal_loopback_ip(&host);
     let is_loopback = is_loopback_host(&host);
 
@@ -1121,13 +1125,22 @@ pub fn validate_webhook_url_syntax(raw_url: &str) -> Result<ValidatedWebhookUrl,
                 .to_string(),
         );
     }
+    if scheme == "https" && is_bracketed_ipv6 {
+        return Err(
+            "watchtower webhook https:// with bracketed IPv6 literal hosts is not supported (prevents HTTP client IPv6 parser DNS leak; use http://[::1]:<port>/... for local IPv6 loopback or https:// with a hostname/IPv4)"
+                .to_string(),
+        );
+    }
 
     Ok(ValidatedWebhookUrl {
         scheme,
         host,
+        port,
         path: path.to_string(),
         is_loopback,
         is_literal_loopback_ip: is_literal_loopback,
+        literal_addr: literal_ip.map(|ip| std::net::SocketAddr::new(ip, port)),
+        is_bracketed_ipv6,
     })
 }
 
@@ -1155,7 +1168,11 @@ pub fn validate_webhook_url(raw_url: &str) -> Result<ValidatedWebhookUrl, String
     validate_webhook_url_with_proxy_flag(raw_url, crate::configured_p2p_proxy().is_some())
 }
 
-fn extract_authority_host(authority: &str) -> Option<String> {
+fn extract_authority_parts(
+    authority: &str,
+    scheme: &str,
+) -> Option<(String, u16, Option<IpAddr>, bool)> {
+    let default_port = if scheme == "https" { 443u16 } else { 80u16 };
     if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped.find(']')?;
         let host = &stripped[..end];
@@ -1165,17 +1182,20 @@ fn extract_authority_host(authority: &str) -> Option<String> {
         }
         // Validate IPv6 syntax strictly inside brackets.
         let ip: IpAddr = host.parse().ok()?;
-        if !rest.is_empty() {
+        let port = if !rest.is_empty() {
             let port_str = rest.strip_prefix(':')?;
             let port: u16 = port_str.parse().ok()?;
             if port == 0 {
                 return None;
             }
-        }
-        return Some(ip.to_string());
+            port
+        } else {
+            default_port
+        };
+        return Some((ip.to_string(), port, Some(ip), true));
     }
 
-    let host = match authority.split_once(':') {
+    let (host, port) = match authority.split_once(':') {
         Some((h, port_str)) => {
             if h.is_empty() || h.contains(':') {
                 return None;
@@ -1184,15 +1204,17 @@ fn extract_authority_host(authority: &str) -> Option<String> {
             if port == 0 {
                 return None;
             }
-            h
+            (h, port)
         }
-        None => authority,
+        None => (authority, default_port),
     };
 
-    if host.is_empty() {
+    if host.is_empty() || host.contains('[') || host.contains(']') {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    let lower = host.to_ascii_lowercase();
+    let literal_ip = lower.parse::<IpAddr>().ok();
+    Some((lower, port, literal_ip, false))
 }
 
 fn is_literal_loopback_ip(host: &str) -> bool {
@@ -1297,6 +1319,105 @@ pub fn format_webhook_payload(format: WebhookFormat, url: &str, alert: &Watchtow
     }
 }
 
+/// Delivers an `http://` POST directly to a pre-parsed `SocketAddr` over TCP so OS DNS
+/// resolution is never invoked (avoiding the `minreq 3.0.0` `[::1]` URL parser differential).
+fn send_http_post_direct(
+    addr: std::net::SocketAddr,
+    validated: &ValidatedWebhookUrl,
+    body: &[u8],
+    redacted_url: &str,
+) -> Result<u16, String> {
+    use std::io::Write;
+    let timeout = Duration::from_secs(WEBHOOK_TIMEOUT_SECS);
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|err| format!("webhook POST to {redacted_url} failed: {err}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_nodelay(true);
+
+    let host_header = if addr.ip().is_ipv6() {
+        format!("[{}]:{}", addr.ip(), addr.port())
+    } else {
+        format!("{}:{}", addr.ip(), addr.port())
+    };
+    let target = if validated.path.is_empty() {
+        "/".to_string()
+    } else if validated.path.starts_with('/') {
+        validated.path.clone()
+    } else {
+        format!("/{}", validated.path)
+    };
+    let request_head = format!(
+        "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nUser-Agent: fluxd-rust-watchtower/0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(request_head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .map_err(|err| format!("webhook POST to {redacted_url} failed: {err}"))?;
+
+    // Read status line + bounded response bytes.
+    let mut resp_buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let max_read = MAX_WEBHOOK_STATUS_LINE_BYTES
+        .saturating_add(MAX_WEBHOOK_RESPONSE_HEADERS_BYTES)
+        .saturating_add(MAX_WEBHOOK_RESPONSE_BYTES);
+    let mut total_read = 0usize;
+    let mut status_line_end: Option<usize> = None;
+    while total_read < max_read {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_read = total_read.saturating_add(n);
+                if status_line_end.is_none() {
+                    let take = n.min(MAX_WEBHOOK_STATUS_LINE_BYTES.saturating_sub(resp_buf.len()));
+                    resp_buf.extend_from_slice(&chunk[..take]);
+                    if let Some(pos) = resp_buf.windows(2).position(|w| w == b"\r\n") {
+                        status_line_end = Some(pos);
+                    } else if resp_buf.len() >= MAX_WEBHOOK_STATUS_LINE_BYTES {
+                        return Err(format!(
+                            "webhook POST to {redacted_url} failed: HTTP status line exceeded limit"
+                        ));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                if status_line_end.is_some() {
+                    break;
+                }
+                return Err(format!("webhook POST to {redacted_url} failed: {err}"));
+            }
+        }
+    }
+
+    let line_end = status_line_end.ok_or_else(|| {
+        format!("webhook POST to {redacted_url} failed: missing HTTP status line")
+    })?;
+    let status_line = std::str::from_utf8(&resp_buf[..line_end]).map_err(|_| {
+        format!("webhook POST to {redacted_url} failed: invalid UTF-8 HTTP status line")
+    })?;
+    let mut parts = status_line.split_whitespace();
+    let http_ver = parts.next().unwrap_or("");
+    let status_code_str = parts.next().unwrap_or("");
+    if !http_ver.starts_with("HTTP/1.") {
+        return Err(format!(
+            "webhook POST to {redacted_url} failed: invalid HTTP status line"
+        ));
+    }
+    let status: u16 = status_code_str
+        .parse()
+        .map_err(|_| format!("webhook POST to {redacted_url} failed: invalid HTTP status code"))?;
+    if (200..=299).contains(&status) {
+        Ok(status)
+    } else {
+        Err(format!(
+            "webhook endpoint {redacted_url} returned HTTP status {status}"
+        ))
+    }
+}
+
 /// Sends a single watchtower alert over HTTP/HTTPS with strict fail-closed Tor/proxy enforcement
 /// and a bounded 5s timeout (redirects disabled).
 pub fn send_webhook_alert_with_proxy_flag(
@@ -1305,10 +1426,24 @@ pub fn send_webhook_alert_with_proxy_flag(
     proxy_active: bool,
 ) -> Result<u16, String> {
     // Hard privacy invariant: validate scheme + fail closed under Tor/proxy before touching sockets/DNS.
-    let _validated = validate_webhook_url_with_proxy_flag(&config.url, proxy_active)?;
+    let validated = validate_webhook_url_with_proxy_flag(&config.url, proxy_active)?;
     let payload = format_webhook_payload(config.format, &config.url, alert);
     let body = serde_json::to_vec(&payload)
         .map_err(|err| format!("failed to serialize webhook payload: {err}"))?;
+    let redacted = redact_webhook_url(&config.url);
+
+    // Direct SocketAddr HTTP delivery for literal IP targets (127.0.0.1 and [::1]) guarantees
+    // zero OS DNS calls and avoids the `minreq 3.0.0` bracketed-IPv6 parser bug.
+    if validated.scheme == "http" {
+        if let Some(addr) = validated.literal_addr {
+            return send_http_post_direct(addr, &validated, &body, &redacted);
+        }
+    }
+    if validated.is_bracketed_ipv6 {
+        return Err(format!(
+            "refusing to pass bracketed IPv6 webhook URL {redacted} to HTTP client"
+        ));
+    }
 
     let mut resp = minreq::post(&config.url)
         .with_header("Content-Type", "application/json")
@@ -1320,12 +1455,7 @@ pub fn send_webhook_alert_with_proxy_flag(
         .with_max_headers_size(Some(MAX_WEBHOOK_RESPONSE_HEADERS_BYTES))
         .with_max_status_line_length(Some(MAX_WEBHOOK_STATUS_LINE_BYTES))
         .send_lazy()
-        .map_err(|err| {
-            format!(
-                "webhook POST to {} failed: {err}",
-                redact_webhook_url(&config.url)
-            )
-        })?;
+        .map_err(|err| format!("webhook POST to {redacted} failed: {err}"))?;
 
     let status = resp.status_code;
     // Drain response body up to a small cap so connections close cleanly.
@@ -1344,8 +1474,7 @@ pub fn send_webhook_alert_with_proxy_flag(
         Ok(status)
     } else {
         Err(format!(
-            "webhook endpoint {} returned HTTP status {status}",
-            redact_webhook_url(&config.url)
+            "webhook endpoint {redacted} returned HTTP status {status}"
         ))
     }
 }
@@ -3055,5 +3184,91 @@ mod tests {
 
         // Clearnet mode (proxy_active=false) continues allowing http://localhost.
         assert!(validate_webhook_url_with_proxy_flag("http://localhost:8080/hook", false).is_ok());
+    }
+
+    #[test]
+    fn watchtower_bracketed_ipv6_avoids_minreq_parser_differential_and_delivers_directly() {
+        // https://[::1] must be rejected in both privacy and clearnet modes so minreq 3.0.0
+        // never splits `[::1]` on `:` and issues OS DNS for `[`.
+        for proxy_active in [true, false] {
+            let err = validate_webhook_url_with_proxy_flag("https://[::1]:8443/hook", proxy_active)
+                .expect_err("https://[::1] must be rejected");
+            assert!(
+                err.contains("IPv6"),
+                "unexpected https://[::1] error: {err}"
+            );
+        }
+
+        // http://[::1] parses into a pre-validated SocketAddr and delivers over a direct
+        // TcpStream without calling minreq or OS DNS.
+        let v6 = validate_webhook_url_with_proxy_flag("http://[::1]:8080/hook", true)
+            .expect("http://[::1] validated");
+        assert_eq!(
+            v6.literal_addr,
+            Some("[::1]:8080".parse::<std::net::SocketAddr>().unwrap())
+        );
+
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            // Host environment has IPv6 loopback disabled; parser assertions above already ran.
+            return;
+        };
+        let addr = listener.local_addr().expect("v6 local addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept v6");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).expect("req line");
+            let mut host_hdr = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("header");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("host") {
+                        host_hdr = v.trim().to_string();
+                    } else if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).expect("body");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .expect("write resp");
+            (req_line, host_hdr, String::from_utf8(body).expect("utf8"))
+        });
+
+        let alert = WatchtowerAlert {
+            id: 9,
+            timestamp: 1_760_000_123,
+            height: 2_100_200,
+            kind: WatchAlertKind::PayoutReceived,
+            severity: AlertSeverity::Info,
+            node_key: format!("{}:0", "bb".repeat(32)),
+            label: Some("v6-node".to_string()),
+            tier: WatchTier::Nimbus,
+            message: "ipv6 loopback direct delivery".to_string(),
+            webhook_dispatched: false,
+        };
+        let status = send_webhook_alert_with_proxy_flag(
+            &WebhookConfig {
+                url: format!("http://[::1]:{}/hook?k=1", addr.port()),
+                format: WebhookFormat::Generic,
+            },
+            &alert,
+            true,
+        )
+        .expect("direct http://[::1] webhook delivery succeeds in privacy mode");
+        assert_eq!(status, 200);
+
+        let (req_line, host_hdr, body) = server.join().expect("server thread");
+        assert_eq!(req_line.trim(), "POST /hook?k=1 HTTP/1.1");
+        assert_eq!(host_hdr, format!("[::1]:{}", addr.port()));
+        let parsed: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(parsed["label"], "v6-node");
     }
 }
