@@ -40,6 +40,27 @@ impl UtxoEntry {
             is_coinbase,
         })
     }
+
+    /// Zero-allocation slice of the encoded `script_pubkey` bytes from a serialized `UtxoEntry`.
+    pub fn encoded_script_pubkey(bytes: &[u8]) -> Option<&[u8]> {
+        if bytes.len() < 14 {
+            return None;
+        }
+        let (len, offset): (usize, usize) = match bytes[8] {
+            n @ 0..=0xfc => (n as usize, 9),
+            0xfd if bytes.len() >= 11 => (u16::from_le_bytes([bytes[9], bytes[10]]) as usize, 11),
+            0xfe if bytes.len() >= 13 => (
+                u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]) as usize,
+                13,
+            ),
+            _ => return None,
+        };
+        let end = offset.checked_add(len)?;
+        if end + 5 != bytes.len() {
+            return None;
+        }
+        Some(&bytes[offset..end])
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]

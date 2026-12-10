@@ -5942,6 +5942,37 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(self.address_index.scan(script_pubkey)?)
     }
 
+    /// Scans the live UTXO set (`Column::Utxo`) for all unspent outputs matching any
+    /// `script_pubkey` in `scripts` without requiring `addressindex` to be enabled.
+    pub fn scan_utxos_for_scripts(
+        &self,
+        scripts: &[Vec<u8>],
+    ) -> Result<Vec<(OutPoint, UtxoEntry)>, ChainStateError> {
+        if scripts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needles: HashSet<&[u8]> = scripts.iter().map(Vec::as_slice).collect();
+        let mut matches = Vec::new();
+        let mut visitor = |key: &[u8], value: &[u8]| -> Result<(), StoreError> {
+            let Some(script) = UtxoEntry::encoded_script_pubkey(value) else {
+                return Ok(());
+            };
+            if !needles.contains(script) {
+                return Ok(());
+            }
+            let Some(outpoint_key) = OutPointKey::from_slice(key) else {
+                return Ok(());
+            };
+            let entry =
+                UtxoEntry::decode(value).map_err(|err| StoreError::Backend(err.to_string()))?;
+            matches.push((outpoint_key.to_outpoint(), entry));
+            Ok(())
+        };
+        self.store
+            .for_each_prefix(Column::Utxo, &[], &mut visitor)?;
+        Ok(matches)
+    }
+
     pub fn address_deltas(
         &self,
         script_pubkey: &[u8],
