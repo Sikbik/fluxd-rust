@@ -2,12 +2,16 @@
 
 ## [0.1.1] - 2026-12-10 - Consensus Parity and Security Hardening
 
-Version 0.1.1 hardens consensus parity, shielded signature verification, compact header sync safety, and terminal UI privacy protections for node operators.
+Version 0.1.1 hardens consensus parity, shielded signature verification, compact header sync safety, terminal UI privacy protections, wallet encryption and key persistence, transaction funding and signing safety, and Post Quantum and 2-of-2 vault sweep integrity for node operators.
 
 ### Added
 
 - **Terminal UI Privacy Mode:** Press `Shift+P`, click the footer `Privacy` pill, run `/privacy`, or launch with `--tui-privacy` to mask Standard, 2-of-2 multisig, Post Quantum, and Coin Control balances, addresses, transaction IDs, commit hashes, QR panels, watched FluxNode identities, Setup RPC usernames, and home directory paths across Live Activity, Setup, and Logs while immediately hiding any revealed secrets.
 - **Dimmed 2-of-2 Pairing QR Masking:** Hide private 2-of-2 mobile multisig pairing QRs and pairing identifiers by default behind a dimmed synthetic QR mosaic with a centered `Show Pairing QR (v)` button, refuse QR zoom popups while hidden, and re-hide automatically when switching tabs, switching wallet modes, or enabling Privacy Mode.
+
+### Updated
+
+- **Vault, Cosigner, Backup, and Import Guards:** Enforce coin-control locks and FluxNode collateral protection in `sspsend`, release vault locks during 2-of-2 relay HTTP requests, refuse manual `ssppair` cosigner overwrites while paired or funded unless explicitly forced on unfunded addresses, apply sync and tip-age checks before Post Quantum seed rotation and inheritance vault creation, reject already-elapsed locktimes in `createpqinheritancevault` unless overridden, warn during Post Quantum seed recovery when `addressindex` is disabled while preserving known derivation indices, include `coin_control.json` and `pq_vault.json.bak.*` files in `backupwallet`, and enforce regular-file, 64 MiB size, and zeroized-buffer checks on `importwallet` and `z_importwallet`.
 
 ### Fixed
 
@@ -17,6 +21,10 @@ Version 0.1.1 hardens consensus parity, shielded signature verification, compact
 - **Deterministic FluxNode Payee Selection:** Select the first confirmed FluxNode in deterministic queue order during coinbase payout validation without skipping candidates on missing UTXO lookups, confirmation expiry, or collateral tier mismatches.
 - **Embedded Shielded Verifying Keys:** Always verify consensus shielded proofs with the compiled-in verifying keys instead of trusting on-disk parameter files or cached metadata markers, restricting on-disk parameter files strictly to wallet proving.
 - **Terminal UI Auto-Attach, Config, Setup, and Secret Retention Hardening:** Require bare-launch local auto-attach to verify both a live data-directory lock and a per-run owner-only `dashboard.token` checked on `/healthz` without exposing the token; fail closed when `flux.conf` cannot be read or contains malformed Tor or proxy settings during `--tui-attach`; abbreviate home directory paths in the startup banner; require real Flux data-directory markers (`db/`, `flux.conf`, or `.lock`) before the Setup Wizard lists or deletes a directory; drop and re-seal cached unsealed Post Quantum vault state when leaving the Wallet tab or locking the wallet; and zeroize the Post Quantum recovery seed input buffer on close and submit.
+- **Wallet Unlock Expiry and Key Persistence:** Prevent mid-operation unlock expiration from wiping newly generated keys before `wallet.dat` is saved, refuse locked saves that would leave public keys uncovered by encrypted secrets, unlock intact keys with a warning when opening an already-damaged wallet, optimize keypool refills to linear time, and cap `keypoolrefill` at 10,000 keys.
+- **Crash-Atomic Wallet Encryption and Sidecar Protection:** Encrypt wallet secrets and vault sidecars under a wrapped random master data key so `walletpassphrasechange` completes as a single atomic rename of `wallet.dat` while preserving legacy wallet compatibility and upgrading older wallets cleanly with a recovery journal, re-keying `pq_vault.json.bak.*` backups, automatically resealing plaintext `pq_vault.json` files on unlock, bounding Argon2 KDF parameters read from disk, zeroizing sensitive buffers on all unlock error paths while still arming the relock timer, and requiring an unlocked wallet for timelock vault spends whenever the wallet is encrypted.
+- **Confirmed-Only Vault Sweeps and Confirmation-Tracked Archiving:** Restrict Post Quantum and time-locked vault sweeps to confirmed on-chain outputs, track broadcast sweeps as pending until on-chain confirmation before archiving or silencing expiry warnings, refuse partial single-use `spendpqvault` spends when sibling confirmed outputs remain unless explicitly forced, and release the mempool mutex before chainstate reads while also alerting on confirmed timelock branch spends.
+- **Transaction Funding, Fee Ceilings, Dust Handling, and Multisig Signing:** Fail explicitly when `fundrawtransaction` coin selection does not converge within 512 iterations, track dropped dust change separately so `subtractFeeFromOutputs` never charges dust twice, enforce an absolute transaction fee ceiling independent of `minrelaytxfee` across raw broadcasts, wallet funding, 2-of-2 sends, and vault sweeps unless overridden, merge existing valid multisig signatures in `signrawtransaction`, and reject `prevtxs` overrides that contradict known chainstate outputs.
 
 ## [0.1.0] - 2026-12-10 - Pure-Rust Flux Full Node
 

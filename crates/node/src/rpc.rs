@@ -2163,7 +2163,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         ),
         "checkpqvaultalarms" => rpc_checkpqvaultalarms(chainstate, mempool, wallet, params),
         "sspinit" => rpc_sspinit(wallet, params, chain_params),
-        "ssppair" => rpc_ssppair(wallet, params, chain_params),
+        "ssppair" => rpc_ssppair(chainstate, mempool, wallet, params, chain_params),
         "sspstatus" => rpc_sspstatus(chainstate, mempool, wallet, params, chain_params),
         "sspsetrelay" => rpc_sspsetrelay(wallet, params),
         "sspsend" => rpc_sspsend(
@@ -2632,6 +2632,68 @@ fn rpc_importaddress<S: fluxd_storage::KeyValueStore>(
     Ok(Value::Null)
 }
 
+const MAX_WALLET_IMPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_wallet_import_file(filename: &str) -> Result<zeroize::Zeroizing<String>, RpcError> {
+    let path = Path::new(filename);
+    let pre_meta = std::fs::metadata(path)
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Cannot open wallet dump file"))?;
+    if !pre_meta.is_file() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "wallet dump path must be a regular file",
+        ));
+    }
+    if pre_meta.len() > MAX_WALLET_IMPORT_FILE_BYTES {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "wallet dump file exceeds maximum allowed size ({MAX_WALLET_IMPORT_FILE_BYTES} bytes)"
+            ),
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Cannot open wallet dump file"))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Cannot open wallet dump file"))?;
+    if !meta.is_file() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "wallet dump path must be a regular file",
+        ));
+    }
+    if meta.len() > MAX_WALLET_IMPORT_FILE_BYTES {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "wallet dump file exceeds maximum allowed size ({MAX_WALLET_IMPORT_FILE_BYTES} bytes)"
+            ),
+        ));
+    }
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_WALLET_IMPORT_FILE_BYTES + 1),
+        &mut buf,
+    )
+    .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Cannot read wallet dump file"))?;
+    if buf.len() as u64 > MAX_WALLET_IMPORT_FILE_BYTES {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "wallet dump file exceeds maximum allowed size ({MAX_WALLET_IMPORT_FILE_BYTES} bytes)"
+            ),
+        ));
+    }
+    let raw = std::mem::take(&mut *buf);
+    let text = String::from_utf8(raw).map_err(|err| {
+        let mut bad = err.into_bytes();
+        zeroize::Zeroize::zeroize(&mut bad);
+        RpcError::new(RPC_INVALID_PARAMETER, "wallet dump file is not valid UTF-8")
+    })?;
+    Ok(zeroize::Zeroizing::new(text))
+}
+
 fn rpc_importwallet<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     wallet: &Mutex<Wallet>,
@@ -2649,8 +2711,7 @@ fn rpc_importwallet<S: fluxd_storage::KeyValueStore>(
     if filename.trim().is_empty() {
         return Err(RpcError::new(RPC_INVALID_PARAMETER, "filename is empty"));
     }
-    let contents = std::fs::read_to_string(filename)
-        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err.to_string()))?;
+    let contents = read_wallet_import_file(filename)?;
 
     let mut imported = 0usize;
     let mut guard = wallet
@@ -2680,13 +2741,19 @@ fn rpc_importwallet<S: fluxd_storage::KeyValueStore>(
             Ok(()) => {
                 imported += 1;
                 if let Some(label) = label.filter(|value| !value.is_empty()) {
-                    let (secret, compressed) = match wif_to_secret_key(wif, guard.network()) {
+                    let (mut secret, compressed) = match wif_to_secret_key(wif, guard.network()) {
                         Ok(decoded) => decoded,
                         Err(_) => continue,
                     };
                     let secret_key = match SecretKey::from_slice(&secret) {
-                        Ok(key) => key,
-                        Err(_) => continue,
+                        Ok(key) => {
+                            zeroize::Zeroize::zeroize(&mut secret);
+                            key
+                        }
+                        Err(_) => {
+                            zeroize::Zeroize::zeroize(&mut secret);
+                            continue;
+                        }
                     };
                     let pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &secret_key);
                     let pubkey_bytes = if compressed {
@@ -2779,7 +2846,7 @@ fn rpc_walletpassphrase(
     let timeout_u64 = u64::try_from(timeout)
         .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "timeout out of range"))?;
 
-    let (generation, data_dir) = {
+    let (unlock_result, armed_generation, data_dir) = {
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -2789,19 +2856,49 @@ fn rpc_walletpassphrase(
                 "Error: running with an unencrypted wallet, but walletpassphrase was called.",
             ));
         }
-        let (_unlocked_until, generation) = guard
-            .walletpassphrase(passphrase, timeout_u64)
-            .map_err(map_wallet_error)?;
-        (generation, guard.data_dir())
+        let prev_gen = guard.unlock_generation();
+        let res = guard.walletpassphrase(passphrase, timeout_u64);
+        let new_gen = guard.unlock_generation();
+        let armed = (new_gen != prev_gen && guard.is_unlocked_in_memory()).then_some(new_gen);
+        (res, armed, guard.data_dir())
     };
 
-    // Upgrade legacy encrypted wallets that may still have plaintext `ssp.pq_vaults[*].preimages_hex`
-    // or unsealed `pq_timelock_vaults.json` secrets on disk, strictly respecting global lock order
-    // (`pq_vault_lock -> ssp_vault_lock -> wallet`).
+    // Always arm the relock timer whenever the wallet unlocked in memory, even if follow-up
+    // persistence (such as pubkey backfill save) or sidecar resealing fails.
+    if let Some(generation) = armed_generation {
+        let wallet_ref = Arc::clone(wallet);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(timeout_u64)).await;
+            let mut guard = match wallet_ref.lock() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+            if guard.unlock_generation() != generation {
+                return;
+            }
+            let _ = guard.walletlock();
+        });
+    }
+
+    let _ = unlock_result.map_err(map_wallet_error)?;
+
+    // Upgrade legacy encrypted wallets that may still have plaintext `pq_vault.json`,
+    // `pq_vault.json.bak.*`, `ssp_vault.json`, or `pq_timelock_vaults.json` secrets on disk,
+    // strictly respecting global lock order (`pq_vault_lock -> ssp_vault_lock -> wallet`).
     if let Ok(_pq_lock) = crate::pq_vault::pq_vault_lock().lock() {
         if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
             if let Ok(guard) = wallet.lock() {
                 if guard.is_encrypted() && guard.require_unlocked_ref().is_ok() {
+                    if let Ok(Some(mut pq)) = crate::pq_vault::PqVaultStore::load(&data_dir) {
+                        if pq.has_unsealed_secrets() {
+                            let unsealed_ok =
+                                !pq.is_sealed() || pq.unseal_with_wallet(&guard).is_ok();
+                            if unsealed_ok {
+                                let _ = pq.save_with_wallet(&data_dir, &guard);
+                            }
+                        }
+                    }
+                    let _ = crate::pq_vault::reseal_pq_vault_backups_with_wallet(&data_dir, &guard);
                     if let Ok(Some(mut ssp)) = crate::ssp::SspVaultState::load(&data_dir) {
                         if ssp.has_unsealed_secrets() && ssp.unseal_with_wallet(&guard).is_ok() {
                             let _ = ssp.save_with_wallet(&data_dir, &guard);
@@ -2818,19 +2915,6 @@ fn rpc_walletpassphrase(
             }
         }
     }
-
-    let wallet_ref = Arc::clone(wallet);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(timeout_u64)).await;
-        let mut guard = match wallet_ref.lock() {
-            Ok(guard) => guard,
-            Err(_) => return,
-        };
-        if guard.unlock_generation() != generation {
-            return;
-        }
-        let _ = guard.walletlock();
-    });
 
     Ok(Value::Null)
 }
@@ -4063,20 +4147,37 @@ fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value,
         data_dir.join(raw_path)
     };
 
-    // Prepare atomic 0600 sibling backups for any vault state files present beside wallet.dat,
-    // preserving their encrypted/sealed on-disk representation verbatim.
-    let vault_files = [
+    // Prepare atomic 0600 sibling backups for coin control, vault state files, and PQ vault
+    // rotation backups present beside wallet.dat, preserving their on-disk representation verbatim.
+    let mut sibling_sources: Vec<(PathBuf, String)> = Vec::new();
+    for file_name in [
+        crate::coin_control::COIN_CONTROL_FILE_NAME,
         crate::pq_timelock::PQ_TIMELOCK_VAULTS_FILE_NAME,
         crate::pq_vault::PQ_VAULT_FILE_NAME,
         crate::ssp::SSP_VAULT_FILE_NAME,
-    ];
-    let mut staged_siblings: Vec<crate::wallet::StagedPrivateFile> = Vec::new();
-    for file_name in vault_files {
+    ] {
         let src = data_dir.join(file_name);
-        if !src.exists() {
-            continue;
+        if let Ok(meta) = std::fs::symlink_metadata(&src) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                sibling_sources.push((src, file_name.to_string()));
+            }
         }
-        let dst = sibling_backup_path(&resolved, file_name);
+    }
+    let pq_backups = crate::pq_vault::pq_vault_backup_paths(&data_dir).map_err(|err| {
+        RpcError::new(
+            RPC_INTERNAL_ERROR,
+            format!("failed to enumerate PQ vault backups: {err}"),
+        )
+    })?;
+    for bak_path in pq_backups {
+        if let Some(name) = bak_path.file_name().and_then(|n| n.to_str()) {
+            sibling_sources.push((bak_path.clone(), name.to_string()));
+        }
+    }
+
+    let mut staged_siblings: Vec<crate::wallet::StagedPrivateFile> = Vec::new();
+    for (src, file_name) in sibling_sources {
+        let dst = sibling_backup_path(&resolved, &file_name);
         if let Ok(meta) = std::fs::symlink_metadata(&dst) {
             if meta.file_type().is_symlink() {
                 return Err(RpcError::new(
@@ -4135,20 +4236,30 @@ fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value,
     // Write wallet.dat backup first; if it fails, all staged sibling temp files drop and clean up.
     guard.backup_to(&resolved).map_err(map_wallet_error)?;
 
-    // Commit all staged sibling backups atomically; rollback if any commit fails.
+    // Commit all staged sibling backups atomically; rollback and surface any rollback errors.
     let mut committed = Vec::with_capacity(staged_siblings.len());
     for staged in staged_siblings {
         match staged.commit() {
             Ok(done) => committed.push(done),
             Err(err) => {
+                let mut rollback_errors = Vec::new();
                 for prev in committed {
-                    let _ = prev.rollback();
+                    if let Err(rb_err) = prev.rollback() {
+                        rollback_errors.push(rb_err.to_string());
+                    }
                 }
-                let _ = std::fs::remove_file(&resolved);
-                return Err(RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    format!("failed to commit sibling vault backup: {err}"),
-                ));
+                if let Err(rm_err) = std::fs::remove_file(&resolved) {
+                    rollback_errors.push(format!("remove {}: {rm_err}", resolved.display()));
+                }
+                let detail = if rollback_errors.is_empty() {
+                    format!("failed to commit sibling vault backup: {err}")
+                } else {
+                    format!(
+                        "failed to commit sibling vault backup: {err} (rollback errors: {})",
+                        rollback_errors.join("; ")
+                    )
+                };
+                return Err(RpcError::new(RPC_INTERNAL_ERROR, detail));
             }
         }
     }
@@ -4258,6 +4369,15 @@ fn rpc_keypoolrefill(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value
         _ => 100,
     };
     let newsize = usize::try_from(newsize).unwrap_or(usize::MAX);
+    if newsize > crate::wallet::MAX_KEYPOOL_SIZE {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "newsize exceeds maximum allowed ({})",
+                crate::wallet::MAX_KEYPOOL_SIZE
+            ),
+        ));
+    }
 
     let mut guard = wallet
         .lock()
@@ -10380,8 +10500,7 @@ fn rpc_zimportwallet(
         return Err(RpcError::new(RPC_INVALID_PARAMETER, "filename is empty"));
     }
 
-    let contents = std::fs::read_to_string(filename)
-        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Cannot open wallet dump file"))?;
+    let contents = read_wallet_import_file(filename)?;
 
     let expected_hrp = match chain_params.network {
         Network::Mainnet => "secret-extended-key-main",
@@ -10407,9 +10526,11 @@ fn rpc_zimportwallet(
 
         if let Ok(checked) = CheckedHrpstring::new::<Bech32>(token) {
             if checked.hrp().as_str() == expected_hrp {
-                let data: Vec<u8> = checked.byte_iter().collect();
-                if let Ok(extsk) = <[u8; 169]>::try_from(data.as_slice()) {
-                    match guard.import_sapling_extsk(extsk) {
+                let data = zeroize::Zeroizing::new(checked.byte_iter().collect::<Vec<u8>>());
+                if let Ok(mut extsk) = <[u8; 169]>::try_from(data.as_slice()) {
+                    let res = guard.import_sapling_extsk(extsk);
+                    zeroize::Zeroize::zeroize(&mut extsk);
+                    match res {
                         Ok(inserted) => {
                             imported_sapling_key |= inserted;
                             continue;
@@ -10950,6 +11071,7 @@ fn rpc_createpqvault(
                 created_at: unix_now_secs(),
                 archived: false,
                 spent_txid: None,
+                pending_spend_txid: None,
                 derivation_index: None,
             },
         )
@@ -11008,6 +11130,81 @@ fn rpc_createpqvault(
     }))
 }
 
+/// Absolute safety ceiling on transaction fees (10 FLUX) enforced regardless of
+/// `minrelaytxfee` (including when `minrelaytxfee = 0`) unless explicitly overridden.
+const MAX_SAFE_TX_FEE_ZAT: i64 = 10 * COIN;
+
+fn parse_spendpq_tail_options(
+    param_opt: Option<&Value>,
+    param_high_fees: Option<&Value>,
+) -> Result<(bool, bool), RpcError> {
+    let mut allow_partial = false;
+    let mut allow_high_fees = false;
+    if let Some(val) = param_opt.filter(|v| !v.is_null()) {
+        if let Some(flag) = val.as_bool() {
+            allow_partial = flag;
+        } else if let Some(obj) = val.as_object() {
+            if let Some(v) = obj
+                .get("allow_partial")
+                .or_else(|| obj.get("allowPartial"))
+                .or_else(|| obj.get("force"))
+                .filter(|v| !v.is_null())
+            {
+                allow_partial = parse_bool(v)?;
+            }
+            if let Some(v) = obj
+                .get("allowhighfees")
+                .or_else(|| obj.get("allowHighFees"))
+                .or_else(|| obj.get("allow_high_fees"))
+                .filter(|v| !v.is_null())
+            {
+                allow_high_fees = parse_bool(v)?;
+            }
+        } else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "allow_partial must be a boolean or options object",
+            ));
+        }
+    }
+    if let Some(val) = param_high_fees.filter(|v| !v.is_null()) {
+        allow_high_fees = parse_bool(val)?;
+    }
+    Ok((allow_partial, allow_high_fees))
+}
+
+fn check_pq_sibling_confirmed_utxos<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    expected_spk: &[u8],
+    spending_outpoint: &OutPoint,
+) -> Result<(usize, i64), RpcError> {
+    let tip = chainstate.best_block().map_err(map_internal)?;
+    let confirmed = if chainstate.options().index_address {
+        let outpoints = chainstate
+            .address_outpoints(expected_spk)
+            .map_err(map_internal)?;
+        let mut entries = Vec::with_capacity(outpoints.len());
+        for op in outpoints {
+            if let Some(entry) = chainstate.utxo_entry(&op).map_err(map_internal)? {
+                entries.push((op, entry));
+            }
+        }
+        entries
+    } else {
+        confirmed_utxos_without_address_index(chainstate, &[expected_spk.to_vec()], tip)
+            .map_err(|msg| RpcError::new(RPC_INTERNAL_ERROR, msg))?
+    };
+    let mut sibling_count = 0usize;
+    let mut sibling_value = 0i64;
+    for (op, entry) in confirmed {
+        if &op != spending_outpoint {
+            sibling_count = sibling_count.saturating_add(1);
+            sibling_value = sibling_value.saturating_add(entry.value);
+        }
+    }
+    Ok((sibling_count, sibling_value))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
@@ -11021,10 +11218,10 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
-    if params.len() < 6 || params.len() > 8 {
+    if params.len() < 6 || params.len() > 10 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "spendpqvault expects 6 to 8 parameters: txid vout to_address amount preimage_hex redeem_script_hex [fee] [broadcast]",
+            "spendpqvault expects 6 to 10 parameters: txid vout to_address amount preimage_hex redeem_script_hex [fee] [broadcast] [allow_partial] [allowhighfees]",
         ));
     }
     let txid_str = params[0]
@@ -11060,17 +11257,41 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
     } else {
         10_000
     };
+    if fee_zat < 0 {
+        zeroize::Zeroize::zeroize(&mut preimage);
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "fee cannot be negative",
+        ));
+    }
     let broadcast = params.get(7).and_then(|v| v.as_bool()).unwrap_or(false);
+    let (allow_partial, allow_high_fees) = parse_spendpq_tail_options(params.get(8), params.get(9))
+        .inspect_err(|_| {
+            zeroize::Zeroize::zeroize(&mut preimage);
+        })?;
+    if !allow_high_fees && fee_zat > MAX_SAFE_TX_FEE_ZAT {
+        zeroize::Zeroize::zeroize(&mut preimage);
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "requested fee {fee_zat} zat exceeds maximum safety ceiling ({MAX_SAFE_TX_FEE_ZAT} zat = {} FLUX); pass allowhighfees=true to override",
+                MAX_SAFE_TX_FEE_ZAT / COIN
+            ),
+        ));
+    }
 
     let (_commit_hash, pubkey_bytes) =
         crate::pq_vault::parse_pq_vault_redeem_script(&redeem_script).ok_or_else(|| {
+            zeroize::Zeroize::zeroize(&mut preimage);
             RpcError::new(
                 RPC_INVALID_PARAMETER,
                 "redeem script is not a canonical Post Quantum Hash Vault",
             )
         })?;
-    let pubkey = secp256k1::PublicKey::from_slice(&pubkey_bytes)
-        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "invalid vault pubkey"))?;
+    let pubkey = secp256k1::PublicKey::from_slice(&pubkey_bytes).map_err(|_| {
+        zeroize::Zeroize::zeroize(&mut preimage);
+        RpcError::new(RPC_INVALID_PARAMETER, "invalid vault pubkey")
+    })?;
 
     let outpoint = OutPoint {
         hash: txid,
@@ -11079,12 +11300,29 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
     let utxo = chainstate
         .utxo_entry(&outpoint)
         .map_err(map_internal)?
-        .ok_or_else(|| RpcError::new(RPC_TRANSACTION_ERROR, "PQ vault UTXO not found or spent"))?;
+        .ok_or_else(|| {
+            zeroize::Zeroize::zeroize(&mut preimage);
+            RpcError::new(RPC_TRANSACTION_ERROR, "PQ vault UTXO not found or spent")
+        })?;
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
     if utxo.script_pubkey != expected_spk {
+        zeroize::Zeroize::zeroize(&mut preimage);
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
             "UTXO scriptPubKey does not match PQ vault redeemScript",
+        ));
+    }
+
+    let (sibling_count, sibling_value) =
+        check_pq_sibling_confirmed_utxos(chainstate, &expected_spk, &outpoint)?;
+    if sibling_count > 0 && !allow_partial {
+        zeroize::Zeroize::zeroize(&mut preimage);
+        return Err(RpcError::new(
+            RPC_WALLET_ERROR,
+            format!(
+                "Refusing partial spend of single-use PQ vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would lose quantum resistance once the preimage and public key are revealed on-chain. Sweep all UTXOs together or pass allow_partial=true to override.",
+                crate::format_amount(sibling_value as i128)
+            ),
         ));
     }
 
@@ -11092,6 +11330,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
         .checked_add(fee_zat)
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "amount + fee overflow"))?;
     if total_out > utxo.value {
+        zeroize::Zeroize::zeroize(&mut preimage);
         return Err(RpcError::new(
             RPC_TRANSACTION_ERROR,
             "insufficient UTXO value for requested amount + fee",
@@ -11103,6 +11342,21 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
         script_pubkey: to_script,
     }];
     let change = utxo.value - total_out;
+    let actual_fee = if change >= 546 {
+        fee_zat
+    } else {
+        fee_zat.saturating_add(change)
+    };
+    if !allow_high_fees && actual_fee > MAX_SAFE_TX_FEE_ZAT {
+        zeroize::Zeroize::zeroize(&mut preimage);
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "effective fee {actual_fee} zat exceeds maximum safety ceiling ({MAX_SAFE_TX_FEE_ZAT} zat = {} FLUX); pass allowhighfees=true to override",
+                MAX_SAFE_TX_FEE_ZAT / COIN
+            ),
+        ));
+    }
     if change >= 546 {
         let change_addr = {
             let mut guard = wallet
@@ -11161,7 +11415,10 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
 
     let secret_key =
         resolve_pq_signing_key(wallet, &pubkey, &pubkey_bytes, chain_params.network, None)
-            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+            .map_err(|err| {
+                zeroize::Zeroize::zeroize(&mut preimage);
+                RpcError::new(RPC_INTERNAL_ERROR, err)
+            })?
             .ok_or_else(|| {
                 zeroize::Zeroize::zeroize(&mut preimage);
                 RpcError::new(
@@ -11200,28 +11457,33 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
             mempool_flags,
             chain_params,
             tx_announce,
-            true,
+            !allow_high_fees,
             raw,
         )?;
-        if let Some(addr) = script_pubkey_to_address(&expected_spk, chain_params.network) {
-            let remaining_utxos = collect_wallet_utxos(
-                chainstate,
-                mempool,
-                std::slice::from_ref(&expected_spk),
-                true,
-            )
-            .unwrap_or_default();
-            if remaining_utxos.is_empty() {
-                mark_pq_vault_spent_in_store(wallet, &addr, &hash256_to_hex(&spend_txid));
+        if sibling_count == 0 {
+            if let Some(addr) = script_pubkey_to_address(&expected_spk, chain_params.network) {
+                mark_pq_vault_pending_spend_in_store(wallet, &addr, &hash256_to_hex(&spend_txid));
             }
         }
     }
+
+    let partial_warning = if sibling_count > 0 {
+        Some(format!(
+            "Partial PQ vault spend forced while {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this single-use address; sweep remaining UTXOs immediately.",
+            crate::format_amount(sibling_value as i128)
+        ))
+    } else {
+        None
+    };
 
     Ok(json!({
         "txid": hash256_to_hex(&spend_txid),
         "hex": hex,
         "broadcast": broadcast,
-        "fee": (utxo.value - amount_zat - if change >= 546 { change } else { 0 }) as f64 / COIN as f64
+        "pendingConfirmation": broadcast && sibling_count == 0,
+        "siblingConfirmedUtxos": sibling_count,
+        "partialSpendWarning": partial_warning,
+        "fee": actual_fee as f64 / COIN as f64
     }))
 }
 
@@ -11253,7 +11515,14 @@ fn record_pq_vault_in_store(
     store.save_with_wallet(&data_dir, &guard)
 }
 
-pub(crate) fn mark_pq_vault_spent_in_store(wallet: &Mutex<Wallet>, address: &str, txid: &str) {
+/// Records a broadcast PQ vault spend as pending confirmation without archiving the vault yet.
+/// Archiving (`archived = true`, `spent_txid = Some(...)`) occurs only after on-chain confirmation
+/// is verified during reconciliation.
+pub(crate) fn mark_pq_vault_pending_spend_in_store(
+    wallet: &Mutex<Wallet>,
+    address: &str,
+    txid: &str,
+) {
     let Ok(_lock) = crate::pq_vault::pq_vault_lock().lock() else {
         return;
     };
@@ -11264,25 +11533,263 @@ pub(crate) fn mark_pq_vault_spent_in_store(wallet: &Mutex<Wallet>, address: &str
         return;
     };
     let data_dir = guard.data_dir();
-    let Ok(Some(mut store)) =
-        crate::pq_vault::PqVaultStore::load_or_migrate_with_wallet(&data_dir, &guard)
-    else {
+    let Ok(Some(mut store)) = crate::pq_vault::PqVaultStore::load(&data_dir) else {
         return;
     };
-    if store.is_sealed() && store.unseal_with_wallet(&guard).is_err() {
-        return;
-    }
     let mut changed = false;
     for vault in &mut store.vaults {
         if vault.address == address {
-            vault.archived = true;
-            vault.spent_txid = Some(txid.to_string());
+            vault.pending_spend_txid = Some(txid.to_string());
             changed = true;
         }
     }
     if changed {
-        let _ = store.save_with_wallet(&data_dir, &guard);
+        if guard.is_encrypted() && !store.has_unsealed_secrets() {
+            let _ = store.save(&data_dir);
+        } else {
+            let _ = store.save_with_wallet(&data_dir, &guard);
+        }
     }
+}
+
+/// Counts all confirmed on-chain UTXOs per `scriptPubKey` directly from chainstate (ignoring
+/// unconfirmed mempool spends) so confirmation reconciliation and alarm checks see exact on-chain state.
+fn confirmed_chainstate_utxos_for_scripts<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    scripts: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, (usize, i64)>, String> {
+    if scripts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out: HashMap<Vec<u8>, (usize, i64)> = HashMap::new();
+    let mut seen: HashSet<OutPoint> = HashSet::new();
+    if chainstate.options().index_address {
+        for spk in scripts {
+            let outpoints = chainstate
+                .address_outpoints(spk)
+                .map_err(|e| e.to_string())?;
+            for op in outpoints {
+                if seen.insert(op.clone()) {
+                    if let Some(entry) = chainstate.utxo_entry(&op).map_err(|e| e.to_string())? {
+                        let slot = out.entry(entry.script_pubkey).or_insert((0, 0));
+                        slot.0 = slot.0.saturating_add(1);
+                        slot.1 = slot.1.saturating_add(entry.value);
+                    }
+                }
+            }
+        }
+    } else {
+        let tip = chainstate.best_block().map_err(|e| e.to_string())?;
+        for (op, entry) in confirmed_utxos_without_address_index(chainstate, scripts, tip)? {
+            if seen.insert(op) {
+                let slot = out.entry(entry.script_pubkey).or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(1);
+                slot.1 = slot.1.saturating_add(entry.value);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Reconciles `pending_spend_txid` on tracked PQ hash vaults against live chainstate UTXOs and
+/// mempool state. Promotes to `spent_txid` + `archived = true` once all confirmed UTXOs are spent
+/// on-chain, or clears `pending_spend_txid` if dropped from mempool while confirmed UTXOs remain.
+pub(crate) fn reconcile_pq_vault_pending_spends<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    network: Network,
+) -> Result<bool, String> {
+    let (data_dir, pending_vaults): (PathBuf, Vec<(String, String, Vec<u8>)>) = {
+        let _pq_lock = crate::pq_vault::pq_vault_lock()
+            .lock()
+            .map_err(|_| "pq vault lock poisoned".to_string())?;
+        let data_dir = wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?
+            .data_dir();
+        let Some(store) = crate::pq_vault::PqVaultStore::load(&data_dir)? else {
+            return Ok(false);
+        };
+        let pending = store
+            .vaults
+            .iter()
+            .filter_map(|v| {
+                let txid = v.pending_spend_txid.as_ref()?;
+                let spk = address_to_script_pubkey(&v.address, network).ok()?;
+                Some((v.address.clone(), txid.clone(), spk))
+            })
+            .collect();
+        (data_dir, pending)
+    };
+    if pending_vaults.is_empty() {
+        return Ok(false);
+    }
+
+    let scripts: Vec<Vec<u8>> = pending_vaults
+        .iter()
+        .map(|(_, _, spk)| spk.clone())
+        .collect();
+    let confirmed_map = confirmed_chainstate_utxos_for_scripts(chainstate, &scripts)?;
+    let mempool_present: HashSet<String> = {
+        let mp_guard = mempool
+            .lock()
+            .map_err(|_| "mempool lock poisoned".to_string())?;
+        pending_vaults
+            .iter()
+            .filter_map(|(_, txid_hex, _)| {
+                let h = hash256_from_hex(txid_hex).ok()?;
+                mp_guard.contains(&h).then(|| txid_hex.clone())
+            })
+            .collect()
+    };
+
+    let mut transitions: HashMap<String, (String, bool)> = HashMap::new();
+    for (addr, txid_hex, spk) in pending_vaults {
+        let confirmed_count = confirmed_map.get(&spk).map(|(c, _)| *c).unwrap_or(0);
+        if confirmed_count == 0 {
+            transitions.insert(addr, (txid_hex, true));
+        } else if !mempool_present.contains(&txid_hex) {
+            transitions.insert(addr, (txid_hex, false));
+        }
+    }
+    if transitions.is_empty() {
+        return Ok(false);
+    }
+
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
+    let guard = wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    let Some(mut store) = crate::pq_vault::PqVaultStore::load(&data_dir)? else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for vault in &mut store.vaults {
+        if let Some((expected_txid, confirmed_all)) = transitions.get(&vault.address) {
+            if vault.pending_spend_txid.as_deref() == Some(expected_txid.as_str()) {
+                vault.pending_spend_txid = None;
+                if *confirmed_all {
+                    vault.spent_txid = Some(expected_txid.clone());
+                    vault.archived = true;
+                }
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if guard.is_encrypted() && !store.has_unsealed_secrets() {
+            store.save(&data_dir)?;
+        } else {
+            store.save_with_wallet(&data_dir, &guard)?;
+        }
+    }
+    Ok(changed)
+}
+
+/// Reconciles `pending_spend_txid` on tracked PQ timelock vaults against live chainstate UTXOs and
+/// mempool state. Promotes to `spent_txid` + `spent_branch` + `archived = true` once confirmed
+/// on-chain with zero remaining confirmed UTXOs, or clears pending state if dropped from mempool.
+pub(crate) fn reconcile_pq_timelock_pending_spends<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    network: Network,
+) -> Result<bool, String> {
+    let (data_dir, pending_vaults): (PathBuf, Vec<(String, String, Vec<u8>)>) = {
+        let _pq_lock = crate::pq_vault::pq_vault_lock()
+            .lock()
+            .map_err(|_| "pq vault lock poisoned".to_string())?;
+        let data_dir = wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?
+            .data_dir();
+        let Some(store) = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)? else {
+            return Ok(false);
+        };
+        let pending = store
+            .vaults
+            .iter()
+            .filter_map(|v| {
+                let txid = v.pending_spend_txid.as_ref()?;
+                let spk = address_to_script_pubkey(&v.address, network).ok()?;
+                Some((v.address.clone(), txid.clone(), spk))
+            })
+            .collect();
+        (data_dir, pending)
+    };
+    if pending_vaults.is_empty() {
+        return Ok(false);
+    }
+
+    let scripts: Vec<Vec<u8>> = pending_vaults
+        .iter()
+        .map(|(_, _, spk)| spk.clone())
+        .collect();
+    let confirmed_map = confirmed_chainstate_utxos_for_scripts(chainstate, &scripts)?;
+    let mempool_present: HashSet<String> = {
+        let mp_guard = mempool
+            .lock()
+            .map_err(|_| "mempool lock poisoned".to_string())?;
+        pending_vaults
+            .iter()
+            .filter_map(|(_, txid_hex, _)| {
+                let h = hash256_from_hex(txid_hex).ok()?;
+                mp_guard.contains(&h).then(|| txid_hex.clone())
+            })
+            .collect()
+    };
+
+    let mut transitions: HashMap<String, (String, bool)> = HashMap::new();
+    for (addr, txid_hex, spk) in pending_vaults {
+        let confirmed_count = confirmed_map.get(&spk).map(|(c, _)| *c).unwrap_or(0);
+        if confirmed_count == 0 {
+            transitions.insert(addr, (txid_hex, true));
+        } else if !mempool_present.contains(&txid_hex) {
+            transitions.insert(addr, (txid_hex, false));
+        }
+    }
+    if transitions.is_empty() {
+        return Ok(false);
+    }
+
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let guard = wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    let Some(mut store) = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)? else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for vault in &mut store.vaults {
+        if let Some((expected_txid, confirmed_all)) = transitions.get(&vault.address) {
+            if vault.pending_spend_txid.as_deref() == Some(expected_txid.as_str()) {
+                vault.pending_spend_txid = None;
+                let branch = vault.pending_spend_branch.take();
+                if *confirmed_all {
+                    vault.spent_txid = Some(expected_txid.clone());
+                    vault.spent_branch = branch;
+                    vault.archived = true;
+                }
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if guard.is_encrypted() && !store.has_unsealed_secrets() {
+            store.save(&data_dir)?;
+        } else {
+            store.save_with_wallet(&data_dir, &guard)?;
+        }
+    }
+    Ok(changed)
 }
 
 /// Computes total satoshis still owned on-chain or in-mempool across `vaults`, INCLUDING
@@ -11393,6 +11900,7 @@ pub(crate) struct PqSweepOutcome {
     pub inputs_swept: usize,
     pub remaining_utxos: usize,
     pub archived: bool,
+    pub pending_confirmation: bool,
 }
 
 pub(crate) fn pq_vault_balances<S: fluxd_storage::KeyValueStore>(
@@ -11483,29 +11991,34 @@ fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
         .ok_or_else(|| "vault has invalid redeem script hex".to_string())?;
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
 
+    // Collect ONLY confirmed UTXOs to prevent unconfirmed dust-griefing/double-spend attacks
+    // from rendering a sweep unconfirmable.
     let all_utxos = collect_wallet_utxos(
         chainstate,
         mempool,
         std::slice::from_ref(&expected_spk),
-        true,
+        false,
     )
     .map_err(|e| e.message)?;
-    let all_utxo_count = all_utxos.len();
-    let mut spendable: Vec<WalletUtxoRow> = all_utxos
+    let confirmed_utxos: Vec<WalletUtxoRow> = all_utxos
+        .into_iter()
+        .filter(|u| u.confirmations > 0)
+        .collect();
+    let all_utxo_count = confirmed_utxos.len();
+    let mut spendable: Vec<WalletUtxoRow> = confirmed_utxos
         .into_iter()
         .filter(|u| {
             !u.is_coinbase || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY
         })
         .collect();
     if spendable.is_empty() {
-        return Err("PQ vault has no spendable UTXOs yet".to_string());
+        return Err("PQ vault has no confirmed spendable UTXOs yet".to_string());
     }
-    // Anti-dust-griefing: prioritize confirmed UTXOs largest-first and bound inputs per tx.
+    // Anti-dust-griefing: prioritize largest confirmed UTXOs first and bound inputs per tx.
     const MAX_PQ_SWEEP_INPUTS: usize = 64;
     spendable.sort_by(|a, b| {
-        (b.confirmations > 0)
-            .cmp(&(a.confirmations > 0))
-            .then_with(|| b.value.cmp(&a.value))
+        b.value
+            .cmp(&a.value)
             .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
             .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
     });
@@ -11521,6 +12034,12 @@ fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
     let min_relay_fee_kb = mempool_policy.min_relay_fee_per_kb.max(1_000);
     let size_scaled_fee = ((est_tx_bytes.saturating_mul(min_relay_fee_kb)) + 999) / 1000;
     let effective_fee_zat = fee_zat.max(size_scaled_fee);
+    if effective_fee_zat > MAX_SAFE_TX_FEE_ZAT {
+        return Err(format!(
+            "effective fee {effective_fee_zat} zat exceeds maximum safety ceiling ({MAX_SAFE_TX_FEE_ZAT} zat = {} FLUX)",
+            MAX_SAFE_TX_FEE_ZAT / COIN
+        ));
+    }
 
     let total_in: i64 = spendable
         .iter()
@@ -11555,6 +12074,12 @@ fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
     } else {
         (0, raw_change, effective_fee_zat.saturating_add(raw_change))
     };
+    if final_fee_zat > MAX_SAFE_TX_FEE_ZAT {
+        return Err(format!(
+            "effective fee {final_fee_zat} zat exceeds maximum safety ceiling ({MAX_SAFE_TX_FEE_ZAT} zat = {} FLUX)",
+            MAX_SAFE_TX_FEE_ZAT / COIN
+        ));
+    }
 
     let plan = PqSweepPlan {
         selected_outpoints: spendable.iter().map(|u| u.outpoint.clone()).collect(),
@@ -11869,7 +12394,7 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
     .map_err(|e| e.message)?;
 
     if swept_all_utxos {
-        mark_pq_vault_spent_in_store(wallet, &record.address, &txid_hex);
+        mark_pq_vault_pending_spend_in_store(wallet, &record.address, &txid_hex);
     }
 
     Ok(PqSweepOutcome {
@@ -11877,7 +12402,8 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
         sent_zat: send_zat,
         inputs_swept: spendable.len(),
         remaining_utxos: plan.remaining_utxos,
-        archived: swept_all_utxos,
+        archived: false,
+        pending_confirmation: swept_all_utxos,
     })
 }
 
@@ -12011,6 +12537,7 @@ fn rpc_createpqmultisigvault(
             created_at: unix_now_secs(),
             archived: false,
             spent_txid: None,
+            pending_spend_txid: None,
             derivation_index: None,
         },
     )
@@ -12045,10 +12572,10 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
-    if params.len() < 7 || params.len() > 9 {
+    if params.len() < 7 || params.len() > 11 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "spendpqmultisigvault expects 7 to 9 parameters: txid vout to_address amount preimage_a_hex preimage_b_hex redeem_script_hex [fee] [broadcast]",
+            "spendpqmultisigvault expects 7 to 11 parameters: txid vout to_address amount preimage_a_hex preimage_b_hex redeem_script_hex [fee] [broadcast] [allow_partial] [allowhighfees]",
         ));
     }
     let txid = hash256_from_hex(
@@ -12093,7 +12620,31 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
     } else {
         10_000
     };
+    if fee_zat < 0 {
+        zeroize::Zeroize::zeroize(&mut preimage_a);
+        zeroize::Zeroize::zeroize(&mut preimage_b);
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "fee cannot be negative",
+        ));
+    }
     let broadcast = params.get(8).and_then(|v| v.as_bool()).unwrap_or(false);
+    let (allow_partial, allow_high_fees) =
+        parse_spendpq_tail_options(params.get(9), params.get(10)).inspect_err(|_| {
+            zeroize::Zeroize::zeroize(&mut preimage_a);
+            zeroize::Zeroize::zeroize(&mut preimage_b);
+        })?;
+    if !allow_high_fees && fee_zat > MAX_SAFE_TX_FEE_ZAT {
+        zeroize::Zeroize::zeroize(&mut preimage_a);
+        zeroize::Zeroize::zeroize(&mut preimage_b);
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "requested fee {fee_zat} zat exceeds maximum safety ceiling ({MAX_SAFE_TX_FEE_ZAT} zat = {} FLUX); pass allowhighfees=true to override",
+                MAX_SAFE_TX_FEE_ZAT / COIN
+            ),
+        ));
+    }
 
     let parsed_pq =
         crate::pq_vault::parse_pq_multisig_redeem_script(&redeem_script).ok_or_else(|| {
@@ -12123,9 +12674,25 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         })?;
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
     if utxo.script_pubkey != expected_spk {
+        zeroize::Zeroize::zeroize(&mut preimage_a);
+        zeroize::Zeroize::zeroize(&mut preimage_b);
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
             "UTXO scriptPubKey does not match 2-of-2 PQ multisig redeemScript",
+        ));
+    }
+
+    let (sibling_count, sibling_value) =
+        check_pq_sibling_confirmed_utxos(chainstate, &expected_spk, &outpoint)?;
+    if sibling_count > 0 && !allow_partial {
+        zeroize::Zeroize::zeroize(&mut preimage_a);
+        zeroize::Zeroize::zeroize(&mut preimage_b);
+        return Err(RpcError::new(
+            RPC_WALLET_ERROR,
+            format!(
+                "Refusing partial spend of single-use 2-of-2 PQ vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would lose quantum resistance once preimages and public keys are revealed on-chain. Sweep all UTXOs together or pass allow_partial=true to override.",
+                crate::format_amount(sibling_value as i128)
+            ),
         ));
     }
 
@@ -12133,6 +12700,8 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         .checked_add(fee_zat)
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "amount + fee overflow"))?;
     if total_out > utxo.value {
+        zeroize::Zeroize::zeroize(&mut preimage_a);
+        zeroize::Zeroize::zeroize(&mut preimage_b);
         return Err(RpcError::new(
             RPC_TRANSACTION_ERROR,
             "insufficient UTXO value for requested amount + fee",
@@ -12144,6 +12713,22 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         script_pubkey: to_script,
     }];
     let change = utxo.value - total_out;
+    let actual_fee = if change >= 546 {
+        fee_zat
+    } else {
+        fee_zat.saturating_add(change)
+    };
+    if !allow_high_fees && actual_fee > MAX_SAFE_TX_FEE_ZAT {
+        zeroize::Zeroize::zeroize(&mut preimage_a);
+        zeroize::Zeroize::zeroize(&mut preimage_b);
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "effective fee {actual_fee} zat exceeds maximum safety ceiling ({MAX_SAFE_TX_FEE_ZAT} zat = {} FLUX); pass allowhighfees=true to override",
+                MAX_SAFE_TX_FEE_ZAT / COIN
+            ),
+        ));
+    }
     if change >= 546 {
         let change_addr = {
             let mut guard = wallet
@@ -12264,28 +12849,33 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
             mempool_flags,
             chain_params,
             tx_announce,
-            true,
+            !allow_high_fees,
             raw,
         )?;
-        if let Some(addr) = script_pubkey_to_address(&expected_spk, chain_params.network) {
-            let remaining_utxos = collect_wallet_utxos(
-                chainstate,
-                mempool,
-                std::slice::from_ref(&expected_spk),
-                true,
-            )
-            .unwrap_or_default();
-            if remaining_utxos.is_empty() {
-                mark_pq_vault_spent_in_store(wallet, &addr, &hash256_to_hex(&spend_txid));
+        if sibling_count == 0 {
+            if let Some(addr) = script_pubkey_to_address(&expected_spk, chain_params.network) {
+                mark_pq_vault_pending_spend_in_store(wallet, &addr, &hash256_to_hex(&spend_txid));
             }
         }
     }
+
+    let partial_warning = if sibling_count > 0 {
+        Some(format!(
+            "Partial 2-of-2 PQ vault spend forced while {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this single-use address; sweep remaining UTXOs immediately.",
+            crate::format_amount(sibling_value as i128)
+        ))
+    } else {
+        None
+    };
 
     Ok(json!({
         "txid": hash256_to_hex(&spend_txid),
         "hex": hex,
         "broadcast": broadcast,
-        "fee": (utxo.value - amount_zat - if change >= 546 { change } else { 0 }) as f64 / COIN as f64
+        "pendingConfirmation": broadcast && sibling_count == 0,
+        "siblingConfirmedUtxos": sibling_count,
+        "partialSpendWarning": partial_warning,
+        "fee": actual_fee as f64 / COIN as f64
     }))
 }
 
@@ -12307,13 +12897,58 @@ pub(crate) struct PqRecoverSummary {
     pub total_unconfirmed_zat: i64,
     pub scanned_single: u32,
     pub scanned_multisig: u32,
+    pub address_index_enabled: bool,
+    pub warning: Option<String>,
     pub vaults: Vec<PqRecoveredVaultRow>,
 }
 
+fn check_node_synced_and_tip_fresh<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    network: Network,
+    operation: &str,
+    override_hint: &str,
+) -> Result<(i32, i32, i64), RpcError> {
+    const MAX_SAFE_SYNC_GAP_BLOCKS: i32 = 6;
+    const MAX_SAFE_TIP_AGE_SECS: i64 = 2 * 60 * 60;
+
+    let best_block_tip = chainstate.best_block().map_err(map_internal)?;
+    let best_block_height = best_block_tip.as_ref().map(|tip| tip.height).unwrap_or(0);
+    let best_block_time = best_block_tip
+        .as_ref()
+        .and_then(|tip| chainstate.header_entry(&tip.hash).ok().flatten())
+        .map(|entry| i64::from(entry.time))
+        .unwrap_or(0);
+    let best_header_height = chainstate
+        .best_header()
+        .map_err(map_internal)?
+        .map(|tip| tip.height)
+        .unwrap_or(best_block_height);
+    let header_gap = best_header_height.saturating_sub(best_block_height);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let tip_age_secs = now_unix.saturating_sub(best_block_time);
+    let non_regtest_stale = network != Network::Regtest
+        && (best_block_height <= 0
+            || best_header_height <= 0
+            || (best_block_time > 0 && tip_age_secs > MAX_SAFE_TIP_AGE_SECS));
+    if non_regtest_stale || header_gap > MAX_SAFE_SYNC_GAP_BLOCKS {
+        return Err(RpcError::new(
+            RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+            format!(
+                "Cannot safely {operation} while node is not synced or tip is stale (best_block={best_block_height}, best_header={best_header_height}, gap={header_gap}, tip_age_secs={tip_age_secs}). Wait until synced to tip{override_hint}"
+            ),
+        ));
+    }
+    Ok((best_block_height, best_header_height, best_block_time))
+}
+
 /// Guarded PQ master-seed rotation shared by both RPC (`getpqseed true`) and TUI.
-/// Acquires `pq_vault_lock -> wallet` in canonical order, checks unlock status, refuses
-/// rotation while deterministic vaults hold any owned on-chain/mempool funds unless
-/// `force_if_funded` is true, creates a sealed `0o600` timestamped backup, and persists sealed.
+/// Acquires `pq_vault_lock -> ssp_vault_lock -> wallet` in canonical order, drops the wallet
+/// mutex before running sync/tip-age checks and chainstate UTXO scans, refuses rotation while
+/// deterministic vaults hold any owned on-chain/mempool funds unless `force_if_funded` is true,
+/// creates a sealed `0o600` timestamped backup, and persists sealed.
 pub(crate) fn rotate_pq_seed_guarded<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -12327,19 +12962,29 @@ pub(crate) fn rotate_pq_seed_guarded<S: fluxd_storage::KeyValueStore>(
     let _ssp_lock = crate::ssp::ssp_vault_lock()
         .lock()
         .map_err(|_| "ssp vault lock poisoned".to_string())?;
-    let mut guard = wallet
-        .lock()
-        .map_err(|_| "wallet lock poisoned".to_string())?;
-    guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-    let data_dir = guard.data_dir();
-    let mut store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)?;
-    let det_vaults: Vec<crate::ssp::PqVaultRecord> = store
-        .vaults
-        .iter()
-        .filter(|v| v.derivation_index.is_some())
-        .cloned()
-        .collect();
+    let (data_dir, initial_seed_hex, det_vaults) = {
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        let data_dir = guard.data_dir();
+        let store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)?;
+        let det_vaults: Vec<crate::ssp::PqVaultRecord> = store
+            .vaults
+            .iter()
+            .filter(|v| v.derivation_index.is_some())
+            .cloned()
+            .collect();
+        (data_dir, store.master_seed_hex.clone(), det_vaults)
+    };
     if !det_vaults.is_empty() && !force_if_funded {
+        check_node_synced_and_tip_fresh(
+            chainstate,
+            network,
+            "rotate PQ master seed",
+            " or pass force_if_funded=true after verifying your 24-word backup.",
+        )
+        .map_err(|err| format!("Refusing to rotate PQ master seed: {}", err.message))?;
         let funded_total = pq_vaults_owned_zat(chainstate, mempool, &det_vaults, network)?;
         if funded_total > 0 {
             return Err(format!(
@@ -12347,6 +12992,14 @@ pub(crate) fn rotate_pq_seed_guarded<S: fluxd_storage::KeyValueStore>(
                 crate::format_amount(funded_total as i128)
             ));
         }
+    }
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+    let mut store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)?;
+    if store.master_seed_hex != initial_seed_hex {
+        return Err("PQ master seed changed concurrently; retry rotation".to_string());
     }
     let bak = store.backup_timestamped_with_wallet(&data_dir, &guard)?;
     store.rotate_new_seed()?;
@@ -12388,7 +13041,9 @@ fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
             force_if_funded,
         )
         .map_err(|err| {
-            if err.contains("Refusing to rotate") {
+            if err.contains("not synced or tip is stale") {
+                RpcError::new(RPC_CLIENT_IN_INITIAL_DOWNLOAD, err)
+            } else if err.contains("Refusing to rotate") {
                 RpcError::new(RPC_WALLET_ERROR, err)
             } else if err.to_ascii_lowercase().contains("locked") {
                 RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err)
@@ -12521,21 +13176,42 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let mut balances_by_addr: HashMap<String, PqVaultBalance> = HashMap::new();
     let mut spent_history_addrs: HashSet<String> = HashSet::new();
 
+    // Never reset deterministic derivation indices below any already-known spent, archived, or
+    // existing vault record even when historical addressindex lookups are unavailable.
+    let mut known_single_next = candidate.next_single_index;
+    let mut known_multisig_next = candidate.next_multisig_index;
+    for v in &candidate.vaults {
+        if let Some(idx) = v.derivation_index {
+            let next = idx.saturating_add(1);
+            if v.kind == "pq_2of2_multisig" {
+                known_multisig_next = known_multisig_next.max(next);
+            } else {
+                known_single_next = known_single_next.max(next);
+            }
+        }
+    }
+
     let mut scanned_single: u32 = 0;
     let mut scanned_multisig: u32 = 0;
-    let mut target_single: u32 = candidate
-        .next_single_index
+    let mut target_single: u32 = known_single_next
         .max(force_count)
         .saturating_add(gap_limit)
         .min(MAX_SCAN_INDICES);
-    let mut target_multisig: u32 = candidate
-        .next_multisig_index
+    let mut target_multisig: u32 = known_multisig_next
         .max(force_count)
         .saturating_add(gap_limit)
         .min(MAX_SCAN_INDICES);
     let mut highest_used_single: Option<u32> = None;
     let mut highest_used_multisig: Option<u32> = None;
     let has_address_index = chainstate.options().index_address;
+    let address_index_warning = if !has_address_index {
+        Some(
+            "addressindex is disabled: recovery can only detect currently unspent UTXOs and locally recorded vaults; previously spent deterministic indices cannot be discovered from chain history. Enable -addressindex (or pass an explicit force_count) before deriving new PQ vaults from a recovered seed to avoid single-use address reuse."
+                .to_string(),
+        )
+    } else {
+        None
+    };
 
     while scanned_single < target_single || scanned_multisig < target_multisig {
         let mut batch_scripts: Vec<Vec<u8>> = Vec::new();
@@ -12639,12 +13315,12 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         .map(|h| h.saturating_add(1))
         .unwrap_or(0)
         .max(force_count)
-        .max(candidate.next_single_index);
+        .max(known_single_next);
     let keep_multisig = highest_used_multisig
         .map(|h| h.saturating_add(1))
         .unwrap_or(0)
         .max(force_count)
-        .max(candidate.next_multisig_index);
+        .max(known_multisig_next);
 
     let now = unix_now_secs();
     let mut redeem_scripts_to_import: Vec<Vec<u8>> = Vec::new();
@@ -12704,6 +13380,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                 created_at: now,
                 archived: was_spent_only,
                 spent_txid: None,
+                pending_spend_txid: None,
                 derivation_index: Some(idx),
             },
         );
@@ -12744,6 +13421,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                 created_at: now,
                 archived: was_spent_only,
                 spent_txid: None,
+                pending_spend_txid: None,
                 derivation_index: Some(idx),
             },
         );
@@ -12761,6 +13439,8 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             total_unconfirmed_zat: 0,
             scanned_single,
             scanned_multisig,
+            address_index_enabled: has_address_index,
+            warning: address_index_warning,
             vaults: Vec::new(),
         });
     }
@@ -12774,6 +13454,13 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                 .cloned()
                 .collect();
             if !prev_det.is_empty() {
+                check_node_synced_and_tip_fresh(
+                    chainstate,
+                    network,
+                    "replace active PQ master seed",
+                    ".",
+                )
+                .map_err(|err| err.message)?;
                 let prev_total = pq_vaults_owned_zat(chainstate, mempool, &prev_det, network)?;
                 if prev_total > 0 {
                     return Err(format!(
@@ -12790,8 +13477,14 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         }
     }
 
-    candidate.next_single_index = candidate.next_single_index.max(keep_single);
-    candidate.next_multisig_index = candidate.next_multisig_index.max(keep_multisig);
+    candidate.next_single_index = candidate
+        .next_single_index
+        .max(known_single_next)
+        .max(keep_single);
+    candidate.next_multisig_index = candidate
+        .next_multisig_index
+        .max(known_multisig_next)
+        .max(keep_multisig);
     {
         let mut guard = wallet
             .lock()
@@ -12811,6 +13504,8 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         total_unconfirmed_zat,
         scanned_single,
         scanned_multisig,
+        address_index_enabled: has_address_index,
+        warning: address_index_warning,
         vaults: recovered_rows,
     })
 }
@@ -12879,6 +13574,8 @@ fn rpc_recoverpqvaults<S: fluxd_storage::KeyValueStore>(
         "totalUnconfirmed": amount_to_value(summary.total_unconfirmed_zat),
         "scannedSingle": summary.scanned_single,
         "scannedMultisig": summary.scanned_multisig,
+        "addressIndexEnabled": summary.address_index_enabled,
+        "warning": summary.warning,
         "vaults": vaults_json,
     }))
 }
@@ -12902,6 +13599,7 @@ fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
             RpcError::new(RPC_INVALID_PARAMETER, "include_archived must be a boolean")
         })?,
     };
+    let _ = reconcile_pq_vault_pending_spends(chainstate, mempool, wallet, chain_params.network);
     let _pq_lock = crate::pq_vault::pq_vault_lock()
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
@@ -12940,6 +13638,7 @@ fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
                 "derivationIndex": v.derivation_index,
                 "archived": is_arch,
                 "spentTxid": v.spent_txid,
+                "pendingSpendTxid": v.pending_spend_txid,
                 "createdAt": v.created_at,
                 "confirmed": amount_to_value(bal.confirmed_zat),
                 "unconfirmed": amount_to_value(bal.unconfirmed_zat),
@@ -13042,10 +13741,10 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
     chain_params: &ChainParams,
 ) -> Result<Value, RpcError> {
-    if params.is_empty() || params.len() > 4 {
+    if params.is_empty() || params.len() > 5 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "createpqinheritancevault expects 1 to 4 parameters: locktime [heir_pubkey_hex] [heir_commit_hex] [label]",
+            "createpqinheritancevault expects 1 to 5 parameters: locktime [heir_pubkey_hex] [heir_commit_hex] [label] [allow_past_or_unsynced]",
         ));
     }
     let locktime = params[0]
@@ -13066,6 +13765,15 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
     let ext_heir_pubkey = parse_optional_pubkey_33(params.get(1), "heir_pubkey_hex")?;
     let ext_heir_commit = parse_optional_hash_32(params.get(2), "heir_commit_hex")?;
     let label = parse_optional_vault_label(params.get(3))?;
+    let allow_past_or_unsynced = match params.get(4) {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "allow_past_or_unsynced must be a boolean",
+            )
+        })?,
+    };
     if ext_heir_pubkey.is_none() && ext_heir_commit.is_some() {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -13073,11 +13781,52 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let tip_height = chainstate
-        .best_block()
-        .map_err(map_internal)?
-        .map(|tip| tip.height.max(0) as u32)
-        .unwrap_or(0);
+    let (best_block_height, best_block_time) = if !allow_past_or_unsynced {
+        let (h, _, t) = check_node_synced_and_tip_fresh(
+            chainstate,
+            chain_params.network,
+            "create PQ inheritance vault",
+            " or pass allow_past_or_unsynced=true only if you understand the heir locktime may already be elapsed.",
+        )?;
+        (h, t)
+    } else {
+        let tip = chainstate.best_block().map_err(map_internal)?;
+        let h = tip.as_ref().map(|t| t.height).unwrap_or(0);
+        let t = tip
+            .as_ref()
+            .and_then(|t| chainstate.header_entry(&t.hash).ok().flatten())
+            .map(|e| i64::from(e.time))
+            .unwrap_or(0);
+        (h, t)
+    };
+    let tip_height = best_block_height.max(0) as u32;
+
+    if !allow_past_or_unsynced {
+        if locktime < crate::pq_timelock::LOCKTIME_THRESHOLD {
+            if locktime <= tip_height {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "Refusing to create PQ inheritance vault with locktime {locktime} at or below current block height {tip_height} (heir branch would be immediately spendable). Use a future block height or pass allow_past_or_unsynced=true to override."
+                    ),
+                ));
+            }
+        } else {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let min_future_ts = now_unix.max(best_block_time);
+            if i64::from(locktime) <= min_future_ts {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "Refusing to create PQ inheritance vault with UNIX timestamp locktime {locktime} at or before current time / chain tip {min_future_ts} (heir branch would be immediately spendable). Use a future timestamp or pass allow_past_or_unsynced=true to override."
+                    ),
+                ));
+            }
+        }
+    }
 
     let (owner_sk, owner_pk) = crate::pq_timelock::generate_fresh_keypair()
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
@@ -13150,6 +13899,8 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         archived: false,
         spent_txid: None,
         spent_branch: None,
+        pending_spend_txid: None,
+        pending_spend_branch: None,
     };
 
     {
@@ -13261,40 +14012,27 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    const MAX_CLAWBACK_SYNC_GAP_BLOCKS: i32 = 6;
-    const MAX_CLAWBACK_TIP_AGE_SECS: i64 = 2 * 60 * 60;
-    let best_block_tip = chainstate.best_block().map_err(map_internal)?;
-    let best_block_height = best_block_tip.as_ref().map(|tip| tip.height).unwrap_or(0);
-    let best_block_time = best_block_tip
-        .as_ref()
-        .and_then(|tip| chainstate.header_entry(&tip.hash).ok().flatten())
-        .map(|entry| i64::from(entry.time))
-        .unwrap_or(0);
-    let best_header_height = chainstate
-        .best_header()
-        .map_err(map_internal)?
-        .map(|tip| tip.height)
-        .unwrap_or(best_block_height);
-    let header_gap = best_header_height.saturating_sub(best_block_height);
-    if !allow_unsynced {
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
+    let (best_block_height, best_header_height) = if !allow_unsynced {
+        let (h, hh, _) = check_node_synced_and_tip_fresh(
+            chainstate,
+            chain_params.network,
+            "compute clawback unlock height",
+            " or pass allow_unsynced=true only if you understand the unlock height may already be in the past.",
+        )?;
+        (h, hh)
+    } else {
+        let best_block_height = chainstate
+            .best_block()
+            .map_err(map_internal)?
+            .map(|tip| tip.height)
             .unwrap_or(0);
-        let tip_age_secs = now_unix.saturating_sub(best_block_time);
-        let non_regtest_stale = chain_params.network != Network::Regtest
-            && (best_block_height <= 0
-                || best_header_height <= 0
-                || (best_block_time > 0 && tip_age_secs > MAX_CLAWBACK_TIP_AGE_SECS));
-        if non_regtest_stale || header_gap > MAX_CLAWBACK_SYNC_GAP_BLOCKS {
-            return Err(RpcError::new(
-                RPC_CLIENT_IN_INITIAL_DOWNLOAD,
-                format!(
-                    "Cannot safely compute clawback unlock height while node is not synced or tip is stale (best_block={best_block_height}, best_header={best_header_height}, gap={header_gap}, tip_age_secs={tip_age_secs}). Wait until synced to tip or pass allow_unsynced=true only if you understand the unlock height may already be in the past."
-                ),
-            ));
-        }
-    }
+        let best_header_height = chainstate
+            .best_header()
+            .map_err(map_internal)?
+            .map(|tip| tip.height)
+            .unwrap_or(best_block_height);
+        (best_block_height, best_header_height)
+    };
     let creation_height = best_block_height.max(0) as u32;
 
     let (hot_sk, hot_pk) = crate::pq_timelock::generate_fresh_keypair()
@@ -13379,6 +14117,8 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         archived: false,
         spent_txid: None,
         spent_branch: None,
+        pending_spend_txid: None,
+        pending_spend_branch: None,
     };
 
     {
@@ -13751,6 +14491,8 @@ fn rpc_importpqtimelockvault(
                     archived: false,
                     spent_txid: None,
                     spent_branch: None,
+                    pending_spend_txid: None,
+                    pending_spend_branch: None,
                 });
             false
         };
@@ -13799,6 +14541,7 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
         })?,
     };
 
+    let _ = reconcile_pq_timelock_pending_spends(chainstate, mempool, wallet, chain_params.network);
     let store = {
         let _pq_lock = crate::pq_vault::pq_vault_lock()
             .lock()
@@ -13844,6 +14587,14 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
             }
         }
         let mut balances: HashMap<String, PqVaultBalance> = HashMap::new();
+        let onchain_confirmed = confirmed_chainstate_utxos_for_scripts(chainstate, &scripts)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        let mut onchain_confirmed_by_addr: HashMap<String, i64> = HashMap::new();
+        for (spk, (_, zat)) in onchain_confirmed {
+            if let Some(addr) = spk_to_addr.get(&spk) {
+                onchain_confirmed_by_addr.insert(addr.clone(), zat);
+            }
+        }
         if !scripts.is_empty() {
             let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true)?;
             for utxo in utxos {
@@ -13875,6 +14626,10 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
                 active_count = active_count.saturating_add(1);
             }
             let bal = balances.get(&v.address).copied().unwrap_or_default();
+            let confirmed_onchain_zat = onchain_confirmed_by_addr
+                .get(&v.address)
+                .copied()
+                .unwrap_or(0);
             total_confirmed_zat = total_confirmed_zat.saturating_add(bal.confirmed_zat);
             total_unconfirmed_zat = total_unconfirmed_zat.saturating_add(bal.unconfirmed_zat);
 
@@ -13892,14 +14647,21 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
                 tip_height,
                 tip_time,
             );
-            let status = if v.spent_txid.is_some() {
+            let status = if v.spent_txid.is_some() && confirmed_onchain_zat == 0 {
                 "spent"
             } else if timelock_expired {
                 "unlocked_expired"
+            } else if v.pending_spend_txid.is_some() {
+                "pending_spend"
             } else {
                 "locked"
             };
-            let warning = crate::pq_timelock::expired_vault_warning(v, tip_height, tip_time);
+            let warning = crate::pq_timelock::expired_vault_warning_with_balance(
+                v,
+                tip_height,
+                tip_time,
+                Some(confirmed_onchain_zat),
+            );
 
             rows.push(json!({
                 "kind": v.kind.as_str(),
@@ -13917,6 +14679,8 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
                 "archived": is_arch,
                 "spentTxid": v.spent_txid,
                 "spentBranch": v.spent_branch.map(|b| b.as_str()),
+                "pendingSpendTxid": v.pending_spend_txid,
+                "pendingSpendBranch": v.pending_spend_branch.map(|b| b.as_str()),
                 "createdAt": v.created_at,
                 "confirmed": amount_to_value(bal.confirmed_zat),
                 "unconfirmed": amount_to_value(bal.unconfirmed_zat),
@@ -13973,6 +14737,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         override_wif,
         override_preimage_hex,
         override_redeem_script_hex,
+        allow_high_fees,
     ) = if params.len() == 1 && params[0].is_object() {
         let obj = params[0].as_object().expect("checked object");
         let addr = obj
@@ -14034,12 +14799,21 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                 .or_else(|| obj.get("redeemScript")),
             "redeem_script_hex",
         )?;
-        (addr, branch, dest, fee_zat, wif, pre, rs)
+        let allow_high_fees = match obj
+            .get("allowhighfees")
+            .or_else(|| obj.get("allowHighFees"))
+            .or_else(|| obj.get("allow_high_fees"))
+            .filter(|v| !v.is_null())
+        {
+            None => false,
+            Some(v) => parse_bool(v)?,
+        };
+        (addr, branch, dest, fee_zat, wif, pre, rs, allow_high_fees)
     } else {
-        if params.len() < 3 || params.len() > 7 {
+        if params.len() < 3 || params.len() > 8 {
             return Err(RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "spendpqtimelockvault expects 3 to 7 parameters: address branch destination [fee_zat] [override_privkey_wif] [override_preimage_hex] [redeem_script_hex] (or a single named-parameter JSON object)",
+                "spendpqtimelockvault expects 3 to 8 parameters: address branch destination [fee_zat] [override_privkey_wif] [override_preimage_hex] [redeem_script_hex] [allowhighfees] (or a single named-parameter JSON object)",
             ));
         }
         let addr = params[0]
@@ -14071,8 +14845,22 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         let pre =
             parse_opt_str(params.get(5), "override_preimage_hex")?.map(zeroize::Zeroizing::new);
         let rs = parse_opt_str(params.get(6), "redeem_script_hex")?;
-        (addr, branch, dest, fee_zat, wif, pre, rs)
+        let allow_high_fees = match params.get(7).filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => parse_bool(v)?,
+        };
+        (addr, branch, dest, fee_zat, wif, pre, rs, allow_high_fees)
     };
+
+    const MAX_TIMELOCK_SWEEP_FEE_ZAT: i64 = 100_000_000;
+    if !allow_high_fees && requested_fee_zat > MAX_TIMELOCK_SWEEP_FEE_ZAT {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "requested fee {requested_fee_zat} zat exceeds maximum safety cap ({MAX_TIMELOCK_SWEEP_FEE_ZAT} zat = 1.0 FLUX); pass allowhighfees=true to override"
+            ),
+        ));
+    }
 
     let to_script = address_to_script_pubkey(&destination, chain_params.network)
         .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "invalid destination address"))?;
@@ -14086,6 +14874,9 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        if guard.is_encrypted() {
+            guard.require_unlocked_mut().map_err(map_wallet_error)?;
+        }
         let data_dir = guard.data_dir();
         let mut store = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
@@ -14279,13 +15070,19 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
 
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
 
+    // Collect ONLY confirmed UTXOs so unconfirmed dust/double-spend outputs cannot taint sweeps.
     let all_utxos = collect_wallet_utxos(
         chainstate,
         mempool,
         std::slice::from_ref(&expected_spk),
-        true,
+        false,
     )?;
-    let mut spendable: Vec<WalletUtxoRow> = all_utxos
+    let confirmed_utxos: Vec<WalletUtxoRow> = all_utxos
+        .into_iter()
+        .filter(|u| u.confirmations > 0)
+        .collect();
+    let total_confirmed_utxos = confirmed_utxos.len();
+    let mut spendable: Vec<WalletUtxoRow> = confirmed_utxos
         .into_iter()
         .filter(|u| {
             !u.is_coinbase || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY
@@ -14294,31 +15091,30 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     if spendable.is_empty() {
         return Err(RpcError::new(
             RPC_TRANSACTION_ERROR,
-            "PQ timelock vault has no spendable UTXOs",
+            "PQ timelock vault has no confirmed spendable UTXOs",
         ));
     }
     const MAX_TIMELOCK_SWEEP_INPUTS: usize = 64;
     spendable.sort_by(|a, b| {
-        (b.confirmations > 0)
-            .cmp(&(a.confirmations > 0))
-            .then_with(|| b.value.cmp(&a.value))
+        b.value
+            .cmp(&a.value)
             .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
             .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
     });
     if spendable.len() > MAX_TIMELOCK_SWEEP_INPUTS {
         spendable.truncate(MAX_TIMELOCK_SWEEP_INPUTS);
     }
+    let swept_all_confirmed = spendable.len() == total_confirmed_utxos;
 
     let est_tx_bytes: i64 = 120 + (spendable.len() as i64) * 265;
-    const MAX_TIMELOCK_SWEEP_FEE_ZAT: i64 = 100_000_000;
     let min_relay_fee_kb = mempool_policy.min_relay_fee_per_kb.max(1_000);
     let size_scaled_fee = ((est_tx_bytes.saturating_mul(min_relay_fee_kb)) + 999) / 1000;
     let effective_fee = requested_fee_zat.max(size_scaled_fee);
-    if effective_fee > MAX_TIMELOCK_SWEEP_FEE_ZAT {
+    if !allow_high_fees && effective_fee > MAX_TIMELOCK_SWEEP_FEE_ZAT {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
             format!(
-                "requested fee {effective_fee} zat exceeds maximum safety cap ({MAX_TIMELOCK_SWEEP_FEE_ZAT} zat = 1.0 FLUX)"
+                "requested fee {effective_fee} zat exceeds maximum safety cap ({MAX_TIMELOCK_SWEEP_FEE_ZAT} zat = 1.0 FLUX); pass allowhighfees=true to override"
             ),
         ));
     }
@@ -14418,38 +15214,33 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         mempool_flags,
         chain_params,
         tx_announce,
-        true,
+        !allow_high_fees,
         raw,
     )?;
 
-    let remaining_utxos = collect_wallet_utxos(
-        chainstate,
-        mempool,
-        std::slice::from_ref(&expected_spk),
-        true,
-    )
-    .unwrap_or_default();
-    if remaining_utxos.is_empty() {
+    // Record broadcast txid as pending confirmation instead of archiving immediately; the vault
+    // transitions to archived/spent only once the spend confirms on-chain during reconciliation.
+    if swept_all_confirmed {
         if let Ok(_pq_lock) = crate::pq_vault::pq_vault_lock().lock() {
             if let Ok(guard) = wallet.lock() {
                 let data_dir = guard.data_dir();
                 if let Ok(Some(mut store)) =
                     crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
                 {
-                    let can_save = if store.is_sealed() {
-                        store.unseal_with_wallet(&guard).is_ok()
-                    } else {
-                        true
-                    };
-                    if can_save {
-                        for v in &mut store.vaults {
-                            if v.address == vault_addr {
-                                v.archived = true;
-                                v.spent_txid = Some(txid_hex.clone());
-                                v.spent_branch = Some(branch);
-                            }
+                    let mut changed = false;
+                    for v in &mut store.vaults {
+                        if v.address == vault_addr {
+                            v.pending_spend_txid = Some(txid_hex.clone());
+                            v.pending_spend_branch = Some(branch);
+                            changed = true;
                         }
-                        let _ = store.save_with_wallet(&data_dir, &guard);
+                    }
+                    if changed {
+                        if guard.is_encrypted() && !store.has_unsealed_secrets() {
+                            let _ = store.save(&data_dir);
+                        } else {
+                            let _ = store.save_with_wallet(&data_dir, &guard);
+                        }
                     }
                 }
             }
@@ -14460,6 +15251,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         "txid": txid_hex,
         "hex": hex,
         "broadcast": true,
+        "pendingConfirmation": swept_all_confirmed,
         "vaultAddress": vault_addr,
         "kind": vault_kind.as_str(),
         "branch": branch.as_str(),
@@ -14473,6 +15265,161 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     }))
 }
 
+fn scan_confirmed_timelock_spends<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    vaults: &[crate::pq_timelock::PqTimelockVaultRecord],
+    tip_height: u32,
+) -> Vec<crate::pq_timelock::PqVaultSpendAlert> {
+    if vaults.is_empty() {
+        return Vec::new();
+    }
+    let mut spk_to_vault: HashMap<Vec<u8>, &crate::pq_timelock::PqTimelockVaultRecord> =
+        HashMap::with_capacity(vaults.len());
+    for v in vaults {
+        if let Ok(redeem) = bytes_from_hex(&v.redeem_script_hex).ok_or(()) {
+            let spk = crate::pq_vault::pq_vault_script_pubkey(&redeem);
+            spk_to_vault.insert(spk, v);
+        }
+    }
+    if spk_to_vault.is_empty() {
+        return Vec::new();
+    }
+
+    let mut alerts = Vec::new();
+    let mut seen: HashSet<(String, Hash256, usize)> = HashSet::new();
+    let mut block_cache: HashMap<u32, fluxd_primitives::block::Block> = HashMap::new();
+
+    if chainstate.options().index_address {
+        for (spk, vault) in &spk_to_vault {
+            let Ok(deltas) = chainstate.address_deltas(spk) else {
+                continue;
+            };
+            for delta in deltas {
+                if !delta.spending {
+                    continue;
+                }
+                let height = delta.height;
+                let block = match block_cache.entry(height) {
+                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let loaded = (|| -> Option<fluxd_primitives::block::Block> {
+                            let bh = chainstate.height_hash(height as i32).ok()??;
+                            let loc = chainstate.block_location(&bh).ok()??;
+                            let raw = chainstate.read_block(loc).ok()?;
+                            fluxd_primitives::block::Block::consensus_decode(&raw).ok()
+                        })();
+                        loaded.map(|b| e.insert(b))
+                    }
+                };
+                let Some(block) = block else {
+                    continue;
+                };
+                let Some(tx) = block.transactions.get(delta.tx_index as usize) else {
+                    continue;
+                };
+                let input_index = delta.index as usize;
+                let Some(txin) = tx.vin.get(input_index) else {
+                    continue;
+                };
+                if !seen.insert((vault.address.clone(), delta.txid, input_index)) {
+                    continue;
+                }
+                let branch =
+                    crate::pq_timelock::detect_timelock_spend_branch(&txin.script_sig, vault.kind)
+                        .unwrap_or(match vault.kind {
+                            crate::pq_timelock::PqTimelockVaultKind::Inheritance => {
+                                crate::pq_timelock::TimelockSpendBranch::Heir
+                            }
+                            crate::pq_timelock::PqTimelockVaultKind::Clawback => {
+                                crate::pq_timelock::TimelockSpendBranch::HotDelayed
+                            }
+                        });
+                let value_zat = delta.satoshis.checked_abs();
+                alerts.push(crate::pq_timelock::build_confirmed_vault_spend_alert(
+                    vault,
+                    &delta.txid,
+                    height,
+                    input_index,
+                    &txin.prevout,
+                    value_zat,
+                    tx.lock_time,
+                    branch,
+                ));
+            }
+        }
+    } else {
+        // Without addressindex, scan confirmed blocks from the oldest tracked vault creation
+        // height (bounded to the most recent 500 blocks) to detect confirmed branch spends.
+        const MAX_CONFIRMED_SCAN_BLOCKS: u32 = 500;
+        let min_creation = vaults
+            .iter()
+            .filter_map(|v| v.creation_height)
+            .min()
+            .unwrap_or(0);
+        let scan_start = tip_height
+            .saturating_sub(MAX_CONFIRMED_SCAN_BLOCKS)
+            .max(min_creation);
+        for h in scan_start..=tip_height {
+            let Some(bh) = chainstate.height_hash(h as i32).ok().flatten() else {
+                continue;
+            };
+            let Some(loc) = chainstate.block_location(&bh).ok().flatten() else {
+                continue;
+            };
+            let Ok(raw) = chainstate.read_block(loc) else {
+                continue;
+            };
+            let Ok(block) = fluxd_primitives::block::Block::consensus_decode(&raw) else {
+                continue;
+            };
+            for (tx_idx, tx) in block.transactions.iter().enumerate() {
+                if tx_idx == 0 {
+                    continue;
+                }
+                let Ok(txid) = tx.txid() else {
+                    continue;
+                };
+                for (input_index, txin) in tx.vin.iter().enumerate() {
+                    let Some(spk) =
+                        crate::pq_timelock::p2sh_script_pubkey_from_script_sig(&txin.script_sig)
+                    else {
+                        continue;
+                    };
+                    let Some(vault) = spk_to_vault.get(&spk).copied() else {
+                        continue;
+                    };
+                    if !seen.insert((vault.address.clone(), txid, input_index)) {
+                        continue;
+                    }
+                    let branch = crate::pq_timelock::detect_timelock_spend_branch(
+                        &txin.script_sig,
+                        vault.kind,
+                    )
+                    .unwrap_or(match vault.kind {
+                        crate::pq_timelock::PqTimelockVaultKind::Inheritance => {
+                            crate::pq_timelock::TimelockSpendBranch::Heir
+                        }
+                        crate::pq_timelock::PqTimelockVaultKind::Clawback => {
+                            crate::pq_timelock::TimelockSpendBranch::HotDelayed
+                        }
+                    });
+                    alerts.push(crate::pq_timelock::build_confirmed_vault_spend_alert(
+                        vault,
+                        &txid,
+                        h,
+                        input_index,
+                        &txin.prevout,
+                        None,
+                        tx.lock_time,
+                        branch,
+                    ));
+                }
+            }
+        }
+    }
+    alerts
+}
+
 fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -14480,16 +15427,17 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
+    let (data_dir, network) = {
+        let guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        (guard.data_dir(), guard.network())
+    };
+    let _ = reconcile_pq_timelock_pending_spends(chainstate, mempool, wallet, network);
     let vaults = {
         let _pq_lock = crate::pq_vault::pq_vault_lock()
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
-        let data_dir = {
-            let guard = wallet
-                .lock()
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-            guard.data_dir()
-        };
         crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
             .map(|s| s.vaults)
@@ -14510,10 +15458,37 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
         unix_now_secs()
     };
 
+    let mut spk_to_addr: HashMap<Vec<u8>, String> = HashMap::with_capacity(vaults.len());
+    let mut scripts: Vec<Vec<u8>> = Vec::with_capacity(vaults.len());
+    for v in &vaults {
+        if let Ok(spk) = address_to_script_pubkey(&v.address, network) {
+            if spk_to_addr.insert(spk.clone(), v.address.clone()).is_none() {
+                scripts.push(spk);
+            }
+        }
+    }
+    let onchain_confirmed = confirmed_chainstate_utxos_for_scripts(chainstate, &scripts)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let mut onchain_confirmed_by_addr: HashMap<String, i64> = HashMap::new();
+    for (spk, (_, zat)) in onchain_confirmed {
+        if let Some(addr) = spk_to_addr.get(&spk) {
+            onchain_confirmed_by_addr.insert(addr.clone(), zat);
+        }
+    }
+
     let expired_vault_warnings: Vec<Value> = vaults
         .iter()
         .filter_map(|v| {
-            let warning = crate::pq_timelock::expired_vault_warning(v, tip_height, tip_time)?;
+            let confirmed_zat = onchain_confirmed_by_addr
+                .get(&v.address)
+                .copied()
+                .unwrap_or(0);
+            let warning = crate::pq_timelock::expired_vault_warning_with_balance(
+                v,
+                tip_height,
+                tip_time,
+                Some(confirmed_zat),
+            )?;
             Some(json!({
                 "vault_address": v.address,
                 "label": v.label,
@@ -14521,27 +15496,52 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
                 "locktime": v.locktime,
                 "locktime_kind": v.locktime_kind.as_str(),
                 "timelock_expired": true,
+                "confirmed_zat": confirmed_zat,
                 "status": "unlocked_expired",
                 "warning": warning,
             }))
         })
         .collect();
 
-    let (mempool_tx_count, alerts) = {
+    // Snapshot mempool inputs and immediately release the mempool mutex before running any
+    // chainstate UTXO lookups or confirmed-spend block scans.
+    let mempool_snapshot = {
         let mp_guard = mempool
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
-        let count = mp_guard.size();
-        let alerts =
-            crate::pq_timelock::scan_mempool_for_vault_alerts(&vaults, &mp_guard, |outpoint| {
-                chainstate
-                    .utxo_entry(outpoint)
-                    .ok()
-                    .flatten()
-                    .map(|u| (u.script_pubkey, u.value))
-            });
-        (count, alerts)
+        crate::pq_timelock::snapshot_mempool_for_vault_alerts(&mp_guard)
     };
+    let mempool_tx_count = mempool_snapshot.tx_count;
+    let mut alerts = crate::pq_timelock::scan_mempool_snapshot_for_vault_alerts(
+        &vaults,
+        &mempool_snapshot,
+        |outpoint| {
+            chainstate
+                .utxo_entry(outpoint)
+                .ok()
+                .flatten()
+                .map(|u| (u.script_pubkey, u.value))
+        },
+    );
+    let mut seen_alert_keys: HashSet<(String, String, usize)> = alerts
+        .iter()
+        .map(|a| (a.vault_address.clone(), a.txid.clone(), a.input_index))
+        .collect();
+    for confirmed_alert in scan_confirmed_timelock_spends(chainstate, &vaults, tip_height) {
+        if seen_alert_keys.insert((
+            confirmed_alert.vault_address.clone(),
+            confirmed_alert.txid.clone(),
+            confirmed_alert.input_index,
+        )) {
+            alerts.push(confirmed_alert);
+        }
+    }
+    alerts.sort_by(|a, b| {
+        a.vault_address
+            .cmp(&b.vault_address)
+            .then_with(|| a.txid.cmp(&b.txid))
+            .then_with(|| a.input_index.cmp(&b.input_index))
+    });
 
     let has_high_severity = alerts
         .iter()
@@ -14688,21 +15688,98 @@ fn rpc_sspsetrelay(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, 
     }))
 }
 
-fn rpc_ssppair(
+fn ssp_vault_owned_funds_zat<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    vault: &crate::ssp::SspVaultState,
+    network: Network,
+) -> Result<i64, RpcError> {
+    let Some(k_str) = vault.key_flux_xpub.as_deref() else {
+        return Ok(0);
+    };
+    let w_xpub = crate::ssp::ExtendedPubKey::from_base58(&vault.wallet_flux_xpub)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let k_xpub = crate::ssp::ExtendedPubKey::from_base58(k_str)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let mut scripts = Vec::new();
+    for idx in 0..vault.next_receive_index.max(1) {
+        if let Ok(addr) = crate::ssp::derive_ssp_flux_address(&w_xpub, &k_xpub, 0, idx, network) {
+            scripts.push(addr.script_pubkey);
+        }
+    }
+    for idx in 0..vault.next_change_index {
+        if let Ok(addr) = crate::ssp::derive_ssp_flux_address(&w_xpub, &k_xpub, 1, idx, network) {
+            scripts.push(addr.script_pubkey);
+        }
+    }
+    if scripts.is_empty() {
+        return Ok(0);
+    }
+    let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true)?;
+    Ok(utxos
+        .iter()
+        .fold(0i64, |acc, u| acc.saturating_add(u.value)))
+}
+
+fn format_ssppair_response(
+    vault: &crate::ssp::SspVaultState,
+    derived: &[crate::ssp::SspFluxAddress],
+    synced_records: usize,
+    requested_flux_one_tap: bool,
+) -> Value {
+    let requires_confirm = vault.is_paired_identity() && !vault.wk_identity_confirmed;
+    let confirmation_prompt = if requires_confirm {
+        vault.wk_identity.as_deref().map(|wk| {
+            format!(
+                "Verify wkIdentity {wk} matches your SSP Key phone, then call ssppair [\"confirm\", \"{wk}\"]"
+            )
+        })
+    } else {
+        None
+    };
+    json!({
+        "pairedIdentity": vault.is_paired_identity(),
+        "wkIdentityConfirmed": vault.wk_identity_confirmed,
+        "requiresFingerprintConfirmation": requires_confirm,
+        "confirmationPrompt": confirmation_prompt,
+        "pairedFlux": vault.is_paired_flux(),
+        "syncedRecords": synced_records,
+        "requestedFluxOneTap": requested_flux_one_tap,
+        "relayUrl": vault.relay_url,
+        "walletIdentity": vault.wallet_identity,
+        "wkIdentity": vault.wk_identity,
+        "fluxAddresses": derived.iter().map(|a| json!({
+            "index": a.address_index,
+            "address": a.address,
+            "redeemScript": hex_bytes(&a.redeem_script),
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
     wallet: &Mutex<Wallet>,
     params: Vec<Value>,
     chain_params: &ChainParams,
 ) -> Result<Value, RpcError> {
-    if params.is_empty() || params.len() > 2 {
+    if params.is_empty() || params.len() > 3 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "ssppair expects either [\"poll\"] or [key_btc_xpub, key_flux_xpub?]",
+            "ssppair expects [\"poll\"], [\"confirm\", \"<wkIdentity>\"], [\"reject\"], or [key_btc_xpub, key_flux_xpub?, force?]",
         ));
     }
-    let _ssp_lock = crate::ssp::ssp_vault_lock()
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let first = params[0]
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "parameter 0 must be a string"))?;
+
+    // Load SSP state under `ssp_vault_lock -> wallet` and immediately release BOTH locks before
+    // any relay HTTP I/O or chainstate UTXO scans.
     let (data_dir, mut vault) = {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -14719,22 +15796,81 @@ fn rpc_ssppair(
         (data_dir, vault)
     };
 
-    let first = params[0]
-        .as_str()
-        .map(str::trim)
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "parameter 0 must be a string"))?;
-    let mut synced_records = 0usize;
-
-    let mut requested_flux_one_tap = false;
     if first.eq_ignore_ascii_case("poll") {
-        // Never fire `chainsyncrequest` from routine polls; one-tap requests are sent once on
-        // explicit fingerprint confirmation (`ssppair ["confirm", "<wkIdentity>"]`).
+        if params.len() != 1 {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "ssppair poll takes no extra parameters",
+            ));
+        }
+        // Run relay HTTP polling WITHOUT holding ssp_vault_lock or wallet mutex.
         let outcome =
             crate::ssp_relay::poll_and_apply_ssp_sync(&mut vault, chain_params.network, false)
                 .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        synced_records = outcome.fetched_records;
-        requested_flux_one_tap = outcome.requested_flux_one_tap;
-    } else if first.eq_ignore_ascii_case("confirm") {
+
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard.require_unlocked_mut().map_err(map_wallet_error)?;
+        let mut fresh = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_WALLET_ERROR,
+                    "SSP vault not initialized yet; call `sspinit` first",
+                )
+            })?;
+        let mut merged_changed = false;
+        if fresh.wallet_identity == vault.wallet_identity {
+            if fresh.key_btc_xpub.is_none() && vault.key_btc_xpub.is_some() {
+                fresh.key_btc_xpub = vault.key_btc_xpub.clone();
+                fresh.wk_identity = vault.wk_identity.clone();
+                fresh.wk_witness_script_hex = vault.wk_witness_script_hex.clone();
+                fresh.wk_identity_confirmed = false;
+                merged_changed = true;
+            }
+            if fresh.key_flux_xpub.is_none()
+                && vault.key_flux_xpub.is_some()
+                && fresh.wk_identity == vault.wk_identity
+                && fresh.wk_identity_confirmed
+            {
+                fresh.key_flux_xpub = vault.key_flux_xpub.clone();
+                fresh.next_receive_index = fresh
+                    .next_receive_index
+                    .max(vault.next_receive_index)
+                    .max(1);
+                merged_changed = true;
+            }
+        }
+        if merged_changed || outcome.changed {
+            fresh
+                .save_with_wallet(&data_dir, &guard)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        }
+        let derived = fresh
+            .derive_flux_receive_addresses(chain_params.network)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        for addr in &derived {
+            let _ = guard.import_redeem_script(addr.redeem_script.clone());
+        }
+        return Ok(format_ssppair_response(
+            &fresh,
+            &derived,
+            outcome.fetched_records,
+            outcome.requested_flux_one_tap,
+        ));
+    }
+
+    if first.eq_ignore_ascii_case("confirm") {
+        if params.len() > 2 {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "ssppair confirm expects [\"confirm\", \"<wkIdentity>\"]",
+            ));
+        }
         let Some(expected_wk) = params
             .get(1)
             .and_then(|v| v.as_str())
@@ -14746,81 +15882,206 @@ fn rpc_ssppair(
                 "ssppair confirm requires the verified wkIdentity string as parameter 1: ssppair [\"confirm\", \"<wkIdentity>\"]",
             ));
         };
-        vault
-            .confirm_wk_identity(Some(expected_wk))
-            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
-        if !vault.is_paired_flux() {
-            let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
+        let (confirmed_vault, derived, should_request_flux) = {
+            let _ssp_lock = crate::ssp::ssp_vault_lock()
+                .lock()
+                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+            let mut guard = wallet
+                .lock()
+                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+            guard.require_unlocked_mut().map_err(map_wallet_error)?;
+            let mut fresh = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RPC_WALLET_ERROR,
+                        "SSP vault not initialized yet; call `sspinit` first",
+                    )
+                })?;
+            fresh
+                .confirm_wk_identity(Some(expected_wk))
+                .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+            fresh
+                .save_with_wallet(&data_dir, &guard)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+            let derived = fresh
+                .derive_flux_receive_addresses(chain_params.network)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+            for addr in &derived {
+                let _ = guard.import_redeem_script(addr.redeem_script.clone());
+            }
+            let should_request_flux = !fresh.is_paired_flux();
+            (fresh, derived, should_request_flux)
+        };
+        // Perform relay HTTP notification AFTER releasing ssp_vault_lock and wallet mutex.
+        let mut requested_flux_one_tap = false;
+        if should_request_flux {
+            let client = crate::ssp_relay::SspRelayClient::new(&confirmed_vault.relay_url);
             if client
-                .request_flux_chain_sync(&vault, chain_params.network)
+                .request_flux_chain_sync(&confirmed_vault, chain_params.network)
                 .is_ok()
             {
                 requested_flux_one_tap = true;
             }
         }
-    } else if first.eq_ignore_ascii_case("reject") {
-        vault
-            .reject_unconfirmed_tofu_pairing()
-            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
-    } else {
-        let cleaned_btc = first.strip_prefix("btc:").unwrap_or(first);
-        vault
-            .pair_btc_key_xpub(cleaned_btc)
-            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
-        if let Some(flux_val) = params.get(1).and_then(|v| v.as_str()).map(str::trim) {
-            if !flux_val.is_empty() {
-                let cleaned_flux = flux_val
-                    .strip_prefix("flux:")
-                    .or_else(|| flux_val.strip_prefix("fluxTestnet:"))
-                    .unwrap_or(flux_val);
-                vault
-                    .pair_flux_key_xpub(cleaned_flux, chain_params.network)
-                    .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
-            }
-        }
+        return Ok(format_ssppair_response(
+            &confirmed_vault,
+            &derived,
+            0,
+            requested_flux_one_tap,
+        ));
     }
 
-    {
+    if first.eq_ignore_ascii_case("reject") {
+        if params.len() != 1 {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "ssppair reject takes no extra parameters",
+            ));
+        }
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        vault
+        guard.require_unlocked_mut().map_err(map_wallet_error)?;
+        let mut fresh = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_WALLET_ERROR,
+                    "SSP vault not initialized yet; call `sspinit` first",
+                )
+            })?;
+        fresh
+            .reject_unconfirmed_tofu_pairing()
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+        fresh
             .save_with_wallet(&data_dir, &guard)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        let derived = vault
+        let derived = fresh
             .derive_flux_receive_addresses(chain_params.network)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        for addr in &derived {
-            let _ = guard.import_redeem_script(addr.redeem_script.clone());
-        }
-        let requires_confirm = vault.is_paired_identity() && !vault.wk_identity_confirmed;
-        let confirmation_prompt = if requires_confirm {
-            vault.wk_identity.as_deref().map(|wk| {
-                format!(
-                    "Verify wkIdentity {wk} matches your SSP Key phone, then call ssppair [\"confirm\", \"{wk}\"]"
-                )
-            })
-        } else {
-            None
-        };
-        Ok(json!({
-            "pairedIdentity": vault.is_paired_identity(),
-            "wkIdentityConfirmed": vault.wk_identity_confirmed,
-            "requiresFingerprintConfirmation": requires_confirm,
-            "confirmationPrompt": confirmation_prompt,
-            "pairedFlux": vault.is_paired_flux(),
-            "syncedRecords": synced_records,
-            "requestedFluxOneTap": requested_flux_one_tap,
-            "relayUrl": vault.relay_url,
-            "walletIdentity": vault.wallet_identity,
-            "wkIdentity": vault.wk_identity,
-            "fluxAddresses": derived.iter().map(|a| json!({
-                "index": a.address_index,
-                "address": a.address,
-                "redeemScript": hex_bytes(&a.redeem_script),
-            })).collect::<Vec<_>>()
-        }))
+        return Ok(format_ssppair_response(&fresh, &derived, 0, false));
     }
+
+    // Manual pairing: [key_btc_xpub, key_flux_xpub?, force?]
+    let cleaned_btc = first.strip_prefix("btc:").unwrap_or(first);
+    let cleaned_flux = match params.get(1) {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v.as_str().map(str::trim).ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "key_flux_xpub must be a string or null",
+                )
+            })?;
+            if s.is_empty() {
+                None
+            } else {
+                Some(
+                    s.strip_prefix("flux:")
+                        .or_else(|| s.strip_prefix("fluxTestnet:"))
+                        .unwrap_or(s),
+                )
+            }
+        }
+    };
+    let force = match params.get(2) {
+        None | Some(Value::Null) => false,
+        Some(v) => parse_bool(v)?,
+    };
+
+    // Validate proposed xpubs on a staging clone before scanning or mutating state.
+    let mut preview = vault.clone();
+    preview
+        .pair_btc_key_xpub(cleaned_btc)
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    if let Some(cf) = cleaned_flux {
+        preview
+            .pair_flux_key_xpub(cf, chain_params.network)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    }
+
+    let btc_changes = vault
+        .key_btc_xpub
+        .as_deref()
+        .is_some_and(|existing| existing != preview.key_btc_xpub.as_deref().unwrap_or(""));
+    let flux_changes = match (&vault.key_flux_xpub, cleaned_flux) {
+        (Some(existing), Some(_)) => existing != preview.key_flux_xpub.as_deref().unwrap_or(""),
+        (Some(_), None) => btc_changes,
+        (None, _) => false,
+    };
+    let is_overwrite = btc_changes || flux_changes;
+
+    if is_overwrite {
+        // Scan existing derived SSP addresses outside all vault/wallet locks.
+        let owned_zat =
+            ssp_vault_owned_funds_zat(chainstate, mempool, &vault, chain_params.network)?;
+        if owned_zat > 0 {
+            return Err(RpcError::new(
+                RPC_WALLET_ERROR,
+                format!(
+                    "Refusing to overwrite paired SSP cosigner while derived SSP addresses hold {} FLUX. Sweep funds first.",
+                    crate::format_amount(owned_zat as i128)
+                ),
+            ));
+        }
+        if !force {
+            return Err(RpcError::new(
+                RPC_WALLET_ERROR,
+                "SSP cosigner is already paired; refusing to overwrite existing pairing. Pass force=true as parameter 3 only after verifying derived SSP addresses are unfunded.",
+            ));
+        }
+    }
+
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    guard.require_unlocked_mut().map_err(map_wallet_error)?;
+    let mut fresh = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_WALLET_ERROR,
+                "SSP vault not initialized yet; call `sspinit` first",
+            )
+        })?;
+    if fresh.key_btc_xpub != vault.key_btc_xpub || fresh.key_flux_xpub != vault.key_flux_xpub {
+        return Err(RpcError::new(
+            RPC_WALLET_ERROR,
+            "SSP pairing state changed concurrently; retry ssppair",
+        ));
+    }
+    fresh
+        .pair_btc_key_xpub(cleaned_btc)
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    if is_overwrite {
+        fresh.next_receive_index = 0;
+        fresh.next_change_index = 0;
+        if cleaned_flux.is_none() {
+            fresh.key_flux_xpub = None;
+        }
+    }
+    if let Some(cf) = cleaned_flux {
+        fresh
+            .pair_flux_key_xpub(cf, chain_params.network)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    }
+    fresh
+        .save_with_wallet(&data_dir, &guard)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let derived = fresh
+        .derive_flux_receive_addresses(chain_params.network)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    for addr in &derived {
+        let _ = guard.import_redeem_script(addr.redeem_script.clone());
+    }
+    Ok(format_ssppair_response(&fresh, &derived, 0, false))
 }
 
 #[derive(Clone, Debug)]
@@ -14861,14 +16122,18 @@ pub(crate) fn ssp_spendable_balance<S: fluxd_storage::KeyValueStore>(
 /// Auto-selects UTXOs from a single SSP 2-of-2 Flux path (`0-<idx>`), builds a
 /// `utxo-lib` / `SSP Key`-compliant partial transaction (returning change to the
 /// same path per `consumerUtxo.ts`), and packages the `action: "tx"` relay record.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
+    coin_control: &crate::coin_control::CoinControlStore,
     vault: &crate::ssp::SspVaultState,
     to_addr: &str,
     amount_zat: i64,
     fee_zat: i64,
     preferred_index: Option<u32>,
+    allow_locked: bool,
+    allow_high_fees: bool,
     chain_params: &ChainParams,
 ) -> Result<SspPreparedSend, String> {
     if !vault.is_paired_flux() {
@@ -14879,6 +16144,13 @@ pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
     }
     if fee_zat < 0 {
         return Err("fee cannot be negative".to_string());
+    }
+    if !allow_high_fees && fee_zat > MAX_SAFE_TX_FEE_ZAT {
+        return Err(format!(
+            "requested fee {} FLUX exceeds maximum safety cap ({} FLUX); pass allowhighfees=true to override",
+            crate::format_amount(fee_zat as i128),
+            crate::format_amount(MAX_SAFE_TX_FEE_ZAT as i128),
+        ));
     }
     let to_script = address_to_script_pubkey(to_addr, chain_params.network)
         .map_err(|_| "invalid destination address".to_string())?;
@@ -14893,19 +16165,38 @@ pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
 
     let mut chosen: Option<(crate::ssp::SspFluxAddress, Vec<WalletUtxoRow>, i64)> = None;
     let mut best_available = 0i64;
+    let mut best_available_including_locked = 0i64;
+    let mut locked_excluded_count = 0usize;
     for addr in derived {
-        let mut utxos = collect_wallet_utxos(
+        let raw_utxos = collect_wallet_utxos(
             chainstate,
             mempool,
             std::slice::from_ref(&addr.script_pubkey),
             false,
         )
         .map_err(|e| e.message)?;
-        utxos.retain(|u| {
-            u.confirmations > 0
-                && (!u.is_coinbase
-                    || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY)
-        });
+        let mut utxos = Vec::with_capacity(raw_utxos.len());
+        let mut addr_total_with_locked = 0i64;
+        for u in raw_utxos {
+            if u.confirmations <= 0
+                || (u.is_coinbase
+                    && u.confirmations < fluxd_consensus::constants::COINBASE_MATURITY)
+            {
+                continue;
+            }
+            addr_total_with_locked = addr_total_with_locked.saturating_add(u.value);
+            if !allow_locked
+                && lock_reason_for_utxo(chainstate, coin_control, &u.outpoint, u.value)
+                    .map_err(|e| e.message)?
+                    .is_some()
+            {
+                locked_excluded_count = locked_excluded_count.saturating_add(1);
+                continue;
+            }
+            utxos.push(u);
+        }
+        best_available_including_locked =
+            best_available_including_locked.max(addr_total_with_locked);
         // Prefer larger UTXOs first to minimize input count & tx size.
         utxos.sort_by_key(|u| std::cmp::Reverse(u.value));
         let addr_total: i64 = utxos
@@ -14929,6 +16220,12 @@ pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
     }
 
     let Some((ssp_addr, selected_utxos, total_in)) = chosen else {
+        if locked_excluded_count > 0 && best_available_including_locked >= total_needed {
+            return Err(
+                "insufficient spendable confirmed SSP 2-of-2 funds (locked or FluxNode collateral UTXOs excluded; unlock explicitly with lockunspent or pass allow_locked=true)"
+                    .to_string(),
+            );
+        }
         return Err(format!(
             "insufficient confirmed SSP 2-of-2 funds (need {:.8} FLUX, max single-address balance {:.8} FLUX)",
             total_needed as f64 / COIN as f64,
@@ -14941,12 +16238,22 @@ pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
         script_pubkey: to_script,
     }];
     let change_zat = total_in.saturating_sub(total_needed);
-    if change_zat >= 546 {
+    let effective_fee_zat = if change_zat >= 546 {
         // SSP Key (`consumerUtxo.ts`) identifies change by matching the request path's scriptPubKey.
         outputs.push(TxOut {
             value: change_zat,
             script_pubkey: ssp_addr.script_pubkey.clone(),
         });
+        fee_zat
+    } else {
+        fee_zat.saturating_add(change_zat)
+    };
+    if !allow_high_fees && effective_fee_zat > MAX_SAFE_TX_FEE_ZAT {
+        return Err(format!(
+            "effective fee {} FLUX exceeds maximum safety cap ({} FLUX); pass allowhighfees=true to override",
+            crate::format_amount(effective_fee_zat as i128),
+            crate::format_amount(MAX_SAFE_TX_FEE_ZAT as i128),
+        ));
     }
 
     let tip_height = chainstate
@@ -15162,7 +16469,7 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
-    let vault = {
+    let (vault, coin_control) = {
         let _ssp_lock = crate::ssp::ssp_vault_lock()
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
@@ -15171,14 +16478,16 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         guard.require_unlocked_mut().map_err(map_wallet_error)?;
         let data_dir = guard.data_dir();
-        crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+        let vault = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
             .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?
             .ok_or_else(|| {
                 RpcError::new(
                     RPC_WALLET_ERROR,
                     "SSP vault not initialized; call `sspinit` and `ssppair` first",
                 )
-            })?
+            })?;
+        let coin_control = guard.coin_control().clone();
+        (vault, coin_control)
     };
     if !vault.is_paired_flux() {
         return Err(RpcError::new(
@@ -15188,8 +16497,8 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     }
 
     // Detect mode:
-    //   Simple 1-step mode (2..=4 args): [to_address, amount, fee?, post_to_relay?]
-    //   Explicit outpoint mode (4..=7 args where arg0 is a 64-hex txid): [txid, vout, to_address, amount, ...]
+    //   Simple 1-step mode (2..=6 args): [to_address, amount, fee?, post_to_relay?, allow_locked?, allow_high_fees?]
+    //   Explicit outpoint mode (4..=9 args where arg0 is a 64-hex txid): [txid, vout, to_address, amount, ...]
     let is_explicit_outpoint = params.len() >= 4
         && params[0]
             .as_str()
@@ -15197,10 +16506,10 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
         && params[1].as_u64().is_some();
 
     if !is_explicit_outpoint {
-        if params.len() < 2 || params.len() > 4 {
+        if params.len() < 2 || params.len() > 6 {
             return Err(RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "sspsend expects [to_address, amount, fee?, post_to_relay?] or [txid, vout, to_address, amount, address_index?, fee?, post_to_relay?]",
+                "sspsend expects [to_address, amount, fee?, post_to_relay?, allow_locked?, allow_high_fees?] or [txid, vout, to_address, amount, address_index?, fee?, post_to_relay?, allow_locked?, allow_high_fees?]",
             ));
         }
         let to_addr = params[0]
@@ -15212,19 +16521,42 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
         } else {
             10_000
         };
-        let post_to_relay = params.get(3).and_then(|v| v.as_bool()).unwrap_or(true);
+        let post_to_relay = match params.get(3) {
+            None | Some(Value::Null) => true,
+            Some(v) => parse_bool(v)?,
+        };
+        let allow_locked = match params.get(4) {
+            None | Some(Value::Null) => false,
+            Some(v) => parse_bool(v)?,
+        };
+        let allow_high_fees = match params.get(5) {
+            None | Some(Value::Null) => false,
+            Some(v) => parse_bool(v)?,
+        };
 
         let prepared = prepare_ssp_auto_send(
             chainstate,
             mempool,
+            &coin_control,
             &vault,
             to_addr,
             amount_zat,
             fee_zat,
             None,
+            allow_locked,
+            allow_high_fees,
             chain_params,
         )
-        .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+        .map_err(|err| {
+            if err.contains("exceeds maximum safety cap") || err.contains("fee cannot be negative")
+            {
+                RpcError::new(RPC_INVALID_PARAMETER, err)
+            } else if err.contains("locked or FluxNode collateral") {
+                RpcError::new(RPC_WALLET_ERROR, err)
+            } else {
+                RpcError::new(RPC_TRANSACTION_ERROR, err)
+            }
+        })?;
 
         let mut posted_to_relay = false;
         if post_to_relay {
@@ -15256,10 +16588,10 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
         }));
     }
 
-    if params.len() < 4 || params.len() > 7 {
+    if params.len() < 4 || params.len() > 9 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "sspsend expects 4 to 7 parameters: txid vout to_address amount [address_index] [fee] [post_to_relay]",
+            "sspsend expects 4 to 9 parameters: txid vout to_address amount [address_index] [fee] [post_to_relay] [allow_locked] [allow_high_fees]",
         ));
     }
     let txid = hash256_from_hex(
@@ -15278,6 +16610,12 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     let to_script = address_to_script_pubkey(to_addr, chain_params.network)
         .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "invalid destination address"))?;
     let amount_zat = parse_amount(&params[3])?;
+    if amount_zat <= 0 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "amount must be greater than zero",
+        ));
+    }
     let address_index = params
         .get(4)
         .and_then(|v| v.as_u64())
@@ -15288,7 +16626,34 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     } else {
         10_000
     };
-    let post_to_relay = params.get(6).and_then(|v| v.as_bool()).unwrap_or(true);
+    if fee_zat < 0 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "fee cannot be negative",
+        ));
+    }
+    let post_to_relay = match params.get(6) {
+        None | Some(Value::Null) => true,
+        Some(v) => parse_bool(v)?,
+    };
+    let allow_locked = match params.get(7) {
+        None | Some(Value::Null) => false,
+        Some(v) => parse_bool(v)?,
+    };
+    let allow_high_fees = match params.get(8) {
+        None | Some(Value::Null) => false,
+        Some(v) => parse_bool(v)?,
+    };
+    if !allow_high_fees && fee_zat > MAX_SAFE_TX_FEE_ZAT {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "requested fee {} FLUX exceeds maximum safety cap ({} FLUX); pass allowhighfees=true to override",
+                crate::format_amount(fee_zat as i128),
+                crate::format_amount(MAX_SAFE_TX_FEE_ZAT as i128),
+            ),
+        ));
+    }
 
     let _ = (
         mempool_policy,
@@ -15320,6 +16685,14 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
         .utxo_entry(&outpoint)
         .map_err(map_internal)?
         .ok_or_else(|| RpcError::new(RPC_TRANSACTION_ERROR, "SSP UTXO not found or spent"))?;
+    if !allow_locked
+        && lock_reason_for_utxo(chainstate, &coin_control, &outpoint, utxo.value)?.is_some()
+    {
+        return Err(RpcError::new(
+            RPC_WALLET_ERROR,
+            "selected SSP UTXO is locked or protected as FluxNode collateral; unlock explicitly with lockunspent or pass allow_locked=true",
+        ));
+    }
     if utxo.script_pubkey != ssp_addr.script_pubkey {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -15344,12 +16717,25 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
         script_pubkey: to_script,
     }];
     let change = utxo.value - total_out;
-    if change >= 546 {
+    let effective_fee = if change >= 546 {
         // SSP Key (`consumerUtxo.ts`) identifies change by matching the request path's scriptPubKey.
         outputs.push(TxOut {
             value: change,
             script_pubkey: ssp_addr.script_pubkey.clone(),
         });
+        fee_zat
+    } else {
+        fee_zat.saturating_add(change)
+    };
+    if !allow_high_fees && effective_fee > MAX_SAFE_TX_FEE_ZAT {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "effective fee {} FLUX exceeds maximum safety cap ({} FLUX); pass allowhighfees=true to override",
+                crate::format_amount(effective_fee as i128),
+                crate::format_amount(MAX_SAFE_TX_FEE_ZAT as i128),
+            ),
+        ));
     }
 
     let tip_height = chainstate
@@ -15902,6 +17288,7 @@ fn rpc_getrawtransaction<S: fluxd_storage::KeyValueStore>(
 #[derive(Clone, Debug)]
 struct PrevoutInfo {
     value: i64,
+    has_explicit_amount: bool,
     script_pubkey: Vec<u8>,
     redeem_script: Option<Vec<u8>>,
 }
@@ -16008,9 +17395,9 @@ fn parse_prevtxs_map(value: &Value) -> Result<HashMap<OutPoint, PrevoutInfo>, Rp
             .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "scriptPubKey must be a string"))?;
         let script_pubkey = bytes_from_hex(script_hex)
             .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "scriptPubKey must be hex"))?;
-        let value = match amount_value {
-            Some(value) if !value.is_null() => parse_amount(value)?,
-            _ => 0,
+        let (value, has_explicit_amount) = match amount_value {
+            Some(value) if !value.is_null() => (parse_amount(value)?, true),
+            _ => (0, false),
         };
         let redeem_script = match redeem_script_value {
             None | Some(Value::Null) => None,
@@ -16032,6 +17419,7 @@ fn parse_prevtxs_map(value: &Value) -> Result<HashMap<OutPoint, PrevoutInfo>, Rp
             },
             PrevoutInfo {
                 value,
+                has_explicit_amount,
                 script_pubkey,
                 redeem_script,
             },
@@ -16074,24 +17462,108 @@ fn resolve_prevout_info<S: fluxd_storage::KeyValueStore>(
     outpoint: &OutPoint,
     overrides: &HashMap<OutPoint, PrevoutInfo>,
 ) -> Result<Option<PrevoutInfo>, RpcError> {
-    if let Some(prevout) = overrides.get(outpoint) {
-        return Ok(Some(prevout.clone()));
-    }
-    if let Some(entry) = chainstate.utxo_entry(outpoint).map_err(map_internal)? {
-        return Ok(Some(PrevoutInfo {
+    let known = if let Some(entry) = chainstate.utxo_entry(outpoint).map_err(map_internal)? {
+        Some(PrevoutInfo {
             value: entry.value,
+            has_explicit_amount: true,
             script_pubkey: entry.script_pubkey,
             redeem_script: None,
-        }));
+        })
+    } else {
+        let guard = mempool
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
+        guard.prevout(outpoint).map(|prev| PrevoutInfo {
+            value: prev.value,
+            has_explicit_amount: true,
+            script_pubkey: prev.script_pubkey,
+            redeem_script: None,
+        })
+    };
+
+    match (known, overrides.get(outpoint)) {
+        (Some(known_prev), Some(override_prev)) => {
+            if override_prev.script_pubkey != known_prev.script_pubkey {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "Previous output scriptPubKey mismatch for {}:{}",
+                        hash256_to_hex(&outpoint.hash),
+                        outpoint.index
+                    ),
+                ));
+            }
+            if override_prev.has_explicit_amount && override_prev.value != known_prev.value {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "Previous output amount mismatch for {}:{}",
+                        hash256_to_hex(&outpoint.hash),
+                        outpoint.index
+                    ),
+                ));
+            }
+            Ok(Some(PrevoutInfo {
+                value: known_prev.value,
+                has_explicit_amount: true,
+                script_pubkey: known_prev.script_pubkey,
+                redeem_script: override_prev.redeem_script.clone(),
+            }))
+        }
+        (Some(known_prev), None) => Ok(Some(known_prev)),
+        (None, Some(override_prev)) => Ok(Some(override_prev.clone())),
+        (None, None) => Ok(None),
     }
-    let guard = mempool
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
-    Ok(guard.prevout(outpoint).map(|prev| PrevoutInfo {
-        value: prev.value,
-        script_pubkey: prev.script_pubkey,
-        redeem_script: None,
-    }))
+}
+
+fn parse_push_only_script_items(script: &[u8]) -> Option<Vec<Vec<u8>>> {
+    const OP_PUSHDATA1: u8 = 0x4c;
+    const OP_PUSHDATA2: u8 = 0x4d;
+    const OP_PUSHDATA4: u8 = 0x4e;
+    const OP_1NEGATE: u8 = 0x4f;
+
+    let mut items = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < script.len() {
+        let opcode = *script.get(cursor)?;
+        cursor += 1;
+        match opcode {
+            0x00 => items.push(Vec::new()),
+            1..=75 => {
+                let len = opcode as usize;
+                let end = cursor.checked_add(len)?;
+                items.push(script.get(cursor..end)?.to_vec());
+                cursor = end;
+            }
+            OP_PUSHDATA1 => {
+                let len = *script.get(cursor)? as usize;
+                cursor += 1;
+                let end = cursor.checked_add(len)?;
+                items.push(script.get(cursor..end)?.to_vec());
+                cursor = end;
+            }
+            OP_PUSHDATA2 => {
+                let len_bytes: [u8; 2] = script.get(cursor..cursor + 2)?.try_into().ok()?;
+                cursor += 2;
+                let len = u16::from_le_bytes(len_bytes) as usize;
+                let end = cursor.checked_add(len)?;
+                items.push(script.get(cursor..end)?.to_vec());
+                cursor = end;
+            }
+            OP_PUSHDATA4 => {
+                let len_bytes: [u8; 4] = script.get(cursor..cursor + 4)?.try_into().ok()?;
+                cursor += 4;
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                let end = cursor.checked_add(len)?;
+                items.push(script.get(cursor..end)?.to_vec());
+                cursor = end;
+            }
+            OP_1NEGATE => items.push(vec![0x81]),
+            0x51..=0x60 => items.push(vec![opcode - 0x50]),
+            _ => return None,
+        }
+    }
+    Some(items)
 }
 
 fn decode_small_int_opcode(opcode: u8) -> Option<usize> {
@@ -16198,7 +17670,7 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
         _ => HashMap::new(),
     };
 
-    let secp = Secp256k1::signing_only();
+    let secp = Secp256k1::new();
 
     let given_keys = params.get(2).is_some_and(|value| !value.is_null());
     let mut key_overrides: HashMap<Vec<u8>, (SecretKey, Vec<u8>)> = HashMap::new();
@@ -16311,6 +17783,20 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                     None => match wallet_signing_key_for_script_pubkey(&prevout.script_pubkey)? {
                         Some((secret, pubkey)) => (secret, pubkey),
                         None => {
+                            if !tx.vin[input_index].script_sig.is_empty()
+                                && verify_script(
+                                    &tx.vin[input_index].script_sig,
+                                    &prevout.script_pubkey,
+                                    &tx,
+                                    input_index,
+                                    prevout.value,
+                                    STANDARD_SCRIPT_VERIFY_FLAGS,
+                                    branch_id,
+                                )
+                                .is_ok()
+                            {
+                                continue;
+                            }
                             errors.push(json!({
                                 "txid": hash256_to_hex(&outpoint.hash),
                                 "vout": outpoint.index,
@@ -16394,6 +17880,19 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                 if let Some((required, pubkeys)) =
                     parse_multisig_redeem_script_with_required(&redeem_script)
                 {
+                    if prevout.script_pubkey.len() != 23
+                        || hash160(&redeem_script).as_slice() != &prevout.script_pubkey[2..22]
+                    {
+                        errors.push(json!({
+                            "txid": hash256_to_hex(&outpoint.hash),
+                            "vout": outpoint.index,
+                            "scriptSig": hex_bytes(&tx.vin[input_index].script_sig),
+                            "sequence": tx.vin[input_index].sequence,
+                            "error": "redeemScript does not match P2SH scriptPubKey",
+                        }));
+                        continue;
+                    }
+
                     let sighash = match signature_hash(
                         &tx,
                         Some(input_index),
@@ -16417,11 +17916,80 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                     let msg = Message::from_digest_slice(&sighash)
                         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Invalid sighash digest"))?;
 
-                    let mut signatures = Vec::new();
-                    for pubkey in pubkeys {
+                    // Preserve any valid cosigner signatures already present in scriptSig so
+                    // multi-party signing merges cleanly instead of discarding earlier signatures.
+                    let mut sig_slots: Vec<Option<Vec<u8>>> = vec![None; pubkeys.len()];
+                    if !tx.vin[input_index].script_sig.is_empty() {
+                        if let Some(items) =
+                            parse_push_only_script_items(&tx.vin[input_index].script_sig)
+                        {
+                            let mut sighash_cache: HashMap<u8, Message> = HashMap::new();
+                            for item in items {
+                                if item.is_empty()
+                                    || item == redeem_script
+                                    || item.len() < 9
+                                    || item.len() > 73
+                                {
+                                    continue;
+                                }
+                                let item_sighash_byte = *item.last().unwrap();
+                                let der_bytes = &item[..item.len() - 1];
+                                let Ok(parsed_sig) =
+                                    secp256k1::ecdsa::Signature::from_der(der_bytes)
+                                else {
+                                    continue;
+                                };
+                                let mut normalized = parsed_sig;
+                                normalized.normalize_s();
+                                if normalized != parsed_sig {
+                                    continue;
+                                }
+                                let item_msg = if let Some(cached) =
+                                    sighash_cache.get(&item_sighash_byte)
+                                {
+                                    *cached
+                                } else {
+                                    let Ok(item_hash) = signature_hash(
+                                        &tx,
+                                        Some(input_index),
+                                        &redeem_script,
+                                        prevout.value,
+                                        SighashType(u32::from(item_sighash_byte)),
+                                        branch_id,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let Ok(computed_msg) = Message::from_digest_slice(&item_hash)
+                                    else {
+                                        continue;
+                                    };
+                                    sighash_cache.insert(item_sighash_byte, computed_msg);
+                                    computed_msg
+                                };
+                                for (slot_idx, pubkey) in pubkeys.iter().enumerate() {
+                                    if sig_slots[slot_idx].is_some() {
+                                        continue;
+                                    }
+                                    if secp.verify_ecdsa(&item_msg, &parsed_sig, pubkey).is_ok() {
+                                        sig_slots[slot_idx] = Some(item);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut sig_count = sig_slots.iter().filter(|s| s.is_some()).count();
+                    for (slot_idx, pubkey) in pubkeys.iter().enumerate() {
+                        if sig_count >= required {
+                            break;
+                        }
+                        if sig_slots[slot_idx].is_some() {
+                            continue;
+                        }
                         let secret = match key_overrides_by_pubkey.get(&pubkey.serialize()) {
                             Some(secret) => Some(*secret),
-                            None => wallet_signing_key_for_pubkey(&pubkey)?,
+                            None => wallet_signing_key_for_pubkey(pubkey)?,
                         };
                         let Some(secret) = secret else {
                             continue;
@@ -16430,11 +17998,12 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                         sig.normalize_s();
                         let mut sig_bytes = sig.serialize_der().as_ref().to_vec();
                         sig_bytes.push(sighash_type.0 as u8);
-                        signatures.push(sig_bytes);
-                        if signatures.len() == required {
-                            break;
-                        }
+                        sig_slots[slot_idx] = Some(sig_bytes);
+                        sig_count += 1;
                     }
+
+                    let signatures: Vec<Vec<u8>> =
+                        sig_slots.into_iter().flatten().take(required).collect();
 
                     let mut script_sig = Vec::new();
                     script_sig.push(0x00);
@@ -16483,6 +18052,20 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                         None => match wallet_signing_key_for_script_pubkey(&redeem_script)? {
                             Some((secret, pubkey)) => (secret, pubkey),
                             None => {
+                                if !tx.vin[input_index].script_sig.is_empty()
+                                    && verify_script(
+                                        &tx.vin[input_index].script_sig,
+                                        &prevout.script_pubkey,
+                                        &tx,
+                                        input_index,
+                                        prevout.value,
+                                        STANDARD_SCRIPT_VERIFY_FLAGS,
+                                        branch_id,
+                                    )
+                                    .is_ok()
+                                {
+                                    continue;
+                                }
                                 errors.push(json!({
                                     "txid": hash256_to_hex(&outpoint.hash),
                                     "vout": outpoint.index,
@@ -16726,6 +18309,7 @@ fn parse_airgap_redeem_hints(
                             outpoint,
                             PrevoutInfo {
                                 value,
+                                has_explicit_amount: true,
                                 script_pubkey,
                                 redeem_script,
                             },
@@ -17161,6 +18745,7 @@ struct FundRawTransactionOptions {
     include_watching: bool,
     selected_inputs: Option<Vec<OutPoint>>,
     prefer_consolidate: bool,
+    allow_high_fees: bool,
 }
 
 impl Default for FundRawTransactionOptions {
@@ -17174,6 +18759,7 @@ impl Default for FundRawTransactionOptions {
             include_watching: false,
             selected_inputs: None,
             prefer_consolidate: false,
+            allow_high_fees: false,
         }
     }
 }
@@ -17273,6 +18859,16 @@ fn parse_fundrawtransaction_options(
         }
     }
 
+    if let Some(value) = obj
+        .get("allowhighfees")
+        .or_else(|| obj.get("allowHighFees"))
+        .or_else(|| obj.get("allow_high_fees"))
+    {
+        if !value.is_null() {
+            options.allow_high_fees = parse_bool(value)?;
+        }
+    }
+
     Ok(options)
 }
 
@@ -17349,6 +18945,7 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
         include_watching,
         selected_inputs: option_selected_inputs,
         prefer_consolidate: option_prefer_consolidate,
+        allow_high_fees,
     } = options;
     let selected_inputs = fund_control
         .coin_selection
@@ -17602,6 +19199,7 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
     let mut locked_inputs: Vec<OutPoint> = Vec::new();
 
     let mut fee = 0i64;
+    let mut converged = false;
 
     for _ in 0..512 {
         let estimated_size = estimate_signed_tx_size_with_prevouts(&tx, &prevouts)?;
@@ -17650,6 +19248,7 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
                 next.outpoint.clone(),
                 PrevoutInfo {
                     value: next.value,
+                    has_explicit_amount: true,
                     script_pubkey: next.script_pubkey.clone(),
                     redeem_script,
                 },
@@ -17679,10 +19278,11 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
         if change > 0 && !include_change && tx.vout.len() == recipient_vout_len + 1 {
             tx.vout.pop();
         }
+        // Track dropped dust separately from `fee` so `subtractFeeFromOutputs` only deducts the
+        // size-based fee instead of double-charging dropped dust change.
+        let mut _dropped_dust = 0i64;
         if change > 0 && !include_change {
-            fee = fee
-                .checked_add(change)
-                .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "value out of range"))?;
+            _dropped_dust = change;
             change = 0;
         }
 
@@ -17710,7 +19310,15 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
             fee = new_fee;
             continue;
         }
+        converged = true;
         break;
+    }
+
+    if !converged {
+        return Err(RpcError::new(
+            RPC_WALLET_ERROR,
+            "too many inputs / coin selection did not converge",
+        ));
     }
 
     if !subtract_fee_from_outputs.is_empty() && fee > 0 {
@@ -17773,6 +19381,16 @@ fn fundrawtransaction_with_options<S: fluxd_storage::KeyValueStore>(
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
             "outputs exceed inputs",
+        ));
+    }
+    if !allow_high_fees && final_fee > MAX_SAFE_TX_FEE_ZAT {
+        return Err(RpcError::new(
+            RPC_WALLET_ERROR,
+            format!(
+                "transaction fee {} FLUX exceeds maximum safety cap ({} FLUX); pass allowhighfees=true to override",
+                crate::format_amount(final_fee as i128),
+                crate::format_amount(MAX_SAFE_TX_FEE_ZAT as i128),
+            ),
         ));
     }
 
@@ -18674,8 +20292,12 @@ pub(crate) fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
 
     if reject_absurd_fee {
         let min_fee = mempool_policy.min_relay_fee_for_size(entry.size());
-        let absurd_threshold = min_fee.saturating_mul(10_000);
-        if min_fee > 0 && entry.fee > absurd_threshold {
+        let absurd_threshold = if min_fee > 0 {
+            min_fee.saturating_mul(10_000).min(MAX_SAFE_TX_FEE_ZAT)
+        } else {
+            MAX_SAFE_TX_FEE_ZAT
+        };
+        if entry.fee > absurd_threshold {
             let message = format!(
                 "AcceptToMemoryPool: absurdly high fees {}, {} > {}",
                 hash256_to_hex(&entry.txid),
@@ -38993,7 +40615,7 @@ fn parse_wif_secret_key(wif: &str, network: Network) -> Result<(SecretKey, bool)
 }
 
 fn secret_key_pubkey_bytes(secret: &SecretKey, compressed: bool) -> Vec<u8> {
-    let secp = Secp256k1::signing_only();
+    let secp = Secp256k1::new();
     let pubkey = PublicKey::from_secret_key(&secp, secret);
     if compressed {
         pubkey.serialize().to_vec()
@@ -39010,7 +40632,7 @@ fn sign_compact_message(
     let digest = signed_message_hash(message);
     let msg = Message::from_digest_slice(&digest)
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Invalid message digest"))?;
-    let secp = Secp256k1::signing_only();
+    let secp = Secp256k1::new();
     let sig: RecoverableSignature = secp.sign_ecdsa_recoverable(&msg, secret);
     let (rec_id, sig_bytes) = sig.serialize_compact();
     let header = 27u8
@@ -39908,20 +41530,6 @@ mod hardening_tests {
             rpc_sspsetrelay(&wallet, vec![json!("http://127.0.0.1:3080")]).expect("sspsetrelay");
         assert_eq!(rel["relayUrl"], json!("http://127.0.0.1:3080"));
 
-        let phone = crate::ssp::SspVaultState::from_seed(&[0x55; 32], None).unwrap();
-        let paired = rpc_ssppair(
-            &wallet,
-            vec![json!(phone.wallet_btc_xpub), json!(phone.wallet_flux_xpub)],
-            &params,
-        )
-        .expect("ssppair");
-        assert_eq!(paired["pairedIdentity"], json!(true));
-        assert_eq!(paired["pairedFlux"], json!(true));
-        assert!(paired["wkIdentity"].as_str().unwrap().starts_with("bc1q"));
-        let addrs = paired["fluxAddresses"].as_array().unwrap();
-        assert_eq!(addrs.len(), 1);
-        assert!(addrs[0]["address"].as_str().unwrap().starts_with("t3"));
-
         let store = Arc::new(fluxd_storage::memory::MemoryStore::new());
         let blocks =
             fluxd_chainstate::flatfiles::FlatFileStore::new(dir.join("blocks"), 1024 * 1024)
@@ -39934,6 +41542,22 @@ mod hardening_tests {
         .unwrap();
         let chainstate = ChainState::new(store, blocks, undo);
         let mempool = Mutex::new(Mempool::new(1024 * 1024));
+
+        let phone = crate::ssp::SspVaultState::from_seed(&[0x55; 32], None).unwrap();
+        let paired = rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!(phone.wallet_btc_xpub), json!(phone.wallet_flux_xpub)],
+            &params,
+        )
+        .expect("ssppair");
+        assert_eq!(paired["pairedIdentity"], json!(true));
+        assert_eq!(paired["pairedFlux"], json!(true));
+        assert!(paired["wkIdentity"].as_str().unwrap().starts_with("bc1q"));
+        let addrs = paired["fluxAddresses"].as_array().unwrap();
+        assert_eq!(addrs.len(), 1);
+        assert!(addrs[0]["address"].as_str().unwrap().starts_with("t3"));
         let status =
             rpc_sspstatus(&chainstate, &mempool, &wallet, vec![], &params).expect("sspstatus");
         assert_eq!(status["pairedFlux"], json!(true));
@@ -40096,14 +41720,38 @@ mod hardening_tests {
             assert!(outcome.sent_zat > 0);
         }
 
-        // Confirm both vaults were auto-archived on spend in dedicated pq_vault.json.
+        // Confirm both vaults record pending_spend_txid at broadcast and remain unarchived until
+        // on-chain confirmation, then archive cleanly once confirmed UTXOs are spent on-chain.
         let after = crate::pq_vault::PqVaultStore::load(&dir_fresh)
             .unwrap()
             .unwrap();
         assert!(after
             .vaults
             .iter()
-            .all(|v| v.archived && v.spent_txid.is_some()));
+            .all(|v| !v.archived && v.spent_txid.is_none() && v.pending_spend_txid.is_some()));
+
+        // Simulate on-chain confirmation removing both vault UTXOs from chainstate.
+        let mut spend_batch = fluxd_storage::WriteBatch::new();
+        spend_batch.delete(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&op1).as_bytes(),
+        );
+        spend_batch.delete(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&op2).as_bytes(),
+        );
+        chainstate.commit_batch(spend_batch).unwrap();
+        let reconciled =
+            reconcile_pq_vault_pending_spends(&chainstate, &mempool, &wallet_fresh, params.network)
+                .expect("reconcile confirmed sweeps");
+        assert!(reconciled);
+        let after_confirm = crate::pq_vault::PqVaultStore::load(&dir_fresh)
+            .unwrap()
+            .unwrap();
+        assert!(after_confirm
+            .vaults
+            .iter()
+            .all(|v| v.archived && v.spent_txid.is_some() && v.pending_spend_txid.is_none()));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -40544,7 +42192,8 @@ mod hardening_tests {
 
     #[test]
     fn rpc_ssppair_confirm_requires_fingerprint_supports_reject_and_unlock_reseals_legacy_ssp() {
-        let (_chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+        let (chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
         let wallet = Arc::new(Mutex::new(
             Wallet::load_or_create(&data_dir, Network::Regtest).unwrap(),
         ));
@@ -40565,17 +42214,46 @@ mod hardening_tests {
             created_at: 1,
             archived: false,
             spent_txid: None,
+            pending_spend_txid: None,
             derivation_index: None,
         });
         vault.save(&data_dir).unwrap();
 
         // 1. `ssppair ["confirm"]` without explicit wkIdentity (or non-string arg) must fail.
-        assert!(rpc_ssppair(&wallet, vec![json!("confirm")], &params).is_err());
-        assert!(rpc_ssppair(&wallet, vec![json!("confirm"), json!(123)], &params).is_err());
-        assert!(rpc_ssppair(&wallet, vec![json!("confirm"), json!("bc1qwrong")], &params).is_err());
+        assert!(rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("confirm")],
+            &params
+        )
+        .is_err());
+        assert!(rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("confirm"), json!(123)],
+            &params
+        )
+        .is_err());
+        assert!(rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("confirm"), json!("bc1qwrong")],
+            &params
+        )
+        .is_err());
 
         // 2. `ssppair ["reject"]` cleanly resets an unconfirmed TOFU pairing.
-        let rejected = rpc_ssppair(&wallet, vec![json!("reject")], &params).expect("reject tofu");
+        let rejected = rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("reject")],
+            &params,
+        )
+        .expect("reject tofu");
         assert_eq!(rejected["pairedIdentity"], json!(false));
         assert_eq!(rejected["wkIdentity"], Value::Null);
 
@@ -40585,11 +42263,24 @@ mod hardening_tests {
             v.pair_btc_key_xpub_tofu(&phone.wallet_btc_xpub).unwrap();
             v.save(&data_dir).unwrap();
         }
-        let confirmed =
-            rpc_ssppair(&wallet, vec![json!("confirm"), json!(wk)], &params).expect("confirm");
+        let confirmed = rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("confirm"), json!(wk)],
+            &params,
+        )
+        .expect("confirm");
         assert_eq!(confirmed["wkIdentityConfirmed"], json!(true));
         // Rejecting an already-confirmed pairing must fail.
-        assert!(rpc_ssppair(&wallet, vec![json!("reject")], &params).is_err());
+        assert!(rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("reject")],
+            &params
+        )
+        .is_err());
 
         // 3. Encrypt wallet, then simulate a legacy on-disk SSP file whose master_seed_hex is
         //    sealed but whose legacy `pq_vaults[0].preimages_hex[0]` remained plaintext;
@@ -41847,6 +43538,7 @@ mod hardening_tests {
                 Value::Null,
                 Value::Null,
                 json!("estate-mature"),
+                json!(true),
             ],
             &params,
         )
@@ -42199,6 +43891,7 @@ mod hardening_tests {
                 Value::Null,
                 Value::Null,
                 json!("estate-fresh"),
+                json!(true),
             ],
             &params,
         )
@@ -42652,6 +44345,7 @@ mod hardening_tests {
                 json!(hex_bytes(&ext_heir_pk)),
                 json!(hex_bytes(&ext_heir_commit)),
                 json!("watch-only-heir"),
+                json!(true),
             ],
             &params,
         )
@@ -43503,6 +45197,1311 @@ mod hardening_tests {
         assert_eq!(fee_err.code, RPC_INVALID_PARAMETER);
         assert!(fee_err.message.contains("exceeds maximum safety cap"));
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn c_l10_c_l12_c_l13_keypool_cap_unlock_reseals_pq_vault_and_timelock_requires_unlock() {
+        let (chainstate, mut params, data_dir) = super::tests::setup_regtest_chainstate();
+        for (idx, upgrade) in params.consensus.upgrades.iter_mut().enumerate() {
+            if idx != UpgradeIndex::Pon.as_usize() {
+                upgrade.activation_height = 0;
+            }
+        }
+        let wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&data_dir, params.network).expect("wallet"),
+        ));
+        let mempool = Mutex::new(Mempool::new(4 * 1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(1_000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(8);
+
+        // C-L12: keypoolrefill rejects sizes above MAX_KEYPOOL_SIZE.
+        let cap_err = rpc_keypoolrefill(
+            &wallet,
+            vec![json!(crate::wallet::MAX_KEYPOOL_SIZE as u64 + 1)],
+        )
+        .expect_err("keypoolrefill above cap must fail");
+        assert_eq!(cap_err.code, RPC_INVALID_PARAMETER);
+
+        // Create a timelock vault before encrypting, then encrypt wallet.
+        let tl = rpc_createpqinheritancevault(
+            &chainstate,
+            &wallet,
+            vec![json!(1_000), Value::Null, Value::Null, json!("c-l13-lock")],
+            &params,
+        )
+        .expect("create inheritance vault");
+        let tl_addr = tl["address"].as_str().unwrap().to_string();
+        let tl_spk = bytes_from_hex(tl["scriptPubKey"].as_str().unwrap()).unwrap();
+        let mut batch = fluxd_storage::WriteBatch::new();
+        let op = OutPoint {
+            hash: [0x61; 32],
+            index: 0,
+        };
+        batch.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: 200_000_000,
+                script_pubkey: tl_spk,
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(batch).unwrap();
+
+        let dest = rpc_getnewaddress(&wallet, Vec::new())
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Plant a plaintext timelock copy so we can prove C-L13 rejects spends while encrypted
+        // and locked even if the sidecar record on disk happens to be plaintext.
+        let plaintext_tl = fs::read(crate::pq_timelock::PqTimelockVaultStore::path_for(
+            &data_dir,
+        ))
+        .unwrap();
+        wallet
+            .lock()
+            .unwrap()
+            .encryptwallet("c-l13-unlock-pass")
+            .expect("encryptwallet");
+        fs::write(
+            crate::pq_timelock::PqTimelockVaultStore::path_for(&data_dir),
+            &plaintext_tl,
+        )
+        .unwrap();
+
+        // C-L13: Encrypted locked wallet MUST reject timelock spends even for plaintext sidecars.
+        let locked_err = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![json!(tl_addr), json!("owner"), json!(dest), json!(10_000)],
+            &params,
+            &tx_announce,
+        )
+        .expect_err("encrypted locked wallet must reject timelock spend even if sidecar plaintext");
+        assert_eq!(locked_err.code, RPC_WALLET_UNLOCK_NEEDED);
+
+        // M11 reseal: Plant plaintext pq_vault.json and pq_vault.json.bak.* on disk, then unlock
+        // via rpc_walletpassphrase -> both must be automatically resealed on disk.
+        let mut pq = crate::pq_vault::PqVaultStore::generate_new().expect("pq store");
+        let _ = pq
+            .allocate_deterministic_single(params.network, 100)
+            .expect("pq single");
+        pq.save(&data_dir).expect("save plaintext pq");
+        let bak_path = data_dir.join("pq_vault.json.bak.1700000111");
+        fs::write(
+            &bak_path,
+            serde_json::to_string_pretty(&pq).unwrap().as_bytes(),
+        )
+        .expect("save plaintext bak");
+        assert!(
+            !fs::read_to_string(crate::pq_vault::PqVaultStore::path_for(&data_dir))
+                .unwrap()
+                .contains("enc:v1:")
+        );
+        assert!(!fs::read_to_string(&bak_path).unwrap().contains("enc:v1:"));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            rpc_walletpassphrase(&wallet, vec![json!("c-l13-unlock-pass"), json!(60)])
+                .expect("unlock reseals pq_vault and backups");
+        });
+        assert!(
+            fs::read_to_string(crate::pq_vault::PqVaultStore::path_for(&data_dir))
+                .unwrap()
+                .contains("enc:v1:")
+        );
+        assert!(fs::read_to_string(&bak_path).unwrap().contains("enc:v1:"));
+        assert!(
+            fs::read_to_string(crate::pq_timelock::PqTimelockVaultStore::path_for(
+                &data_dir
+            ))
+            .unwrap()
+            .contains("enc:v1:")
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    fn setup_regtest_chainstate_standard() -> (
+        ChainState<fluxd_storage::memory::MemoryStore>,
+        fluxd_consensus::params::ChainParams,
+        PathBuf,
+    ) {
+        let data_dir = super::tests::temp_data_dir("fluxd-rpc-std");
+        fs::create_dir_all(&data_dir).unwrap();
+        let blocks_dir = data_dir.join("blocks");
+        let store = Arc::new(fluxd_storage::memory::MemoryStore::new());
+        let blocks =
+            fluxd_chainstate::flatfiles::FlatFileStore::new(&blocks_dir, 10 * 1024 * 1024).unwrap();
+        let undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
+            &blocks_dir,
+            "undo",
+            10 * 1024 * 1024,
+        )
+        .unwrap();
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            store,
+            blocks,
+            undo,
+            1024,
+            fluxd_chainstate::state::ChainStateOptions::standard(),
+        );
+        let mut params = fluxd_consensus::params::chain_params(Network::Regtest);
+        let write_lock = Mutex::new(());
+        crate::ensure_genesis(
+            &chainstate,
+            &params,
+            &ValidationFlags::default(),
+            None,
+            &write_lock,
+        )
+        .expect("insert genesis");
+        for (idx, upgrade) in params.consensus.upgrades.iter_mut().enumerate() {
+            if idx != UpgradeIndex::Pon.as_usize() {
+                upgrade.activation_height = 0;
+            }
+        }
+        (chainstate, params, data_dir)
+    }
+
+    #[test]
+    fn m12_c_l8_c_l14_confirmed_only_sweeps_pending_reconcile_partial_guard_and_confirmed_alarms() {
+        let (chainstate, params, data_dir) = setup_regtest_chainstate_standard();
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
+        let mempool = Mutex::new(Mempool::new(4 * 1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(1_000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(16);
+
+        let dest = rpc_getnewaddress(&wallet, Vec::new())
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. M12 PQ Vault: 1 confirmed chainstate UTXO + 1 unconfirmed mempool-only dust UTXO.
+        let pq_created = rpc_createpqvault(&wallet, vec![], &params).expect("create pq vault");
+        let pq_addr = pq_created["address"].as_str().unwrap().to_string();
+        let pq_spk = address_to_script_pubkey(&pq_addr, params.network).unwrap();
+        let confirmed_op = OutPoint {
+            hash: [0x71; 32],
+            index: 0,
+        };
+        let mut batch = fluxd_storage::WriteBatch::new();
+        batch.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&confirmed_op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: 300_000_000,
+                script_pubkey: pq_spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(batch).unwrap();
+
+        // Inject an attacker's unconfirmed mempool dust output to the same PQ vault address.
+        let dust_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x72; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 10_000,
+                script_pubkey: pq_spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let dust_txid = dust_tx.txid().unwrap();
+        let dust_raw = dust_tx.consensus_encode().unwrap();
+        let dust_size = dust_raw.len();
+        mempool
+            .lock()
+            .unwrap()
+            .insert(crate::mempool::MempoolEntry {
+                txid: dust_txid,
+                tx: dust_tx,
+                raw: dust_raw,
+                time: 1_700_000_000,
+                height: 0,
+                fee: 1_000,
+                value_in: 11_000,
+                modified_size: dust_size,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints: vec![OutPoint {
+                    hash: [0x72; 32],
+                    index: 0,
+                }],
+                parents: Vec::new(),
+                sigops: 0,
+            })
+            .unwrap();
+
+        let rec = crate::pq_vault::PqVaultStore::load(&data_dir)
+            .unwrap()
+            .unwrap()
+            .vaults
+            .iter()
+            .find(|v| v.address == pq_addr)
+            .cloned()
+            .unwrap();
+        let plan = plan_pq_vault_sweep(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &rec,
+            &dest,
+            None,
+            10_000,
+            params.network,
+        )
+        .expect("plan confirmed-only PQ sweep");
+        // Must ONLY sweep the confirmed 3 FLUX UTXO (ignoring mempool dust!).
+        assert_eq!(plan.inputs_swept, 1);
+        assert_eq!(plan.total_in_zat, 300_000_000);
+        let outcome = sweep_pq_vault_record_with_plan(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            &rec,
+            &dest,
+            None,
+            10_000,
+            Some(&plan),
+            &params,
+            &tx_announce,
+        )
+        .expect("sweep confirmed-only PQ vault");
+        assert!(!outcome.archived);
+        assert!(outcome.pending_confirmation);
+
+        // Pending at broadcast, not yet archived.
+        let store_pending = crate::pq_vault::PqVaultStore::load(&data_dir)
+            .unwrap()
+            .unwrap();
+        let v_pending = store_pending
+            .vaults
+            .iter()
+            .find(|v| v.address == pq_addr)
+            .unwrap();
+        assert_eq!(
+            v_pending.pending_spend_txid.as_deref(),
+            Some(outcome.txid.as_str())
+        );
+        assert!(!v_pending.archived);
+        assert!(v_pending.spent_txid.is_none());
+
+        // Simulate mempool eviction while confirmed UTXO remains -> reconcile clears pending_spend_txid!
+        let sweep_hash = hash256_from_hex(&outcome.txid).unwrap();
+        mempool.lock().unwrap().remove(&sweep_hash);
+        let cleared =
+            reconcile_pq_vault_pending_spends(&chainstate, &mempool, &wallet, params.network)
+                .expect("reconcile after eviction");
+        assert!(cleared);
+        let store_evicted = crate::pq_vault::PqVaultStore::load(&data_dir)
+            .unwrap()
+            .unwrap();
+        let v_evicted = store_evicted
+            .vaults
+            .iter()
+            .find(|v| v.address == pq_addr)
+            .unwrap();
+        assert!(v_evicted.pending_spend_txid.is_none());
+        assert!(!v_evicted.archived);
+        assert!(v_evicted.spent_txid.is_none());
+
+        // 2. C-L8: Adding a second confirmed UTXO makes single-outpoint `spendpqvault` refuse
+        //    partial spend unless allow_partial=true is passed.
+        let sibling_op = OutPoint {
+            hash: [0x73; 32],
+            index: 0,
+        };
+        let mut batch2 = fluxd_storage::WriteBatch::new();
+        batch2.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&sibling_op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: 150_000_000,
+                script_pubkey: pq_spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(batch2).unwrap();
+
+        let partial_err = rpc_spendpqvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![
+                json!(hash256_to_hex(&confirmed_op.hash)),
+                json!(0),
+                json!(dest),
+                json!(2.9999),
+                pq_created["preimage"].clone(),
+                pq_created["redeemScript"].clone(),
+                json!(0.0001),
+                json!(false),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect_err("partial spendpqvault with sibling confirmed UTXO must fail without override");
+        assert!(partial_err.message.contains("sibling confirmed UTXO"));
+
+        // C-L15: spendpqvault rejects fee above 10 FLUX ceiling unless allowhighfees=true.
+        let pq_fee_err = rpc_spendpqvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![
+                json!(hash256_to_hex(&confirmed_op.hash)),
+                json!(0),
+                json!(dest),
+                json!(1.0),
+                pq_created["preimage"].clone(),
+                pq_created["redeemScript"].clone(),
+                json!(15.0),
+                json!(false),
+                json!(true),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect_err("spendpqvault above 10 FLUX fee ceiling must fail without allowhighfees");
+        assert!(pq_fee_err.message.contains("maximum safety ceiling"));
+
+        let forced_partial = rpc_spendpqvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![
+                json!(hash256_to_hex(&confirmed_op.hash)),
+                json!(0),
+                json!(dest),
+                json!(2.9999),
+                pq_created["preimage"].clone(),
+                pq_created["redeemScript"].clone(),
+                json!(0.0001),
+                json!(false),
+                json!(true),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect("forced partial spendpqvault must succeed with warning");
+        assert_eq!(forced_partial["siblingConfirmedUtxos"], json!(1));
+        assert!(forced_partial["partialSpendWarning"]
+            .as_str()
+            .is_some_and(|w| w.contains("Partial PQ vault spend forced")));
+
+        // 3. M12 + C-L14 Timelock confirmed-only sweep + confirmed on-chain spend alarm!
+        let claw = rpc_createpqclawbackvault(
+            &chainstate,
+            &wallet,
+            vec![json!(1u64), Value::Null, Value::Null, json!("m12-claw")],
+            &params,
+        )
+        .expect("create clawback");
+        let claw_addr = claw["address"].as_str().unwrap().to_string();
+        let claw_spk = bytes_from_hex(claw["scriptPubKey"].as_str().unwrap()).unwrap();
+        let claw_op = OutPoint {
+            hash: [0x74; 32],
+            index: 0,
+        };
+        let mut batch3 = fluxd_storage::WriteBatch::new();
+        batch3.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&claw_op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: 200_000_000,
+                script_pubkey: claw_spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(batch3).unwrap();
+
+        // Advance chain past unlock_locktime (1 -> height 2) so vault is expired and hot-spendable.
+        super::tests::extend_regtest_chain_to_height(&chainstate, &params, 2);
+
+        // Broadcast hot spend -> pending_spend_txid set, archived stays false, expired alarm STILL active!
+        let hot_spend = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![json!(claw_addr), json!("hot"), json!(dest), json!(10_000)],
+            &params,
+            &tx_announce,
+        )
+        .expect("broadcast hot spend");
+        let hot_tx_bytes = bytes_from_hex(hot_spend["hex"].as_str().unwrap()).unwrap();
+        let hot_tx = Transaction::consensus_decode(&hot_tx_bytes).unwrap();
+        let hot_txid = hot_tx.txid().unwrap();
+        assert_eq!(hot_spend["pendingConfirmation"], json!(true));
+        let alarms_pending = rpc_checkpqvaultalarms(&chainstate, &mempool, &wallet, vec![])
+            .expect("alarms while pending");
+        assert_eq!(alarms_pending["hasExpiredVaults"], json!(true));
+        assert!(alarms_pending["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["vault_address"] == json!(claw_addr) && a["confirmed"] == json!(false)));
+
+        // Mine the hot spend into a real confirmed block at height 3, remove from mempool, and
+        // verify C-L14 confirmed branch spend alarm AND M12 confirmation-tracked archival!
+        mempool.lock().unwrap().remove(&hot_txid);
+        let tip = chainstate.best_block().unwrap().unwrap();
+        let tip_entry = chainstate.header_entry(&tip.hash).unwrap().unwrap();
+        let next_h = tip.height + 1;
+        let next_time = tip_entry
+            .time
+            .saturating_add(params.consensus.pow_target_spacing.max(1) as u32);
+        let next_bits = chainstate
+            .next_work_required_bits(&tip.hash, next_h, next_time as i64, &params.consensus)
+            .unwrap();
+        let cb = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: {
+                    let mut s = vec![0x04];
+                    s.extend_from_slice(&next_h.to_le_bytes());
+                    s
+                },
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(next_h, &params.consensus) + 10_000,
+                script_pubkey: Vec::new(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let txs = vec![cb, hot_tx];
+        let txids: Vec<Hash256> = txs.iter().map(|t| t.txid().unwrap()).collect();
+        let mroot = crate::verify_chain::compute_merkle_root(&txids);
+        let header = fluxd_primitives::block::BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: tip.hash,
+            merkle_root: mroot,
+            final_sapling_root: chainstate.sapling_root().unwrap(),
+            time: next_time,
+            bits: next_bits,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let mut hbatch = fluxd_storage::WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&header),
+                &params.consensus,
+                &mut hbatch,
+                false,
+            )
+            .unwrap();
+        chainstate.commit_batch(hbatch).unwrap();
+        let block = Block {
+            header,
+            transactions: txs,
+        };
+        let block_bytes = block.consensus_encode().unwrap();
+        let connect_flags = ValidationFlags {
+            check_pow: false,
+            ..ValidationFlags::default()
+        };
+        let connect_batch = chainstate
+            .connect_block(
+                &block,
+                next_h,
+                &params,
+                &connect_flags,
+                true,
+                None,
+                None,
+                Some(block_bytes.as_slice()),
+                None,
+            )
+            .expect("connect block with timelock spend");
+        chainstate.commit_batch(connect_batch).unwrap();
+
+        let alarms_confirmed = rpc_checkpqvaultalarms(&chainstate, &mempool, &wallet, vec![])
+            .expect("alarms after confirmed block");
+        assert!(
+            alarms_confirmed["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| {
+                    a["vault_address"] == json!(claw_addr)
+                        && a["confirmed"] == json!(true)
+                        && a["block_height"] == json!(next_h as u32)
+                        && a["branch"] == json!("hot_delayed")
+                }),
+            "expected confirmed branch spend alert, got: {alarms_confirmed}"
+        );
+        let tl_after = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
+            .unwrap()
+            .unwrap();
+        let claw_rec = tl_after
+            .vaults
+            .iter()
+            .find(|v| v.address == claw_addr)
+            .unwrap();
+        assert!(claw_rec.archived);
+        assert!(claw_rec.pending_spend_txid.is_none());
+        assert_eq!(
+            claw_rec.spent_txid.as_deref(),
+            Some(hash256_to_hex(&hot_txid).as_str())
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn m13_c_l15_c_l17_c_l21_funding_convergence_dust_fee_caps_and_multisig_merge() {
+        let (chainstate, params, data_dir) = setup_regtest_chainstate_standard();
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
+        let mempool = Mutex::new(Mempool::new(4 * 1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(1_000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(8);
+
+        let own_addr = rpc_getnewaddress(&wallet, Vec::new())
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let own_spk = address_to_script_pubkey(&own_addr, params.network).unwrap();
+        let dest_addr = rpc_getnewaddress(&wallet, Vec::new())
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dest_spk = address_to_script_pubkey(&dest_addr, params.network).unwrap();
+
+        // 1. C-L17: Dropped dust change must NOT be double-charged when subtractFeeFromOutputs is set.
+        let dust_utxo_op = OutPoint {
+            hash: [0x81; 32],
+            index: 0,
+        };
+        let mut batch = fluxd_storage::WriteBatch::new();
+        batch.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&dust_utxo_op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: 100_200,
+                script_pubkey: own_spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(batch).unwrap();
+
+        let base_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: SAPLING_VERSION_GROUP_ID,
+            vin: Vec::new(),
+            vout: vec![TxOut {
+                value: 100_000, // leaves 200 zat dust change (< 546)
+                script_pubkey: dest_spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let base_hex = hex_bytes(&base_tx.consensus_encode().unwrap());
+        let funded = rpc_fundrawtransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &fee_estimator,
+            1,
+            &wallet,
+            vec![
+                json!(base_hex),
+                json!({
+                    "subtractFeeFromOutputs": [0],
+                    "minconf": 0,
+                }),
+            ],
+            &params,
+            FundTransactionControl::default(),
+        )
+        .expect("fundrawtransaction with dust + subtractFeeFromOutputs");
+        let funded_tx = Transaction::consensus_decode(
+            &bytes_from_hex(funded["hex"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let fee_zat = funded["fee_zat"].as_i64().unwrap();
+        let recipient_after = funded_tx.vout[0].value;
+        // Recipient should only have the size-based fee (~1000 zat) subtracted, NOT size_fee + 200.
+        // Total fee paid = size_fee + 200 (dust absorbed once), so (100_000 - recipient_after) + 200 == fee_zat.
+        let subtracted_from_recipient = 100_000 - recipient_after;
+        assert_eq!(subtracted_from_recipient + 200, fee_zat);
+        assert!(subtracted_from_recipient <= 1_000);
+
+        // 2. M13: >512 tiny inputs must return explicit non-convergence error rather than losing change.
+        let mut many_batch = fluxd_storage::WriteBatch::new();
+        many_batch.delete(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&dust_utxo_op).as_bytes(),
+        );
+        for i in 0u32..525 {
+            let mut h = [0x82u8; 32];
+            h[0..4].copy_from_slice(&i.to_le_bytes());
+            let op = OutPoint { hash: h, index: 0 };
+            many_batch.put(
+                fluxd_storage::Column::Utxo,
+                fluxd_chainstate::utxo::OutPointKey::new(&op).as_bytes(),
+                fluxd_chainstate::utxo::UtxoEntry {
+                    value: 10_000,
+                    script_pubkey: own_spk.clone(),
+                    height: 0,
+                    is_coinbase: false,
+                }
+                .encode(),
+            );
+        }
+        chainstate.commit_batch(many_batch).unwrap();
+        let big_tx = Transaction {
+            vout: vec![TxOut {
+                value: 515 * 10_000,
+                script_pubkey: dest_spk.clone(),
+            }],
+            ..base_tx.clone()
+        };
+        let big_hex = hex_bytes(&big_tx.consensus_encode().unwrap());
+        let conv_err = rpc_fundrawtransaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &fee_estimator,
+            1,
+            &wallet,
+            vec![json!(big_hex), json!({"minconf": 0})],
+            &params,
+            FundTransactionControl::default(),
+        )
+        .expect_err("funding requiring >512 inputs must fail convergence");
+        assert!(conv_err.message.contains("did not converge"));
+
+        // 3. C-L15: Absolute fee ceiling works even when minrelaytxfee == 0.
+        let high_fee_op = OutPoint {
+            hash: [0x83; 32],
+            index: 0,
+        };
+        let mut hf_batch = fluxd_storage::WriteBatch::new();
+        hf_batch.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&high_fee_op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: 20 * COIN,
+                script_pubkey: own_spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(hf_batch).unwrap();
+        let hf_unsigned = Transaction {
+            vin: vec![TxIn {
+                prevout: high_fee_op.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 5 * COIN, // 15 FLUX fee (> 10 FLUX MAX_SAFE_TX_FEE_ZAT)
+                script_pubkey: dest_spk.clone(),
+            }],
+            ..base_tx.clone()
+        };
+        let hf_signed = rpc_signrawtransaction(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!(hex_bytes(&hf_unsigned.consensus_encode().unwrap()))],
+            &params,
+        )
+        .expect("sign high fee tx");
+        assert_eq!(hf_signed["complete"], json!(true));
+        let zero_relay_policy = MempoolPolicy::standard(0, true);
+        let hf_err = rpc_sendrawtransaction(
+            &chainstate,
+            &mempool,
+            &zero_relay_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            vec![hf_signed["hex"].clone()],
+            &params,
+            &tx_announce,
+        )
+        .expect_err("15 FLUX fee must be rejected even with minrelaytxfee=0");
+        assert!(hf_err.message.contains("absurdly high fees"));
+        let hf_ok = rpc_sendrawtransaction(
+            &chainstate,
+            &mempool,
+            &zero_relay_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            vec![hf_signed["hex"].clone(), json!(true)],
+            &params,
+            &tx_announce,
+        )
+        .expect("allowhighfees=true overrides absurd fee cap");
+        assert!(hf_ok.as_str().is_some());
+
+        // 4. C-L21: Multisig signature merging (both forward and reverse signing order) AND
+        //    rejection of contradictory prevtxs overrides against chainstate.
+        let dir_a = super::tests::temp_data_dir("fluxd-cl21-a");
+        let dir_b = super::tests::temp_data_dir("fluxd-cl21-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let wallet_a = Mutex::new(Wallet::load_or_create(&dir_a, params.network).unwrap());
+        let wallet_b = Mutex::new(Wallet::load_or_create(&dir_b, params.network).unwrap());
+        let addr_a = wallet_a.lock().unwrap().generate_new_address(true).unwrap();
+        let addr_b = wallet_b.lock().unwrap().generate_new_address(true).unwrap();
+        let spk_a = address_to_script_pubkey(&addr_a, params.network).unwrap();
+        let spk_b = address_to_script_pubkey(&addr_b, params.network).unwrap();
+        let pk_a = wallet_a
+            .lock()
+            .unwrap()
+            .pubkey_bytes_for_p2pkh_script_pubkey(&spk_a)
+            .unwrap()
+            .unwrap();
+        let pk_b = wallet_b
+            .lock()
+            .unwrap()
+            .pubkey_bytes_for_p2pkh_script_pubkey(&spk_b)
+            .unwrap()
+            .unwrap();
+        let msig = rpc_createmultisig(
+            &wallet_a,
+            vec![json!(2), json!([hex_bytes(&pk_a), hex_bytes(&pk_b)])],
+            &params,
+        )
+        .expect("createmultisig");
+        let msig_addr = msig["address"].as_str().unwrap().to_string();
+        let msig_spk = address_to_script_pubkey(&msig_addr, params.network).unwrap();
+        let msig_rs_hex = msig["redeemScript"].as_str().unwrap().to_string();
+        let msig_op = OutPoint {
+            hash: [0x84; 32],
+            index: 0,
+        };
+        let mut msig_batch = fluxd_storage::WriteBatch::new();
+        msig_batch.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&msig_op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: 2 * COIN,
+                script_pubkey: msig_spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(msig_batch).unwrap();
+
+        let msig_tx = Transaction {
+            vin: vec![TxIn {
+                prevout: msig_op.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 2 * COIN - 10_000,
+                script_pubkey: dest_spk,
+            }],
+            ..base_tx
+        };
+        let msig_tx_hex = hex_bytes(&msig_tx.consensus_encode().unwrap());
+        let valid_prevtx = json!([{
+            "txid": hash256_to_hex(&msig_op.hash),
+            "vout": 0,
+            "scriptPubKey": hex_bytes(&msig_spk),
+            "redeemScript": msig_rs_hex,
+            "amount": amount_to_value(2 * COIN),
+        }]);
+
+        // Contradictory amount override against known chainstate UTXO MUST be rejected.
+        let bad_amount_prevtx = json!([{
+            "txid": hash256_to_hex(&msig_op.hash),
+            "vout": 0,
+            "scriptPubKey": hex_bytes(&msig_spk),
+            "redeemScript": msig_rs_hex,
+            "amount": amount_to_value(99 * COIN),
+        }]);
+        let mismatch_err = rpc_signrawtransaction(
+            &chainstate,
+            &mempool,
+            &wallet_a,
+            vec![json!(msig_tx_hex), bad_amount_prevtx],
+            &params,
+        )
+        .expect_err("contradictory prevtx amount must fail");
+        assert_eq!(mismatch_err.code, RPC_INVALID_PARAMETER);
+        assert!(mismatch_err.message.contains("mismatch"));
+
+        // Sign in REVERSE order: Wallet B (slot 1) first, then Wallet A (slot 0) merges in order!
+        let partial_b = rpc_signrawtransaction(
+            &chainstate,
+            &mempool,
+            &wallet_b,
+            vec![json!(msig_tx_hex), valid_prevtx.clone()],
+            &params,
+        )
+        .expect("partial sign by wallet B");
+        assert_eq!(partial_b["complete"], json!(false));
+
+        let merged_ab = rpc_signrawtransaction(
+            &chainstate,
+            &mempool,
+            &wallet_a,
+            vec![partial_b["hex"].clone(), valid_prevtx],
+            &params,
+        )
+        .expect("merge sign by wallet A");
+        assert_eq!(merged_ab["complete"], json!(true));
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn c_l1_c_l3_c_l4_c_l5_c_l7_c_l9_c_l11_wallet_and_vault_hardening_guards() {
+        let (chainstate, params, data_dir) = setup_regtest_chainstate_standard();
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
+        let mempool = Mutex::new(Mempool::new(4 * 1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(1_000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(8);
+
+        let dest = rpc_getnewaddress(&wallet, Vec::new())
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. C-L3 & C-L5 unsynced guard on Mainnet:
+        let mainnet_dir = super::tests::temp_data_dir("fluxd-cl3-cl5-mainnet");
+        fs::create_dir_all(&mainnet_dir).unwrap();
+        let m_blocks = fluxd_chainstate::flatfiles::FlatFileStore::new(
+            mainnet_dir.join("blocks"),
+            1024 * 1024,
+        )
+        .unwrap();
+        let m_undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
+            mainnet_dir.join("blocks"),
+            "undo",
+            1024 * 1024,
+        )
+        .unwrap();
+        let m_chainstate = ChainState::new(
+            Arc::new(fluxd_storage::memory::MemoryStore::new()),
+            m_blocks,
+            m_undo,
+        );
+        let m_params = fluxd_consensus::params::chain_params(Network::Mainnet);
+        let m_wallet = Mutex::new(Wallet::load_or_create(&mainnet_dir, Network::Mainnet).unwrap());
+        let _ = rpc_createpqvault(&m_wallet, vec![], &m_params).expect("create det pq vault");
+        let rot_err = rpc_getpqseed(
+            &m_chainstate,
+            &mempool,
+            &m_wallet,
+            vec![json!(true)],
+            &m_params,
+        )
+        .expect_err("unsynced mainnet node must reject PQ seed rotation");
+        assert_eq!(rot_err.code, RPC_CLIENT_IN_INITIAL_DOWNLOAD);
+        let inh_unsynced = rpc_createpqinheritancevault(
+            &m_chainstate,
+            &m_wallet,
+            vec![json!(4_000_000_000u64)],
+            &m_params,
+        )
+        .expect_err("unsynced mainnet node must reject inheritance vault creation");
+        assert_eq!(inh_unsynced.code, RPC_CLIENT_IN_INITIAL_DOWNLOAD);
+        let _ = fs::remove_dir_all(&mainnet_dir);
+
+        // 2. C-L4: Recovery without addressindex surfaces warning and never resets next_single_index
+        //    below known archived/spent deterministic indices.
+        for _ in 0..3 {
+            let _ = rpc_createpqvault(&wallet, vec![], &params).expect("create det pq");
+        }
+        {
+            let mut pq_store = crate::pq_vault::PqVaultStore::load(&data_dir)
+                .unwrap()
+                .unwrap();
+            for v in &mut pq_store.vaults {
+                v.archived = true;
+            }
+            pq_store.next_single_index = 1; // artificially lowered below highest known index (2)
+            pq_store.save(&data_dir).unwrap();
+        }
+        let rec_res = rpc_recoverpqvaults(&chainstate, &mempool, &wallet, vec![], &params)
+            .expect("recoverpqvaults without addressindex");
+        assert_eq!(rec_res["addressIndexEnabled"], json!(false));
+        assert!(rec_res["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("addressindex is disabled")));
+        let pq_after_rec = crate::pq_vault::PqVaultStore::load(&data_dir)
+            .unwrap()
+            .unwrap();
+        assert!(pq_after_rec.next_single_index >= 3);
+
+        // 3. C-L1, C-L7, C-L15 on SSP (while chain tip is height 0 so direct UTXO mutations
+        //    are scanned without tip-indexed scan cache):
+        let _ = rpc_sspinit(&wallet, vec![], &params).expect("sspinit");
+        let phone1 = crate::ssp::SspVaultState::from_seed(&[0x91; 32], None).unwrap();
+        let phone2 = crate::ssp::SspVaultState::from_seed(&[0x92; 32], None).unwrap();
+        let paired1 = rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![
+                json!(phone1.wallet_btc_xpub),
+                json!(phone1.wallet_flux_xpub),
+            ],
+            &params,
+        )
+        .expect("pair phone1");
+        let ssp_addr0 = paired1["fluxAddresses"][0]["address"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ssp_spk0 = address_to_script_pubkey(&ssp_addr0, params.network).unwrap();
+
+        // C-L7: Refuses overwriting already-paired cosigner without force.
+        assert!(rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![
+                json!(phone2.wallet_btc_xpub),
+                json!(phone2.wallet_flux_xpub)
+            ],
+            &params,
+        )
+        .is_err());
+
+        // Fund SSP address #0 with an exact 1,000 FLUX Cumulus collateral UTXO!
+        let coll_op = OutPoint {
+            hash: [0x93; 32],
+            index: 0,
+        };
+        let mut coll_batch = fluxd_storage::WriteBatch::new();
+        coll_batch.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&coll_op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: crate::coin_control::CUMULUS_COLLATERAL_ZAT,
+                script_pubkey: ssp_spk0,
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(coll_batch).unwrap();
+
+        // C-L7: Even WITH force=true, overwriting a FUNDED SSP cosigner must be refused!
+        let funded_ow = rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![
+                json!(phone2.wallet_btc_xpub),
+                json!(phone2.wallet_flux_xpub),
+                json!(true),
+            ],
+            &params,
+        )
+        .expect_err("must refuse overwriting funded SSP cosigner even with force");
+        assert!(funded_ow.message.contains("Refusing to overwrite"));
+
+        // C-L1: sspsend auto & explicit must refuse spending FluxNode collateral unless allow_locked=true!
+        let coll_auto_err = rpc_sspsend(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![json!(dest), json!(1.0), json!(0.0001), json!(false)],
+            &params,
+            &tx_announce,
+        )
+        .expect_err("sspsend auto must protect FluxNode collateral UTXO");
+        assert_eq!(coll_auto_err.code, RPC_WALLET_ERROR);
+        assert!(coll_auto_err.message.contains("FluxNode collateral"));
+
+        let coll_exp_err = rpc_sspsend(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![
+                json!(hash256_to_hex(&coll_op.hash)),
+                json!(0),
+                json!(dest),
+                json!(1.0),
+                json!(0),
+                json!(0.0001),
+                json!(false),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect_err("sspsend explicit must protect FluxNode collateral UTXO");
+        assert_eq!(coll_exp_err.code, RPC_WALLET_ERROR);
+
+        // C-L15: sspsend rejects fee > 10 FLUX unless allow_high_fees=true.
+        let ssp_fee_err = rpc_sspsend(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![
+                json!(dest),
+                json!(1.0),
+                json!(15.0),
+                json!(false),
+                json!(true),
+                json!(false),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect_err("sspsend must enforce fee cap");
+        assert_eq!(ssp_fee_err.code, RPC_INVALID_PARAMETER);
+        assert!(ssp_fee_err.message.contains("exceeds maximum safety cap"));
+
+        // With allow_locked=true and normal fee, sspsend succeeds.
+        assert!(rpc_sspsend(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &wallet,
+            vec![
+                json!(dest),
+                json!(1.0),
+                json!(0.0001),
+                json!(false),
+                json!(true),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .is_ok());
+
+        // Remove UTXO -> unfunded SSP cosigner overwrite succeeds with force=true!
+        let mut del_batch = fluxd_storage::WriteBatch::new();
+        del_batch.delete(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&coll_op).as_bytes(),
+        );
+        chainstate.commit_batch(del_batch).unwrap();
+        let re_paired = rpc_ssppair(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![
+                json!(phone2.wallet_btc_xpub),
+                json!(phone2.wallet_flux_xpub),
+                json!(true),
+            ],
+            &params,
+        )
+        .expect("unfunded forced ssppair overwrite succeeds");
+        assert_eq!(re_paired["pairedFlux"], json!(true));
+
+        // 4. C-L5: Past block height and past UNIX timestamp rejected unless overridden.
+        super::tests::extend_regtest_chain_to_height(&chainstate, &params, 5);
+        assert!(
+            rpc_createpqinheritancevault(&chainstate, &wallet, vec![json!(5)], &params).is_err()
+        );
+        assert!(rpc_createpqinheritancevault(
+            &chainstate,
+            &wallet,
+            vec![json!(1_000_000_000u64)],
+            &params
+        )
+        .is_err());
+        assert!(rpc_createpqinheritancevault(
+            &chainstate,
+            &wallet,
+            vec![json!(5), Value::Null, Value::Null, Value::Null, json!(true)],
+            &params,
+        )
+        .is_ok());
+
+        // 4. C-L9: backupwallet includes coin_control.json and pq_vault.json.bak.* files.
+        wallet
+            .lock()
+            .unwrap()
+            .lock_outpoints_with_reason(vec![coll_op], "test-backup-lock")
+            .expect("write coin_control.json");
+        let _ = rpc_getpqseed(&chainstate, &mempool, &wallet, vec![json!(true)], &params)
+            .expect("rotate pq seed creates backup file");
+        let pq_baks = crate::pq_vault::pq_vault_backup_paths(&data_dir).unwrap();
+        assert!(!pq_baks.is_empty());
+
+        let bak_dir = super::tests::temp_data_dir("fluxd-cl9-backup");
+        fs::create_dir_all(&bak_dir).unwrap();
+        let bak_target = bak_dir.join("wallet-full.bak");
+        rpc_backupwallet(
+            &wallet,
+            vec![json!(bak_target.to_string_lossy().to_string())],
+        )
+        .expect("backupwallet with coin_control and pq backups");
+        let cc_bak = sibling_backup_path(&bak_target, crate::coin_control::COIN_CONTROL_FILE_NAME);
+        assert!(cc_bak.exists(), "coin_control.json sibling backup missing");
+        assert_eq!(
+            fs::read(&cc_bak).unwrap(),
+            fs::read(data_dir.join(crate::coin_control::COIN_CONTROL_FILE_NAME)).unwrap()
+        );
+        for src_bak in &pq_baks {
+            let name = src_bak.file_name().unwrap().to_str().unwrap();
+            let dst_bak = sibling_backup_path(&bak_target, name);
+            assert!(
+                dst_bak.exists(),
+                "pq backup sibling {} missing",
+                dst_bak.display()
+            );
+            assert_eq!(fs::read(&dst_bak).unwrap(), fs::read(src_bak).unwrap());
+        }
+
+        // 5. C-L11: importwallet & z_importwallet reject non-regular files and >64 MiB files.
+        let dir_err_1 = rpc_importwallet(
+            &chainstate,
+            &wallet,
+            vec![json!(bak_dir.to_string_lossy().to_string())],
+        )
+        .expect_err("importwallet must reject directory");
+        assert!(dir_err_1.message.contains("regular file"));
+        let dir_err_2 = rpc_zimportwallet(
+            &wallet,
+            vec![json!(bak_dir.to_string_lossy().to_string())],
+            &params,
+        )
+        .expect_err("z_importwallet must reject directory");
+        assert!(dir_err_2.message.contains("regular file"));
+
+        let huge_path = bak_dir.join("huge.dump");
+        {
+            let f = fs::File::create(&huge_path).unwrap();
+            f.set_len(MAX_WALLET_IMPORT_FILE_BYTES + 1).unwrap();
+        }
+        let size_err_1 = rpc_importwallet(
+            &chainstate,
+            &wallet,
+            vec![json!(huge_path.to_string_lossy().to_string())],
+        )
+        .expect_err("importwallet must reject >64 MiB file");
+        assert!(size_err_1.message.contains("exceeds maximum allowed size"));
+        let size_err_2 = rpc_zimportwallet(
+            &wallet,
+            vec![json!(huge_path.to_string_lossy().to_string())],
+            &params,
+        )
+        .expect_err("z_importwallet must reject >64 MiB file");
+        assert!(size_err_2.message.contains("exceeds maximum allowed size"));
+
+        let _ = fs::remove_dir_all(&bak_dir);
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

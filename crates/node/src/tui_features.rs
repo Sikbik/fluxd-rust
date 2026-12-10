@@ -12,9 +12,9 @@ use fluxd_storage::KeyValueStore;
 
 use crate::mempool::{Mempool, MempoolPolicy};
 use crate::pq_timelock::{
-    expired_vault_warning, is_timelock_expired, scan_mempool_for_vault_alerts, LocktimeKind,
-    PqTimelockVaultKind, PqTimelockVaultRecord, PqTimelockVaultStore, PqVaultSpendAlert,
-    TimelockSpendBranch,
+    expired_vault_warning, is_timelock_expired, scan_mempool_snapshot_for_vault_alerts,
+    snapshot_mempool_for_vault_alerts, LocktimeKind, PqTimelockVaultKind, PqTimelockVaultRecord,
+    PqTimelockVaultStore, PqVaultSpendAlert, TimelockSpendBranch,
 };
 use crate::tx_sim::{
     decode_sim_transaction, simulate_decoded_transaction_with_options, SimMempoolSnapshot,
@@ -120,8 +120,12 @@ pub(crate) fn load_timelock_snapshot(
 
     let mut alerts = Vec::new();
     if let Some(mp_mutex) = mempool {
-        if let Ok(mp) = mp_mutex.lock() {
-            alerts = scan_mempool_for_vault_alerts(&store.vaults, &mp, |_| None);
+        let snapshot = mp_mutex
+            .lock()
+            .ok()
+            .map(|mp| snapshot_mempool_for_vault_alerts(&mp));
+        if let Some(snapshot) = snapshot {
+            alerts = scan_mempool_snapshot_for_vault_alerts(&store.vaults, &snapshot, |_| None);
         }
     }
 

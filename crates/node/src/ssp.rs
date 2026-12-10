@@ -738,6 +738,9 @@ pub struct PqVaultRecord {
     pub archived: bool,
     #[serde(default)]
     pub spent_txid: Option<String>,
+    /// Broadcast spend txid awaiting on-chain confirmation before marking spent/archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_spend_txid: Option<String>,
     /// Deterministic HMAC-SHA256 derivation index from `master_seed_hex` (`None` = legacy random vault).
     #[serde(default)]
     pub derivation_index: Option<u32>,
@@ -1430,6 +1433,7 @@ mod tests {
             created_at: 100,
             archived: false,
             spent_txid: None,
+            pending_spend_txid: None,
             derivation_index: None,
         });
         state.pq_vaults.push(PqVaultRecord {
@@ -1445,6 +1449,7 @@ mod tests {
             created_at: 101,
             archived: false,
             spent_txid: None,
+            pending_spend_txid: None,
             derivation_index: Some(0),
         });
         assert!(!state.is_sealed());

@@ -759,14 +759,28 @@ pub fn expired_vault_warning(
     current_height: u32,
     current_time: u64,
 ) -> Option<String> {
-    if vault.spent_txid.is_some()
-        || !is_timelock_expired(
-            vault.locktime,
-            vault.locktime_kind,
-            current_height,
-            current_time,
-        )
-    {
+    expired_vault_warning_with_balance(vault, current_height, current_time, None)
+}
+
+/// Returns an operator warning for an expired/unlocked timelock vault, keeping the alarm active
+/// whenever `confirmed_balance_zat` is `Some(bal)` with `bal > 0` even if a spend was broadcast
+/// or previously marked spent.
+pub fn expired_vault_warning_with_balance(
+    vault: &PqTimelockVaultRecord,
+    current_height: u32,
+    current_time: u64,
+    confirmed_balance_zat: Option<i64>,
+) -> Option<String> {
+    let has_confirmed_funds = confirmed_balance_zat.is_some_and(|bal| bal > 0);
+    if !has_confirmed_funds && vault.spent_txid.is_some() {
+        return None;
+    }
+    if !is_timelock_expired(
+        vault.locktime,
+        vault.locktime_kind,
+        current_height,
+        current_time,
+    ) {
         return None;
     }
     match vault.kind {
@@ -1001,7 +1015,7 @@ pub fn sign_pq_timelock_spend(
 // Mempool Vault Spend Alarm (`scan_mempool_for_vault_alerts`)
 // ---------------------------------------------------------------------------
 
-/// Alert raised when a pending mempool transaction spends a tracked PQ timelock vault UTXO.
+/// Alert raised when a mempool or confirmed transaction spends a tracked PQ timelock vault UTXO.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PqVaultSpendAlert {
     pub vault_address: String,
@@ -1018,7 +1032,129 @@ pub struct PqVaultSpendAlert {
     pub tx_lock_time: u32,
     pub vault_locktime: u32,
     pub fee_zat: i64,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_height: Option<u32>,
     pub message: String,
+}
+
+/// Lock-free snapshot of mempool transaction inputs captured before releasing the mempool mutex.
+#[derive(Clone, Debug)]
+pub struct MempoolVaultInputSnapshot {
+    pub input_index: usize,
+    pub prevout: OutPoint,
+    pub script_sig: Vec<u8>,
+    pub mempool_prevout: Option<(Vec<u8>, i64)>,
+}
+
+/// Lock-free snapshot of a single mempool transaction for vault spend alarm scanning.
+#[derive(Clone, Debug)]
+pub struct MempoolVaultTxSnapshot {
+    pub txid: Hash256,
+    pub lock_time: u32,
+    pub fee: i64,
+    pub inputs: Vec<MempoolVaultInputSnapshot>,
+}
+
+/// Complete mempool snapshot captured under the mempool mutex so chainstate lookups run lock-free.
+#[derive(Clone, Debug, Default)]
+pub struct MempoolVaultScanSnapshot {
+    pub tx_count: usize,
+    pub txs: Vec<MempoolVaultTxSnapshot>,
+}
+
+/// Captures mempool transaction inputs and in-mempool prevouts so callers can immediately release
+/// the mempool mutex before running chainstate UTXO lookups.
+pub fn snapshot_mempool_for_vault_alerts(mempool: &Mempool) -> MempoolVaultScanSnapshot {
+    let tx_count = mempool.size();
+    let mut txs = Vec::with_capacity(tx_count);
+    for entry in mempool.entries() {
+        let mut inputs = Vec::with_capacity(entry.tx.vin.len());
+        for (input_index, txin) in entry.tx.vin.iter().enumerate() {
+            let mempool_prevout = mempool
+                .prevout(&txin.prevout)
+                .map(|p| (p.script_pubkey, p.value));
+            inputs.push(MempoolVaultInputSnapshot {
+                input_index,
+                prevout: txin.prevout.clone(),
+                script_sig: txin.script_sig.clone(),
+                mempool_prevout,
+            });
+        }
+        txs.push(MempoolVaultTxSnapshot {
+            txid: entry.txid,
+            lock_time: entry.tx.lock_time,
+            fee: entry.fee,
+            inputs,
+        });
+    }
+    MempoolVaultScanSnapshot {
+        tx_count: mempool.size(),
+        txs,
+    }
+}
+
+/// Builds a `PqVaultSpendAlert` for a confirmed on-chain spend of a tracked PQ timelock vault.
+#[allow(clippy::too_many_arguments)]
+pub fn build_confirmed_vault_spend_alert(
+    vault: &PqTimelockVaultRecord,
+    txid: &Hash256,
+    block_height: u32,
+    input_index: usize,
+    prevout: &OutPoint,
+    value_zat: Option<i64>,
+    tx_lock_time: u32,
+    branch: TimelockSpendBranch,
+) -> PqVaultSpendAlert {
+    let txid_hex = display_hash256_hex(txid);
+    let (severity, message) = match branch {
+        TimelockSpendBranch::HotDelayed => (
+            "critical",
+            format!(
+                "Confirmed hot delayed branch spend detected in block {} for clawback vault {} (tx {}, tx lock_time {}, vault unlock locktime {}).",
+                block_height, vault.address, txid_hex, tx_lock_time, vault.locktime
+            ),
+        ),
+        TimelockSpendBranch::Heir => (
+            "high",
+            format!(
+                "Confirmed heir branch spend detected in block {} for inheritance vault {} (tx {}, tx lock_time {}, vault locktime {}).",
+                block_height, vault.address, txid_hex, tx_lock_time, vault.locktime
+            ),
+        ),
+        TimelockSpendBranch::Emergency => (
+            "info",
+            format!(
+                "Confirmed emergency cold branch spend detected in block {} for clawback vault {} (tx {}).",
+                block_height, vault.address, txid_hex
+            ),
+        ),
+        TimelockSpendBranch::Owner => (
+            "info",
+            format!(
+                "Confirmed owner immediate branch spend detected in block {} for inheritance vault {} (tx {}).",
+                block_height, vault.address, txid_hex
+            ),
+        ),
+    };
+    PqVaultSpendAlert {
+        vault_address: vault.address.clone(),
+        label: vault.label.clone(),
+        vault_kind: vault.kind,
+        branch,
+        severity: severity.to_string(),
+        txid: txid_hex,
+        input_index,
+        spent_outpoint: format!("{}:{}", display_hash256_hex(&prevout.hash), prevout.index),
+        value_zat,
+        tx_lock_time,
+        vault_locktime: vault.locktime,
+        fee_zat: 0,
+        confirmed: true,
+        block_height: Some(block_height),
+        message,
+    }
 }
 
 fn display_hash256_hex(hash: &Hash256) -> String {
@@ -1108,15 +1244,17 @@ pub fn detect_timelock_spend_branch(
     })
 }
 
-/// Scans every transaction in `mempool` for inputs spending any tracked PQ timelock vault
-/// UTXO and reports which branch (`Owner`/`Heir` or `Emergency`/`HotDelayed`) is being exercised.
-///
-/// `lookup_prevout` optionally resolves confirmed UTXO `(script_pubkey, value_zat)` for
-/// outpoints not created inside the mempool itself; even when a prevout is unavailable,
-/// the scanner still detects tracked vaults from the P2SH `redeemScript` in `scriptSig`.
-pub fn scan_mempool_for_vault_alerts<F>(
+/// Extracts the trailing P2SH `scriptPubKey` implied by a push-only `scriptSig`, if valid.
+pub fn p2sh_script_pubkey_from_script_sig(script_sig: &[u8]) -> Option<Vec<u8>> {
+    let items = parse_push_only_items(script_sig)?;
+    let redeem = items.last()?;
+    Some(pq_vault_script_pubkey(redeem))
+}
+
+/// Scans a pre-captured mempool snapshot for inputs spending any tracked PQ timelock vault UTXO.
+pub fn scan_mempool_snapshot_for_vault_alerts<F>(
     vaults: &[PqTimelockVaultRecord],
-    mempool: &Mempool,
+    snapshot: &MempoolVaultScanSnapshot,
     lookup_prevout: F,
 ) -> Vec<PqVaultSpendAlert>
 where
@@ -1138,19 +1276,19 @@ where
     }
 
     let mut alerts = Vec::new();
-    for entry in mempool.entries() {
+    for entry in &snapshot.txs {
         let txid_hex = display_hash256_hex(&entry.txid);
-        for (input_index, txin) in entry.tx.vin.iter().enumerate() {
-            let prevout_info = mempool
-                .prevout(&txin.prevout)
-                .map(|p| (p.script_pubkey, p.value))
-                .or_else(|| lookup_prevout(&txin.prevout));
+        for input in &entry.inputs {
+            let prevout_info = input
+                .mempool_prevout
+                .clone()
+                .or_else(|| lookup_prevout(&input.prevout));
 
             let matched_from_prevout = prevout_info
                 .as_ref()
                 .and_then(|(spk, _)| spk_to_vault.get(spk).copied());
 
-            let items = parse_push_only_items(&txin.script_sig);
+            let items = parse_push_only_items(&input.script_sig);
             let matched_from_script =
                 items
                     .as_ref()
@@ -1164,26 +1302,27 @@ where
                 continue;
             };
 
-            let branch = detect_timelock_spend_branch(&txin.script_sig, vault.kind).unwrap_or(
-                match vault.kind {
+            let branch =
+                detect_timelock_spend_branch(&input.script_sig, vault.kind).unwrap_or(match vault
+                    .kind
+                {
                     PqTimelockVaultKind::Inheritance => TimelockSpendBranch::Heir,
                     PqTimelockVaultKind::Clawback => TimelockSpendBranch::HotDelayed,
-                },
-            );
+                });
 
             let (severity, message) = match branch {
                 TimelockSpendBranch::HotDelayed => (
                     "critical",
                     format!(
                         "Hot delayed branch spend detected in mempool for clawback vault {} (unlock locktime {} is already unlocked; tx lock_time {}). Flux mempool rejects conflicting spends, so an emergency transaction cannot replace an in-flight mempool spend. Clawback theft protection requires keeping the emergency key offline and sweeping before unlock locktime {} (or moving funds out before expiry); never deposit new funds into an expired clawback vault.",
-                        vault.address, vault.locktime, entry.tx.lock_time, vault.locktime
+                        vault.address, vault.locktime, entry.lock_time, vault.locktime
                     ),
                 ),
                 TimelockSpendBranch::Heir => (
                     "high",
                     format!(
                         "Heir branch spend detected in mempool for inheritance vault {} (locktime {} is already unlocked; tx lock_time {}). Flux mempool rejects conflicting spends, so an owner transaction cannot replace an already-broadcast mempool spend. Inheritance rollover must be completed with the owner branch before locktime {} expires.",
-                        vault.address, vault.locktime, entry.tx.lock_time, vault.locktime
+                        vault.address, vault.locktime, entry.lock_time, vault.locktime
                     ),
                 ),
                 TimelockSpendBranch::Emergency => (
@@ -1209,16 +1348,18 @@ where
                 branch,
                 severity: severity.to_string(),
                 txid: txid_hex.clone(),
-                input_index,
+                input_index: input.input_index,
                 spent_outpoint: format!(
                     "{}:{}",
-                    display_hash256_hex(&txin.prevout.hash),
-                    txin.prevout.index
+                    display_hash256_hex(&input.prevout.hash),
+                    input.prevout.index
                 ),
                 value_zat: prevout_info.map(|(_, v)| v),
-                tx_lock_time: entry.tx.lock_time,
+                tx_lock_time: entry.lock_time,
                 vault_locktime: vault.locktime,
                 fee_zat: entry.fee,
+                confirmed: false,
+                block_height: None,
                 message,
             });
         }
@@ -1230,6 +1371,24 @@ where
             .then_with(|| a.input_index.cmp(&b.input_index))
     });
     alerts
+}
+
+/// Scans every transaction in `mempool` for inputs spending any tracked PQ timelock vault
+/// UTXO and reports which branch (`Owner`/`Heir` or `Emergency`/`HotDelayed`) is being exercised.
+///
+/// `lookup_prevout` optionally resolves confirmed UTXO `(script_pubkey, value_zat)` for
+/// outpoints not created inside the mempool itself; even when a prevout is unavailable,
+/// the scanner still detects tracked vaults from the P2SH `redeemScript` in `scriptSig`.
+pub fn scan_mempool_for_vault_alerts<F>(
+    vaults: &[PqTimelockVaultRecord],
+    mempool: &Mempool,
+    lookup_prevout: F,
+) -> Vec<PqVaultSpendAlert>
+where
+    F: Fn(&OutPoint) -> Option<(Vec<u8>, i64)>,
+{
+    let snapshot = snapshot_mempool_for_vault_alerts(mempool);
+    scan_mempool_snapshot_for_vault_alerts(vaults, &snapshot, lookup_prevout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1270,6 +1429,10 @@ pub struct PqTimelockVaultRecord {
     pub spent_txid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spent_branch: Option<TimelockSpendBranch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_spend_txid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_spend_branch: Option<TimelockSpendBranch>,
 }
 
 impl Drop for PqTimelockVaultRecord {
@@ -2101,6 +2264,8 @@ mod tests {
                 archived: false,
                 spent_txid: None,
                 spent_branch: None,
+                pending_spend_txid: None,
+                pending_spend_branch: None,
             },
             PqTimelockVaultRecord {
                 kind: PqTimelockVaultKind::Clawback,
@@ -2123,6 +2288,8 @@ mod tests {
                 archived: false,
                 spent_txid: None,
                 spent_branch: None,
+                pending_spend_txid: None,
+                pending_spend_branch: None,
             },
         ];
 
@@ -2283,6 +2450,8 @@ mod tests {
             archived: false,
             spent_txid: None,
             spent_branch: None,
+            pending_spend_txid: None,
+            pending_spend_branch: None,
         });
         store.save_with_wallet(&dir, &wallet).unwrap();
 
