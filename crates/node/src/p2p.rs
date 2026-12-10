@@ -703,16 +703,25 @@ pub(crate) fn is_unsafe_terminal_char(ch: char) -> bool {
         )
 }
 
+fn socks5_isolation_mode() -> crate::socks5::StreamIsolationMode {
+    if crate::configured_p2p_proxy_is_tor() {
+        crate::socks5::StreamIsolationMode::RequireRfc1929
+    } else {
+        crate::socks5::StreamIsolationMode::PreferRfc1929WithWarning
+    }
+}
+
 async fn open_outbound_tcp(
     addr: SocketAddr,
     proxy: Option<SocketAddr>,
 ) -> Result<(TcpStream, bool), String> {
     match proxy {
         Some(proxy_addr) => Ok((
-            crate::socks5::connect_via_socks5_addr(
+            crate::socks5::connect_via_socks5_addr_with_isolation(
                 proxy_addr,
                 addr,
                 Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
+                socks5_isolation_mode(),
             )
             .await?,
             true,
@@ -940,11 +949,12 @@ impl Peer {
             other => other,
         };
 
-        let stream = crate::socks5::connect_via_socks5_host(
+        let stream = crate::socks5::connect_via_socks5_host_with_isolation(
             proxy,
             &host,
             effective_port,
             Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
+            socks5_isolation_mode(),
         )
         .await?;
         let transport = match effective_pref {
@@ -970,13 +980,15 @@ impl Peer {
                         log_debug!(
                             "BIP 324 v2 handshake with {display_host} fell back to v1 cleartext ({err})"
                         );
-                        let fallback_stream = crate::socks5::connect_via_socks5_host(
-                            proxy,
-                            &host,
-                            effective_port,
-                            Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
-                        )
-                        .await?;
+                        let fallback_stream =
+                            crate::socks5::connect_via_socks5_host_with_isolation(
+                                proxy,
+                                &host,
+                                effective_port,
+                                Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
+                                socks5_isolation_mode(),
+                            )
+                            .await?;
                         P2pTransport::from_v1(fallback_stream)
                     }
                     Err(err) => return Err(format!("BIP 324 v2 handshake failed: {err}")),
@@ -1331,12 +1343,14 @@ impl Peer {
         self.send_message("getblocktxn", &payload).await
     }
 
+    #[allow(dead_code)]
     pub async fn send_headers(&mut self, headers: &[BlockHeader]) -> Result<(), String> {
         let encoded: Vec<Vec<u8>> = headers.iter().map(|h| h.consensus_encode()).collect();
         let payload = build_headers_payload(&encoded);
         self.send_message("headers", &payload).await
     }
 
+    #[allow(dead_code)]
     pub async fn send_inv_blocks(
         &mut self,
         hashes: &[fluxd_consensus::Hash256],
@@ -1345,6 +1359,7 @@ impl Peer {
         self.send_message("inv", &payload).await
     }
 
+    #[allow(dead_code)]
     pub async fn send_getdata_txs(
         &mut self,
         hashes: &[fluxd_consensus::Hash256],
@@ -1361,6 +1376,7 @@ impl Peer {
         self.send_message("mempool", &[]).await
     }
 
+    #[allow(dead_code)]
     pub async fn send_inv_tx(&mut self, hashes: &[fluxd_consensus::Hash256]) -> Result<(), String> {
         let payload = build_inv_payload(hashes, MSG_TX);
         self.send_message("inv", &payload).await
@@ -1371,6 +1387,7 @@ impl Peer {
         self.send_message("feefilter", &payload).await
     }
 
+    #[allow(dead_code)]
     pub async fn send_ping(&mut self, nonce: u64) -> Result<(), String> {
         self.send_message("ping", &nonce.to_le_bytes()).await
     }

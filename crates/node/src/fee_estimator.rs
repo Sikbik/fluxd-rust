@@ -7,6 +7,9 @@ use fluxd_consensus::Hash256;
 use fluxd_primitives::encoding::{Decoder, Encoder};
 
 const FEE_ESTIMATES_FILE_VERSION: u32 = 2;
+const MAX_FEE_ESTIMATES_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FEE_ESTIMATE_BUCKETS: usize = 1000;
+const MAX_FEE_ESTIMATE_CONFIRMS: usize = 6 * 24 * 7;
 
 const DEFAULT_DECAY: f64 = 0.998;
 const MAX_BLOCK_CONFIRMS: u32 = 25;
@@ -333,24 +336,24 @@ impl TxConfirmStats {
             return Err("corrupt fee estimates file: decay must be between 0 and 1".to_string());
         }
 
-        let buckets = read_vec_f64(decoder)?;
+        let buckets = read_vec_f64(decoder, MAX_FEE_ESTIMATE_BUCKETS)?;
         let num_buckets = buckets.len();
-        if num_buckets <= 1 || num_buckets > 1000 {
+        if num_buckets <= 1 || num_buckets > MAX_FEE_ESTIMATE_BUCKETS {
             return Err("corrupt fee estimates file: invalid bucket count".to_string());
         }
-        let avg = read_vec_f64(decoder)?;
+        let avg = read_vec_f64(decoder, num_buckets)?;
         if avg.len() != num_buckets {
             return Err("corrupt fee estimates file: mismatch in average bucket count".to_string());
         }
-        let tx_ct_avg = read_vec_f64(decoder)?;
+        let tx_ct_avg = read_vec_f64(decoder, num_buckets)?;
         if tx_ct_avg.len() != num_buckets {
             return Err(
                 "corrupt fee estimates file: mismatch in tx count bucket count".to_string(),
             );
         }
-        let conf_avg = read_vec_vec_f64(decoder)?;
+        let conf_avg = read_vec_vec_f64(decoder, MAX_FEE_ESTIMATE_CONFIRMS, num_buckets)?;
         let max_confirms = conf_avg.len();
-        if max_confirms == 0 || max_confirms > 6 * 24 * 7 {
+        if max_confirms == 0 || max_confirms > MAX_FEE_ESTIMATE_CONFIRMS {
             return Err("corrupt fee estimates file: invalid max confirms".to_string());
         }
         if max_confirms != usize::try_from(MAX_BLOCK_CONFIRMS).unwrap_or(25) {
@@ -446,6 +449,23 @@ impl FeeEstimator {
     }
 
     pub fn load(path: &Path, min_relay_fee_per_kb: i64) -> Result<Self, String> {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::new(min_relay_fee_per_kb));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        if !meta.is_file() {
+            return Err("fee estimates path is not a regular file".to_string());
+        }
+        if meta.len() > MAX_FEE_ESTIMATES_FILE_BYTES {
+            return Err(format!(
+                "fee estimates file exceeds maximum size ({} > {} bytes)",
+                meta.len(),
+                MAX_FEE_ESTIMATES_FILE_BYTES
+            ));
+        }
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -706,12 +726,23 @@ fn write_vec_f64(encoder: &mut Encoder, values: &[f64]) {
     }
 }
 
-fn read_vec_f64(decoder: &mut Decoder<'_>) -> Result<Vec<f64>, String> {
+fn read_vec_f64(decoder: &mut Decoder<'_>, max_len: usize) -> Result<Vec<f64>, String> {
     let count = decoder
         .read_varint()
         .map_err(|err| format!("invalid fee estimates file: {err}"))?;
     let count =
         usize::try_from(count).map_err(|_| "fee estimates file count too large".to_string())?;
+    if count > max_len {
+        return Err(format!(
+            "corrupt fee estimates file: vector length {count} exceeds limit {max_len}"
+        ));
+    }
+    let max_possible = decoder.remaining() / 8;
+    if count > max_possible {
+        return Err(format!(
+            "corrupt fee estimates file: truncated vector length {count} (max {max_possible} from remaining bytes)"
+        ));
+    }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         out.push(read_f64(decoder)?);
@@ -726,15 +757,87 @@ fn write_vec_vec_f64(encoder: &mut Encoder, values: &[Vec<f64>]) {
     }
 }
 
-fn read_vec_vec_f64(decoder: &mut Decoder<'_>) -> Result<Vec<Vec<f64>>, String> {
+fn read_vec_vec_f64(
+    decoder: &mut Decoder<'_>,
+    max_rows: usize,
+    max_cols: usize,
+) -> Result<Vec<Vec<f64>>, String> {
     let count = decoder
         .read_varint()
         .map_err(|err| format!("invalid fee estimates file: {err}"))?;
     let count =
         usize::try_from(count).map_err(|_| "fee estimates file count too large".to_string())?;
+    if count > max_rows {
+        return Err(format!(
+            "corrupt fee estimates file: matrix row count {count} exceeds limit {max_rows}"
+        ));
+    }
+    if count > decoder.remaining() {
+        return Err(format!(
+            "corrupt fee estimates file: truncated matrix row count {count}"
+        ));
+    }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        out.push(read_vec_f64(decoder)?);
+        out.push(read_vec_f64(decoder, max_cols)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_fee_estimates_huge_varint_counts_fail_without_oom() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-fee-estimator-corrupt-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("fee_estimates.dat");
+
+        // Header + valid decay + huge bucket count (2_000_000, valid compact size but > MAX_FEE_ESTIMATE_BUCKETS).
+        let mut enc = Encoder::new();
+        enc.write_u32_le(FEE_ESTIMATES_FILE_VERSION);
+        enc.write_u32_le(100);
+        write_f64(&mut enc, 0.998);
+        enc.write_varint(2_000_000);
+        fs::write(&path, enc.into_inner()).expect("write corrupt");
+
+        let err = FeeEstimator::load(&path, 1_000)
+            .err()
+            .expect("corrupt huge vector count must return Err cleanly");
+        assert!(err.contains("exceeds limit"), "unexpected error: {err}");
+
+        // Compact-size overflow (0xffff_ffff) is also rejected cleanly.
+        let mut enc_overflow = Encoder::new();
+        enc_overflow.write_u32_le(FEE_ESTIMATES_FILE_VERSION);
+        enc_overflow.write_u32_le(100);
+        write_f64(&mut enc_overflow, 0.998);
+        enc_overflow.write_varint(0xffff_ffff);
+        fs::write(&path, enc_overflow.into_inner()).expect("write overflow");
+        assert!(FeeEstimator::load(&path, 1_000).is_err());
+
+        // Valid bucket length within MAX_FEE_ESTIMATE_BUCKETS, but truncated bytes.
+        let mut enc2 = Encoder::new();
+        enc2.write_u32_le(FEE_ESTIMATES_FILE_VERSION);
+        enc2.write_u32_le(100);
+        write_f64(&mut enc2, 0.998);
+        enc2.write_varint(500);
+        fs::write(&path, enc2.into_inner()).expect("write truncated");
+        let err2 = FeeEstimator::load(&path, 1_000)
+            .err()
+            .expect("truncated bucket count must fail before allocating");
+        assert!(err2.contains("truncated"), "unexpected error: {err2}");
+
+        // Valid estimator save/load roundtrip succeeds cleanly.
+        let est = FeeEstimator::new(1_000);
+        est.save(&path).expect("save valid");
+        let loaded = FeeEstimator::load(&path, 1_000).expect("load valid");
+        assert_eq!(loaded.best_seen_height, est.best_seen_height);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

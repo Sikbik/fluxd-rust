@@ -12,6 +12,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,7 @@ use fluxd_primitives::hash::sha256d;
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{Transaction, TxIn, TxOut, SAPLING_VERSION_GROUP_ID};
 use fluxd_storage::KeyValueStore;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Notify};
 
 use crate::active_fluxnode::ActiveFluxnodeIdentity;
@@ -42,6 +44,96 @@ use crate::mempool::{
 };
 use crate::p2p::PeerRegistry;
 use crate::stats::hash256_to_hex;
+
+/// Persisted last attempted/minted PON slot filename stored in `data_dir` (atomic 0600 JSON).
+pub const PON_LAST_SLOT_FILE_NAME: &str = "pon_last_slot.json";
+const PON_LAST_SLOT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PersistedPonSlotState {
+    version: u32,
+    collateral_txid: String,
+    collateral_index: u32,
+    last_attempted_slot: u32,
+    #[serde(default)]
+    last_minted_slot: Option<u32>,
+    #[serde(default)]
+    last_minted_hash: Option<String>,
+}
+
+fn parse_display_hash256(hex_str: &str) -> Option<Hash256> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = trimmed.as_bytes();
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        out[31 - i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn load_persisted_pon_slot(
+    path: &Path,
+    collateral: &OutPoint,
+) -> (Option<u32>, Option<(u32, Hash256)>) {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            log_warn!(
+                "PONMinter: failed to read persisted slot state {}: {err}",
+                path.display()
+            );
+            return (None, None);
+        }
+    };
+    let state: PersistedPonSlotState = match serde_json::from_slice(&bytes) {
+        Ok(state) => state,
+        Err(err) => {
+            log_warn!(
+                "PONMinter: ignoring corrupt persisted slot state {}: {err}",
+                path.display()
+            );
+            return (None, None);
+        }
+    };
+    if state.version != PON_LAST_SLOT_VERSION {
+        return (None, None);
+    }
+    let expected_txid = hash256_to_hex(&collateral.hash);
+    if !state.collateral_txid.eq_ignore_ascii_case(&expected_txid)
+        || state.collateral_index != collateral.index
+    {
+        return (None, None);
+    }
+    let minted = match (state.last_minted_slot, state.last_minted_hash.as_deref()) {
+        (Some(slot), Some(hash_hex)) => parse_display_hash256(hash_hex).map(|h| (slot, h)),
+        _ => None,
+    };
+    (Some(state.last_attempted_slot), minted)
+}
+
+fn save_persisted_pon_slot(
+    path: &Path,
+    collateral: &OutPoint,
+    last_attempted_slot: u32,
+    last_minted_block: Option<(u32, Hash256)>,
+) -> Result<(), String> {
+    let state = PersistedPonSlotState {
+        version: PON_LAST_SLOT_VERSION,
+        collateral_txid: hash256_to_hex(&collateral.hash),
+        collateral_index: collateral.index,
+        last_attempted_slot,
+        last_minted_slot: last_minted_block.map(|(slot, _)| slot),
+        last_minted_hash: last_minted_block.map(|(_, hash)| hash256_to_hex(&hash)),
+    };
+    let json = serde_json::to_vec_pretty(&state).map_err(|err| err.to_string())?;
+    crate::wallet::write_private_file_atomic(path, &json).map_err(|err| err.to_string())
+}
 
 /// Delay multiplier per 1-based eligibility rank, matching C++ `PONMinter` (`rank * 4` seconds).
 const RANK_DELAY_SECS: u64 = 4;
@@ -1212,6 +1304,7 @@ fn reverify_and_mint_pon_block<S: KeyValueStore>(
     flags: &ValidationFlags,
     identity: &ActiveFluxnodeIdentity,
     block_announce: &broadcast::Sender<Hash256>,
+    slot_state_path: Option<&Path>,
     tip_hash: Hash256,
     next_height: i32,
     prev_time: u32,
@@ -1290,6 +1383,18 @@ fn reverify_and_mint_pon_block<S: KeyValueStore>(
         }
     };
 
+    // Persist the slot atomically BEFORE assembling/signing the block so a crash or restart
+    // inside this 30-second slot cannot double-mint.
+    if let Some(path) = slot_state_path {
+        if let Err(err) = save_persisted_pon_slot(path, &identity.collateral, current_slot, None) {
+            log_warn!(
+                "PONMinter: failed to persist pre-mint slot {} to {}: {err}",
+                current_slot,
+                path.display()
+            );
+        }
+    }
+
     MintAttemptOutcome::Attempted(mint_and_connect_pon_block(
         chainstate,
         write_lock,
@@ -1321,6 +1426,7 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
     flags: ValidationFlags,
     block_announce: broadcast::Sender<Hash256>,
     block_notify: Arc<Notify>,
+    slot_state_path: Option<PathBuf>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     identity.set_pon_minter_running(true);
@@ -1333,8 +1439,17 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
     // Monotonic slot guard matching C++ `pon-minter.cpp` (`slot <= last_slot` skips), paired with
     // `last_minted_block` so the same slot may be retried ONLY if our previously minted block for
     // that slot was orphaned off the active chain (never extending our own block in the same slot).
-    let mut last_attempted_slot: Option<u32> = None;
-    let mut last_minted_block: Option<(u32, Hash256)> = None;
+    // Reload persisted slot state from `data_dir` so restarting inside a 30s slot cannot double-mint.
+    let (mut last_attempted_slot, mut last_minted_block) = match slot_state_path.as_deref() {
+        Some(path) => {
+            let loaded = load_persisted_pon_slot(path, &identity.collateral);
+            if let Some(slot) = loaded.0 {
+                log_info!("PONMinter: restored persisted last slot guard ({slot})");
+            }
+            loaded
+        }
+        None => (None, None),
+    };
     let is_regtest = params.network == Network::Regtest;
 
     loop {
@@ -1520,6 +1635,7 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         let fl = flags.clone();
         let id = Arc::clone(&identity);
         let ba = block_announce.clone();
+        let slot_path = slot_state_path.clone();
 
         let res = tokio::task::spawn_blocking(move || {
             reverify_and_mint_pon_block(
@@ -1532,6 +1648,7 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                 &fl,
                 id.as_ref(),
                 &ba,
+                slot_path.as_deref(),
                 tip_hash,
                 next_height,
                 prev_time,
@@ -1541,6 +1658,19 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         })
         .await;
 
+        let persist_slot = |slot: u32, minted: Option<(u32, Hash256)>| {
+            if let Some(ref path) = slot_state_path {
+                if let Err(err) = save_persisted_pon_slot(path, &identity.collateral, slot, minted)
+                {
+                    log_warn!(
+                        "PONMinter: failed to persist slot {} to {}: {err}",
+                        slot,
+                        path.display()
+                    );
+                }
+            }
+        };
+
         match res {
             Ok(MintAttemptOutcome::Attempted(Ok(minted_hash))) => {
                 mark_slot_attempted(
@@ -1549,6 +1679,9 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                     current_slot,
                     Some(minted_hash),
                 );
+                if let Some(slot) = last_attempted_slot {
+                    persist_slot(slot, last_minted_block);
+                }
             }
             Ok(MintAttemptOutcome::Attempted(Err(err))) => {
                 mark_slot_attempted(
@@ -1557,6 +1690,9 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                     current_slot,
                     None,
                 );
+                if let Some(slot) = last_attempted_slot {
+                    persist_slot(slot, last_minted_block);
+                }
                 log_warn!("PONMinter: failed to mint block at height {next_height}: {err}");
             }
             Ok(MintAttemptOutcome::SlotExhausted) => {
@@ -1566,6 +1702,9 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                     current_slot,
                     None,
                 );
+                if let Some(slot) = last_attempted_slot {
+                    persist_slot(slot, last_minted_block);
+                }
             }
             Ok(MintAttemptOutcome::Skipped) => {}
             Ok(MintAttemptOutcome::TransientError(err)) => {
@@ -1575,7 +1714,20 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                 }
             }
             Err(err) => {
-                log_warn!("PONMinter: mint task join error: {err}");
+                // Conservatively mark the slot attempted on task join/panic errors because the
+                // blocking task may have already signed or broadcast a block before aborting.
+                mark_slot_attempted(
+                    &mut last_attempted_slot,
+                    &mut last_minted_block,
+                    current_slot,
+                    None,
+                );
+                if let Some(slot) = last_attempted_slot {
+                    persist_slot(slot, last_minted_block);
+                }
+                log_warn!(
+                    "PONMinter: mint task join error (slot {current_slot} marked attempted): {err}"
+                );
                 if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
                     break;
                 }
@@ -2003,11 +2155,12 @@ mod tests {
         };
         let cfg = ActiveFluxnodeConfig {
             enabled: true,
-            privkey_wif: Some(wif),
+            privkey_wif: Some(zeroize::Zeroizing::new(wif)),
             outpoint_hash: Some(hash256_to_hex(&collateral.hash)),
             outpoint_index: Some(collateral.index),
             arcane: false,
             pon_minter: true,
+            ..Default::default()
         };
         let identity =
             ActiveFluxnodeIdentity::from_config(&cfg, Network::Regtest).expect("active identity");
@@ -2271,11 +2424,12 @@ mod tests {
         };
         let cfg = ActiveFluxnodeConfig {
             enabled: true,
-            privkey_wif: Some(wif),
+            privkey_wif: Some(zeroize::Zeroizing::new(wif)),
             outpoint_hash: Some(hash256_to_hex(&collateral.hash)),
             outpoint_index: Some(collateral.index),
             arcane: false,
             pon_minter: true,
+            ..Default::default()
         };
         let identity =
             ActiveFluxnodeIdentity::from_config(&cfg, Network::Regtest).expect("active identity");
@@ -2845,11 +2999,12 @@ mod tests {
         };
         let cfg = ActiveFluxnodeConfig {
             enabled: true,
-            privkey_wif: Some(wif),
+            privkey_wif: Some(zeroize::Zeroizing::new(wif)),
             outpoint_hash: Some(hash256_to_hex(&collateral.hash)),
             outpoint_index: Some(collateral.index),
             arcane: false,
             pon_minter: true,
+            ..Default::default()
         };
         let identity =
             ActiveFluxnodeIdentity::from_config(&cfg, Network::Regtest).expect("active identity");
@@ -3114,6 +3269,207 @@ mod tests {
         assert_eq!(decoded2.transactions.len(), 1);
         assert_eq!(identity.pon_blocks_minted(), 2);
         assert!(!mempool.lock().expect("lock").contains(&bad2_txid));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn persisted_pon_slot_survives_restart_and_prevents_double_minting() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fluxd-pon-slot-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let state_path = tmp_dir.join(PON_LAST_SLOT_FILE_NAME);
+
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(tmp_dir.join("blocks"), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(tmp_dir.join("blocks"), "undo", 10_000_000)
+            .expect("undo");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+        params.consensus.upgrades[UpgradeIndex::Acadia.as_usize()].activation_height = 1;
+
+        let genesis_coinbase = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let genesis_txid = genesis_coinbase.txid().expect("genesis txid");
+        let genesis_time = params.consensus.genesis_time as u32;
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: genesis_txid,
+                final_sapling_root: [0u8; 32],
+                time: genesis_time,
+                bits: 0x200f_0f0f,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![genesis_coinbase],
+        };
+        let genesis_hash = genesis.header.hash();
+        let genesis_bytes = genesis.consensus_encode().expect("encode genesis");
+        params.consensus.hash_genesis_block = genesis_hash;
+        params.consensus.checkpoints.clear();
+        let flags = ValidationFlags {
+            check_pow: false,
+            ..Default::default()
+        };
+        let mut genesis_hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut genesis_hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate
+            .commit_batch(genesis_hdr_batch)
+            .expect("commit genesis header");
+        let batch = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&genesis_bytes),
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(batch).expect("commit genesis");
+
+        let secret = [0x61u8; 32];
+        let wif = secret_key_to_wif(&secret, Network::Regtest, true);
+        let collateral = OutPoint {
+            hash: [0x88; 32],
+            index: 0,
+        };
+        let cfg = ActiveFluxnodeConfig {
+            enabled: true,
+            privkey_wif: Some(zeroize::Zeroizing::new(wif)),
+            outpoint_hash: Some(hash256_to_hex(&collateral.hash)),
+            outpoint_index: Some(collateral.index),
+            arcane: false,
+            pon_minter: true,
+            ..Default::default()
+        };
+        let identity =
+            ActiveFluxnodeIdentity::from_config(&cfg, Network::Regtest).expect("identity");
+
+        let rec = make_record(
+            collateral.clone(),
+            &identity.public_key_bytes,
+            FluxnodeStatus::Confirmed,
+        );
+        let mut fn_batch = WriteBatch::new();
+        fn_batch.put(
+            Column::FluxnodeKey,
+            rec.operator_pubkey.0,
+            identity.public_key_bytes.clone(),
+        );
+        fn_batch.put(
+            Column::Fluxnode,
+            OutPointKey::new(&collateral).as_bytes(),
+            rec.encode(),
+        );
+        chainstate.commit_batch(fn_batch).expect("commit fluxnode");
+
+        let block_time = genesis.header.time.saturating_add(30);
+        let slot = get_slot_number(
+            block_time as i64,
+            params.consensus.genesis_time,
+            &params.consensus,
+        );
+
+        // Before persisting slot, node is eligible to mint for `slot`.
+        let before = evaluate_slot_eligibility(
+            &chainstate,
+            &identity,
+            &params,
+            true,
+            None,
+            None,
+            block_time as i64,
+        );
+        assert!(
+            matches!(before, EligibilityCheck::Eligible { slot: s, .. } if s == slot),
+            "expected Eligible for slot {slot}, got {before:?}"
+        );
+
+        // Persist pre-mint slot state (as done before signing / on join error), then reload as after restart.
+        save_persisted_pon_slot(&state_path, &collateral, slot, None).expect("save slot");
+        let (reloaded_attempted, reloaded_minted) =
+            load_persisted_pon_slot(&state_path, &collateral);
+        assert_eq!(reloaded_attempted, Some(slot));
+        assert_eq!(reloaded_minted, None);
+
+        // After restart inside the same 30s slot, eligibility must refuse double-minting.
+        let after_restart = evaluate_slot_eligibility(
+            &chainstate,
+            &identity,
+            &params,
+            true,
+            reloaded_attempted,
+            reloaded_minted,
+            block_time as i64 + 5,
+        );
+        assert!(
+            matches!(after_restart, EligibilityCheck::RetryAfter(_)),
+            "restarting inside the same slot must wait for next slot, got {after_restart:?}"
+        );
+
+        // Saving with a minted block hash persists both slot and hash cleanly.
+        let fake_hash = [0xde; 32];
+        save_persisted_pon_slot(&state_path, &collateral, slot, Some((slot, fake_hash)))
+            .expect("save minted");
+        let (attempted2, minted2) = load_persisted_pon_slot(&state_path, &collateral);
+        assert_eq!(attempted2, Some(slot));
+        assert_eq!(minted2, Some((slot, fake_hash)));
+
+        // Different collateral ignores stale state; corrupt file falls back cleanly to (None, None).
+        let other_collateral = OutPoint {
+            hash: [0x99; 32],
+            index: 1,
+        };
+        assert_eq!(
+            load_persisted_pon_slot(&state_path, &other_collateral),
+            (None, None)
+        );
+        std::fs::write(&state_path, b"{not-valid-json").expect("write corrupt");
+        assert_eq!(
+            load_persisted_pon_slot(&state_path, &collateral),
+            (None, None)
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

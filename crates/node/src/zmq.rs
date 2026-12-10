@@ -3,19 +3,20 @@
 //! Wire-compatible with libzmq / pyzmq / zeromq.js SUB clients using NULL security
 //! and Bitcoin/Flux's standard 3-frame multipart format: `[topic, payload, seq_u32_le]`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxd_consensus::Hash256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 
 const ZMTP_GREETING_LEN: usize = 64;
 const ZMTP_CHANNEL_CAPACITY: usize = 4096;
+pub const ZMTP_MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SUBSCRIPTION_PREFIXES: usize = 64;
 const MAX_ZMQ_SUBSCRIBERS: usize = 64;
 const ZMTP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,25 +97,197 @@ struct ZmqEnvelope {
     seq: u32,
 }
 
+impl ZmqEnvelope {
+    fn queued_size(&self) -> usize {
+        self.topic
+            .len()
+            .saturating_add(self.payload.len())
+            .saturating_add(64)
+    }
+}
+
+struct ZmqQueueInner {
+    queue: VecDeque<(u64, ZmqEnvelope)>,
+    queued_bytes: usize,
+    next_id: u64,
+    subscribers: usize,
+    closed: bool,
+}
+
+/// Fan-out queue bounded by BOTH message count (`max_messages`) AND total queued payload bytes
+/// (`max_bytes`, default 32 MiB) so slow/stalled `rawblock` subscribers cannot exhaust memory.
+struct ZmqTopicBus {
+    inner: Mutex<ZmqQueueInner>,
+    notify: Notify,
+    max_messages: usize,
+    max_bytes: usize,
+}
+
+impl ZmqTopicBus {
+    fn new(max_messages: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ZmqQueueInner {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                next_id: 0,
+                subscribers: 0,
+                closed: false,
+            }),
+            notify: Notify::new(),
+            max_messages: max_messages.max(1),
+            max_bytes: max_bytes.max(1),
+        })
+    }
+
+    fn publish(&self, env: ZmqEnvelope) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if inner.closed || inner.subscribers == 0 {
+            return;
+        }
+        let env_bytes = env.queued_size();
+        while inner.queue.len() >= self.max_messages
+            || (!inner.queue.is_empty()
+                && inner.queued_bytes.saturating_add(env_bytes) > self.max_bytes)
+        {
+            if let Some((_, evicted)) = inner.queue.pop_front() {
+                inner.queued_bytes = inner.queued_bytes.saturating_sub(evicted.queued_size());
+            } else {
+                break;
+            }
+        }
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.saturating_add(1);
+        inner.queued_bytes = inner.queued_bytes.saturating_add(env_bytes);
+        inner.queue.push_back((id, env));
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
+    fn subscribe(self: &Arc<Self>) -> ZmqSubscriberRx {
+        let next_read_id = if let Ok(mut inner) = self.inner.lock() {
+            inner.subscribers = inner.subscribers.saturating_add(1);
+            inner.next_id
+        } else {
+            0
+        };
+        ZmqSubscriberRx {
+            bus: Arc::clone(self),
+            next_read_id,
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.closed = true;
+            inner.queue.clear();
+            inner.queued_bytes = 0;
+        }
+        self.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn queued_stats(&self) -> (usize, usize) {
+        self.inner
+            .lock()
+            .map(|inner| (inner.queue.len(), inner.queued_bytes))
+            .unwrap_or((0, 0))
+    }
+}
+
+struct ZmqSubscriberRx {
+    bus: Arc<ZmqTopicBus>,
+    next_read_id: u64,
+}
+
+impl ZmqSubscriberRx {
+    async fn recv(&mut self) -> Option<ZmqEnvelope> {
+        loop {
+            let notified = self.bus.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let inner = self.bus.inner.lock().ok()?;
+                if let Some(&(front_id, _)) = inner.queue.front() {
+                    if front_id > self.next_read_id {
+                        self.next_read_id = front_id;
+                    }
+                    let offset = (self.next_read_id - front_id) as usize;
+                    if let Some((_, env)) = inner.queue.get(offset) {
+                        self.next_read_id = self.next_read_id.saturating_add(1);
+                        return Some(env.clone());
+                    }
+                }
+                if inner.closed {
+                    return None;
+                }
+            }
+
+            notified.await;
+        }
+    }
+}
+
+impl Drop for ZmqSubscriberRx {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.bus.inner.lock() {
+            inner.subscribers = inner.subscribers.saturating_sub(1);
+            if inner.subscribers == 0 {
+                inner.queue.clear();
+                inner.queued_bytes = 0;
+            }
+        }
+    }
+}
+
 pub struct ZmqPublisher {
-    senders: HashMap<ZmqTopic, broadcast::Sender<ZmqEnvelope>>,
+    senders: HashMap<ZmqTopic, Arc<ZmqTopicBus>>,
     sequences: HashMap<ZmqTopic, AtomicU32>,
     notifications: Vec<ZmqNotificationInfo>,
 }
 
+impl Drop for ZmqPublisher {
+    fn drop(&mut self) {
+        for bus in self.senders.values() {
+            bus.close();
+        }
+    }
+}
+
 impl ZmqPublisher {
-    /// Starts one ZMTP v3.0 TCP listener per unique endpoint configured in `config`.
+    /// Starts one ZMTP v3.0 TCP listener per unique endpoint configured in `config`
+    /// without Tor/proxy loopback enforcement (for clearnet and unit tests).
+    #[cfg(test)]
     pub async fn start(
         config: &ZmqConfig,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::start_with_privacy(config, false, false, shutdown).await
+    }
+
+    /// Starts one ZMTP v3.0 TCP listener per unique endpoint configured in `config`, enforcing
+    /// loopback-only literal IP binds when `privacy_mode` (`--tor`/`--proxy`) is active unless
+    /// `allow_non_loopback` (`--allow-non-loopback-in-tor`) is explicitly set.
+    pub async fn start_with_privacy(
+        config: &ZmqConfig,
+        privacy_mode: bool,
+        allow_non_loopback: bool,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Option<Arc<Self>>, String> {
         if config.is_empty() {
             return Ok(None);
         }
 
+        let warnings = validate_zmq_config_for_privacy(config, privacy_mode, allow_non_loopback)?;
+        for warning in warnings {
+            log_warn!("{warning}");
+        }
+
         let mut by_addr: HashMap<SocketAddr, Vec<ZmqTopic>> = HashMap::new();
         for (&topic, raw_endpoint) in &config.endpoints {
-            let addr = parse_zmq_tcp_endpoint(raw_endpoint)?;
+            let addr = parse_zmq_tcp_endpoint_with_privacy(raw_endpoint, privacy_mode)?;
             by_addr.entry(addr).or_default().push(topic);
         }
 
@@ -128,9 +301,9 @@ impl ZmqPublisher {
                 .map_err(|err| format!("failed to bind ZMQ PUB on {addr}: {err}"))?;
             let bound = listener.local_addr().unwrap_or(addr);
             let address_str = format!("tcp://{bound}");
-            let (tx, _) = broadcast::channel::<ZmqEnvelope>(ZMTP_CHANNEL_CAPACITY);
+            let bus = ZmqTopicBus::new(ZMTP_CHANNEL_CAPACITY, ZMTP_MAX_QUEUED_BYTES);
             for topic in &topics {
-                senders.insert(*topic, tx.clone());
+                senders.insert(*topic, Arc::clone(&bus));
                 sequences.insert(*topic, AtomicU32::new(0));
                 notifications.push(ZmqNotificationInfo {
                     notification_type: topic.rpc_type_name(),
@@ -144,7 +317,7 @@ impl ZmqPublisher {
                 topics.len()
             );
             tokio::spawn(async move {
-                run_zmq_listener(listener, tx, shutdown_rx).await;
+                run_zmq_listener(listener, bus, shutdown_rx).await;
             });
         }
 
@@ -165,7 +338,7 @@ impl ZmqPublisher {
     }
 
     fn publish_raw(&self, topic: ZmqTopic, payload: Vec<u8>) {
-        let Some(tx) = self.senders.get(&topic) else {
+        let Some(bus) = self.senders.get(&topic) else {
             return;
         };
         let seq = self
@@ -173,7 +346,7 @@ impl ZmqPublisher {
             .get(&topic)
             .map(|c| c.fetch_add(1, Ordering::Relaxed))
             .unwrap_or(0);
-        let _ = tx.send(ZmqEnvelope {
+        bus.publish(ZmqEnvelope {
             topic: topic.as_bytes(),
             payload: Arc::from(payload),
             seq,
@@ -277,7 +450,17 @@ pub fn encode_chainreorg(
     out
 }
 
+#[allow(dead_code)]
 pub fn parse_zmq_tcp_endpoint(raw: &str) -> Result<SocketAddr, String> {
+    parse_zmq_tcp_endpoint_with_privacy(raw, false)
+}
+
+/// Parses a `tcp://host:port` ZMQ bind endpoint. When `privacy_mode` (`--tor`/`--proxy`) is
+/// active, refuses OS hostname resolution so DNS lookups can never leak clearnet metadata.
+pub fn parse_zmq_tcp_endpoint_with_privacy(
+    raw: &str,
+    privacy_mode: bool,
+) -> Result<SocketAddr, String> {
     let trimmed = raw.trim();
     let host_port = trimmed.strip_prefix("tcp://").ok_or_else(|| {
         format!("unsupported ZMQ endpoint '{trimmed}' (expected tcp://host:port)")
@@ -290,6 +473,11 @@ pub fn parse_zmq_tcp_endpoint(raw: &str) -> Result<SocketAddr, String> {
     if let Ok(addr) = host_port.parse::<SocketAddr>() {
         return Ok(addr);
     }
+    if privacy_mode {
+        return Err(format!(
+            "refusing hostname resolution for ZMQ endpoint '{trimmed}' while --tor/--proxy privacy mode is active; use a literal loopback IP such as tcp://127.0.0.1:<port> or tcp://[::1]:<port>"
+        ));
+    }
     host_port
         .to_socket_addrs()
         .map_err(|err| format!("invalid ZMQ TCP address '{trimmed}': {err}"))?
@@ -297,9 +485,33 @@ pub fn parse_zmq_tcp_endpoint(raw: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("unable to resolve ZMQ TCP address '{trimmed}'"))
 }
 
+/// Validates all configured ZMQ bind endpoints under `--tor`/`--proxy` privacy mode:
+/// refuses hostname resolution and refuses non-loopback binds (including `tcp://*:port`)
+/// unless `allow_non_loopback` (`--allow-non-loopback-in-tor`) is explicitly set.
+pub fn validate_zmq_config_for_privacy(
+    config: &ZmqConfig,
+    privacy_mode: bool,
+    allow_non_loopback: bool,
+) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    for (&topic, raw_endpoint) in &config.endpoints {
+        let addr = parse_zmq_tcp_endpoint_with_privacy(raw_endpoint, privacy_mode)?;
+        let service = format!("--zmq{}", topic.rpc_type_name());
+        if let Some(warn) = crate::electrum::validate_tor_service_bind(
+            &service,
+            addr,
+            privacy_mode,
+            allow_non_loopback,
+        )? {
+            warnings.push(warn);
+        }
+    }
+    Ok(warnings)
+}
+
 async fn run_zmq_listener(
     listener: TcpListener,
-    tx: broadcast::Sender<ZmqEnvelope>,
+    bus: Arc<ZmqTopicBus>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let conn_limit = Arc::new(Semaphore::new(MAX_ZMQ_SUBSCRIBERS));
@@ -307,6 +519,7 @@ async fn run_zmq_listener(
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    bus.close();
                     break;
                 }
             }
@@ -318,12 +531,12 @@ async fn run_zmq_listener(
                             drop(stream);
                             continue;
                         };
-                        let tx_clone = tx.clone();
+                        let bus_clone = Arc::clone(&bus);
                         let sub_shutdown = shutdown.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Err(err) =
-                                handle_zmtp_subscriber(stream, tx_clone, sub_shutdown).await
+                                handle_zmtp_subscriber(stream, bus_clone, sub_shutdown).await
                             {
                                 log_debug!("ZMQ subscriber closed: {err}");
                             }
@@ -459,7 +672,7 @@ fn parse_subscription_frame(flags: u8, body: &[u8]) -> Option<SubUpdate> {
 
 async fn handle_zmtp_subscriber(
     mut stream: TcpStream,
-    tx: broadcast::Sender<ZmqEnvelope>,
+    bus: Arc<ZmqTopicBus>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
@@ -494,9 +707,9 @@ async fn handle_zmtp_subscriber(
     .await
     .map_err(|_| "ZMTP handshake timed out".to_string())??;
 
-    // Subscribe to the broadcast channel only after READY completes so stalled/unauthenticated
+    // Subscribe to the bounded bus only after READY completes so stalled/unauthenticated
     // sockets cannot hold backlogged channel receivers.
-    let mut rx = tx.subscribe();
+    let mut rx = bus.subscribe();
 
     // Split socket so frame reading is never cancelled mid-read by tokio::select!.
     let (mut read_half, mut write_half) = stream.into_split();
@@ -549,7 +762,7 @@ async fn handle_zmtp_subscriber(
             }
             msg = rx.recv() => {
                 match msg {
-                    Ok(env) => {
+                    Some(env) => {
                         if !topic_matches_subscriptions(env.topic, &subscriptions) {
                             continue;
                         }
@@ -566,8 +779,7 @@ async fn handle_zmtp_subscriber(
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    None => break,
                 }
             }
         }
@@ -786,5 +998,64 @@ mod tests {
         assert_eq!(seq, 0u32.to_le_bytes());
 
         let _ = shutdown_tx.send(true);
+    }
+
+    #[test]
+    fn zmq_privacy_mode_enforces_loopback_bind_and_refuses_hostnames() {
+        let mut wildcard_cfg = ZmqConfig::default();
+        wildcard_cfg.set(ZmqTopic::HashBlock, "tcp://*:28332".to_string());
+        let err = validate_zmq_config_for_privacy(&wildcard_cfg, true, false)
+            .expect_err("tcp://*:28332 must be refused in privacy mode");
+        assert!(err.contains("non-loopback") || err.contains("wildcard"));
+        // Explicit override allows wildcard/non-loopback literal binds.
+        assert!(validate_zmq_config_for_privacy(&wildcard_cfg, true, true).is_ok());
+
+        let mut any_ip_cfg = ZmqConfig::default();
+        any_ip_cfg.set(ZmqTopic::RawBlock, "tcp://0.0.0.0:28332".to_string());
+        assert!(validate_zmq_config_for_privacy(&any_ip_cfg, true, false).is_err());
+
+        // Hostname resolution (including "localhost") is ALWAYS refused in privacy mode.
+        let mut hostname_cfg = ZmqConfig::default();
+        hostname_cfg.set(ZmqTopic::HashTx, "tcp://localhost:28332".to_string());
+        let err_host = validate_zmq_config_for_privacy(&hostname_cfg, true, true)
+            .expect_err("hostname must be refused in privacy mode even with non-loopback override");
+        assert!(err_host.contains("hostname") || err_host.contains("literal"));
+
+        // Literal IPv4 and IPv6 loopback binds are allowed in privacy mode.
+        let mut loopback_cfg = ZmqConfig::default();
+        loopback_cfg.set(ZmqTopic::HashBlock, "tcp://127.0.0.1:28332".to_string());
+        loopback_cfg.set(ZmqTopic::RawTx, "tcp://[::1]:28333".to_string());
+        assert!(validate_zmq_config_for_privacy(&loopback_cfg, true, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn zmq_topic_bus_bounds_total_queued_bytes_and_evicts_oldest() {
+        // Message cap is large (100), byte cap is small (1024 bytes).
+        let bus = ZmqTopicBus::new(100, 1024);
+        let mut rx = bus.subscribe();
+
+        // Publish 10 envelopes of ~400 bytes each (total ~4000 bytes >> 1024 byte cap).
+        for seq in 0u32..10 {
+            bus.publish(ZmqEnvelope {
+                topic: b"rawblock",
+                payload: Arc::from(vec![seq as u8; 400]),
+                seq,
+            });
+            let (count, bytes) = bus.queued_stats();
+            assert!(
+                bytes <= 1024,
+                "queued bytes {bytes} exceeded cap 1024 (count={count})"
+            );
+        }
+        let (final_count, final_bytes) = bus.queued_stats();
+        assert!(final_count <= 2 && final_bytes <= 1024);
+
+        // Slow subscriber receives the most recent surviving envelopes, not the evicted oldest ones.
+        let first_received = rx.recv().await.expect("receive surviving envelope");
+        assert!(
+            first_received.seq >= 8,
+            "expected oldest envelopes evicted, got seq {}",
+            first_received.seq
+        );
     }
 }

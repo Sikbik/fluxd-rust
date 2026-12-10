@@ -4,12 +4,38 @@
 //! Hostname connections always use `ATYP=0x03` so `.onion` v3 and DNS names
 //! resolve exclusively inside Tor / the SOCKS5 proxy with zero local DNS leaks.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Mutex, OnceLock};
 
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{timeout_at, Duration, Instant};
+
+/// RFC 1929 stream isolation enforcement mode during SOCKS5 method negotiation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamIsolationMode {
+    /// Used only by non-Tor liveness probes that accept no-auth (`0x00`).
+    Disabled,
+    /// Generic `--proxy`: offer no-auth + RFC 1929 (`0x02`), logging a warning on no-auth fallback.
+    PreferRfc1929WithWarning,
+    /// `--tor` privacy mode: require RFC 1929 username/password (`0x02`) and fail closed if the
+    /// server selects no-auth (`0x00`) or rejects `0x02`.
+    RequireRfc1929,
+}
+
+fn warn_no_auth_fallback_once(proxy: SocketAddr) {
+    static WARNED: OnceLock<Mutex<HashSet<SocketAddr>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        if guard.insert(proxy) {
+            log_warn!(
+                "SOCKS5 proxy {proxy} selected no-auth (0x00) instead of RFC 1929 username/password (0x02); per-connection stream isolation is disabled under --proxy"
+            );
+        }
+    }
+}
 
 const SOCKS5_VERSION: u8 = 0x05;
 const AUTH_NO_AUTH: u8 = 0x00;
@@ -100,20 +126,30 @@ async fn perform_rfc1929_stream_isolation_auth(
 async fn perform_greeting(
     stream: &mut TcpStream,
     proxy: SocketAddr,
-    offer_stream_isolation: bool,
+    isolation: StreamIsolationMode,
 ) -> Result<(), String> {
-    if offer_stream_isolation {
-        let greeting = [SOCKS5_VERSION, 0x02, AUTH_NO_AUTH, AUTH_USER_PASS];
-        stream
-            .write_all(&greeting)
-            .await
-            .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
-    } else {
-        let greeting = [SOCKS5_VERSION, 0x01, AUTH_NO_AUTH];
-        stream
-            .write_all(&greeting)
-            .await
-            .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+    match isolation {
+        StreamIsolationMode::RequireRfc1929 => {
+            let greeting = [SOCKS5_VERSION, 0x01, AUTH_USER_PASS];
+            stream
+                .write_all(&greeting)
+                .await
+                .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+        }
+        StreamIsolationMode::PreferRfc1929WithWarning => {
+            let greeting = [SOCKS5_VERSION, 0x02, AUTH_NO_AUTH, AUTH_USER_PASS];
+            stream
+                .write_all(&greeting)
+                .await
+                .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+        }
+        StreamIsolationMode::Disabled => {
+            let greeting = [SOCKS5_VERSION, 0x01, AUTH_NO_AUTH];
+            stream
+                .write_all(&greeting)
+                .await
+                .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+        }
     }
 
     let mut resp = [0u8; 2];
@@ -129,13 +165,35 @@ async fn perform_greeting(
         ));
     }
     match resp[1] {
-        AUTH_NO_AUTH => Ok(()),
-        AUTH_USER_PASS if offer_stream_isolation => {
+        AUTH_NO_AUTH => match isolation {
+            StreamIsolationMode::RequireRfc1929 => Err(format!(
+                "SOCKS5 proxy {proxy} selected no-auth (0x00) instead of RFC 1929 username/password (0x02); refusing to disable Tor stream isolation"
+            )),
+            StreamIsolationMode::PreferRfc1929WithWarning => {
+                warn_no_auth_fallback_once(proxy);
+                Ok(())
+            }
+            StreamIsolationMode::Disabled => Ok(()),
+        },
+        AUTH_USER_PASS
+            if matches!(
+                isolation,
+                StreamIsolationMode::RequireRfc1929 | StreamIsolationMode::PreferRfc1929WithWarning
+            ) =>
+        {
             perform_rfc1929_stream_isolation_auth(stream, proxy).await
         }
-        AUTH_NO_ACCEPTABLE => Err(format!(
-            "SOCKS5 proxy {proxy} rejected offered authentication methods"
-        )),
+        AUTH_NO_ACCEPTABLE => {
+            if isolation == StreamIsolationMode::RequireRfc1929 {
+                Err(format!(
+                    "SOCKS5 proxy {proxy} rejected RFC 1929 username/password auth (0x02) required for Tor stream isolation"
+                ))
+            } else {
+                Err(format!(
+                    "SOCKS5 proxy {proxy} rejected offered authentication methods"
+                ))
+            }
+        }
         other => Err(format!(
             "SOCKS5 proxy {proxy} selected unsupported auth method 0x{other:02x}"
         )),
@@ -204,11 +262,30 @@ async fn read_connect_reply(
     Ok(())
 }
 
-/// Connects to an IPv4 or IPv6 `target` through an RFC 1928 SOCKS5 proxy.
+/// Connects to an IPv4 or IPv6 `target` through an RFC 1928 SOCKS5 proxy using generic proxy
+/// stream-isolation preference (prefers RFC 1929 and warns on no-auth fallback).
+#[cfg(test)]
 pub async fn connect_via_socks5_addr(
     proxy: SocketAddr,
     target: SocketAddr,
     timeout: Duration,
+) -> Result<TcpStream, String> {
+    connect_via_socks5_addr_with_isolation(
+        proxy,
+        target,
+        timeout,
+        StreamIsolationMode::PreferRfc1929WithWarning,
+    )
+    .await
+}
+
+/// Connects to an IPv4 or IPv6 `target` through an RFC 1928 SOCKS5 proxy with explicit
+/// RFC 1929 stream isolation enforcement.
+pub async fn connect_via_socks5_addr_with_isolation(
+    proxy: SocketAddr,
+    target: SocketAddr,
+    timeout: Duration,
+    isolation: StreamIsolationMode,
 ) -> Result<TcpStream, String> {
     let deadline = Instant::now() + timeout;
     let target_desc = target.to_string();
@@ -219,7 +296,7 @@ pub async fn connect_via_socks5_addr(
             .map_err(|err| format!("failed to connect to SOCKS5 proxy {proxy}: {err}"))?;
         let _ = stream.set_nodelay(true);
 
-        perform_greeting(&mut stream, proxy, true).await?;
+        perform_greeting(&mut stream, proxy, isolation).await?;
 
         let mut req = [0u8; 22];
         req[0] = SOCKS5_VERSION;
@@ -255,11 +332,31 @@ pub async fn connect_via_socks5_addr(
 
 /// Connects to a hostname or `.onion` v3 service through an RFC 1928 SOCKS5 proxy
 /// using `ATYP=0x03` so resolution happens solely inside Tor / the proxy (zero local DNS leak).
+#[cfg(test)]
 pub async fn connect_via_socks5_host(
     proxy: SocketAddr,
     host: &str,
     port: u16,
     timeout: Duration,
+) -> Result<TcpStream, String> {
+    connect_via_socks5_host_with_isolation(
+        proxy,
+        host,
+        port,
+        timeout,
+        StreamIsolationMode::PreferRfc1929WithWarning,
+    )
+    .await
+}
+
+/// Connects to a hostname or `.onion` v3 service through an RFC 1928 SOCKS5 proxy using
+/// `ATYP=0x03` with explicit RFC 1929 stream isolation enforcement.
+pub async fn connect_via_socks5_host_with_isolation(
+    proxy: SocketAddr,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    isolation: StreamIsolationMode,
 ) -> Result<TcpStream, String> {
     if host.is_empty() {
         return Err("SOCKS5 target hostname must not be empty".to_string());
@@ -283,7 +380,7 @@ pub async fn connect_via_socks5_host(
             .map_err(|err| format!("failed to connect to SOCKS5 proxy {proxy}: {err}"))?;
         let _ = stream.set_nodelay(true);
 
-        perform_greeting(&mut stream, proxy, true).await?;
+        perform_greeting(&mut stream, proxy, isolation).await?;
 
         let host_bytes = host.as_bytes();
         let mut req = [0u8; 4 + 1 + 255 + 2];
@@ -318,7 +415,23 @@ pub async fn probe_socks5_proxy(proxy: SocketAddr, timeout: Duration) -> bool {
     let fut = async {
         let mut stream = TcpStream::connect(proxy).await.ok()?;
         let _ = stream.set_nodelay(true);
-        perform_greeting(&mut stream, proxy, false).await.ok()?;
+        perform_greeting(&mut stream, proxy, StreamIsolationMode::Disabled)
+            .await
+            .ok()?;
+        Some(())
+    };
+    matches!(timeout_at(deadline, fut).await, Ok(Some(())))
+}
+
+/// Probes whether a Tor SOCKS5 proxy supporting RFC 1929 stream isolation is listening at `proxy`.
+pub async fn probe_tor_socks5_proxy(proxy: SocketAddr, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let fut = async {
+        let mut stream = TcpStream::connect(proxy).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        perform_greeting(&mut stream, proxy, StreamIsolationMode::RequireRfc1929)
+            .await
+            .ok()?;
         Some(())
     };
     matches!(timeout_at(deadline, fut).await, Ok(Some(())))
@@ -328,7 +441,7 @@ pub async fn probe_socks5_proxy(proxy: SocketAddr, timeout: Duration) -> bool {
 pub async fn detect_tor_proxy(timeout: Duration) -> Option<SocketAddr> {
     for port in DEFAULT_TOR_SOCKS_PORTS {
         let candidate = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        if probe_socks5_proxy(candidate, timeout).await {
+        if probe_tor_socks5_proxy(candidate, timeout).await {
             return Some(candidate);
         }
     }
@@ -758,5 +871,98 @@ mod tests {
         assert!(hint.contains("brew install tor && brew services start tor"));
         assert!(hint.contains("--proxy 127.0.0.1:9050"));
         assert_eq!(DEFAULT_TOR_SOCKS_PORTS, [9050, 9150]);
+    }
+
+    #[tokio::test]
+    async fn socks5_tor_mode_requires_rfc1929_and_refuses_no_auth_fallback() {
+        // 1. Server offering NO_AUTH (0x00) is refused in RequireRfc1929 (--tor) mode.
+        let listener_no_auth = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_no_auth = listener_no_auth.local_addr().expect("addr");
+        let srv_no_auth = tokio::spawn(async move {
+            let (mut sock, _) = listener_no_auth.accept().await.expect("accept");
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.expect("greeting");
+            // In RequireRfc1929 mode, client offers ONLY method 0x02 (never 0x00).
+            assert_eq!(greeting, [0x05, 0x01, AUTH_USER_PASS]);
+            // Misbehaving server ignores offer and replies NO_AUTH (0x00).
+            sock.write_all(&[0x05, AUTH_NO_AUTH]).await.expect("reply");
+        });
+        let target: SocketAddr = "45.33.32.156:16125".parse().unwrap();
+        let err = connect_via_socks5_addr_with_isolation(
+            proxy_no_auth,
+            target,
+            Duration::from_secs(2),
+            StreamIsolationMode::RequireRfc1929,
+        )
+        .await
+        .expect_err("Tor mode must refuse NO_AUTH fallback");
+        assert!(
+            err.contains("RFC 1929") && err.contains("stream isolation"),
+            "unexpected error: {err}"
+        );
+        srv_no_auth.await.expect("join no_auth");
+
+        // 2. Server replying 0xFF (no acceptable methods) is refused in RequireRfc1929 mode.
+        let listener_ff = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_ff = listener_ff.local_addr().expect("addr");
+        let srv_ff = tokio::spawn(async move {
+            let (mut sock, _) = listener_ff.accept().await.expect("accept");
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.expect("greeting");
+            assert_eq!(greeting, [0x05, 0x01, AUTH_USER_PASS]);
+            sock.write_all(&[0x05, 0xff]).await.expect("reply");
+        });
+        let err_ff = connect_via_socks5_host_with_isolation(
+            proxy_ff,
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion",
+            16125,
+            Duration::from_secs(2),
+            StreamIsolationMode::RequireRfc1929,
+        )
+        .await
+        .expect_err("Tor mode must fail when server rejects RFC 1929");
+        assert!(err_ff.contains("RFC 1929"), "unexpected error: {err_ff}");
+        srv_ff.await.expect("join ff");
+
+        // 3. Server accepting RFC 1929 (0x02) succeeds in RequireRfc1929 mode and probe_tor_socks5_proxy.
+        let listener_ok = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_ok = listener_ok.local_addr().expect("addr");
+        let srv_ok = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener_ok.accept().await.expect("accept");
+                let mut greeting = [0u8; 3];
+                sock.read_exact(&mut greeting).await.expect("greeting");
+                assert_eq!(greeting, [0x05, 0x01, AUTH_USER_PASS]);
+                sock.write_all(&[0x05, AUTH_USER_PASS])
+                    .await
+                    .expect("select 0x02");
+                let mut auth_hdr = [0u8; 2];
+                sock.read_exact(&mut auth_hdr).await.expect("auth hdr");
+                let mut user = vec![0u8; auth_hdr[1] as usize];
+                sock.read_exact(&mut user).await.expect("user");
+                let mut plen = [0u8; 1];
+                sock.read_exact(&mut plen).await.expect("plen");
+                let mut pass = vec![0u8; plen[0] as usize];
+                sock.read_exact(&mut pass).await.expect("pass");
+                sock.write_all(&[0x01, 0x00]).await.expect("auth ok");
+                if i == 1 {
+                    let mut req = [0u8; 10];
+                    sock.read_exact(&mut req).await.expect("connect req");
+                    sock.write_all(&[0x05, 0x00, 0x00, ATYP_IPV4, 127, 0, 0, 1, 0x23, 0x5a])
+                        .await
+                        .expect("connect ok");
+                }
+            }
+        });
+        assert!(probe_tor_socks5_proxy(proxy_ok, Duration::from_secs(2)).await);
+        let _stream = connect_via_socks5_addr_with_isolation(
+            proxy_ok,
+            target,
+            Duration::from_secs(2),
+            StreamIsolationMode::RequireRfc1929,
+        )
+        .await
+        .expect("RFC 1929 succeeds in Tor mode");
+        srv_ok.await.expect("join ok");
     }
 }
