@@ -16,16 +16,46 @@ use secp256k1::ecdh::SharedSecret;
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use zeroize::Zeroize;
 
+/// BIP 324 service flag advertising v2 encrypted P2P transport support.
+pub const NODE_P2P_V2: u64 = 1 << 11;
+/// Ephemeral compressed secp256k1 public key length on the wire.
+pub const PUBKEY_LEN: usize = 33;
+/// BIP 324 HKDF-derived garbage terminator length.
+pub const GARBAGE_TERMINATOR_LEN: usize = 16;
+/// Maximum random garbage bytes allowed during the BIP 324 handshake (per spec).
+pub const MAX_GARBAGE_LEN: usize = 4095;
 /// BIP 324 forward-secret rekey interval (packets per key epoch).
 pub const REKEY_INTERVAL: u64 = 224;
-/// Maximum payload bytes per BIP 324 packet (24-bit length field cap, bounded to 4 MiB for P2P safety).
-pub const MAX_PACKET_PAYLOAD_LEN: usize = 4 * 1024 * 1024;
+/// Maximum payload bytes per BIP 324 packet (4 MiB message payload + 13-byte long command framing).
+pub const MAX_PACKET_PAYLOAD_LEN: usize = 4 * 1024 * 1024 + 13;
 /// Encrypted 3-byte length field size.
 pub const LENGTH_FIELD_LEN: usize = 3;
 /// Header byte inside AEAD plaintext (`0x00` regular, `0x80` decoy).
 pub const HEADER_FLAG_DECOY: u8 = 0x80;
 /// ChaCha20-Poly1305 authentication tag length.
 pub const AEAD_TAG_LEN: usize = 16;
+/// Number of bytes included in the truncated `session_id` display prefix (16 hex characters).
+pub const SESSION_ID_PREFIX_BYTES: usize = 8;
+
+/// Formats a full 32-byte `session_id` as lowercase hex (64 chars).
+pub fn format_session_id_hex(session_id: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in session_id {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Formats a compact 8-byte (16-hex-char) prefix of a BIP 324 `session_id` for RPC/UI display.
+pub fn format_session_id_prefix(session_id: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(SESSION_ID_PREFIX_BYTES * 2);
+    for byte in &session_id[..SESSION_ID_PREFIX_BYTES] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -214,6 +244,15 @@ impl FsPacketCipher {
         Ok(packet)
     }
 
+    /// Returns the total wire packet length (`enc_len || header_flag || payload || tag`)
+    /// for a decrypted payload length, or `None` on overflow.
+    pub fn packet_wire_len(payload_len: usize) -> Option<usize> {
+        LENGTH_FIELD_LEN
+            .checked_add(1)?
+            .checked_add(payload_len)?
+            .checked_add(AEAD_TAG_LEN)
+    }
+
     /// Decrypts the 3-byte encrypted length prefix without advancing packet counters.
     pub fn peek_payload_len(&self, enc_len: [u8; 3]) -> Result<usize, &'static str> {
         let mask = self.length_mask();
@@ -270,14 +309,23 @@ impl FsPacketCipher {
 /// Active bidirectional BIP 324 encrypted transport session.
 pub struct Bip324Session {
     pub session_id: [u8; 32],
+    pub send_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
+    pub recv_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
     pub send: FsPacketCipher,
     pub recv: FsPacketCipher,
+}
+
+impl Drop for Bip324Session {
+    fn drop(&mut self) {
+        self.send_garbage_terminator.zeroize();
+        self.recv_garbage_terminator.zeroize();
+    }
 }
 
 /// Ephemeral BIP 324 handshake state.
 pub struct Bip324Handshake {
     secret: [u8; 32],
-    public_key: [u8; 33],
+    public_key: [u8; PUBKEY_LEN],
     network_magic: [u8; 4],
     role: Role,
 }
@@ -290,12 +338,17 @@ impl Drop for Bip324Handshake {
 
 impl Bip324Handshake {
     pub fn new(network_magic: [u8; 4], role: Role) -> Result<Self, &'static str> {
+        let secp = Secp256k1::new();
         let mut secret = [0u8; 32];
         loop {
             rand::rngs::OsRng.fill_bytes(&mut secret);
             if let Ok(sk) = SecretKey::from_slice(&secret) {
-                let secp = Secp256k1::new();
                 let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+                // Guarantee the first 4 bytes of our ephemeral public key never collide with
+                // the 4-byte v1 network magic so responders can unambiguously auto-detect v1 vs v2.
+                if pk[..4] == network_magic {
+                    continue;
+                }
                 return Ok(Self {
                     secret,
                     public_key: pk,
@@ -306,19 +359,22 @@ impl Bip324Handshake {
         }
     }
 
-    pub fn local_public_key(&self) -> [u8; 33] {
+    pub fn local_public_key(&self) -> [u8; PUBKEY_LEN] {
         self.public_key
     }
 
     /// Completes the ephemeral ECDH handshake with `remote_public_key` and derives
-    /// directional forward-secret ciphers plus the 32-byte `session_id`.
-    pub fn complete(self, remote_public_key: &[u8; 33]) -> Result<Bip324Session, &'static str> {
+    /// directional forward-secret ciphers, garbage terminators, and the 32-byte `session_id`.
+    pub fn complete(
+        self,
+        remote_public_key: &[u8; PUBKEY_LEN],
+    ) -> Result<Bip324Session, &'static str> {
         let local_sk = SecretKey::from_slice(&self.secret).map_err(|_| "invalid local secret")?;
         let remote_pk =
             PublicKey::from_slice(remote_public_key).map_err(|_| "invalid remote public key")?;
 
         let shared = SharedSecret::new(&remote_pk, &local_sk);
-        let mut ikm = Vec::with_capacity(32 + 66);
+        let mut ikm = Vec::with_capacity(32 + PUBKEY_LEN * 2);
         ikm.extend_from_slice(shared.as_ref());
         // Bind both initiator and responder ephemeral keys in canonical order.
         match self.role {
@@ -332,7 +388,7 @@ impl Bip324Handshake {
             }
         }
 
-        let mut salt = Vec::with_capacity(24);
+        let mut salt = Vec::with_capacity(25);
         salt.extend_from_slice(b"flux_v2_shared_secret");
         salt.extend_from_slice(&self.network_magic);
 
@@ -343,22 +399,35 @@ impl Bip324Handshake {
         let init_p = hkdf_expand_32(&prk, b"initiator_P");
         let resp_l = hkdf_expand_32(&prk, b"responder_L");
         let resp_p = hkdf_expand_32(&prk, b"responder_P");
+        let mut garbage_terminators = hkdf_expand_32(&prk, b"garbage_terminators");
         let session_id = hkdf_expand_32(&prk, b"session_id");
         prk.zeroize();
 
-        let (send, recv) = match self.role {
+        let mut init_garbage_term = [0u8; GARBAGE_TERMINATOR_LEN];
+        let mut resp_garbage_term = [0u8; GARBAGE_TERMINATOR_LEN];
+        init_garbage_term.copy_from_slice(&garbage_terminators[..GARBAGE_TERMINATOR_LEN]);
+        resp_garbage_term.copy_from_slice(&garbage_terminators[GARBAGE_TERMINATOR_LEN..]);
+        garbage_terminators.zeroize();
+
+        let (send, recv, send_garbage_terminator, recv_garbage_terminator) = match self.role {
             Role::Initiator => (
                 FsPacketCipher::new(init_l, init_p),
                 FsPacketCipher::new(resp_l, resp_p),
+                init_garbage_term,
+                resp_garbage_term,
             ),
             Role::Responder => (
                 FsPacketCipher::new(resp_l, resp_p),
                 FsPacketCipher::new(init_l, init_p),
+                resp_garbage_term,
+                init_garbage_term,
             ),
         };
 
         Ok(Bip324Session {
             session_id,
+            send_garbage_terminator,
+            recv_garbage_terminator,
             send,
             recv,
         })
@@ -382,6 +451,13 @@ mod tests {
         let mut resp = resp_hs.complete(&init_pk).expect("resp complete");
 
         assert_eq!(init.session_id, resp.session_id);
+        assert_eq!(init.send_garbage_terminator, resp.recv_garbage_terminator);
+        assert_eq!(init.recv_garbage_terminator, resp.send_garbage_terminator);
+        assert_ne!(init.send_garbage_terminator, init.recv_garbage_terminator);
+        assert_eq!(format_session_id_hex(&init.session_id).len(), 64);
+        assert_eq!(format_session_id_prefix(&init.session_id).len(), 16);
+        assert!(format_session_id_hex(&init.session_id)
+            .starts_with(&format_session_id_prefix(&init.session_id)));
 
         // Cross the REKEY_INTERVAL (224 packets) boundary to verify synchronized forward-secret rekeying!
         for seq in 0..(REKEY_INTERVAL + 30) {
@@ -421,5 +497,32 @@ mod tests {
         pkt[5] ^= 0x80;
         pkt[0] ^= 0x01;
         assert!(resp.recv.decrypt_packet(&pkt, b"aad1").is_err());
+    }
+
+    #[test]
+    fn bip324_pubkey_never_collides_with_magic_and_binds_network() {
+        let magics = [
+            [0x24, 0xe9, 0x27, 0x64], // Mainnet
+            [0xfa, 0x1a, 0xf9, 0xbf], // Testnet
+            [0xaa, 0xe8, 0x3f, 0x5f], // Regtest
+            [0x02, 0x11, 0x22, 0x33], // Synthetic compressed-pubkey prefix
+        ];
+        for magic in magics {
+            let hs = Bip324Handshake::new(magic, Role::Initiator).expect("hs");
+            assert_ne!(&hs.local_public_key()[..4], &magic);
+        }
+
+        // Cross-network handshake with different magic bytes must never derive identical sessions.
+        let init_hs = Bip324Handshake::new([0x24, 0xe9, 0x27, 0x64], Role::Initiator).unwrap();
+        let resp_hs = Bip324Handshake::new([0xfa, 0x1a, 0xf9, 0xbf], Role::Responder).unwrap();
+        let init_pk = init_hs.local_public_key();
+        let resp_pk = resp_hs.local_public_key();
+        let init_sess = init_hs.complete(&resp_pk).unwrap();
+        let resp_sess = resp_hs.complete(&init_pk).unwrap();
+        assert_ne!(init_sess.session_id, resp_sess.session_id);
+        assert_ne!(
+            init_sess.send_garbage_terminator,
+            resp_sess.recv_garbage_terminator
+        );
     }
 }

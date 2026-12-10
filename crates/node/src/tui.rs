@@ -54,7 +54,7 @@ use fluxd_primitives::{address_to_script_pubkey, script_pubkey_to_address, OutPo
 use crate::fee_estimator::FeeEstimator;
 use crate::mempool::Mempool;
 use crate::mempool::MempoolPolicy;
-use crate::p2p::{NetTotals, PeerKind, PeerRegistry};
+use crate::p2p::{NetTotals, PeerKind, PeerRegistry, TransportVersion};
 use crate::stats::{self, HeaderMetrics, MempoolMetrics, StatsSnapshot, SyncMetrics};
 use crate::wallet::{SaplingAddressInfo, TransparentAddressInfo, Wallet};
 use crate::RunProfile;
@@ -4796,6 +4796,10 @@ struct RemotePeerInfo {
     /// Round-trip time in milliseconds when the daemon reports one.
     #[serde(default)]
     rtt_ms: Option<u32>,
+    #[serde(default)]
+    transport_protocol_type: Option<String>,
+    #[serde(default)]
+    v2_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -4929,6 +4933,8 @@ struct PeerRow {
     bytes_recv: u64,
     bytes_sent: u64,
     rtt_ms: Option<u32>,
+    transport_v2: bool,
+    v2_session_id: Option<String>,
 }
 
 impl PeerRow {
@@ -4947,6 +4953,10 @@ impl PeerRow {
 
     fn is_fluxd_rust(&self) -> bool {
         self.user_agent.contains("FluxdRust")
+    }
+
+    fn is_v2(&self) -> bool {
+        self.transport_v2
     }
 }
 
@@ -10442,6 +10452,7 @@ struct PeerSummary {
     total: usize,
     outbound: usize,
     inbound: usize,
+    v2: usize,
     bytes_recv: Option<u64>,
     bytes_sent: Option<u64>,
 }
@@ -10461,6 +10472,8 @@ fn collect_peer_rows(state: &TuiState, peer_registry: &PeerRegistry) -> Vec<Peer
                 bytes_recv: peer.bytes_recv,
                 bytes_sent: peer.bytes_sent,
                 rtt_ms: peer.rtt_ms,
+                transport_v2: peer.transport_protocol_type.as_deref() == Some("v2"),
+                v2_session_id: peer.v2_session_id.clone(),
             })
             .collect()
     } else {
@@ -10477,13 +10490,27 @@ fn collect_peer_rows(state: &TuiState, peer_registry: &PeerRegistry) -> Vec<Peer
                 bytes_recv: peer.bytes_recv,
                 bytes_sent: peer.bytes_sent,
                 rtt_ms: None,
+                transport_v2: peer.transport_protocol == TransportVersion::V2,
+                v2_session_id: peer.v2_session_id,
             })
             .collect()
     }
 }
 
-fn peer_summary(state: &TuiState, rows: &[PeerRow], net_totals: &NetTotals) -> PeerSummary {
+fn peer_summary(
+    state: &TuiState,
+    rows: &[PeerRow],
+    peer_registry: &PeerRegistry,
+    net_totals: &NetTotals,
+) -> PeerSummary {
     let inbound = rows.iter().filter(|row| row.inbound).count();
+    let v2 = if state.is_remote {
+        rows.iter().filter(|row| row.is_v2()).count()
+    } else {
+        let transport = peer_registry.transport_summary();
+        let _ = (transport.total, transport.v1);
+        transport.v2
+    };
     let (bytes_recv, bytes_sent) = if state.is_remote {
         let totals = state.remote_net_totals.as_ref();
         (
@@ -10498,6 +10525,7 @@ fn peer_summary(state: &TuiState, rows: &[PeerRow], net_totals: &NetTotals) -> P
         total: rows.len(),
         outbound: rows.len() - inbound,
         inbound,
+        v2,
         bytes_recv,
         bytes_sent,
     }
@@ -10711,23 +10739,28 @@ fn draw_rail(
     // --- Network card (widescreen) -----------------------------------------------------------
     if chunks.len() == 4 {
         let rows = collect_peer_rows(state, peer_registry);
-        let summary = peer_summary(state, &rows, net_totals);
+        let summary = peer_summary(state, &rows, peer_registry, net_totals);
         let block = panel_block_accent("Network", theme.success);
         let inner = block.inner(chunks[next]);
         frame.render_widget(block, chunks[next]);
         state.register_button(chunks[next], UiButtonAction::Screen(Screen::Peers));
         let fmt_bytes =
             |value: Option<u64>| value.map(fmt_bytes_short).unwrap_or_else(|| NA.to_string());
+        let peer_breakdown = if summary.v2 > 0 {
+            format!(
+                " · {} out · {} in · {} v2",
+                summary.outbound, summary.inbound, summary.v2
+            )
+        } else {
+            format!(" · {} out · {} in", summary.outbound, summary.inbound)
+        };
         let lines = vec![
             kv_line(
                 "Peers",
                 label_w,
                 vec![
                     Span::styled(summary.total.to_string(), style_value()),
-                    Span::styled(
-                        format!(" · {} out · {} in", summary.outbound, summary.inbound),
-                        style_muted(),
-                    ),
+                    Span::styled(peer_breakdown, style_muted()),
                 ],
             ),
             kv_line(
@@ -12441,7 +12474,7 @@ fn draw_monitor(
     }
     let theme = th();
     let rows = collect_peer_rows(state, peer_registry);
-    let summary = peer_summary(state, &rows, net_totals);
+    let summary = peer_summary(state, &rows, peer_registry, net_totals);
     let feed_rows: u16 = if area.height >= 30 {
         8
     } else if area.height >= 20 {
@@ -13601,7 +13634,7 @@ fn draw_peers(
     }
     let theme = th();
     let mut rows = collect_peer_rows(state, peer_registry);
-    let summary = peer_summary(state, &rows, net_totals);
+    let summary = peer_summary(state, &rows, peer_registry, net_totals);
     sort_peer_rows(&mut rows, state.peers_sort, state.peers_sort_desc);
     let sort = state.peers_sort;
     let arrow = sort_arrow(state.peers_sort_desc);
@@ -13627,8 +13660,9 @@ fn draw_peers(
                 |value: Option<u64>| value.map(fmt_bytes_short).unwrap_or_else(|| NA.to_string());
             row.text(
                 format!(
-                    "{} peers · ↓ {} ↑ {} · {} FluxdRust · {} onion",
+                    "{} peers · {} v2 · ↓ {} ↑ {} · {} FluxdRust · {} onion",
                     summary.total,
+                    summary.v2,
                     fmt_bytes(summary.bytes_recv),
                     fmt_bytes(summary.bytes_sent),
                     rows.iter().filter(|peer| peer.is_fluxd_rust()).count(),
@@ -13698,7 +13732,7 @@ fn draw_peers(
     ];
     // Explicit column widths: the client column gets what its widest entry needs, the address
     // column takes the rest, so neither is clipped while the other has slack.
-    let mut fixed: u16 = 6 + 5 + 9;
+    let mut fixed: u16 = 6 + 6 + 9;
     let mut columns: u16 = 5;
     if show_rtt {
         fixed += 7;
@@ -13722,7 +13756,7 @@ fn draw_peers(
     let addr_w = flexible.saturating_sub(client_w);
     let mut widths = vec![
         Constraint::Length(6),
-        Constraint::Length(5),
+        Constraint::Length(6),
         Constraint::Length(9),
     ];
     if show_rtt {
@@ -13749,8 +13783,19 @@ fn draw_peers(
                 "header" => fg(theme.success),
                 _ => style_muted(),
             };
-            let mut cells = vec![
-                Cell::from(Span::styled(peer.kind.clone(), role_style)),
+            let dir_cell = if peer.is_v2() {
+                Cell::from(Line::from(vec![
+                    Span::styled(
+                        if peer.inbound { "in " } else { "out " },
+                        if peer.inbound {
+                            fg(theme.success)
+                        } else {
+                            style_accent()
+                        },
+                    ),
+                    Span::styled("v2", style_ok()),
+                ]))
+            } else {
                 Cell::from(Span::styled(
                     if peer.inbound { "in" } else { "out" },
                     if peer.inbound {
@@ -13758,7 +13803,11 @@ fn draw_peers(
                     } else {
                         style_accent()
                     },
-                )),
+                ))
+            };
+            let mut cells = vec![
+                Cell::from(Span::styled(peer.kind.clone(), role_style)),
+                dir_cell,
                 Cell::from(fmt_int(i64::from(peer.start_height))),
             ];
             if show_rtt {
@@ -13826,9 +13875,18 @@ fn draw_peers(
     );
 
     if let (Some(detail), Some(peer)) = (detail_rect, selected.and_then(|index| rows.get(index))) {
+        let transport = if peer.is_v2() {
+            match peer.v2_session_id.as_deref() {
+                Some(sid) => format!("v2 ({sid})"),
+                None => "v2".to_string(),
+            }
+        } else {
+            "v1".to_string()
+        };
         let text = format!(
-            "▸ {} · {} · proto {} · ↓ {} ↑ {}",
+            "▸ {} · {} · {} · proto {} · ↓ {} ↑ {}",
             peer.addr,
+            transport,
             if peer.user_agent.is_empty() {
                 "unknown client"
             } else {
@@ -18519,6 +18577,9 @@ mod tests {
                 bytes_recv: 1_000_000 * index as u64,
                 bytes_sent: 400_000 * index as u64,
                 rtt_ms: (index % 2 == 0).then_some(20 + index as u32),
+                transport_protocol_type: Some(if index % 5 == 0 { "v2" } else { "v1" }.to_string()),
+                v2_session_id: (index % 5 == 0)
+                    .then(|| format!("{:016x}", 0xdead_beef_0000 + index)),
             })
             .collect();
         state.remote_net_totals = Some(RemoteNetTotals {
@@ -21495,5 +21556,64 @@ mod tests {
         assert!(!cleaned.contains('\u{202E}'));
         assert!(!cleaned.contains('\u{009B}'));
         assert!(cleaned.contains("\\nline2"));
+    }
+
+    #[test]
+    fn peers_view_displays_bip324_v2_indicator_and_session_id() {
+        let mut h = Harness::new("bip324-peers-view");
+        h.state.set_screen(Screen::Peers);
+        h.state.is_remote = false;
+
+        let registry =
+            PeerRegistry::new_with_services(crate::p2p::NODE_NETWORK | crate::p2p::NODE_P2P_V2);
+        let totals = NetTotals::default();
+        let v2_addr: std::net::SocketAddr = "203.0.113.99:16125".parse().expect("v2 addr");
+        let v2_id = registry.register(v2_addr, PeerKind::Relay);
+        registry.update_version(
+            v2_id,
+            170_021,
+            crate::p2p::NODE_NETWORK | crate::p2p::NODE_P2P_V2,
+            "/FluxdRust:0.1.0/".to_string(),
+            2_200_000,
+        );
+        registry.update_transport(
+            v2_id,
+            TransportVersion::V2,
+            Some("a1b2c3d4e5f60718".to_string()),
+        );
+        let v1_addr: std::net::SocketAddr = "198.51.100.12:16125".parse().expect("v1 addr");
+        let v1_id = registry.register(v1_addr, PeerKind::Header);
+        registry.update_version(
+            v1_id,
+            170_021,
+            crate::p2p::NODE_NETWORK,
+            "/MagicBean:9.1.0/".to_string(),
+            2_199_990,
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, &mut h.state, &registry, &totals))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..30 {
+            for x in 0..120 {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(
+            text.contains("1 v2"),
+            "summary bar missing v2 count:\n{text}"
+        );
+        assert!(
+            text.contains("out v2"),
+            "peer row missing v2 badge:\n{text}"
+        );
+        assert!(
+            text.contains("v2 (a1b2c3d4e5f60718)"),
+            "detail footer missing v2 session_id:\n{text}"
+        );
     }
 }

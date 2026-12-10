@@ -1869,7 +1869,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "clearbanned" => rpc_clearbanned(params, header_peer_book),
         "setban" => rpc_setban(params, chain_params, peer_registry, header_peer_book),
         "disconnectnode" => rpc_disconnectnode(params, chain_params, peer_registry),
-        "addnode" => rpc_addnode(params, chain_params, addr_book, added_nodes),
+        "addnode" => rpc_addnode(params, chain_params, addr_book, peer_registry, added_nodes),
         "getaddednodeinfo" => {
             rpc_getaddednodeinfo(params, chain_params, peer_registry, added_nodes)
         }
@@ -21604,21 +21604,37 @@ fn rpc_getpeerinfo(params: Vec<Value>, peer_registry: &PeerRegistry) -> Result<V
     for peer in peers {
         let services_hex = format!("{:016x}", peer.services);
         let services_names = service_flag_names(peer.services);
-        out.push(json!({
-            "addr": peer.display_addr(),
-            "subver": peer.user_agent,
-            "version": peer.version,
-            "services": services_hex,
-            "servicesnames": services_names,
-            "startingheight": peer.start_height,
-            "conntime": system_time_to_unix(peer.connected_since),
-            "lastsend": system_time_to_unix(peer.last_send),
-            "lastrecv": system_time_to_unix(peer.last_recv),
-            "bytessent": peer.bytes_sent,
-            "bytesrecv": peer.bytes_recv,
-            "inbound": peer.inbound,
-            "kind": peer_kind_name(peer.kind),
-        }));
+        let mut obj = serde_json::Map::new();
+        obj.insert("addr".to_string(), json!(peer.display_addr()));
+        obj.insert("subver".to_string(), json!(peer.user_agent));
+        obj.insert("version".to_string(), json!(peer.version));
+        obj.insert("services".to_string(), json!(services_hex));
+        obj.insert("servicesnames".to_string(), json!(services_names));
+        obj.insert("startingheight".to_string(), json!(peer.start_height));
+        obj.insert(
+            "conntime".to_string(),
+            json!(system_time_to_unix(peer.connected_since)),
+        );
+        obj.insert(
+            "lastsend".to_string(),
+            json!(system_time_to_unix(peer.last_send)),
+        );
+        obj.insert(
+            "lastrecv".to_string(),
+            json!(system_time_to_unix(peer.last_recv)),
+        );
+        obj.insert("bytessent".to_string(), json!(peer.bytes_sent));
+        obj.insert("bytesrecv".to_string(), json!(peer.bytes_recv));
+        obj.insert("inbound".to_string(), json!(peer.inbound));
+        obj.insert("kind".to_string(), json!(peer_kind_name(peer.kind)));
+        obj.insert(
+            "transport_protocol_type".to_string(),
+            json!(peer.transport_protocol.as_str()),
+        );
+        if let Some(session_id) = peer.v2_session_id {
+            obj.insert("v2_session_id".to_string(), json!(session_id));
+        }
+        out.push(Value::Object(obj));
     }
     Ok(Value::Array(out))
 }
@@ -21630,7 +21646,7 @@ fn service_flag_names(services: u64) -> Vec<&'static str> {
     const NODE_WITNESS: u64 = 1 << 3;
     const NODE_COMPACT_FILTERS: u64 = 1 << 6;
     const NODE_NETWORK_LIMITED: u64 = 1 << 10;
-    const NODE_P2P_V2: u64 = 1 << 11;
+    const NODE_P2P_V2: u64 = crate::p2p::NODE_P2P_V2;
 
     let mut out = Vec::new();
     if services & NODE_NETWORK != 0 {
@@ -21836,6 +21852,7 @@ fn rpc_addnode(
     params: Vec<Value>,
     chain_params: &ChainParams,
     addr_book: &AddrBook,
+    peer_registry: &PeerRegistry,
     added_nodes: &Mutex<HashSet<String>>,
 ) -> Result<Value, RpcError> {
     if params.len() != 2 {
@@ -21897,6 +21914,9 @@ fn rpc_addnode(
                     ));
                 }
                 guard.insert(node_raw.to_string());
+                for &addr in &resolved_addrs {
+                    peer_registry.note_peer_v2_capable(addr);
+                }
                 let _ = addr_book.insert_many(resolved_addrs);
             }
         }
@@ -21930,6 +21950,7 @@ fn rpc_addnode(
                 let resolved_addrs = crate::resolve_node_addrs(node_raw, chain_params.default_port);
                 for addr in &resolved_addrs {
                     addr_book.record_attempt(*addr);
+                    peer_registry.note_peer_v2_capable(*addr);
                 }
                 let _ = addr_book.insert_many(resolved_addrs);
             }
@@ -23355,9 +23376,53 @@ mod tests {
             "bytesrecv",
             "inbound",
             "kind",
+            "transport_protocol_type",
         ] {
             assert!(obj.contains_key(key), "missing key {key}");
         }
+        assert_eq!(
+            obj.get("transport_protocol_type").and_then(Value::as_str),
+            Some("v1")
+        );
+        assert!(!obj.contains_key("v2_session_id"));
+
+        // Verify BIP 324 v2 peer exposes transport_protocol_type="v2" and v2_session_id.
+        let v2_addr: std::net::SocketAddr = "127.0.0.1:22345".parse().expect("v2 addr");
+        let v2_id = peer_registry.register(v2_addr, PeerKind::Relay);
+        peer_registry.update_version(
+            v2_id,
+            170021,
+            crate::p2p::NODE_NETWORK | crate::p2p::NODE_P2P_V2,
+            "/FluxdRust:0.1.0/".to_string(),
+            2_100_000,
+        );
+        peer_registry.update_transport(
+            v2_id,
+            crate::p2p::TransportVersion::V2,
+            Some("0123456789abcdef".to_string()),
+        );
+        let value = rpc_getpeerinfo(Vec::new(), &peer_registry).expect("rpc v2");
+        let peers = value.as_array().expect("array");
+        let v2_obj = peers
+            .iter()
+            .find(|p| p.get("addr").and_then(Value::as_str) == Some("127.0.0.1:22345"))
+            .and_then(Value::as_object)
+            .expect("v2 peer entry");
+        assert_eq!(
+            v2_obj
+                .get("transport_protocol_type")
+                .and_then(Value::as_str),
+            Some("v2")
+        );
+        assert_eq!(
+            v2_obj.get("v2_session_id").and_then(Value::as_str),
+            Some("0123456789abcdef")
+        );
+        let svc_names = v2_obj
+            .get("servicesnames")
+            .and_then(Value::as_array)
+            .expect("servicesnames");
+        assert!(svc_names.iter().any(|v| v.as_str() == Some("P2P_V2")));
     }
 
     #[test]
@@ -23426,6 +23491,7 @@ mod tests {
         let (_chainstate, params, _data_dir) = setup_regtest_chainstate();
 
         let addr_book = AddrBook::default();
+        let peer_registry = PeerRegistry::default();
         let added_nodes = Mutex::new(HashSet::<String>::new());
 
         rpc_addnode(
@@ -23435,11 +23501,11 @@ mod tests {
             ],
             &params,
             &addr_book,
+            &peer_registry,
             &added_nodes,
         )
         .expect("addnode");
 
-        let peer_registry = PeerRegistry::default();
         let addr: std::net::SocketAddr = "127.0.0.1:16125".parse().expect("addr");
         peer_registry.register(addr, PeerKind::Header);
 
@@ -23518,6 +23584,7 @@ mod tests {
     fn addnode_errors_on_duplicates_and_missing_removes() {
         let (_chainstate, params, _data_dir) = setup_regtest_chainstate();
         let addr_book = AddrBook::default();
+        let peer_registry = PeerRegistry::default();
         let added_nodes = Mutex::new(HashSet::<String>::new());
 
         rpc_addnode(
@@ -23527,6 +23594,7 @@ mod tests {
             ],
             &params,
             &addr_book,
+            &peer_registry,
             &added_nodes,
         )
         .expect("addnode");
@@ -23538,6 +23606,7 @@ mod tests {
             ],
             &params,
             &addr_book,
+            &peer_registry,
             &added_nodes,
         )
         .expect_err("duplicate addnode should fail");
@@ -23550,6 +23619,7 @@ mod tests {
             ],
             &params,
             &addr_book,
+            &peer_registry,
             &added_nodes,
         )
         .expect_err("remove missing addnode should fail");

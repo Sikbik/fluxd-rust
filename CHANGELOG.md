@@ -17,6 +17,8 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **Built-In Electrum and Esplora Server:** Run an embedded Electrum 1.4 TCP server and Esplora REST API directly from the node for lightweight wallet and explorer queries.
 - **Compact Block Filters (BIP 157 and BIP 158):** Enable optional `--blockfilterindex` storage, peer serving for light clients, offline index rebuilding, and the `getblockfilter` RPC.
 
+- **Encrypted P2P Transport (BIP 324):** Encrypt peer connections by default using ephemeral secp256k1 key exchange and forward-secret ChaCha20-Poly1305 framing, with automatic v1 cleartext detection and fallback for legacy Flux nodes, configurable via `--v2transport` and `--v2-only`.
+
 ### Updated
 
 - **Project Branding and Documentation:** Replace the repository README banner with a custom emerald medallion Flux logo, add standalone logo and social preview assets, and refresh the banner steady-state RAM metric to 288 MiB.
