@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,6 +46,8 @@ pub const FLUXNODE_UPDATE_INITIAL_CONFIRM: u8 = 0;
 pub const FLUXNODE_UPDATE_CONFIRM: u8 = 1;
 
 const BENCH_CLI_TIMEOUT: Duration = Duration::from_secs(15);
+const BENCH_STOP_CLI_TIMEOUT: Duration = Duration::from_secs(3);
+const BENCH_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const MAX_BENCH_CLI_OUTPUT_BYTES: usize = 256 * 1024;
 const ACTIVE_POLL_INTERVAL_SECS: u64 = 5;
 const INITIAL_CONFIRM_RETRY_BLOCKS: i32 = 3;
@@ -81,11 +83,17 @@ pub struct ActiveFluxnodeIdentity {
     pon_minter_running: AtomicBool,
     pon_blocks_minted: AtomicU64,
     runtime: Mutex<ActiveFluxnodeRuntimeStatus>,
+    managed_bench_child: Mutex<Option<Child>>,
 }
 
 impl Drop for ActiveFluxnodeIdentity {
     fn drop(&mut self) {
         self.secret_bytes.zeroize();
+        if let Ok(mut guard) = self.managed_bench_child.lock() {
+            if let Some(mut child) = guard.take() {
+                reap_or_kill_child(&mut child);
+            }
+        }
     }
 }
 
@@ -157,6 +165,7 @@ impl ActiveFluxnodeIdentity {
                 last_tried_confirm_height: -100,
                 ..Default::default()
             }),
+            managed_bench_child: Mutex::new(None),
         })
     }
 
@@ -236,6 +245,41 @@ impl ActiveFluxnodeIdentity {
     fn clear_last_error(&self) {
         if let Ok(mut guard) = self.runtime.lock() {
             guard.last_error = None;
+        }
+    }
+
+    fn set_managed_bench_child(&self, child: Child) {
+        if let Ok(mut guard) = self.managed_bench_child.lock() {
+            if let Some(mut previous) = guard.replace(child) {
+                reap_or_kill_child(&mut previous);
+            }
+        }
+    }
+
+    fn take_managed_bench_child(&self) -> Option<Child> {
+        self.managed_bench_child
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    fn has_live_managed_bench_child(&self) -> bool {
+        let Ok(mut guard) = self.managed_bench_child.lock() else {
+            return false;
+        };
+        let Some(child) = guard.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                *guard = None;
+                false
+            }
+            Ok(None) => true,
+            Err(_) => {
+                *guard = None;
+                false
+            }
         }
     }
 }
@@ -389,7 +433,9 @@ fn find_bench_binary(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn bench_network_arg(network: Network) -> Option<&'static str> {
+/// Canonical network CLI flag passed to `fluxbenchd` / `fluxbench-cli`
+/// (`-testnet` on testnet, `-regtest` on regtest, omitted on mainnet).
+pub fn bench_network_arg(network: Network) -> Option<&'static str> {
     match network {
         Network::Testnet => Some("-testnet"),
         Network::Regtest => Some("-regtest"),
@@ -397,33 +443,73 @@ fn bench_network_arg(network: Network) -> Option<&'static str> {
     }
 }
 
-fn run_bench_cli(network: Network, args: &[&str]) -> Result<String, String> {
-    let cli = find_bench_binary(&["fluxbench-cli", "zelbench-cli"])
-        .ok_or_else(|| "fluxbench-cli not found".to_string())?;
-    let mut cmd = Command::new(cli);
-    if let Some(arg) = bench_network_arg(network) {
-        cmd.arg(arg);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BenchCliOutput {
+    stdout: String,
+    stderr: String,
+}
+
+fn read_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut exceeded = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !exceeded {
+                    let remaining = max_bytes.saturating_sub(out.len());
+                    if n <= remaining {
+                        out.extend_from_slice(&chunk[..n]);
+                    } else {
+                        out.extend_from_slice(&chunk[..remaining]);
+                        exceeded = true;
+                    }
+                }
+                // Keep draining after hitting the cap so the child process can never
+                // block on a full OS pipe buffer (>64 KiB) before exiting.
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
-    cmd.args(args)
-        .stdin(Stdio::null())
+    (out, exceeded)
+}
+
+fn run_command_capture(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<BenchCliOutput, String> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed to spawn fluxbench-cli: {err}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "fluxbench-cli stdout unavailable".to_string())?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("fluxbench-cli stdout unavailable".to_string());
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("fluxbench-cli stderr unavailable".to_string());
+        }
+    };
 
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut limited = (&mut stdout).take((MAX_BENCH_CLI_OUTPUT_BYTES + 1) as u64);
-        let _ = limited.read_to_end(&mut buf);
-        buf
-    });
+    // Drain stdout and stderr concurrently on dedicated threads so >64 KiB on either
+    // stream can never fill an OS pipe buffer and deadlock the child process.
+    let stdout_reader = std::thread::spawn(move || read_pipe_bounded(stdout, max_output_bytes));
+    let stderr_reader = std::thread::spawn(move || read_pipe_bounded(stderr, max_output_bytes));
 
-    let deadline = Instant::now() + BENCH_CLI_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -442,27 +528,157 @@ fn run_bench_cli(network: Network, args: &[&str]) -> Result<String, String> {
             }
         }
     };
-    let buf = reader
+
+    let (stdout_buf, stdout_exceeded) = stdout_reader
         .join()
-        .map_err(|_| "fluxbench-cli reader thread panicked".to_string())?;
-    if buf.len() > MAX_BENCH_CLI_OUTPUT_BYTES {
-        return Err("fluxbench-cli output exceeded safety cap".to_string());
+        .map_err(|_| "fluxbench-cli stdout reader thread panicked".to_string())?;
+    let (stderr_buf, stderr_exceeded) = stderr_reader
+        .join()
+        .map_err(|_| "fluxbench-cli stderr reader thread panicked".to_string())?;
+
+    let stdout_text = String::from_utf8_lossy(&stdout_buf).trim().to_string();
+    let mut stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+    if stderr_exceeded {
+        if !stderr_text.is_empty() {
+            stderr_text.push(' ');
+        }
+        stderr_text.push_str("[stderr truncated]");
     }
-    let text = String::from_utf8_lossy(&buf).trim().to_string();
+
+    if stdout_exceeded {
+        return if stderr_text.is_empty() {
+            Err("fluxbench-cli output exceeded safety cap".to_string())
+        } else {
+            Err(format!(
+                "fluxbench-cli output exceeded safety cap (stderr: {stderr_text})"
+            ))
+        };
+    }
+
     if !status.success() {
-        return Err(format!("fluxbench-cli exited with {status}: {text}"));
+        let detail = match (stdout_text.is_empty(), stderr_text.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!(": {stdout_text}"),
+            (true, false) => format!(": stderr: {stderr_text}"),
+            (false, false) => format!(": {stdout_text} (stderr: {stderr_text})"),
+        };
+        return Err(format!("fluxbench-cli exited with {status}{detail}"));
     }
-    Ok(text)
+
+    Ok(BenchCliOutput {
+        stdout: stdout_text,
+        stderr: stderr_text,
+    })
+}
+
+fn run_bench_cli_with_timeout(
+    network: Network,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<BenchCliOutput, String> {
+    let cli = find_bench_binary(&["fluxbench-cli", "zelbench-cli"])
+        .ok_or_else(|| "fluxbench-cli not found".to_string())?;
+    let mut cmd = Command::new(cli);
+    if let Some(arg) = bench_network_arg(network) {
+        cmd.arg(arg);
+    }
+    cmd.args(args);
+    run_command_capture(&mut cmd, timeout, MAX_BENCH_CLI_OUTPUT_BYTES)
+}
+
+fn run_bench_cli(network: Network, args: &[&str]) -> Result<BenchCliOutput, String> {
+    run_bench_cli_with_timeout(network, args, BENCH_CLI_TIMEOUT)
 }
 
 pub fn is_fluxbenchd_online(network: Network) -> bool {
     let Ok(output) = run_bench_cli(network, &["getstatus", "true"]) else {
         return false;
     };
-    let Ok(value) = serde_json::from_str::<Value>(&output) else {
+    let Ok(value) = serde_json::from_str::<Value>(&output.stdout) else {
+        if !output.stderr.is_empty() {
+            log_debug!(
+                "Active FluxNode: failed to parse fluxbench-cli getstatus output (stderr: {})",
+                output.stderr
+            );
+        }
         return false;
     };
     matches!(value.get("status").and_then(Value::as_str), Some("online"))
+}
+
+fn reap_or_kill_child(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn stop_managed_child_with_graceful<F>(
+    child: &mut Child,
+    grace_period: Duration,
+    send_graceful_stop: F,
+) where
+    F: FnOnce() -> bool,
+{
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            log_debug!("Active FluxNode: managed fluxbenchd already exited ({status})");
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            log_warn!("Active FluxNode: failed to check managed fluxbenchd status: {err}");
+        }
+    }
+
+    let stop_sent = send_graceful_stop();
+    let wait_budget = if stop_sent {
+        grace_period
+    } else {
+        grace_period.min(Duration::from_millis(250))
+    };
+    if wait_for_child_exit(child, wait_budget) {
+        log_info!("Active FluxNode: managed fluxbenchd stopped gracefully");
+        return;
+    }
+
+    log_warn!("Active FluxNode: managed fluxbenchd did not exit gracefully; killing");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn stop_managed_child(child: &mut Child, network: Network, grace_period: Duration) {
+    stop_managed_child_with_graceful(child, grace_period, || {
+        run_bench_cli_with_timeout(network, &["stop"], BENCH_STOP_CLI_TIMEOUT).is_ok()
+    });
+}
+
+/// Gracefully stops and reaps the `fluxbenchd` child process spawned by `ensure_fluxbenchd_started`
+/// (if this node spawned and manages it), falling back to kill+wait after a short grace period.
+pub fn stop_managed_fluxbenchd(identity: &ActiveFluxnodeIdentity, network: Network) {
+    let Some(mut child) = identity.take_managed_bench_child() else {
+        return;
+    };
+    stop_managed_child(&mut child, network, BENCH_SHUTDOWN_GRACE_PERIOD);
 }
 
 /// Ensures `fluxbenchd` is running when starting in `fluxnode=1` mode (skipped on ArcaneOS
@@ -473,6 +689,10 @@ pub fn ensure_fluxbenchd_started(identity: &ActiveFluxnodeIdentity, network: Net
     }
     if is_fluxbenchd_online(network) {
         log_info!("Active FluxNode: fluxbenchd is online");
+        return;
+    }
+    if identity.has_live_managed_bench_child() {
+        log_info!("Active FluxNode: managed fluxbenchd process is already running");
         return;
     }
     let Some(daemon) = find_bench_binary(&["fluxbenchd", "zelbenchd"]) else {
@@ -489,7 +709,8 @@ pub fn ensure_fluxbenchd_started(identity: &ActiveFluxnodeIdentity, network: Net
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     match cmd.spawn() {
-        Ok(_) => {
+        Ok(child) => {
+            identity.set_managed_bench_child(child);
             log_info!("Active FluxNode: launched {}", daemon.display());
             std::thread::sleep(Duration::from_secs(4));
             if is_fluxbenchd_online(network) {
@@ -527,7 +748,116 @@ pub fn parse_benchmark_sign_response(response: &str) -> Result<Transaction, Stri
         .map_err(|err| format!("failed to decode benchmark-signed transaction: {err}"))
 }
 
+fn parse_benchmark_sign_output(output: &BenchCliOutput) -> Result<Transaction, String> {
+    parse_benchmark_sign_response(&output.stdout).map_err(|err| {
+        if output.stderr.is_empty() {
+            err
+        } else {
+            format!("{err} (stderr: {})", output.stderr)
+        }
+    })
+}
+
+/// Verifies that the benchmark-signed confirmation transaction preserves every outer transaction
+/// field and every operator-signed FluxNode confirmation field (version, FluxNode payload type,
+/// collateral outpoint, update type, sig_time, and operator signature) so a compromised or buggy
+/// benchmark binary cannot tamper with operator-signed fields before broadcast.
+pub fn verify_benchmark_signed_confirm_tx(
+    expected: &Transaction,
+    signed: &Transaction,
+    operator_pubkey: &[u8],
+) -> Result<(), String> {
+    if signed.f_overwintered != expected.f_overwintered {
+        return Err("benchmark-signed confirm tx modified f_overwintered flag".to_string());
+    }
+    if signed.version != expected.version {
+        return Err(format!(
+            "benchmark-signed confirm tx modified version (expected {}, got {})",
+            expected.version, signed.version
+        ));
+    }
+    if signed.version_group_id != expected.version_group_id {
+        return Err("benchmark-signed confirm tx modified version_group_id".to_string());
+    }
+    if signed.vin != expected.vin || signed.vout != expected.vout {
+        return Err(
+            "benchmark-signed confirm tx modified transaction inputs or outputs".to_string(),
+        );
+    }
+    if signed.lock_time != expected.lock_time
+        || signed.expiry_height != expected.expiry_height
+        || signed.value_balance != expected.value_balance
+    {
+        return Err(
+            "benchmark-signed confirm tx modified lock_time, expiry_height, or value_balance"
+                .to_string(),
+        );
+    }
+    if signed.shielded_spends != expected.shielded_spends
+        || signed.shielded_outputs != expected.shielded_outputs
+        || signed.join_splits != expected.join_splits
+        || signed.join_split_pub_key != expected.join_split_pub_key
+        || signed.join_split_sig != expected.join_split_sig
+        || signed.binding_sig != expected.binding_sig
+    {
+        return Err("benchmark-signed confirm tx modified shielded transaction fields".to_string());
+    }
+
+    let (expected_confirm, signed_confirm) = match (&expected.fluxnode, &signed.fluxnode) {
+        (
+            Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(exp))),
+            Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(got))),
+        )
+        | (
+            Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(exp))),
+            Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(got))),
+        ) => (exp, got),
+        (Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(_))), _) => {
+            return Err(
+                "benchmark-signed confirm tx changed fluxnode payload type (expected v5 confirm)"
+                    .to_string(),
+            );
+        }
+        (Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(_))), _) => {
+            return Err(
+                "benchmark-signed confirm tx changed fluxnode payload type (expected v6 confirm)"
+                    .to_string(),
+            );
+        }
+        _ => {
+            return Err("expected operator-signed confirm fluxnode transaction".to_string());
+        }
+    };
+
+    if signed_confirm.collateral != expected_confirm.collateral {
+        return Err("benchmark-signed confirm tx modified collateral outpoint".to_string());
+    }
+    if signed_confirm.update_type != expected_confirm.update_type {
+        return Err(format!(
+            "benchmark-signed confirm tx modified update_type (expected {}, got {})",
+            expected_confirm.update_type, signed_confirm.update_type
+        ));
+    }
+    if signed_confirm.sig_time != expected_confirm.sig_time {
+        return Err(format!(
+            "benchmark-signed confirm tx modified sig_time (expected {}, got {})",
+            expected_confirm.sig_time, signed_confirm.sig_time
+        ));
+    }
+    if expected_confirm.sig.is_empty() || signed_confirm.sig != expected_confirm.sig {
+        return Err("benchmark-signed confirm tx modified operator signature".to_string());
+    }
+
+    let operator_msg = confirm_operator_message(signed_confirm);
+    verify_signed_message(operator_pubkey, &signed_confirm.sig, &operator_msg).map_err(|err| {
+        format!("benchmark-signed confirm tx operator signature verification failed: {err}")
+    })?;
+
+    Ok(())
+}
+
 fn sign_confirm_with_fluxbench(
+    identity: &ActiveFluxnodeIdentity,
     tx: &Transaction,
     record: &FluxnodeRecord,
     height: i32,
@@ -547,6 +877,7 @@ fn sign_confirm_with_fluxbench(
             }
             _ => return Err("expected confirm fluxnode transaction".to_string()),
         }
+        verify_benchmark_signed_confirm_tx(tx, &out, &identity.public_key_bytes)?;
         return Ok(out);
     }
 
@@ -558,7 +889,9 @@ fn sign_confirm_with_fluxbench(
         .map_err(|err| format!("failed to encode confirm tx: {err}"))?;
     let hex_str = hex_encode(&raw);
     let output = run_bench_cli(params.network, &["signfluxnodetransaction", &hex_str])?;
-    parse_benchmark_sign_response(&output)
+    let signed_tx = parse_benchmark_sign_output(&output)?;
+    verify_benchmark_signed_confirm_tx(tx, &signed_tx, &identity.public_key_bytes)?;
+    Ok(signed_tx)
 }
 
 /// Evaluates whether the active FluxNode needs an `INITIAL_CONFIRM` or `UPDATE_CONFIRM`
@@ -608,9 +941,10 @@ pub fn try_manage_active_fluxnode<S: KeyValueStore>(
         }
     }
 
-    // Rate-limit retries to once every 4 blocks (C++ activefluxnode.cpp:45).
+    // Rate-limit retries to once every 4 blocks (C++ activefluxnode.cpp:45), without stalling
+    // if a reorg rolled the tip height back below `last_tried`.
     let last_tried = identity.runtime_snapshot().last_tried_confirm_height;
-    if height.saturating_sub(last_tried) <= INITIAL_CONFIRM_RETRY_BLOCKS {
+    if height >= last_tried && height.saturating_sub(last_tried) <= INITIAL_CONFIRM_RETRY_BLOCKS {
         return Ok(None);
     }
 
@@ -636,13 +970,14 @@ pub fn try_manage_active_fluxnode<S: KeyValueStore>(
         &params.consensus,
     )?;
 
-    let bench_signed = match sign_confirm_with_fluxbench(&op_signed, &record, height, params) {
-        Ok(tx) => tx,
-        Err(err) => {
-            identity.set_last_error(err.clone());
-            return Err(err);
-        }
-    };
+    let bench_signed =
+        match sign_confirm_with_fluxbench(identity, &op_signed, &record, height, params) {
+            Ok(tx) => tx,
+            Err(err) => {
+                identity.set_last_error(err.clone());
+                return Err(err);
+            }
+        };
 
     let raw = bench_signed
         .consensus_encode()
@@ -750,15 +1085,16 @@ pub fn create_and_broadcast_confirm_tx<S: KeyValueStore>(
         &params.consensus,
     )?;
 
-    let bench_signed = match sign_confirm_with_fluxbench(&op_signed, &record, height, params) {
-        Ok(tx) => tx,
-        Err(err) => {
-            identity.set_last_error(err.clone());
-            return Err(format!(
-                "Benchmark failed to sign new confirmation transaction: {err}"
-            ));
-        }
-    };
+    let bench_signed =
+        match sign_confirm_with_fluxbench(identity, &op_signed, &record, height, params) {
+            Ok(tx) => tx,
+            Err(err) => {
+                identity.set_last_error(err.clone());
+                return Err(format!(
+                    "Benchmark failed to sign new confirmation transaction: {err}"
+                ));
+            }
+        };
 
     let raw = bench_signed
         .consensus_encode()
@@ -822,13 +1158,19 @@ pub async fn active_fluxnode_loop<S: KeyValueStore + Send + Sync + 'static>(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let network = params.network;
-    let init_identity = Arc::clone(&identity);
-    let _ = tokio::task::spawn_blocking(move || ensure_fluxbenchd_started(&init_identity, network))
-        .await;
+    if !*shutdown.borrow() {
+        let init_identity = Arc::clone(&identity);
+        let _ =
+            tokio::task::spawn_blocking(move || ensure_fluxbenchd_started(&init_identity, network))
+                .await;
+    }
 
     let mut ticker = tokio::time::interval(Duration::from_secs(ACTIVE_POLL_INTERVAL_SECS));
-    let mut last_checked_height: i32 = -1;
+    let mut last_checked_tip: Option<Hash256> = None;
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
@@ -841,14 +1183,16 @@ pub async fn active_fluxnode_loop<S: KeyValueStore + Send + Sync + 'static>(
         if *shutdown.borrow() {
             break;
         }
-        let current_height = match chainstate.best_block() {
-            Ok(Some(tip)) => tip.height,
+        let cs_tip = Arc::clone(&chainstate);
+        let tip = match tokio::task::spawn_blocking(move || cs_tip.best_block()).await {
+            Ok(Ok(Some(tip))) => tip,
             _ => continue,
         };
-        if current_height == last_checked_height {
+        if last_checked_tip == Some(tip.hash) {
             continue;
         }
-        last_checked_height = current_height;
+        let current_height = tip.height;
+        last_checked_tip = Some(tip.hash);
 
         let id = Arc::clone(&identity);
         let cs = Arc::clone(&chainstate);
@@ -880,6 +1224,10 @@ pub async fn active_fluxnode_loop<S: KeyValueStore + Send + Sync + 'static>(
             }
         }
     }
+
+    let stop_identity = Arc::clone(&identity);
+    let _ =
+        tokio::task::spawn_blocking(move || stop_managed_fluxbenchd(&stop_identity, network)).await;
 }
 
 fn unix_now_u32() -> u32 {
@@ -1091,5 +1439,248 @@ mod tests {
         let ok_json = format!(r#"{{"status":"complete","tier":"CUMULUS","hex":"{hex}"}}"#);
         let decoded = parse_benchmark_sign_response(&ok_json).expect("decode signed tx");
         assert_eq!(decoded.version, 1);
+
+        let err = parse_benchmark_sign_output(&BenchCliOutput {
+            stdout: "not-json".to_string(),
+            stderr: "bench rpc socket refused".to_string(),
+        })
+        .expect_err("invalid stdout json should fail");
+        assert!(
+            err.contains("bench rpc socket refused"),
+            "stderr diagnostic missing from parse error: {err}"
+        );
+    }
+
+    #[test]
+    fn bench_network_arg_matches_expected_cli_flags() {
+        assert_eq!(bench_network_arg(Network::Mainnet), None);
+        assert_eq!(bench_network_arg(Network::Testnet), Some("-testnet"));
+        assert_eq!(bench_network_arg(Network::Regtest), Some("-regtest"));
+    }
+
+    #[test]
+    fn verify_benchmark_signed_confirm_tx_accepts_valid_bench_fields_and_rejects_tampering() {
+        let secret = [0x42u8; 32];
+        let wif = secret_key_to_wif(&secret, Network::Mainnet, true);
+        let cfg = ActiveFluxnodeConfig {
+            enabled: true,
+            privkey_wif: Some(wif),
+            outpoint_hash: Some(
+                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".to_string(),
+            ),
+            outpoint_index: Some(1),
+            arcane: false,
+            pon_minter: false,
+        };
+        let identity =
+            ActiveFluxnodeIdentity::from_config(&cfg, Network::Mainnet).expect("identity");
+        let record = FluxnodeRecord {
+            collateral: identity.collateral.clone(),
+            status: FluxnodeStatus::Started,
+            tier: 1,
+            start_height: 2_100_000,
+            confirmed_height: 0,
+            last_confirmed_height: 0,
+            last_paid_height: 0,
+            collateral_value: 1_000 * fluxd_consensus::money::COIN,
+            operator_pubkey: KeyId([0u8; 32]),
+            collateral_pubkey: None,
+            p2sh_script: None,
+            delegates: None,
+            ip: String::new(),
+        };
+        let consensus = consensus_params(Network::Mainnet);
+        let expected = build_operator_signed_confirm_tx(
+            &identity,
+            &record,
+            FLUXNODE_UPDATE_INITIAL_CONFIRM,
+            1_750_000_000,
+            2_100_005,
+            &consensus,
+        )
+        .expect("build confirm tx");
+
+        // Valid benchmark response populates only benchmark_tier, benchmark_sig_time, ip, benchmark_sig.
+        let mut valid_signed = expected.clone();
+        if let Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) = valid_signed.fluxnode.as_mut() {
+            c.benchmark_tier = 1;
+            c.benchmark_sig_time = 1_750_000_005;
+            c.ip = "203.0.113.42:16125".to_string();
+            c.benchmark_sig = vec![0xaa; 65];
+        }
+        verify_benchmark_signed_confirm_tx(&expected, &valid_signed, &identity.public_key_bytes)
+            .expect("valid benchmark-signed confirm tx must pass");
+
+        // 1. Tampered collateral outpoint hash
+        let mut tampered = valid_signed.clone();
+        if let Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) = tampered.fluxnode.as_mut() {
+            c.collateral.hash[0] ^= 0xff;
+        }
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &tampered,
+            &identity.public_key_bytes
+        )
+        .is_err());
+
+        // 2. Tampered collateral outpoint index
+        let mut tampered = valid_signed.clone();
+        if let Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) = tampered.fluxnode.as_mut() {
+            c.collateral.index = 99;
+        }
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &tampered,
+            &identity.public_key_bytes
+        )
+        .is_err());
+
+        // 3. Tampered update_type
+        let mut tampered = valid_signed.clone();
+        if let Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) = tampered.fluxnode.as_mut() {
+            c.update_type = FLUXNODE_UPDATE_CONFIRM;
+        }
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &tampered,
+            &identity.public_key_bytes
+        )
+        .is_err());
+
+        // 4. Tampered sig_time
+        let mut tampered = valid_signed.clone();
+        if let Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) = tampered.fluxnode.as_mut() {
+            c.sig_time += 1;
+        }
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &tampered,
+            &identity.public_key_bytes
+        )
+        .is_err());
+
+        // 5. Tampered operator signature
+        let mut tampered = valid_signed.clone();
+        if let Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) = tampered.fluxnode.as_mut() {
+            c.sig[10] ^= 0x01;
+        }
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &tampered,
+            &identity.public_key_bytes
+        )
+        .is_err());
+
+        // 6. Downgraded tx version / fluxnode payload variant (V6 -> V5)
+        let mut tampered = valid_signed.clone();
+        if let Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) = valid_signed.fluxnode.clone() {
+            tampered.version = FLUXNODE_TX_VERSION;
+            tampered.fluxnode = Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(c)));
+        }
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &tampered,
+            &identity.public_key_bytes
+        )
+        .is_err());
+
+        // 7. Swapped fluxnode payload from Confirm -> Start (e.g. injecting pubkey/collateral_pubkey)
+        let mut tampered = valid_signed.clone();
+        tampered.fluxnode = Some(FluxnodeTx::V6(FluxnodeTxV6::Start(
+            fluxd_primitives::transaction::FluxnodeStartV6 {
+                flux_tx_version: fluxd_primitives::transaction::FLUXNODE_INTERNAL_NORMAL_TX_VERSION,
+                variant: fluxd_primitives::transaction::FluxnodeStartVariantV6::Normal {
+                    collateral: identity.collateral.clone(),
+                    collateral_pubkey: identity.public_key_bytes.clone(),
+                    pubkey: identity.public_key_bytes.clone(),
+                    sig_time: 1_750_000_000,
+                    sig: vec![0x11; 65],
+                },
+                using_delegates: false,
+                delegates: None,
+            },
+        )));
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &tampered,
+            &identity.public_key_bytes
+        )
+        .is_err());
+
+        // 8. Injected output on outer transaction
+        let mut tampered = valid_signed.clone();
+        tampered.vout.push(fluxd_primitives::transaction::TxOut {
+            value: 1,
+            script_pubkey: vec![0x51],
+        });
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &tampered,
+            &identity.public_key_bytes
+        )
+        .is_err());
+
+        // 9. Wrong operator public key
+        let other_secret = [0x43u8; 32];
+        let other_wif = secret_key_to_wif(&other_secret, Network::Mainnet, true);
+        let other_cfg = ActiveFluxnodeConfig {
+            privkey_wif: Some(other_wif),
+            ..cfg
+        };
+        let other_identity =
+            ActiveFluxnodeIdentity::from_config(&other_cfg, Network::Mainnet).expect("other id");
+        assert!(verify_benchmark_signed_confirm_tx(
+            &expected,
+            &valid_signed,
+            &other_identity.public_key_bytes
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_capture_drains_large_stderr_without_deadlock_and_reports_stderr() {
+        // Write >100 KiB to stderr (exceeding Linux 64 KiB pipe buffer) AND valid stdout concurrently.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "head -c 102400 /dev/zero | tr '\\0' 'e' >&2; printf '{\"status\":\"online\"}'",
+        ]);
+        let out = run_command_capture(&mut cmd, Duration::from_secs(5), MAX_BENCH_CLI_OUTPUT_BYTES)
+            .expect("concurrent stdout+stderr drain must not deadlock");
+        assert_eq!(out.stdout, r#"{"status":"online"}"#);
+        assert_eq!(out.stderr.len(), 102400);
+
+        // Non-zero exit includes stderr text in error diagnostics.
+        let mut fail_cmd = Command::new("/bin/sh");
+        fail_cmd.args(["-c", "echo 'rpc connection refused' >&2; exit 2"]);
+        let err = run_command_capture(
+            &mut fail_cmd,
+            Duration::from_secs(5),
+            MAX_BENCH_CLI_OUTPUT_BYTES,
+        )
+        .expect_err("non-zero exit must fail");
+        assert!(
+            err.contains("rpc connection refused"),
+            "stderr missing from error diagnostic: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_managed_child_terminates_and_reaps_process() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        stop_managed_child_with_graceful(&mut child, Duration::from_millis(50), || false);
+        // Process must already be reaped (try_wait returns Ok(Some(_)) or ECHILD).
+        assert!(
+            !matches!(child.try_wait(), Ok(None)),
+            "managed child must be terminated and reaped on shutdown"
+        );
     }
 }

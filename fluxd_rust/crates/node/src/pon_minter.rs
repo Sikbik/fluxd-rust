@@ -713,6 +713,18 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
     // Emit ZMQ notifications, wake ActiveFluxnode/sync loops, and push to all P2P peers immediately.
     if let Some(zmq_pub) = crate::zmq_publisher() {
         zmq_pub.notify_block_committed(&block_hash, next_height, Some(&block_bytes));
+        if zmq_pub.has_topic(crate::zmq::ZmqTopic::HashTx)
+            || zmq_pub.has_topic(crate::zmq::ZmqTopic::RawTx)
+        {
+            for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
+                let raw = if zmq_pub.has_topic(crate::zmq::ZmqTopic::RawTx) {
+                    tx.consensus_encode().ok()
+                } else {
+                    None
+                };
+                zmq_pub.notify_tx(txid, raw.as_deref());
+            }
+        }
     }
     identity.record_pon_block_minted();
     crate::notify_new_block();
@@ -727,6 +739,241 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
         identity.pon_blocks_minted()
     );
     Ok(block_hash)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum EligibilityCheck {
+    /// Wait and retry without marking `last_attempted_slot` (transient DB error, IBD, burst guard,
+    /// or `(tip_hash, slot)` already attempted).
+    RetryAfter(Duration),
+    /// Deterministically confirmed not eligible for `(tip_hash, slot)`.
+    NotEligible { tip_hash: Hash256, slot: u32 },
+    /// Eligible at 1-based `rank` for `(tip_hash, slot)`.
+    Eligible {
+        tip_hash: Hash256,
+        next_height: i32,
+        prev_time: u32,
+        slot: u32,
+        rank: usize,
+    },
+}
+
+enum MintAttemptOutcome {
+    /// Tip moved or wall-clock slot advanced during rank coordination wait.
+    Skipped,
+    /// Clamped `block_time` exceeded `current_slot` for this fixed `(tip_hash, prev_time)`.
+    SlotExhausted,
+    /// Transient chainstate read error occurred before block assembly/signing (do not consume slot).
+    TransientError(String),
+    /// Proceeded to block assembly, signing, and connect (mark `(tip_hash, slot)` attempted).
+    Attempted(Result<Hash256, String>),
+}
+
+/// Evaluates current tip sync status and deterministic PON slot eligibility off the async runtime.
+/// Never classifies transient chainstate read errors as `NotEligible` so `last_attempted_slot`
+/// is not consumed when storage reads fail transiently.
+fn evaluate_slot_eligibility<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    identity: &ActiveFluxnodeIdentity,
+    params: &ChainParams,
+    is_regtest: bool,
+    last_attempted_slot: Option<(Hash256, u32)>,
+    now: i64,
+) -> EligibilityCheck {
+    let tip = match chainstate.best_block() {
+        Ok(Some(tip)) => tip,
+        Ok(None) => return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL),
+        Err(err) => {
+            log_warn!("PONMinter: best_block read failed: {err}");
+            return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+        }
+    };
+
+    let next_height = tip.height.saturating_add(1);
+    if !network_upgrade_active(next_height, &params.consensus.upgrades, UpgradeIndex::Pon) {
+        return EligibilityCheck::RetryAfter(Duration::from_secs(5));
+    }
+
+    let prev_entry = match chainstate.header_entry(&tip.hash) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL),
+        Err(err) => {
+            log_warn!("PONMinter: header_entry read failed: {err}");
+            return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+        }
+    };
+
+    // IBD check: skip minting if best block lags behind best header or tip is stale (>24h).
+    if !is_regtest {
+        let header_height = match chainstate.best_header() {
+            Ok(Some(h)) => h.height,
+            Ok(None) => tip.height,
+            Err(err) => {
+                log_warn!("PONMinter: best_header read failed: {err}");
+                return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+            }
+        };
+        if header_height > tip.height + 1
+            || now.saturating_sub(prev_entry.time as i64) > MAX_TIP_AGE_FOR_MINTING_SECS
+        {
+            return EligibilityCheck::RetryAfter(Duration::from_secs(2));
+        }
+    }
+
+    // 5-second burst guard matching C++ `pon-minter.cpp:178`.
+    if now.saturating_sub(prev_entry.time as i64) < MIN_BLOCK_GAP_SECS {
+        return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+    }
+
+    let current_slot = get_slot_number(now, params.consensus.genesis_time, &params.consensus);
+    if last_attempted_slot == Some((tip.hash, current_slot)) {
+        return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+    }
+
+    // Verify our node is confirmed in the deterministic list (required on mainnet).
+    let is_confirmed = match chainstate.fluxnode_record(&identity.collateral) {
+        Ok(Some(rec)) => rec.status == FluxnodeStatus::Confirmed,
+        Ok(None) => false,
+        Err(err) => {
+            log_warn!("PONMinter: failed to read active fluxnode record: {err}");
+            return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+        }
+    };
+    if !is_confirmed && params.network == Network::Mainnet {
+        identity.update_slot_status(current_slot, None);
+        return EligibilityCheck::RetryAfter(Duration::from_secs(5));
+    }
+
+    // Compute difficulty bits and evaluate rank across all confirmed FluxNodes.
+    let bits =
+        match chainstate.next_work_required_bits(&tip.hash, next_height, now, &params.consensus) {
+            Ok(b) => b,
+            Err(err) => {
+                log_warn!("PONMinter: next_work_required_bits failed: {err}");
+                return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+            }
+        };
+
+    let records = match chainstate.fluxnode_records() {
+        Ok(records) => records,
+        Err(err) => {
+            log_warn!("PONMinter: failed to read fluxnode records: {err}");
+            return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+        }
+    };
+
+    let eligible = eligible_nodes_for_slot(
+        &records,
+        &tip.hash,
+        current_slot,
+        bits,
+        next_height,
+        &params.consensus,
+    );
+    let rank = node_rank(&eligible, &identity.collateral);
+    identity.update_slot_status(current_slot, rank);
+    match rank {
+        Some(my_rank) => EligibilityCheck::Eligible {
+            tip_hash: tip.hash,
+            next_height,
+            prev_time: prev_entry.time,
+            slot: current_slot,
+            rank: my_rank,
+        },
+        None => EligibilityCheck::NotEligible {
+            tip_hash: tip.hash,
+            slot: current_slot,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reverify_and_mint_pon_block<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    fee_estimator: &Mutex<FeeEstimator>,
+    chain_params: &ChainParams,
+    flags: &ValidationFlags,
+    identity: &ActiveFluxnodeIdentity,
+    block_announce: &broadcast::Sender<Hash256>,
+    tip_hash: Hash256,
+    next_height: i32,
+    prev_time: u32,
+    current_slot: u32,
+    my_rank: usize,
+) -> MintAttemptOutcome {
+    // Post-wait re-verification: slot must still match and tip must still be `tip_hash`.
+    let now_after_wait = unix_now_secs();
+    let slot_after_wait = get_slot_number(
+        now_after_wait,
+        chain_params.consensus.genesis_time,
+        &chain_params.consensus,
+    );
+    if slot_after_wait != current_slot {
+        log_debug!(
+            "PONMinter: slot advanced during rank-{} wait ({} -> {}), skipping",
+            my_rank,
+            current_slot,
+            slot_after_wait
+        );
+        return MintAttemptOutcome::Skipped;
+    }
+
+    let current_tip = match chainstate.best_block() {
+        Ok(Some(t)) => t,
+        Ok(None) => return MintAttemptOutcome::Skipped,
+        Err(err) => {
+            return MintAttemptOutcome::TransientError(format!(
+                "best_block re-check failed before minting: {err}"
+            ));
+        }
+    };
+    if current_tip.hash != tip_hash {
+        return MintAttemptOutcome::Skipped;
+    }
+
+    let block_time = u32::try_from(now_after_wait.max(prev_time as i64 + 1)).unwrap_or(u32::MAX);
+    // Re-check slot if clamped block_time crossed a slot boundary.
+    if get_slot_number(
+        block_time as i64,
+        chain_params.consensus.genesis_time,
+        &chain_params.consensus,
+    ) != current_slot
+    {
+        return MintAttemptOutcome::SlotExhausted;
+    }
+
+    let mint_bits = match chainstate.next_work_required_bits(
+        &tip_hash,
+        next_height,
+        block_time as i64,
+        &chain_params.consensus,
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            return MintAttemptOutcome::TransientError(format!(
+                "next_work_required_bits re-check failed: {err}"
+            ));
+        }
+    };
+
+    MintAttemptOutcome::Attempted(mint_and_connect_pon_block(
+        chainstate,
+        write_lock,
+        mempool,
+        mempool_policy,
+        fee_estimator,
+        chain_params,
+        flags,
+        identity,
+        block_announce,
+        tip_hash,
+        next_height,
+        block_time,
+        mint_bits,
+    ))
 }
 
 /// Long-running Proof-of-Node block production task (`PONMinter`).
@@ -752,7 +999,8 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         identity.collateral.index
     );
 
-    let mut last_attempted_slot: Option<u32> = None;
+    // Keyed by `(tip_hash, slot)` so a 1-block reorg at the same height/slot still allows minting.
+    let mut last_attempted_slot: Option<(Hash256, u32)> = None;
     let is_regtest = params.network == Network::Regtest;
 
     loop {
@@ -768,132 +1016,55 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
             continue;
         }
 
-        let tip = match chainstate.best_block() {
-            Ok(Some(tip)) => tip,
-            _ => {
+        let eval_cs = Arc::clone(&chainstate);
+        let eval_id = Arc::clone(&identity);
+        let eval_params = Arc::clone(&params);
+        let prev_attempted = last_attempted_slot;
+        let eval_res = tokio::task::spawn_blocking(move || {
+            evaluate_slot_eligibility(
+                eval_cs.as_ref(),
+                eval_id.as_ref(),
+                eval_params.as_ref(),
+                is_regtest,
+                prev_attempted,
+                unix_now_secs(),
+            )
+        })
+        .await;
+
+        let (tip_hash, next_height, prev_time, current_slot, my_rank) = match eval_res {
+            Ok(EligibilityCheck::RetryAfter(dur)) => {
+                if wait_interruptible(dur, &block_notify, &mut shutdown_rx).await {
+                    break;
+                }
+                continue;
+            }
+            Ok(EligibilityCheck::NotEligible { tip_hash, slot }) => {
+                last_attempted_slot = Some((tip_hash, slot));
                 if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
                     break;
                 }
                 continue;
             }
-        };
-
-        let next_height = tip.height.saturating_add(1);
-        if !network_upgrade_active(next_height, &params.consensus.upgrades, UpgradeIndex::Pon) {
-            if wait_interruptible(Duration::from_secs(5), &block_notify, &mut shutdown_rx).await {
-                break;
-            }
-            continue;
-        }
-
-        let prev_entry = match chainstate.header_entry(&tip.hash) {
-            Ok(Some(entry)) => entry,
-            _ => {
-                if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        let now = unix_now_secs();
-        // IBD check: skip minting if best block lags behind best header or tip is stale (>24h).
-        if !is_regtest {
-            let header_height = chainstate
-                .best_header()
-                .ok()
-                .flatten()
-                .map(|h| h.height)
-                .unwrap_or(tip.height);
-            if header_height > tip.height + 1
-                || now.saturating_sub(prev_entry.time as i64) > MAX_TIP_AGE_FOR_MINTING_SECS
-            {
-                if wait_interruptible(Duration::from_secs(2), &block_notify, &mut shutdown_rx).await
-                {
-                    break;
-                }
-                continue;
-            }
-        }
-
-        // 5-second burst guard matching C++ `pon-minter.cpp:178`.
-        if now.saturating_sub(prev_entry.time as i64) < MIN_BLOCK_GAP_SECS {
-            if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
-                break;
-            }
-            continue;
-        }
-
-        let current_slot = get_slot_number(now, params.consensus.genesis_time, &params.consensus);
-        if last_attempted_slot == Some(current_slot) {
-            if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
-                break;
-            }
-            continue;
-        }
-
-        // Verify our node is confirmed in the deterministic list (required on mainnet).
-        let is_confirmed = match chainstate.fluxnode_record(&identity.collateral) {
-            Ok(Some(rec)) => rec.status == FluxnodeStatus::Confirmed,
-            _ => false,
-        };
-        if !is_confirmed && params.network == Network::Mainnet {
-            identity.update_slot_status(current_slot, None);
-            if wait_interruptible(Duration::from_secs(5), &block_notify, &mut shutdown_rx).await {
-                break;
-            }
-            continue;
-        }
-
-        // Compute difficulty bits and evaluate rank across all confirmed FluxNodes.
-        let bits = match chainstate.next_work_required_bits(
-            &tip.hash,
-            next_height,
-            now,
-            &params.consensus,
-        ) {
-            Ok(b) => b,
+            Ok(EligibilityCheck::Eligible {
+                tip_hash,
+                next_height,
+                prev_time,
+                slot,
+                rank,
+            }) => (tip_hash, next_height, prev_time, slot, rank),
             Err(err) => {
-                log_warn!("PONMinter: next_work_required_bits failed: {err}");
+                log_warn!("PONMinter: eligibility task join error: {err}");
                 if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
                     break;
                 }
                 continue;
             }
         };
-
-        let rank = match chainstate.fluxnode_records() {
-            Ok(records) => {
-                let eligible = eligible_nodes_for_slot(
-                    &records,
-                    &tip.hash,
-                    current_slot,
-                    bits,
-                    next_height,
-                    &params.consensus,
-                );
-                node_rank(&eligible, &identity.collateral)
-            }
-            Err(err) => {
-                log_warn!("PONMinter: failed to read fluxnode records: {err}");
-                None
-            }
-        };
-
-        identity.update_slot_status(current_slot, rank);
-        let Some(my_rank) = rank else {
-            last_attempted_slot = Some(current_slot);
-            if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
-                break;
-            }
-            continue;
-        };
-
-        // Mark slot attempted so we never mint twice in the same slot.
-        last_attempted_slot = Some(current_slot);
 
         // Rank-based coordination delay: wait `my_rank * 4s` (interruptible immediately if a
-        // higher-ranked producer's block arrives first!).
+        // higher-ranked producer's block arrives first!). Do not mark `last_attempted_slot`
+        // until pre-mint chainstate reads succeed and block assembly/signing begins.
         let delay = Duration::from_secs((my_rank as u64).saturating_mul(RANK_DELAY_SECS));
         log_debug!(
             "PONMinter: eligible at slot {} height {} with rank {} (waiting {}s)",
@@ -903,78 +1074,56 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
             delay.as_secs()
         );
         if !delay.is_zero() {
-            let interrupted = wait_for_rank_delay(delay, &block_notify, &mut shutdown_rx).await;
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            if interrupted {
-                // Re-check whether the tip actually advanced; if so, abort this slot cleanly.
-                let tip_moved = chainstate
-                    .best_block()
-                    .ok()
-                    .flatten()
-                    .map(|t| t.hash != tip.hash)
-                    .unwrap_or(true);
+            let deadline = tokio::time::Instant::now() + delay;
+            let mut aborted = false;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let interrupted =
+                    wait_for_rank_delay(remaining, &block_notify, &mut shutdown_rx).await;
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if !interrupted {
+                    break;
+                }
+                // Re-check whether the tip actually moved off the async runtime.
+                let check_cs = Arc::clone(&chainstate);
+                let tip_moved = match tokio::task::spawn_blocking(move || check_cs.best_block())
+                    .await
+                {
+                    Ok(Ok(Some(t))) => t.hash != tip_hash,
+                    Ok(Ok(None)) => true,
+                    Ok(Err(err)) => {
+                        log_warn!("PONMinter: best_block read failed during rank wait: {err}");
+                        aborted = true;
+                        break;
+                    }
+                    Err(err) => {
+                        log_warn!("PONMinter: best_block task join error during rank wait: {err}");
+                        aborted = true;
+                        break;
+                    }
+                };
                 if tip_moved {
                     log_debug!(
                         "PONMinter: higher-ranked block arrived during rank-{} wait for slot {}",
                         my_rank,
                         current_slot
                     );
-                    continue;
+                    aborted = true;
+                    break;
                 }
             }
-        }
-
-        // Post-wait re-verification: slot must still match and tip must still be `tip.hash`.
-        let now_after_wait = unix_now_secs();
-        let slot_after_wait = get_slot_number(
-            now_after_wait,
-            params.consensus.genesis_time,
-            &params.consensus,
-        );
-        if slot_after_wait != current_slot {
-            log_debug!(
-                "PONMinter: slot advanced during rank-{} wait ({} -> {}), skipping",
-                my_rank,
-                current_slot,
-                slot_after_wait
-            );
-            continue;
-        }
-
-        let current_tip = match chainstate.best_block() {
-            Ok(Some(t)) => t,
-            _ => continue,
-        };
-        if current_tip.hash != tip.hash {
-            continue;
-        }
-
-        let block_time =
-            u32::try_from(now_after_wait.max(prev_entry.time as i64 + 1)).unwrap_or(u32::MAX);
-        // Re-check slot if clamped block_time crossed a slot boundary.
-        if get_slot_number(
-            block_time as i64,
-            params.consensus.genesis_time,
-            &params.consensus,
-        ) != current_slot
-        {
-            continue;
-        }
-
-        let mint_bits = match chainstate.next_work_required_bits(
-            &tip.hash,
-            next_height,
-            block_time as i64,
-            &params.consensus,
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                log_warn!("PONMinter: next_work_required_bits re-check failed: {err}");
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if aborted {
                 continue;
             }
-        };
+        }
 
         let cs = Arc::clone(&chainstate);
         let wl = Arc::clone(&write_lock);
@@ -985,10 +1134,9 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         let fl = flags.clone();
         let id = Arc::clone(&identity);
         let ba = block_announce.clone();
-        let prev_hash = tip.hash;
 
         let res = tokio::task::spawn_blocking(move || {
-            mint_and_connect_pon_block(
+            reverify_and_mint_pon_block(
                 cs.as_ref(),
                 wl.as_ref(),
                 mp.as_ref(),
@@ -998,21 +1146,38 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                 &fl,
                 id.as_ref(),
                 &ba,
-                prev_hash,
+                tip_hash,
                 next_height,
-                block_time,
-                mint_bits,
+                prev_time,
+                current_slot,
+                my_rank,
             )
         })
         .await;
 
         match res {
-            Ok(Ok(_hash)) => {}
-            Ok(Err(err)) => {
+            Ok(MintAttemptOutcome::Attempted(Ok(_hash))) => {
+                last_attempted_slot = Some((tip_hash, current_slot));
+            }
+            Ok(MintAttemptOutcome::Attempted(Err(err))) => {
+                last_attempted_slot = Some((tip_hash, current_slot));
                 log_warn!("PONMinter: failed to mint block at height {next_height}: {err}");
+            }
+            Ok(MintAttemptOutcome::SlotExhausted) => {
+                last_attempted_slot = Some((tip_hash, current_slot));
+            }
+            Ok(MintAttemptOutcome::Skipped) => {}
+            Ok(MintAttemptOutcome::TransientError(err)) => {
+                log_warn!("PONMinter: {err}");
+                if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                    break;
+                }
             }
             Err(err) => {
                 log_warn!("PONMinter: mint task join error: {err}");
+                if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
+                    break;
+                }
             }
         }
     }
@@ -1541,6 +1706,274 @@ mod tests {
             &identity.public_key_bytes,
         )
         .expect("pon sig valid");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    struct TransientErrorStore {
+        inner: MemoryStore,
+        fail_fluxnode_scan: std::sync::atomic::AtomicBool,
+    }
+
+    impl KeyValueStore for TransientErrorStore {
+        fn get(
+            &self,
+            column: Column,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, fluxd_storage::StoreError> {
+            self.inner.get(column, key)
+        }
+
+        fn put(
+            &self,
+            column: Column,
+            key: &[u8],
+            value: &[u8],
+        ) -> Result<(), fluxd_storage::StoreError> {
+            self.inner.put(column, key, value)
+        }
+
+        fn delete(&self, column: Column, key: &[u8]) -> Result<(), fluxd_storage::StoreError> {
+            self.inner.delete(column, key)
+        }
+
+        fn scan_prefix(
+            &self,
+            column: Column,
+            prefix: &[u8],
+        ) -> Result<fluxd_storage::ScanResult, fluxd_storage::StoreError> {
+            if column == Column::Fluxnode
+                && self
+                    .fail_fluxnode_scan
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(fluxd_storage::StoreError::Backend(
+                    "simulated transient fluxnode scan failure".to_string(),
+                ));
+            }
+            self.inner.scan_prefix(column, prefix)
+        }
+
+        fn for_each_prefix<'a>(
+            &self,
+            column: Column,
+            prefix: &[u8],
+            visitor: &mut fluxd_storage::PrefixVisitor<'a>,
+        ) -> Result<(), fluxd_storage::StoreError> {
+            if column == Column::Fluxnode
+                && self
+                    .fail_fluxnode_scan
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(fluxd_storage::StoreError::Backend(
+                    "simulated transient fluxnode scan failure".to_string(),
+                ));
+            }
+            self.inner.for_each_prefix(column, prefix, visitor)
+        }
+
+        fn snapshot(&self) -> Box<dyn fluxd_storage::ReadSnapshot> {
+            self.inner.snapshot()
+        }
+
+        fn write_batch(&self, batch: &WriteBatch) -> Result<(), fluxd_storage::StoreError> {
+            self.inner.write_batch(batch)
+        }
+    }
+
+    #[test]
+    fn eligibility_keyed_by_tip_hash_and_slot_does_not_consume_slot_on_transient_errors() {
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+        params.consensus.checkpoints.clear();
+
+        let store = Arc::new(TransientErrorStore {
+            inner: MemoryStore::new(),
+            fail_fluxnode_scan: std::sync::atomic::AtomicBool::new(false),
+        });
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fluxd-pon-minter-eligibility-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let blocks_store =
+            FlatFileStore::new(tmp_dir.join("blocks"), 16 * 1024 * 1024).expect("blocks store");
+        let undo_store =
+            FlatFileStore::new(tmp_dir.join("undo"), 16 * 1024 * 1024).expect("undo store");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks_store, undo_store);
+
+        let genesis_coinbase = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let genesis_txid = genesis_coinbase.txid().expect("genesis txid");
+        let genesis_time = params.consensus.genesis_time as u32;
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: genesis_txid,
+                final_sapling_root: [0u8; 32],
+                time: genesis_time,
+                bits: 0x200f_0f0f,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![genesis_coinbase],
+        };
+        let genesis_hash = genesis.header.hash();
+        let genesis_bytes = genesis.consensus_encode().expect("encode genesis");
+        params.consensus.hash_genesis_block = genesis_hash;
+
+        let flags = ValidationFlags {
+            check_pow: false,
+            ..Default::default()
+        };
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate.commit_batch(hdr_batch).expect("commit header");
+        let conn = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&genesis_bytes),
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(conn).expect("commit genesis");
+
+        let secret = [0x42u8; 32];
+        let wif = secret_key_to_wif(&secret, Network::Regtest, true);
+        let collateral = OutPoint {
+            hash: [0x99u8; 32],
+            index: 0,
+        };
+        let cfg = ActiveFluxnodeConfig {
+            enabled: true,
+            privkey_wif: Some(wif),
+            outpoint_hash: Some(hash256_to_hex(&collateral.hash)),
+            outpoint_index: Some(collateral.index),
+            arcane: false,
+            pon_minter: true,
+        };
+        let identity =
+            ActiveFluxnodeIdentity::from_config(&cfg, Network::Regtest).expect("active identity");
+        let rec = make_record(
+            collateral.clone(),
+            &identity.public_key_bytes,
+            FluxnodeStatus::Confirmed,
+        );
+        let mut fn_batch = WriteBatch::new();
+        fn_batch.put(
+            Column::FluxnodeKey,
+            rec.operator_pubkey.0,
+            identity.public_key_bytes.clone(),
+        );
+        fn_batch.put(
+            Column::Fluxnode,
+            OutPointKey::new(&collateral).as_bytes(),
+            rec.encode(),
+        );
+        chainstate.commit_batch(fn_batch).expect("commit fluxnode");
+        store
+            .fail_fluxnode_scan
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let now = genesis_time as i64 + 30;
+        let slot = get_slot_number(now, params.consensus.genesis_time, &params.consensus);
+
+        // 1. Transient fluxnode scan failure must return RetryAfter (NOT NotEligible), so the slot is not consumed.
+        let transient = evaluate_slot_eligibility(&chainstate, &identity, &params, true, None, now);
+        assert_eq!(
+            transient,
+            EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL)
+        );
+
+        // 2. Once transient error clears, the same `(genesis_hash, slot)` is immediately eligible!
+        store
+            .fail_fluxnode_scan
+            .store(false, std::sync::atomic::Ordering::Release);
+        let ok = evaluate_slot_eligibility(&chainstate, &identity, &params, true, None, now);
+        assert_eq!(
+            ok,
+            EligibilityCheck::Eligible {
+                tip_hash: genesis_hash,
+                next_height: 1,
+                prev_time: genesis_time,
+                slot,
+                rank: 1,
+            }
+        );
+
+        // 3. Same `(genesis_hash, slot)` already attempted -> skipped (`RetryAfter`).
+        let already_tried = evaluate_slot_eligibility(
+            &chainstate,
+            &identity,
+            &params,
+            true,
+            Some((genesis_hash, slot)),
+            now,
+        );
+        assert_eq!(
+            already_tried,
+            EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL)
+        );
+
+        // 4. Same slot on a DIFFERENT tip hash (1-block reorg) is NOT skipped and re-evaluates!
+        let mut other_tip = genesis_hash;
+        other_tip[0] ^= 0x01;
+        let reorg_eval = evaluate_slot_eligibility(
+            &chainstate,
+            &identity,
+            &params,
+            true,
+            Some((other_tip, slot)),
+            now,
+        );
+        assert_eq!(
+            reorg_eval,
+            EligibilityCheck::Eligible {
+                tip_hash: genesis_hash,
+                next_height: 1,
+                prev_time: genesis_time,
+                slot,
+                rank: 1,
+            }
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

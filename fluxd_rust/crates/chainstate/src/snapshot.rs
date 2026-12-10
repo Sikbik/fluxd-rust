@@ -15,7 +15,7 @@
 use std::fmt;
 use std::io::{BufReader, BufWriter, Read, Write};
 
-use fluxd_consensus::params::Network;
+use fluxd_consensus::params::{chain_params, ChainParams, Network};
 use fluxd_consensus::Hash256;
 use fluxd_storage::{Column, KeyValueStore, StoreError, WriteBatch};
 use sha2::{Digest, Sha256};
@@ -25,6 +25,7 @@ use crate::state::{ChainState, ChainStateError};
 pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FLUXSNAP";
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 pub const META_SNAPSHOT_IMPORTED_HEIGHT_KEY: &[u8] = b"snapshot_imported_height";
+pub const META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY: &[u8] = b"snapshot_import_in_progress";
 
 const META_BEST_HEADER_KEY: &[u8] = b"best_header";
 const META_BEST_BLOCK_KEY: &[u8] = b"best_block";
@@ -77,8 +78,20 @@ pub enum SnapshotError {
     Io(std::io::Error),
     ChainState(ChainStateError),
     InvalidFormat(String),
-    NetworkMismatch { expected: Network, found: Network },
-    ChecksumMismatch { expected: Hash256, actual: Hash256 },
+    NetworkMismatch {
+        expected: Network,
+        found: Network,
+    },
+    ChecksumMismatch {
+        expected: Hash256,
+        actual: Hash256,
+    },
+    CheckpointMismatch {
+        height: i32,
+        expected: Hash256,
+        actual: Option<Hash256>,
+    },
+    IncompleteImport,
     NonEmptyDatabase,
     NoTipToExport,
 }
@@ -98,6 +111,28 @@ impl fmt::Display for SnapshotError {
             SnapshotError::ChecksumMismatch { .. } => {
                 write!(f, "snapshot checksum mismatch (corrupt or truncated file)")
             }
+            SnapshotError::CheckpointMismatch {
+                height,
+                expected,
+                actual,
+            } => {
+                let expected_hex = format_display_hash(expected);
+                match actual {
+                    Some(actual_hash) => write!(
+                        f,
+                        "snapshot checkpoint mismatch at height {height}: expected {expected_hex}, found {}",
+                        format_display_hash(actual_hash)
+                    ),
+                    None => write!(
+                        f,
+                        "snapshot checkpoint missing at height {height}: expected {expected_hex}"
+                    ),
+                }
+            }
+            SnapshotError::IncompleteImport => write!(
+                f,
+                "previous snapshot import did not complete cleanly (snapshot_import_in_progress marker is still set; wipe the data directory and re-import)"
+            ),
             SnapshotError::NonEmptyDatabase => write!(
                 f,
                 "cannot import snapshot into non-empty database (use a fresh data directory)"
@@ -273,13 +308,100 @@ impl<R: Read> HashingReader<R> {
     }
 }
 
+fn format_display_hash(hash: &Hash256) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for byte in hash.iter().rev() {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn invert_lowest_one(value: i32) -> i32 {
+    value & value.saturating_sub(1)
+}
+
+fn get_skip_height(height: i32) -> i32 {
+    if height < 2 {
+        0
+    } else if (height & 1) != 0 {
+        invert_lowest_one(invert_lowest_one(height - 1)) + 1
+    } else {
+        invert_lowest_one(height)
+    }
+}
+
+/// Walks the imported header ancestry from `start_hash` down to `target_height` with strict
+/// height monotonicity validation so cyclic or corrupted snapshot headers cannot hang verification.
+fn verified_ancestor_hash<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    start_hash: &Hash256,
+    target_height: i32,
+) -> Result<Option<Hash256>, SnapshotError> {
+    if target_height < 0 {
+        return Ok(None);
+    }
+    let Some(mut entry) = chainstate.header_entry(start_hash)? else {
+        return Ok(None);
+    };
+    let mut current_hash = *start_hash;
+    let mut current_height = entry.height;
+    if target_height > current_height {
+        return Ok(None);
+    }
+    while current_height > target_height {
+        let skip_height = get_skip_height(current_height);
+        let (next_hash, expected_height) =
+            if entry.skip_hash != [0u8; 32] && skip_height >= target_height {
+                (entry.skip_hash, skip_height)
+            } else {
+                (entry.prev_hash, current_height - 1)
+            };
+        let Some(next_entry) = chainstate.header_entry(&next_hash)? else {
+            return Ok(None);
+        };
+        if next_entry.height != expected_height {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "corrupt header ancestry in snapshot at height {current_height}: expected {expected_height}, got {}",
+                next_entry.height
+            )));
+        }
+        current_hash = next_hash;
+        current_height = next_entry.height;
+        entry = next_entry;
+    }
+    Ok(Some(current_hash))
+}
+
+/// Checks that no previous snapshot import was interrupted mid-flight.
+///
+/// If a prior `import_snapshot` failed or crashed after beginning store mutations,
+/// `META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY` remains set in `Column::Meta` and startup
+/// must refuse to open the partially-imported database.
+pub fn check_snapshot_import_complete<S: KeyValueStore>(store: &S) -> Result<(), SnapshotError> {
+    if store
+        .get(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY)?
+        .is_some()
+    {
+        return Err(SnapshotError::IncompleteImport);
+    }
+    Ok(())
+}
+
 impl<S: KeyValueStore> ChainState<S> {
+    /// Verifies that no previous snapshot import on this `ChainState`'s backing store was
+    /// interrupted before checksum/checkpoint verification completed.
+    pub fn check_snapshot_import_complete(&self) -> Result<(), SnapshotError> {
+        check_snapshot_import_complete(self.store())
+    }
+
     /// Streams a consistent point-in-time consensus snapshot to `writer`.
     pub fn export_snapshot<W: Write>(
         &self,
         network: Network,
         writer: W,
     ) -> Result<SnapshotSummary, SnapshotError> {
+        check_snapshot_import_complete(self.store())?;
         let snap = self.store().snapshot();
 
         let best_block_bytes = snap
@@ -386,13 +508,27 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     /// Streams a consensus snapshot from `reader` into an empty `ChainState`, committing in
-    /// bounded chunks and publishing `best_header` / `best_block` ONLY AFTER the trailing
-    /// SHA-256d checksum verifies.
+    /// bounded chunks, verifying trailing SHA-256d checksum and compiled consensus checkpoints
+    /// for `expected_network`, and clearing the `IN_PROGRESS` marker + publishing `best_header` /
+    /// `best_block` ONLY AFTER all checks succeed.
     pub fn import_snapshot<R: Read>(
         &self,
         expected_network: Network,
         reader: R,
     ) -> Result<SnapshotSummary, SnapshotError> {
+        let params = chain_params(expected_network);
+        self.import_snapshot_with_params(&params, reader)
+    }
+
+    /// Streams a consensus snapshot from `reader` into an empty `ChainState`, validating against
+    /// `params.network` and `params.consensus.checkpoints`.
+    pub fn import_snapshot_with_params<R: Read>(
+        &self,
+        params: &ChainParams,
+        reader: R,
+    ) -> Result<SnapshotSummary, SnapshotError> {
+        let expected_network = params.network;
+        check_snapshot_import_complete(self.store())?;
         if self.best_block()?.is_some() || self.best_header()?.is_some() {
             return Err(SnapshotError::NonEmptyDatabase);
         }
@@ -433,11 +569,32 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut tip_chainwork = [0u8; 32];
         hr.read_hashed(&mut tip_chainwork)?;
 
+        // Reject an obvious tip-height checkpoint mismatch before mutating the store.
+        for cp in &params.consensus.checkpoints {
+            if cp.height == tip_height && cp.hash != tip_hash {
+                return Err(SnapshotError::CheckpointMismatch {
+                    height: cp.height,
+                    expected: cp.hash,
+                    actual: Some(tip_hash),
+                });
+            }
+        }
+
         let section_count = hr.read_u32()?;
         if section_count == 0 || section_count > 32 {
             return Err(SnapshotError::InvalidFormat(format!(
                 "invalid section count {section_count}"
             )));
+        }
+
+        // Persist the IN_PROGRESS marker durably BEFORE starting any snapshot mutations.
+        // If the process crashes or checksum/checkpoint verification fails, this marker
+        // remains set so `check_snapshot_import_complete` rejects the half-imported store.
+        {
+            let mut marker_batch = WriteBatch::new();
+            marker_batch.put(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY, b"1");
+            self.commit_batch(marker_batch)?;
+            self.store().sync()?;
         }
 
         let mut batch = WriteBatch::new();
@@ -474,13 +631,15 @@ impl<S: KeyValueStore> ChainState<S> {
                 val_buf.resize(val_len, 0);
                 hr.read_hashed(&mut val_buf)?;
 
-                // Never allow a snapshot Meta section to pre-publish tip pointers before checksum verification.
+                // Never allow a snapshot Meta section to inject tip pointers or reserved import markers.
                 if column == Column::Meta
                     && (key_buf.as_slice() == META_BEST_HEADER_KEY
-                        || key_buf.as_slice() == META_BEST_BLOCK_KEY)
+                        || key_buf.as_slice() == META_BEST_BLOCK_KEY
+                        || key_buf.as_slice() == META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY
+                        || key_buf.as_slice() == META_SNAPSHOT_IMPORTED_HEIGHT_KEY)
                 {
                     return Err(SnapshotError::InvalidFormat(
-                        "unexpected tip pointer inside Meta section".to_string(),
+                        "unexpected reserved metadata key inside Meta section".to_string(),
                     ));
                 }
 
@@ -507,29 +666,88 @@ impl<S: KeyValueStore> ChainState<S> {
             )));
         }
 
-        // Verify full streaming SHA-256d checksum BEFORE committing the tip pointers!
+        // Verify full streaming SHA-256d checksum BEFORE flushing final tip state or clearing IN_PROGRESS.
         let checksum = hr.verify_trailing_checksum()?;
 
-        // Flush any remaining data records + atomically publish tip pointers & snapshot height marker.
-        batch.put(Column::Meta, META_BEST_HEADER_KEY, tip_hash);
-        batch.put(Column::Meta, META_BEST_BLOCK_KEY, tip_hash);
-        batch.put(
-            Column::Meta,
-            META_SNAPSHOT_IMPORTED_HEIGHT_KEY,
-            tip_height.to_le_bytes().to_vec(),
-        );
-        self.commit_batch(batch)?;
-        self.store().sync()?;
+        // Commit remaining payload records while keeping tip pointers unpublished and IN_PROGRESS set
+        // so we can verify the imported tip header and every consensus checkpoint before finalizing.
+        if !batch.is_empty() {
+            self.commit_batch(batch)?;
+        }
 
-        // Sanity-check that the published tip header actually exists and matches.
-        let loaded_tip = self.best_block()?.ok_or_else(|| {
+        // Verify that the imported tip header exists and matches declared height, chainwork, and HeightIndex.
+        let tip_header = self.header_entry(&tip_hash)?.ok_or_else(|| {
             SnapshotError::InvalidFormat("tip header missing from imported snapshot".to_string())
         })?;
-        if loaded_tip.hash != tip_hash || loaded_tip.height != tip_height {
+        if tip_header.height != tip_height || tip_header.chainwork != tip_chainwork {
             return Err(SnapshotError::InvalidFormat(
                 "imported tip metadata does not match header entry".to_string(),
             ));
         }
+        if self.height_hash(tip_height)? != Some(tip_hash) {
+            return Err(SnapshotError::InvalidFormat(
+                "imported height index at tip does not match tip hash".to_string(),
+            ));
+        }
+
+        // Verify every compiled consensus checkpoint at or below `tip_height` against both the
+        // imported HeightIndex/HeaderIndex and `tip_hash`'s verified header ancestry.
+        for cp in &params.consensus.checkpoints {
+            if cp.height > tip_height {
+                continue;
+            }
+            if cp.height == tip_height && cp.hash != tip_hash {
+                return Err(SnapshotError::CheckpointMismatch {
+                    height: cp.height,
+                    expected: cp.hash,
+                    actual: Some(tip_hash),
+                });
+            }
+            let height_hash = self.height_hash(cp.height)?;
+            if height_hash != Some(cp.hash) {
+                return Err(SnapshotError::CheckpointMismatch {
+                    height: cp.height,
+                    expected: cp.hash,
+                    actual: height_hash,
+                });
+            }
+            let Some(cp_entry) = self.header_entry(&cp.hash)? else {
+                return Err(SnapshotError::CheckpointMismatch {
+                    height: cp.height,
+                    expected: cp.hash,
+                    actual: None,
+                });
+            };
+            if cp_entry.height != cp.height {
+                return Err(SnapshotError::CheckpointMismatch {
+                    height: cp.height,
+                    expected: cp.hash,
+                    actual: Some(cp.hash),
+                });
+            }
+            let ancestor = verified_ancestor_hash(self, &tip_hash, cp.height)?;
+            if ancestor != Some(cp.hash) {
+                return Err(SnapshotError::CheckpointMismatch {
+                    height: cp.height,
+                    expected: cp.hash,
+                    actual: ancestor,
+                });
+            }
+        }
+
+        // Atomically publish tip pointers + snapshot height marker AND clear IN_PROGRESS ONLY AFTER
+        // checksum verification, tip verification, and all consensus checkpoint checks succeeded.
+        let mut finalize_batch = WriteBatch::new();
+        finalize_batch.put(Column::Meta, META_BEST_HEADER_KEY, tip_hash);
+        finalize_batch.put(Column::Meta, META_BEST_BLOCK_KEY, tip_hash);
+        finalize_batch.put(
+            Column::Meta,
+            META_SNAPSHOT_IMPORTED_HEIGHT_KEY,
+            tip_height.to_le_bytes().to_vec(),
+        );
+        finalize_batch.delete(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY);
+        self.commit_batch(finalize_batch)?;
+        self.store().sync()?;
 
         Ok(SnapshotSummary {
             network: expected_network,
@@ -575,7 +793,7 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
 
-    use fluxd_consensus::params::{chain_params, Network};
+    use fluxd_consensus::params::{chain_params, Checkpoint, Network};
     use fluxd_consensus::rewards::block_subsidy;
     use fluxd_consensus::upgrades::UpgradeIndex;
     use fluxd_fluxnode::storage::{dedupe_key, FluxnodeRecord, FluxnodeStatus};
@@ -809,9 +1027,16 @@ mod tests {
         let dst = ChainState::new(dst_store, dst_blocks, dst_undo);
 
         let imported = dst
-            .import_snapshot(Network::Regtest, Cursor::new(&buf))
+            .import_snapshot_with_params(&params, Cursor::new(&buf))
             .expect("import snapshot");
         assert_eq!(imported, exported);
+        assert!(check_snapshot_import_complete(dst.store()).is_ok());
+        assert!(dst.check_snapshot_import_complete().is_ok());
+        assert!(dst
+            .store()
+            .get(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY)
+            .expect("meta read")
+            .is_none());
 
         // Verify tip, UTXO stats, value pools, and FluxNode records match identically.
         assert_eq!(
@@ -890,12 +1115,12 @@ mod tests {
 
     #[test]
     fn snapshot_import_rejects_corrupted_bytes_and_network_mismatch() {
-        let (src, _params, _block1, _src_dir) = setup_chain_with_blocks();
+        let (src, params, _block1, _src_dir) = setup_chain_with_blocks();
         let mut buf = Vec::new();
         src.export_snapshot(Network::Regtest, &mut buf)
             .expect("export");
 
-        // 1. Network mismatch rejected before writing anything.
+        // 1. Network mismatch rejected before writing anything or setting IN_PROGRESS.
         let dst_dir = tempfile::tempdir().expect("dst");
         let dst = ChainState::new(
             Arc::new(MemoryStore::new()),
@@ -907,13 +1132,15 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, SnapshotError::NetworkMismatch { .. }));
         assert!(dst.best_block().unwrap().is_none());
+        assert!(check_snapshot_import_complete(dst.store()).is_ok());
 
-        // 2. Flip 1 bit in the middle of the snapshot payload -> checksum fails AND tip stays unset.
+        // 2. Flip 1 bit in the middle of the snapshot payload -> checksum fails, tip stays unset,
+        //    AND IN_PROGRESS marker stays set so startup refuses the partially-mutated store.
         let mut corrupted = buf.clone();
         let mid = corrupted.len() / 2;
         corrupted[mid] ^= 0x01;
         let err = dst
-            .import_snapshot(Network::Regtest, Cursor::new(&corrupted))
+            .import_snapshot_with_params(&params, Cursor::new(&corrupted))
             .unwrap_err();
         assert!(
             matches!(
@@ -926,11 +1153,194 @@ mod tests {
             dst.best_block().unwrap().is_none(),
             "corrupted import must never publish best_block"
         );
+        assert!(
+            matches!(
+                check_snapshot_import_complete(dst.store()),
+                Err(SnapshotError::IncompleteImport)
+            ),
+            "corrupted import must leave IN_PROGRESS marker set"
+        );
 
         // 3. Refusing non-empty database.
         let err = src
-            .import_snapshot(Network::Regtest, Cursor::new(&buf))
+            .import_snapshot_with_params(&params, Cursor::new(&buf))
             .unwrap_err();
         assert!(matches!(err, SnapshotError::NonEmptyDatabase));
+    }
+
+    #[test]
+    fn snapshot_import_in_progress_marker_detects_interrupted_and_clears_on_success() {
+        let (src, params, _block1, _src_dir) = setup_chain_with_blocks();
+        let mut buf = Vec::new();
+        src.export_snapshot(Network::Regtest, &mut buf)
+            .expect("export");
+
+        // 1. Interrupted / truncated stream mid-import leaves IN_PROGRESS set and blocks reuse.
+        let truncated_dir = tempfile::tempdir().expect("truncated dst");
+        let truncated_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(truncated_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(truncated_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let truncated = &buf[..buf.len() / 2];
+        let err = truncated_dst
+            .import_snapshot_with_params(&params, Cursor::new(truncated))
+            .unwrap_err();
+        assert!(matches!(err, SnapshotError::Io(_)), "unexpected err: {err}");
+        assert!(truncated_dst.best_block().unwrap().is_none());
+        assert!(matches!(
+            check_snapshot_import_complete(truncated_dst.store()),
+            Err(SnapshotError::IncompleteImport)
+        ));
+        // Attempting another import on the dirty store must also fail with IncompleteImport.
+        let reuse_err = truncated_dst
+            .import_snapshot_with_params(&params, Cursor::new(&buf))
+            .unwrap_err();
+        assert!(matches!(reuse_err, SnapshotError::IncompleteImport));
+
+        // 2. Corrupted trailing checksum leaves IN_PROGRESS set and tip unpublished.
+        let bad_cksum_dir = tempfile::tempdir().expect("bad checksum dst");
+        let bad_cksum_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(bad_cksum_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(bad_cksum_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let mut bad_cksum = buf.clone();
+        *bad_cksum.last_mut().expect("checksum byte") ^= 0x80;
+        let err = bad_cksum_dst
+            .import_snapshot_with_params(&params, Cursor::new(&bad_cksum))
+            .unwrap_err();
+        assert!(matches!(err, SnapshotError::ChecksumMismatch { .. }));
+        assert!(bad_cksum_dst.best_block().unwrap().is_none());
+        assert!(matches!(
+            check_snapshot_import_complete(bad_cksum_dst.store()),
+            Err(SnapshotError::IncompleteImport)
+        ));
+
+        // 3. Valid snapshot import clears IN_PROGRESS and passes check_snapshot_import_complete.
+        let ok_dir = tempfile::tempdir().expect("ok dst");
+        let ok_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(ok_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(ok_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        ok_dst
+            .import_snapshot_with_params(&params, Cursor::new(&buf))
+            .expect("valid snapshot import");
+        assert!(check_snapshot_import_complete(ok_dst.store()).is_ok());
+        assert!(ok_dst.check_snapshot_import_complete().is_ok());
+        assert!(ok_dst
+            .store()
+            .get(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY)
+            .expect("meta read")
+            .is_none());
+    }
+
+    #[test]
+    fn snapshot_import_verifies_consensus_checkpoints() {
+        let (src, base_params, block1, _src_dir) = setup_chain_with_blocks();
+        let genesis_hash = base_params.consensus.hash_genesis_block;
+        let tip_hash = block1.header.hash();
+
+        let mut buf = Vec::new();
+        src.export_snapshot(Network::Regtest, &mut buf)
+            .expect("export");
+
+        // 1. Matching checkpoints at height 0, tip height 1, and a future checkpoint at height 100 pass.
+        let mut matching_params = base_params.clone();
+        matching_params.consensus.checkpoints = vec![
+            Checkpoint {
+                height: 0,
+                hash: genesis_hash,
+            },
+            Checkpoint {
+                height: 1,
+                hash: tip_hash,
+            },
+            Checkpoint {
+                height: 100,
+                hash: [0xee; 32],
+            },
+        ];
+        let ok_dir = tempfile::tempdir().expect("ok cp dst");
+        let ok_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(ok_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(ok_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        ok_dst
+            .import_snapshot_with_params(&matching_params, Cursor::new(&buf))
+            .expect("matching checkpoints succeed");
+        assert!(check_snapshot_import_complete(ok_dst.store()).is_ok());
+
+        // 2. Mismatched checkpoint below tip (height 0) is rejected, leaves tip unset & IN_PROGRESS set.
+        let mut bad_cp0_params = base_params.clone();
+        bad_cp0_params.consensus.checkpoints = vec![Checkpoint {
+            height: 0,
+            hash: [0x11; 32],
+        }];
+        let bad0_dir = tempfile::tempdir().expect("bad cp0 dst");
+        let bad0_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(bad0_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(bad0_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let err = bad0_dst
+            .import_snapshot_with_params(&bad_cp0_params, Cursor::new(&buf))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SnapshotError::CheckpointMismatch {
+                height: 0,
+                actual: Some(found),
+                ..
+            } if found == genesis_hash
+        ));
+        assert!(bad0_dst.best_block().unwrap().is_none());
+        assert!(matches!(
+            check_snapshot_import_complete(bad0_dst.store()),
+            Err(SnapshotError::IncompleteImport)
+        ));
+
+        // 3. Mismatched checkpoint at tip height (height 1) is rejected before publishing tip.
+        let mut bad_cp1_params = base_params.clone();
+        bad_cp1_params.consensus.checkpoints = vec![Checkpoint {
+            height: 1,
+            hash: [0x22; 32],
+        }];
+        let bad1_dir = tempfile::tempdir().expect("bad cp1 dst");
+        let bad1_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(bad1_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(bad1_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let err = bad1_dst
+            .import_snapshot_with_params(&bad_cp1_params, Cursor::new(&buf))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SnapshotError::CheckpointMismatch {
+                height: 1,
+                actual: Some(found),
+                ..
+            } if found == tip_hash
+        ));
+        assert!(bad1_dst.best_block().unwrap().is_none());
+
+        // 4. Default `import_snapshot(Network::Regtest, ...)` enforces compiled Regtest genesis checkpoint.
+        let default_dir = tempfile::tempdir().expect("default regtest dst");
+        let default_dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(default_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(default_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let err = default_dst
+            .import_snapshot(Network::Regtest, Cursor::new(&buf))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SnapshotError::CheckpointMismatch { height: 0, .. }
+        ));
+        assert!(default_dst.best_block().unwrap().is_none());
     }
 }
