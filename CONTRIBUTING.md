@@ -22,7 +22,8 @@ Thank you for your interest in contributing to `fluxd-rust`! Because this is a f
    git checkout -b feat/your-change origin/development
    ```
 3. Keep commits focused, atomic, and descriptive (e.g., `consensus: ...`, `p2p: ...`, `rpc: ...`, `tui: ...`, `security: ...`, `docs: ...`).
-4. Open a PR targeting **`development`** (not `main`) and complete the [pull request checklist](.github/PULL_REQUEST_TEMPLATE.md).
+4. Update `VERSION` (if opening a new release ahead of `main`) and add a plain-English bullet to the top section of [CHANGELOG.md](CHANGELOG.md) following [docs/CHANGELOG.md](docs/CHANGELOG.md).
+5. Open a PR targeting **`development`** (not `main`) and complete the [pull request checklist](.github/PULL_REQUEST_TEMPLATE.md).
 
 ---
 

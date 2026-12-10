@@ -1,0 +1,29 @@
+name: Main source
+
+# `main` is the release branch and accepts pull requests from `development` only.
+# Running on `pull_request_target` ensures the copy on `main` judges the PR without
+# checking out untrusted pull request code.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  source:
+    name: development only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Only development merges into main
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$HEAD_REF" != development ] || [ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::main takes pull requests from development only. Open this pull request into development."
+            exit 1
+          fi
+          echo "From development."

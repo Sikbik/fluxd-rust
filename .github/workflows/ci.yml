@@ -71,9 +71,32 @@ jobs:
       - name: Audit Cargo.lock against RustSec
         run: cargo audit
 
+  changelog:
+    name: Changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Run changelog tool unit tests
+        run: python3 -B -m unittest discover -s tools/changelog -p "test_*.py"
+      - name: Validate VERSION and CHANGELOG.md
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$BASE_REF" = "main" ]; then
+            python3 -B tools/changelog/changelog.py check --base-ref HEAD^1 --require-bump
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$BASE_REF" = "development" ]; then
+            python3 -B tools/changelog/changelog.py check --base-ref HEAD^1 --fetch-main-remote origin --require-entry
+          else
+            python3 -B tools/changelog/changelog.py check
+          fi
+
   build:
     name: Release Build Check
-    needs: [fmt, clippy, audit]
+    needs: [fmt, clippy, audit, changelog]
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.base_ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
