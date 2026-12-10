@@ -2,8 +2,9 @@
 
 use fluxd_consensus::{ChainParams, FluxnodeParams, TimedPublicKey};
 use fluxd_primitives::transaction::{
-    has_flux_tx_delegates_feature, is_flux_tx_normal_type, is_flux_tx_p2sh_type, FluxnodeDelegates,
-    FluxnodeTx, FluxnodeTxV5, FluxnodeTxV6, FLUXNODE_TX_TYPE_P2SH_BIT,
+    has_flux_tx_delegates_feature, is_canonical_cpubkey, is_flux_tx_normal_type,
+    is_flux_tx_p2sh_type, FluxnodeDelegates, FluxnodeStartVariantV6, FluxnodeTx, FluxnodeTxV5,
+    FluxnodeTxV6, FLUXNODE_TX_TYPE_P2SH_BIT,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,7 +80,15 @@ fn validate_fluxnode_v5(tx: &FluxnodeTxV5, version: i32) -> Result<(), &'static 
         return Err("fluxnode v5 payload used with non-v5 transaction");
     }
     match tx {
-        FluxnodeTxV5::Start(_) | FluxnodeTxV5::Confirm(_) => {}
+        FluxnodeTxV5::Start(start) => {
+            if !is_canonical_cpubkey(&start.collateral_pubkey) {
+                return Err("fluxnode v5 start has non-canonical collateral pubkey");
+            }
+            if !is_canonical_cpubkey(&start.pubkey) {
+                return Err("fluxnode v5 start has non-canonical pubkey");
+            }
+        }
+        FluxnodeTxV5::Confirm(_) => {}
     }
     Ok(())
 }
@@ -96,6 +105,25 @@ fn validate_fluxnode_v6(tx: &FluxnodeTxV6, version: i32) -> Result<(), &'static 
             let is_p2sh = is_flux_tx_p2sh_type(flux_version, true);
             if !(is_normal || is_p2sh) {
                 return Err("fluxnode v6 start has invalid version bits");
+            }
+            match &start.variant {
+                FluxnodeStartVariantV6::Normal {
+                    collateral_pubkey,
+                    pubkey,
+                    ..
+                } => {
+                    if !is_canonical_cpubkey(collateral_pubkey) {
+                        return Err("fluxnode v6 start has non-canonical collateral pubkey");
+                    }
+                    if !is_canonical_cpubkey(pubkey) {
+                        return Err("fluxnode v6 start has non-canonical pubkey");
+                    }
+                }
+                FluxnodeStartVariantV6::P2sh { pubkey, .. } => {
+                    if !is_canonical_cpubkey(pubkey) {
+                        return Err("fluxnode v6 start has non-canonical pubkey");
+                    }
+                }
             }
             if has_flux_tx_delegates_feature(flux_version) {
                 if !start.using_delegates {
@@ -195,5 +223,81 @@ mod tests {
             sig: Vec::new(),
         }));
         assert!(validate_fluxnode_tx(&tx, 5).is_ok());
+    }
+
+    #[test]
+    fn start_rejects_non_canonical_cpubkey_encodings() {
+        let malformed_keys = [
+            vec![0x02u8; 66], // > 65 bytes
+            vec![0x05u8; 33], // invalid prefix byte
+            vec![0x04u8; 33], // uncompressed prefix with compressed length
+            vec![0x02u8; 65], // compressed prefix with uncompressed length
+        ];
+
+        for bad_key in &malformed_keys {
+            let v5_bad_op = FluxnodeTx::V5(FluxnodeTxV5::Start(FluxnodeStartV5 {
+                collateral: OutPoint::null(),
+                collateral_pubkey: vec![0x02; 33],
+                pubkey: bad_key.clone(),
+                sig_time: 100,
+                sig: Vec::new(),
+            }));
+            assert!(validate_fluxnode_tx(&v5_bad_op, 5).is_err());
+
+            let v5_bad_col = FluxnodeTx::V5(FluxnodeTxV5::Start(FluxnodeStartV5 {
+                collateral: OutPoint::null(),
+                collateral_pubkey: bad_key.clone(),
+                pubkey: vec![0x03; 33],
+                sig_time: 100,
+                sig: Vec::new(),
+            }));
+            assert!(validate_fluxnode_tx(&v5_bad_col, 5).is_err());
+
+            let v6_bad_normal = FluxnodeTx::V6(FluxnodeTxV6::Start(FluxnodeStartV6 {
+                flux_tx_version: FLUXNODE_TX_TYPE_NORMAL_BIT,
+                variant: FluxnodeStartVariantV6::Normal {
+                    collateral: OutPoint::null(),
+                    collateral_pubkey: vec![0x02; 33],
+                    pubkey: bad_key.clone(),
+                    sig_time: 100,
+                    sig: Vec::new(),
+                },
+                using_delegates: false,
+                delegates: None,
+            }));
+            assert!(validate_fluxnode_tx(&v6_bad_normal, 6).is_err());
+
+            let v6_bad_p2sh = FluxnodeTx::V6(FluxnodeTxV6::Start(FluxnodeStartV6 {
+                flux_tx_version: FLUXNODE_TX_TYPE_P2SH_BIT,
+                variant: FluxnodeStartVariantV6::P2sh {
+                    collateral: OutPoint::null(),
+                    pubkey: bad_key.clone(),
+                    redeem_script: vec![0x51],
+                    sig_time: 100,
+                    sig: Vec::new(),
+                },
+                using_delegates: false,
+                delegates: None,
+            }));
+            assert!(validate_fluxnode_tx(&v6_bad_p2sh, 6).is_err());
+        }
+
+        // Valid 65-byte uncompressed keys (0x04/0x06/0x07) and 33-byte compressed keys pass.
+        for valid_key in [
+            vec![0x02; 33],
+            vec![0x03; 33],
+            vec![0x04; 65],
+            vec![0x06; 65],
+            vec![0x07; 65],
+        ] {
+            let v5_ok = FluxnodeTx::V5(FluxnodeTxV5::Start(FluxnodeStartV5 {
+                collateral: OutPoint::null(),
+                collateral_pubkey: valid_key.clone(),
+                pubkey: valid_key,
+                sig_time: 100,
+                sig: Vec::new(),
+            }));
+            assert!(validate_fluxnode_tx(&v5_ok, 5).is_ok());
+        }
     }
 }

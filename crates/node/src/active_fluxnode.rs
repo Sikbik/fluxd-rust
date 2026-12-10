@@ -348,6 +348,7 @@ pub fn build_operator_signed_confirm_tx(
         benchmark_sig_time: 0,
         update_type,
         ip: String::new(),
+        ip_raw: None,
         sig: Vec::new(),
         benchmark_sig: Vec::new(),
     };

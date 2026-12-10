@@ -9,6 +9,19 @@ use crate::transaction::{Transaction, TransactionDecodeError, TransactionEncodeE
 
 pub const CURRENT_VERSION: i32 = 4;
 pub const PON_VERSION: i32 = 100;
+/// Maximum wire byte length accepted when decoding a PON header's `block_sig` field.
+/// Matches `fluxd_pon::validation::MAX_EMERGENCY_BLOCK_SIG_SIZE` (512 bytes) so oversized
+/// malleable signatures are rejected at decode before block hashing/validation.
+pub const MAX_BLOCK_SIG_WIRE_LEN: usize = 512;
+
+fn read_block_sig(decoder: &mut Decoder) -> Result<Vec<u8>, DecodeError> {
+    let len = decoder.read_varint()?;
+    let len = usize::try_from(len).map_err(|_| DecodeError::SizeTooLarge)?;
+    if len > MAX_BLOCK_SIG_WIRE_LEN {
+        return Err(DecodeError::InvalidData("block signature too large"));
+    }
+    decoder.read_bytes(len)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockHeader {
@@ -149,7 +162,7 @@ impl BlockHeader {
         if version >= PON_VERSION {
             let nodes_collateral = OutPoint::consensus_decode(decoder)?;
             let block_sig = if include_signature {
-                decoder.read_var_bytes()?
+                read_block_sig(decoder)?
             } else {
                 Vec::new()
             };
@@ -244,7 +257,7 @@ impl CompactBlockHeader {
 
         if version >= PON_VERSION {
             let nodes_collateral = OutPoint::consensus_decode(decoder)?;
-            let block_sig = decoder.read_var_bytes()?;
+            let block_sig = read_block_sig(decoder)?;
             let header = BlockHeader {
                 version,
                 prev_block,
@@ -427,5 +440,53 @@ mod tests {
         let decoded = BlockHeader::consensus_decode_prefix(&payload).expect("decode prefix");
         assert_eq!(decoded, header);
         assert_eq!(decoded.hash(), header.hash());
+    }
+
+    #[test]
+    fn block_sig_wire_length_cap_matches_emergency_limit() {
+        let mut header = BlockHeader {
+            version: PON_VERSION,
+            prev_block: [1u8; 32],
+            merkle_root: [2u8; 32],
+            final_sapling_root: [3u8; 32],
+            time: 1_750_000_000,
+            bits: 0x1e0ffff0,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint {
+                hash: [4u8; 32],
+                index: 1,
+            },
+            block_sig: vec![0x30; MAX_BLOCK_SIG_WIRE_LEN],
+        };
+        let encoded_ok = header.consensus_encode();
+        let decoded_ok = BlockHeader::consensus_decode(&encoded_ok).expect("max len sig ok");
+        assert_eq!(decoded_ok, header);
+
+        let compact_ok = CompactBlockHeader::from_header(header.clone()).consensus_encode();
+        let decoded_compact_ok =
+            CompactBlockHeader::consensus_decode(&compact_ok).expect("compact max len sig ok");
+        assert_eq!(decoded_compact_ok.header, header);
+
+        // One byte over the cap must fail cleanly at decode for both full and compact headers.
+        header.block_sig = vec![0x30; MAX_BLOCK_SIG_WIRE_LEN + 1];
+        let encoded_too_big = header.consensus_encode();
+        assert_eq!(
+            BlockHeader::consensus_decode(&encoded_too_big).unwrap_err(),
+            DecodeError::InvalidData("block signature too large")
+        );
+        let compact_too_big = CompactBlockHeader::from_header(header.clone()).consensus_encode();
+        assert_eq!(
+            CompactBlockHeader::consensus_decode(&compact_too_big).unwrap_err(),
+            DecodeError::InvalidData("block signature too large")
+        );
+
+        // Forged huge varint length with no trailing bytes must fail with InvalidData before EOF/OOM.
+        let mut forged = header.consensus_encode_for_hash();
+        forged.extend_from_slice(&[0xfe, 0x00, 0x00, 0x20, 0x00]); // 2 MiB varint
+        assert_eq!(
+            BlockHeader::consensus_decode(&forged).unwrap_err(),
+            DecodeError::InvalidData("block signature too large")
+        );
     }
 }

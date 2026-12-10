@@ -270,22 +270,35 @@ impl std::error::Error for ChainStateError {}
 
 impl ChainStateError {
     /// Returns true for block-rejection errors that are NOT committed to the block header hash
-    /// (PON/emergency signature failures per C++ commit 4e9368147, and CVE-2012-2459 merkle/tx
-    /// malleability errors). Callers must never permanently mark the block hash as STATUS_FAILED.
+    /// (PON/emergency signature failures per C++ commit 4e9368147, CVE-2012-2459 merkle/tx
+    /// malleability errors, size/count rejections reachable via malleable non-hash-committed
+    /// fields, and excluded FluxNode signatures). Callers must never permanently mark the block
+    /// hash as STATUS_FAILED.
     pub fn is_non_poisoning_block_error(&self) -> bool {
         match self {
             ChainStateError::Validation(ValidationError::Pon(err)) => err.is_signature_failure(),
             ChainStateError::Validation(
                 ValidationError::MerkleMismatch | ValidationError::DuplicateTransaction,
             ) => true,
+            // Malleable non-hash-committed fields (PON block_sig, FluxNode tx signatures, or
+            // tampered transaction lists checked before merkle verification) can trigger size/count
+            // limits without altering the block header hash.
+            ChainStateError::Validation(ValidationError::InvalidBlock(msg)) => matches!(
+                *msg,
+                "block size too large" | "block transaction count too large"
+            ),
+            ChainStateError::Validation(ValidationError::InvalidTransaction(msg)) => {
+                *msg == "transaction too large"
+            }
             // FluxNode transaction signatures are excluded from txid (SER_GETHASH), matching
             // C++ `main.cpp:1792-1796` (`state.SetFluxnodeTxSignatureFailure()`), so a peer
-            // sending a bad signature must not permanently blacklist the block hash.
+            // sending a bad or stripped signature must not permanently blacklist the block hash.
             ChainStateError::Validation(ValidationError::Fluxnode(msg)) => matches!(
                 *msg,
                 "fluxnode start signature invalid"
                     | "fluxnode confirm signature invalid"
                     | "fluxnode benchmark signature invalid"
+                    | "fluxnode confirm missing signatures"
             ),
             _ => false,
         }
@@ -1243,6 +1256,79 @@ impl<S: KeyValueStore> ChainState<S> {
             cache.insert(*hash, entry);
         }
         Ok(())
+    }
+
+    /// Clears the validation-failure flag on `hash` and all failed descendants in
+    /// `Column::HeaderIndex` (updating the in-memory header cache and promoting `best_header`
+    /// if a reconsidered branch has strictly more chainwork).
+    ///
+    /// Returns `Ok(true)` if at least one failed header entry was cleared, or `Ok(false)` if
+    /// `hash` is unknown or neither `hash` nor any descendant was marked failed.
+    pub fn reconsider_block(&self, hash: &Hash256) -> Result<bool, ChainStateError> {
+        let Some(mut target) = self.header_entry(hash)? else {
+            return Ok(false);
+        };
+        let target_height = target.height;
+        let failed_mask = status_with_failed(0);
+
+        let mut to_clear: Vec<(Hash256, HeaderEntry)> = Vec::new();
+        if target.is_failed() {
+            target.status &= !failed_mask;
+            to_clear.push((*hash, target.clone()));
+        }
+
+        // Collect only failed headers strictly above `target_height` so memory stays O(failed)
+        // even on full mainnet header chains, then check ancestry via skip pointers.
+        let mut failed_above: Vec<(Hash256, HeaderEntry)> = Vec::new();
+        self.for_each_header(|cand_hash, cand_entry| {
+            if cand_entry.height > target_height && cand_entry.is_failed() {
+                failed_above.push((cand_hash, cand_entry));
+            }
+            Ok(())
+        })?;
+
+        for (cand_hash, mut cand_entry) in failed_above {
+            if self.header_ancestor_hash(&cand_hash, target_height)? == Some(*hash) {
+                cand_entry.status &= !failed_mask;
+                to_clear.push((cand_hash, cand_entry));
+            }
+        }
+
+        if to_clear.is_empty() {
+            return Ok(false);
+        }
+
+        let parent_failed = if target.prev_hash == [0u8; 32] {
+            false
+        } else {
+            self.header_entry(&target.prev_hash)?
+                .is_some_and(|parent| parent.is_failed())
+        };
+
+        let mut best = self.index.best_header()?.map(|tip| {
+            (
+                tip.hash,
+                primitive_types::U256::from_big_endian(&tip.chainwork),
+            )
+        });
+
+        let mut batch = WriteBatch::new();
+        for (entry_hash, entry) in &to_clear {
+            self.index.put_header(&mut batch, entry_hash, entry);
+            if !parent_failed {
+                let work = entry.chainwork_value();
+                let should_promote = match best {
+                    Some((_, best_work)) => work > best_work,
+                    None => true,
+                };
+                if should_promote {
+                    best = Some((*entry_hash, work));
+                    self.index.set_best_header(&mut batch, entry_hash);
+                }
+            }
+        }
+        self.commit_batch(batch)?;
+        Ok(true)
     }
 
     pub fn header_ancestor_hash(
@@ -2838,7 +2924,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 } else {
                     40
                 };
-                if confirm.ip.len() > max_ip_len {
+                if confirm.ip_bytes().len() > max_ip_len {
                     return Err(ChainStateError::Validation(ValidationError::Fluxnode(
                         "fluxnode confirm ip too large",
                     )));
@@ -2888,7 +2974,7 @@ impl<S: KeyValueStore> ChainState<S> {
                             height,
                             &params.consensus.upgrades,
                             UpgradeIndex::Flux,
-                        ) && confirm.ip != record.ip
+                        ) && confirm.ip_bytes() != record.ip.as_bytes()
                             && distance
                                 >= i64::from(FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1);
                         if !ip_change_ok {
@@ -7746,14 +7832,15 @@ fn fluxnode_confirm_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
 
 fn fluxnode_benchmark_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
     use std::io::Write;
-    let mut msg = Vec::with_capacity(confirm.sig.len() + 32 + confirm.ip.len());
+    let ip_bytes = confirm.ip_bytes();
+    let mut msg = Vec::with_capacity(confirm.sig.len() + 32 + ip_bytes.len());
     msg.extend_from_slice(&confirm.sig);
     let _ = write!(
         msg,
         "{}{}",
         confirm.benchmark_tier, confirm.benchmark_sig_time
     );
-    msg.extend_from_slice(confirm.ip.as_bytes());
+    msg.extend_from_slice(ip_bytes);
     msg
 }
 
@@ -9821,6 +9908,7 @@ mod tests {
                 benchmark_sig_time: 1,
                 update_type: 0,
                 ip: "127.0.0.1".to_string(),
+                ip_raw: None,
                 sig: Vec::new(),
                 benchmark_sig: Vec::new(),
             }))),
@@ -9974,6 +10062,7 @@ mod tests {
                         benchmark_sig_time: 10,
                         update_type,
                         ip: ip.to_string(),
+                        ip_raw: None,
                         sig: Vec::new(),
                         benchmark_sig: Vec::new(),
                     }))),
@@ -10238,10 +10327,163 @@ mod tests {
         let dup_tx_err = ChainStateError::from(ValidationError::DuplicateTransaction);
         assert!(dup_tx_err.is_non_poisoning_block_error());
 
+        let block_size_err =
+            ChainStateError::from(ValidationError::InvalidBlock("block size too large"));
+        assert!(block_size_err.is_non_poisoning_block_error());
+
+        let block_tx_count_err = ChainStateError::from(ValidationError::InvalidBlock(
+            "block transaction count too large",
+        ));
+        assert!(block_tx_count_err.is_non_poisoning_block_error());
+
+        let tx_size_err =
+            ChainStateError::from(ValidationError::InvalidTransaction("transaction too large"));
+        assert!(tx_size_err.is_non_poisoning_block_error());
+
+        let confirm_missing_sig_err = ChainStateError::from(ValidationError::Fluxnode(
+            "fluxnode confirm missing signatures",
+        ));
+        assert!(confirm_missing_sig_err.is_non_poisoning_block_error());
+
         let hdr_err = ChainStateError::from(pon_validation::PonError::InvalidHeader(
             "pon hash does not meet target",
         ));
         assert!(!hdr_err.is_non_poisoning_block_error());
+
+        let coinbase_err =
+            ChainStateError::from(ValidationError::InvalidBlock("coinbase height mismatch"));
+        assert!(!coinbase_err.is_non_poisoning_block_error());
+    }
+
+    #[test]
+    fn reconsider_block_clears_failed_flag_on_target_and_descendants() {
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+
+        let h0 = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = h0.hash();
+        params.consensus.hash_genesis_block = hash0;
+
+        let h1 = BlockHeader {
+            prev_block: hash0,
+            time: h0.time + 150,
+            merkle_root: [1u8; 32],
+            ..h0.clone()
+        };
+        let hash1 = h1.hash();
+
+        let h2 = BlockHeader {
+            prev_block: hash1,
+            time: h1.time + 150,
+            merkle_root: [2u8; 32],
+            ..h0.clone()
+        };
+        let hash2 = h2.hash();
+
+        let h_fork = BlockHeader {
+            prev_block: hash0,
+            time: h0.time + 151,
+            merkle_root: [3u8; 32],
+            ..h0.clone()
+        };
+        let hash_fork = h_fork.hash();
+
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[h0, h1, h2, h_fork],
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert headers");
+        chainstate.commit_batch(hdr_batch).expect("commit headers");
+
+        // Mark h1, its child h2, and an unrelated sibling fork h_fork as failed.
+        let mut fail_batch = WriteBatch::new();
+        chainstate
+            .mark_header_failed(&mut fail_batch, &hash1)
+            .expect("mark h1 failed");
+        chainstate
+            .mark_header_failed(&mut fail_batch, &hash2)
+            .expect("mark h2 failed");
+        chainstate
+            .mark_header_failed(&mut fail_batch, &hash_fork)
+            .expect("mark fork failed");
+        chainstate
+            .commit_batch(fail_batch)
+            .expect("commit failures");
+
+        assert!(chainstate
+            .header_entry(&hash1)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(chainstate
+            .header_entry(&hash2)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(chainstate
+            .header_entry(&hash_fork)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+
+        // Unknown header returns Ok(false).
+        assert!(!chainstate.reconsider_block(&[0xee; 32]).unwrap());
+
+        // Reconsidering h1 clears h1 and its descendant h2 while preserving unrelated h_fork.
+        assert!(chainstate.reconsider_block(&hash1).unwrap());
+        assert!(!chainstate
+            .header_entry(&hash1)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(!chainstate
+            .header_entry(&hash2)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(chainstate
+            .header_entry(&hash_fork)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+
+        // Second call is a clean idempotent no-op.
+        assert!(!chainstate.reconsider_block(&hash1).unwrap());
+
+        // Verify persisted store (bypassing header cache) also reflects cleared flags.
+        assert!(!chainstate
+            .index
+            .get_header(&hash1)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(!chainstate
+            .index
+            .get_header(&hash2)
+            .unwrap()
+            .unwrap()
+            .is_failed());
     }
 
     #[test]
@@ -11725,6 +11967,7 @@ mod tests {
             benchmark_tier: 1,
             benchmark_sig_time: 1_700_000_060,
             ip: "127.0.0.1:16125".to_string(),
+            ip_raw: None,
             update_type: 0,
             sig: Vec::new(),
             benchmark_sig: Vec::new(),
@@ -11807,6 +12050,24 @@ mod tests {
             "fluxnode confirm signature invalid"
         ))
         .is_non_poisoning_block_error());
+
+        // Non-UTF-8 CONFIRM ip bytes must be hashed verbatim in benchmark message.
+        let raw_ip = vec![b'1', b'.', b'2', b'.', 0xff, 0xfe];
+        let confirm_raw = FluxnodeConfirmTx {
+            collateral: collateral.clone(),
+            sig_time: 1_700_000_060,
+            benchmark_tier: 1,
+            benchmark_sig_time: 1_700_000_060,
+            update_type: 0,
+            ip: String::from_utf8_lossy(&raw_ip).into_owned(),
+            ip_raw: Some(raw_ip.clone()),
+            sig: vec![0xaa, 0xbb],
+            benchmark_sig: Vec::new(),
+        };
+        assert_eq!(confirm_raw.ip_bytes(), raw_ip.as_slice());
+        assert!(confirm_raw.ip.len() > raw_ip.len());
+        let bench_raw_msg = fluxnode_benchmark_message(&confirm_raw);
+        assert!(bench_raw_msg.ends_with(&raw_ip));
     }
 
     #[test]

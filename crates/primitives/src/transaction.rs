@@ -24,6 +24,95 @@ pub const FLUXNODE_TX_FEATURE_DELEGATES_BIT: i32 = 0x0100;
 
 pub const FLUXNODE_START_TX_TYPE: u8 = 1 << 1;
 pub const FLUXNODE_CONFIRM_TX_TYPE: u8 = 1 << 2;
+pub const MAX_CPUBKEY_LEN: usize = 65;
+
+/// Mirrors C++ `CPubKey::GetLen(unsigned char chHeader)` (`src/pubkey.h:58-65`).
+#[inline]
+pub const fn cpubkey_expected_len(header: u8) -> usize {
+    match header {
+        2 | 3 => 33,
+        4 | 6 | 7 => 65,
+        _ => 0,
+    }
+}
+
+/// Returns `true` iff `bytes` is a canonical C++ `CPubKey` serialization:
+/// either empty (`[]`, representing an invalid `CPubKey` where `size() == 0`), or
+/// a non-empty key whose byte length matches `cpubkey_expected_len(bytes[0])`
+/// (`33` for `0x02`/`0x03`, `65` for `0x04`/`0x06`/`0x07`).
+#[inline]
+pub fn is_canonical_cpubkey(bytes: &[u8]) -> bool {
+    match bytes.first() {
+        None => true,
+        Some(&header) => {
+            let expected = cpubkey_expected_len(header);
+            expected != 0 && bytes.len() == expected
+        }
+    }
+}
+
+#[inline]
+fn canonical_cpubkey_bytes(bytes: &[u8]) -> &[u8] {
+    if is_canonical_cpubkey(bytes) {
+        bytes
+    } else {
+        &[]
+    }
+}
+
+/// Decodes a C++ `CPubKey` field matching `CPubKey::Unserialize` (`src/pubkey.h:135-147`):
+/// - `len == 0`: empty invalid pubkey (`Vec::new()`).
+/// - `len > 65`: skips `len` bytes without heap allocation and normalizes to `Vec::new()`
+///   (matching `Invalidate()` -> `size() == 0` in C++ `UpdateHash()`).
+/// - `1 <= len <= 65` with header byte outside `{2, 3, 4, 6, 7}`: normalizes to `Vec::new()`
+///   (matching `GetLen(vch[0]) == 0` -> `size() == 0` in C++ `UpdateHash()`).
+/// - `1 <= len <= 65` with header byte in `{2, 3, 4, 6, 7}` and `len != GetLen(header)`:
+///   rejected with `DecodeError::InvalidData` (in C++, `len < GetLen` hashes uninitialized
+///   memory and `len > GetLen` silently truncates).
+fn decode_cpubkey(decoder: &mut Decoder) -> Result<Vec<u8>, DecodeError> {
+    let len = decoder.read_varint()?;
+    let len = usize::try_from(len).map_err(|_| DecodeError::SizeTooLarge)?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if len > MAX_CPUBKEY_LEN {
+        if decoder.remaining() < len {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let mut remaining = len;
+        while remaining >= 64 {
+            let _ = decoder.read_fixed::<64>()?;
+            remaining -= 64;
+        }
+        for _ in 0..remaining {
+            let _ = decoder.read_u8()?;
+        }
+        return Ok(Vec::new());
+    }
+    let raw = decoder.read_bytes(len)?;
+    let expected = cpubkey_expected_len(raw[0]);
+    if expected == 0 {
+        return Ok(Vec::new());
+    }
+    if raw.len() != expected {
+        return Err(DecodeError::InvalidData(
+            "pubkey length does not match header byte",
+        ));
+    }
+    Ok(raw)
+}
+
+fn decode_confirm_ip(decoder: &mut Decoder) -> Result<(String, Option<Vec<u8>>), DecodeError> {
+    let raw = decoder.read_var_bytes()?;
+    match String::from_utf8(raw) {
+        Ok(ip) => Ok((ip, None)),
+        Err(err) => {
+            let raw = err.into_bytes();
+            let ip = String::from_utf8_lossy(&raw).into_owned();
+            Ok((ip, Some(raw)))
+        }
+    }
+}
 
 pub const ZC_NUM_JS_INPUTS: usize = 2;
 pub const ZC_NUM_JS_OUTPUTS: usize = 2;
@@ -335,7 +424,7 @@ impl Encodable for FluxnodeDelegates {
         if self.version == Self::INITIAL_VERSION && self.kind == Self::UPDATE {
             encoder.write_varint(self.delegate_starting_keys.len() as u64);
             for key in &self.delegate_starting_keys {
-                encoder.write_var_bytes(key);
+                encoder.write_var_bytes(canonical_cpubkey_bytes(key));
             }
         }
     }
@@ -351,7 +440,7 @@ impl Decodable for FluxnodeDelegates {
             let count = usize::try_from(count).map_err(|_| DecodeError::SizeTooLarge)?;
             delegate_starting_keys.reserve(decoder.bounded_capacity(count, 1));
             for _ in 0..count {
-                delegate_starting_keys.push(decoder.read_var_bytes()?);
+                delegate_starting_keys.push(decode_cpubkey(decoder)?);
             }
         }
         Ok(Self {
@@ -370,8 +459,19 @@ pub struct FluxnodeConfirmTx {
     pub benchmark_sig_time: u32,
     pub update_type: u8,
     pub ip: String,
+    /// Raw wire bytes for `ip` when the serialized `std::string` was not valid UTF-8.
+    /// `None` when `ip` is lossless UTF-8.
+    pub ip_raw: Option<Vec<u8>>,
     pub sig: Vec<u8>,
     pub benchmark_sig: Vec<u8>,
+}
+
+impl FluxnodeConfirmTx {
+    /// Returns the exact consensus wire bytes of `ip`, preserving non-UTF-8 payloads
+    /// identically to C++ `std::string` (`src/primitives/transaction.h:766,816`).
+    pub fn ip_bytes(&self) -> &[u8] {
+        self.ip_raw.as_deref().unwrap_or(self.ip.as_bytes())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -770,8 +870,8 @@ fn encode_fluxnode_v5(
         FluxnodeTxV5::Start(start) => {
             encoder.write_u8(FLUXNODE_START_TX_TYPE);
             start.collateral.consensus_encode(encoder);
-            encoder.write_var_bytes(&start.collateral_pubkey);
-            encoder.write_var_bytes(&start.pubkey);
+            encoder.write_var_bytes(canonical_cpubkey_bytes(&start.collateral_pubkey));
+            encoder.write_var_bytes(canonical_cpubkey_bytes(&start.pubkey));
             encoder.write_u32_le(start.sig_time);
             if include_signatures {
                 encoder.write_var_bytes(&start.sig);
@@ -784,7 +884,7 @@ fn encode_fluxnode_v5(
             encoder.write_u8(confirm.benchmark_tier);
             encoder.write_u32_le(confirm.benchmark_sig_time);
             encoder.write_u8(confirm.update_type);
-            encoder.write_var_str(&confirm.ip);
+            encoder.write_var_bytes(confirm.ip_bytes());
             if include_signatures {
                 encoder.write_var_bytes(&confirm.sig);
                 encoder.write_var_bytes(&confirm.benchmark_sig);
@@ -828,8 +928,8 @@ fn encode_fluxnode_v6(
                 } = &start.variant
                 {
                     collateral.consensus_encode(encoder);
-                    encoder.write_var_bytes(collateral_pubkey);
-                    encoder.write_var_bytes(pubkey);
+                    encoder.write_var_bytes(canonical_cpubkey_bytes(collateral_pubkey));
+                    encoder.write_var_bytes(canonical_cpubkey_bytes(pubkey));
                     encoder.write_u32_le(*sig_time);
                     if include_signatures {
                         encoder.write_var_bytes(sig);
@@ -849,7 +949,7 @@ fn encode_fluxnode_v6(
                 } = &start.variant
                 {
                     collateral.consensus_encode(encoder);
-                    encoder.write_var_bytes(pubkey);
+                    encoder.write_var_bytes(canonical_cpubkey_bytes(pubkey));
                     encoder.write_var_bytes(redeem_script);
                     encoder.write_u32_le(*sig_time);
                     if include_signatures {
@@ -885,7 +985,7 @@ fn encode_fluxnode_v6(
             encoder.write_u8(confirm.benchmark_tier);
             encoder.write_u32_le(confirm.benchmark_sig_time);
             encoder.write_u8(confirm.update_type);
-            encoder.write_var_str(&confirm.ip);
+            encoder.write_var_bytes(confirm.ip_bytes());
             if include_signatures {
                 encoder.write_var_bytes(&confirm.sig);
                 encoder.write_var_bytes(&confirm.benchmark_sig);
@@ -904,8 +1004,8 @@ fn decode_fluxnode_v5(
     match tx_type {
         FLUXNODE_START_TX_TYPE => {
             let collateral = OutPoint::consensus_decode(decoder)?;
-            let collateral_pubkey = decoder.read_var_bytes()?;
-            let pubkey = decoder.read_var_bytes()?;
+            let collateral_pubkey = decode_cpubkey(decoder)?;
+            let pubkey = decode_cpubkey(decoder)?;
             let sig_time = decoder.read_u32_le()?;
             let sig = if include_signatures {
                 decoder.read_var_bytes()?
@@ -926,7 +1026,7 @@ fn decode_fluxnode_v5(
             let benchmark_tier = decoder.read_u8()?;
             let benchmark_sig_time = decoder.read_u32_le()?;
             let update_type = decoder.read_u8()?;
-            let ip = decoder.read_var_str()?;
+            let (ip, ip_raw) = decode_confirm_ip(decoder)?;
             let (sig, benchmark_sig) = if include_signatures {
                 (decoder.read_var_bytes()?, decoder.read_var_bytes()?)
             } else {
@@ -939,6 +1039,7 @@ fn decode_fluxnode_v5(
                 benchmark_sig_time,
                 update_type,
                 ip,
+                ip_raw,
                 sig,
                 benchmark_sig,
             }))
@@ -963,8 +1064,8 @@ fn decode_fluxnode_v6(
 
             let variant = if is_normal {
                 let collateral = OutPoint::consensus_decode(decoder)?;
-                let collateral_pubkey = decoder.read_var_bytes()?;
-                let pubkey = decoder.read_var_bytes()?;
+                let collateral_pubkey = decode_cpubkey(decoder)?;
+                let pubkey = decode_cpubkey(decoder)?;
                 let sig_time = decoder.read_u32_le()?;
                 let sig = if include_signatures {
                     decoder.read_var_bytes()?
@@ -980,7 +1081,7 @@ fn decode_fluxnode_v6(
                 }
             } else if is_p2sh {
                 let collateral = OutPoint::consensus_decode(decoder)?;
-                let pubkey = decoder.read_var_bytes()?;
+                let pubkey = decode_cpubkey(decoder)?;
                 let redeem_script = decoder.read_var_bytes()?;
                 let sig_time = decoder.read_u32_le()?;
                 let sig = if include_signatures {
@@ -1026,7 +1127,7 @@ fn decode_fluxnode_v6(
             let benchmark_tier = decoder.read_u8()?;
             let benchmark_sig_time = decoder.read_u32_le()?;
             let update_type = decoder.read_u8()?;
-            let ip = decoder.read_var_str()?;
+            let (ip, ip_raw) = decode_confirm_ip(decoder)?;
             let (sig, benchmark_sig) = if include_signatures {
                 (decoder.read_var_bytes()?, decoder.read_var_bytes()?)
             } else {
@@ -1039,6 +1140,7 @@ fn decode_fluxnode_v6(
                 benchmark_sig_time,
                 update_type,
                 ip,
+                ip_raw,
                 sig,
                 benchmark_sig,
             }))
@@ -1159,5 +1261,135 @@ mod tests {
         let mut bad_g2 = proof;
         bad_g2[66] = 0x02;
         assert!(validate_phgr_proof_prefixes(&bad_g2).is_err());
+    }
+
+    fn build_raw_v5_start(collateral_pubkey: &[u8], pubkey: &[u8]) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        enc.write_u32_le(FLUXNODE_TX_VERSION as u32);
+        enc.write_u8(FLUXNODE_START_TX_TYPE);
+        OutPoint {
+            hash: [0x11; 32],
+            index: 1,
+        }
+        .consensus_encode(&mut enc);
+        enc.write_var_bytes(collateral_pubkey);
+        enc.write_var_bytes(pubkey);
+        enc.write_u32_le(1_700_000_000);
+        enc.write_var_bytes(&[0xaa; 65]);
+        enc.into_inner()
+    }
+
+    #[test]
+    fn fluxnode_start_cpubkey_normalization_matches_cpp() {
+        let valid_col = vec![0x02u8; 33];
+        let valid_uncompressed = vec![0x04u8; 65];
+
+        // Reference tx with empty operator pubkey.
+        let raw_empty = build_raw_v5_start(&valid_col, &[]);
+        let tx_empty = Transaction::consensus_decode(&raw_empty).expect("empty operator pubkey ok");
+        let empty_txid = tx_empty.txid().expect("empty txid");
+
+        // 1. 66-byte pubkey (> PUBLIC_KEY_SIZE=65) skips bytes and normalizes to empty
+        //    matching C++ CPubKey::Unserialize + Invalidate(), yielding identical txid.
+        let raw_66 = build_raw_v5_start(&valid_col, &[0x02u8; 66]);
+        let tx_66 = Transaction::consensus_decode(&raw_66).expect("66-byte pubkey normalizes");
+        match tx_66.fluxnode.as_ref().expect("fluxnode") {
+            FluxnodeTx::V5(FluxnodeTxV5::Start(start)) => {
+                assert_eq!(start.collateral_pubkey, valid_col);
+                assert!(start.pubkey.is_empty());
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert_eq!(tx_66.txid().expect("66 txid"), empty_txid);
+
+        // 2. Invalid prefix byte (outside {2, 3, 4, 6, 7}) normalizes to empty
+        //    matching C++ CPubKey::GetLen(chHeader) == 0, yielding identical txid.
+        let raw_bad_prefix = build_raw_v5_start(&valid_col, &[0x05u8; 33]);
+        let tx_bad_prefix =
+            Transaction::consensus_decode(&raw_bad_prefix).expect("invalid prefix normalizes");
+        match tx_bad_prefix.fluxnode.as_ref().expect("fluxnode") {
+            FluxnodeTx::V5(FluxnodeTxV5::Start(start)) => assert!(start.pubkey.is_empty()),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert_eq!(tx_bad_prefix.txid().expect("bad prefix txid"), empty_txid);
+
+        // 3. 33-byte 0x04 header/length mismatch (GetLen(0x04)==65 != 33) must fail decode.
+        let raw_mismatch_04 = build_raw_v5_start(&valid_col, &[0x04u8; 33]);
+        assert!(matches!(
+            Transaction::consensus_decode(&raw_mismatch_04),
+            Err(TransactionDecodeError::Decode(DecodeError::InvalidData(
+                "pubkey length does not match header byte"
+            )))
+        ));
+
+        // 4. 65-byte 0x02 header/length mismatch (GetLen(0x02)==33 != 65) must fail decode.
+        let raw_mismatch_02 = build_raw_v5_start(&valid_col, &[0x02u8; 65]);
+        assert!(matches!(
+            Transaction::consensus_decode(&raw_mismatch_02),
+            Err(TransactionDecodeError::Decode(DecodeError::InvalidData(
+                "pubkey length does not match header byte"
+            )))
+        ));
+
+        // 5. Valid 65-byte uncompressed (0x04/0x06/0x07) roundtrips losslessly.
+        let raw_65 = build_raw_v5_start(&valid_col, &valid_uncompressed);
+        let tx_65 = Transaction::consensus_decode(&raw_65).expect("65-byte uncompressed ok");
+        assert_eq!(tx_65.consensus_encode().expect("re-encode"), raw_65);
+
+        // 6. In-memory tx with non-canonical pubkey never diverges in txid from C++ CPubKey::Set.
+        let mut in_mem = tx_empty.clone();
+        if let Some(FluxnodeTx::V5(FluxnodeTxV5::Start(ref mut start))) = in_mem.fluxnode {
+            start.pubkey = vec![0x04u8; 33];
+        }
+        assert_eq!(in_mem.txid().expect("in-mem normalized txid"), empty_txid);
+    }
+
+    #[test]
+    fn confirm_tx_preserves_non_utf8_ip_bytes_across_roundtrip_and_txid() {
+        let raw_ip = vec![
+            b'1', b'2', b'7', b'.', 0xff, 0xfe, b':', b'1', b'6', b'1', b'2', b'5',
+        ];
+
+        for version in [FLUXNODE_TX_VERSION, FLUXNODE_TX_UPGRADEABLE_VERSION] {
+            let mut enc = Encoder::new();
+            enc.write_u32_le(version as u32);
+            enc.write_u8(FLUXNODE_CONFIRM_TX_TYPE);
+            OutPoint {
+                hash: [0x22; 32],
+                index: 3,
+            }
+            .consensus_encode(&mut enc);
+            enc.write_u32_le(1_700_000_100);
+            enc.write_u8(2);
+            enc.write_u32_le(1_700_000_110);
+            enc.write_u8(0);
+            enc.write_var_bytes(&raw_ip);
+            let preimage_no_sigs = enc.into_inner();
+
+            let mut full_enc = Encoder::new();
+            full_enc.write_bytes(&preimage_no_sigs);
+            full_enc.write_var_bytes(&[0x11; 65]);
+            full_enc.write_var_bytes(&[0x22; 65]);
+            let full_wire = full_enc.into_inner();
+
+            let decoded =
+                Transaction::consensus_decode(&full_wire).expect("decode non-utf8 confirm ip");
+            let confirm = match decoded.fluxnode.as_ref().expect("fluxnode") {
+                FluxnodeTx::V5(FluxnodeTxV5::Confirm(c))
+                | FluxnodeTx::V6(FluxnodeTxV6::Confirm(c)) => c,
+                other => panic!("expected confirm, got {other:?}"),
+            };
+            assert_eq!(confirm.ip_bytes(), raw_ip.as_slice());
+            assert_eq!(confirm.ip_raw.as_deref(), Some(raw_ip.as_slice()));
+            assert!(confirm.ip.contains('\u{fffd}'));
+            assert_eq!(decoded.consensus_encode().expect("re-encode"), full_wire);
+            assert_eq!(
+                decoded
+                    .consensus_encode_for_hash()
+                    .expect("encode for hash"),
+                preimage_no_sigs
+            );
+            assert_eq!(decoded.txid().expect("txid"), sha256d(&preimage_no_sigs));
+        }
     }
 }

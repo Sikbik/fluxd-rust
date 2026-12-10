@@ -145,6 +145,11 @@ fn serialize_transaction_v1() {
 
 #[test]
 fn serialize_fluxnode_v5_start() {
+    let mut collateral_pubkey = vec![0x02u8; 33];
+    collateral_pubkey[1] = 0x03;
+    let mut pubkey = vec![0x04u8; 65];
+    pubkey[1] = 0x05;
+    pubkey[2] = 0x06;
     let tx = Transaction {
         f_overwintered: false,
         version: FLUXNODE_TX_VERSION,
@@ -165,8 +170,8 @@ fn serialize_fluxnode_v5_start() {
                 hash: seq_hash(0x00),
                 index: 2,
             },
-            collateral_pubkey: vec![0x02, 0x03],
-            pubkey: vec![0x04, 0x05, 0x06],
+            collateral_pubkey: collateral_pubkey.clone(),
+            pubkey: pubkey.clone(),
             sig_time: 0x0a0b0c0d,
             sig: vec![0xaa, 0xbb],
         }))),
@@ -178,10 +183,10 @@ fn serialize_fluxnode_v5_start() {
     expected.push(2);
     push_hash_le(&mut expected, 0x00);
     expected.extend_from_slice(&2u32.to_le_bytes());
-    expected.push(2);
-    expected.extend_from_slice(&[0x02, 0x03]);
-    expected.push(3);
-    expected.extend_from_slice(&[0x04, 0x05, 0x06]);
+    expected.push(33);
+    expected.extend_from_slice(&collateral_pubkey);
+    expected.push(65);
+    expected.extend_from_slice(&pubkey);
     expected.extend_from_slice(&0x0a0b0c0du32.to_le_bytes());
     expected.push(2);
     expected.extend_from_slice(&[0xaa, 0xbb]);
