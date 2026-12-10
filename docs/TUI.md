@@ -7,40 +7,82 @@
 - **In-process (recommended)**: `fluxd-rust start` (or `fluxd --tui [other flags...]`)
 - **Auto-attach to a running local daemon**: `fluxd-rust tui` (probes `127.0.0.1:18080` automatically)
 - **Remote attach**: `fluxd-rust tui --attach <host[:port]>` (or `fluxd --tui-attach <host[:port]>`)
-  - Polls `http://<host[:port]>/{stats,peers,nettotals,logs}` (default port: `18080`, or `8080` when configured)
-  - When `a` (advanced) is enabled and the Mempool view is open, it also polls `http://<host[:port]>/mempool`
+  - Polls `http://<host[:port]>/{stats,peers,nettotals,logs}` (the port defaults to `18080` when omitted; pass it explicitly if the dashboard listens elsewhere, for example `8080`)
+  - When `a` (advanced) is enabled and the Pool view is open, it also polls `http://<host[:port]>/mempool`
+  - Polling runs on a background thread (2 s connect, 3 s read timeouts), so the UI stays responsive when the daemon is slow or unreachable
+
+## Layout
+
+The shell adapts to the terminal width and stays usable at `80x24`:
+
+- **Compact** (under 96 columns): tabs collapse to numbers, badges shorten, no telemetry rail.
+- **Standard** (96 to 139 columns) and **Wide** (140+ columns): a telemetry rail (node, meters, FluxNode & PoN) sits beside the active tab. `b` toggles it.
+- The header shows the network, sync state, process RAM, and a `TOR` badge whenever P2P traffic goes through a SOCKS5 proxy (in-process and attach mode).
+- Colors degrade to 256-color and monochrome terminals, and `NO_COLOR` is respected.
+- Status messages appear as toasts that clear after 4 seconds.
 
 ## Navigation
 
-- `q`: quit (requests graceful shutdown in in-process mode; ignored inside text-entry modals)
-- `Esc`: close active modal or dismiss command palette
-- `1`–`8`: jump directly to a tab:
-  1. **Monitor** — sync progress, block/header throughput, live activity feed
-  2. **FluxNode** — active FluxNode tier counts, PoN validator status, benchmark status
-  3. **Peers** — connected P2P peers (`/FluxdRust:0.1.0/` and network peers), RTT, direction, heights
-  4. **DB** — Fjall 3.1 telemetry (write buffer, journals, compactions, per-keyspace segments & sealed memtables)
-  5. **Pool** — mempool size, transaction counts, fee/age breakdown (`a` for advanced)
-  6. **Wallet** — Standard (`t`/`z`) wallet, **2-of-2 Mobile Multisig (SSP-Compatible)**, and **Post Quantum Hash Vaults** (1-of-1 & 2-of-2 P2SH)
-  7. **Logs** — in-TUI log ring buffer (and live `/logs` streaming in attach mode) with level filter, pause/follow, and search
-  8. **Stats** — coin supply breakdown (transparent + Sprout/Sapling pools) and chain validation metrics
+- `1` to `8`: jump directly to a tab:
+  1. **Monitor**: sync progress with block and header throughput during initial sync; recent block charts, a live tip card, and an activity feed once near the tip
+  2. **FluxNode**: FluxNode tier counts (Cumulus, Nimbus, Stratus), PoN validator readiness, benchmark and operator status
+  3. **Peers**: connected P2P peers in a sortable table (role, direction, height, RTT when reported, client), with `/FluxdRust:0.1.0/` and `.onion` peers highlighted
+  4. **DB**: Fjall 3.1 telemetry (memory budget, journals, compactions, per-keyspace segments & sealed memtables)
+  5. **Pool**: mempool utilization, a sortable transaction table, and a fee / size / age breakdown
+  6. **Wallet**: Standard (`t`/`z`) wallet, **2-of-2 Mobile Multisig (SSP-Compatible)**, and **Post Quantum Hash Vaults** (1-of-1 & 2-of-2 P2SH)
+  7. **Logs**: in-TUI log ring buffer (and live `/logs` streaming in attach mode) with level filter, pause/follow, and live search
+  8. **Stats**: coin supply (Transparent, Sprout, Sapling) and validation latency by stage (header, script, shielded, connect, storage)
 - `Tab` / `Shift+Tab` / `←` / `→`: cycle tabs
-- `/` or `Ctrl+K`: open command palette
-- `?`: toggle help overlay
+- `/`, `:` or `Ctrl+K`: open the command palette (on the Logs tab `/` starts a log search; use `:` or `Ctrl+K` there). Type to fuzzy-filter, `↑` / `↓` to select, `Enter` or a single click to run, `Esc` to dismiss.
+- `?`, `h` or `F1`: toggle the help overlay (scrollable)
 - `a`: toggle advanced metrics
-- `s`: toggle setup wizard (configures `flux.conf`, including Tor privacy proxy settings)
+- `b`: toggle the telemetry rail
+- `s` or `F2`: open the setup wizard (on the Peers and Pool tabs `s` cycles the sort column, so use `F2` there)
+- `q`: quit, after a confirmation (requests graceful shutdown in in-process mode). Inside text-entry modals `q` is just a letter.
+- `Ctrl+C` twice within 2 seconds: graceful exit from anywhere, including modals
+- `Esc`: close the active modal, overlay, or command palette
+- Mouse: click tabs, pills, and rows; the wheel scrolls the pane under the cursor; right-click an address or txid to open it in the explorer. While a modal or overlay is open, clicks and wheel events never reach the view behind it.
 - Shielded params: in-process TUI auto-downloads missing params (same as `--fetch-params`; disabled in Tor/proxy privacy mode so no clearnet downloads occur).
+
+### Tables (Peers, Pool, Wallet)
+
+- `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End`: move the selection
+- `s`: cycle the sort column (Peers: Height, RTT, Role, Dir, Client), `S`: reverse the order
+
+### Logs
+
+- `f`: cycle the level filter, `Space`: pause / follow, `c`: clear (works for the in-process buffer and for attached logs)
+- `/`: live search with highlighted matches; `Enter` keeps the filter, `Esc` clears it
+- `↑` / `↓`, `PgUp` / `PgDn`, `Home`: scroll, `End`: follow the newest line
+
+### Modals and Text Input
+
+- Printable keys always go to the focused input (bare `q` and `f` included)
+- `Tab` / `↑` / `↓`: next field, `Enter`: submit, `Esc`: close
+- `Ctrl+F`: fee / max toggle, `Ctrl+U`: clear the field
+- Paste is supported (bracketed paste). Line breaks never reach the field: they are dropped in address and amount inputs and become single spaces in a pasted seed phrase.
 
 ## Wallet Modes (`6:Wallet`)
 
-Press `[` / `]` (or click the wallet mode tabs) to switch between:
+Press `[` / `]` (or click the wallet mode pills) to switch between:
 
-- **Standard (`t`/`z`)**: Transparent & Sapling balance summaries, address list with receive QR, recent wallet transactions, watch-only import (`i`), and send modal (`x`).
+- **Standard (`t`/`z`)**: Transparent & Sapling balance summaries, address list with receive QR, recent wallet transactions (`T` moves the focus to them), watch-only import (`i`, Standard mode only), and send modal (`x`).
 - **2-of-2 Mobile Multisig (SSP-Compatible)**: BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH compatible with mobile SSP Key apps via the third-party public relay (`https://relay.sspwallet.io`) or the built-in self-hosted relay (`--ssp-relay-server`).
 - **Post Quantum Hash Vaults**: Mainnet-compatible P2SH hashlock + ECDSA vaults (1-of-1 and 2-of-2) backed by a 24-word BIP-39 deterministic master seed, single-use auto-archiving after spend, and guarded seed rotation/recovery.
 
-## Setup Wizard (`s`)
+Common keys: `n` / `N` new address or vault, `x` send or sweep, `Enter` QR popup, `c` copy, `o` open in the explorer.
 
-The setup wizard writes or updates `flux.conf` in the active `--data-dir` (preserving custom directives and backing up the previous file to `flux.conf.bak.<unix_ts>`):
+- **Vault sweeps** are locked to the vault that was selected when the form opened. `Enter` moves from the form to a review step that shows the source vault, destination, exact amount, fee, and the single-use burn warning; only `y` (or the `Broadcast sweep` pill) broadcasts.
+- **QR codes** keep a 4-module quiet zone and are only drawn when they fit completely. On a short terminal the pane shows the required size instead of a cropped code.
+- If `ssp_vault.json` cannot be read, the wallet shows the error and leaves the file untouched.
 
-- Configure network (`mainnet` / `testnet` / `regtest`), resource profile, header lead, RPC credentials, and optional **Tor Privacy** (`proxy=127.0.0.1:9050`).
+## Setup Wizard (`s` / `F2`)
+
+The setup wizard writes or updates `flux.conf` in the selected data dir (preserving custom directives and comments, and backing up the previous file to `flux.conf.bak.<unix_ts>`). Every control is a clickable pill with a matching key:
+
+- `↑` / `↓`: pick a data dir, `Enter`: use it, `N`: create a new one, `r`: rescan
+- `n`: network (`mainnet` / `testnet` / `regtest`), `p`: resource profile, `l` and `[` / `]`: header lead, `g` / `v`: regenerate / show RPC credentials
+- `t`: **Tor Privacy**, `Off` or `Tor (127.0.0.1:9050)`. Turning it on writes `tor=1`; turning it off removes the `tor=` line. The wizard reports whether a local Tor SOCKS5 proxy is reachable and shows install commands when it is not. An existing `proxy=` directive is kept and takes precedence.
+- `w`: write `flux.conf`, `b`: back up the wallet
+- `d`: delete a data dir. The wizard asks you to type the directory name to confirm, and refuses to delete the data dir of the running node.
 - Changes apply on restart.
