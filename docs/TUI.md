@@ -7,9 +7,10 @@
 - **In-process (recommended)**: `fluxd-rust start` (or `fluxd --tui [other flags...]`)
 - **Auto-attach to a running local daemon**: `fluxd-rust tui` (probes `127.0.0.1:18080` automatically)
 - **Remote attach**: `fluxd-rust tui --attach <host[:port]>` (or `fluxd --tui-attach <host[:port]>`)
-  - Polls `http://<host[:port]>/{stats,peers,nettotals,logs}` (the port defaults to `18080` when omitted; pass it explicitly if the dashboard listens elsewhere, for example `8080`)
-  - When `a` (advanced) is enabled and the Pool view is open, it also polls `http://<host[:port]>/mempool`
+  - Polls `http://<host[:port]>/{stats,peers,nettotals,logs}` (plain HTTP only; the port defaults to `18080` when omitted; pass it explicitly if the dashboard listens elsewhere, for example `8080`, and use an SSH tunnel for remote hosts)
+  - When the Pool view is open, it also polls `http://<host[:port]>/mempool`
   - Polling runs on a background thread (2 s connect, 3 s read timeouts), so the UI stays responsive when the daemon is slow or unreachable
+  - Attach mode is read-only for wallet and vault operations (use the in-process TUI or authenticated RPC / `fluxd-cli` to mutate vaults)
 
 ## Layout
 

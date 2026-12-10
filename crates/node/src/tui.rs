@@ -2521,9 +2521,33 @@ fn input_push_char(kind: InputKind, buf: &mut String, ch: char) -> bool {
 
 /// Inserts pasted text into a single-line field. Line breaks and tabs never survive: a run of
 /// them (`\r\n`, blank lines, tabs) becomes a single space in free-text fields, so a seed phrase
-/// pasted across lines keeps its word boundaries, and is dropped entirely in address / amount
-/// fields. Returns the number of characters inserted.
-fn input_paste(kind: InputKind, buf: &mut String, text: &str) -> usize {
+/// pasted across lines keeps its word boundaries, and is dropped entirely in address fields.
+///
+/// For `InputKind::Amount`, validates the ENTIRE trimmed payload as a strict plain decimal number
+/// (ASCII digits and at most one `.`) so ambiguous values like `"1,50"` or `"1.2.3abc"` are
+/// rejected outright rather than silently mutated into `"150"` or `"1.23"`.
+/// Returns `Ok(inserted)` or `Err(reason)` leaving `buf` untouched.
+fn input_paste_checked(kind: InputKind, buf: &mut String, text: &str) -> Result<usize, String> {
+    if kind == InputKind::Amount {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let dots_in_paste = trimmed.bytes().filter(|&b| b == b'.').count();
+        let all_valid = trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        let combined_dots = dots_in_paste + usize::from(buf.contains('.'));
+        if !all_valid || combined_dots > 1 {
+            return Err(
+                "Invalid pasted amount (use plain digits and at most one decimal point, e.g. 1.50)"
+                    .to_string(),
+            );
+        }
+        if buf.len().saturating_add(trimmed.len()) > kind.max_chars() {
+            return Err("Pasted amount exceeds maximum length".to_string());
+        }
+        buf.push_str(trimmed);
+        return Ok(trimmed.len());
+    }
     let mut inserted = 0usize;
     let mut in_break = false;
     for raw in text.chars() {
@@ -2545,7 +2569,12 @@ fn input_paste(kind: InputKind, buf: &mut String, text: &str) -> usize {
             inserted += 1;
         }
     }
-    inserted
+    Ok(inserted)
+}
+
+#[cfg(test)]
+fn input_paste(kind: InputKind, buf: &mut String, text: &str) -> usize {
+    input_paste_checked(kind, buf, text).unwrap_or(0)
 }
 
 fn input_with_cursor(value: &str, focused: bool) -> String {
@@ -2699,8 +2728,7 @@ fn execute_ui_click(
         UiButtonAction::PqOpenSweep => tui_pq_open_sweep_modal(state),
         UiButtonAction::PqOpenSeed => tui_pq_open_seed_modal(state, wallet_ops),
         UiButtonAction::PqSeedReveal => {
-            state.pq_seed_revealed = true;
-            state.pq_seed_confirm_rotate = false;
+            tui_pq_reveal_seed(state, wallet_ops);
         }
         UiButtonAction::PqSeedHide => {
             state.pq_seed_revealed = false;
@@ -3080,7 +3108,7 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         Some(WalletModal::Send) => submit_wallet_send(state, wallet_ops),
         Some(WalletModal::SspSend) => submit_ssp_send(state, wallet_ops),
         Some(WalletModal::PqSweep) => match state.pq_sweep_form.stage {
-            PqSweepStage::Edit => pq_sweep_review(state),
+            PqSweepStage::Edit => pq_sweep_review(state, wallet_ops),
             // Broadcasting needs the explicit confirm action; Enter alone never spends.
             PqSweepStage::Review => state.toast(
                 ToastTone::Warning,
@@ -3091,8 +3119,7 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         Some(WalletModal::ImportWatch) => submit_import_watch(state, wallet_ops),
         Some(WalletModal::PqSeed) => {
             if !state.pq_seed_revealed {
-                state.pq_seed_revealed = true;
-                state.pq_seed_confirm_rotate = false;
+                tui_pq_reveal_seed(state, wallet_ops);
             } else if state.pq_seed_confirm_rotate {
                 tui_pq_rotate_seed(state, wallet_ops);
             }
@@ -3231,10 +3258,46 @@ fn submit_ssp_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
         state.wallet_status = Some(wallet_send_unavailable(state.is_remote));
         return;
     };
-    let Some(vault) = state.ssp_vault.clone() else {
-        state.wallet_status = Some("2-of-2 vault not initialized.".to_string());
-        return;
+    // Revalidate wallet unlock and load an authoritative, unsealed vault under lock order
+    // `ssp_vault_lock -> wallet` so a stale cached vault can never sign after wallet lock.
+    let vault = {
+        let _ssp_lock = match crate::ssp::ssp_vault_lock().lock() {
+            Ok(lock) => lock,
+            Err(_) => {
+                state.wallet_status = Some("2-of-2 vault lock poisoned.".to_string());
+                return;
+            }
+        };
+        let mut guard = match ops.wallet.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                state.wallet_status = Some("Wallet lock poisoned.".to_string());
+                return;
+            }
+        };
+        if let Err(err) = guard.require_unlocked_mut() {
+            state.wallet_status = Some(format!("2-of-2 send blocked: {err}"));
+            return;
+        }
+        match crate::ssp::SspVaultState::load_unsealed_with_wallet(&state.data_dir, &guard) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                state.wallet_status = Some("2-of-2 vault not initialized.".to_string());
+                return;
+            }
+            Err(err) => {
+                state.wallet_status = Some(format!("2-of-2 vault unavailable: {err}"));
+                return;
+            }
+        }
     };
+    if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
+        &vault.relay_url,
+        state.proxy_endpoint().is_some(),
+    ) {
+        state.wallet_status = Some(err);
+        return;
+    }
     let to = state.wallet_send_form.to.trim().to_string();
     let amt_raw = state.wallet_send_form.amount.trim().to_string();
     if to.is_empty() || amt_raw.is_empty() {
@@ -3259,6 +3322,7 @@ fn submit_ssp_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
         ops.chain_params,
     ) {
         Ok(prepared) => {
+            state.ssp_vault = Some(vault);
             state.wallet_modal = None;
             state.wallet_send_form = WalletSendForm::default();
             spawn_ssp_send_post(state, prepared);
@@ -3269,12 +3333,12 @@ fn submit_ssp_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
     }
 }
 
-/// Validates the sweep form and moves it to the read-only review stage. Nothing is signed or
+/// Validates the sweep form, plans the exact inputs/fee/change/archive outcome against live
+/// chainstate when available, and moves to the read-only review stage. Nothing is signed or
 /// broadcast here.
-fn pq_sweep_review(state: &mut TuiState) {
+fn pq_sweep_review(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     let network = state.network;
-    let form = &mut state.pq_sweep_form;
-    let to = form.to.trim().to_string();
+    let to = state.pq_sweep_form.to.trim().to_string();
     if to.is_empty() {
         state.wallet_status = Some("Enter a destination Flux address.".to_string());
         return;
@@ -3283,46 +3347,90 @@ fn pq_sweep_review(state: &mut TuiState) {
         state.wallet_status = Some("Invalid destination address for this network.".to_string());
         return;
     }
-    if to == form.source_address {
+    if to == state.pq_sweep_form.source_address {
         state.wallet_status = Some(
             "Destination must differ from the vault being swept (never reuse a spent PQ vault)."
                 .to_string(),
         );
         return;
     }
-    let max = form.max_sweep_zat();
-    let amt_raw = form.amount.trim().to_string();
-    let amount_zat = if amt_raw.is_empty() {
-        max
+    let amt_raw = state.pq_sweep_form.amount.trim().to_string();
+    let requested_amount = if amt_raw.is_empty() {
+        None
     } else {
         match parse_flux_zatoshis(&amt_raw) {
-            Ok(value) => value,
+            Ok(value) => Some(value),
             Err(err) => {
                 state.wallet_status = Some(format!("Invalid amount: {err}"));
                 return;
             }
         }
     };
-    if amount_zat <= 0 || amount_zat > max {
-        state.wallet_status = Some(format!(
-            "Amount must be between 0.00000001 and {} FLUX (balance minus fee).",
-            crate::format_amount(max as i128)
-        ));
-        return;
+
+    if let Some(ops) = wallet_ops {
+        let record = match state.pq_sweep_source_record() {
+            Ok(record) => record,
+            Err(err) => {
+                state.wallet_status = Some(format!("PQ sweep refused: {err}"));
+                return;
+            }
+        };
+        let plan = match crate::rpc::plan_pq_vault_sweep(
+            ops.chainstate,
+            ops.mempool,
+            ops.mempool_policy,
+            &record,
+            &to,
+            requested_amount,
+            VAULT_SPEND_FEE_ZAT,
+            ops.chain_params.network,
+        ) {
+            Ok(planned) => planned,
+            Err(err) => {
+                state.wallet_status = Some(format!("Cannot prepare PQ sweep: {err}"));
+                return;
+            }
+        };
+        state.pq_sweep_form.to = to;
+        state.pq_sweep_form.review_amount_zat = plan.sent_zat;
+        state.pq_sweep_form.review_plan = Some(plan);
+        state.pq_sweep_form.stage = PqSweepStage::Review;
+        state.pq_sweep_review_visible = false;
+        state.wallet_status = None;
+    } else {
+        // Preview-only fallback used by offline UI harness tests without a live chainstate.
+        let max = state.pq_sweep_form.max_sweep_zat();
+        let amount_zat = requested_amount.unwrap_or(max);
+        if amount_zat <= 0 || amount_zat > max {
+            state.wallet_status = Some(format!(
+                "Amount must be between 0.00000001 and {} FLUX (balance minus fee).",
+                crate::format_amount(max as i128)
+            ));
+            return;
+        }
+        state.pq_sweep_form.to = to;
+        state.pq_sweep_form.review_amount_zat = amount_zat;
+        state.pq_sweep_form.review_plan = None;
+        state.pq_sweep_form.stage = PqSweepStage::Review;
+        state.pq_sweep_review_visible = false;
+        state.wallet_status = None;
     }
-    form.to = to;
-    form.review_amount_zat = amount_zat;
-    form.stage = PqSweepStage::Review;
-    state.wallet_status = None;
 }
 
 /// Signs and broadcasts the reviewed sweep. The source vault is resolved by the address the form
-/// was opened for (never by the current list selection) and must still match the record that
-/// was shown to the user; otherwise the spend is refused.
+/// was opened for (never by the current list selection), the review must currently be visible on
+/// screen, and the live sweep plan must still match the exact plan shown to the user.
 fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.wallet_modal != Some(WalletModal::PqSweep)
         || state.pq_sweep_form.stage != PqSweepStage::Review
     {
+        return;
+    }
+    if !state.pq_sweep_review_visible {
+        state.wallet_status = Some(
+            "Review screen is not visible (resize terminal so the full sweep summary is shown before confirming)."
+                .to_string(),
+        );
         return;
     }
     let Some(ops) = wallet_ops else {
@@ -3330,15 +3438,24 @@ fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps
         return;
     };
     let form = state.pq_sweep_form.clone();
+    let Some(expected_plan) = form.review_plan.as_ref() else {
+        state.wallet_status = Some(
+            "Live sweep plan is missing — press Enter to prepare the review again.".to_string(),
+        );
+        state.pq_sweep_form.stage = PqSweepStage::Edit;
+        state.pq_sweep_review_visible = false;
+        return;
+    };
     let record = match state.pq_sweep_source_record() {
         Ok(record) => record,
         Err(err) => {
             state.wallet_status = Some(format!("PQ sweep refused: {err}"));
             state.pq_sweep_form.stage = PqSweepStage::Edit;
+            state.pq_sweep_review_visible = false;
             return;
         }
     };
-    match crate::rpc::sweep_pq_vault_record(
+    match crate::rpc::sweep_pq_vault_record_with_plan(
         ops.chainstate,
         ops.mempool,
         ops.mempool_policy,
@@ -3348,18 +3465,28 @@ fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps
         ops.wallet,
         &record,
         &form.to,
-        Some(form.review_amount_zat),
+        Some(expected_plan.sent_zat),
         VAULT_SPEND_FEE_ZAT,
+        Some(expected_plan),
         ops.chain_params,
         ops.tx_announce,
     ) {
         Ok(outcome) => {
             state.wallet_modal = None;
             state.pq_sweep_form = PqSweepForm::default();
+            state.pq_sweep_review_visible = false;
             state.reload_ssp_vault();
             state.wallet_force_refresh = true;
+            let archive_note = if outcome.archived {
+                "Vault auto-archived!".to_string()
+            } else {
+                format!(
+                    "{} UTXO(s) remain — sweep again to archive",
+                    outcome.remaining_utxos
+                )
+            };
             state.wallet_status = Some(format!(
-                "✓ Swept {} FLUX ({} input) · tx {} · Vault auto-archived!",
+                "✓ Swept {} FLUX ({} input(s)) · tx {} · {archive_note}",
                 crate::format_amount(outcome.sent_zat as i128),
                 outcome.inputs_swept,
                 shorten(&outcome.txid, 18),
@@ -3368,6 +3495,7 @@ fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps
         Err(err) => {
             state.wallet_status = Some(format!("PQ sweep failed: {err}"));
             state.pq_sweep_form.stage = PqSweepStage::Edit;
+            state.pq_sweep_review_visible = false;
         }
     }
 }
@@ -3607,11 +3735,9 @@ fn tui_ensure_ssp_vault(
     state: &mut TuiState,
     wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) -> Result<(), String> {
-    if let Some(existing) = state.ssp_vault.as_ref() {
-        if !existing.is_sealed() {
-            return Ok(());
-        }
-    }
+    let Some(ops) = wallet_ops else {
+        return Err(wallet_ops_unavailable(state.is_remote));
+    };
     let _ssp_lock = crate::ssp::ssp_vault_lock()
         .lock()
         .map_err(|_| "ssp vault lock poisoned".to_string())?;
@@ -3619,39 +3745,33 @@ fn tui_ensure_ssp_vault(
     // that fails to read or parse is preserved byte-for-byte and reported instead.
     ssp_vault_write_guard(state)?;
     let relay = crate::configured_ssp_relay_url();
-    let loaded = if let Some(ops) = wallet_ops {
-        let mut guard = ops
-            .wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?;
-        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-        crate::ssp::SspVaultState::load_or_create_with_wallet(
-            &state.data_dir,
-            Some(&relay),
-            &guard,
-        )?
-    } else {
-        match crate::ssp::SspVaultState::load(&state.data_dir)? {
-            Some(existing) => existing,
-            None => {
-                let fresh = crate::ssp::SspVaultState::generate_new(Some(&relay))?;
-                fresh.save(&state.data_dir)?;
-                fresh
-            }
-        }
-    };
+    let mut guard = ops
+        .wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+    let loaded = crate::ssp::SspVaultState::load_or_create_with_wallet(
+        &state.data_dir,
+        Some(&relay),
+        &guard,
+    )?;
     state.ssp_vault = Some(loaded);
     Ok(())
 }
 
 fn tui_ssp_init_or_new_addr(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if !state.can_use_ssp() {
-        state.wallet_status =
-            Some("Remote attach mode: the 2-of-2 vault requires a local TUI.".to_string());
+        state.wallet_status = Some(
+            "Remote attach mode: the 2-of-2 vault requires an in-process TUI or RPC.".to_string(),
+        );
         return;
     }
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
     if state.ssp_vault.is_none() || state.ssp_vault.as_ref().is_some_and(|v| v.is_sealed()) {
-        match tui_ensure_ssp_vault(state, wallet_ops) {
+        match tui_ensure_ssp_vault(state, Some(ops)) {
             Ok(()) => {
                 state.ssp_qr_step = 0;
                 state.wallet_status = Some(
@@ -3672,57 +3792,58 @@ fn tui_ssp_init_or_new_addr(state: &mut TuiState, wallet_ops: Option<&InProcessW
             return;
         }
     };
-    let Some(mut vault) = state.ssp_vault.clone() else {
-        return;
-    };
-    if !vault.is_paired_flux() {
-        state.ssp_qr_step = if vault.is_paired_identity() { 1 } else { 0 };
-        state.wallet_status =
-            Some("Scan the pairing QR in your SSP Key app, then press N to sync.".to_string());
-        return;
-    }
     if let Err(err) = ssp_vault_write_guard(state) {
         state.wallet_status = Some(err);
         return;
     }
-    vault.next_receive_index = vault.next_receive_index.saturating_add(1);
-    let idx = vault.next_receive_index.saturating_sub(1);
-    let save_res = if let Some(ops) = wallet_ops {
-        match ops.wallet.lock() {
-            Ok(mut guard) => {
-                if let Err(err) = guard.require_unlocked_mut() {
-                    Err(err.to_string())
-                } else {
-                    let res = vault.save_with_wallet(&state.data_dir, &guard);
-                    if res.is_ok() {
-                        if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
-                            if let Some(latest) = addrs.last() {
-                                let _ = guard.import_redeem_script(latest.redeem_script.clone());
-                            }
-                        }
-                    }
-                    res
+    let res = (|| -> Result<(crate::ssp::SspVaultState, u32), String> {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        let mut vault =
+            crate::ssp::SspVaultState::load_unsealed_with_wallet(&state.data_dir, &guard)?
+                .ok_or_else(|| "2-of-2 vault not found on disk".to_string())?;
+        if !vault.is_paired_flux() {
+            return Err("UNPAIRED".to_string());
+        }
+        vault.next_receive_index = vault.next_receive_index.saturating_add(1);
+        let idx = vault.next_receive_index.saturating_sub(1);
+        vault.save_with_wallet(&state.data_dir, &guard)?;
+        if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
+            if let Some(latest) = addrs.last() {
+                let _ = guard.import_redeem_script(latest.redeem_script.clone());
+            }
+        }
+        Ok((vault, idx))
+    })();
+    match res {
+        Ok((vault, idx)) => {
+            if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
+                if let Some(latest) = addrs.last() {
+                    state.ssp_selected_addr = addrs.len().saturating_sub(1);
+                    state.ssp_qr_step = 2;
+                    state.wallet_status =
+                        Some(format!("Derived 2-of-2 address #{idx}: {}", latest.address));
+                    state.wallet_force_refresh = true;
                 }
             }
-            Err(_) => Err("wallet lock poisoned".to_string()),
+            state.ssp_vault = Some(vault);
         }
-    } else {
-        vault.save(&state.data_dir)
-    };
-    if let Err(err) = save_res {
-        state.wallet_status = Some(format!("Failed to save 2-of-2 vault: {err}"));
-        return;
-    }
-    if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
-        if let Some(latest) = addrs.last() {
-            state.ssp_selected_addr = addrs.len().saturating_sub(1);
-            state.ssp_qr_step = 2;
+        Err(err) if err == "UNPAIRED" => {
+            let paired_id = state
+                .ssp_vault
+                .as_ref()
+                .is_some_and(|v| v.is_paired_identity());
+            state.ssp_qr_step = if paired_id { 1 } else { 0 };
             state.wallet_status =
-                Some(format!("Derived 2-of-2 address #{idx}: {}", latest.address));
-            state.wallet_force_refresh = true;
+                Some("Scan the pairing QR in your SSP Key app, then press N to sync.".to_string());
+        }
+        Err(err) => {
+            state.wallet_status = Some(format!("Failed to save 2-of-2 vault: {err}"));
         }
     }
-    state.ssp_vault = Some(vault);
 }
 
 fn tui_ssp_open_send_modal(state: &mut TuiState) {
@@ -3758,6 +3879,15 @@ fn spawn_ssp_sync_poll(state: &mut TuiState, silent: bool) {
     let Some(mut vault) = state.ssp_vault.clone() else {
         return;
     };
+    if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
+        &vault.relay_url,
+        state.proxy_endpoint().is_some(),
+    ) {
+        if !silent {
+            state.wallet_status = Some(err);
+        }
+        return;
+    }
     let network = state.network;
     let tx = state.ssp_tx.clone();
     state.ssp_poll_inflight = true;
@@ -3782,6 +3912,13 @@ fn spawn_ssp_action_poll(state: &mut TuiState) {
     let Some(vault) = state.ssp_vault.clone() else {
         return;
     };
+    if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
+        &vault.relay_url,
+        state.proxy_endpoint().is_some(),
+    ) {
+        state.wallet_status = Some(err);
+        return;
+    }
     let tx = state.ssp_tx.clone();
     state.ssp_poll_inflight = true;
     state.ssp_last_auto_poll = Some(Instant::now());
@@ -3802,6 +3939,13 @@ fn spawn_ssp_send_post(state: &mut TuiState, prepared: crate::rpc::SspPreparedSe
     let Some(vault) = state.ssp_vault.clone() else {
         return;
     };
+    if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
+        &vault.relay_url,
+        state.proxy_endpoint().is_some(),
+    ) {
+        state.wallet_status = Some(err);
+        return;
+    }
     let tx = state.ssp_tx.clone();
     state.ssp_poll_inflight = true;
     state.wallet_status = Some("Posting 2-of-2 tx to the relay (notifying phone)...".to_string());
@@ -3837,52 +3981,84 @@ fn drain_ssp_async_events(
                 silent,
             } => {
                 if outcome.changed {
-                    let ssp_lock = crate::ssp::ssp_vault_lock().lock();
-                    let save_res = if let Err(err) = ssp_vault_write_guard(state) {
-                        Err(err)
-                    } else if let Some(rt) = runtime {
-                        if let Ok(mut guard) = rt.wallet.lock() {
-                            let res = updated_vault.save_with_wallet(&state.data_dir, &guard);
-                            if res.is_ok() {
-                                if let Ok(addrs) =
-                                    updated_vault.derive_flux_receive_addresses(state.network)
-                                {
-                                    for a in &addrs {
-                                        let _ = guard.import_redeem_script(a.redeem_script.clone());
-                                    }
-                                }
-                            }
-                            res
-                        } else {
-                            Err("wallet lock poisoned".to_string())
+                    let save_res = (|| -> Result<crate::ssp::SspVaultState, String> {
+                        let Some(rt) = runtime else {
+                            return Err(wallet_ops_unavailable(state.is_remote));
+                        };
+                        let _ssp_lock = crate::ssp::ssp_vault_lock()
+                            .lock()
+                            .map_err(|_| "ssp vault lock poisoned".to_string())?;
+                        ssp_vault_write_guard(state)?;
+                        let mut guard = rt
+                            .wallet
+                            .lock()
+                            .map_err(|_| "wallet lock poisoned".to_string())?;
+                        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+                        // Reload fresh from disk under the lock and merge ONLY pairing fields
+                        // so a late network response can never clobber a newer relay_url or
+                        // next_receive_index.
+                        let mut latest = crate::ssp::SspVaultState::load_unsealed_with_wallet(
+                            &state.data_dir,
+                            &guard,
+                        )?
+                        .ok_or_else(|| "2-of-2 vault no longer exists on disk".to_string())?;
+                        if latest.wallet_identity != updated_vault.wallet_identity {
+                            return Err(
+                                "stale 2-of-2 pairing response does not match current wallet identity"
+                                    .to_string(),
+                            );
                         }
-                    } else {
-                        updated_vault.save(&state.data_dir)
-                    };
-                    drop(ssp_lock);
-                    let save_failed = save_res.as_ref().err().cloned();
-                    state.ssp_qr_step = if updated_vault.is_paired_flux() {
-                        2
-                    } else if updated_vault.is_paired_identity() {
-                        1
-                    } else {
-                        0
-                    };
-                    let msg = if outcome.paired_flux_now {
-                        "✓ Paired! 2-of-2 Flux addresses are ready."
-                    } else if outcome.requested_flux_one_tap {
-                        "✓ Identity paired! Sent a one-tap Flux sync request to your phone."
-                    } else if outcome.paired_btc_now {
-                        "✓ Identity paired! Scan the Step 2 Flux QR in your SSP Key app."
-                    } else {
-                        "2-of-2 keys synced from relay."
-                    };
-                    state.ssp_vault = Some(updated_vault);
-                    state.wallet_status = Some(match save_failed {
-                        Some(err) => format!("Failed to save synced 2-of-2 vault: {err}"),
-                        None => msg.to_string(),
-                    });
-                    state.wallet_force_refresh = true;
+                        if latest.key_btc_xpub.is_none() {
+                            latest.key_btc_xpub = updated_vault.key_btc_xpub.clone();
+                        }
+                        if latest.wk_identity.is_none() {
+                            latest.wk_identity = updated_vault.wk_identity.clone();
+                        }
+                        if latest.wk_witness_script_hex.is_none() {
+                            latest.wk_witness_script_hex =
+                                updated_vault.wk_witness_script_hex.clone();
+                        }
+                        if latest.key_flux_xpub.is_none() {
+                            latest.key_flux_xpub = updated_vault.key_flux_xpub.clone();
+                        }
+                        if latest.is_paired_flux() && latest.next_receive_index == 0 {
+                            latest.next_receive_index = updated_vault.next_receive_index.max(1);
+                        }
+                        latest.save_with_wallet(&state.data_dir, &guard)?;
+                        if let Ok(addrs) = latest.derive_flux_receive_addresses(state.network) {
+                            for a in &addrs {
+                                let _ = guard.import_redeem_script(a.redeem_script.clone());
+                            }
+                        }
+                        Ok(latest)
+                    })();
+                    match save_res {
+                        Ok(persisted) => {
+                            state.ssp_qr_step = if persisted.is_paired_flux() {
+                                2
+                            } else if persisted.is_paired_identity() {
+                                1
+                            } else {
+                                0
+                            };
+                            let msg = if outcome.paired_flux_now {
+                                "✓ Paired! 2-of-2 Flux addresses are ready."
+                            } else if outcome.requested_flux_one_tap {
+                                "✓ Identity paired! Sent a one-tap Flux sync request to your phone."
+                            } else if outcome.paired_btc_now {
+                                "✓ Identity paired! Scan the Step 2 Flux QR in your SSP Key app."
+                            } else {
+                                "2-of-2 keys synced from relay."
+                            };
+                            state.ssp_vault = Some(persisted);
+                            state.wallet_status = Some(msg.to_string());
+                            state.wallet_force_refresh = true;
+                        }
+                        Err(err) => {
+                            state.wallet_status =
+                                Some(format!("Failed to save synced 2-of-2 vault: {err}"));
+                        }
+                    }
                 } else if !silent {
                     state.wallet_status = Some(if outcome.fetched_records == 0 {
                         "No sync records yet: scan the Step 1 QR in your SSP Key app.".to_string()
@@ -3996,10 +4172,14 @@ fn tui_ssp_poll_relay(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
 fn tui_ssp_toggle_relay(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if !state.can_use_ssp() {
         state.wallet_status =
-            Some("Remote attach mode: relay toggle requires local TUI.".to_string());
+            Some("Remote attach mode: relay toggle requires an in-process TUI or RPC.".to_string());
         return;
     }
-    if let Err(err) = tui_ensure_ssp_vault(state, wallet_ops) {
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    if let Err(err) = tui_ensure_ssp_vault(state, Some(ops)) {
         state.wallet_status = Some(format!("2-of-2 init failed: {err}"));
         return;
     }
@@ -4016,7 +4196,15 @@ fn tui_ssp_toggle_relay(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
         state.wallet_status = Some(err);
         return;
     }
-    if let Some(vault) = state.ssp_vault.as_mut() {
+    let res = (|| -> Result<(crate::ssp::SspVaultState, String), String> {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        let mut vault =
+            crate::ssp::SspVaultState::load_unsealed_with_wallet(&state.data_dir, &guard)?
+                .ok_or_else(|| "2-of-2 vault not found on disk".to_string())?;
         let is_public = is_public_ssp_relay(&vault.relay_url);
         vault.relay_url = if is_public {
             local_url
@@ -4024,30 +4212,19 @@ fn tui_ssp_toggle_relay(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             crate::ssp::DEFAULT_SSP_RELAY_URL.to_string()
         };
         let next = vault.relay_url.clone();
-        let save_res = if let Some(ops) = wallet_ops {
-            match ops.wallet.lock() {
-                Ok(mut guard) => {
-                    if let Err(err) = guard.require_unlocked_mut() {
-                        Err(err.to_string())
-                    } else {
-                        vault.save_with_wallet(&state.data_dir, &guard)
-                    }
-                }
-                Err(_) => Err("wallet lock poisoned".to_string()),
-            }
-        } else {
-            vault.save(&state.data_dir)
-        };
-        match save_res {
-            Ok(()) => {
-                state.wallet_status = Some(format!(
-                    "Relay switched to {next} ({})",
-                    ssp_relay_kind_label(&next)
-                ));
-            }
-            Err(err) => {
-                state.wallet_status = Some(format!("Failed to save relay URL: {err}"));
-            }
+        vault.save_with_wallet(&state.data_dir, &guard)?;
+        Ok((vault, next))
+    })();
+    match res {
+        Ok((vault, next)) => {
+            state.ssp_vault = Some(vault);
+            state.wallet_status = Some(format!(
+                "Relay switched to {next} ({})",
+                ssp_relay_kind_label(&next)
+            ));
+        }
+        Err(err) => {
+            state.wallet_status = Some(format!("Failed to save relay URL: {err}"));
         }
     }
 }
@@ -4109,38 +4286,58 @@ fn tui_ensure_pq_vault(
     state: &mut TuiState,
     wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) -> Result<(), String> {
-    if let Some(existing) = state.pq_vault.as_ref() {
-        if !existing.is_sealed() {
-            return Ok(());
-        }
-    }
+    let Some(ops) = wallet_ops else {
+        return Err(wallet_ops_unavailable(state.is_remote));
+    };
     let _pq_lock = crate::pq_vault::pq_vault_lock()
         .lock()
         .map_err(|_| "pq vault lock poisoned".to_string())?;
-    let store = if let Some(ops) = wallet_ops {
-        let mut guard = ops
-            .wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?;
-        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-        crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?
-    } else {
-        crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?
-    };
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
+    let mut guard = ops
+        .wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+    let store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
     state.pq_vault = Some(store);
-    // If legacy PQ vaults were migrated out of ssp_vault.json, keep ssp_vault synced.
+    // Keep in-memory ssp_vault synced if legacy PQ vaults were migrated out of ssp_vault.json.
     if let Ok(loaded_ssp) = crate::ssp::SspVaultState::load(&state.data_dir) {
         state.ssp_vault = loaded_ssp;
     }
     Ok(())
 }
 
-fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    if state.is_remote {
-        state.wallet_status =
-            Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
+fn tui_pq_reveal_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if let Err(err) = tui_ensure_pq_vault(state, wallet_ops) {
+        state.pq_seed_revealed = false;
+        state.pq_seed_confirm_rotate = false;
+        state.wallet_status = Some(format!("Cannot reveal PQ seed: {err}"));
         return;
     }
+    if state.pq_vault.as_ref().is_none_or(|s| s.is_sealed()) {
+        state.pq_seed_revealed = false;
+        state.pq_seed_confirm_rotate = false;
+        state.wallet_status =
+            Some("Wallet is locked: unlock wallet before revealing PQ backup seed.".to_string());
+        return;
+    }
+    state.pq_seed_revealed = true;
+    state.pq_seed_confirm_rotate = false;
+}
+
+fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if state.is_remote {
+        state.wallet_status = Some(
+            "Remote attach mode: PQ vault creation requires an in-process TUI or RPC.".to_string(),
+        );
+        return;
+    }
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
     let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
         Ok(lock) => lock,
         Err(_) => {
@@ -4148,38 +4345,30 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             return;
         }
     };
-    let result = if let Some(ops) = wallet_ops {
-        (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
-            let mut guard = ops
-                .wallet
-                .lock()
-                .map_err(|_| "wallet lock poisoned".to_string())?;
-            guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-            let mut store =
-                crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
-            let (vault, rec) =
-                store.allocate_deterministic_single(state.network, unix_seconds())?;
-            store.save_with_wallet(&state.data_dir, &guard)?;
-            let _ = guard.import_redeem_script(vault.redeem_script.clone());
-            Ok((
-                store,
-                vault.address.clone(),
-                rec.derivation_index.unwrap_or(0),
-            ))
-        })()
-    } else {
-        (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
-            let mut store = crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?;
-            let (vault, rec) =
-                store.allocate_deterministic_single(state.network, unix_seconds())?;
-            store.save(&state.data_dir)?;
-            Ok((
-                store,
-                vault.address.clone(),
-                rec.derivation_index.unwrap_or(0),
-            ))
-        })()
+    let _ssp_lock = match crate::ssp::ssp_vault_lock().lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            state.wallet_status = Some("2-of-2 vault lock poisoned.".to_string());
+            return;
+        }
     };
+    let result = (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        let mut store =
+            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
+        let (vault, rec) = store.allocate_deterministic_single(state.network, unix_seconds())?;
+        store.save_with_wallet(&state.data_dir, &guard)?;
+        let _ = guard.import_redeem_script(vault.redeem_script.clone());
+        Ok((
+            store,
+            vault.address.clone(),
+            rec.derivation_index.unwrap_or(0),
+        ))
+    })();
     match result {
         Ok((store, address, idx)) => {
             state.pq_vault = Some(store);
@@ -4197,10 +4386,15 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
 
 fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
-        state.wallet_status =
-            Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
+        state.wallet_status = Some(
+            "Remote attach mode: PQ vault creation requires an in-process TUI or RPC.".to_string(),
+        );
         return;
     }
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
     let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
         Ok(lock) => lock,
         Err(_) => {
@@ -4208,38 +4402,30 @@ fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWal
             return;
         }
     };
-    let result = if let Some(ops) = wallet_ops {
-        (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
-            let mut guard = ops
-                .wallet
-                .lock()
-                .map_err(|_| "wallet lock poisoned".to_string())?;
-            guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-            let mut store =
-                crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
-            let (vault, rec) =
-                store.allocate_deterministic_multisig(state.network, unix_seconds())?;
-            store.save_with_wallet(&state.data_dir, &guard)?;
-            let _ = guard.import_redeem_script(vault.redeem_script.clone());
-            Ok((
-                store,
-                vault.address.clone(),
-                rec.derivation_index.unwrap_or(0),
-            ))
-        })()
-    } else {
-        (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
-            let mut store = crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?;
-            let (vault, rec) =
-                store.allocate_deterministic_multisig(state.network, unix_seconds())?;
-            store.save(&state.data_dir)?;
-            Ok((
-                store,
-                vault.address.clone(),
-                rec.derivation_index.unwrap_or(0),
-            ))
-        })()
+    let _ssp_lock = match crate::ssp::ssp_vault_lock().lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            state.wallet_status = Some("2-of-2 vault lock poisoned.".to_string());
+            return;
+        }
     };
+    let result = (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        let mut store =
+            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
+        let (vault, rec) = store.allocate_deterministic_multisig(state.network, unix_seconds())?;
+        store.save_with_wallet(&state.data_dir, &guard)?;
+        let _ = guard.import_redeem_script(vault.redeem_script.clone());
+        Ok((
+            store,
+            vault.address.clone(),
+            rec.derivation_index.unwrap_or(0),
+        ))
+    })();
     match result {
         Ok((store, address, idx)) => {
             state.pq_vault = Some(store);
@@ -4364,10 +4550,16 @@ fn tui_pq_open_sweep_modal(state: &mut TuiState) {
 
 fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
-        state.wallet_status =
-            Some("Remote attach mode: archiving PQ vaults requires local TUI.".to_string());
+        state.wallet_status = Some(
+            "Remote attach mode: archiving PQ vaults requires an in-process TUI or RPC."
+                .to_string(),
+        );
         return;
     }
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
     let Some(target_addr) = state.selected_pq_vault().map(|v| v.address.clone()) else {
         state.wallet_status = Some("No PQ vault selected.".to_string());
         return;
@@ -4379,45 +4571,34 @@ fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             return;
         }
     };
-    let res = if let Some(ops) = wallet_ops {
-        (|| -> Result<(crate::pq_vault::PqVaultStore, String), String> {
-            let mut guard = ops
-                .wallet
-                .lock()
-                .map_err(|_| "wallet lock poisoned".to_string())?;
-            guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-            let mut store =
-                crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
-            let Some(rec) = store.vaults.iter_mut().find(|v| v.address == target_addr) else {
-                return Err("selected PQ vault no longer present on disk".to_string());
-            };
-            rec.archived = !rec.archived;
-            let addr_short = shorten(&rec.address, 22);
-            let msg = if rec.archived {
-                format!("Archived PQ vault {addr_short} (press u to view archived).")
-            } else {
-                format!("Unarchived PQ vault {addr_short} back to active inventory.")
-            };
-            store.save_with_wallet(&state.data_dir, &guard)?;
-            Ok((store, msg))
-        })()
-    } else {
-        (|| -> Result<(crate::pq_vault::PqVaultStore, String), String> {
-            let mut store = crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?;
-            let Some(rec) = store.vaults.iter_mut().find(|v| v.address == target_addr) else {
-                return Err("selected PQ vault no longer present on disk".to_string());
-            };
-            rec.archived = !rec.archived;
-            let addr_short = shorten(&rec.address, 22);
-            let msg = if rec.archived {
-                format!("Archived PQ vault {addr_short} (press u to view archived).")
-            } else {
-                format!("Unarchived PQ vault {addr_short} back to active inventory.")
-            };
-            store.save(&state.data_dir)?;
-            Ok((store, msg))
-        })()
+    let _ssp_lock = match crate::ssp::ssp_vault_lock().lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            state.wallet_status = Some("2-of-2 vault lock poisoned.".to_string());
+            return;
+        }
     };
+    let res = (|| -> Result<(crate::pq_vault::PqVaultStore, String), String> {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        let mut store =
+            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
+        let Some(rec) = store.vaults.iter_mut().find(|v| v.address == target_addr) else {
+            return Err("selected PQ vault no longer present on disk".to_string());
+        };
+        rec.archived = !rec.archived;
+        let addr_short = shorten(&rec.address, 22);
+        let msg = if rec.archived {
+            format!("Archived PQ vault {addr_short} (press u to view archived).")
+        } else {
+            format!("Unarchived PQ vault {addr_short} back to active inventory.")
+        };
+        store.save_with_wallet(&state.data_dir, &guard)?;
+        Ok((store, msg))
+    })();
     match res {
         Ok((store, msg)) => {
             state.pq_vault = Some(store);
@@ -4430,15 +4611,23 @@ fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWall
     }
 }
 
-fn is_public_ssp_relay(url: &str) -> bool {
-    url.contains(SSP_PUBLIC_RELAY_HOST)
+fn normalize_relay_endpoint(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Human label for a relay endpoint. The default hosted relay is operated by a third party.
+fn is_public_ssp_relay(url: &str) -> bool {
+    normalize_relay_endpoint(url) == normalize_relay_endpoint(crate::ssp::DEFAULT_SSP_RELAY_URL)
+}
+
+/// Human label for a relay endpoint. Compares exact normalized endpoints so custom relays are
+/// never mislabeled as the public relay or the built-in relay.
 fn ssp_relay_kind_label(url: &str) -> &'static str {
-    if is_public_ssp_relay(url) {
+    let norm = normalize_relay_endpoint(url);
+    if norm == normalize_relay_endpoint(crate::ssp::DEFAULT_SSP_RELAY_URL) {
         "third-party public relay"
-    } else if crate::built_in_ssp_relay_addr().is_some() {
+    } else if crate::built_in_ssp_relay_client_url()
+        .is_some_and(|local| normalize_relay_endpoint(&local) == norm)
+    {
         "built-in self-hosted relay"
     } else {
         "custom relay"
@@ -4820,6 +5009,8 @@ struct PqSweepForm {
     stage: PqSweepStage,
     /// Exact amount shown on the review screen and passed to the spend path.
     review_amount_zat: i64,
+    /// Live planned sweep economics computed against chainstate/mempool when entering Review.
+    review_plan: Option<crate::rpc::PqSweepPlan>,
 }
 
 impl PqSweepForm {
@@ -4904,7 +5095,8 @@ struct DeleteConfirm {
     typed: String,
 }
 
-/// Settings the wizard owns inside `flux.conf`. Every other directive and comment is preserved.
+/// Settings the wizard owns inside `flux.conf`. Every other directive and comment is preserved
+/// (including custom `rpcbind`, `rpcport`, `rpcallowip`, `proxy`, `addnode`, `externalip`, etc.).
 const SETUP_WIZARD_KEYS: &[&str] = &[
     "profile",
     "testnet",
@@ -4912,9 +5104,6 @@ const SETUP_WIZARD_KEYS: &[&str] = &[
     "headerlead",
     "rpcuser",
     "rpcpassword",
-    "rpcbind",
-    "rpcport",
-    "rpcallowip",
     "tor",
 ];
 
@@ -4947,19 +5136,42 @@ fn conf_bool(value: &str) -> bool {
     value.is_empty() || matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
-/// Whether another process (or this node) currently holds the data-dir lock in `dir`.
-fn data_dir_in_use(dir: &Path) -> bool {
+/// Whether another process (or this node) currently holds the data-dir lock in `dir`, or
+/// whether inspecting the lock failed (fail-closed: only `NotFound` or an explicitly acquired
+/// and released lock returns `Ok(false)`).
+fn data_dir_in_use(dir: &Path) -> Result<bool, String> {
     let lock_path = dir.join(crate::DATA_DIR_LOCK_FILE_NAME);
-    let Ok(file) = fs::OpenOptions::new().read(true).open(&lock_path) else {
-        return false;
-    };
+    match fs::symlink_metadata(&lock_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect lock file {}: {err}",
+                lock_path.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing symlink lock file {}",
+                lock_path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|err| format!("cannot open lock file {}: {err}", lock_path.display()))?;
     match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
-            false
+            Ok(false)
         }
-        Err(fs::TryLockError::WouldBlock) => true,
-        Err(fs::TryLockError::Error(_)) => false,
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(err)) => Err(format!(
+            "cannot verify lock file {}: {err}",
+            lock_path.display()
+        )),
     }
 }
 
@@ -5011,6 +5223,7 @@ fn spawn_tor_probe(state: &mut TuiState) {
 struct SetupWizard {
     data_dir: PathBuf,
     active_data_dir: PathBuf,
+    active_conf_path: PathBuf,
     conf_path: PathBuf,
     data_sets: Vec<PathBuf>,
     data_set_index: usize,
@@ -5035,6 +5248,7 @@ impl SetupWizard {
         let mut wizard = Self {
             data_dir: data_dir.clone(),
             active_data_dir: data_dir,
+            active_conf_path: conf_path.clone(),
             conf_path,
             data_sets: Vec::new(),
             data_set_index: 0,
@@ -5133,7 +5347,11 @@ impl SetupWizard {
             if let Ok(entries) = fs::read_dir(&root) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if !path.is_dir() {
+                    // Never follow directory symlinks during dataset discovery.
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
                         continue;
                     }
                     let name = path
@@ -5175,7 +5393,12 @@ impl SetupWizard {
         self.data_sets = sets;
         self.active_data_dir = canonical_active;
         self.data_dir = canonical_selected;
-        self.conf_path = self.data_dir.join("flux.conf");
+        // Retain explicit `--conf` path when targeting the active dataset.
+        self.conf_path = if self.data_dir == self.active_data_dir {
+            self.active_conf_path.clone()
+        } else {
+            self.data_dir.join("flux.conf")
+        };
 
         if let Some(index) = self
             .data_sets
@@ -5197,7 +5420,8 @@ impl SetupWizard {
         self.delete_confirm = None;
     }
 
-    /// Mirrors the RPC credentials and privacy directives of the selected `flux.conf`.
+    /// Mirrors all wizard-managed directives of the selected `flux.conf` so saving a Tor or
+    /// profile edit never silently rewrites another dataset's network, profile, or headerlead.
     fn load_conf_settings(&mut self) {
         let conf = crate::load_flux_conf(&self.conf_path).ok().flatten();
         let last = |key: &str| -> Option<String> {
@@ -5206,6 +5430,25 @@ impl SetupWizard {
                 .and_then(|values| values.last())
                 .cloned()
         };
+        if conf.is_some() {
+            self.network = if last("regtest").is_some_and(|v| conf_bool(&v)) {
+                Network::Regtest
+            } else if last("testnet").is_some_and(|v| conf_bool(&v)) {
+                Network::Testnet
+            } else {
+                Network::Mainnet
+            };
+            if let Some(raw_profile) = last("profile") {
+                if let Some(parsed) = RunProfile::parse(&raw_profile) {
+                    self.profile = parsed;
+                }
+            }
+            if let Some(raw_lead) = last("headerlead") {
+                if let Ok(parsed) = raw_lead.trim().parse::<i32>() {
+                    self.header_lead = parsed.max(0);
+                }
+            }
+        }
         if let (Some(user), Some(pass)) = (last("rpcuser"), last("rpcpassword")) {
             self.rpc_user = user;
             self.rpc_pass = pass;
@@ -5236,7 +5479,11 @@ impl SetupWizard {
         };
         let path = fs::canonicalize(&path).unwrap_or(path);
         self.data_dir = path;
-        self.conf_path = self.data_dir.join("flux.conf");
+        self.conf_path = if self.data_dir == self.active_data_dir {
+            self.active_conf_path.clone()
+        } else {
+            self.data_dir.join("flux.conf")
+        };
         self.load_conf_settings();
         self.write_datadir_pointer()?;
         self.delete_confirm = None;
@@ -5336,9 +5583,27 @@ impl SetupWizard {
         Ok(())
     }
 
-    /// Reasons a data directory must never be deleted from the wizard.
+    /// Reasons a data directory must never be deleted from the wizard. Fails closed on any
+    /// symlink, canonicalization error, active-dir ancestor/descendant overlap, or lock error.
     fn delete_guard(&self, target: &Path) -> Result<(), String> {
-        let canonical_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let meta = fs::symlink_metadata(target).map_err(|err| {
+            format!(
+                "Refusing to delete {}: cannot inspect path ({err}).",
+                target.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing to delete {}: target must be a real directory (not a symlink).",
+                target.display()
+            ));
+        }
+        let canonical_target = fs::canonicalize(target).map_err(|err| {
+            format!(
+                "Refusing to delete {}: cannot resolve canonical path ({err}).",
+                target.display()
+            )
+        })?;
         let canonical_active = fs::canonicalize(&self.active_data_dir)
             .unwrap_or_else(|_| self.active_data_dir.clone());
         if canonical_target == canonical_active || target == self.active_data_dir {
@@ -5353,11 +5618,26 @@ impl SetupWizard {
                 target.display()
             ));
         }
-        if data_dir_in_use(&canonical_target) {
+        if canonical_target.starts_with(&canonical_active) {
             return Err(format!(
-                "Refusing to delete {}: a running node holds its lock.",
+                "Refusing to delete {}: it is inside the running node's active data dir.",
                 target.display()
             ));
+        }
+        match data_dir_in_use(&canonical_target) {
+            Ok(true) => {
+                return Err(format!(
+                    "Refusing to delete {}: a running node holds its lock.",
+                    target.display()
+                ));
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                return Err(format!(
+                    "Refusing to delete {}: {reason}.",
+                    target.display()
+                ));
+            }
         }
         Ok(())
     }
@@ -5419,13 +5699,55 @@ impl SetupWizard {
             self.status = Some(reason);
             return;
         }
-        if let Err(err) = fs::remove_dir_all(&confirm.target) {
+        // Hold an exclusive data-dir lock across an atomic rename into a private staging path,
+        // then remove the renamed directory so a concurrently starting daemon can never race the
+        // recursive delete.
+        let lock_path = confirm.target.join(crate::DATA_DIR_LOCK_FILE_NAME);
+        let lock_file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(err) => {
+                self.status = Some(format!("Delete blocked (cannot open lock): {err}"));
+                return;
+            }
+        };
+        if let Err(err) = lock_file.try_lock() {
+            self.status = Some(format!(
+                "Refusing to delete {}: directory became locked ({err}).",
+                confirm.target.display()
+            ));
+            return;
+        }
+        let parent = confirm
+            .target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let staged = parent.join(format!(".fluxd-deleting-{}-{nanos}", std::process::id()));
+        if let Err(err) = fs::rename(&confirm.target, &staged) {
+            let _ = lock_file.unlock();
+            self.status = Some(format!("Delete failed (atomic rename): {err}"));
+            return;
+        }
+        let remove_res = fs::remove_dir_all(&staged);
+        let _ = lock_file.unlock();
+        drop(lock_file);
+        if let Err(err) = remove_res {
             self.status = Some(format!("Delete failed: {err}"));
             return;
         }
         if confirm.target == self.data_dir {
             self.data_dir = self.active_data_dir.clone();
-            self.conf_path = self.data_dir.join("flux.conf");
+            self.conf_path = self.active_conf_path.clone();
             let _ = self.write_datadir_pointer();
         }
         self.refresh_data_sets();
@@ -5496,28 +5818,53 @@ impl SetupWizard {
             .map_err(|err| format!("failed to create data dir: {err}"))?;
 
         // Preserve every directive and comment the wizard does not own (proxy, addnode,
-        // externalip, lite, fluxnode*, zmqpub*, ssprelay*, custom settings, comments) so saving
-        // never strips operator settings. `tor=` is owned by the Tor Privacy toggle: existing
-        // `tor` lines are dropped here and re-emitted below only when the toggle is on.
+        // externalip, lite, rpcbind, rpcport, rpcallowip, fluxnode*, zmqpub*, ssprelay*, custom
+        // settings, comments) so saving never strips operator settings. Any read error other than
+        // `NotFound` aborts the write so an unreadable config is never silently wiped.
         let mut preserved_lines: Vec<String> = Vec::new();
-        if let Ok(existing) = fs::read_to_string(&self.conf_path) {
-            for raw_line in existing.lines() {
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty()
-                    || trimmed == "# fluxd-rust configuration file"
-                    || trimmed == "# Generated by the in-process TUI setup wizard."
-                    || trimmed == "# Preserved operator settings:"
-                {
-                    continue;
+        let mut has_rpcbind = false;
+        let mut has_rpcport = false;
+        let mut has_rpcallowip = false;
+        let existing_bytes: Option<Vec<u8>> = match fs::read(&self.conf_path) {
+            Ok(bytes) => {
+                let existing = String::from_utf8(bytes.clone()).map_err(|err| {
+                    format!(
+                        "refusing to overwrite non-UTF-8 {}: {err}",
+                        self.conf_path.display()
+                    )
+                })?;
+                for raw_line in existing.lines() {
+                    let trimmed = raw_line.trim();
+                    if trimmed.is_empty()
+                        || trimmed == "# fluxd-rust configuration file"
+                        || trimmed == "# Generated by the in-process TUI setup wizard."
+                        || trimmed == "# Preserved operator settings:"
+                    {
+                        continue;
+                    }
+                    if let Some(key) = conf_line_key(raw_line) {
+                        if SETUP_WIZARD_KEYS.contains(&key.as_str()) {
+                            continue;
+                        }
+                        match key.as_str() {
+                            "rpcbind" => has_rpcbind = true,
+                            "rpcport" => has_rpcport = true,
+                            "rpcallowip" => has_rpcallowip = true,
+                            _ => {}
+                        }
+                    }
+                    preserved_lines.push(raw_line.to_string());
                 }
-                if conf_line_key(raw_line)
-                    .is_some_and(|key| SETUP_WIZARD_KEYS.contains(&key.as_str()))
-                {
-                    continue;
-                }
-                preserved_lines.push(raw_line.to_string());
+                Some(bytes)
             }
-        }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(format!(
+                    "failed to read existing {}: {err}",
+                    self.conf_path.display()
+                ));
+            }
+        };
 
         let mut contents = String::new();
         writeln!(&mut contents, "# fluxd-rust configuration file").ok();
@@ -5544,14 +5891,20 @@ impl SetupWizard {
         writeln!(&mut contents).ok();
         writeln!(&mut contents, "rpcuser={}", self.rpc_user).ok();
         writeln!(&mut contents, "rpcpassword={}", self.rpc_pass).ok();
-        writeln!(&mut contents, "rpcbind=127.0.0.1").ok();
-        writeln!(
-            &mut contents,
-            "rpcport={}",
-            crate::default_rpc_addr(self.network).port()
-        )
-        .ok();
-        writeln!(&mut contents, "rpcallowip=127.0.0.1").ok();
+        if !has_rpcbind {
+            writeln!(&mut contents, "rpcbind=127.0.0.1").ok();
+        }
+        if !has_rpcport {
+            writeln!(
+                &mut contents,
+                "rpcport={}",
+                crate::default_rpc_addr(self.network).port()
+            )
+            .ok();
+        }
+        if !has_rpcallowip {
+            writeln!(&mut contents, "rpcallowip=127.0.0.1").ok();
+        }
         if !preserved_lines.is_empty() {
             writeln!(&mut contents).ok();
             writeln!(&mut contents, "# Preserved operator settings:").ok();
@@ -5561,56 +5914,39 @@ impl SetupWizard {
         }
 
         let mut backup: Option<PathBuf> = None;
-        if self.conf_path.exists() {
+        if let Some(prev_bytes) = existing_bytes.as_ref() {
             let suffix = unix_seconds();
-            let backup_name = format!("flux.conf.bak.{suffix}");
             let backup_dir = self
                 .conf_path
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or(self.data_dir.as_path());
-            let backup_path = backup_dir.join(backup_name);
-            fs::copy(&self.conf_path, &backup_path)
-                .map_err(|err| format!("failed to backup existing flux.conf: {err}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
+            let mut chosen: Option<PathBuf> = None;
+            for attempt in 0u32..1000 {
+                let backup_name = if attempt == 0 {
+                    format!("flux.conf.bak.{suffix}")
+                } else {
+                    format!("flux.conf.bak.{suffix}.{attempt}")
+                };
+                let candidate = backup_dir.join(backup_name);
+                match crate::wallet::write_private_file_new(&candidate, prev_bytes) {
+                    Ok(()) => {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return Err(format!("failed to backup existing flux.conf: {err}"));
+                    }
+                }
             }
-            backup = Some(backup_path);
+            backup = Some(chosen.ok_or_else(|| {
+                "failed to allocate unique flux.conf backup filename".to_string()
+            })?);
         }
 
-        let tmp_path = self.conf_path.with_extension(format!(
-            "conf.tmp.{}.{}",
-            std::process::id(),
-            unix_seconds()
-        ));
-        let write_result = (|| -> io::Result<()> {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("failed to write flux.conf: {err}"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-        if let Err(err) = fs::rename(&tmp_path, &self.conf_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("failed to install flux.conf: {err}"));
-        }
+        crate::wallet::write_private_file_atomic(&self.conf_path, contents.as_bytes())
+            .map_err(|err| format!("failed to write flux.conf: {err}"))?;
 
         self.status = Some(match backup {
             Some(path) => format!(
@@ -5698,8 +6034,10 @@ struct TuiState {
     remote_logs: Vec<RemoteLogEntry>,
     remote_logs_supported: bool,
     /// Attach mode: lines at or before this timestamp were cleared locally and stay hidden even
-    /// though the daemon still serves them.
+    /// though the daemon still serves them. Exact entry fingerprints at the boundary millisecond
+    /// ensure genuinely new entries arriving in the same millisecond are still displayed.
     remote_logs_cleared_ms: Option<u64>,
+    remote_logs_cleared_boundary: HashSet<u64>,
     logs_search: String,
     logs_search_active: bool,
     wallet_encrypted: Option<bool>,
@@ -5734,6 +6072,8 @@ struct TuiState {
     wallet_send_form: WalletSendForm,
     wallet_import_watch_form: WalletImportWatchForm,
     pq_sweep_form: PqSweepForm,
+    /// True only when the most recent rendered frame visibly displayed the full PQ sweep review.
+    pq_sweep_review_visible: bool,
     data_dir: PathBuf,
     network: Network,
     wallet_mode: WalletMode,
@@ -5824,6 +6164,7 @@ impl TuiState {
             remote_logs: Vec::new(),
             remote_logs_supported: false,
             remote_logs_cleared_ms: None,
+            remote_logs_cleared_boundary: HashSet::new(),
             logs_search: String::new(),
             logs_search_active: false,
             wallet_encrypted: None,
@@ -5856,6 +6197,7 @@ impl TuiState {
             wallet_send_form: WalletSendForm::default(),
             wallet_import_watch_form: WalletImportWatchForm::default(),
             pq_sweep_form: PqSweepForm::default(),
+            pq_sweep_review_visible: false,
             data_dir: PathBuf::from("."),
             network: Network::Mainnet,
             wallet_mode: WalletMode::Standard,
@@ -6281,9 +6623,9 @@ impl TuiState {
         Ok(record.clone())
     }
 
-    /// Reloads the vault files from disk. A missing `ssp_vault.json` simply means "not
-    /// initialized"; a file that exists but cannot be read or parsed is reported and left
-    /// untouched (the in-memory copy, if any, is kept so nothing is lost).
+    /// Reloads the vault files from disk strictly READ-ONLY (never migrating or modifying
+    /// files on disk). A missing `ssp_vault.json` simply means "not initialized"; a file that
+    /// exists but cannot be read or parsed is reported and left untouched.
     fn reload_ssp_vault(&mut self) {
         if !self.can_use_ssp() {
             return;
@@ -6295,15 +6637,13 @@ impl TuiState {
                     self.toast(ToastTone::Error, message.clone());
                 }
                 self.ssp_vault_error = Some(message);
-                // Skip the PQ migration path too: it reads (and may rewrite) ssp_vault.json.
                 if let Ok(loaded_pq) = crate::pq_vault::PqVaultStore::load(&self.data_dir) {
                     self.pq_vault = loaded_pq;
                 }
             }
             SspVaultDisk::Missing | SspVaultDisk::Present => {
                 self.ssp_vault_error = None;
-                if let Ok(loaded_pq) =
-                    crate::pq_vault::PqVaultStore::load_or_migrate(&self.data_dir)
+                if let Ok(loaded_pq) = crate::pq_vault::PqVaultStore::load_readonly(&self.data_dir)
                 {
                     self.pq_vault = loaded_pq;
                 }
@@ -6705,22 +7045,54 @@ impl TuiState {
         self.logs = logs;
     }
 
-    /// Stores a fresh `/logs` poll, hiding anything the user already cleared.
+    /// Stable fingerprint for a remote log entry so entries arriving within the same
+    /// millisecond as a clear boundary are never erroneously dropped.
+    fn remote_log_fingerprint(entry: &RemoteLogEntry) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        entry.ts_ms.hash(&mut hasher);
+        entry.level.hash(&mut hasher);
+        entry.target.hash(&mut hasher);
+        entry.file.hash(&mut hasher);
+        entry.line.hash(&mut hasher);
+        entry.msg.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Stores a fresh `/logs` poll, hiding anything the user already cleared while preserving
+    /// genuinely new entries that share the boundary millisecond.
     fn set_remote_logs(&mut self, mut logs: Vec<RemoteLogEntry>) {
         if let Some(cleared) = self.remote_logs_cleared_ms {
-            logs.retain(|entry| entry.ts_ms > cleared);
+            let boundary = &self.remote_logs_cleared_boundary;
+            logs.retain(|entry| {
+                entry.ts_ms > cleared
+                    || (entry.ts_ms == cleared
+                        && !boundary.contains(&Self::remote_log_fingerprint(entry)))
+            });
         }
         self.remote_logs = logs;
     }
 
     /// Clears the log view for both sources: the in-process capture ring and the attach-mode
-    /// buffer. A remote daemon keeps serving its own ring, so the newest line already seen is
-    /// remembered and everything up to it stays hidden on later polls.
+    /// buffer. A remote daemon keeps serving its own ring, so the newest timestamp and the exact
+    /// entries at that millisecond are remembered and stay hidden on later polls.
     fn clear_logs(&mut self) {
         logging::clear_captured_logs();
         if let Some(newest) = self.remote_logs.iter().map(|entry| entry.ts_ms).max() {
-            let cleared = self.remote_logs_cleared_ms.unwrap_or(0).max(newest);
+            let prev = self.remote_logs_cleared_ms.unwrap_or(0);
+            if newest > prev {
+                self.remote_logs_cleared_boundary.clear();
+            }
+            let cleared = prev.max(newest);
             self.remote_logs_cleared_ms = Some(cleared);
+            for entry in &self.remote_logs {
+                if entry.ts_ms == cleared {
+                    self.remote_logs_cleared_boundary
+                        .insert(Self::remote_log_fingerprint(entry));
+                }
+            }
         }
         self.logs.clear();
         self.remote_logs.clear();
@@ -7276,7 +7648,25 @@ pub fn run_tui(
             if matches!(state.screen, Screen::Wallet)
                 && (now >= next_wallet_refresh || state.wallet_force_refresh)
             {
-                state.reload_ssp_vault();
+                let keeping_revealed_seed =
+                    state.wallet_modal == Some(WalletModal::PqSeed) && state.pq_seed_revealed;
+                if keeping_revealed_seed {
+                    // Revalidate wallet unlock while seed modal is open: if the wallet
+                    // relocked, immediately hide the seed and reload sealed state from disk.
+                    let still_unlocked = runtime.as_ref().is_some_and(|rt| {
+                        rt.wallet
+                            .lock()
+                            .ok()
+                            .is_some_and(|g| g.require_unlocked_ref().is_ok())
+                    });
+                    if !still_unlocked {
+                        state.pq_seed_revealed = false;
+                        state.pq_seed_confirm_rotate = false;
+                        state.reload_ssp_vault();
+                    }
+                } else {
+                    state.reload_ssp_vault();
+                }
                 let tip_height = state
                     .last_snapshot
                     .as_ref()
@@ -7456,24 +7846,30 @@ fn remote_poll_loop(
         }
         if now >= next_aux && !flags.stop.load(Ordering::Relaxed) {
             next_aux = now + Duration::from_secs(2);
+            if flags.stop.load(Ordering::Relaxed) {
+                return;
+            }
             if let Ok(peers) = fetch_remote_json(endpoint, "/peers") {
                 if !send(RemoteUpdate::Peers(peers)) {
                     return;
                 }
+            }
+            if flags.stop.load(Ordering::Relaxed) {
+                return;
             }
             if let Ok(totals) = fetch_remote_json(endpoint, "/nettotals") {
                 if !send(RemoteUpdate::NetTotals(totals)) {
                     return;
                 }
             }
-            if flags.want_logs.load(Ordering::Relaxed) {
+            if flags.want_logs.load(Ordering::Relaxed) && !flags.stop.load(Ordering::Relaxed) {
                 if let Ok(logs) = fetch_remote_json(endpoint, "/logs") {
                     if !send(RemoteUpdate::Logs(logs)) {
                         return;
                     }
                 }
             }
-            if flags.want_mempool.load(Ordering::Relaxed) {
+            if flags.want_mempool.load(Ordering::Relaxed) && !flags.stop.load(Ordering::Relaxed) {
                 if let Ok(detail) = fetch_remote_json(endpoint, "/mempool") {
                     if !send(RemoteUpdate::Mempool(detail)) {
                         return;
@@ -7510,8 +7906,7 @@ pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> 
     if endpoint.is_empty() {
         return Err("missing --tui-attach endpoint".to_string());
     }
-    let (host, _) = parse_remote_host_port(&endpoint)?;
-    let is_local_attach = is_loopback_host(&host);
+    let _ = parse_remote_host_port(&endpoint)?;
 
     set_color_mode(color_mode_from_env());
     let _guard = TerminalGuard::enter()?;
@@ -7522,16 +7917,14 @@ pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let peer_registry = PeerRegistry::default();
     let net_totals = NetTotals::default();
-    let chain_params = fluxd_consensus::params::chain_params(network);
 
     let mut state = TuiState::new();
     state.is_remote = true;
+    // Attach mode is strictly read-only for wallets and vaults so it never writes unencrypted
+    // seeds beside an encrypted daemon wallet or issues direct relay traffic behind a TOR badge.
+    state.local_ssp_enabled = false;
     state.data_dir = data_dir;
     state.network = network;
-    if is_local_attach {
-        state.local_ssp_enabled = true;
-        state.reload_ssp_vault();
-    }
     state.startup_status = Some(format!("Attaching to {endpoint}..."));
     set_mouse_capture(state.mouse_capture)?;
 
@@ -7547,26 +7940,6 @@ pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> 
 
         if tick_housekeeping(&mut state) {
             needs_redraw = true;
-        }
-        if state.can_use_ssp() {
-            if drain_ssp_async_events(&mut state, None, None, &chain_params) {
-                state.sync_status_toasts();
-                needs_redraw = true;
-            }
-            if !state.ssp_poll_inflight
-                && matches!(state.screen, Screen::Wallet)
-                && matches!(state.wallet_mode, WalletMode::SspMultisig)
-                && state
-                    .ssp_vault
-                    .as_ref()
-                    .is_some_and(|v| !v.is_paired_flux())
-                && state
-                    .ssp_last_auto_poll
-                    .map(|t| t.elapsed() >= Duration::from_secs(3))
-                    .unwrap_or(true)
-            {
-                spawn_ssp_sync_poll(&mut state, true);
-            }
         }
 
         // Tell the poller which optional feeds the current view needs.
@@ -7644,14 +8017,28 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
+pub(crate) fn is_loopback_endpoint(endpoint: &str) -> bool {
+    parse_remote_host_port(endpoint)
+        .map(|(host, _)| is_loopback_host(&host))
+        .unwrap_or(false)
+}
+
 /// Splits an attach endpoint (`host`, `host:port`, `[::1]:port`, or a full `http://host:port/path`
-/// URL) into host and port, defaulting to the dashboard port `18080`.
+/// URL) into host and port, defaulting to the dashboard port `18080`. Rejects `https://` rather
+/// than silently downgrading to plaintext HTTP.
 fn parse_remote_host_port(endpoint: &str) -> Result<(String, u16), String> {
     let endpoint = endpoint.trim();
-    let endpoint = endpoint
-        .strip_prefix("http://")
-        .or_else(|| endpoint.strip_prefix("https://"))
-        .unwrap_or(endpoint);
+    if endpoint.len() >= 8 && endpoint[..8].eq_ignore_ascii_case("https://") {
+        return Err(
+            "https:// is not supported for --tui-attach (the dashboard serves plain HTTP; use an SSH tunnel to localhost)"
+                .to_string(),
+        );
+    }
+    let endpoint = if endpoint.len() >= 7 && endpoint[..7].eq_ignore_ascii_case("http://") {
+        &endpoint[7..]
+    } else {
+        endpoint
+    };
     let authority = endpoint.split('/').next().unwrap_or(endpoint).trim();
     if authority.is_empty()
         || authority
@@ -7693,18 +8080,119 @@ fn parse_remote_host_port(endpoint: &str) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
+fn decode_http_response_body(raw: &[u8]) -> Result<String, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "invalid http response".to_string())?;
+    let head = std::str::from_utf8(&raw[..split])
+        .map_err(|_| "remote response headers not valid utf-8".to_string())?;
+    let body_bytes = &raw[split + 4..];
+
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or_default();
+    if status_line.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("remote returned '{status_line}'"));
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "invalid Content-Length header".to_string())?;
+                if parsed > REMOTE_MAX_RESPONSE_BYTES {
+                    return Err("remote response too large".to_string());
+                }
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err("conflicting Content-Length headers".to_string());
+                    }
+                }
+                content_length = Some(parsed);
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let decoded: Vec<u8> = if is_chunked {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let mut saw_terminator = false;
+        while pos < body_bytes.len() {
+            let Some(crlf_rel) = body_bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
+                return Err("truncated chunked response header".to_string());
+            };
+            let size_line = std::str::from_utf8(&body_bytes[pos..pos + crlf_rel])
+                .map_err(|_| "invalid chunk size encoding".to_string())?;
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(size_hex, 16)
+                .map_err(|_| "invalid chunk size".to_string())?;
+            pos += crlf_rel + 2;
+            if chunk_len == 0 {
+                if !body_bytes[pos..].starts_with(b"\r\n") {
+                    return Err("truncated chunked response trailer".to_string());
+                }
+                saw_terminator = true;
+                break;
+            }
+            if out.len().saturating_add(chunk_len) > REMOTE_MAX_RESPONSE_BYTES {
+                return Err("remote response too large".to_string());
+            }
+            if pos.saturating_add(chunk_len).saturating_add(2) > body_bytes.len() {
+                return Err("truncated chunked response body".to_string());
+            }
+            out.extend_from_slice(&body_bytes[pos..pos + chunk_len]);
+            pos += chunk_len;
+            if &body_bytes[pos..pos + 2] != b"\r\n" {
+                return Err("malformed chunked response delimiter".to_string());
+            }
+            pos += 2;
+        }
+        if !saw_terminator {
+            return Err("truncated chunked response (missing final chunk)".to_string());
+        }
+        out
+    } else if let Some(expected) = content_length {
+        if body_bytes.len() < expected {
+            return Err("truncated remote response (premature EOF)".to_string());
+        }
+        body_bytes[..expected].to_vec()
+    } else {
+        body_bytes.to_vec()
+    };
+
+    String::from_utf8(decoded).map_err(|_| "remote response not valid utf-8".to_string())
+}
+
 fn fetch_remote_json<T: DeserializeOwned>(endpoint: &str, path: &str) -> Result<T, String> {
     let body = fetch_remote_body(endpoint, path)?;
     serde_json::from_str::<T>(&body).map_err(|err| format!("invalid json: {err}"))
 }
 
 /// Minimal blocking HTTP/1.1 GET with a 2s connect timeout, 3s socket read/write timeouts, an
-/// overall response deadline, and a response size cap. Only ever called from the poller thread.
+/// overall response deadline, strict framing validation, and a response size cap. Only ever
+/// called from the poller thread.
 fn fetch_remote_body(endpoint: &str, path: &str) -> Result<String, String> {
     if path.is_empty() || !path.starts_with('/') {
         return Err("invalid remote path".to_string());
     }
     let (host, port) = parse_remote_host_port(endpoint)?;
+    if crate::configured_p2p_proxy().is_some() && !is_loopback_host(&host) {
+        return Err(
+            "remote dashboard polling to non-loopback host is disabled in Tor/proxy privacy mode"
+                .to_string(),
+        );
+    }
     let addr_label = format!("{host}:{port}");
     let addrs = addr_label
         .to_socket_addrs()
@@ -7750,16 +8238,7 @@ fn fetch_remote_body(endpoint: &str, path: &str) -> Result<String, String> {
         }
     }
 
-    let response = String::from_utf8(response_bytes)
-        .map_err(|_| "remote response not valid utf-8".to_string())?;
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "invalid http response".to_string())?;
-    let status_line = head.lines().next().unwrap_or_default();
-    if status_line.split_whitespace().nth(1) != Some("200") {
-        return Err(format!("remote returned '{status_line}'"));
-    }
-    Ok(body.to_string())
+    decode_http_response_body(&response_bytes)
 }
 
 struct WalletDetails {
@@ -8230,17 +8709,31 @@ fn edit_focused_input(key: KeyEvent, state: &mut TuiState) -> bool {
 }
 
 /// Bracketed paste: the whole payload goes to the focused text field, sanitized to a single
-/// line. With no field focused it is dropped; pasted text is never replayed as hotkeys.
+/// line. Ambiguous pasted amounts (e.g. `"1,50"`) are rejected outright without mutating the
+/// field. With no field focused it is dropped; pasted text is never replayed as hotkeys.
 fn handle_paste(text: &str, state: &mut TuiState) -> bool {
     let layer = state.layer();
-    let Some((kind, buf)) = state.focused_input() else {
-        return false;
+    let result = {
+        let Some((kind, buf)) = state.focused_input() else {
+            return false;
+        };
+        input_paste_checked(kind, buf, text)
     };
-    let inserted = input_paste(kind, buf, text);
-    if layer == Layer::Palette {
-        state.command_selected = 0;
+    match result {
+        Ok(inserted) => {
+            if layer == Layer::Palette {
+                state.command_selected = 0;
+            }
+            inserted > 0
+        }
+        Err(err) => {
+            state.toast(ToastTone::Error, err.clone());
+            if matches!(layer, Layer::Wallet(_)) {
+                state.wallet_status = Some(err);
+            }
+            true
+        }
     }
-    inserted > 0
 }
 
 fn handle_key(
@@ -9109,6 +9602,7 @@ fn draw(
 ) {
     let area = frame.area();
     state.frame_size = (area.width, area.height);
+    state.pq_sweep_review_visible = false;
     state.clear_buttons();
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(style_base()), area);
@@ -9170,7 +9664,10 @@ fn draw(
         Layer::Wallet(WalletModal::ImportWatch) => draw_wallet_import_watch_modal(frame, state),
     }
 
-    draw_toasts(frame, state, shell.footer);
+    // Suppress floating toasts while the QR popup is open so they never cover the QR quiet zone.
+    if state.layer() != Layer::Qr {
+        draw_toasts(frame, state, shell.footer);
+    }
 }
 
 fn startup_stage_index(state: &TuiState) -> usize {
@@ -10651,9 +11148,12 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
     // --- Data directories ------------------------------------------------------------------
     {
         let (content, bar) = split_scrollbar(list_area);
-        state
-            .hit
-            .push_scroll(list_area, ScrollTarget::SetupDataSets);
+        let confirming_delete = setup.delete_confirm.is_some();
+        if !confirming_delete {
+            state
+                .hit
+                .push_scroll(list_area, ScrollTarget::SetupDataSets);
+        }
         let mut stack = RowStack::new(content);
         stack.push(Line::from(vec![
             Span::styled("Data dirs", fg_bold(theme.accent)),
@@ -10692,7 +11192,9 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
                 },
             );
             let name_width = (content.width as usize).saturating_sub(text_width(&marks) + 2);
-            state.register_button(rect, UiButtonAction::SetupSelectDataSet(index));
+            if !confirming_delete {
+                state.register_button(rect, UiButtonAction::SetupSelectDataSet(index));
+            }
             let line = Line::from(vec![
                 Span::styled(if is_cursor { "▸ " } else { "  " }, style_key()),
                 Span::styled(marks, fg(theme.success)),
@@ -13425,14 +13927,12 @@ fn draw_db_keyspaces(frame: Frame<'_, '_>, snapshot: &StatsSnapshot, area: Rect)
         .max()
         .unwrap_or(0)
         .max(1);
-    let total_segments: u64 = keyspaces
-        .iter()
-        .map(|(_, segments, _)| segments.unwrap_or(0))
-        .sum();
-    let total_sealed: u64 = keyspaces
-        .iter()
-        .map(|(_, _, sealed)| sealed.unwrap_or(0))
-        .sum();
+    let total_segments: u64 = keyspaces.iter().fold(0u64, |acc, (_, segments, _)| {
+        acc.saturating_add(segments.unwrap_or(0))
+    });
+    let total_sealed: u64 = keyspaces.iter().fold(0u64, |acc, (_, _, sealed)| {
+        acc.saturating_add(sealed.unwrap_or(0))
+    });
     let bar_w = (inner.width as usize)
         .saturating_sub(18 + 13 + 8 + 3)
         .min(40);
@@ -16058,10 +16558,48 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let mut stack = RowStack::new(areas.body);
 
     if review {
-        let remainder = form
-            .available_zat
-            .saturating_sub(form.review_amount_zat)
-            .saturating_sub(VAULT_SPEND_FEE_ZAT);
+        let (
+            display_amount,
+            display_fee,
+            display_change,
+            dust_absorbed,
+            inputs_note,
+            will_archive,
+            remaining_utxos,
+        ) = if let Some(plan) = form.review_plan.as_ref() {
+            (
+                plan.sent_zat,
+                plan.fee_zat,
+                plan.change_zat,
+                plan.dust_absorbed_zat,
+                format!("{} of {} UTXO(s)", plan.inputs_swept, plan.total_utxos),
+                plan.will_archive,
+                plan.remaining_utxos,
+            )
+        } else {
+            let raw_change = form
+                .available_zat
+                .saturating_sub(form.review_amount_zat)
+                .saturating_sub(VAULT_SPEND_FEE_ZAT);
+            let (chg, dust, eff_fee) = if raw_change >= 546 {
+                (raw_change, 0, VAULT_SPEND_FEE_ZAT)
+            } else {
+                (
+                    0,
+                    raw_change,
+                    VAULT_SPEND_FEE_ZAT.saturating_add(raw_change),
+                )
+            };
+            (
+                form.review_amount_zat,
+                eff_fee,
+                chg,
+                dust,
+                format!("{} UTXO(s)", form.utxo_count.max(1)),
+                true,
+                0,
+            )
+        };
         stack.push(modal_note(
             "Review carefully. Nothing has been broadcast yet.",
             body_w,
@@ -16081,8 +16619,11 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             vec![Span::styled(
                 shorten(
                     &match form.source_derivation_index {
-                        Some(index) => format!("{} · seed index #{index}", form.kind_label()),
-                        None => format!("{} · legacy random", form.kind_label()),
+                        Some(index) => format!(
+                            "{} · seed index #{index} · {inputs_note}",
+                            form.kind_label()
+                        ),
+                        None => format!("{} · legacy random · {inputs_note}", form.kind_label()),
                     },
                     value_w,
                 ),
@@ -16101,7 +16642,7 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             "Amount",
             FORM_LABEL_W,
             vec![Span::styled(
-                fmt_flux(form.review_amount_zat),
+                fmt_flux(display_amount),
                 fg_bold(theme.success),
             )],
         ));
@@ -16109,20 +16650,37 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             "Network fee",
             FORM_LABEL_W,
             vec![
-                Span::styled(format!("{fee} FLUX"), style_text()),
-                Span::styled(" minimum (size-scaled if larger)", style_faint()),
+                Span::styled(
+                    format!("{} FLUX", crate::format_amount(i128::from(display_fee))),
+                    style_text(),
+                ),
+                Span::styled(
+                    if dust_absorbed > 0 {
+                        format!(
+                            " (includes {} FLUX sub-dust remainder)",
+                            crate::format_amount(i128::from(dust_absorbed))
+                        )
+                    } else if form.review_plan.is_some() {
+                        " exact (size-scaled)".to_string()
+                    } else {
+                        " estimated".to_string()
+                    },
+                    style_faint(),
+                ),
             ],
         ));
         stack.push(kv_line(
-            "Remainder",
+            "Change",
             FORM_LABEL_W,
             vec![Span::styled(
                 shorten(
-                    &if remainder > 0 {
+                    &if display_change > 0 {
                         format!(
                             "{} FLUX to a fresh Standard wallet change address",
-                            crate::format_amount(i128::from(remainder))
+                            crate::format_amount(i128::from(display_change))
                         )
+                    } else if dust_absorbed > 0 {
+                        "none (sub-dust remainder absorbed into fee)".to_string()
                     } else {
                         "none (full sweep)".to_string()
                     },
@@ -16137,11 +16695,14 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             body_w,
             style_error(),
         ));
-        stack.push(modal_note(
-            "  The vault is archived afterwards and must never receive funds again.",
-            body_w,
-            style_warn(),
-        ));
+        let archive_note = if will_archive {
+            "  The vault is archived afterwards and must never receive funds again.".to_string()
+        } else {
+            format!(
+                "  {remaining_utxos} UTXO(s) remain after this tx — vault stays open until swept; do not deposit more."
+            )
+        };
+        stack.push(modal_note(&archive_note, body_w, style_warn()));
         stack.render(frame, style_surface());
         draw_modal_status(frame, state, areas.status);
         draw_modal_actions(
@@ -16159,6 +16720,7 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ],
             "",
         );
+        state.pq_sweep_review_visible = true;
         return;
     }
 
@@ -16346,62 +16908,78 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ),
         ];
     } else if let Some(store) = state.pq_vault.as_ref() {
-        lines.push(Line::from(Span::styled(
-            "⚠ PRIVATE. Do not screenshot or share. Write these 24 words down in order:",
-            style_warn(),
-        )));
-        lines.push(Line::raw(""));
-        match store.mnemonic_24() {
-            Ok(words) if words.len() == 24 => {
-                // Column-major grid sized to the modal so no word is ever cut off.
-                let columns = ((body.width as usize) / 16).clamp(1, 4);
-                let rows = 24usize.div_ceil(columns);
-                for row in 0..rows {
-                    let mut spans = Vec::with_capacity(columns * 2);
-                    for column in 0..columns {
-                        let index = column * rows + row;
-                        if let Some(word) = words.get(index) {
-                            spans.push(Span::styled(format!("{:>2}. ", index + 1), style_muted()));
-                            spans.push(Span::styled(pad_right(word, 12), style_key()));
-                        }
-                    }
-                    lines.push(Line::from(spans));
-                }
-            }
-            Ok(_) | Err(_) => lines.push(Line::from(Span::styled(
-                "Custom seed that is not 256 bits: back up the raw hex below.",
+        if store.is_sealed() {
+            lines.push(Line::from(Span::styled(
+                "Wallet is locked — Post Quantum seed is sealed on disk.",
                 style_warn(),
-            ))),
-        }
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![
-            Span::styled("Raw hex  ", style_muted()),
-            Span::styled(store.master_seed_hex.clone(), style_text()),
-        ]));
-        let deterministic = store
-            .vaults
-            .iter()
-            .filter(|record| record.derivation_index.is_some())
-            .count();
-        lines.push(Line::from(vec![
-            Span::styled("File     ", style_muted()),
-            Span::styled(
-                format!(
-                    "{vault_path} ({deterministic} deterministic, {} legacy)",
-                    store.vaults.len() - deterministic
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "Unlock the wallet (`walletpassphrase`) and reopen this screen to view your 24-word recovery phrase.",
+                style_text(),
+            )));
+            buttons = vec![("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Active)];
+        } else {
+            lines.push(Line::from(Span::styled(
+                "⚠ PRIVATE. Do not screenshot or share. Write these 24 words down in order:",
+                style_warn(),
+            )));
+            lines.push(Line::raw(""));
+            match store.mnemonic_24() {
+                Ok(words) if words.len() == 24 => {
+                    // Column-major grid sized to the modal so no word is ever cut off.
+                    let columns = ((body.width as usize) / 16).clamp(1, 4);
+                    let rows = 24usize.div_ceil(columns);
+                    for row in 0..rows {
+                        let mut spans = Vec::with_capacity(columns * 2);
+                        for column in 0..columns {
+                            let index = column * rows + row;
+                            if let Some(word) = words.get(index) {
+                                spans.push(Span::styled(
+                                    format!("{:>2}. ", index + 1),
+                                    style_muted(),
+                                ));
+                                spans.push(Span::styled(pad_right(word, 12), style_key()));
+                            }
+                        }
+                        lines.push(Line::from(spans));
+                    }
+                }
+                Ok(_) | Err(_) => lines.push(Line::from(Span::styled(
+                    "Custom seed that is not 256 bits: back up the raw hex below.",
+                    style_warn(),
+                ))),
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("Raw hex  ", style_muted()),
+                Span::styled(store.master_seed_hex.clone(), style_text()),
+            ]));
+            let deterministic = store
+                .vaults
+                .iter()
+                .filter(|record| record.derivation_index.is_some())
+                .count();
+            lines.push(Line::from(vec![
+                Span::styled("File     ", style_muted()),
+                Span::styled(
+                    format!(
+                        "{vault_path} ({deterministic} deterministic, {} legacy)",
+                        store.vaults.len() - deterministic
+                    ),
+                    style_faint(),
                 ),
-                style_faint(),
-            ),
-        ]));
-        buttons = vec![
-            (
-                "New seed (g)",
-                UiButtonAction::PqSeedPromptRotate,
-                PillTone::Warning,
-            ),
-            ("Hide (h)", UiButtonAction::PqSeedHide, PillTone::Normal),
-            ("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Active),
-        ];
+            ]));
+            buttons = vec![
+                (
+                    "New seed (g)",
+                    UiButtonAction::PqSeedPromptRotate,
+                    PillTone::Warning,
+                ),
+                ("Hide (h)", UiButtonAction::PqSeedHide, PillTone::Normal),
+                ("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Active),
+            ];
+        }
     } else {
         lines.push(Line::from(Span::styled(
             "The Post Quantum vault store is not loaded.",
@@ -16718,20 +17296,24 @@ fn wrap_ranges(text: &str, first: usize, rest: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// Appends `text[start..end]` as spans, switching to the search-hit style inside `matches`.
+/// Appends `text[start..end]` as spans, switching to the search-hit style inside `matches`
+/// while advancing `match_idx` monotonically across wrapped rows (`O(N)` total).
 fn push_highlighted(
     spans: &mut Vec<Span<'static>>,
     text: &str,
     start: usize,
     end: usize,
     matches: &[(usize, usize)],
+    match_idx: &mut usize,
     base: Style,
 ) {
     let mut cursor = start;
-    for &(match_start, match_end) in matches {
-        if match_end <= cursor {
-            continue;
-        }
+    while *match_idx < matches.len() && matches[*match_idx].1 <= start {
+        *match_idx += 1;
+    }
+    let mut idx = *match_idx;
+    while idx < matches.len() {
+        let (match_start, match_end) = matches[idx];
         if match_start >= end {
             break;
         }
@@ -16744,6 +17326,12 @@ fn push_highlighted(
             spans.push(Span::styled(text[from..to].to_string(), style_search_hit()));
         }
         cursor = to;
+        if match_end <= end {
+            idx += 1;
+            *match_idx = idx;
+        } else {
+            break;
+        }
     }
     if cursor < end {
         spans.push(Span::styled(text[cursor..end].to_string(), base));
@@ -16858,13 +17446,22 @@ fn build_log_rows(state: &TuiState, width: usize) -> LogRows {
         };
         let first = width.saturating_sub(prefix_w).max(8);
         let rest = width.saturating_sub(indent).max(8);
+        let mut match_idx = 0usize;
         for (index, (start, end)) in wrap_ranges(&msg, first, rest).into_iter().enumerate() {
             let mut spans = if index == 0 {
                 prefix.clone()
             } else {
                 vec![Span::raw(" ".repeat(indent))]
             };
-            push_highlighted(&mut spans, &msg, start, end, &matches, message_style);
+            push_highlighted(
+                &mut spans,
+                &msg,
+                start,
+                end,
+                &matches,
+                &mut match_idx,
+                message_style,
+            );
             out.rows.push(Line::from(spans));
         }
     }
@@ -17254,9 +17851,11 @@ mod tests {
     }
 
     fn bare_wizard(active: PathBuf, profile: RunProfile, header_lead: i32) -> SetupWizard {
+        let conf_path = active.join("flux.conf");
         SetupWizard {
             data_dir: active.clone(),
-            conf_path: active.join("flux.conf"),
+            active_conf_path: conf_path.clone(),
+            conf_path,
             active_data_dir: active,
             data_sets: Vec::new(),
             data_set_index: 0,
@@ -17274,6 +17873,100 @@ mod tests {
         }
     }
 
+    /// Minimal in-memory node/wallet fixture so tests exercise the real production
+    /// `wallet_ops` lock-ordered, wallet-encryption-aware vault paths.
+    struct TestWalletEnv {
+        chainstate: Arc<ChainState<Store>>,
+        store: Arc<Store>,
+        sync_metrics: Arc<SyncMetrics>,
+        header_metrics: Arc<HeaderMetrics>,
+        validation_metrics: Arc<ValidationMetrics>,
+        connect_metrics: Arc<ConnectMetrics>,
+        mempool: Arc<Mutex<Mempool>>,
+        mempool_policy: Arc<MempoolPolicy>,
+        mempool_metrics: Arc<MempoolMetrics>,
+        fee_estimator: Arc<Mutex<FeeEstimator>>,
+        mempool_flags: ValidationFlags,
+        wallet: Arc<Mutex<Wallet>>,
+        chain_params: ChainParams,
+        tx_announce: broadcast::Sender<Hash256>,
+    }
+
+    impl TestWalletEnv {
+        fn new(data_dir: &Path, network: Network) -> Self {
+            let store = Arc::new(Store::Memory(
+                fluxd_storage::overlay::WriteOverlayStore::new(
+                    fluxd_storage::memory::MemoryStore::new(),
+                ),
+            ));
+            let chain_params = fluxd_consensus::params::chain_params(network);
+            let blocks = fluxd_chainstate::flatfiles::FlatFileStore::new(
+                data_dir.join("blocks"),
+                1024 * 1024,
+            )
+            .expect("open test block flatfiles");
+            let undo =
+                fluxd_chainstate::flatfiles::FlatFileStore::new(data_dir.join("undo"), 1024 * 1024)
+                    .expect("open test undo flatfiles");
+            let chainstate = Arc::new(ChainState::new(Arc::clone(&store), blocks, undo));
+            let wallet = Arc::new(Mutex::new(
+                Wallet::load_or_create(data_dir, network).expect("open test wallet"),
+            ));
+            let (tx_announce, _) = broadcast::channel(8);
+            Self {
+                chainstate,
+                store,
+                sync_metrics: Arc::new(SyncMetrics::default()),
+                header_metrics: Arc::new(HeaderMetrics::default()),
+                validation_metrics: Arc::new(ValidationMetrics::default()),
+                connect_metrics: Arc::new(ConnectMetrics::default()),
+                mempool: Arc::new(Mutex::new(Mempool::new(64 * 1024 * 1024))),
+                mempool_policy: Arc::new(MempoolPolicy::standard(100, true)),
+                mempool_metrics: Arc::new(MempoolMetrics::default()),
+                fee_estimator: Arc::new(Mutex::new(FeeEstimator::new(100))),
+                mempool_flags: ValidationFlags::default(),
+                wallet,
+                chain_params,
+                tx_announce,
+            }
+        }
+
+        fn ops(&self) -> InProcessWalletOps<'_> {
+            InProcessWalletOps {
+                chainstate: self.chainstate.as_ref(),
+                mempool: self.mempool.as_ref(),
+                mempool_policy: self.mempool_policy.as_ref(),
+                mempool_metrics: self.mempool_metrics.as_ref(),
+                fee_estimator: self.fee_estimator.as_ref(),
+                tx_confirm_target: 2,
+                mempool_flags: &self.mempool_flags,
+                wallet: self.wallet.as_ref(),
+                chain_params: &self.chain_params,
+                tx_announce: &self.tx_announce,
+            }
+        }
+
+        fn to_tui_init(&self) -> TuiInit {
+            let (_tx, rx) = crossbeam_channel::bounded(1);
+            TuiInit {
+                chainstate: Arc::clone(&self.chainstate),
+                store: Arc::clone(&self.store),
+                sync_metrics: Arc::clone(&self.sync_metrics),
+                header_metrics: Arc::clone(&self.header_metrics),
+                validation_metrics: Arc::clone(&self.validation_metrics),
+                connect_metrics: Arc::clone(&self.connect_metrics),
+                mempool: Arc::clone(&self.mempool),
+                mempool_policy: Arc::clone(&self.mempool_policy),
+                mempool_metrics: Arc::clone(&self.mempool_metrics),
+                fee_estimator: Arc::clone(&self.fee_estimator),
+                tx_confirm_target: 2,
+                mempool_flags_rx: rx,
+                wallet: Arc::clone(&self.wallet),
+                tx_announce: self.tx_announce.clone(),
+            }
+        }
+    }
+
     /// A `TuiState` rooted in its own temp directory (`<root>/data-active`), with the splash
     /// dismissed and a shutdown channel to observe quit requests. Nothing here touches a real
     /// data directory or a running node.
@@ -17283,6 +17976,7 @@ mod tests {
         shutdown_rx: watch::Receiver<bool>,
         root: PathBuf,
         data_dir: PathBuf,
+        wallet_env: Option<TestWalletEnv>,
     }
 
     impl Harness {
@@ -17302,7 +17996,13 @@ mod tests {
                 shutdown_rx,
                 root,
                 data_dir,
+                wallet_env: None,
             }
+        }
+
+        fn with_wallet(mut self) -> Self {
+            self.wallet_env = Some(TestWalletEnv::new(&self.data_dir, self.state.network));
+            self
         }
 
         fn with_setup(mut self) -> Self {
@@ -17316,11 +18016,12 @@ mod tests {
         }
 
         fn key_mod(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+            let ops = self.wallet_env.as_ref().map(TestWalletEnv::ops);
             handle_key(
                 KeyEvent::new(code, modifiers),
                 &mut self.state,
                 &self.shutdown_tx,
-                None,
+                ops.as_ref(),
             )
             .expect("handle_key")
         }
@@ -17336,17 +18037,19 @@ mod tests {
         }
 
         fn paste(&mut self, text: &str) {
+            let ops = self.wallet_env.as_ref().map(TestWalletEnv::ops);
             let outcome = dispatch_event(
                 Event::Paste(text.to_string()),
                 &mut self.state,
                 &self.shutdown_tx,
-                None,
+                ops.as_ref(),
             )
             .expect("paste event");
             assert!(!outcome.quit, "a paste must never quit");
         }
 
         fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) -> bool {
+            let ops = self.wallet_env.as_ref().map(TestWalletEnv::ops);
             handle_mouse(
                 MouseEvent {
                     kind,
@@ -17356,7 +18059,7 @@ mod tests {
                 },
                 &mut self.state,
                 &self.shutdown_tx,
-                None,
+                ops.as_ref(),
             )
             .expect("handle_mouse")
         }
@@ -17366,6 +18069,12 @@ mod tests {
         }
 
         fn action(&mut self, action: UiButtonAction) -> bool {
+            let ops = self.wallet_env.as_ref().map(TestWalletEnv::ops);
+            execute_ui_button(action, &mut self.state, &self.shutdown_tx, ops.as_ref())
+                .expect("execute_ui_button")
+        }
+
+        fn action_without_wallet(&mut self, action: UiButtonAction) -> bool {
             execute_ui_button(action, &mut self.state, &self.shutdown_tx, None)
                 .expect("execute_ui_button")
         }
@@ -17681,12 +18390,27 @@ mod tests {
         vault
     }
 
-    /// Creates two funded Post Quantum Hash Vaults and returns their records.
+    /// Creates two funded Post Quantum Hash Vaults via the real wallet-guarded path and returns
+    /// their records.
     fn funded_pq_vaults(h: &mut Harness) -> Vec<crate::ssp::PqVaultRecord> {
+        let env = TestWalletEnv::new(&h.data_dir, h.state.network);
+        let ops = env.ops();
         h.state.set_screen(Screen::Wallet);
         h.state.wallet_mode = WalletMode::PqVault;
-        h.action(UiButtonAction::PqNewSingle);
-        h.action(UiButtonAction::PqNewSingle);
+        execute_ui_button(
+            UiButtonAction::PqNewSingle,
+            &mut h.state,
+            &h.shutdown_tx,
+            Some(&ops),
+        )
+        .expect("create pq 1");
+        execute_ui_button(
+            UiButtonAction::PqNewSingle,
+            &mut h.state,
+            &h.shutdown_tx,
+            Some(&ops),
+        )
+        .expect("create pq 2");
         let vaults = h
             .state
             .pq_vault
@@ -17842,7 +18566,7 @@ mod tests {
 
     #[test]
     fn tui_wallet_mode_selector_ssp_and_pq_multisig_vaults() {
-        let mut h = Harness::new("wallet-modes");
+        let mut h = Harness::new("wallet-modes").with_wallet();
         h.state.screen = Screen::Wallet;
         assert_eq!(h.state.wallet_mode, WalletMode::Standard);
 
@@ -17928,7 +18652,7 @@ mod tests {
         assert!(text.contains(" 1. ") && text.contains("24. "));
         h.action(UiButtonAction::PqSeedPromptRotate);
         assert!(h.state.pq_seed_confirm_rotate);
-        h.action(UiButtonAction::PqSeedConfirmRotate);
+        h.action_without_wallet(UiButtonAction::PqSeedConfirmRotate);
         assert!(!h.state.pq_seed_confirm_rotate);
         // Without an in-process wallet to check balances and lock state, rotation fails closed.
         assert_eq!(
@@ -18040,10 +18764,12 @@ mod tests {
 
         // 2. The background poll picks up the identity sync and requests the Flux key.
         let params = fluxd_consensus::params::chain_params(Network::Mainnet);
+        let env = TestWalletEnv::new(&dir, Network::Mainnet);
+        let tui_init = env.to_tui_init();
         spawn_ssp_sync_poll(&mut state, true);
         let deadline = Instant::now() + Duration::from_secs(5);
         while state.ssp_poll_inflight && Instant::now() < deadline {
-            let _ = drain_ssp_async_events(&mut state, None, None, &params);
+            let _ = drain_ssp_async_events(&mut state, Some(&tui_init), None, &params);
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(state.ssp_vault.as_ref().unwrap().is_paired_identity());
@@ -18068,7 +18794,7 @@ mod tests {
         spawn_ssp_sync_poll(&mut state, true);
         let deadline = Instant::now() + Duration::from_secs(5);
         while state.ssp_poll_inflight && Instant::now() < deadline {
-            let _ = drain_ssp_async_events(&mut state, None, None, &params);
+            let _ = drain_ssp_async_events(&mut state, Some(&tui_init), None, &params);
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(state.ssp_vault.as_ref().unwrap().is_paired_flux());
@@ -18122,10 +18848,26 @@ mod tests {
             parse_remote_host_port("http://127.0.0.1:18081/stats").unwrap(),
             ("127.0.0.1".to_string(), 18081)
         );
+        // Never silently downgrade https:// to plaintext HTTP.
+        assert!(
+            parse_remote_host_port("https://node.example.org:8443/v1/stats/").is_err(),
+            "https:// must be rejected rather than silently downgraded to HTTP"
+        );
         assert_eq!(
-            parse_remote_host_port("https://node.example.org:8443/v1/stats/").unwrap(),
+            parse_remote_host_port("http://node.example.org:8443/v1/stats/").unwrap(),
             ("node.example.org".to_string(), 8443)
         );
+        assert!(is_loopback_endpoint("http://127.0.0.1:18080"));
+        assert!(is_loopback_endpoint("[::1]:18080"));
+        assert!(!is_loopback_endpoint("http://node.example.org:18080"));
+
+        // Strict HTTP framing: chunked decodes cleanly, premature Content-Length EOF fails.
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n";
+        assert_eq!(decode_http_response_body(chunked).unwrap(), "{\"a\":1}");
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"a\":1}";
+        assert!(decode_http_response_body(truncated).is_err());
+        let bad_status = b"HTTP/1.1 500 200ms timeout\r\n\r\n{}";
+        assert!(decode_http_response_body(bad_status).is_err());
         assert_eq!(
             parse_remote_host_port("127.0.0.1:18080").unwrap(),
             ("127.0.0.1".to_string(), 18080)
@@ -18825,10 +19567,18 @@ mod tests {
         assert_eq!(h.state.pq_sweep_form.stage, PqSweepStage::Review);
         assert_eq!(h.state.pq_sweep_form.to, "t3DestinationQf");
 
-        // Field limits hold for oversized pastes.
-        let mut amount = String::new();
-        assert_eq!(input_paste(InputKind::Amount, &mut amount, "1.2.3abc"), 4);
-        assert_eq!(amount, "1.23");
+        // Ambiguous pasted amounts (like "1,50" or "1.2.3abc") are rejected without mutating
+        // the existing field; plain decimal amounts paste cleanly.
+        let mut amount = "5".to_string();
+        assert!(input_paste_checked(InputKind::Amount, &mut amount, "1,50").is_err());
+        assert!(input_paste_checked(InputKind::Amount, &mut amount, "1.2.3abc").is_err());
+        assert_eq!(amount, "5");
+        amount.clear();
+        assert_eq!(
+            input_paste_checked(InputKind::Amount, &mut amount, " 12.34\n").unwrap(),
+            5
+        );
+        assert_eq!(amount, "12.34");
         let mut address = String::new();
         input_paste(InputKind::Address, &mut address, &"a".repeat(10_000));
         assert_eq!(address.len(), InputKind::Address.max_chars());
@@ -19552,8 +20302,8 @@ mod tests {
             assert_eq!(names, vec!["ssp_vault.json".to_string()]);
         }
 
-        // A missing file is the normal first-run case and may be initialized.
-        let mut h = Harness::new("ssp-missing");
+        // A missing file is the normal first-run case and may be initialized with an unlocked wallet.
+        let mut h = Harness::new("ssp-missing").with_wallet();
         assert_eq!(probe_ssp_vault_disk(&h.data_dir), SspVaultDisk::Missing);
         h.state.set_screen(Screen::Wallet);
         h.state.set_wallet_mode(WalletMode::SspMultisig);
@@ -20357,5 +21107,164 @@ mod tests {
                 "{action:?} pill is off screen"
             );
         }
+    }
+
+    #[test]
+    fn phase3_review_security_and_isolation_invariants() {
+        // 1. Setup delete_guard refuses descendants of the active data dir and symlinks, and
+        //    non-UTF-8 flux.conf refuses overwrite without wiping operator settings.
+        let mut h = Harness::new("p3-sec").with_setup();
+        let nested_db = h.data_dir.join("db");
+        fs::create_dir_all(&nested_db).unwrap();
+        let setup = h.state.setup.as_mut().unwrap();
+        assert!(
+            setup.delete_guard(&nested_db).is_err(),
+            "descendant inside active data dir must be refused"
+        );
+        #[cfg(unix)]
+        {
+            let link_path = h.root.join("data-symlink");
+            std::os::unix::fs::symlink(&nested_db, &link_path).unwrap();
+            assert!(
+                setup.delete_guard(&link_path).is_err(),
+                "symlink directory must be refused"
+            );
+            setup.refresh_data_sets();
+            assert!(
+                !setup.data_sets.iter().any(|p| p == &link_path),
+                "discovery must ignore symlink candidates"
+            );
+        }
+        // Explicit --conf path is preserved across refresh_data_sets, and non-UTF-8 fails closed.
+        let custom_conf = h.root.join("custom-flux.conf");
+        fs::write(&custom_conf, [0xffu8, 0xfe, 0xfd]).unwrap();
+        let mut custom_setup =
+            SetupWizard::new(h.data_dir.clone(), custom_conf.clone(), Network::Mainnet, 0);
+        assert_eq!(custom_setup.conf_path, custom_conf);
+        assert!(
+            custom_setup.write_config().is_err(),
+            "non-UTF-8 flux.conf must abort write rather than silently wiping settings"
+        );
+        assert_eq!(fs::read(&custom_conf).unwrap(), vec![0xffu8, 0xfe, 0xfd]);
+
+        // 2. Typed delete confirmation isolates pointer/wheel events on the dataset list.
+        let sibling = h.root.join("data-sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        h.state.setup_open = true;
+        {
+            let setup = h.state.setup.as_mut().unwrap();
+            setup.refresh_data_sets();
+            let sib_idx = setup
+                .data_sets
+                .iter()
+                .position(|p| p == &sibling)
+                .expect("sibling listed");
+            setup.data_set_index = sib_idx;
+            setup.request_delete_selected();
+            assert!(setup.delete_confirm.is_some());
+        }
+        h.render(120, 32);
+        assert!(
+            h.state.hit.scroll_zones.is_empty(),
+            "delete confirmation must disable SetupDataSets wheel zone"
+        );
+        assert!(
+            !h.state
+                .hit
+                .buttons
+                .iter()
+                .any(|b| matches!(b.action, UiButtonAction::SetupSelectDataSet(_))),
+            "delete confirmation must disable dataset row clicks"
+        );
+        h.state.setup_open = false;
+
+        // 3. Sealed PQ seed modal never displays `enc:v1:...` ciphertext as raw hex.
+        let mut sealed_store = crate::pq_vault::PqVaultStore::generate_new().unwrap();
+        sealed_store.master_seed_hex = "enc:v1:deadbeefciphertext".to_string();
+        h.state.pq_vault = Some(sealed_store);
+        h.state.wallet_modal = Some(WalletModal::PqSeed);
+        h.state.pq_seed_revealed = true;
+        let rendered_seed = h.render(120, 32);
+        assert!(
+            !rendered_seed.contains("enc:v1:deadbeefciphertext"),
+            "sealed PQ ciphertext must never be displayed as backup hex"
+        );
+        assert!(rendered_seed.contains("Wallet is locked"));
+        h.state.wallet_modal = None;
+        h.state.pq_seed_revealed = false;
+
+        // 4. Tiny terminal clears pq_sweep_review_visible so `y` refuses blind broadcast.
+        h.state.wallet_modal = Some(WalletModal::PqSweep);
+        h.state.pq_sweep_form.stage = PqSweepStage::Review;
+        h.render(120, 32);
+        assert!(h.state.pq_sweep_review_visible);
+        h.render(30, 8);
+        assert!(
+            !h.state.pq_sweep_review_visible,
+            "tiny terminal must clear review visibility flag"
+        );
+        pq_sweep_confirm(&mut h.state, None);
+        assert!(h
+            .state
+            .wallet_status
+            .as_deref()
+            .unwrap_or("")
+            .contains("Review screen is not visible"));
+        h.state.wallet_modal = None;
+
+        // 5. Same-millisecond remote log clear preserves a genuinely new log in the same ms.
+        h.state.is_remote = true;
+        let same_ms = 1_700_000_000_123u64;
+        let first = RemoteLogEntry {
+            ts_ms: same_ms,
+            level: "INFO".to_string(),
+            target: "fluxd::sync".to_string(),
+            file: "main.rs".to_string(),
+            line: 1,
+            msg: "old line".to_string(),
+        };
+        let second = RemoteLogEntry {
+            ts_ms: same_ms,
+            level: "INFO".to_string(),
+            target: "fluxd::sync".to_string(),
+            file: "main.rs".to_string(),
+            line: 2,
+            msg: "new line same ms".to_string(),
+        };
+        h.state.set_remote_logs(vec![first.clone()]);
+        h.state.clear_logs();
+        h.state.set_remote_logs(vec![first, second]);
+        assert_eq!(h.state.remote_logs.len(), 1);
+        assert_eq!(h.state.remote_logs[0].msg, "new line same ms");
+
+        // 6. Exact relay attribution never misclassifies lookalike custom URLs as public.
+        assert!(is_public_ssp_relay("https://relay.sspwallet.io"));
+        assert!(is_public_ssp_relay("https://relay.sspwallet.io/"));
+        assert!(!is_public_ssp_relay(
+            "https://evil.example/relay.sspwallet.io"
+        ));
+        assert_eq!(
+            ssp_relay_kind_label("https://evil.example/relay.sspwallet.io"),
+            "custom relay"
+        );
+
+        // 7. Proxy reported in StatsSnapshot blocks clearnet SSP relay poll even without P2P_PROXY.
+        h.state.is_remote = false;
+        h.state.ssp_vault = Some(paired_ssp_vault());
+        h.state.last_snapshot = Some(StatsSnapshot {
+            proxy: Some("127.0.0.1:9050".to_string()),
+            ..Default::default()
+        });
+        spawn_ssp_sync_poll(&mut h.state, false);
+        assert!(
+            !h.state.ssp_poll_inflight,
+            "public relay poll must be blocked when StatsSnapshot reports an active proxy"
+        );
+        assert!(h
+            .state
+            .wallet_status
+            .as_deref()
+            .unwrap_or("")
+            .contains("disabled"));
     }
 }
