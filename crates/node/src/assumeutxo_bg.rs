@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,8 +52,24 @@ pub(crate) struct BackgroundVerifyConfig {
     pub addr_book: Arc<AddrBook>,
     pub header_peer_book: Arc<HeaderPeerBook>,
     pub peer_ctx: PeerContext,
+    pub shutdown_tx: watch::Sender<bool>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub activate_notify: Arc<Notify>,
+    pub mismatch_detected: Arc<AtomicBool>,
+}
+
+fn trigger_mismatch_fail_closed(cfg: &BackgroundVerifyConfig, snapshot_height: i32, reason: &str) {
+    cfg.mismatch_detected.store(true, Ordering::SeqCst);
+    log_error!(
+        "!!! CONSENSUS ALERT: AssumeUTXO background verification detected a state mismatch at height {}: {}. \
+         Triggering fail-closed node shutdown and refusing to serve untrusted chainstate. \
+         Operator action required: wipe ONLY `db/`, `blocks/`, and `assumeutxo-verify/` \
+         (preserve `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf`) \
+         and re-sync from genesis or a verified snapshot. !!!",
+        snapshot_height,
+        reason
+    );
+    let _ = cfg.shutdown_tx.send(true);
 }
 
 fn shadow_fjall_options() -> FjallOptions {
@@ -147,6 +164,7 @@ async fn wait_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver<
 
 pub(crate) async fn assumeutxo_background_loop(mut cfg: BackgroundVerifyConfig) {
     let verify_root = cfg.data_dir.join(ASSUMEUTXO_VERIFY_DIR);
+    let mut state_retry_delay = BG_RETRY_MIN;
 
     loop {
         if *cfg.shutdown_rx.borrow() {
@@ -167,17 +185,14 @@ pub(crate) async fn assumeutxo_background_loop(mut cfg: BackgroundVerifyConfig) 
                     return;
                 }
                 if let Some(reason) = state.status.mismatch_reason() {
-                    log_error!(
-                        "!!! CONSENSUS ALERT: AssumeUTXO snapshot at height {} previously failed background verification: {} !!!",
-                        state.snapshot_height,
-                        reason
-                    );
+                    trigger_mismatch_fail_closed(&cfg, state.snapshot_height, reason);
                     return;
                 }
                 run_validation_session(&mut cfg, state, &verify_root).await;
                 return;
             }
             Ok(None) => {
+                state_retry_delay = BG_RETRY_MIN;
                 tokio::select! {
                     _ = cfg.activate_notify.notified() => {}
                     changed = cfg.shutdown_rx.changed() => {
@@ -186,6 +201,16 @@ pub(crate) async fn assumeutxo_background_loop(mut cfg: BackgroundVerifyConfig) 
                         }
                     }
                 }
+            }
+            Err(err) if err.is_transient() => {
+                log_warn!(
+                    "AssumeUTXO background validator hit transient error reading state (retrying in {}s): {err}",
+                    state_retry_delay.as_secs()
+                );
+                if wait_or_shutdown(state_retry_delay, &mut cfg.shutdown_rx).await {
+                    return;
+                }
+                state_retry_delay = state_retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
             }
             Err(err) => {
                 log_warn!("AssumeUTXO background validator failed to read state: {err}");
@@ -200,11 +225,23 @@ async fn run_validation_session(
     initial_state: AssumeUtxoState,
     verify_root: &std::path::Path,
 ) {
-    let shadow = match open_shadow_chainstate(cfg.backend, verify_root) {
-        Ok(shadow) => shadow,
-        Err(err) => {
-            log_error!("AssumeUTXO background validator could not initialize shadow store: {err}");
+    let mut init_retry_delay = BG_RETRY_MIN;
+    let shadow = loop {
+        if *cfg.shutdown_rx.borrow() {
             return;
+        }
+        match open_shadow_chainstate(cfg.backend, verify_root) {
+            Ok(shadow) => break shadow,
+            Err(err) => {
+                log_warn!(
+                    "AssumeUTXO background validator could not initialize shadow store (retrying in {}s): {err}",
+                    init_retry_delay.as_secs()
+                );
+                if wait_or_shutdown(init_retry_delay, &mut cfg.shutdown_rx).await {
+                    return;
+                }
+                init_retry_delay = init_retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
+            }
         }
     };
 
@@ -300,13 +337,46 @@ async fn run_validation_session(
                 (v, res)
             })
             .await;
-            if let Ok((v, Ok(Some(BackgroundStepOutcome::Verified { .. })))) = join_res {
-                drop(v);
-                if verify_root.exists() {
-                    let _ = fs::remove_dir_all(verify_root);
+            match join_res {
+                Ok((v, Ok(Some(BackgroundStepOutcome::Verified { .. })))) => {
+                    drop(v);
+                    if verify_root.exists() {
+                        let _ = fs::remove_dir_all(verify_root);
+                    }
+                    return;
+                }
+                Ok((v, Ok(Some(BackgroundStepOutcome::Mismatch(reason))))) => {
+                    let snapshot_height = v.state().snapshot_height;
+                    drop(v);
+                    trigger_mismatch_fail_closed(cfg, snapshot_height, &reason);
+                    return;
+                }
+                Ok((v, Ok(Some(BackgroundStepOutcome::Validated { .. })))) | Ok((v, Ok(None))) => {
+                    validator_opt = Some(v);
+                    continue;
+                }
+                Ok((v, Err(err))) if err.is_transient() => {
+                    log_warn!(
+                        "AssumeUTXO finalization hit transient storage/I/O error (retrying in {}s): {err}",
+                        retry_delay.as_secs()
+                    );
+                    validator_opt = Some(v);
+                    if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
+                        break;
+                    }
+                    retry_delay = retry_delay.saturating_mul(2).min(BG_RETRY_MAX);
+                    continue;
+                }
+                Ok((v, Err(err))) => {
+                    log_warn!("AssumeUTXO finalization failed: {err}");
+                    drop(v);
+                    return;
+                }
+                Err(err) => {
+                    log_error!("AssumeUTXO finalization worker panicked: {err}");
+                    return;
                 }
             }
-            return;
         }
 
         // Resolve locally available blocks first; queue missing hashes for archival P2P fetch.
@@ -475,14 +545,17 @@ async fn run_validation_session(
                     }
                     return;
                 }
-                BackgroundStepOutcome::Mismatch(_) => {
+                BackgroundStepOutcome::Mismatch(reason) => {
+                    let snapshot_height = v.state().snapshot_height;
                     drop(v);
+                    trigger_mismatch_fail_closed(cfg, snapshot_height, &reason);
                     return;
                 }
                 BackgroundStepOutcome::Validated {
                     height,
                     target_height,
                 } => {
+                    retry_delay = BG_RETRY_MIN;
                     if height.saturating_sub(last_logged_height) >= BG_PROGRESS_LOG_INTERVAL {
                         let pct = v.state().progress() * 100.0;
                         log_info!(
@@ -500,8 +573,15 @@ async fn run_validation_session(
         validator_opt = Some(v);
 
         if let Some(err) = batch_err {
-            log_warn!("AssumeUTXO background batch error: {err}");
-            peer_opt = None;
+            if err.is_transient() {
+                log_warn!(
+                    "AssumeUTXO background validation hit transient storage/I/O error (retrying in {}s): {err}",
+                    retry_delay.as_secs()
+                );
+            } else {
+                log_warn!("AssumeUTXO background batch error: {err}");
+                peer_opt = None;
+            }
             if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                 break;
             }
@@ -516,5 +596,331 @@ async fn run_validation_session(
 
     if let Some(mut v) = validator_opt.take() {
         let _ = v.flush_progress();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use fluxd_chainstate::assumeutxo::{
+        activate_assumeutxo_snapshot, AssumeUtxoState, AssumeUtxoStatus,
+    };
+    use fluxd_chainstate::flatfiles::FlatFileStore;
+    use fluxd_chainstate::snapshot::format_sha256_hex;
+    use fluxd_chainstate::state::{ChainState, ChainStateOptions};
+    use fluxd_chainstate::validation::ValidationFlags;
+    use fluxd_consensus::params::{chain_params, Network};
+    use fluxd_consensus::rewards::block_subsidy;
+    use fluxd_consensus::upgrades::UpgradeIndex;
+    use fluxd_primitives::block::{Block, BlockHeader};
+    use fluxd_primitives::outpoint::OutPoint;
+    use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
+    use fluxd_storage::{Column, WriteBatch};
+    use tokio::sync::{watch, Notify};
+
+    use super::*;
+    use crate::p2p::{NetTotals, PeerKind, PeerRegistry};
+
+    fn make_coinbase(height: i32, value: i64) -> Transaction {
+        Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x51 + (height as u8), 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        }
+    }
+
+    fn make_bg_config(
+        primary_chainstate: Arc<ChainState<Store>>,
+        primary_store: Arc<Store>,
+        params: Arc<ChainParams>,
+        flags: ValidationFlags,
+        data_dir: PathBuf,
+        shutdown_tx: watch::Sender<bool>,
+        shutdown_rx: watch::Receiver<bool>,
+        mismatch_detected: Arc<AtomicBool>,
+    ) -> BackgroundVerifyConfig {
+        BackgroundVerifyConfig {
+            primary_chainstate,
+            primary_store,
+            write_lock: Arc::new(Mutex::new(())),
+            params,
+            flags,
+            backend: Backend::Memory,
+            data_dir,
+            addr_book: Arc::new(AddrBook::default()),
+            header_peer_book: Arc::new(HeaderPeerBook::default()),
+            peer_ctx: PeerContext {
+                net_totals: Arc::new(NetTotals::default()),
+                registry: Arc::new(PeerRegistry::default()),
+                kind: PeerKind::Block,
+            },
+            shutdown_tx,
+            shutdown_rx,
+            activate_notify: Arc::new(Notify::new()),
+            mismatch_detected,
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "fluxd-assumeutxo-bg-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn assumeutxo_background_loop_triggers_fail_closed_shutdown_on_tampered_snapshot() {
+        let dir = TempDirGuard::new("tamper");
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        fs::create_dir_all(&src_dir).expect("src dir");
+        fs::create_dir_all(&dst_dir).expect("dst dir");
+
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 100_000;
+
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_script: true,
+            check_shielded: false,
+            assume_valid_checkpoints: false,
+            shielded_params: None,
+            metrics: None,
+        };
+
+        let src_store = Arc::new(Store::memory());
+        let src_cs = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&src_store),
+            FlatFileStore::new(src_dir.join("blocks"), 1024 * 1024).expect("blocks"),
+            FlatFileStore::new_with_prefix(src_dir.join("blocks"), "undo", 1024 * 1024)
+                .expect("undo"),
+            1024,
+            ChainStateOptions::standard(),
+        );
+
+        let mut prev_hash = [0u8; 32];
+        let mut prev_time = params.consensus.genesis_time;
+        let mut raw_blocks: Vec<(Hash256, Vec<u8>)> = Vec::new();
+        for height in 0..=2 {
+            let cb = make_coinbase(height, block_subsidy(height, &params.consensus));
+            let txid = cb.txid().expect("txid");
+            let time = if height == 0 {
+                prev_time
+            } else {
+                prev_time + 150
+            };
+            let bits = if height == 0 {
+                0x200f_0f0f
+            } else {
+                src_cs
+                    .next_work_required_bits(&prev_hash, height, time as i64, &params.consensus)
+                    .expect("bits")
+            };
+            let block = Block {
+                header: BlockHeader {
+                    version: 4,
+                    prev_block: prev_hash,
+                    merkle_root: txid,
+                    final_sapling_root: [0u8; 32],
+                    time,
+                    bits,
+                    nonce: [0u8; 32],
+                    solution: Vec::new(),
+                    nodes_collateral: OutPoint::null(),
+                    block_sig: Vec::new(),
+                },
+                transactions: vec![cb],
+            };
+            let hash = block.header.hash();
+            if height == 0 {
+                params.consensus.hash_genesis_block = hash;
+            }
+            let raw = block.consensus_encode().expect("encode block");
+            let mut hdr_batch = WriteBatch::new();
+            src_cs
+                .insert_headers_batch_with_pow(
+                    std::slice::from_ref(&block.header),
+                    &params.consensus,
+                    &mut hdr_batch,
+                    false,
+                )
+                .expect("insert header");
+            src_cs.commit_batch(hdr_batch).expect("commit header");
+            let batch = src_cs
+                .connect_block(
+                    &block,
+                    height,
+                    &params,
+                    &flags,
+                    false,
+                    None,
+                    None,
+                    Some(&raw),
+                    None,
+                )
+                .expect("connect block");
+            src_cs.commit_batch(batch).expect("commit block");
+            raw_blocks.push((hash, raw));
+            prev_hash = hash;
+            prev_time = time;
+        }
+
+        // Inject a forged Sapling nullifier into the snapshot before exporting.
+        let mut tamper = WriteBatch::new();
+        tamper.put(Column::NullifierSapling, [0xaa; 32], []);
+        src_cs.commit_batch(tamper).expect("inject tamper");
+
+        let mut snap_bytes = Vec::new();
+        let exported = src_cs
+            .export_snapshot(Network::Regtest, &mut snap_bytes)
+            .expect("export snapshot");
+        let file_sha_hex = format_sha256_hex(&exported.file_sha256);
+
+        let dst_store = Arc::new(Store::memory());
+        let dst_cs = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&dst_store),
+            FlatFileStore::new(dst_dir.join("blocks"), 1024 * 1024).expect("blocks"),
+            FlatFileStore::new_with_prefix(dst_dir.join("blocks"), "undo", 1024 * 1024)
+                .expect("undo"),
+            1024,
+            ChainStateOptions::standard(),
+        ));
+        activate_assumeutxo_snapshot(
+            dst_cs.as_ref(),
+            &params,
+            Cursor::new(&snap_bytes),
+            Some(&file_sha_hex),
+            &[],
+        )
+        .expect("activate");
+
+        // Stage local historical blocks in primary UnconnectedBlock so background replay runs
+        // completely offline without needing P2P peers.
+        let mut stage_batch = WriteBatch::new();
+        for (hash, raw) in &raw_blocks {
+            dst_cs.store_unconnected_block_bytes(&mut stage_batch, hash, raw);
+        }
+        dst_cs.commit_batch(stage_batch).expect("stage blocks");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mismatch_detected = Arc::new(AtomicBool::new(false));
+        let cfg = make_bg_config(
+            Arc::clone(&dst_cs),
+            Arc::clone(&dst_store),
+            Arc::new(params),
+            flags,
+            dst_dir,
+            shutdown_tx,
+            shutdown_rx.clone(),
+            Arc::clone(&mismatch_detected),
+        );
+
+        assumeutxo_background_loop(cfg).await;
+
+        assert!(
+            mismatch_detected.load(Ordering::Acquire),
+            "background mismatch must latch shared mismatch flag"
+        );
+        assert!(
+            *shutdown_rx.borrow(),
+            "background mismatch must trigger fail-closed node shutdown"
+        );
+        let reason = dst_cs
+            .assumeutxo_mismatch_reason()
+            .expect("read mismatch")
+            .expect("mismatch reason present");
+        assert!(
+            reason.contains("state commitment mismatch"),
+            "unexpected mismatch reason: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn assumeutxo_background_loop_triggers_fail_closed_shutdown_on_existing_mismatch() {
+        let dir = TempDirGuard::new("existing-mismatch");
+        let store = Arc::new(Store::memory());
+        let cs = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            FlatFileStore::new(dir.path().join("blocks"), 1024 * 1024).expect("blocks"),
+            FlatFileStore::new_with_prefix(dir.path().join("blocks"), "undo", 1024 * 1024)
+                .expect("undo"),
+            1024,
+            ChainStateOptions::standard(),
+        ));
+        cs.save_assumeutxo_state(&AssumeUtxoState {
+            snapshot_height: 10,
+            snapshot_block_hash: [0x11; 32],
+            snapshot_file_sha256: [0x22; 32],
+            snapshot_state_commitment: [0x33; 32],
+            background_validated_height: 10,
+            status: AssumeUtxoStatus::Mismatch("persisted tamper mismatch".to_string()),
+            started_at_unix: 1_700_000_000,
+            verified_at_unix: None,
+        })
+        .expect("save mismatch");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mismatch_detected = Arc::new(AtomicBool::new(false));
+        let cfg = make_bg_config(
+            cs,
+            store,
+            Arc::new(chain_params(Network::Regtest)),
+            ValidationFlags::default(),
+            dir.path().to_path_buf(),
+            shutdown_tx,
+            shutdown_rx.clone(),
+            Arc::clone(&mismatch_detected),
+        );
+
+        assumeutxo_background_loop(cfg).await;
+
+        assert!(mismatch_detected.load(Ordering::Acquire));
+        assert!(*shutdown_rx.borrow());
     }
 }

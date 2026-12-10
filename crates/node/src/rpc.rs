@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -376,7 +377,44 @@ struct RpcContext<S> {
     tx_announce: broadcast::Sender<Hash256>,
     wallet: Arc<Mutex<Wallet>>,
     watchtower: Arc<crate::watchtower::WatchtowerEngine>,
+    assumeutxo_mismatch: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
+}
+
+const ASSUMEUTXO_MISMATCH_RPC_ERROR: &str =
+    "AssumeUTXO background verification detected state mismatch; refusing to serve untrusted chainstate";
+
+fn is_allowed_during_assumeutxo_mismatch(method: &str) -> bool {
+    matches!(method, "getchainstates" | "stop")
+}
+
+fn check_assumeutxo_mismatch_guard<S: fluxd_storage::KeyValueStore>(
+    method: &str,
+    ctx: &RpcContext<S>,
+) -> Result<(), RpcError> {
+    if is_allowed_during_assumeutxo_mismatch(method) {
+        return Ok(());
+    }
+    if ctx.assumeutxo_mismatch.load(Ordering::Acquire) {
+        return Err(RpcError::new(
+            RPC_INTERNAL_ERROR,
+            ASSUMEUTXO_MISMATCH_RPC_ERROR,
+        ));
+    }
+    match ctx.chainstate.assumeutxo_mismatch_detected() {
+        Ok(true) => {
+            ctx.assumeutxo_mismatch.store(true, Ordering::Release);
+            Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                ASSUMEUTXO_MISMATCH_RPC_ERROR,
+            ))
+        }
+        Ok(false) => Ok(()),
+        Err(err) => Err(RpcError::new(
+            RPC_INTERNAL_ERROR,
+            format!("failed to read AssumeUTXO verification state: {err}"),
+        )),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -921,6 +959,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
     tx_announce: broadcast::Sender<Hash256>,
     wallet: Arc<Mutex<Wallet>>,
     watchtower: Arc<crate::watchtower::WatchtowerEngine>,
+    assumeutxo_mismatch: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
@@ -987,6 +1026,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
         let tx_announce = tx_announce.clone();
         let wallet = Arc::clone(&wallet);
         let watchtower = Arc::clone(&watchtower);
+        let assumeutxo_mismatch = Arc::clone(&assumeutxo_mismatch);
         let shutdown_tx = shutdown_tx.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -1015,6 +1055,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
                 tx_announce,
                 wallet,
                 watchtower,
+                assumeutxo_mismatch,
                 shutdown_tx,
             )
             .await
@@ -1052,6 +1093,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     tx_announce: broadcast::Sender<Hash256>,
     wallet: Arc<Mutex<Wallet>>,
     watchtower: Arc<crate::watchtower::WatchtowerEngine>,
+    assumeutxo_mismatch: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
     let request = match read_http_request_with_timeout_and_auth(
@@ -1110,6 +1152,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         tx_announce,
         wallet,
         watchtower,
+        assumeutxo_mismatch,
         shutdown_tx,
     });
 
@@ -1147,31 +1190,36 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
             match params {
                 Err(err) => rpc_error(Value::Null, err.code, err.message),
                 Ok(params) => {
-                    let mut longpoll_error: Option<RpcError> = None;
-                    if let Some((watched_hash, watched_revision)) =
-                        longpoll_state_from_params(&params)
-                    {
-                        match current_longpoll_state(ctx.chainstate.as_ref(), ctx.mempool.as_ref())
+                    let mut longpoll_error: Option<RpcError> =
+                        check_assumeutxo_mismatch_guard(&method, ctx.as_ref()).err();
+                    if longpoll_error.is_none() {
+                        if let Some((watched_hash, watched_revision)) =
+                            longpoll_state_from_params(&params)
                         {
-                            Ok((current_hash, current_revision))
-                                if current_hash == watched_hash
-                                    && current_revision == watched_revision =>
-                            {
-                                let shutdown_rx = ctx.shutdown_tx.subscribe();
-                                if let Err(err) = wait_longpoll(
-                                    ctx.chainstate.as_ref(),
-                                    ctx.mempool.as_ref(),
-                                    watched_hash,
-                                    watched_revision,
-                                    shutdown_rx,
-                                )
-                                .await
+                            match current_longpoll_state(
+                                ctx.chainstate.as_ref(),
+                                ctx.mempool.as_ref(),
+                            ) {
+                                Ok((current_hash, current_revision))
+                                    if current_hash == watched_hash
+                                        && current_revision == watched_revision =>
                                 {
-                                    longpoll_error = Some(err);
+                                    let shutdown_rx = ctx.shutdown_tx.subscribe();
+                                    if let Err(err) = wait_longpoll(
+                                        ctx.chainstate.as_ref(),
+                                        ctx.mempool.as_ref(),
+                                        watched_hash,
+                                        watched_revision,
+                                        shutdown_rx,
+                                    )
+                                    .await
+                                    {
+                                        longpoll_error = Some(err);
+                                    }
                                 }
+                                Ok(_) => {}
+                                Err(err) => longpoll_error = Some(err),
                             }
-                            Ok(_) => {}
-                            Err(err) => longpoll_error = Some(err),
                         }
                     }
 
@@ -1346,6 +1394,10 @@ async fn handle_json_rpc_getblocktemplate_longpoll<
             )))
         }
     };
+
+    if let Err(err) = check_assumeutxo_mismatch_guard(method, ctx.as_ref()) {
+        return Ok(Some(rpc_error(id, err.code, err.message)));
+    }
 
     if let Some((watched_hash, watched_revision)) = longpoll_state_from_params(&params) {
         let (current_hash, current_revision) =
@@ -1676,6 +1728,8 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
     params: Vec<Value>,
     ctx: &RpcContext<S>,
 ) -> Result<Value, RpcError> {
+    check_assumeutxo_mismatch_guard(method, ctx)?;
+
     let chainstate = ctx.chainstate.as_ref();
     let store = ctx.store.as_ref();
     let write_lock = ctx.write_lock.as_ref();
@@ -39349,6 +39403,7 @@ mod hardening_tests {
                 data_dir.clone(),
                 crate::watchtower::WatchtowerConfig::default(),
             )),
+            assumeutxo_mismatch: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
         };
 
@@ -39995,6 +40050,7 @@ mod hardening_tests {
             tx_announce,
             wallet,
             watchtower: Arc::clone(&watchtower),
+            assumeutxo_mismatch: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
         };
 
@@ -40350,6 +40406,123 @@ mod hardening_tests {
             mismatch_cs["chainstates"][0]["mismatch_reason"],
             json!("tampered utxo detected")
         );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn assumeutxo_mismatch_fails_closed_on_normal_rpcs_while_allowing_diagnostics_and_stop() {
+        use crate::rpc::tests::setup_regtest_chainstate;
+
+        let (chainstate, params, data_dir) = setup_regtest_chainstate();
+        let store = Arc::new(Store::memory());
+        let chainstate = Arc::new(chainstate);
+        let wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&data_dir, params.network).expect("wallet"),
+        ));
+        let (tx_announce, _rx) = broadcast::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let assumeutxo_mismatch = Arc::new(AtomicBool::new(false));
+
+        let ctx = RpcContext {
+            chainstate: Arc::clone(&chainstate),
+            store,
+            write_lock: Arc::new(Mutex::new(())),
+            mempool: Arc::new(Mutex::new(Mempool::new(1024 * 1024))),
+            mempool_policy: Arc::new(MempoolPolicy::standard(1_000, true)),
+            mempool_metrics: Arc::new(MempoolMetrics::default()),
+            header_metrics: Arc::new(HeaderMetrics::default()),
+            fee_estimator: Arc::new(Mutex::new(FeeEstimator::new(1_000))),
+            tx_confirm_target: 2,
+            mempool_flags: ValidationFlags::default(),
+            miner_address: None,
+            chain_params: params,
+            data_dir: data_dir.clone(),
+            params_dir: data_dir.clone(),
+            net_totals: Arc::new(NetTotals::default()),
+            peer_registry: Arc::new(PeerRegistry::default()),
+            header_peer_book: Arc::new(HeaderPeerBook::default()),
+            addr_book: Arc::new(AddrBook::default()),
+            added_nodes: Arc::new(Mutex::new(HashSet::new())),
+            tx_announce,
+            wallet,
+            watchtower: Arc::new(crate::watchtower::WatchtowerEngine::load_or_new(
+                data_dir.clone(),
+                crate::watchtower::WatchtowerConfig::default(),
+            )),
+            assumeutxo_mismatch: Arc::clone(&assumeutxo_mismatch),
+            shutdown_tx,
+        };
+
+        // Normal RPCs succeed while AssumeUTXO is inactive or validating.
+        assert!(dispatch_method("getblockchaininfo", Vec::new(), &ctx).is_ok());
+        assert!(dispatch_method("getbalance", Vec::new(), &ctx).is_ok());
+        assert!(dispatch_method("getmempoolinfo", Vec::new(), &ctx).is_ok());
+
+        let mut state = fluxd_chainstate::assumeutxo::AssumeUtxoState {
+            snapshot_height: 4,
+            snapshot_block_hash: [0x11; 32],
+            snapshot_file_sha256: [0x22; 32],
+            snapshot_state_commitment: [0x33; 32],
+            background_validated_height: 2,
+            status: fluxd_chainstate::assumeutxo::AssumeUtxoStatus::ActiveValidating,
+            started_at_unix: 1_700_000_000,
+            verified_at_unix: None,
+        };
+        chainstate
+            .save_assumeutxo_state(&state)
+            .expect("save active");
+        assert!(dispatch_method("getblockchaininfo", Vec::new(), &ctx).is_ok());
+        assert!(dispatch_method("getbalance", Vec::new(), &ctx).is_ok());
+
+        // Persist a genuine Mismatch: wallet, chainstate, and mempool RPCs MUST fail closed.
+        state.background_validated_height = 4;
+        state.status = fluxd_chainstate::assumeutxo::AssumeUtxoStatus::Mismatch(
+            "state commitment mismatch at snapshot height 4".to_string(),
+        );
+        chainstate
+            .save_assumeutxo_state(&state)
+            .expect("save mismatch");
+
+        for blocked_method in [
+            "getblockchaininfo",
+            "getblockcount",
+            "getbalance",
+            "getwalletinfo",
+            "getmempoolinfo",
+            "getrawmempool",
+        ] {
+            let err = dispatch_method(blocked_method, Vec::new(), &ctx)
+                .expect_err("RPC must fail closed on AssumeUTXO mismatch");
+            assert_eq!(
+                err.code, RPC_INTERNAL_ERROR,
+                "{blocked_method} must return RPC_INTERNAL_ERROR"
+            );
+            assert_eq!(
+                err.message, ASSUMEUTXO_MISMATCH_RPC_ERROR,
+                "{blocked_method} returned unexpected error message"
+            );
+        }
+        assert!(
+            assumeutxo_mismatch.load(Ordering::Acquire),
+            "persisted mismatch check must latch shared mismatch flag"
+        );
+
+        // Diagnostic `getchainstates` MUST remain available and report the mismatch reason.
+        let chainstates =
+            dispatch_method("getchainstates", Vec::new(), &ctx).expect("getchainstates allowed");
+        assert_eq!(chainstates["chainstates"][0]["status"], json!("mismatch"));
+        assert_eq!(chainstates["chainstates"][0]["validated"], json!(false));
+        assert_eq!(
+            chainstates["chainstates"][0]["mismatch_reason"],
+            json!("state commitment mismatch at snapshot height 4")
+        );
+
+        // Operator `stop` MUST remain available and signal shutdown.
+        assert!(!*shutdown_rx.borrow());
+        let stopped = dispatch_method("stop", Vec::new(), &ctx).expect("stop allowed");
+        assert_eq!(stopped, json!("fluxd stopping"));
+        assert!(*shutdown_rx.borrow());
 
         let _ = fs::remove_dir_all(&data_dir);
     }
