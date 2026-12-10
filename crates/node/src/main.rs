@@ -66,6 +66,7 @@ pub mod ssp_relay;
 mod stats;
 mod tor_control;
 mod tui;
+mod tui_visuals;
 mod tx_relay;
 pub mod tx_sim;
 mod verify_chain;

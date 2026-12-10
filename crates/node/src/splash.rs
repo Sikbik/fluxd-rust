@@ -21,8 +21,8 @@ pub(crate) const SPLASH_DURATION: Duration = Duration::from_millis(2350);
 /// Target redraw cadence during the splash (~30 FPS for silky animation without busy-spinning).
 pub(crate) const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
-/// Canvas background RGB matching the Cyber-Obsidian TUI theme (`Theme::bg`).
-const CANVAS_BG: [f32; 3] = [9.0, 13.0, 20.0];
+/// Canvas background RGB matching the Emerald-Obsidian TUI theme (`Theme::bg`).
+const CANVAS_BG: [f32; 3] = [8.0, 12.0, 16.0];
 
 /// Medallion radial geometry in normalized `[-1.0, 1.0]` coordinates.
 const R_OUTER_BEZEL: f64 = 0.882;
@@ -107,10 +107,14 @@ pub(crate) enum SplashPaletteMode {
     Mono,
 }
 
-/// Precomputed 4x4 MSAA per-pixel geometry and lighting factors for a given square logo size.
+/// Precomputed 2x2-quadrant MSAA geometry and lighting factors for a given logo column width.
+///
+/// Each terminal cell maps to a 2x2 subpixel block (`sub_w = size * 2`, `sub_h = size`),
+/// doubling horizontal resolution with optimal 2-color Unicode quadrant partitioning (`▀▌▘▝▖▗▞`).
 #[derive(Clone, Debug)]
 pub(crate) struct SplashCache {
     size: usize,
+    sub_w: usize,
     pixels: Vec<CachedPixel>,
 }
 
@@ -154,10 +158,10 @@ impl SplashCache {
         slot.as_ref().expect("splash cache initialized")
     }
 
-    /// Evaluates one frame's RGB color for pixel `(px, py)` at animation progress `p in [0, 1]`.
+    /// Evaluates one frame's RGB color for subpixel `(px, py)` (`0..sub_w`, `0..sub_h`) at `progress`.
     pub(crate) fn sample_rgb(&self, px: usize, py: usize, progress: f64) -> (u8, u8, u8) {
         let p = progress.clamp(0.0, 1.0) as f32;
-        let pix = &self.pixels[py * self.size + px];
+        let pix = &self.pixels[py * self.sub_w + px];
 
         // Phase 1: Smooth radial emergence of the obsidian titanium medallion (no pixel stepping).
         let med_global = smoothstep_f32(0.00, 0.22, p);
@@ -318,12 +322,17 @@ impl SplashCache {
     }
 
     fn build(size: usize) -> Self {
-        const MSAA: usize = 4;
+        // 2x2 subpixel quadrants per terminal cell (`sub_w = 2 * cols`, `sub_h = 2 * rows = cols`),
+        // with 2x2 MSAA inside every quadrant (16 SDF evaluations per terminal cell).
+        const MSAA: usize = 2;
+        let sub_w = size * 2;
+        let sub_h = size;
         let inv_samples = 1.0 / (MSAA * MSAA) as f64;
-        let inv_size = 2.0 / size as f64;
+        let inv_w = 2.0 / sub_w as f64;
+        let inv_h = 2.0 / sub_h as f64;
         let sub_step = 1.0 / MSAA as f64;
         // Ensure the neon ring filament remains razor-crisp even on small 80x24 terminals.
-        let ring_sigma = 0.0115_f64.max(1.05 / size as f64);
+        let ring_sigma = 0.0115_f64.max(1.00 / sub_h as f64);
 
         // Pre-transform the 4 official Flux SVG polygons into normalized [-1, 1] space.
         let norm_polys: [Vec<(f64, f64)>; 4] = std::array::from_fn(|i| {
@@ -344,11 +353,11 @@ impl SplashCache {
         let fill_len = (0.58_f64 * 0.58 + 0.81 * 0.81).sqrt();
         let l_fill = (0.58 / fill_len, 0.81 / fill_len);
 
-        let mut pixels = Vec::with_capacity(size * size);
-        for py in 0..size {
-            let cy_norm = (py as f64 + 0.5) * inv_size - 1.0;
-            for px in 0..size {
-                let cx_norm = (px as f64 + 0.5) * inv_size - 1.0;
+        let mut pixels = Vec::with_capacity(sub_w * sub_h);
+        for py in 0..sub_h {
+            let cy_norm = (py as f64 + 0.5) * inv_h - 1.0;
+            for px in 0..sub_w {
+                let cx_norm = (px as f64 + 0.5) * inv_w - 1.0;
                 let center_r = (cx_norm * cx_norm + cy_norm * cy_norm).sqrt();
                 let center_theta = cy_norm.atan2(cx_norm);
                 // Shortest angular distance from top apex (-PI/2), normalized to [0, 1].
@@ -372,9 +381,9 @@ impl SplashCache {
                 let mut shard_hits = 0.0;
 
                 for sy in 0..MSAA {
-                    let v = (py as f64 + (sy as f64 + 0.5) * sub_step) * inv_size - 1.0;
+                    let v = (py as f64 + (sy as f64 + 0.5) * sub_step) * inv_h - 1.0;
                     for sx in 0..MSAA {
-                        let u = (px as f64 + (sx as f64 + 0.5) * sub_step) * inv_size - 1.0;
+                        let u = (px as f64 + (sx as f64 + 0.5) * sub_step) * inv_w - 1.0;
                         let r = (u * u + v * v).sqrt();
                         let theta = v.atan2(u);
 
@@ -496,18 +505,23 @@ impl SplashCache {
             }
         }
 
-        Self { size, pixels }
+        Self {
+            size,
+            sub_w,
+            pixels,
+        }
     }
 }
 
-/// Computes the responsive square subpixel size (always even, two vertical pixels per terminal row).
+/// Computes the responsive medallion width in terminal columns (always even; renders at
+/// `size * 2` horizontal by `size` vertical 2x2 quadrant micro-pixels).
 pub(crate) fn choose_logo_size(area: Rect) -> usize {
     // Reserve rows for breathing space + wordmark + subtitle + stages + bar + status.
     let chrome_rows: u16 = if area.height >= 30 { 11 } else { 8 };
     let avail_rows = area.height.saturating_sub(chrome_rows) as usize;
     let max_by_height = avail_rows * 2;
     let max_by_width = area.width.saturating_sub(6) as usize;
-    let even = (max_by_height.min(max_by_width).min(84)) & !1;
+    let even = (max_by_height.min(max_by_width).min(96)) & !1;
     if even < 20 {
         0
     } else {
@@ -523,7 +537,7 @@ pub(crate) fn draw_emerald_splash(
 ) {
     let area = frame.area();
     let progress = params.progress.clamp(0.0, 1.0);
-    let bg_color = (params.map_rgb)(9, 13, 20);
+    let bg_color = (params.map_rgb)(8, 12, 16);
     let base_style = match params.mode {
         SplashPaletteMode::Mono => Style::default(),
         _ => Style::default().bg(bg_color),
@@ -551,23 +565,28 @@ pub(crate) fn draw_emerald_splash(
     let top = area.y + area.height.saturating_sub(total_height) / 2;
     let mut y = top;
 
-    // 1. High-resolution half-block emerald medallion.
+    // 1. High-density 2x2 quadrant-partitioned emerald medallion (4 subpixels per cell, zero gaps).
     if logo_px > 0 {
         let cache = SplashCache::for_size(cache_slot, logo_px);
         let mut logo_lines: Vec<Line<'static>> = Vec::with_capacity(logo_rows as usize);
         for row_idx in 0..logo_rows as usize {
             let mut spans: Vec<Span<'static>> = Vec::with_capacity(logo_px);
-            for px in 0..logo_px {
-                let top_rgb = cache.sample_rgb(px, row_idx * 2, progress);
-                let bot_rgb = cache.sample_rgb(px, row_idx * 2 + 1, progress);
+            let sy = row_idx * 2;
+            for col in 0..logo_px {
+                let sx = col * 2;
+                let tl = cache.sample_rgb(sx, sy, progress);
+                let tr = cache.sample_rgb(sx + 1, sy, progress);
+                let bl = cache.sample_rgb(sx, sy + 1, progress);
+                let br = cache.sample_rgb(sx + 1, sy + 1, progress);
                 if params.mode == SplashPaletteMode::Mono {
-                    spans.push(Span::raw(mono_half_block(top_rgb, bot_rgb)));
+                    spans.push(Span::raw(mono_quadrant_block(tl, tr, bl, br)));
                 } else {
+                    let (glyph, fg_rgb, bg_rgb) = best_quadrant_cell(tl, tr, bl, br);
                     spans.push(Span::styled(
-                        "▀",
+                        glyph,
                         Style::default()
-                            .fg((params.map_rgb)(top_rgb.0, top_rgb.1, top_rgb.2))
-                            .bg((params.map_rgb)(bot_rgb.0, bot_rgb.1, bot_rgb.2)),
+                            .fg((params.map_rgb)(fg_rgb.0, fg_rgb.1, fg_rgb.2))
+                            .bg((params.map_rgb)(bg_rgb.0, bg_rgb.1, bg_rgb.2)),
                     ));
                 }
             }
@@ -1190,28 +1209,122 @@ fn emerald_bar_gradient(frac: f32, is_tip: bool) -> [f32; 3] {
     }
 }
 
-fn mono_half_block(top: (u8, u8, u8), bot: (u8, u8, u8)) -> &'static str {
+/// Provably optimal 2-color Unicode 2x2 quadrant partition for a 4-subpixel cell `[tl, tr, bl, br]`.
+///
+/// Evaluates all 7 non-trivial partitions (`▀`, `▌`, `▘`, `▝`, `▖`, `▗`, `▞`) — swapping `fg`/`bg`
+/// covers every complement — and picks the glyph + mean `(fg, bg)` minimizing squared RGB error.
+#[inline]
+fn best_quadrant_cell(
+    tl: (u8, u8, u8),
+    tr: (u8, u8, u8),
+    bl: (u8, u8, u8),
+    br: (u8, u8, u8),
+) -> (&'static str, (u8, u8, u8), (u8, u8, u8)) {
+    if tl == tr && tr == bl && bl == br {
+        return (" ", tl, tl);
+    }
+    let px: [[i32; 3]; 4] = [
+        [i32::from(tl.0), i32::from(tl.1), i32::from(tl.2)],
+        [i32::from(tr.0), i32::from(tr.1), i32::from(tr.2)],
+        [i32::from(bl.0), i32::from(bl.1), i32::from(bl.2)],
+        [i32::from(br.0), i32::from(br.1), i32::from(br.2)],
+    ];
+    // Bit i set -> foreground pixel; bit i clear -> background pixel.
+    const PARTITIONS: [(&str, u8); 7] = [
+        ("▀", 0b0011), // top half
+        ("▌", 0b0101), // left half
+        ("▘", 0b0001), // top-left corner
+        ("▝", 0b0010), // top-right corner
+        ("▖", 0b0100), // bottom-left corner
+        ("▗", 0b1000), // bottom-right corner
+        ("▞", 0b0110), // anti-diagonal
+    ];
+
+    let mut best_err = i64::MAX;
+    let mut best_glyph = "▀";
+    let mut best_fg = tl;
+    let mut best_bg = bl;
+
+    for &(glyph, mask) in &PARTITIONS {
+        let mut fg_sum = [0i32; 3];
+        let mut bg_sum = [0i32; 3];
+        let mut fg_cnt = 0i32;
+        let mut bg_cnt = 0i32;
+        for (i, c) in px.iter().enumerate() {
+            if (mask & (1u8 << i)) != 0 {
+                fg_sum[0] += c[0];
+                fg_sum[1] += c[1];
+                fg_sum[2] += c[2];
+                fg_cnt += 1;
+            } else {
+                bg_sum[0] += c[0];
+                bg_sum[1] += c[1];
+                bg_sum[2] += c[2];
+                bg_cnt += 1;
+            }
+        }
+        let fg_mean = [
+            (fg_sum[0] + fg_cnt / 2) / fg_cnt,
+            (fg_sum[1] + fg_cnt / 2) / fg_cnt,
+            (fg_sum[2] + fg_cnt / 2) / fg_cnt,
+        ];
+        let bg_mean = [
+            (bg_sum[0] + bg_cnt / 2) / bg_cnt,
+            (bg_sum[1] + bg_cnt / 2) / bg_cnt,
+            (bg_sum[2] + bg_cnt / 2) / bg_cnt,
+        ];
+        let mut err = 0i64;
+        for (i, c) in px.iter().enumerate() {
+            let target = if (mask & (1u8 << i)) != 0 {
+                &fg_mean
+            } else {
+                &bg_mean
+            };
+            let dr = i64::from(c[0] - target[0]);
+            let dg = i64::from(c[1] - target[1]);
+            let db = i64::from(c[2] - target[2]);
+            // Perceptually weighted squared error (green weighted highest).
+            err += dr * dr * 3 + dg * dg * 6 + db * db * 2;
+        }
+        if err < best_err {
+            best_err = err;
+            best_glyph = glyph;
+            best_fg = (fg_mean[0] as u8, fg_mean[1] as u8, fg_mean[2] as u8);
+            best_bg = (bg_mean[0] as u8, bg_mean[1] as u8, bg_mean[2] as u8);
+        }
+    }
+    (best_glyph, best_fg, best_bg)
+}
+
+fn mono_quadrant_block(
+    tl: (u8, u8, u8),
+    tr: (u8, u8, u8),
+    bl: (u8, u8, u8),
+    br: (u8, u8, u8),
+) -> &'static str {
     let lum = |c: (u8, u8, u8)| {
         (u32::from(c.0) * 299 + u32::from(c.1) * 587 + u32::from(c.2) * 114) / 1000
     };
-    let lt = lum(top);
-    let lb = lum(bot);
-    match (lt > 125, lb > 125) {
-        (true, true) => "█",
-        (true, false) => "▀",
-        (false, true) => "▄",
-        (false, false) => {
-            let max_l = lt.max(lb);
-            if max_l > 78 {
-                "▓"
-            } else if max_l > 44 {
-                "▒"
-            } else if max_l > 22 {
-                "░"
-            } else {
-                " "
-            }
-        }
+    let l = [lum(tl), lum(tr), lum(bl), lum(br)];
+    let bits = (usize::from(l[0] > 118))
+        | (usize::from(l[1] > 118) << 1)
+        | (usize::from(l[2] > 118) << 2)
+        | (usize::from(l[3] > 118) << 3);
+    const QUADS: [&str; 16] = [
+        " ", "▘", "▝", "▀", "▖", "▌", "▞", "▛", "▗", "▚", "▐", "▜", "▄", "▙", "▟", "█",
+    ];
+    if bits != 0 {
+        return QUADS[bits];
+    }
+    let max_l = l.into_iter().max().unwrap_or(0);
+    if max_l > 78 {
+        "▓"
+    } else if max_l > 44 {
+        "▒"
+    } else if max_l > 22 {
+        "░"
+    } else {
+        " "
     }
 }
 
@@ -1272,23 +1385,23 @@ mod tests {
         let mut slot = None;
         let cache = SplashCache::for_size(&mut slot, 56);
 
-        // Corner pixels must blend cleanly into the Cyber-Obsidian canvas (no hard square box).
+        // Corner pixels must blend cleanly into the Emerald-Obsidian canvas (no hard square box).
         let corner = cache.sample_rgb(0, 0, 1.0);
-        assert_eq!(corner, (9, 13, 20));
+        assert_eq!(corner, (8, 12, 16));
 
         // Top apex of the recessed neon ring (u=0, v=-R_RING_CENTER) must glow vivid emerald!
         let ring_px = ((0.5 - R_RING_CENTER * 0.5) * 56.0).round() as usize;
-        let ring = cache.sample_rgb(28, ring_px, 0.90);
+        let ring = cache.sample_rgb(56, ring_px, 0.90);
         assert!(
             ring.1 > ring.0.saturating_add(40) && ring.1 > 130,
-            "expected vivid emerald ring at (28, {ring_px}), got {ring:?}"
+            "expected vivid emerald ring at (56, {ring_px}), got {ring:?}"
         );
 
         // Before ring ignition reaches the bottom (progress = 0.15), bottom ring is still dark;
         // after full ignition (progress = 0.70), bottom ring glows emerald.
         let bot_ring_px = ((0.5 + R_RING_CENTER * 0.5) * 56.0).round() as usize;
-        let bot_early = cache.sample_rgb(28, bot_ring_px, 0.15);
-        let bot_late = cache.sample_rgb(28, bot_ring_px, 0.70);
+        let bot_early = cache.sample_rgb(56, bot_ring_px, 0.15);
+        let bot_late = cache.sample_rgb(56, bot_ring_px, 0.70);
         assert!(
             bot_late.1 > bot_early.1.saturating_add(60),
             "expected bottom emerald ring to ignite over time: early={bot_early:?}, late={bot_late:?}"
@@ -1297,7 +1410,7 @@ mod tests {
         // Big right-center hexagon interior should be bright frosted silver-mint at completion.
         let big_hex_u = (19.32 - SVG_CENTER_X) * SVG_SCALE;
         let big_hex_v = (17.65 - SVG_CENTER_Y) * SVG_SCALE;
-        let hx = ((big_hex_u * 0.5 + 0.5) * 56.0).round() as usize;
+        let hx = ((big_hex_u * 0.5 + 0.5) * 112.0).round() as usize;
         let hy = ((big_hex_v * 0.5 + 0.5) * 56.0).round() as usize;
         let hex_early = cache.sample_rgb(hx, hy, 0.15);
         let hex_late = cache.sample_rgb(hx, hy, 0.95);
@@ -1312,8 +1425,9 @@ mod tests {
         assert_eq!(choose_logo_size(Rect::new(0, 0, 48, 12)), 0);
         assert_eq!(choose_logo_size(Rect::new(0, 0, 80, 24)), 32);
         assert_eq!(choose_logo_size(Rect::new(0, 0, 120, 38)), 54);
-        assert_eq!(choose_logo_size(Rect::new(0, 0, 180, 56)), 84);
-        assert_eq!(choose_logo_size(Rect::new(0, 0, 180, 56)) % 2, 0);
+        assert_eq!(choose_logo_size(Rect::new(0, 0, 180, 56)), 90);
+        assert_eq!(choose_logo_size(Rect::new(0, 0, 220, 70)), 96);
+        assert_eq!(choose_logo_size(Rect::new(0, 0, 220, 70)) % 2, 0);
     }
 
     #[test]
