@@ -62,6 +62,15 @@ jobs:
       - name: Run Fjall storage durability tests
         run: cargo test -p fluxd-storage --features fjall --locked
 
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Audit Cargo.lock against RustSec
+        run: cargo audit
+
   build:
     name: Release Build Check
     needs: [fmt, clippy]

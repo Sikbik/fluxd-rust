@@ -1287,7 +1287,9 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
             .and_then(Value::as_f64)
             .map(|s| format!("{:.0}ms", s * 1000.0))
             .unwrap_or_else(|| "-".to_string());
-        let subver = peer.get("subver").and_then(Value::as_str).unwrap_or("-");
+        let subver = crate::p2p::sanitize_terminal_text(
+            peer.get("subver").and_then(Value::as_str).unwrap_or("-"),
+        );
         println!("  {addr:<24} {dir:<5} {height:>10} {ping:>8}  {subver}");
     }
     Ok(())
@@ -1789,6 +1791,16 @@ fn read_tail_lines(path: &Path, max_lines: usize) -> Result<Vec<String>, String>
     Ok(all_lines)
 }
 
+fn sanitize_log_stream_chunk(chunk: &str) -> String {
+    let mut out = String::with_capacity(chunk.len());
+    for ch in chunk.chars() {
+        if matches!(ch, '\n' | '\t') || !crate::p2p::is_unsafe_terminal_char(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), String> {
     let log_path = data_dir.join(LOG_FILE_NAME);
     if !log_path.exists() {
@@ -1800,7 +1812,7 @@ fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), String> {
 
     let tail = read_tail_lines(&log_path, lines)?;
     for line in &tail {
-        println!("{line}");
+        println!("{}", crate::p2p::sanitize_terminal_text(line));
     }
 
     if !follow {
@@ -1825,7 +1837,9 @@ fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), String> {
         if let Ok(n) = file.read_to_end(&mut buf) {
             if n > 0 {
                 offset = offset.saturating_add(n as u64);
-                let _ = std::io::stdout().write_all(&buf);
+                let text = String::from_utf8_lossy(&buf);
+                let safe = sanitize_log_stream_chunk(&text);
+                let _ = std::io::stdout().write_all(safe.as_bytes());
                 let _ = std::io::stdout().flush();
             }
         }
@@ -2129,25 +2143,29 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
                                 .unwrap_or_else(|_| poll.to_string())
                         );
                     } else {
-                        let txid = poll.get("txid").and_then(|v| v.as_str()).unwrap_or("");
-                        let via = poll
-                            .get("broadcast")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("phone");
+                        let txid = crate::p2p::sanitize_terminal_text(
+                            poll.get("txid").and_then(|v| v.as_str()).unwrap_or(""),
+                        );
+                        let via = crate::p2p::sanitize_terminal_text(
+                            poll.get("broadcast")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("phone"),
+                        );
                         println!(
                             "  {} Approved & broadcast ({via})! txid: {}",
                             green("✓"),
-                            green(txid)
+                            green(&txid)
                         );
                     }
                     return Ok(());
                 }
                 "rejected" => {
-                    let reason = poll
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Rejected on SSP Key phone");
-                    return Err(reason.to_string());
+                    let reason = crate::p2p::sanitize_terminal_text(
+                        poll.get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Rejected on SSP Key phone"),
+                    );
+                    return Err(reason);
                 }
                 _ => {}
             }
@@ -2971,5 +2989,18 @@ mod tests {
             SimpleCommand::Pq { subcommand, .. } => assert_eq!(subcommand, "multisig"),
             _ => panic!("expected SimpleCommand::Pq"),
         }
+    }
+
+    #[test]
+    fn sanitize_log_stream_chunk_strips_escape_and_bidi_controls() {
+        let raw = "ok\tline\n\x1b]52;c;evil\x07\u{202E}spoof\u{009B}31m\r\nnext";
+        let safe = sanitize_log_stream_chunk(raw);
+        assert!(safe.contains("ok\tline\n"));
+        assert!(safe.ends_with("\nnext"));
+        assert!(!safe.contains('\x1b'));
+        assert!(!safe.contains('\x07'));
+        assert!(!safe.contains('\r'));
+        assert!(!safe.contains('\u{202E}'));
+        assert!(!safe.contains('\u{009B}'));
     }
 }

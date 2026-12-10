@@ -140,6 +140,10 @@ pub fn log(
     }
 
     let capture_enabled = LOG_CAPTURE_ENABLED.load(Ordering::Relaxed);
+    let stderr_enabled = LOG_STDERR_ENABLED.load(Ordering::Relaxed);
+    if !stderr_enabled && !capture_enabled {
+        return;
+    }
     let format = match LOG_FORMAT.load(Ordering::Relaxed) {
         0 => Format::Text,
         1 => Format::Json,
@@ -150,25 +154,14 @@ pub fn log(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let ts_ms: u64 = now.as_millis().try_into().unwrap_or(u64::MAX);
-    let msg = if matches!(format, Format::Json) || capture_enabled {
-        Some(args.to_string())
-    } else {
-        None
-    };
+    let raw_msg = args.to_string();
 
-    if LOG_STDERR_ENABLED.load(Ordering::Relaxed) {
+    if stderr_enabled {
         let mut out = io::stderr().lock();
         match format {
             Format::Text => {
-                if timestamps {
-                    let ts = Timestamp {
-                        unix_seconds: now.as_secs(),
-                        millis: now.subsec_millis(),
-                    };
-                    let _ = write!(out, "{ts} ");
-                }
-                let _ = write!(out, "{} {}: ", level.as_str(), target);
-                let _ = writeln!(out, "{args}");
+                let text_line = format_text_log_line(timestamps, now, level, target, &raw_msg);
+                let _ = writeln!(out, "{text_line}");
             }
             Format::Json => {
                 let mut json_line = String::with_capacity(160);
@@ -183,7 +176,7 @@ pub fn log(
                 json_line.push_str(",\"line\":");
                 json_line.push_str(&line.to_string());
                 json_line.push_str(",\"msg\":");
-                push_json_str(&mut json_line, msg.as_deref().unwrap_or_default());
+                push_json_str(&mut json_line, &raw_msg);
                 json_line.push('}');
                 let _ = writeln!(out, "{json_line}");
             }
@@ -207,7 +200,7 @@ pub fn log(
             target,
             file,
             line,
-            msg: msg.unwrap_or_default(),
+            msg: sanitize_text_log_str(&raw_msg),
         });
         while guard.len() > cap {
             let _ = guard.pop_front();
@@ -296,6 +289,64 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
     (year, m, d)
 }
 
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Escapes ASCII/Unicode control characters, line separators, and BiDi override characters so
+/// untrusted strings cannot inject terminal ANSI/OSC sequences or forge multi-line log entries.
+pub fn sanitize_text_log_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                use fmt::Write as _;
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c if c.is_control() || is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}') => {
+                use fmt::Write as _;
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_text_log_line(
+    timestamps: bool,
+    now: std::time::Duration,
+    level: Level,
+    target: &str,
+    msg: &str,
+) -> String {
+    use fmt::Write as _;
+    let sanitized_target = sanitize_text_log_str(target);
+    let sanitized_msg = sanitize_text_log_str(msg);
+    let mut line = String::with_capacity(sanitized_target.len() + sanitized_msg.len() + 40);
+    if timestamps {
+        let ts = Timestamp {
+            unix_seconds: now.as_secs(),
+            millis: now.subsec_millis(),
+        };
+        let _ = write!(line, "{ts} ");
+    }
+    let _ = write!(
+        line,
+        "{} {}: {}",
+        level.as_str(),
+        sanitized_target,
+        sanitized_msg
+    );
+    line
+}
+
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -307,7 +358,7 @@ fn push_json_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if (c as u32) < 0x20 || c.is_control() || is_bidi_control(c) => {
                 use fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -326,6 +377,39 @@ mod tests {
         let mut out = String::new();
         push_json_str(&mut out, "hi \"flux\"\n\\tab\t\u{0001}");
         assert_eq!(out, "\"hi \\\"flux\\\"\\n\\\\tab\\t\\u0001\"");
+    }
+
+    #[test]
+    fn text_log_sanitizes_ansi_osc_newlines_and_bidi_overrides() {
+        let malicious = "peer=\x1b]52;c;cHduZWQ=\x07\r\n2026-01-01T00:00:00.000Z ERROR FORGED \u{202E}txt.exe\u{2066}ok\u{009B}31m ✓ café";
+        let sanitized = sanitize_text_log_str(malicious);
+
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\u{202E}'));
+        assert!(!sanitized.contains('\u{2066}'));
+        assert!(!sanitized.contains('\u{009B}'));
+        assert!(sanitized.contains("\\x1b]52;c;cHduZWQ=\\x07"));
+        assert!(sanitized.contains("\\r\\n2026-01-01T00:00:00.000Z ERROR FORGED "));
+        assert!(sanitized.contains("\\u{202e}"));
+        assert!(sanitized.contains("\\u{2066}"));
+        assert!(sanitized.contains("\\u{009b}"));
+        assert!(sanitized.contains("✓ café"));
+
+        let formatted = format_text_log_line(
+            false,
+            std::time::Duration::ZERO,
+            Level::Warn,
+            "fluxd::p2p",
+            malicious,
+        );
+        assert!(!formatted.contains('\n'));
+        assert!(!formatted.contains('\r'));
+        assert!(!formatted.contains('\x1b'));
+        assert!(!formatted.contains('\u{202E}'));
+        assert!(formatted.starts_with("WARN fluxd::p2p: peer=\\x1b]52;c;"));
     }
 
     #[test]

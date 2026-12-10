@@ -14,6 +14,8 @@ use tokio::net::TcpStream;
 use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 const MAX_PAYLOAD_SIZE: usize = 4 * 1024 * 1024;
+const MAX_BLOCK_PAYLOAD_SIZE: usize = 2_000_000 + 4_096;
+const MAX_HANDSHAKE_PAYLOAD_SIZE: usize = 64 * 1024;
 const MAX_HEADERS_RESULTS: usize = 160;
 pub const MAX_CMPHEADERS_RESULTS: usize = 2000;
 const MAX_ADDR_RESULTS: usize = 1000;
@@ -447,6 +449,32 @@ fn synthetic_onion_socket_addr(onion_host: &str, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)
 }
 
+/// Strips C0/C1 control characters and Unicode BiDi override/embedding characters so untrusted
+/// peer/network text (user agents, log lines, relay messages) cannot inject terminal escape
+/// sequences or spoof displayed ordering.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_unsafe_terminal_char(ch) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn is_unsafe_terminal_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+        )
+}
+
 impl Peer {
     #[allow(clippy::too_many_arguments)]
     fn from_outbound_stream(
@@ -620,6 +648,13 @@ impl Peer {
     /// Dropping the returned future mid-frame (e.g. inside `tokio::select!` or `timeout`)
     /// preserves any partial bytes already read from the TCP stream without `O(N)` front-drains.
     pub async fn read_message(&mut self) -> Result<(String, Vec<u8>), String> {
+        self.read_message_with_cap(MAX_PAYLOAD_SIZE).await
+    }
+
+    async fn read_message_with_cap(
+        &mut self,
+        max_payload: usize,
+    ) -> Result<(String, Vec<u8>), String> {
         loop {
             let unread = self.read_buf.len() - self.read_pos;
             if unread >= 24 {
@@ -627,13 +662,23 @@ impl Peer {
                 if self.read_buf[start..start + 4] != self.magic {
                     return Err("invalid magic".to_string());
                 }
+                let cmd_end = self.read_buf[start + 4..start + 16]
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(12);
+                let cmd_bytes = &self.read_buf[start + 4..start + 4 + cmd_end];
                 let length = u32::from_le_bytes([
                     self.read_buf[start + 16],
                     self.read_buf[start + 17],
                     self.read_buf[start + 18],
                     self.read_buf[start + 19],
                 ]) as usize;
-                if length > MAX_PAYLOAD_SIZE {
+                let effective_cap = if cmd_bytes == b"block" {
+                    max_payload.min(MAX_BLOCK_PAYLOAD_SIZE)
+                } else {
+                    max_payload
+                };
+                if length > effective_cap {
                     return Err("payload too large".to_string());
                 }
                 let frame_len = 24usize
@@ -652,9 +697,8 @@ impl Peer {
                     if checksum != calc[..4] {
                         return Err("invalid payload checksum".to_string());
                     }
-                    let command = self.read_buf[start + 4..start + 16]
+                    let command = cmd_bytes
                         .iter()
-                        .take_while(|byte| **byte != 0)
                         .map(|byte| *byte as char)
                         .collect::<String>();
                     let payload = self.read_buf[body_start..body_end].to_vec();
@@ -677,17 +721,17 @@ impl Peer {
                     return Ok((command, payload));
                 }
 
-                // Pre-reserve the full expected frame so large blocks avoid repeated reallocs.
+                // Grow incrementally by at most READ_BUF_CHUNK_RESERVE so a 24-byte header
+                // alone cannot force a multi-megabyte allocation before bytes actually arrive.
                 let needed = frame_len - unread;
-                if self.read_buf.capacity() - self.read_buf.len()
-                    < needed.min(READ_BUF_CHUNK_RESERVE)
-                {
+                let reserve_step = needed.min(READ_BUF_CHUNK_RESERVE);
+                if self.read_buf.capacity() - self.read_buf.len() < reserve_step {
                     if self.read_pos > 0 {
                         self.read_buf.copy_within(self.read_pos.., 0);
                         self.read_buf.truncate(unread);
                         self.read_pos = 0;
                     }
-                    self.read_buf.reserve(needed.max(READ_BUF_CHUNK_RESERVE));
+                    self.read_buf.reserve(reserve_step);
                 }
             } else if self.read_buf.capacity() - self.read_buf.len() < 16 * 1024 {
                 if self.read_pos > 0 {
@@ -725,9 +769,12 @@ impl Peer {
         let mut got_verack = false;
         let mut got_version = false;
         while !(got_verack && got_version) {
-            let (command, payload) = timeout_at(deadline, self.read_message())
-                .await
-                .map_err(|_| "peer handshake timed out".to_string())??;
+            let (command, payload) = timeout_at(
+                deadline,
+                self.read_message_with_cap(MAX_HANDSHAKE_PAYLOAD_SIZE),
+            )
+            .await
+            .map_err(|_| "peer handshake timed out".to_string())??;
             match command.as_str() {
                 "version" => {
                     if got_version {
@@ -1460,7 +1507,8 @@ fn parse_version(payload: &[u8]) -> Result<VersionInfo, String> {
         ));
     }
     let ua_bytes = decoder.read_bytes(ua_len).map_err(|err| err.to_string())?;
-    let user_agent = String::from_utf8(ua_bytes).map_err(|err| err.to_string())?;
+    let raw_user_agent = String::from_utf8(ua_bytes).map_err(|err| err.to_string())?;
+    let user_agent = sanitize_terminal_text(&raw_user_agent);
     let start_height = decoder.read_i32_le().map_err(|err| err.to_string())?;
     Ok(VersionInfo {
         version,
@@ -2265,5 +2313,97 @@ mod tests {
         assert_eq!(peer.observed_local_ip(), None);
 
         proxy_task.await.expect("proxy task");
+    }
+
+    #[test]
+    fn parse_version_sanitizes_terminal_controls_and_bidi_overrides() {
+        let mut encoder = Encoder::new();
+        encoder.write_i32_le(PROTOCOL_VERSION);
+        encoder.write_u64_le(NODE_NETWORK);
+        encoder.write_i64_le(1_700_000_000);
+        write_net_addr(&mut encoder, NODE_NETWORK, [0u8; 16], 0);
+        write_net_addr(&mut encoder, NODE_NETWORK, [0u8; 16], 0);
+        encoder.write_u64_le(42);
+        let hostile_ua = "/MagicBean:\x1b[31m9.1.0\u{202E}evil\u{009B}2J\r\n/";
+        encoder.write_varint(hostile_ua.len() as u64);
+        encoder.write_bytes(hostile_ua.as_bytes());
+        encoder.write_i32_le(3_200_000);
+        encoder.write_u8(1);
+
+        let info = parse_version(&encoder.into_inner()).expect("parse hostile version");
+        assert!(!info.user_agent.contains('\x1b'));
+        assert!(!info.user_agent.contains('\u{202E}'));
+        assert!(!info.user_agent.contains('\u{009B}'));
+        assert!(!info.user_agent.contains('\r'));
+        assert!(!info.user_agent.contains('\n'));
+        assert!(info.user_agent.starts_with("/MagicBean:"));
+    }
+
+    #[tokio::test]
+    async fn read_message_rejects_oversized_block_and_handshake_and_avoids_eager_alloc() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        // 1. Oversized block header (> MAX_BLOCK_PAYLOAD_SIZE) is rejected immediately on the
+        //    24-byte header alone without reading or allocating megabytes.
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut header = [0u8; 24];
+            header[0..4].copy_from_slice(&magic);
+            header[4..9].copy_from_slice(b"block");
+            header[16..20].copy_from_slice(&((MAX_BLOCK_PAYLOAD_SIZE as u32) + 1).to_le_bytes());
+            sock.write_all(&header).await.expect("write header");
+        });
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let mut peer = Peer::from_inbound(
+            stream,
+            addr,
+            magic,
+            PeerKind::Block,
+            Arc::new(PeerRegistry::default()),
+            Arc::new(NetTotals::default()),
+        );
+        let err = peer
+            .read_message()
+            .await
+            .expect_err("oversized block must fail");
+        assert!(err.contains("payload too large"));
+        assert!(peer.read_buf.capacity() <= READ_BUF_SHRINK_THRESHOLD);
+        server.await.expect("server");
+
+        // 2. Partial 2 MiB frame header only reserves a bounded chunk rather than eagerly
+        //    allocating the entire declared frame length on EOF.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut header = [0u8; 24];
+            header[0..4].copy_from_slice(&magic);
+            header[4..9].copy_from_slice(b"block");
+            header[16..20].copy_from_slice(&(1_900_000u32).to_le_bytes());
+            sock.write_all(&header).await.expect("write header");
+            drop(sock);
+        });
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let mut peer = Peer::from_inbound(
+            stream,
+            addr,
+            magic,
+            PeerKind::Block,
+            Arc::new(PeerRegistry::default()),
+            Arc::new(NetTotals::default()),
+        );
+        let err = peer
+            .read_message()
+            .await
+            .expect_err("truncated frame must fail with eof");
+        assert!(err.contains("eof"));
+        assert!(
+            peer.read_buf.capacity() <= 256 * 1024,
+            "read_buf eagerly allocated {} bytes for a 24-byte header",
+            peer.read_buf.capacity()
+        );
+        server.await.expect("server");
     }
 }

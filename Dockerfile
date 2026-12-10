@@ -22,7 +22,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
   && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -r -u 10001 -m -d /home/fluxd fluxd
+RUN useradd -r -u 10001 -m -d /home/fluxd fluxd \
+  && mkdir -p /data \
+  && chown fluxd:fluxd /data
 
 COPY --from=builder /src/target/release/fluxd-rust /usr/local/bin/fluxd-rust
 COPY --from=builder /src/target/release/fluxd /usr/local/bin/fluxd

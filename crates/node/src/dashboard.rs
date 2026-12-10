@@ -110,6 +110,19 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
+fn validate_dashboard_host_header(
+    host_header: Option<&str>,
+    bound_addr: SocketAddr,
+) -> Result<(), (&'static str, &'static str)> {
+    let Some(host) = host_header else {
+        return Err(("400 Bad Request", "missing host header"));
+    };
+    if !is_allowed_dashboard_host(host, bound_addr) {
+        return Err(("403 Forbidden", "forbidden host"));
+    }
+    Ok(())
+}
+
 fn is_allowed_dashboard_host(host_header: &str, bound_addr: SocketAddr) -> bool {
     let raw = host_header.trim();
     if raw.is_empty() {
@@ -205,16 +218,10 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
             }
         }
     }
-    if let Some(host) = host_header {
-        if !is_allowed_dashboard_host(host, bound_addr) {
-            let response = build_response(
-                "403 Forbidden",
-                "text/plain; charset=utf-8",
-                "forbidden host",
-            );
-            let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
-            return Ok(());
-        }
+    if let Err((status, message)) = validate_dashboard_host_header(host_header, bound_addr) {
+        let response = build_response(status, "text/plain; charset=utf-8", message);
+        let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
+        return Ok(());
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
@@ -919,6 +926,18 @@ mod tests {
         assert!(is_allowed_dashboard_host("[::1]:8080", loopback));
         assert!(!is_allowed_dashboard_host("evil.example:8080", loopback));
         assert!(!is_allowed_dashboard_host("", loopback));
+        assert_eq!(
+            validate_dashboard_host_header(None, loopback),
+            Err(("400 Bad Request", "missing host header"))
+        );
+        assert_eq!(
+            validate_dashboard_host_header(Some("evil.example:8080"), loopback),
+            Err(("403 Forbidden", "forbidden host"))
+        );
+        assert_eq!(
+            validate_dashboard_host_header(Some("127.0.0.1:8080"), loopback),
+            Ok(())
+        );
         assert!(!DASHBOARD_HTML.contains("fonts.googleapis.com"));
     }
 }

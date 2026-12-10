@@ -40,6 +40,45 @@ const MAX_INBOUND_TX_REQUEST: usize = 2048;
 const INBOUND_RATE_WINDOW_SECS: u64 = 10;
 const INBOUND_MAX_BYTES_SENT_PER_WINDOW: usize = 32 * 1024 * 1024;
 const INBOUND_MAX_BYTES_RECV_PER_WINDOW: usize = 16 * 1024 * 1024;
+const INBOUND_ADDR_BUCKET_MAX: f64 = 1000.0;
+const INBOUND_ADDR_RATE_PER_SEC: f64 = 0.1;
+
+struct InboundAddrRateLimiter {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl InboundAddrRateLimiter {
+    fn new() -> Self {
+        Self::new_at(Instant::now())
+    }
+
+    fn new_at(now: Instant) -> Self {
+        Self {
+            tokens: INBOUND_ADDR_BUCKET_MAX,
+            last_refill: now,
+        }
+    }
+
+    fn allow(&mut self, requested: usize) -> usize {
+        self.allow_at(requested, Instant::now())
+    }
+
+    fn allow_at(&mut self, requested: usize, now: Instant) -> usize {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens =
+                (self.tokens + elapsed * INBOUND_ADDR_RATE_PER_SEC).min(INBOUND_ADDR_BUCKET_MAX);
+            self.last_refill = now;
+        }
+        let available = self.tokens.floor().max(0.0) as usize;
+        let allowed = requested.min(available);
+        self.tokens = (self.tokens - allowed as f64).max(0.0);
+        allowed
+    }
+}
 
 struct InboundRateLimiter {
     window_start: Instant,
@@ -187,6 +226,15 @@ impl InboundMisbehavior {
         }
         self.score = self.score.saturating_add(points);
         if self.score >= INBOUND_MISBEHAVIOR_BAN_THRESHOLD {
+            if self.remote_ip.is_loopback() {
+                log_warn!(
+                    "Disconnecting loopback inbound peer {} without IP ban (misbehavior={}: {})",
+                    self.remote_ip,
+                    self.score,
+                    reason
+                );
+                return Err(format!("inbound peer disconnected ({reason})"));
+            }
             self.peer_book
                 .ban_ip_for(self.remote_ip, INBOUND_MISBEHAVIOR_BAN_SECS);
             log_warn!(
@@ -401,6 +449,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     let mut peer_wants_cmpct_hb = false;
     let mut sent_getaddr = false;
     let mut limiter = InboundRateLimiter::new();
+    let mut addr_limiter = InboundAddrRateLimiter::new();
     let mut misbehavior = InboundMisbehavior::new(remote_addr.ip(), peer_book);
 
     let _ = peer
@@ -443,6 +492,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                 handle_inbound_message(
                     &mut peer,
                     &mut limiter,
+                    &mut addr_limiter,
                     &mut misbehavior,
                     remote_addr,
                     &command,
@@ -539,6 +589,7 @@ async fn announce_block_limited<S: KeyValueStore>(
 async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
+    addr_limiter: &mut InboundAddrRateLimiter,
     misbehavior: &mut InboundMisbehavior,
     remote_addr: SocketAddr,
     command: &str,
@@ -586,7 +637,13 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
         }
         "addr" => match parse_addr(payload) {
             Ok(addrs) => {
-                let inserted = addr_book.insert_many(addrs);
+                let mut routable: Vec<SocketAddr> = addrs
+                    .into_iter()
+                    .filter(|addr| crate::is_routable_peer_addr(*addr, params.default_port))
+                    .collect();
+                let allowed = addr_limiter.allow(routable.len());
+                routable.truncate(allowed);
+                let inserted = addr_book.insert_many(routable);
                 if inserted > 0 {
                     log_debug!(
                         "Addr discovery: learned {} addrs from {} (inbound)",
@@ -601,7 +658,13 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
         },
         "addrv2" => match parse_addrv2(payload) {
             Ok(addrs) => {
-                let inserted = addr_book.insert_many(addrs);
+                let mut routable: Vec<SocketAddr> = addrs
+                    .into_iter()
+                    .filter(|addr| crate::is_routable_peer_addr(*addr, params.default_port))
+                    .collect();
+                let allowed = addr_limiter.allow(routable.len());
+                routable.truncate(allowed);
+                let inserted = addr_book.insert_many(routable);
                 if inserted > 0 {
                     log_debug!(
                         "Addr discovery: learned {} addrv2 addrs from {} (inbound)",
@@ -1413,5 +1476,33 @@ mod tests {
             .expect_err("must ban at threshold");
         assert!(err.contains("banned"));
         assert!(book.is_ip_banned(ip));
+    }
+
+    #[test]
+    fn loopback_inbound_misbehavior_disconnects_without_ip_ban() {
+        let book = Arc::new(crate::peer_book::HeaderPeerBook::default());
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut misbehavior = InboundMisbehavior::new(loopback, Arc::clone(&book));
+        let now = Instant::now();
+        let err = misbehavior
+            .record_at(120, "tor hidden service abuse", now)
+            .expect_err("loopback misbehaving peer must still disconnect");
+        assert!(err.contains("disconnected"));
+        assert!(
+            !book.is_ip_banned(loopback),
+            "loopback proxy/Tor endpoint must never be IP-banned"
+        );
+    }
+
+    #[test]
+    fn inbound_addr_rate_limiter_enforces_token_bucket() {
+        let start = Instant::now();
+        let mut limiter = InboundAddrRateLimiter::new_at(start);
+        assert_eq!(limiter.allow_at(600, start), 600);
+        assert_eq!(limiter.allow_at(600, start), 400);
+        assert_eq!(limiter.allow_at(100, start), 0);
+        // After 50s at 0.1 addr/s, 5 tokens refill.
+        assert_eq!(limiter.allow_at(20, start + Duration::from_secs(50)), 5);
+        assert_eq!(limiter.allow_at(20, start + Duration::from_secs(50)), 0);
     }
 }

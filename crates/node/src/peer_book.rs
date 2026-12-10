@@ -408,15 +408,7 @@ impl HeaderPeerBook {
             banned: entries,
         };
         let json = serde_json::to_vec_pretty(&file).map_err(|err| err.to_string())?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, json).map_err(|err| err.to_string())?;
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path).map_err(|err| err.to_string())?;
-        }
+        crate::wallet::write_private_file_atomic(path, &json).map_err(|err| err.to_string())?;
         Ok(())
     }
 }
