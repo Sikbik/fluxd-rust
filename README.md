@@ -44,13 +44,13 @@ cargo install --path crates/node --bins --locked
 ### 2. Everyday Commands
 
 ```bash
-# Start full node with the interactive mouse-enabled TUI
-fluxd-rust start
+# Launch the node directly in the interactive mouse-enabled TUI (or auto-attach if already running)
+fluxd-rust
 
 # Start silently in the background (with local dashboard & TUI attach enabled)
 fluxd-rust start -d
 
-# Attach the live TUI to an already-running background daemon (live stats, logs & SSP QR)
+# Explicitly attach the live TUI to an already-running background daemon
 fluxd-rust tui
 
 # Check sync progress, peers, and health in the terminal

@@ -58,7 +58,7 @@ use crate::coin_control::{
 use crate::fee_estimator::FeeEstimator;
 use crate::mempool::Mempool;
 use crate::mempool::MempoolPolicy;
-use crate::p2p::{NetTotals, PeerKind, PeerRegistry, TransportVersion};
+use crate::p2p::{sanitize_terminal_text, NetTotals, PeerKind, PeerRegistry, TransportVersion};
 use crate::splash::{
     self, SplashCache, SplashPaletteMode, SplashRenderParams, SPLASH_DURATION,
     SPLASH_FRAME_INTERVAL,
@@ -838,6 +838,9 @@ enum CommandAction {
     WalletNewSapling,
     WalletToggleQr,
     WalletToggleCoinControl,
+    WalletOpenTxSimulate,
+    WalletTogglePqTimelock,
+    OpenLocalExplorer,
     LogsClear,
     LogsPause,
     LogsFollow,
@@ -935,6 +938,30 @@ const COMMANDS: &[CommandSpec] = &[
         category: "Quick",
         quick: true,
         action: CommandAction::ToggleSetup,
+    },
+    CommandSpec {
+        command: "/simulate",
+        aliases: &["/sim", "/dryrun"],
+        description: "Consensus VM transaction dry-run simulator",
+        category: "Wallet",
+        quick: true,
+        action: CommandAction::WalletOpenTxSimulate,
+    },
+    CommandSpec {
+        command: "/timelock",
+        aliases: &["/tl", "/inherit", "/clawback"],
+        description: "Post Quantum Time-Locked Vaults & alarms",
+        category: "Wallet",
+        quick: false,
+        action: CommandAction::WalletTogglePqTimelock,
+    },
+    CommandSpec {
+        command: "/explorer",
+        aliases: &["/exp"],
+        description: "Open built-in local PoN explorer (loopback)",
+        category: "Quick",
+        quick: false,
+        action: CommandAction::OpenLocalExplorer,
     },
     CommandSpec {
         command: "/quit",
@@ -1922,6 +1949,8 @@ enum UiButtonAction {
     ToggleAdvanced,
     ToggleMouse,
     ToggleRail,
+    ToggleOnionReveal,
+    OpenLocalExplorer,
     PromptQuit,
     ConfirmQuit,
     CancelQuit,
@@ -1946,6 +1975,9 @@ enum UiButtonAction {
     WalletToggleCoinControl,
     WalletToggleAutoLock,
     WalletClearSelectedInputs,
+    WalletOpenTxSimulate,
+    PqToggleTimelock,
+    PqSelectTimelockVault(usize),
     /// Index into `TuiState::wallet_utxos`.
     WalletSelectUtxo(usize),
     /// Index into `TuiState::wallet_addresses`.
@@ -1990,6 +2022,8 @@ enum UiButtonAction {
     SetupSetNetwork(u8),
     SetupSetProfile(u8),
     SetupSetTor(bool),
+    SetupSetTorListen(bool),
+    SetupSetBlockFilterIndex(bool),
     SetupLeadDec,
     SetupLeadInc,
     SetupLeadToggle,
@@ -2353,6 +2387,7 @@ enum InputKind {
     Amount,
     Label,
     Seed,
+    Hex,
     Confirm,
 }
 
@@ -2365,6 +2400,7 @@ impl InputKind {
             InputKind::Amount => 24,
             InputKind::Label => 64,
             InputKind::Seed => 400,
+            InputKind::Hex => 200_000,
             InputKind::Confirm => 255,
         }
     }
@@ -2374,6 +2410,7 @@ impl InputKind {
             InputKind::Address => ch.is_ascii_alphanumeric(),
             InputKind::Amount => ch.is_ascii_digit() || (ch == '.' && !current.contains('.')),
             InputKind::Seed => ch.is_ascii_alphanumeric() || ch == ' ',
+            InputKind::Hex => ch.is_ascii_hexdigit(),
             InputKind::Command | InputKind::Search | InputKind::Label | InputKind::Confirm => {
                 !ch.is_control()
             }
@@ -2512,6 +2549,18 @@ fn execute_ui_click(
         UiButtonAction::ToggleAdvanced => state.toggle_advanced(),
         UiButtonAction::ToggleMouse => toggle_mouse_capture(state)?,
         UiButtonAction::ToggleRail => state.toggle_rail(),
+        UiButtonAction::ToggleOnionReveal => {
+            state.onion_revealed = !state.onion_revealed;
+            state.toast(
+                ToastTone::Info,
+                if state.onion_revealed {
+                    "Tor v3 hidden service address revealed (click Hide before screenshotting)"
+                } else {
+                    "Tor v3 hidden service address redacted"
+                },
+            );
+        }
+        UiButtonAction::OpenLocalExplorer => open_local_explorer_feedback(state),
         UiButtonAction::PromptQuit => {
             if state.is_remote {
                 let _ = shutdown_tx.send(true);
@@ -2577,6 +2626,38 @@ fn execute_ui_click(
             if !state.wallet_selected_inputs.is_empty() {
                 state.wallet_selected_inputs.clear();
                 state.toast(ToastTone::Info, "Cleared selected UTXOs");
+            }
+        }
+        UiButtonAction::WalletOpenTxSimulate => open_tx_simulate_modal(state),
+        UiButtonAction::PqToggleTimelock => {
+            state.set_screen(Screen::Wallet);
+            state.set_wallet_mode(WalletMode::PqVault);
+            state.pq_timelock_open = !state.pq_timelock_open;
+            state.wallet_force_refresh = true;
+            if state.pq_timelock_open {
+                let tip = state
+                    .last_snapshot
+                    .as_ref()
+                    .map(|s| s.best_block_height)
+                    .unwrap_or(0);
+                state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
+                    &state.data_dir,
+                    wallet_ops.map(|ops| ops.mempool),
+                    tip,
+                    unix_seconds(),
+                );
+                state.pq_timelock_selected = state
+                    .pq_timelock_selected
+                    .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
+            }
+        }
+        UiButtonAction::PqSelectTimelockVault(index) => {
+            if let Some(row) = state.pq_timelock_snapshot.rows.get(index) {
+                state.pq_timelock_selected = index;
+                let addr = row.address.clone();
+                if link_click {
+                    explorer_feedback(state, &explorer_address_url(&addr));
+                }
             }
         }
         UiButtonAction::WalletSelectUtxo(index) => {
@@ -2721,6 +2802,16 @@ fn execute_ui_click(
                 setup.set_tor(enabled);
             }
             spawn_tor_probe(state);
+        }
+        UiButtonAction::SetupSetTorListen(enabled) => {
+            if let Some(setup) = state.setup.as_mut() {
+                setup.set_tor_listen(enabled);
+            }
+        }
+        UiButtonAction::SetupSetBlockFilterIndex(enabled) => {
+            if let Some(setup) = state.setup.as_mut() {
+                setup.set_block_filter_index(enabled);
+            }
         }
         UiButtonAction::SetupLeadDec => {
             if let Some(setup) = state.setup.as_mut() {
@@ -2873,6 +2964,76 @@ fn open_send_modal(state: &mut TuiState) {
 
 /// Watch-only import belongs to the Standard (t/z) wallet only; the 2-of-2 and Post Quantum
 /// Hash Vault modes never open it.
+fn open_local_explorer_feedback(state: &mut TuiState) {
+    let has_candidate = state
+        .last_snapshot
+        .as_ref()
+        .and_then(|snap| snap.dashboard_addr.as_deref())
+        .is_some()
+        || (state.is_remote && state.remote_endpoint.is_some());
+    if !has_candidate {
+        state.toast(
+            ToastTone::Warning,
+            "Local explorer not running (start with --dashboard-addr 127.0.0.1:18080)",
+        );
+        return;
+    }
+    let Some(url) = state.local_explorer_url() else {
+        state.toast(
+            ToastTone::Warning,
+            "Refused to open non-loopback explorer address (bind to 127.0.0.1 or ::1)",
+        );
+        return;
+    };
+    match open_or_copy_url(&url) {
+        Some(msg) => state.toast(ToastTone::Success, format!("{msg}: {url}")),
+        None => state.toast(ToastTone::Info, format!("Local explorer: {url}")),
+    }
+}
+
+fn open_tx_simulate_modal(state: &mut TuiState) {
+    state.tx_sim_result = None;
+    state.tx_sim_error = None;
+    state.wallet_modal = Some(WalletModal::TxSimulate);
+}
+
+fn submit_tx_simulate(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.tx_sim_error = Some(
+            "Remote attach mode: dry-run simulation needs the in-process TUI or `fluxd-rust tx simulate`."
+                .to_string(),
+        );
+        state.tx_sim_result = None;
+        return;
+    };
+    let raw_hex = state.tx_sim_hex_input.clone();
+    match crate::tui_features::run_tx_dry_run_hex(
+        &raw_hex,
+        ops.chainstate,
+        ops.mempool,
+        ops.chain_params,
+        ops.mempool_policy,
+    ) {
+        Ok(summary) => {
+            state.tx_sim_error = None;
+            let pass = summary.standard_valid && summary.consensus_valid;
+            state.toast(
+                if pass {
+                    ToastTone::Success
+                } else {
+                    ToastTone::Warning
+                },
+                format!("VM Dry-Run: {}", summary.verdict),
+            );
+            state.tx_sim_result = Some(summary);
+        }
+        Err(err) => {
+            state.tx_sim_result = None;
+            state.tx_sim_error = Some(err);
+        }
+    }
+}
+
 fn open_watch_modal(state: &mut TuiState) {
     if state.wallet_mode != WalletMode::Standard {
         state.wallet_status = Some(format!(
@@ -3029,6 +3190,25 @@ fn run_command(
             state.set_wallet_mode(WalletMode::Standard);
             state.toggle_wallet_coin_control();
         }
+        CommandAction::WalletOpenTxSimulate => open_tx_simulate_modal(state),
+        CommandAction::WalletTogglePqTimelock => {
+            state.set_screen(Screen::Wallet);
+            state.set_wallet_mode(WalletMode::PqVault);
+            state.pq_timelock_open = true;
+            state.wallet_force_refresh = true;
+            let tip = state
+                .last_snapshot
+                .as_ref()
+                .map(|s| s.best_block_height)
+                .unwrap_or(0);
+            state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
+                &state.data_dir,
+                wallet_ops.map(|ops| ops.mempool),
+                tip,
+                unix_seconds(),
+            );
+        }
+        CommandAction::OpenLocalExplorer => open_local_explorer_feedback(state),
         CommandAction::Hint(message) => state.toast(ToastTone::Info, message),
     }
     Ok(false)
@@ -3052,6 +3232,7 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         },
         Some(WalletModal::PqRecover) => submit_pq_recover(state, wallet_ops),
         Some(WalletModal::ImportWatch) => submit_import_watch(state, wallet_ops),
+        Some(WalletModal::TxSimulate) => submit_tx_simulate(state, wallet_ops),
         Some(WalletModal::ConfirmCollateralUnlock) => {
             tui_wallet_confirm_unlock_collateral(state, wallet_ops);
         }
@@ -5232,6 +5413,7 @@ enum WalletModal {
     PqRecover,
     ImportWatch,
     ConfirmCollateralUnlock,
+    TxSimulate,
 }
 
 #[derive(Clone, Debug)]
@@ -5434,6 +5616,8 @@ const SETUP_WIZARD_KEYS: &[&str] = &[
     "rpcuser",
     "rpcpassword",
     "tor",
+    "torlisten",
+    "blockfilterindex",
 ];
 
 /// Key of an active `flux.conf` directive (`None` for blanks and comments), parsed the same way
@@ -5565,6 +5749,10 @@ struct SetupWizard {
     show_pass: bool,
     /// Tor privacy toggle (`tor=1` in `flux.conf`).
     tor_enabled: bool,
+    /// Auto Tor v3 hidden service listener (`torlisten=1` in `flux.conf`).
+    tor_listen_enabled: bool,
+    /// BIP 157/158 compact block filters (`blockfilterindex=1` in `flux.conf`).
+    block_filter_index_enabled: bool,
     /// Operator-managed `proxy=` directive, if any. It is preserved as-is and takes precedence
     /// over `tor=` in the daemon.
     custom_proxy: Option<String>,
@@ -5589,6 +5777,8 @@ impl SetupWizard {
             rpc_pass: String::new(),
             show_pass: false,
             tor_enabled: false,
+            tor_listen_enabled: false,
+            block_filter_index_enabled: false,
             custom_proxy: None,
             tor_probe: TorProbe::Unknown,
             status: None,
@@ -5628,6 +5818,36 @@ impl SetupWizard {
 
     fn toggle_tor(&mut self) {
         self.set_tor(!self.tor_enabled);
+    }
+
+    fn set_tor_listen(&mut self, enabled: bool) {
+        self.tor_listen_enabled = enabled;
+        self.status = Some(if enabled {
+            "Tor v3 hidden service ON: press w to write torlisten=1 (applies on restart)"
+                .to_string()
+        } else {
+            "Tor v3 hidden service OFF: press w to remove torlisten= (applies on restart)"
+                .to_string()
+        });
+    }
+
+    fn toggle_tor_listen(&mut self) {
+        self.set_tor_listen(!self.tor_listen_enabled);
+    }
+
+    fn set_block_filter_index(&mut self, enabled: bool) {
+        self.block_filter_index_enabled = enabled;
+        self.status = Some(if enabled {
+            "BIP 157/158 filters ON: press w to write blockfilterindex=1 (applies on restart)"
+                .to_string()
+        } else {
+            "BIP 157/158 filters OFF: press w to remove blockfilterindex= (applies on restart)"
+                .to_string()
+        });
+    }
+
+    fn toggle_block_filter_index(&mut self) {
+        self.set_block_filter_index(!self.block_filter_index_enabled);
     }
 
     fn refresh_data_sets(&mut self) {
@@ -5783,6 +6003,9 @@ impl SetupWizard {
             self.rpc_pass = pass;
         }
         self.tor_enabled = last("tor").is_some_and(|value| conf_bool(&value));
+        self.tor_listen_enabled = last("torlisten").is_some_and(|value| conf_bool(&value));
+        self.block_filter_index_enabled =
+            last("blockfilterindex").is_some_and(|value| conf_bool(&value));
         self.custom_proxy = last("proxy").filter(|value| !value.trim().is_empty());
     }
 
@@ -6217,6 +6440,12 @@ impl SetupWizard {
         if self.tor_enabled {
             writeln!(&mut contents, "tor=1").ok();
         }
+        if self.tor_listen_enabled {
+            writeln!(&mut contents, "torlisten=1").ok();
+        }
+        if self.block_filter_index_enabled {
+            writeln!(&mut contents, "blockfilterindex=1").ok();
+        }
         writeln!(&mut contents).ok();
         writeln!(&mut contents, "rpcuser={}", self.rpc_user).ok();
         writeln!(&mut contents, "rpcpassword={}", self.rpc_pass).ok();
@@ -6332,6 +6561,7 @@ struct TuiState {
     setup_open: bool,
     advanced: bool,
     is_remote: bool,
+    remote_endpoint: Option<String>,
     local_ssp_enabled: bool,
     /// Explicit telemetry-rail visibility chosen with `b`; `None` follows the breakpoint default.
     rail_override: Option<bool>,
@@ -6468,6 +6698,16 @@ struct TuiState {
     hit: FrameHitMap,
     hovered_button: Option<UiButtonAction>,
     hovered_rect: Option<Rect>,
+    /// Whether the operator explicitly revealed the in-process Tor v3 `.onion` address.
+    onion_revealed: bool,
+    /// Sub-view inside `WalletMode::PqVault` showing Inheritance & Clawback timelock vaults.
+    pq_timelock_open: bool,
+    pq_timelock_snapshot: crate::tui_features::TimelockSnapshot,
+    pq_timelock_selected: usize,
+    /// Consensus VM transaction dry-run simulator modal input and latest report.
+    tx_sim_hex_input: String,
+    tx_sim_result: Option<crate::tui_features::TxSimSummary>,
+    tx_sim_error: Option<String>,
 }
 
 impl TuiState {
@@ -6481,6 +6721,7 @@ impl TuiState {
             setup_open: false,
             advanced: false,
             is_remote: false,
+            remote_endpoint: None,
             local_ssp_enabled: false,
             rail_override: None,
             frame_size: (120, 32),
@@ -6603,7 +6844,32 @@ impl TuiState {
             hit: FrameHitMap::default(),
             hovered_button: None,
             hovered_rect: None,
+            onion_revealed: false,
+            pq_timelock_open: false,
+            pq_timelock_snapshot: crate::tui_features::TimelockSnapshot::default(),
+            pq_timelock_selected: 0,
+            tx_sim_hex_input: String::new(),
+            tx_sim_result: None,
+            tx_sim_error: None,
         }
+    }
+
+    fn local_explorer_url(&self) -> Option<String> {
+        let bind = self
+            .last_snapshot
+            .as_ref()
+            .and_then(|snap| snap.dashboard_addr.as_deref())
+            .or_else(|| {
+                if self.is_remote {
+                    self.remote_endpoint
+                        .as_deref()
+                        .map(|ep| ep.strip_prefix("http://").unwrap_or(ep))
+                        .and_then(|ep| ep.split('/').next())
+                } else {
+                    None
+                }
+            })?;
+        crate::tui_features::safe_local_explorer_url(bind)
     }
 
     // --- layers -----------------------------------------------------------------------------
@@ -6660,6 +6926,9 @@ impl TuiState {
                     }
                 })
             }
+            Layer::Wallet(WalletModal::TxSimulate) => {
+                Some((InputKind::Hex, &mut self.tx_sim_hex_input))
+            }
             Layer::Wallet(WalletModal::PqSeed)
             | Layer::Wallet(WalletModal::ConfirmCollateralUnlock)
             | Layer::Qr
@@ -6693,6 +6962,11 @@ impl TuiState {
             }
             Layer::Wallet(WalletModal::ConfirmCollateralUnlock) => {
                 self.wallet_confirm_unlock_collateral = None;
+                self.wallet_modal = None;
+            }
+            Layer::Wallet(WalletModal::TxSimulate) => {
+                self.tx_sim_result = None;
+                self.tx_sim_error = None;
                 self.wallet_modal = None;
             }
             Layer::Wallet(_) => self.wallet_modal = None,
@@ -7191,6 +7465,22 @@ impl TuiState {
                     }
                 }
             }
+            WalletMode::PqVault if self.pq_timelock_open => {
+                let row = self
+                    .pq_timelock_snapshot
+                    .rows
+                    .get(self.pq_timelock_selected)?;
+                let kind_label = match row.kind {
+                    crate::pq_timelock::PqTimelockVaultKind::Inheritance => "Inheritance",
+                    crate::pq_timelock::PqTimelockVaultKind::Clawback => "Clawback",
+                };
+                let label = if row.expired {
+                    format!("Timelock {kind_label} (EXPIRED · DO NOT DEPOSIT)")
+                } else {
+                    format!("Timelock {kind_label}")
+                };
+                Some((label, row.address.clone()))
+            }
             WalletMode::PqVault => {
                 let rec = self.selected_pq_vault()?;
                 if rec.archived {
@@ -7584,6 +7874,13 @@ impl TuiState {
     }
 
     fn pq_move_selection(&mut self, delta: isize) {
+        if self.pq_timelock_open {
+            let max = self.pq_timelock_snapshot.rows.len().saturating_sub(1) as isize;
+            self.pq_timelock_selected = (self.pq_timelock_selected as isize)
+                .saturating_add(delta)
+                .clamp(0, max.max(0)) as usize;
+            return;
+        }
         let max = self.visible_pq_vault_indices().len().saturating_sub(1) as isize;
         self.pq_selected = (self.pq_selected as isize)
             .saturating_add(delta)
@@ -8273,6 +8570,17 @@ pub fn run_tui(
                     .as_ref()
                     .map(|snap| snap.best_block_height);
                 if let Some(runtime) = runtime.as_ref() {
+                    if state.wallet_mode == WalletMode::PqVault && state.pq_timelock_open {
+                        state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
+                            &state.data_dir,
+                            Some(runtime.mempool.as_ref()),
+                            tip_height.unwrap_or(0),
+                            unix_seconds(),
+                        );
+                        state.pq_timelock_selected = state
+                            .pq_timelock_selected
+                            .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
+                    }
                     match refresh_wallet_details(
                         runtime.chainstate.as_ref(),
                         runtime.mempool.as_ref(),
@@ -8541,6 +8849,7 @@ pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> 
 
     let mut state = TuiState::new();
     state.is_remote = true;
+    state.remote_endpoint = Some(endpoint.clone());
     // Attach mode is strictly read-only for wallets and vaults so it never writes unencrypted
     // seeds beside an encrypted daemon wallet or issues direct relay traffic behind a TOR badge.
     state.local_ssp_enabled = false;
@@ -9666,6 +9975,18 @@ fn handle_setup_key(
             spawn_tor_probe(state);
             return;
         }
+        KeyCode::Char('o') => {
+            if let Some(setup) = state.setup.as_mut() {
+                setup.toggle_tor_listen();
+            }
+            return;
+        }
+        KeyCode::Char('f') => {
+            if let Some(setup) = state.setup.as_mut() {
+                setup.toggle_block_filter_index();
+            }
+            return;
+        }
         KeyCode::Enter => UiButtonAction::SetupApply,
         KeyCode::Char('r') => UiButtonAction::SetupRescan,
         KeyCode::Char('d') => UiButtonAction::SetupDelete,
@@ -9889,7 +10210,26 @@ fn handle_base_key(
         KeyCode::Char('k') => {
             if on_wallet && state.wallet_mode == WalletMode::SspMultisig {
                 tui_ssp_cycle_qr(state);
+            } else if on_wallet && state.wallet_mode == WalletMode::PqVault {
+                state.pq_timelock_open = !state.pq_timelock_open;
+                state.wallet_force_refresh = true;
+                if state.pq_timelock_open {
+                    let tip = state
+                        .last_snapshot
+                        .as_ref()
+                        .map(|s| s.best_block_height)
+                        .unwrap_or(0);
+                    state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
+                        &state.data_dir,
+                        wallet_ops.map(|ops| ops.mempool),
+                        tip,
+                        unix_seconds(),
+                    );
+                }
             }
+        }
+        KeyCode::Char('m') if on_wallet || state.screen == Screen::Mempool => {
+            open_tx_simulate_modal(state);
         }
         KeyCode::Enter => {
             if on_wallet {
@@ -10425,6 +10765,9 @@ fn draw(
         Layer::Wallet(WalletModal::ImportWatch) => draw_wallet_import_watch_modal(frame, state),
         Layer::Wallet(WalletModal::ConfirmCollateralUnlock) => {
             draw_wallet_confirm_collateral_unlock_modal(frame, state);
+        }
+        Layer::Wallet(WalletModal::TxSimulate) => {
+            draw_wallet_tx_simulate_modal(frame, state);
         }
     }
 
@@ -11205,7 +11548,23 @@ fn draw_rail(
             bar_w,
             load_color(pool_ratio),
         )));
-        if meters_inner.height >= 5 && bar_w >= 12 {
+        if snapshot.assumeutxo_mismatch {
+            lines.push(Line::from(Span::styled(
+                shorten("! ASSUMEUTXO MISMATCH · FAIL-CLOSED", bar_w),
+                style_error(),
+            )));
+        } else if snapshot.assumeutxo_verified == Some(false) {
+            if let Some(p) = snapshot.assumeutxo_progress {
+                lines.push(spread_line(
+                    "AssumeUTXO BG",
+                    style_muted(),
+                    &format!("{:.1}%", (p.clamp(0.0, 1.0)) * 100.0),
+                    fg_bold(theme.success),
+                    bar_w,
+                ));
+                lines.push(Line::from(render_block_gauge(p, bar_w, theme.success)));
+            }
+        } else if meters_inner.height >= 5 && bar_w >= 12 {
             // Live single-row Braille pulse showing recent block/sync cadence.
             let pulse_vals: Vec<f64> = if !state.recent_blocks.is_empty() {
                 state
@@ -11413,6 +11772,67 @@ fn draw_rail(
             None => vec![Span::styled("clearnet", style_muted())],
         },
     ));
+    let local_onion_opt = state
+        .last_snapshot
+        .as_ref()
+        .and_then(|s| s.local_onion.clone());
+    if let Some(onion) = local_onion_opt {
+        let safe_onion = sanitize_terminal_text(&onion);
+        let shown_onion = if state.onion_revealed {
+            safe_onion
+        } else {
+            crate::tui_features::format_redacted_onion(&safe_onion)
+        };
+        let onion_y = fn_inner.y + lines.len() as u16;
+        if onion_y < fn_inner.bottom() {
+            let mut row = PillRow::new(Rect::new(fn_inner.x, onion_y, fn_inner.width, 1));
+            row.text(pad_right("Onion", label_w), style_muted());
+            let pill_label = if state.onion_revealed { "Hide" } else { "Show" };
+            let max_onion_w =
+                (fn_inner.width as usize).saturating_sub(label_w + pill_label.len() + 4);
+            row.text(
+                format!("{} ", shorten(&shown_onion, max_onion_w)),
+                style_violet(),
+            );
+            row.pill(
+                state,
+                pill_label,
+                UiButtonAction::ToggleOnionReveal,
+                PillTone::Normal,
+            );
+            lines.push(row.line());
+        }
+    }
+    if state.advanced {
+        if let Some(snap) = state.last_snapshot.as_ref() {
+            let mut svc_parts: Vec<&str> = Vec::new();
+            if snap.dashboard_addr.is_some() {
+                svc_parts.push("Explorer");
+            }
+            if snap.electrum_enabled {
+                svc_parts.push("Electrum");
+            }
+            if snap.esplora_enabled {
+                svc_parts.push("Esplora");
+            }
+            if snap.block_filter_index_enabled {
+                svc_parts.push("BIP157");
+            }
+            let svc_text = if svc_parts.is_empty() {
+                "RPC only".to_string()
+            } else {
+                svc_parts.join(" · ")
+            };
+            lines.push(kv_line(
+                "Services",
+                label_w,
+                vec![Span::styled(
+                    shorten(&svc_text, (fn_inner.width as usize).saturating_sub(label_w)),
+                    fg(theme.accent),
+                )],
+            ));
+        }
+    }
 
     if fn_inner.height as usize > lines.len() + 1 {
         lines.push(Line::raw(""));
@@ -11442,6 +11862,14 @@ fn draw_rail(
                 PillTone::Normal
             };
             row.pill(state, label, action, tone);
+        }
+        if state.local_explorer_url().is_some() {
+            row.pill(
+                state,
+                "↗ Exp",
+                UiButtonAction::OpenLocalExplorer,
+                PillTone::Normal,
+            );
         }
         lines.push(row.line());
     }
@@ -12045,6 +12473,42 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
             row.text("t", style_faint());
             stack.push(row.line());
         }
+        if let Some(rect) = stack.next_row() {
+            let mut row = PillRow::new(rect);
+            row.text(pad_right("Tor Onion", label_w), style_muted());
+            row.pill(
+                state,
+                "Off",
+                UiButtonAction::SetupSetTorListen(false),
+                tone_if(!setup.tor_listen_enabled, PillTone::Active),
+            );
+            row.pill(
+                state,
+                "Auto v3",
+                UiButtonAction::SetupSetTorListen(true),
+                tone_if(setup.tor_listen_enabled, PillTone::Violet),
+            );
+            row.text("o", style_faint());
+            stack.push(row.line());
+        }
+        if let Some(rect) = stack.next_row() {
+            let mut row = PillRow::new(rect);
+            row.text(pad_right("Filters", label_w), style_muted());
+            row.pill(
+                state,
+                "Off",
+                UiButtonAction::SetupSetBlockFilterIndex(false),
+                tone_if(!setup.block_filter_index_enabled, PillTone::Active),
+            );
+            row.pill(
+                state,
+                "BIP 157/158",
+                UiButtonAction::SetupSetBlockFilterIndex(true),
+                tone_if(setup.block_filter_index_enabled, PillTone::Active),
+            );
+            row.text("f", style_faint());
+            stack.push(row.line());
+        }
         let (probe_text, probe_style) = match &setup.tor_probe {
             TorProbe::Reachable(addr) => (
                 format!("● Tor SOCKS5 reachable at {addr}"),
@@ -12451,14 +12915,27 @@ fn draw_sync_hero(frame: Frame<'_, '_>, state: &TuiState, summary: &PeerSummary,
         spread_line(&left, style_value(), &right, fg_bold(accent), width),
         Line::from(render_block_gauge(ratio, width, accent)),
     ];
-    if let Some(err) = state.last_error.as_ref() {
+    if snapshot.assumeutxo_mismatch {
+        lines.push(Line::from(Span::styled(
+            shorten(
+                "! ASSUMEUTXO MISMATCH: fail-closed shutdown active · wipe db/, blocks/, assumeutxo-verify/ & resync",
+                width,
+            ),
+            style_error(),
+        )));
+    } else if let Some(err) = state.last_error.as_ref() {
         lines.push(Line::from(Span::styled(
             shorten(&format!("Error: {err}"), width),
             style_error(),
         )));
     } else {
+        let au_tag = match (snapshot.assumeutxo_verified, snapshot.assumeutxo_progress) {
+            (Some(true), _) => " · AssumeUTXO ✓".to_string(),
+            (Some(false), Some(p)) => format!(" · AssumeUTXO {:.1}%", p.clamp(0.0, 1.0) * 100.0),
+            _ => String::new(),
+        };
         let vitals = format!(
-            "gap {} · {} b/s · {} h/s · {} peers ({}↑ {}↓) · RSS {}",
+            "gap {} · {} b/s · {} h/s · {} peers ({}↑ {}↓) · RSS {}{au_tag}",
             fmt_int(snapshot.header_gap.max(0)),
             format_rate(state.blocks_per_sec.unwrap_or(0.0)),
             format_rate(state.headers_per_sec.unwrap_or(0.0)),
@@ -14553,7 +15030,7 @@ fn draw_stats_latency(frame: Frame<'_, '_>, snapshot: Option<&StatsSnapshot>, ar
     render_lines(frame, inner, lines, style_panel());
 }
 
-fn draw_stats_chain(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_stats_chain(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let block = panel_block("Chain & Consensus");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -14630,6 +15107,82 @@ fn draw_stats_chain(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
                     style_muted(),
                 )],
             ));
+            let filters_str = if snapshot.block_filter_index_enabled {
+                match snapshot.block_filter_index_height {
+                    Some(h) => format!("BIP157 #{}", fmt_int(i64::from(h))),
+                    None => "BIP157 indexing".to_string(),
+                }
+            } else {
+                "BIP157 off".to_string()
+            };
+            let electrum_str = if snapshot.electrum_enabled {
+                snapshot
+                    .electrum_addr
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .unwrap_or_else(|| "enabled".to_string())
+            } else {
+                "off".to_string()
+            };
+            let esplora_str = if snapshot.esplora_enabled {
+                snapshot
+                    .esplora_addr
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .unwrap_or_else(|| "enabled".to_string())
+            } else {
+                "off".to_string()
+            };
+            lines.push(kv_line(
+                "Electrum",
+                label_w,
+                vec![Span::styled(
+                    shorten(&electrum_str, value_w),
+                    if snapshot.electrum_enabled {
+                        style_accent()
+                    } else {
+                        style_muted()
+                    },
+                )],
+            ));
+            lines.push(kv_line(
+                "Esplora",
+                label_w,
+                vec![Span::styled(
+                    shorten(&esplora_str, value_w),
+                    if snapshot.esplora_enabled {
+                        style_accent()
+                    } else {
+                        style_muted()
+                    },
+                )],
+            ));
+            lines.push(kv_line(
+                "Filters",
+                label_w,
+                vec![Span::styled(
+                    shorten(&filters_str, value_w),
+                    if snapshot.block_filter_index_enabled {
+                        style_accent()
+                    } else {
+                        style_muted()
+                    },
+                )],
+            ));
+            if let Some(url) = state.local_explorer_url() {
+                let row_y = inner.y + lines.len() as u16;
+                if row_y < inner.bottom() {
+                    let mut row = PillRow::new(Rect::new(inner.x, row_y, inner.width, 1));
+                    row.text(pad_right("Explorer", label_w), style_muted());
+                    row.pill(
+                        state,
+                        &format!("↗ Open {url}"),
+                        UiButtonAction::OpenLocalExplorer,
+                        PillTone::Active,
+                    );
+                    lines.push(row.line());
+                }
+            }
         }
         None => lines.push(Line::from(Span::styled(
             "Waiting for chain stats...",
@@ -14641,7 +15194,7 @@ fn draw_stats_chain(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
 
 /// Stats tab: supply by pool (Transparent, Sprout, Sapling with an explicit legend), validation
 /// latency by stage, and chain / consensus facts.
-fn draw_stats(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_stats(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     if area.width < 24 || area.height < 6 {
         return;
     }
@@ -15263,6 +15816,40 @@ fn draw_db_engine(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             ),
         ],
     ));
+    let filter_status = if snapshot.block_filter_index_enabled {
+        match snapshot.block_filter_index_height {
+            Some(h) => (
+                format!("● BIP 157/158 active (tip #{})", fmt_int(i64::from(h))),
+                style_ok(),
+            ),
+            None => (
+                "◐ BIP 157/158 enabled (awaiting tip)".to_string(),
+                style_warn(),
+            ),
+        }
+    } else {
+        (
+            "○ BIP 157/158 off (--blockfilterindex)".to_string(),
+            style_muted(),
+        )
+    };
+    let au_status = if snapshot.assumeutxo_mismatch {
+        (" · AssumeUTXO MISMATCH!", style_error())
+    } else {
+        match (snapshot.assumeutxo_verified, snapshot.assumeutxo_progress) {
+            (Some(true), _) => (" · AssumeUTXO verified", style_ok()),
+            (Some(false), Some(_)) => (" · AssumeUTXO verifying", style_warn()),
+            _ => (" · Genesis verified", style_muted()),
+        }
+    };
+    lines.push(kv_line(
+        "Indexes",
+        label_w,
+        vec![
+            Span::styled(filter_status.0, filter_status.1),
+            Span::styled(au_status.0, au_status.1),
+        ],
+    ));
     if let Some(err) = state.last_error.as_ref() {
         lines.push(Line::from(Span::styled(
             shorten(&format!("Error: {err}"), width),
@@ -15474,7 +16061,7 @@ fn draw_db(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     if area.width < 28 || area.height < 6 {
         return;
     }
-    let engine_rows: u16 = if state.last_error.is_some() { 10 } else { 9 };
+    let engine_rows: u16 = if state.last_error.is_some() { 11 } else { 10 };
     let [engine, lower] =
         Layout::vertical([Constraint::Length(engine_rows), Constraint::Min(0)]).areas(area);
     draw_db_engine(frame, state, engine);
@@ -15853,6 +16440,12 @@ fn draw_pool_table(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 PillTone::Active,
             );
         }
+        row.pill(
+            state,
+            "Dry-Run VM (m)",
+            UiButtonAction::WalletOpenTxSimulate,
+            PillTone::Normal,
+        );
         row.text("click row to copy · right-click explorer", style_faint());
         frame.render_widget(Paragraph::new(row.line()).style(style_panel()), toolbar);
     }
@@ -16375,6 +16968,12 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
                 state,
                 "QR (Enter)",
                 UiButtonAction::WalletExpandQr,
+                PillTone::Normal,
+            );
+            row.pill(
+                state,
+                "Dry-Run VM (m)",
+                UiButtonAction::WalletOpenTxSimulate,
                 PillTone::Normal,
             );
             stack.push(row.line());
@@ -17523,6 +18122,12 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 UiButtonAction::WalletExpandQr,
                 PillTone::Normal,
             );
+            row.pill(
+                state,
+                "Dry-Run VM (m)",
+                UiButtonAction::WalletOpenTxSimulate,
+                PillTone::Normal,
+            );
             stack.push(row.line());
         }
         if let Some(rect) = stack.next_row() {
@@ -17564,6 +18169,27 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                     PillTone::Normal
                 },
             );
+            let tl_count = state.pq_timelock_snapshot.rows.len();
+            let tl_alerts = state.pq_timelock_snapshot.alerts.len();
+            let tl_label = if tl_alerts > 0 {
+                format!("! Timelock ({tl_alerts} alarm) (k)")
+            } else if tl_count > 0 {
+                format!("Timelock ({tl_count}) (k)")
+            } else {
+                "Timelock (k)".to_string()
+            };
+            row.pill(
+                state,
+                &tl_label,
+                UiButtonAction::PqToggleTimelock,
+                if tl_alerts > 0 {
+                    PillTone::Danger
+                } else if state.pq_timelock_open {
+                    PillTone::Primary
+                } else {
+                    PillTone::Normal
+                },
+            );
             stack.push(row.line());
         }
         stack.push(kv_line(
@@ -17581,6 +18207,10 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     }
 
     if lower.height < 3 {
+        return;
+    }
+    if state.pq_timelock_open {
+        draw_pq_timelock_view(frame, state, lower);
         return;
     }
     if lower.width >= 96 {
@@ -17602,6 +18232,241 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         draw_pq_inventory(frame, state, &vaults, &visible, selected_pos, inventory);
         if detail_rows > 0 {
             draw_pq_details(frame, state, selected.as_ref(), details);
+        }
+    }
+}
+
+fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
+    let theme = th();
+    let snap = state.pq_timelock_snapshot.clone();
+    let title = if !snap.alerts.is_empty() {
+        format!(
+            "Time-Locked Vaults ({} · ! {} ACTIVE ALARM)",
+            snap.rows.len(),
+            snap.alerts.len()
+        )
+    } else if snap.expired_count > 0 {
+        format!(
+            "Time-Locked Vaults ({} · {} unlocked/expired)",
+            snap.rows.len(),
+            snap.expired_count
+        )
+    } else {
+        format!(
+            "Time-Locked Vaults · Inheritance & Clawback ({})",
+            snap.rows.len()
+        )
+    };
+    let border_accent = if !snap.alerts.is_empty() {
+        theme.danger
+    } else if snap.expired_count > 0 {
+        theme.warning
+    } else {
+        theme.violet
+    };
+    let block = panel_block_accent(title, border_accent);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 20 || inner.height < 2 {
+        return;
+    }
+
+    if state.is_remote {
+        render_wrapped(
+            frame,
+            inner,
+            vec![Line::from(Span::styled(
+                "Remote attach mode: timelock vault records stay on the node. Use the in-process TUI or `fluxd-cli listpqtimelockvaults`.",
+                style_warn(),
+            ))],
+            style_panel(),
+        );
+        return;
+    }
+    if let Some(err) = snap.error.as_deref() {
+        let safe_err = sanitize_terminal_text(err);
+        render_wrapped(
+            frame,
+            inner,
+            vec![Line::from(Span::styled(
+                format!("Failed to load pq_timelock_vaults.json: {safe_err}"),
+                style_error(),
+            ))],
+            style_panel(),
+        );
+        return;
+    }
+    if snap.rows.is_empty() {
+        render_wrapped(
+            frame,
+            inner,
+            vec![
+                Line::from(Span::styled(
+                    "No Post Quantum Time-Locked Vaults tracked in this data directory yet.",
+                    style_muted(),
+                )),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "Create one via RPC (`createpqinheritancevault` / `createpqclawbackvault`) or import an offline recovery kit (`importpqtimelockvault`).",
+                    style_faint(),
+                )),
+            ],
+            style_panel(),
+        );
+        return;
+    }
+
+    let detail_h: u16 = if inner.height >= 12 { 6 } else { 0 };
+    let [list_area, detail_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(detail_h)]).areas(inner);
+
+    let selected_idx = state
+        .pq_timelock_selected
+        .min(snap.rows.len().saturating_sub(1));
+    state.pq_timelock_selected = selected_idx;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let addr_w = (list_area.width as usize).saturating_sub(42).clamp(14, 38);
+    lines.push(Line::from(vec![
+        Span::styled(pad_right("KIND", 12), style_table_header()),
+        Span::styled(pad_right("ADDRESS", addr_w + 1), style_table_header()),
+        Span::styled(pad_right("LOCKTIME", 18), style_table_header()),
+        Span::styled("STATUS", style_table_header()),
+    ]));
+    let max_rows = list_area.height.saturating_sub(1) as usize;
+    let start = selected_idx.saturating_sub(max_rows.saturating_sub(1));
+    for (offset, row) in snap.rows.iter().skip(start).take(max_rows).enumerate() {
+        let idx = start + offset;
+        let row_rect = Rect::new(
+            list_area.x,
+            list_area.y + 1 + offset as u16,
+            list_area.width,
+            1,
+        );
+        let action = UiButtonAction::PqSelectTimelockVault(idx);
+        state.register_button(row_rect, action);
+        let is_selected = idx == selected_idx;
+        let hovered = state.is_hovered(row_rect, action);
+
+        let (kind_str, kind_style) = match row.kind {
+            crate::pq_timelock::PqTimelockVaultKind::Inheritance => ("INHERIT", style_accent()),
+            crate::pq_timelock::PqTimelockVaultKind::Clawback => ("CLAWBACK", style_violet()),
+        };
+        let (status_str, status_style) = if row.active_alert.is_some() {
+            ("ALARM!", style_error())
+        } else if row.spent_txid.is_some() {
+            ("SPENT", style_muted())
+        } else if row.archived {
+            ("ARCHIVED", style_muted())
+        } else if row.expired {
+            ("UNLOCKED · NO DEP", style_warn())
+        } else {
+            ("LOCKED", style_ok())
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                if is_selected { "▸ " } else { "  " },
+                if is_selected {
+                    style_key()
+                } else {
+                    style_faint()
+                },
+            ),
+            Span::styled(pad_right(kind_str, 10), kind_style),
+            Span::styled(
+                pad_right(&shorten_middle(&row.address, addr_w), addr_w + 1),
+                style_text(),
+            ),
+            Span::styled(
+                pad_right(&shorten(&row.countdown_label, 17), 18),
+                if row.expired {
+                    style_warn()
+                } else {
+                    style_muted()
+                },
+            ),
+            Span::styled(status_str, status_style),
+        ]);
+        lines.push(if is_selected {
+            line.style(style_selected())
+        } else if hovered && !is_mono() {
+            line.style(Style::default().bg(theme.raised))
+        } else {
+            line
+        });
+    }
+    render_lines(frame, list_area, lines, style_panel());
+
+    if detail_h > 0 {
+        if let Some(sel) = snap.rows.get(selected_idx) {
+            let mut dlines: Vec<Line<'static>> = Vec::new();
+            let w = detail_area.width as usize;
+            dlines.push(Line::from(Span::styled("─".repeat(w), fg(theme.border))));
+            if let Some(alert) = sel.active_alert.as_ref() {
+                let safe_msg = sanitize_terminal_text(&alert.message);
+                dlines.push(Line::from(Span::styled(
+                    shorten(
+                        &format!(
+                            "! ALARM: {} spend tx {} detected ({safe_msg})",
+                            alert.branch.as_str(),
+                            shorten_middle(&alert.txid, 18),
+                        ),
+                        w,
+                    ),
+                    style_error(),
+                )));
+            } else if let Some(warn) = sel.expired_warning.as_deref() {
+                let safe_warn = sanitize_terminal_text(warn);
+                dlines.push(Line::from(Span::styled(
+                    shorten(&format!("! {safe_warn}"), w),
+                    style_warn(),
+                )));
+            }
+            let safe_label = sel
+                .label
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
+            let lock_mode = match sel.locktime_kind {
+                crate::pq_timelock::LocktimeKind::BlockHeight => "height",
+                crate::pq_timelock::LocktimeKind::UnixTimestamp => "unix",
+            };
+            let spent_tail = sel
+                .spent_branch
+                .map(|b| format!(" · spent via {}", b.as_str()))
+                .unwrap_or_default();
+            dlines.push(kv_line(
+                "Vault",
+                8,
+                vec![
+                    Span::styled(
+                        shorten(
+                            &format!("{}{safe_label}", sanitize_terminal_text(&sel.address)),
+                            w.saturating_sub(30),
+                        ),
+                        style_value(),
+                    ),
+                    Span::styled(
+                        format!(
+                            " · {}B · {lock_mode} {}{spent_tail}",
+                            sel.redeem_script_len, sel.locktime
+                        ),
+                        style_muted(),
+                    ),
+                ],
+            ));
+            let spend_cmd = crate::tui_features::safe_timelock_spend_hint(sel);
+            dlines.push(kv_line(
+                "Spend",
+                8,
+                vec![Span::styled(
+                    shorten(&spend_cmd, w.saturating_sub(8)),
+                    style_faint(),
+                )],
+            ));
+            render_lines(frame, detail_area, dlines, style_panel());
         }
     }
 }
@@ -18986,6 +19851,153 @@ fn draw_wallet_import_watch_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     );
 }
 
+fn draw_wallet_tx_simulate_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let theme = th();
+    let (width, height) = modal_dimensions(frame.area(), 88, 22);
+    let inner = begin_modal(
+        frame,
+        state,
+        "Consensus VM Dry-Run Simulator (read-only · never broadcasts)",
+        theme.cyan,
+        width,
+        height,
+        false,
+    );
+    if inner.width < 28 || inner.height < 6 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    let mut stack = RowStack::new(areas.body);
+    stack.push(modal_note(
+        "Paste raw signed transaction hex and press Enter to execute real consensus script VM, sigop, locktime, and policy checks.",
+        body_w,
+        style_muted(),
+    ));
+    let hex_buf = state.tx_sim_hex_input.clone();
+    push_form_field(&mut stack, state, "Raw TX Hex", &hex_buf, true, 0, "hex");
+    stack.blank();
+
+    if let Some(err) = state.tx_sim_error.as_deref() {
+        let safe_err = sanitize_terminal_text(err);
+        stack.push(Line::from(Span::styled(
+            shorten(&format!("✗ {safe_err}"), body_w),
+            style_error(),
+        )));
+    } else if let Some(report) = state.tx_sim_result.as_ref() {
+        let pass = report.standard_valid && report.consensus_valid;
+        let badge_style = if pass { style_ok() } else { style_error() };
+        let fee_str = report
+            .fee_zat
+            .map(|zat| {
+                let rate = report
+                    .fee_rate_sat_per_byte
+                    .map(|r| format!(" ({r:.1} zat/B)"))
+                    .unwrap_or_default();
+                format!("{}{rate}", fmt_flux(zat))
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        stack.push(kv_line(
+            "Verdict",
+            10,
+            vec![
+                Span::styled(
+                    format!(
+                        "{} {}",
+                        if pass { "✓" } else { "✗" },
+                        sanitize_terminal_text(&report.verdict)
+                    ),
+                    badge_style,
+                ),
+                Span::styled(
+                    format!(
+                        " · {}B · sigops {}/{} · locktime {}",
+                        report.size_bytes,
+                        report.sigops,
+                        report.max_standard_sigops,
+                        if report.locktime_ready {
+                            "ready"
+                        } else {
+                            "not final"
+                        }
+                    ),
+                    style_muted(),
+                ),
+            ],
+        ));
+        stack.push(kv_line(
+            "Txid",
+            10,
+            vec![
+                Span::styled(shorten_middle(&report.txid, 26), style_text()),
+                Span::styled(format!(" · fee {fee_str}"), style_accent()),
+            ],
+        ));
+        for inp in report.inputs.iter().take(4) {
+            let status_style =
+                if inp.vm_error.is_none() && inp.vm_status.to_ascii_lowercase().contains("pass") {
+                    style_ok()
+                } else {
+                    style_warn()
+                };
+            let val_str = inp
+                .value_zat
+                .map(|v| format!("{} ", fmt_flux(v)))
+                .unwrap_or_default();
+            let err_tail = inp
+                .vm_error
+                .as_deref()
+                .map(|e| format!(" · {}", sanitize_terminal_text(e)))
+                .unwrap_or_default();
+            stack.push(Line::from(vec![
+                Span::styled(format!("  in#{:<2} ", inp.index), style_faint()),
+                Span::styled(pad_right(&inp.script_type, 14), style_text()),
+                Span::styled(pad_right(&val_str, 16), style_muted()),
+                Span::styled(
+                    shorten(
+                        &format!("{}{err_tail}", sanitize_terminal_text(&inp.vm_status)),
+                        body_w.saturating_sub(38),
+                    ),
+                    status_style,
+                ),
+            ]));
+        }
+        for rej in report.rejections.iter().take(2) {
+            stack.push(Line::from(Span::styled(
+                shorten(&format!("  ! {}", sanitize_terminal_text(rej)), body_w),
+                style_error(),
+            )));
+        }
+        for warn in report.warnings.iter().take(1) {
+            stack.push(Line::from(Span::styled(
+                shorten(&format!("  * {}", sanitize_terminal_text(warn)), body_w),
+                style_warn(),
+            )));
+        }
+    } else {
+        stack.push(Line::from(Span::styled(
+            "Tip: bracketed paste works directly here, or run `fluxd-rust tx simulate <hex>` from CLI.",
+            style_faint(),
+        )));
+    }
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &[
+            (
+                "Run VM Dry-Run (Enter)",
+                UiButtonAction::ModalSubmit,
+                PillTone::Primary,
+            ),
+            ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ],
+        "Ctrl+U clears · paste supported",
+    );
+}
+
 /// Full-size QR popup. It renders the payload frozen when the popup opened, so a background
 /// refresh or a selection change can never swap the code mid-scan. The code always carries a
 /// four-module quiet zone, and if it cannot fit the terminal a resize prompt is shown instead of
@@ -19705,6 +20717,8 @@ mod tests {
             rpc_pass: "rpcpass".to_string(),
             show_pass: false,
             tor_enabled: false,
+            tor_listen_enabled: false,
+            block_filter_index_enabled: false,
             custom_proxy: None,
             tor_probe: TorProbe::Unknown,
             status: None,
@@ -23753,5 +24767,257 @@ mod tests {
         let size_pill = h.button_rect(UiButtonAction::PoolSetSort(PoolSort::Size));
         h.click(size_pill.x + 1, size_pill.y);
         assert_eq!(h.state.pool_sort_desc, !pool_desc);
+    }
+
+    #[test]
+    fn setup_wizard_persists_tor_listen_and_block_filter_index_toggles() {
+        let mut h = Harness::new("setup-torlisten-filters");
+        let conf = h.state.data_dir.join("flux.conf");
+        fs::write(&conf, "# custom comment\nmaxconnections=64\n").expect("seed flux.conf");
+
+        h.state.setup = Some(SetupWizard::new(
+            h.state.data_dir.clone(),
+            conf.clone(),
+            Network::Mainnet,
+            4096,
+        ));
+        h.state.toggle_setup();
+        assert!(h.state.setup_open);
+        let setup = h.state.setup.as_ref().expect("setup loaded");
+        assert!(!setup.tor_listen_enabled);
+        assert!(!setup.block_filter_index_enabled);
+
+        // Toggle Tor Hidden Service (`o`) and BIP 157/158 Block Filters (`f`) and write flux.conf (`w`).
+        h.key(KeyCode::Char('o'));
+        h.key(KeyCode::Char('f'));
+        {
+            let setup = h.state.setup.as_ref().expect("setup toggled");
+            assert!(setup.tor_listen_enabled);
+            assert!(setup.block_filter_index_enabled);
+        }
+        let wizard_frame = h.render(120, 36);
+        assert!(wizard_frame.contains("Tor Onion"));
+        assert!(wizard_frame.contains("Filters"));
+
+        h.key(KeyCode::Char('w'));
+        let written = fs::read_to_string(&conf).expect("read flux.conf");
+        assert!(
+            written.contains("torlisten=1"),
+            "expected torlisten=1:\n{written}"
+        );
+        assert!(
+            written.contains("blockfilterindex=1"),
+            "expected blockfilterindex=1:\n{written}"
+        );
+        assert!(written.contains("# custom comment"));
+        assert!(written.contains("maxconnections=64"));
+
+        // Reopen Setup Wizard from disk and confirm both toggles reload as enabled.
+        h.state.setup = Some(SetupWizard::new(
+            h.state.data_dir.clone(),
+            conf.clone(),
+            Network::Mainnet,
+            4096,
+        ));
+        let reloaded = h.state.setup.as_ref().expect("reloaded setup");
+        assert!(reloaded.tor_listen_enabled);
+        assert!(reloaded.block_filter_index_enabled);
+
+        // Toggle both back off and verify lines are removed cleanly.
+        h.key(KeyCode::Char('o'));
+        h.key(KeyCode::Char('f'));
+        h.key(KeyCode::Char('w'));
+        let written_off = fs::read_to_string(&conf).expect("read flux.conf after off");
+        assert!(!written_off.contains("torlisten="));
+        assert!(!written_off.contains("blockfilterindex="));
+        assert!(written_off.contains("maxconnections=64"));
+    }
+
+    #[test]
+    fn tui_renders_redacted_onion_toggle_assumeutxo_and_local_services() {
+        let mut h = Harness::new("nextgen-rail-db-stats");
+        populate(&mut h.state, 0);
+        let onion = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion:16125";
+        if let Some(snap) = h.state.last_snapshot.as_mut() {
+            snap.proxy = Some("127.0.0.1:9050".to_string());
+            snap.local_onion = Some(onion.to_string());
+            snap.assumeutxo_verified = Some(false);
+            snap.assumeutxo_progress = Some(0.42);
+            snap.assumeutxo_mismatch = false;
+            snap.block_filter_index_enabled = true;
+            snap.block_filter_index_height = Some(2_100_000);
+            snap.electrum_enabled = true;
+            snap.electrum_addr = Some("127.0.0.1:50001".to_string());
+            snap.esplora_enabled = true;
+            snap.esplora_addr = Some("127.0.0.1:3000".to_string());
+            snap.dashboard_addr = Some("127.0.0.1:18080".to_string());
+        }
+        h.state.advanced = true;
+
+        // Monitor + Rail shows redacted onion by default, AssumeUTXO progress, Services, and Explorer pill.
+        let frame_hidden = h.render(160, 44);
+        assert!(frame_hidden.contains("abcdef…uvwx.onion"));
+        assert!(!frame_hidden.contains("ghijklmn"));
+        assert!(frame_hidden.contains("42.0%"));
+        assert!(frame_hidden.contains("Explorer"));
+        assert!(frame_hidden.contains("Electrum"));
+
+        // Clicking Show reveals full onion; clicking Hide redacts again.
+        let toggle_rect = h.button_rect(UiButtonAction::ToggleOnionReveal);
+        h.click(toggle_rect.x + 1, toggle_rect.y);
+        assert!(h.state.onion_revealed);
+        let frame_shown = h.render(160, 44);
+        assert!(frame_shown.contains("Hide"));
+        let toggle_rect = h.button_rect(UiButtonAction::ToggleOnionReveal);
+        h.click(toggle_rect.x + 1, toggle_rect.y);
+        assert!(!h.state.onion_revealed);
+
+        // Fail-closed AssumeUTXO mismatch renders prominent crimson alert on Monitor & DB.
+        if let Some(snap) = h.state.last_snapshot.as_mut() {
+            snap.assumeutxo_mismatch = true;
+        }
+        let mismatch_frame = h.render(160, 44);
+        assert!(mismatch_frame.contains("ASSUMEUTXO MISMATCH"));
+
+        h.state.set_screen(Screen::Db);
+        let db_frame = h.render(160, 44);
+        assert!(db_frame.contains("BIP 157/158"));
+        assert!(db_frame.contains("MISMATCH"));
+
+        // Stats screen shows Electrum/Esplora/BIP157 status and clickable loopback Explorer pill.
+        h.state.set_screen(Screen::Stats);
+        let stats_frame = h.render(160, 44);
+        assert!(stats_frame.contains("127.0.0.1:50001"));
+        assert!(stats_frame.contains("127.0.0.1:3000"));
+        assert!(stats_frame.contains("BIP157 #2,100,000"));
+        assert!(stats_frame.contains("↗ Open http://127.0.0.1:18080/"));
+
+        // Non-loopback dashboard bind must NOT register an Explorer quick-launch URL.
+        if let Some(snap) = h.state.last_snapshot.as_mut() {
+            snap.dashboard_addr = Some("0.0.0.0:18080".to_string());
+        }
+        assert_eq!(h.state.local_explorer_url(), None);
+        let stats_non_loopback = h.render(160, 44);
+        assert!(!stats_non_loopback.contains("↗ Open http://0.0.0.0:18080/"));
+    }
+
+    #[test]
+    fn tui_pq_timelock_view_shows_countdown_expired_warning_and_alarms() {
+        let mut h = Harness::new("pq-timelock-view");
+        populate(&mut h.state, 0);
+        h.state.set_screen(Screen::Wallet);
+        h.state.set_wallet_mode(WalletMode::PqVault);
+        h.state.pq_timelock_open = true;
+        let sample_alert = crate::pq_timelock::PqVaultSpendAlert {
+            vault_address: "t3ClawbackVaultExample2222222222222".to_string(),
+            label: Some("hot-guarded".to_string()),
+            vault_kind: crate::pq_timelock::PqTimelockVaultKind::Clawback,
+            branch: crate::pq_timelock::TimelockSpendBranch::HotDelayed,
+            severity: "critical".to_string(),
+            txid: "deadbeef".repeat(8),
+            input_index: 0,
+            spent_outpoint: format!("{}:0", "11".repeat(32)),
+            value_zat: Some(500_000_000),
+            tx_lock_time: 2_000_000,
+            vault_locktime: 2_000_000,
+            fee_zat: 10_000,
+            message: "Hot key spend detected in mempool".to_string(),
+        };
+        h.state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
+            rows: vec![
+                crate::tui_features::TimelockVaultRow {
+                    kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
+                    address: "t3InheritVaultExample11111111111111".to_string(),
+                    label: Some("family-cold".to_string()),
+                    locktime: 2_200_000,
+                    locktime_kind: crate::pq_timelock::LocktimeKind::BlockHeight,
+                    countdown_label: "100000 blk (~34d)".to_string(),
+                    expired: false,
+                    expired_warning: None,
+                    archived: false,
+                    spent_txid: None,
+                    spent_branch: None,
+                    active_alert: None,
+                    redeem_script_len: 142,
+                },
+                crate::tui_features::TimelockVaultRow {
+                    kind: crate::pq_timelock::PqTimelockVaultKind::Clawback,
+                    address: "t3ClawbackVaultExample2222222222222".to_string(),
+                    label: Some("hot-guarded".to_string()),
+                    locktime: 2_000_000,
+                    locktime_kind: crate::pq_timelock::LocktimeKind::BlockHeight,
+                    countdown_label: "unlocked (#2000000)".to_string(),
+                    expired: true,
+                    expired_warning: Some(
+                        "Timelock has expired; do NOT deposit new funds to this address."
+                            .to_string(),
+                    ),
+                    archived: false,
+                    spent_txid: None,
+                    spent_branch: None,
+                    active_alert: Some(sample_alert.clone()),
+                    redeem_script_len: 148,
+                },
+            ],
+            alerts: vec![sample_alert],
+            expired_count: 1,
+            error: None,
+        };
+
+        let frame_first = h.render(140, 34);
+        assert!(frame_first.contains("ACTIVE ALARM"));
+        assert!(frame_first.contains("INHERIT"));
+        assert!(frame_first.contains("CLAWBACK"));
+        assert!(frame_first.contains("ALARM!"));
+        assert!(frame_first.contains("--privkey-file"));
+        assert!(!frame_first.contains("--privkey-wif"));
+        assert_eq!(
+            h.state.active_wallet_qr_payload().map(|(_, a)| a),
+            Some("t3InheritVaultExample11111111111111".to_string())
+        );
+
+        // Down arrow moves selection to the second (expired + alarmed) timelock vault.
+        h.key(KeyCode::Down);
+        assert_eq!(h.state.pq_timelock_selected, 1);
+        let (qr_label, qr_addr) = h
+            .state
+            .active_wallet_qr_payload()
+            .expect("selected timelock qr payload");
+        assert!(qr_label.contains("EXPIRED"));
+        assert_eq!(qr_addr, "t3ClawbackVaultExample2222222222222");
+        let frame_second = h.render(140, 34);
+        assert!(frame_second.contains("! ALARM:"));
+    }
+
+    #[test]
+    fn tui_tx_simulate_modal_accepts_hex_paste_and_reports_results() {
+        let mut h = Harness::new("tx-sim-modal");
+        populate(&mut h.state, 0);
+        h.state.set_screen(Screen::Wallet);
+
+        // Press `m` to open the Consensus VM Dry-Run modal.
+        h.key(KeyCode::Char('m'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::TxSimulate));
+
+        // Paste hex (with non-hex characters filtered by InputKind::Hex) and verify modal renders.
+        h.paste("04000080deadbeef\n");
+        assert_eq!(h.state.tx_sim_hex_input, "04000080deadbeef");
+        let frame = h.render(120, 34);
+        assert!(frame.contains("Consensus VM Dry-Run Simulator"));
+        assert!(frame.contains("04000080deadbeef"));
+
+        // Submitting without in-process wallet_ops returns a clear read-only message without crashing.
+        h.key(KeyCode::Enter);
+        assert!(h
+            .state
+            .tx_sim_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Remote attach mode")));
+
+        // Ctrl+U clears the field and Esc closes the modal cleanly.
+        h.key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert!(h.state.tx_sim_hex_input.is_empty());
+        h.key(KeyCode::Esc);
+        assert_eq!(h.state.wallet_modal, None);
     }
 }

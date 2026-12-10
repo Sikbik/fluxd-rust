@@ -144,6 +144,31 @@ pub struct StatsSnapshot {
     /// validation; `serde(default)` keeps `--tui-attach` compatible with older daemons.
     #[serde(default)]
     pub assumeutxo_verified: Option<bool>,
+    /// True when AssumeUTXO background validation detected a state mismatch and entered fail-closed
+    /// shutdown.
+    #[serde(default)]
+    pub assumeutxo_mismatch: bool,
+    /// Whether BIP 157/158 compact block filter indexing (`--blockfilterindex`) is enabled.
+    #[serde(default)]
+    pub block_filter_index_enabled: bool,
+    /// Tip height covered by the compact block filter index when enabled and indexed.
+    #[serde(default)]
+    pub block_filter_index_height: Option<i32>,
+    /// Whether the built-in Electrum 1.4 TCP server is enabled.
+    #[serde(default)]
+    pub electrum_enabled: bool,
+    /// Whether the opt-in Esplora REST API is enabled (`--esplora` or `--esplora-addr`).
+    #[serde(default)]
+    pub esplora_enabled: bool,
+    /// In-process local explorer/dashboard bind address (intentionally omitted from public `/stats` JSON).
+    #[serde(skip_deserializing)]
+    pub dashboard_addr: Option<String>,
+    /// In-process Electrum bind address (intentionally omitted from public `/stats` JSON).
+    #[serde(skip_deserializing)]
+    pub electrum_addr: Option<String>,
+    /// In-process Esplora standalone bind address (intentionally omitted from public `/stats` JSON).
+    #[serde(skip_deserializing)]
+    pub esplora_addr: Option<String>,
 }
 
 impl StatsSnapshot {
@@ -405,6 +430,37 @@ impl StatsSnapshot {
             Some(false) => json.push_str("false"),
             None => json.push_str("null"),
         }
+        json.push_str(",\"assumeutxo_mismatch\":");
+        json.push_str(if self.assumeutxo_mismatch {
+            "true"
+        } else {
+            "false"
+        });
+        json.push_str(",\"block_filter_index_enabled\":");
+        json.push_str(if self.block_filter_index_enabled {
+            "true"
+        } else {
+            "false"
+        });
+        json.push_str(",\"block_filter_index_height\":");
+        match self.block_filter_index_height {
+            Some(h) => json.push_str(&h.to_string()),
+            None => json.push_str("null"),
+        }
+        json.push_str(",\"electrum_enabled\":");
+        json.push_str(if self.electrum_enabled {
+            "true"
+        } else {
+            "false"
+        });
+        json.push_str(",\"esplora_enabled\":");
+        json.push_str(if self.esplora_enabled {
+            "true"
+        } else {
+            "false"
+        });
+        // Keep `dashboard_addr`, `electrum_addr`, and `esplora_addr` in-process only alongside
+        // `local_onion` so unauthenticated `/stats` HTTP endpoints do not leak local bind topology.
         json.push('}');
         json
     }
@@ -858,8 +914,8 @@ pub fn snapshot_stats<S: KeyValueStore>(
     let best_header_height = best_header.as_ref().map(|tip| tip.height).unwrap_or(-1);
     let best_block_height = best_block.as_ref().map(|tip| tip.height).unwrap_or(-1);
 
-    let best_header_hash = best_header.map(|tip| hash256_to_hex(&tip.hash));
-    let best_block_hash = best_block.map(|tip| hash256_to_hex(&tip.hash));
+    let best_header_hash = best_header.as_ref().map(|tip| hash256_to_hex(&tip.hash));
+    let best_block_hash = best_block.as_ref().map(|tip| hash256_to_hex(&tip.hash));
 
     let header_count = if best_header_height >= 0 {
         best_header_height as u64 + 1
@@ -934,11 +990,32 @@ pub fn snapshot_stats<S: KeyValueStore>(
         _ => (None, None, None, None, None),
     };
 
-    let (assumeutxo_progress, assumeutxo_verified) =
+    let (assumeutxo_progress, assumeutxo_verified, assumeutxo_mismatch) =
         match chainstate.assumeutxo_state().ok().flatten() {
-            Some(state) => (Some(state.progress()), Some(state.status.is_verified())),
-            None => (None, None),
+            Some(state) => (
+                Some(state.progress()),
+                Some(state.status.is_verified()),
+                state.status.mismatch_reason().is_some(),
+            ),
+            None => (None, None, false),
         };
+    let block_filter_index_enabled = chainstate.options().block_filter_index;
+    let block_filter_index_height = if block_filter_index_enabled {
+        best_block.and_then(|tip| {
+            chainstate
+                .block_filter_header(&tip.hash)
+                .ok()
+                .flatten()
+                .map(|_| tip.height)
+        })
+    } else {
+        None
+    };
+    let electrum_addr = crate::configured_electrum_addr();
+    let esplora_addr = crate::configured_esplora_addr();
+    let dashboard_addr = crate::configured_dashboard_addr();
+    let electrum_enabled = electrum_addr.is_some();
+    let esplora_enabled = crate::configured_esplora_enabled() || esplora_addr.is_some();
 
     Ok(StatsSnapshot {
         network: format!("{network:?}"),
@@ -1058,6 +1135,14 @@ pub fn snapshot_stats<S: KeyValueStore>(
         local_onion: crate::configured_local_onion(),
         assumeutxo_progress,
         assumeutxo_verified,
+        assumeutxo_mismatch,
+        block_filter_index_enabled,
+        block_filter_index_height,
+        electrum_enabled,
+        esplora_enabled,
+        dashboard_addr: dashboard_addr.map(|addr| addr.to_string()),
+        electrum_addr: electrum_addr.map(|addr| addr.to_string()),
+        esplora_addr: esplora_addr.map(|addr| addr.to_string()),
     })
 }
 
@@ -1172,5 +1257,56 @@ mod tests {
             serde_json::from_str(&legacy).expect("decode legacy json");
         assert_eq!(decoded_legacy.assumeutxo_progress, None);
         assert_eq!(decoded_legacy.assumeutxo_verified, None);
+    }
+
+    #[test]
+    fn stats_snapshot_omits_local_service_binds_and_roundtrips_feature_flags() {
+        let snap = StatsSnapshot {
+            assumeutxo_mismatch: true,
+            block_filter_index_enabled: true,
+            block_filter_index_height: Some(2_020_500),
+            electrum_enabled: true,
+            esplora_enabled: true,
+            dashboard_addr: Some("127.0.0.1:18080".to_string()),
+            electrum_addr: Some("127.0.0.1:50001".to_string()),
+            esplora_addr: Some("127.0.0.1:3000".to_string()),
+            ..StatsSnapshot::default()
+        };
+        let json = snap.to_json();
+        for forbidden in [
+            "dashboard_addr",
+            "electrum_addr",
+            "esplora_addr",
+            "127.0.0.1:18080",
+            "127.0.0.1:50001",
+            "127.0.0.1:3000",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "/stats JSON must omit local bind topology '{forbidden}': {json}"
+            );
+        }
+
+        let decoded: StatsSnapshot = serde_json::from_str(&json).expect("decode snapshot json");
+        assert!(decoded.assumeutxo_mismatch);
+        assert!(decoded.block_filter_index_enabled);
+        assert_eq!(decoded.block_filter_index_height, Some(2_020_500));
+        assert!(decoded.electrum_enabled);
+        assert!(decoded.esplora_enabled);
+        assert_eq!(decoded.dashboard_addr, None);
+        assert_eq!(decoded.electrum_addr, None);
+        assert_eq!(decoded.esplora_addr, None);
+
+        // Even a crafted remote `/stats` payload injecting bind addresses must be ignored.
+        let crafted = json.replacen(
+            "{",
+            "{\"dashboard_addr\":\"127.0.0.1:9999\",\"electrum_addr\":\"127.0.0.1:8888\",\"esplora_addr\":\"127.0.0.1:7777\",",
+            1,
+        );
+        let decoded_crafted: StatsSnapshot =
+            serde_json::from_str(&crafted).expect("decode crafted snapshot json");
+        assert_eq!(decoded_crafted.dashboard_addr, None);
+        assert_eq!(decoded_crafted.electrum_addr, None);
+        assert_eq!(decoded_crafted.esplora_addr, None);
     }
 }

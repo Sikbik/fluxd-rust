@@ -66,6 +66,7 @@ pub mod ssp_relay;
 mod stats;
 mod tor_control;
 mod tui;
+mod tui_features;
 mod tui_visuals;
 mod tx_relay;
 pub mod tx_sim;
@@ -464,6 +465,10 @@ static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceL
 static P2P_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 static LOCAL_ONION: std::sync::OnceLock<tor_control::LocalOnionEndpoint> =
     std::sync::OnceLock::new();
+static DASHBOARD_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static ELECTRUM_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static ESPLORA_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static ESPLORA_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ONION_ADDR_BOOK: std::sync::OnceLock<Arc<tor_control::OnionAddrBook>> =
     std::sync::OnceLock::new();
 static ONION_ADDNODES: std::sync::OnceLock<Mutex<Vec<(String, u16)>>> = std::sync::OnceLock::new();
@@ -604,6 +609,22 @@ pub(crate) fn configured_p2p_proxy() -> Option<SocketAddr> {
 
 pub(crate) fn configured_local_onion() -> Option<String> {
     LOCAL_ONION.get().map(|ep| ep.display_addr())
+}
+
+pub(crate) fn configured_dashboard_addr() -> Option<SocketAddr> {
+    DASHBOARD_ADDR.get().copied()
+}
+
+pub(crate) fn configured_electrum_addr() -> Option<SocketAddr> {
+    ELECTRUM_ADDR.get().copied()
+}
+
+pub(crate) fn configured_esplora_addr() -> Option<SocketAddr> {
+    ESPLORA_ADDR.get().copied()
+}
+
+pub(crate) fn configured_esplora_enabled() -> bool {
+    ESPLORA_ENABLED.load(AtomicOrdering::Relaxed)
 }
 
 pub(crate) fn configured_local_onion_endpoint() -> Option<&'static tor_control::LocalOnionEndpoint>
@@ -2079,16 +2100,46 @@ fn probe_fluxd_dashboard_healthz(addr: SocketAddr, timeout: Duration) -> bool {
     text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
 }
 
+fn normalize_local_dashboard_probe_addr(addr: SocketAddr) -> Option<SocketAddr> {
+    if addr.ip().is_loopback() {
+        Some(addr)
+    } else if addr.ip().is_unspecified() {
+        let local_ip = match addr.ip() {
+            IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        };
+        Some(SocketAddr::new(local_ip, addr.port()))
+    } else {
+        None
+    }
+}
+
+fn resolve_tui_auto_attach(
+    tui_explicit: bool,
+    default_tui: bool,
+    tui: bool,
+    raw_args_empty: bool,
+    background: bool,
+    headless_set: bool,
+) -> bool {
+    tui_explicit || (default_tui && tui && raw_args_empty && !background && !headless_set)
+}
+
 fn discover_local_dashboard_addr(
     data_dir: &Path,
     explicit: Option<SocketAddr>,
 ) -> Option<SocketAddr> {
-    if let Some(addr) = explicit {
+    if let Some(addr) = explicit.and_then(normalize_local_dashboard_probe_addr) {
         return probe_fluxd_dashboard_healthz(addr, Duration::from_millis(200)).then_some(addr);
     }
     let addr_file = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
     if let Ok(raw) = fs::read_to_string(&addr_file) {
-        if let Ok(addr) = raw.trim().parse::<SocketAddr>() {
+        if let Some(addr) = raw
+            .trim()
+            .parse::<SocketAddr>()
+            .ok()
+            .and_then(normalize_local_dashboard_probe_addr)
+        {
             if probe_fluxd_dashboard_healthz(addr, Duration::from_millis(200)) {
                 return Some(addr);
             }
@@ -3426,6 +3477,10 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     }
 
     let _dashboard_addr_guard = if let Some(addr) = dashboard_addr {
+        let _ = DASHBOARD_ADDR.set(addr);
+        if config.esplora_enabled {
+            ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
+        }
         let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
         let _ = fs::write(&dash_addr_path, format!("{addr}\n"));
         let chainstate = Arc::clone(&chainstate);
@@ -3480,6 +3535,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     };
 
     if let Some(addr) = config.electrum_addr {
+        let _ = ELECTRUM_ADDR.set(addr);
         let ctx = Arc::clone(&electrum_ctx);
         let electrum_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
@@ -3490,6 +3546,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     }
 
     if let Some(addr) = config.esplora_addr {
+        let _ = ESPLORA_ADDR.set(addr);
+        ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
         let ctx = Arc::clone(&electrum_ctx);
         let esplora_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
@@ -15459,7 +15517,14 @@ where
         fee_estimates_persist_interval_secs,
         status_interval_secs,
         tui,
-        tui_auto_attach: tui_explicit,
+        tui_auto_attach: resolve_tui_auto_attach(
+            tui_explicit,
+            default_tui,
+            tui,
+            raw_vec.is_empty(),
+            background,
+            headless_set,
+        ),
         tui_start_in_setup,
         dashboard_addr,
         electrum_addr,
@@ -18277,5 +18342,52 @@ mod tests {
             _ => panic!("expected CliAction::Run"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_fluxd_rust_tui_auto_attach_and_loopback_probe_guard() {
+        // Bare `fluxd-rust` in an interactive TTY enables TUI auto-attach.
+        assert!(resolve_tui_auto_attach(
+            false, true, true, true, false, false
+        ));
+        // Explicit `--tui` always enables auto-attach.
+        assert!(resolve_tui_auto_attach(
+            true, false, true, false, false, false
+        ));
+        // Passing flags, `--headless`, `-d`, or non-TTY stdout disables implicit auto-attach.
+        assert!(!resolve_tui_auto_attach(
+            false, true, true, false, false, false
+        ));
+        assert!(!resolve_tui_auto_attach(
+            false, true, true, true, true, false
+        ));
+        assert!(!resolve_tui_auto_attach(
+            false, true, true, true, false, true
+        ));
+        assert!(!resolve_tui_auto_attach(
+            false, true, false, true, false, false
+        ));
+
+        // Local dashboard discovery must never probe routable non-loopback IPs.
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("127.0.0.1:18080".parse().unwrap()),
+            Some("127.0.0.1:18080".parse().unwrap())
+        );
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("[::1]:18080".parse().unwrap()),
+            Some("[::1]:18080".parse().unwrap())
+        );
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("0.0.0.0:18080".parse().unwrap()),
+            Some("127.0.0.1:18080".parse().unwrap())
+        );
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("[::]:18080".parse().unwrap()),
+            Some("[::1]:18080".parse().unwrap())
+        );
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("198.51.100.10:18080".parse().unwrap()),
+            None
+        );
     }
 }
