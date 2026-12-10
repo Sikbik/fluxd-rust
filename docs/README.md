@@ -1,14 +1,13 @@
-# Documentation index
+# Documentation Index
 
-- `QUICKSTART.md` - build, run, and verify the daemon locally.
-- `CONFIGURATION.md` - CLI flags, defaults, and tuning notes.
-- `RPC.md` - RPC transport, auth, and method reference.
-- `RPC_PARITY.md` - parity checklist vs C++ RPC surface.
-- `TUI.md` - terminal UI usage, keys, and remote attach.
-- `ARCHITECTURE.md` - internal modules, data flow, and sync pipeline.
-- `INDEXES.md` - on-disk schema and index behavior.
-- `OPERATIONS.md` - VPS runbook, deployment, logs, and maintenance.
-- `TROUBLESHOOTING.md` - common sync and ops issues.
-- `FAST_SYNC.md` - design notes for snapshot/fast-sync options (WIP).
-
-When changing consensus-critical behavior, update the internal parity tracker.
+- [`QUICKSTART.md`](QUICKSTART.md) — build, run, and verify the daemon locally.
+- [`CONFIGURATION.md`](CONFIGURATION.md) — CLI flags, `flux.conf`, Tor privacy mode, and tuning notes.
+- [`TUI.md`](TUI.md) — interactive terminal UI layout, keybindings, and attach mode.
+- [`RPC.md`](RPC.md) — JSON-RPC / REST transport, authentication, and method reference.
+- [`RPC_PARITY.md`](RPC_PARITY.md) — RPC parity status against C++ `fluxd`.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — internal workspace crates, data flow, and sync pipeline.
+- [`INDEXES.md`](INDEXES.md) — on-disk Fjall schema and secondary index layout.
+- [`TELEMETRY.md`](TELEMETRY.md) — `/stats` and Prometheus `/metrics` diagnostics.
+- [`OPERATIONS.md`](OPERATIONS.md) — production deployment, systemd service, snapshots, and maintenance.
+- [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) — common sync, networking, and operational issues.
+- [`CONTRIBUTING.md`](../CONTRIBUTING.md) — branching workflow (`development` → `main`), verification, and consensus guidelines.

@@ -1,11 +1,20 @@
+> **Target branch:** Pull requests must target **`development`** (not `main`). See [CONTRIBUTING.md](../CONTRIBUTING.md).
+
 ## Summary
 
 - What does this PR change and why?
+- Related issue(s): `#`
 
-## Consensus / Interop Impact
+## Branch & Scope
 
-- [ ] No consensus or P2P wire changes
-- [ ] Verified parity against C++ `fluxd` (v9.1.0+)
+- [ ] Base branch is set to `development`
+- [ ] Changes are scoped, atomic, and include tests where applicable
+
+## Consensus, Security & Privacy Impact
+
+- [ ] No consensus or P2P wire changes (or verified exact parity against C++ `fluxd` v9.1.0+)
+- [ ] No new clearnet/DNS leaks when `--tor` / `--proxy` privacy mode is enabled
+- [ ] No unnecessary new upstream dependencies added
 
 ## Verification
 

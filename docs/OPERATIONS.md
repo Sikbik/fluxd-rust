@@ -1,255 +1,124 @@
-# Operations runbook
+# Operations Runbook
 
-This document captures the standard VPS workflow for building, running, and
-monitoring the fluxd-rust daemon.
+This document covers building, deploying, monitoring, and maintaining `fluxd-rust` in production.
 
-## VPS details
+## Build from source
 
-- Host: `<vps-user>@<vps-host>` (see private ops notes)
-- Rust repo path: `<remote-repo-path>`
-- Build as: `dev` user
-
-Replace placeholder values (e.g., `<remote-repo-path>`) with your environment paths.
-
-## Sync and build
-
-From your local machine (repo root):
+From the repository root:
 
 ```bash
-rsync -az --exclude '.cargo-home' --exclude 'target' --exclude 'data*' --exclude 'logs' \
-  <local-repo-path>/ \
-  <vps-user>@<vps-host>:<remote-repo-path>/
+cargo build -p fluxd --release --locked --bins
 ```
 
-Build on VPS:
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd <remote-repo-path> && /home/dev/.cargo/bin/cargo build -p fluxd --release\"'"
-```
-
-## Smoke test (recommended)
-
-After building, run a short-lived smoke test instance (separate data dir + RPC port):
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd <remote-repo-path> && ./scripts/remote_smoke_test.sh --profile high\"'"
-```
-
-Use `--keep` to preserve the temporary data dir/log for debugging.
-If peer discovery is slow on your VPS, seed the smoke test from an existing data dir:
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd <remote-repo-path> && ./scripts/remote_smoke_test.sh --profile high --seed-peers-from <remote-data-dir> --min-headers-advance 1\"'"
-```
-
-## P2P mempool probe (inbound tx relay)
-
-To validate inbound tx relay on the P2P port (without needing RPC credentials), run:
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd <remote-repo-path> && ./scripts/p2p_mempool_probe.sh --addr 127.0.0.1:16125\"'"
-```
-
-Expected output includes an `inv_count=...` line and a `tx_payload_bytes=...` line.
-
-## Shielded wallet smoke test (regtest/testnet)
-
-To exercise the Sapling wallet RPCs (without relying on mainnet policy around t→z), run:
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd <remote-repo-path> && ./scripts/shielded_wallet_smoke_test.sh --network regtest\"'"
-```
-
-This script validates:
-- `zgetnewaddress` returns a Sapling address for the selected network
-- `zvalidateaddress` reports `ismine=true`
-- the wallet persists across a restart (same data dir)
-
-## Progress gate (stall detection)
-
-When doing a fresh sync (and expecting steady progress), you can run a simple RPC-based
-progress gate against the long-running instance:
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd <remote-repo-path> && ./scripts/progress_gate.sh --data-dir <remote-data-dir> --window-secs 120 --min-blocks-advance 1\"'"
-```
-
-This command exits non-zero if the node is behind the peer best height (or has a headers>blocks gap)
-but fails to advance blocks during the observation window.
-
-## Watchdog loop (progress + log patterns)
-
-For a long-running sync test, you can loop the progress gate and also fail fast on severe log
-messages:
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd <remote-repo-path> && ./scripts/longrun_watchdog.sh --data-dir <remote-data-dir> --log-file <remote-log-dir>/longrun-public.log --window-secs 120\"'"
-```
-
-Use `--fail-pattern` to add additional fatal regexes, and `--loops N` for a finite run.
-
-## Run
-
-```bash
-ssh <vps-user>@<vps-host> "nohup stdbuf -oL -eL <remote-repo-path>/target/release/fluxd \
-  --network mainnet \
-  --backend fjall \
-  --data-dir <remote-data-dir> \
-  --fetch-params \
-  --profile high \
-  --dashboard-addr 0.0.0.0:8080 \
-  > <remote-log-dir>/longrun-public.log 2>&1 &"
-```
-
-Note: do not run multiple `fluxd` instances pointing at the same `--data-dir` at the same time.
-`fluxd` takes an exclusive lock on `--data-dir/.lock`; a second process using the same `--data-dir`
-will exit with an error.
-
-If you need a lower-resource run (or are debugging OOM issues), use `--profile low` or override the
-individual `--db-*` / worker flags explicitly.
+This produces `target/release/fluxd-rust`, `target/release/fluxd`, and `target/release/fluxd-cli`.
 
 ## Systemd service (recommended for long-running nodes)
 
-A hardened example unit is provided at `contrib/systemd/fluxd.service`.
-
-Typical install flow:
+A hardened example unit is provided at [`contrib/systemd/fluxd.service`](../contrib/systemd/fluxd.service):
 
 ```bash
+sudo install -m 0755 target/release/fluxd-rust /usr/local/bin/fluxd-rust
+sudo install -m 0755 target/release/fluxd /usr/local/bin/fluxd
+sudo install -m 0755 target/release/fluxd-cli /usr/local/bin/fluxd-cli
 sudo install -m 0644 contrib/systemd/fluxd.service /etc/systemd/system/fluxd.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now fluxd
 ```
 
-Assumptions in the example unit:
-- the `fluxd` binary is installed at `/usr/local/bin/fluxd`
-- data is stored under `/var/lib/fluxd` (created via `StateDirectory=fluxd`)
-- RPC and dashboard bind to localhost by default
+Defaults in the example unit:
+- Data is stored under `/var/lib/fluxd` (`StateDirectory=fluxd`).
+- RPC (`127.0.0.1:16124`) and dashboard (`127.0.0.1:18080`) bind to loopback by default. Keep the dashboard on loopback and tunnel over SSH if remote access is needed.
 
-Logs (journald):
+Follow logs via journald:
 
 ```bash
 sudo journalctl -u fluxd -f
 ```
 
-## Data dir notes
+## Running with Tor privacy mode
 
-The daemon writes a few non-db helper files into `--data-dir`:
-
-- `.lock` - prevents multiple `fluxd` processes from using the same data dir.
-- `rpc.cookie` - JSON-RPC auth cookie when not using `--rpc-user`/`--rpc-pass`.
-- `peers.dat` - cached peer addresses learned from the network (used to reduce DNS seed reliance).
-- `banlist.dat` - cached peer bans (temporary).
-
-## Stop
+With a local Tor daemon listening on `127.0.0.1:9050`:
 
 ```bash
-ssh <vps-user>@<vps-host> "pkill -x fluxd"
+fluxd-rust --tor
 ```
 
-`pkill` sends SIGTERM; `fluxd` handles SIGTERM/CTRL-C and will shut down cleanly.
+Or add `tor=1` to `flux.conf`. Tor mode is strictly fail-closed: it routes all outbound P2P connections over Tor with per-connection stream isolation, disables the clearnet P2P listener and OS DNS seeds, and refuses to fall back to clearnet if Tor is unreachable.
 
-Or via RPC (requires Basic Auth):
+## Data directory layout
+
+Inside `--data-dir` (default `~/.fluxd-rust`):
+
+- `db/` — Fjall consensus state and secondary indexes.
+- `blocks/` — block and undo flatfiles.
+- `.lock` — exclusive file lock preventing two daemon instances from sharing a data directory.
+- `flux.conf` — node configuration.
+- `rpc.cookie` / `.cookie` — auto-generated HTTP Basic Auth cookie when explicit `rpcuser`/`rpcpassword` are not set.
+- `peers.dat` / `banlist.dat` — cached peer book and active peer bans.
+- `wallet.dat`, `pq_vault.json`, `ssp_vault.json` — **sensitive wallet and vault key material** (back these up before any data maintenance).
+
+## Graceful shutdown
+
+Send `SIGTERM` / `SIGINT` or invoke the RPC stop command:
 
 ```bash
-ssh <vps-user>@<vps-host> "curl -u \"$(cat <remote-data-dir>/rpc.cookie)\" http://127.0.0.1:16124/daemon/stop"
+fluxd-cli stop
 ```
 
-## Logs and monitoring
+## Logging & telemetry
 
-- Log file: `<remote-log-dir>/longrun-public.log`
-- Dashboard: `http://<host>:8080/` and `/healthz`
+- Default verbosity is `info` (`--log-level debug|trace` for deeper diagnostics).
+- Structured JSON logs: `--log-format json`.
+- Local dashboard & Prometheus metrics: `http://127.0.0.1:18080/stats`, `/metrics`, and `/healthz` (see [`TELEMETRY.md`](TELEMETRY.md)).
+- Optional per-request block download tracing: `export FLUXD_LOG_BLOCK_REQUESTS=1`.
 
-Logging controls:
-- Default verbosity is `info`. Increase to `debug`/`trace` to see peer/headers details: `--log-level debug`.
-- For structured logs, use `--log-format json` (one JSON object per line).
+## Snapshots
 
-By default, per-request block download logs are disabled (to avoid log spam). To enable them:
+Export a verified snapshot from a synced node (prints the file's SHA-256 checksum):
 
 ```bash
-export FLUXD_LOG_BLOCK_REQUESTS=1
+fluxd-rust snapshot export /path/to/flux-snapshot.bin
 ```
 
-Example:
+Import a snapshot into an empty chain DB, verifying its SHA-256 digest in a single pass:
 
 ```bash
-ssh <vps-user>@<vps-host> "tail -f <remote-log-dir>/longrun-public.log"
+fluxd-rust snapshot import /path/to/flux-snapshot.bin --expected-checksum <sha256>
 ```
 
-## Reindex (keep blocks)
+## Reindex & resync
 
-If `blocks/` is present but `db/` needs rebuilding (corruption, index changes), reindex from existing
-flatfiles (no network download):
+If `blocks/` is intact and only `db/` or secondary indexes need rebuilding (e.g., after a schema version bump), reindex from local flatfiles without redownloading the chain:
 
 ```bash
-ssh <vps-user>@<vps-host> "pkill -x fluxd"
-ssh <vps-user>@<vps-host> "<remote-fluxd-bin> --data-dir <remote-data-dir> --reindex"
+fluxd-rust --reindex
 ```
 
-If the daemon reports a `database schema version mismatch` or `database schema version missing`, reindex is the supported upgrade path:
-it will rebuild `db/` from the existing flatfiles under `blocks/`.
-
-If the daemon reports an index schema version mismatch or missing version (`txindex`, `spentindex`, `addressindex`),
-use the selective rebuild flags instead of a full reindex.
-
-For selective rebuilds (avoid touching other state), use:
+Selective secondary-index rebuilds:
 
 ```bash
-ssh <vps-user>@<vps-host> "pkill -x fluxd"
-ssh <vps-user>@<vps-host> "<remote-fluxd-bin> --data-dir <remote-data-dir> --reindex-txindex --reindex-spentindex --reindex-addressindex"
+fluxd-rust --reindex-txindex --reindex-spentindex --reindex-addressindex
 ```
 
-`--reindex-spentindex` uses `txindex` to populate satoshis/address metadata; include `--reindex-txindex` if txindex is missing or stale.
-
-To wipe `blocks/` too (clean download + index), use `--resync` or remove `<remote-data-dir>`.
-
-## Clean resync
+To wipe chainstate and flatfiles for a clean sync from genesis (**always back up `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf` first — never delete the entire data directory if it holds keys**):
 
 ```bash
-ssh <vps-user>@<vps-host> "pkill -x fluxd"
-ssh <vps-user>@<vps-host> "rm -rf <remote-data-dir> && mkdir -p <remote-data-dir>"
+fluxd-rust --resync
 ```
 
-Then rebuild and run as usual.
+## Smoke tests & shielded proof tests
 
-## Database size
-
-```bash
-ssh <vps-user>@<vps-host> "du -sh <remote-data-dir>"
-```
-
-## RPC auth on VPS
-
-```bash
-ssh <vps-user>@<vps-host> "cat <remote-data-dir>/rpc.cookie"
-```
-
-Use the cookie with curl from a trusted host.
-
-## Shielded proof tests
-
-Shielded proof verification tests are marked `#[ignore]` because they require Sapling/Sprout params
-and are CPU-heavy.
-
-Run them locally from the repository root:
-
-```bash
-./scripts/run_shielded_tests.sh
-```
-
-Run them on the VPS (recommended; CPU heavy):
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd /srv/fluxd-rust && ./scripts/run_shielded_tests.sh\"'"
-```
-
-Override the params location:
-
-```bash
-./scripts/run_shielded_tests.sh --params-dir /path/to/zcash-params
-```
-
-If params are already staged on the VPS, you can skip downloads:
-
-```bash
-ssh <vps-user>@<vps-host> "su - dev -c 'bash -lc \"cd /srv/fluxd-rust && ./scripts/run_shielded_tests.sh --no-fetch\"'"
-```
+- Shielded proof verification tests (`#[ignore]` by default because they require Sapling/Sprout parameters):
+  ```bash
+  ./scripts/run_shielded_tests.sh
+  # Or with pre-staged parameters:
+  ./scripts/run_shielded_tests.sh --params-dir /path/to/zcash-params --no-fetch
+  ```
+- Regtest shielded wallet smoke test:
+  ```bash
+  ./scripts/shielded_wallet_smoke_test.sh --network regtest
+  ```
+- P2P inbound mempool probe:
+  ```bash
+  ./scripts/p2p_mempool_probe.sh --addr 127.0.0.1:16125
+  ```

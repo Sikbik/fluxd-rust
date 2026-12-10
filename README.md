@@ -231,6 +231,7 @@ cargo test -p fluxd-storage --features fjall --locked
 
 ## Security & Contributing
 
-- **Security disclosures**: See [SECURITY.md](SECURITY.md) for responsible disclosure guidelines.
-- **Issues & PRs**: Use the GitHub issue templates and [pull request checklist](.github/PULL_REQUEST_TEMPLATE.md).
+- **Pull requests**: Target the **`development`** branch (not `main`) and follow [CONTRIBUTING.md](CONTRIBUTING.md) and the [pull request checklist](.github/PULL_REQUEST_TEMPLATE.md).
+- **Bug reports & features**: Use the GitHub [issue templates](.github/ISSUE_TEMPLATE).
+- **Security disclosures**: See [SECURITY.md](SECURITY.md) for responsible disclosure guidelines — never report vulnerabilities in public issues.
 - **License**: Released under the [MIT License](LICENSE).
