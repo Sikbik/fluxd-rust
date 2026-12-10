@@ -28,6 +28,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Default local Tor ControlPort (`127.0.0.1:9051`).
 pub const DEFAULT_TOR_CONTROL_PORT: u16 = 9051;
+/// Hard cap on `--tor-password-file` size (4 KiB).
+pub const MAX_TOR_PASSWORD_FILE_BYTES: usize = 4096;
 /// Persistent Tor v3 hidden-service private key file stored under `<data-dir>` (mode `0600`).
 pub const ONION_KEY_FILE_NAME: &str = "onion_v3_private_key";
 /// Isolated `.onion` v3 peer address book stored under `<data-dir>` (NEVER merged with `peers.dat`).
@@ -57,6 +59,74 @@ const ONION_V3_KEY_PREFIX: &str = "ED25519-V3:";
 /// Returns the default Tor ControlPort socket address (`127.0.0.1:9051`).
 pub fn default_tor_control_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_TOR_CONTROL_PORT)
+}
+
+/// Validates that a Tor ControlPort endpoint resolves to a literal loopback IP (`127.0.0.1` /
+/// `127.0.0.0/8` or `::1`) unless `allow_remote` is explicitly enabled, preventing cleartext
+/// ControlPort passwords and onion private keys from traversing untrusted networks.
+pub fn validate_tor_control_addr(addr: SocketAddr, allow_remote: bool) -> Result<(), String> {
+    if !allow_remote && !addr.ip().is_loopback() {
+        return Err(format!(
+            "Tor ControlPort address {addr} is not a loopback address (127.0.0.1 or ::1); \
+             refusing to transmit cleartext ControlPort credentials or onion private keys over \
+             the network (pass --allow-remote-tor-control or allowremotetorcontrol=1 only over a \
+             trusted tunnel)"
+        ));
+    }
+    Ok(())
+}
+
+/// Reads a Tor ControlPort password from a file with a strict byte bound (`MAX_TOR_PASSWORD_FILE_BYTES`)
+/// and zeroization of all intermediate buffers on drop.
+pub fn read_tor_password_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    let file = File::open(path)
+        .map_err(|err| format!("failed to open Tor password file {}: {err}", path.display()))?;
+    let meta = file.metadata().map_err(|err| {
+        format!(
+            "failed to inspect Tor password file {}: {err}",
+            path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Tor password file {} is not a regular file",
+            path.display()
+        ));
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        (meta.len() as usize).min(MAX_TOR_PASSWORD_FILE_BYTES + 1),
+    ));
+    file.take((MAX_TOR_PASSWORD_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read Tor password file {}: {err}", path.display()))?;
+    if buf.len() > MAX_TOR_PASSWORD_FILE_BYTES {
+        return Err(format!(
+            "Tor password file {} exceeds {MAX_TOR_PASSWORD_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let raw = match String::from_utf8(std::mem::take(&mut *buf)) {
+        Ok(s) => Zeroizing::new(s),
+        Err(err) => {
+            let mut invalid = err.into_bytes();
+            invalid.zeroize();
+            return Err(format!(
+                "Tor password file {} is not valid UTF-8",
+                path.display()
+            ));
+        }
+    };
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(format!("Tor password file {} is empty", path.display()));
+    }
+    if trimmed.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')) {
+        return Err(format!(
+            "Tor password file {} must not contain embedded CR, LF, or NUL characters",
+            path.display()
+        ));
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
 }
 
 // ============================================================================
@@ -372,8 +442,10 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 /// Authentication options for connecting to Tor ControlPort.
 #[derive(Clone, Default)]
 pub struct TorControlAuth {
-    pub password: Option<String>,
+    pub password: Option<Zeroizing<String>>,
     pub cookie_file: Option<PathBuf>,
+    /// Opt-in flag allowing unauthenticated `NULL` Tor ControlPort auth (default: `false`).
+    pub allow_null_auth: bool,
 }
 
 impl fmt::Debug for TorControlAuth {
@@ -381,15 +453,8 @@ impl fmt::Debug for TorControlAuth {
         f.debug_struct("TorControlAuth")
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("cookie_file", &self.cookie_file)
+            .field("allow_null_auth", &self.allow_null_auth)
             .finish()
-    }
-}
-
-impl Drop for TorControlAuth {
-    fn drop(&mut self) {
-        if let Some(pw) = self.password.as_mut() {
-            pw.zeroize();
-        }
     }
 }
 
@@ -441,6 +506,8 @@ pub struct TorHiddenServiceConfig {
     /// When `None`, runs an ephemeral hidden service without writing key material to disk.
     pub key_path: Option<PathBuf>,
     pub io_timeout: Duration,
+    /// Explicitly permits non-loopback Tor ControlPort addresses (default: `false`).
+    pub allow_remote_control: bool,
 }
 
 impl TorHiddenServiceConfig {
@@ -458,6 +525,7 @@ impl TorHiddenServiceConfig {
             local_port,
             key_path,
             io_timeout: DEFAULT_CONTROL_IO_TIMEOUT,
+            allow_remote_control: false,
         }
     }
 }
@@ -476,7 +544,17 @@ pub struct TorControlClient {
 }
 
 impl TorControlClient {
+    #[cfg(test)]
     pub async fn connect(addr: SocketAddr, io_timeout: Duration) -> Result<Self, String> {
+        Self::connect_with_policy(addr, io_timeout, false).await
+    }
+
+    pub async fn connect_with_policy(
+        addr: SocketAddr,
+        io_timeout: Duration,
+        allow_remote: bool,
+    ) -> Result<Self, String> {
+        validate_tor_control_addr(addr, allow_remote)?;
         let deadline = Instant::now() + io_timeout;
         let stream = timeout_at(deadline, TcpStream::connect(addr))
             .await
@@ -668,7 +746,7 @@ impl TorControlClient {
         parse_protocolinfo_reply(&reply.lines)
     }
 
-    /// Authenticates this ControlPort session using `HASHEDPASSWORD`, `SAFECOOKIE`, or `NULL`.
+    /// Authenticates this ControlPort session using `HASHEDPASSWORD`, `SAFECOOKIE`, or opt-in `NULL`.
     pub async fn authenticate(
         &mut self,
         info: &ProtocolInfo,
@@ -701,12 +779,12 @@ impl TorControlClient {
                 match read_tor_cookie_file(cookie_path) {
                     Ok(cookie) => return self.authenticate_safecookie_bytes(cookie).await,
                     Err(cookie_err) => {
-                        if supports("NULL") {
+                        if auth.allow_null_auth && supports("NULL") {
                             return self.authenticate_null().await;
                         }
                         return Err(format!(
                             "Tor ControlPort requires SAFECOOKIE auth but failed to read {}: {cookie_err}. \
-                             Ensure your user can read the Tor cookie file (or pass --tor-cookie / --tor-password).",
+                             Ensure your user can read the Tor cookie file (or pass --tor-cookie / --tor-password-file).",
                             cookie_path.display()
                         ));
                     }
@@ -715,12 +793,20 @@ impl TorControlClient {
         }
 
         if supports("NULL") {
-            return self.authenticate_null().await;
+            if auth.allow_null_auth {
+                return self.authenticate_null().await;
+            }
+            return Err(
+                "Tor ControlPort only offered unauthenticated NULL authentication; refusing by default. \
+                 Enable CookieAuthentication 1 (SAFECOOKIE) or HashedControlPassword in torrc (with --tor-password-file), \
+                 or explicitly opt in with --tor-allow-null-auth (torallownullauth=1)."
+                    .to_string(),
+            );
         }
 
         if supports("HASHEDPASSWORD") {
             return Err(
-                "Tor ControlPort requires password authentication; pass --tor-password or set torpassword= in flux.conf"
+                "Tor ControlPort requires password authentication; pass --tor-password-file (or set torpasswordfile= in flux.conf)"
                     .to_string(),
             );
         }
@@ -1167,12 +1253,19 @@ pub async fn start_tor_hidden_service(
     cfg: TorHiddenServiceConfig,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(LocalOnionEndpoint, tokio::task::JoinHandle<()>), String> {
+    validate_tor_control_addr(cfg.control_addr, cfg.allow_remote_control)?;
+
     let existing_key = match cfg.key_path.as_deref() {
         Some(path) => read_persisted_onion_key(path)?,
         None => None,
     };
 
-    let mut client = TorControlClient::connect(cfg.control_addr, cfg.io_timeout).await?;
+    let mut client = TorControlClient::connect_with_policy(
+        cfg.control_addr,
+        cfg.io_timeout,
+        cfg.allow_remote_control,
+    )
+    .await?;
     let info = client.protocol_info().await?;
     client.authenticate(&info, &cfg.auth).await?;
 
@@ -1301,7 +1394,12 @@ async fn reconnect_hidden_service(
     cfg: &TorHiddenServiceConfig,
     active_key: Option<&str>,
 ) -> Result<(TorControlClient, LocalOnionEndpoint), String> {
-    let mut client = TorControlClient::connect(cfg.control_addr, cfg.io_timeout).await?;
+    let mut client = TorControlClient::connect_with_policy(
+        cfg.control_addr,
+        cfg.io_timeout,
+        cfg.allow_remote_control,
+    )
+    .await?;
     let info = client.protocol_info().await?;
     client.authenticate(&info, &cfg.auth).await?;
     let (endpoint, _) = client
@@ -2054,15 +2152,16 @@ mod tests {
             .authenticate(
                 &pw_info,
                 &TorControlAuth {
-                    password: Some("p\"a\\ss".to_string()),
+                    password: Some(Zeroizing::new("p\"a\\ss".to_string())),
                     cookie_file: None,
+                    allow_null_auth: false,
                 },
             )
             .await
             .expect("password auth");
         pw_srv.await.expect("pw srv join");
 
-        // 3. NULL authentication succeeds when advertised.
+        // 3. NULL authentication is rejected by default and succeeds only when explicitly opted in.
         let null_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let null_addr = null_listener.local_addr().expect("addr");
         let null_srv = tokio::spawn(async move {
@@ -2084,10 +2183,25 @@ mod tests {
             .await
             .expect("connect");
         let null_info = null_client.protocol_info().await.expect("protocolinfo");
-        null_client
+        let null_default_err = null_client
             .authenticate(&null_info, &TorControlAuth::default())
             .await
-            .expect("null auth");
+            .expect_err("NULL auth must be rejected by default");
+        assert!(
+            null_default_err.contains("--tor-allow-null-auth"),
+            "unexpected NULL rejection error: {null_default_err}"
+        );
+        null_client
+            .authenticate(
+                &null_info,
+                &TorControlAuth {
+                    password: None,
+                    cookie_file: None,
+                    allow_null_auth: true,
+                },
+            )
+            .await
+            .expect("opt-in null auth");
         null_srv.await.expect("null srv join");
 
         // 4. Server rejecting authentication (515 Bad authentication) fails closed.
@@ -2125,14 +2239,145 @@ mod tests {
             .authenticate(
                 &rej_info,
                 &TorControlAuth {
-                    password: Some("wrong".to_string()),
+                    password: Some(Zeroizing::new("wrong".to_string())),
                     cookie_file: None,
+                    allow_null_auth: false,
                 },
             )
             .await
             .expect_err("515 must fail closed");
         assert!(err.contains("515"), "unexpected error: {err}");
         rej_srv.await.expect("rej srv join");
+    }
+
+    #[tokio::test]
+    async fn tor_control_loopback_enforcement_rejects_remote_by_default() {
+        let loopback_v4: SocketAddr = "127.0.0.1:9051".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:9051".parse().unwrap();
+        let remote_lan: SocketAddr = "192.168.1.50:9051".parse().unwrap();
+        let unspecified: SocketAddr = "0.0.0.0:9051".parse().unwrap();
+        let public_v4: SocketAddr = "203.0.113.10:9051".parse().unwrap();
+
+        assert!(validate_tor_control_addr(loopback_v4, false).is_ok());
+        assert!(validate_tor_control_addr(loopback_v6, false).is_ok());
+        for non_loopback in [remote_lan, unspecified, public_v4] {
+            let err = validate_tor_control_addr(non_loopback, false)
+                .expect_err("remote Tor ControlPort must fail closed by default");
+            assert!(
+                err.contains("--allow-remote-tor-control"),
+                "expected override hint in error: {err}"
+            );
+            assert!(
+                validate_tor_control_addr(non_loopback, true).is_ok(),
+                "explicit override must permit {non_loopback}"
+            );
+        }
+
+        // TorControlClient::connect must refuse remote endpoints before touching the network.
+        let connect_err = match TorControlClient::connect(public_v4, Duration::from_secs(1)).await {
+            Ok(_) => panic!("connect must reject non-loopback ControlPort"),
+            Err(err) => err,
+        };
+        assert!(
+            connect_err.contains("loopback"),
+            "unexpected error: {connect_err}"
+        );
+
+        // start_tor_hidden_service must fail closed before connecting when allow_remote_control=false.
+        let (_tx, rx) = watch::channel(false);
+        let cfg =
+            TorHiddenServiceConfig::new(public_v4, TorControlAuth::default(), 16125, 16125, None);
+        let start_err = start_tor_hidden_service(cfg, rx)
+            .await
+            .expect_err("start_tor_hidden_service must reject remote ControlPort by default");
+        assert!(start_err.contains("--allow-remote-tor-control"));
+    }
+
+    #[tokio::test]
+    async fn tor_control_safecookie_failure_does_not_silently_fallback_to_null() {
+        let tmp = TestTempDir::new("safecookie-no-null-fallback");
+        let missing_cookie = tmp.path().join("does-not-exist.authcookie");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cookie_for_srv = missing_cookie.clone();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(sock);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let resp = format!(
+                "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=SAFECOOKIE,NULL COOKIEFILE=\"{}\"\r\n250 OK\r\n",
+                cookie_for_srv.display()
+            );
+            reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+
+            // Client should only send AUTHENTICATE after explicit opt-in.
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "AUTHENTICATE");
+            reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+        });
+
+        let mut client = TorControlClient::connect(addr, Duration::from_secs(2))
+            .await
+            .expect("connect");
+        let info = client.protocol_info().await.expect("protocolinfo");
+
+        let err = client
+            .authenticate(&info, &TorControlAuth::default())
+            .await
+            .expect_err("unreadable SAFECOOKIE must not silently fall back to NULL");
+        assert!(err.contains("SAFECOOKIE"), "unexpected error: {err}");
+
+        client
+            .authenticate(
+                &info,
+                &TorControlAuth {
+                    password: None,
+                    cookie_file: None,
+                    allow_null_auth: true,
+                },
+            )
+            .await
+            .expect("explicit opt-in NULL fallback succeeds");
+        srv.await.expect("srv join");
+    }
+
+    #[test]
+    fn tor_control_password_file_reads_trims_and_enforces_bounds() {
+        let tmp = TestTempDir::new("pw-file");
+
+        let valid_lf = tmp.path().join("pw_lf.txt");
+        fs::write(&valid_lf, "s3cr3t-pass!\n").expect("write lf");
+        let loaded = read_tor_password_file(&valid_lf).expect("read lf password");
+        assert_eq!(&*loaded, "s3cr3t-pass!");
+
+        let valid_crlf = tmp.path().join("pw_crlf.txt");
+        fs::write(&valid_crlf, "  spaced pass  \r\n").expect("write crlf");
+        let loaded_crlf = read_tor_password_file(&valid_crlf).expect("read crlf password");
+        assert_eq!(&*loaded_crlf, "  spaced pass  ");
+
+        let empty = tmp.path().join("empty.txt");
+        fs::write(&empty, "\r\n").expect("write empty");
+        assert!(read_tor_password_file(&empty).is_err());
+
+        let multiline = tmp.path().join("multiline.txt");
+        fs::write(&multiline, "line1\nline2\n").expect("write multiline");
+        assert!(read_tor_password_file(&multiline).is_err());
+
+        let with_nul = tmp.path().join("nul.txt");
+        fs::write(&with_nul, b"abc\0def").expect("write nul");
+        assert!(read_tor_password_file(&with_nul).is_err());
+
+        let oversized = tmp.path().join("oversized.txt");
+        fs::write(&oversized, vec![b'a'; MAX_TOR_PASSWORD_FILE_BYTES + 1])
+            .expect("write oversized");
+        let err = read_tor_password_file(&oversized).expect_err("oversized must fail");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+
+        assert!(read_tor_password_file(&tmp.path().join("missing.txt")).is_err());
+        assert!(read_tor_password_file(tmp.path()).is_err());
     }
 
     #[test]

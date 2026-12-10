@@ -56,6 +56,7 @@ const MAX_RECENT_LOCAL_NONCES: usize = 256;
 const MAX_V1_FALLBACK_CACHE: usize = 4096;
 const MAX_V2_HINT_CACHE: usize = 4096;
 const V1_FALLBACK_TTL_SECS: u64 = 3600;
+const V2_HINT_TTL_SECS: u64 = 24 * 60 * 60;
 pub const USER_AGENT: &str = concat!("/FluxdRust:", env!("CARGO_PKG_VERSION"), "/");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +119,12 @@ struct PeerEntry {
     v2_session_id: Option<String>,
 }
 
+#[derive(Debug, Default)]
+struct V2HintCache {
+    entries: HashMap<SocketAddr, (StdInstant, u64)>,
+    next_seq: u64,
+}
+
 #[derive(Debug)]
 pub struct PeerRegistry {
     next_id: AtomicU64,
@@ -127,7 +134,7 @@ pub struct PeerRegistry {
     peers: Mutex<HashMap<u64, PeerEntry>>,
     disconnect_requests: Mutex<HashSet<SocketAddr>>,
     v1_only_peers: Mutex<HashMap<SocketAddr, StdInstant>>,
-    v2_hint_peers: Mutex<HashSet<SocketAddr>>,
+    v2_hint_peers: Mutex<V2HintCache>,
 }
 
 impl Default for PeerRegistry {
@@ -153,7 +160,7 @@ impl PeerRegistry {
             peers: Mutex::new(HashMap::new()),
             disconnect_requests: Mutex::new(HashSet::new()),
             v1_only_peers: Mutex::new(HashMap::new()),
-            v2_hint_peers: Mutex::new(HashSet::new()),
+            v2_hint_peers: Mutex::new(V2HintCache::default()),
         }
     }
 
@@ -190,7 +197,7 @@ impl PeerRegistry {
             cache.insert(addr, now);
         }
         if let Ok(mut hints) = self.v2_hint_peers.lock() {
-            hints.remove(&addr);
+            hints.entries.remove(&addr);
         }
     }
 
@@ -218,15 +225,58 @@ impl PeerRegistry {
 
     /// Records a hint that `addr` may support BIP 324 v2 (from `NODE_P2P_V2` service flags,
     /// `peers.json`, `addr`/`addrv2` gossip, or manual `--addnode`/`--header-peer` config).
+    ///
+    /// Entries expire after `V2_HINT_TTL_SECS` (24h). When at capacity (`MAX_V2_HINT_CACHE`),
+    /// expired entries are pruned first and then the oldest entry is evicted so unauthenticated
+    /// `addr` gossip cannot permanently freeze the cache full.
     pub fn note_peer_v2_capable(&self, addr: SocketAddr) {
+        self.note_peer_v2_capable_at(addr, StdInstant::now());
+    }
+
+    fn note_peer_v2_capable_at(&self, addr: SocketAddr, now: StdInstant) {
         if self.is_peer_v1_only(addr) {
             return;
         }
-        if let Ok(mut hints) = self.v2_hint_peers.lock() {
-            if hints.len() >= MAX_V2_HINT_CACHE && !hints.contains(&addr) {
-                return;
+        if let Ok(mut cache) = self.v2_hint_peers.lock() {
+            let ttl = Duration::from_secs(V2_HINT_TTL_SECS);
+            if !cache.entries.contains_key(&addr) && cache.entries.len() >= MAX_V2_HINT_CACHE {
+                cache
+                    .entries
+                    .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < ttl);
+                if cache.entries.len() >= MAX_V2_HINT_CACHE {
+                    if let Some(oldest) = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (ts, seq))| (*ts, *seq))
+                        .map(|(peer, _)| *peer)
+                    {
+                        cache.entries.remove(&oldest);
+                    }
+                }
             }
-            hints.insert(addr);
+            cache.next_seq = cache.next_seq.saturating_add(1);
+            let seq = cache.next_seq;
+            cache.entries.insert(addr, (now, seq));
+        }
+    }
+
+    /// Returns whether `addr` currently has an unexpired v2 transport capability hint.
+    pub fn has_v2_hint(&self, addr: SocketAddr) -> bool {
+        self.has_v2_hint_at(addr, StdInstant::now())
+    }
+
+    fn has_v2_hint_at(&self, addr: SocketAddr, now: StdInstant) -> bool {
+        let ttl = Duration::from_secs(V2_HINT_TTL_SECS);
+        let Ok(mut cache) = self.v2_hint_peers.lock() else {
+            return false;
+        };
+        match cache.entries.get(&addr).copied() {
+            Some((ts, _)) if now.saturating_duration_since(ts) < ttl => true,
+            Some(_) => {
+                cache.entries.remove(&addr);
+                false
+            }
+            None => false,
         }
     }
 
@@ -239,12 +289,7 @@ impl PeerRegistry {
         if !self.v2_transport_enabled() || self.is_peer_v1_only(addr) {
             return TransportPreference::V1Only;
         }
-        let hinted = self
-            .v2_hint_peers
-            .lock()
-            .map(|hints| hints.contains(&addr))
-            .unwrap_or(false);
-        if hinted {
+        if self.has_v2_hint(addr) {
             TransportPreference::V2WithV1Fallback
         } else {
             TransportPreference::V1Only
@@ -3569,5 +3614,78 @@ mod tests {
         peer.handshake(100).await.expect("client handshake");
         let remote_sid = proxy_task.await.expect("proxy task");
         assert_eq!(peer.v2_session_id(), remote_sid);
+    }
+
+    #[test]
+    fn v2_hint_cache_evicts_oldest_and_expired_entries_at_capacity() {
+        let registry = PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2);
+        let addr_for = |idx: u32| -> SocketAddr {
+            let b1 = ((idx >> 16) & 0xff) as u8;
+            let b2 = ((idx >> 8) & 0xff) as u8;
+            let b3 = (idx & 0xff) as u8;
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, b1, b2, b3)), 16125)
+        };
+
+        // 1. Fill the cache to MAX_V2_HINT_CACHE (4,096) entries.
+        let t0 = StdInstant::now();
+        for idx in 0..(MAX_V2_HINT_CACHE as u32) {
+            registry.note_peer_v2_capable_at(addr_for(idx), t0);
+        }
+        assert_eq!(
+            registry.v2_hint_peers.lock().unwrap().entries.len(),
+            MAX_V2_HINT_CACHE
+        );
+
+        // Refresh entry 0 so entry 1 becomes the oldest entry to be evicted first.
+        let t1 = t0 + Duration::from_secs(10);
+        registry.note_peer_v2_capable_at(addr_for(0), t1);
+
+        // 2. Insert 32 additional fresh peers past capacity; oldest entries must be evicted and
+        // fresh peers must be cached while total cache size remains bounded at MAX_V2_HINT_CACHE.
+        let extra = 32u32;
+        for offset in 0..extra {
+            let fresh = addr_for(MAX_V2_HINT_CACHE as u32 + offset);
+            registry.note_peer_v2_capable_at(fresh, t1);
+            assert!(registry.has_v2_hint_at(fresh, t1));
+            assert_eq!(
+                registry.outbound_transport_preference(fresh),
+                TransportPreference::V2WithV1Fallback
+            );
+        }
+        assert_eq!(
+            registry.v2_hint_peers.lock().unwrap().entries.len(),
+            MAX_V2_HINT_CACHE
+        );
+        // Refreshed entry 0 survived; oldest unrefreshed entries 1..=extra were evicted.
+        assert!(registry.has_v2_hint_at(addr_for(0), t1));
+        for evicted_idx in 1..=extra {
+            assert!(!registry.has_v2_hint_at(addr_for(evicted_idx), t1));
+            assert_eq!(
+                registry.outbound_transport_preference(addr_for(evicted_idx)),
+                TransportPreference::V1Only
+            );
+        }
+        // Entry right after the evicted slice is still present.
+        assert!(registry.has_v2_hint_at(addr_for(extra + 1), t1));
+
+        // 3. TTL expiration: after V2_HINT_TTL_SECS, stale entries at t0 expire while fresher
+        // entries at t1 remain valid and are not evicted when inserting new peers.
+        let t_expired_t0 = t0 + Duration::from_secs(V2_HINT_TTL_SECS + 1);
+        assert!(
+            !registry.has_v2_hint_at(addr_for(extra + 1), t_expired_t0),
+            "entry older than V2_HINT_TTL_SECS must expire"
+        );
+        assert!(
+            registry.has_v2_hint_at(addr_for(0), t_expired_t0),
+            "recently refreshed entry must remain valid before its own TTL"
+        );
+
+        let brand_new = addr_for(MAX_V2_HINT_CACHE as u32 + 10_000);
+        registry.note_peer_v2_capable_at(brand_new, t_expired_t0);
+        assert!(registry.has_v2_hint_at(brand_new, t_expired_t0));
+        assert!(registry.has_v2_hint_at(addr_for(0), t_expired_t0));
+        // Once past t1 + TTL, even refreshed entries expire cleanly.
+        let t_all_expired = t1 + Duration::from_secs(V2_HINT_TTL_SECS + 1);
+        assert!(!registry.has_v2_hint_at(addr_for(0), t_all_expired));
     }
 }

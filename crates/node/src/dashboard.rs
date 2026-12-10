@@ -435,7 +435,12 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                     "text/plain; version=0.0.4; charset=utf-8",
                     stats.to_prometheus(),
                 ),
-                Ok(Ok(stats)) => ("200 OK", "application/json", stats.to_json()),
+                Ok(Ok(mut stats)) => {
+                    // Defense-in-depth: never expose the node's `.onion` hidden service address on
+                    // the unauthenticated `/stats` HTTP endpoint.
+                    stats.local_onion = None;
+                    ("200 OK", "application/json", stats.to_json())
+                }
                 Ok(Err(err)) => (
                     "500 Internal Server Error",
                     "text/plain; charset=utf-8",
@@ -1063,11 +1068,19 @@ mod tests {
         for legacy in [
             "/stats", "/metrics", "/peers", "/mempool", "/logs", "/healthz",
         ] {
-            let (lh, _) = http_get(addr, &host, legacy).await;
+            let (lh, body) = http_get(addr, &host, legacy).await;
             assert!(
                 lh.starts_with("HTTP/1.1 200 OK\r\n"),
                 "legacy route {legacy} failed: {lh}"
             );
+            if legacy == "/stats" {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).expect("/stats must return valid JSON");
+                assert!(
+                    parsed.get("local_onion").is_none(),
+                    "unauthenticated /stats JSON must omit local_onion"
+                );
+            }
         }
         let (reb_hdrs, _) = http_get(addr, "evil.example:8080", "/api/pon/status").await;
         assert!(reb_hdrs.starts_with("HTTP/1.1 403 Forbidden\r\n"));
