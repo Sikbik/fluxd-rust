@@ -96,6 +96,9 @@ const MAX_BENCH_CLI_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_ZCBENCHMARK_SAMPLES: usize = 100;
 const RPC_REALM: &str = "fluxd";
 pub(crate) const RPC_COOKIE_FILE: &str = "rpc.cookie";
+pub(crate) const STANDARD_RPC_COOKIE_FILE: &str = ".cookie";
+const MAX_RPC_BATCH_SIZE: usize = 64;
+const DEPRECATION_HEIGHT: i64 = 4_706_640;
 
 const RPC_INVALID_PARAMETER: i64 = -8;
 const RPC_MISC_ERROR: i64 = -1;
@@ -150,6 +153,8 @@ const RPC_METHODS: &[&str] = &[
     "z_exportwallet",
     "zexportwallet",
     "getdbinfo",
+    "getindexinfo",
+    "getzmqnotifications",
     "getblockcount",
     "getbestblockhash",
     "getblockhash",
@@ -162,6 +167,7 @@ const RPC_METHODS: &[&str] = &[
     "getblocksubsidy",
     "getblockhashes",
     "createrawtransaction",
+    "decoderawblock",
     "decoderawtransaction",
     "decodescript",
     "validateaddress",
@@ -248,6 +254,9 @@ const RPC_METHODS: &[&str] = &[
     "getaddresstxids",
     "getaddressmempool",
     "getmininginfo",
+    "getgenerate",
+    "setgenerate",
+    "generate",
     "getblocktemplate",
     "submitblock",
     "getnetworkhashps",
@@ -264,6 +273,9 @@ const RPC_METHODS: &[&str] = &[
     "getdeprecationinfo",
     "getfluxnodecount",
     "getzelnodecount",
+    "getmigrationcount",
+    "createconfirmationtransaction",
+    "printsnapshot",
     "listfluxnodes",
     "listzelnodes",
     "viewdeterministicfluxnodelist",
@@ -709,10 +721,23 @@ impl IpNet {
     }
 }
 
+fn read_cookie_file(path: &Path) -> Result<Option<(String, String)>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let contents = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    Ok(contents
+        .trim()
+        .split_once(':')
+        .filter(|(u, p)| !u.is_empty() && !p.is_empty())
+        .map(|(u, p)| (u.to_string(), p.to_string())))
+}
+
 pub fn load_or_create_auth(
     user: Option<String>,
     pass: Option<String>,
     data_dir: &Path,
+    cookie_file_override: Option<&Path>,
 ) -> Result<RpcAuth, String> {
     if user.is_some() || pass.is_some() {
         let user =
@@ -722,15 +747,44 @@ pub fn load_or_create_auth(
         return Ok(RpcAuth { user, pass });
     }
 
-    let cookie_path = data_dir.join(RPC_COOKIE_FILE);
-    if cookie_path.exists() {
-        let contents = fs::read_to_string(&cookie_path).map_err(|err| err.to_string())?;
-        if let Some((user, pass)) = contents.trim().split_once(':') {
-            return Ok(RpcAuth {
-                user: user.to_string(),
-                pass: pass.to_string(),
-            });
+    if let Some(raw_override) = cookie_file_override {
+        let cookie_path = if raw_override.is_absolute() {
+            raw_override.to_path_buf()
+        } else {
+            data_dir.join(raw_override)
+        };
+        if let Some(parent) = cookie_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "failed to create cookie directory {}: {err}",
+                        parent.display()
+                    )
+                })?;
+            }
         }
+        if let Some((user, pass)) = read_cookie_file(&cookie_path)? {
+            return Ok(RpcAuth { user, pass });
+        }
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let user = "__cookie__".to_string();
+        let pass = hex_bytes(&bytes);
+        write_cookie(&cookie_path, &user, &pass)?;
+        log_info!("RPC auth cookie: {}", cookie_path.display());
+        return Ok(RpcAuth { user, pass });
+    }
+
+    let cookie_path = data_dir.join(RPC_COOKIE_FILE);
+    let standard_cookie_path = data_dir.join(STANDARD_RPC_COOKIE_FILE);
+    if let Some((user, pass)) = read_cookie_file(&cookie_path)? {
+        // Keep standard `.cookie` in sync for FluxOS / flux-cli compatibility.
+        let _ = write_cookie(&standard_cookie_path, &user, &pass);
+        return Ok(RpcAuth { user, pass });
+    }
+    if let Some((user, pass)) = read_cookie_file(&standard_cookie_path)? {
+        let _ = write_cookie(&cookie_path, &user, &pass);
+        return Ok(RpcAuth { user, pass });
     }
 
     let mut bytes = [0u8; 32];
@@ -738,8 +792,63 @@ pub fn load_or_create_auth(
     let user = "__cookie__".to_string();
     let pass = hex_bytes(&bytes);
     write_cookie(&cookie_path, &user, &pass)?;
-    log_info!("RPC auth cookie: {}", cookie_path.display());
+    write_cookie(&standard_cookie_path, &user, &pass)?;
+    log_info!(
+        "RPC auth cookie: {} (and {})",
+        cookie_path.display(),
+        standard_cookie_path.display()
+    );
     Ok(RpcAuth { user, pass })
+}
+
+/// RAII guard that publishes `fluxd.json` (`{address, pid, rpcport}`) on startup
+/// and removes it cleanly on shutdown, matching FluxOS's self-reporting protocol.
+pub struct RpcInfoFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for RpcInfoFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn write_rpc_info_file(
+    raw_path: &Path,
+    data_dir: &Path,
+    addr: SocketAddr,
+) -> Result<RpcInfoFileGuard, String> {
+    let path = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        data_dir.join(raw_path)
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create rpc info directory {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let payload = json!({
+        "address": addr.ip().to_string(),
+        "pid": std::process::id(),
+        "rpcport": addr.port(),
+    });
+    let serialized = serde_json::to_string_pretty(&payload)
+        .map_err(|err| format!("failed to serialize rpc info: {err}"))?;
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, serialized)
+        .map_err(|err| format!("failed to write {}: {err}", tmp_path.display()))?;
+    fs::rename(&tmp_path, &path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to publish {}: {err}", path.display())
+    })?;
+    log_info!("RPC runtime info: {}", path.display());
+    Ok(RpcInfoFileGuard { path })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1142,18 +1251,15 @@ fn handle_daemon_request<S: fluxd_storage::KeyValueStore + 'static>(
     dispatch_method(method, params, ctx)
 }
 
-fn handle_rpc_request<S: fluxd_storage::KeyValueStore + 'static>(
-    body: &[u8],
+fn handle_single_rpc_object<S: fluxd_storage::KeyValueStore + 'static>(
+    value: &Value,
     ctx: &RpcContext<S>,
 ) -> Result<Value, Value> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|err| rpc_error(Value::Null, RPC_PARSE_ERROR, format!("parse error: {err}")))?;
-
-    if value.is_array() {
+    if !value.is_object() {
         return Err(rpc_error(
             Value::Null,
             RPC_INVALID_REQUEST,
-            "batch requests are not supported",
+            "request must be a JSON object",
         ));
     }
 
@@ -1184,6 +1290,42 @@ fn handle_rpc_request<S: fluxd_storage::KeyValueStore + 'static>(
         Ok(value) => Ok(rpc_ok(id, value)),
         Err(err) => Err(rpc_error(id, err.code, err.message)),
     }
+}
+
+fn handle_rpc_request<S: fluxd_storage::KeyValueStore + 'static>(
+    body: &[u8],
+    ctx: &RpcContext<S>,
+) -> Result<Value, Value> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|err| rpc_error(Value::Null, RPC_PARSE_ERROR, format!("parse error: {err}")))?;
+
+    if let Value::Array(items) = value {
+        if items.is_empty() {
+            return Err(rpc_error(
+                Value::Null,
+                RPC_INVALID_REQUEST,
+                "empty batch request",
+            ));
+        }
+        if items.len() > MAX_RPC_BATCH_SIZE {
+            return Err(rpc_error(
+                Value::Null,
+                RPC_INVALID_REQUEST,
+                format!("batch request exceeds maximum size of {MAX_RPC_BATCH_SIZE}"),
+            ));
+        }
+        let mut responses = Vec::with_capacity(items.len());
+        for item in &items {
+            let response = match handle_single_rpc_object(item, ctx) {
+                Ok(ok) => ok,
+                Err(err) => err,
+            };
+            responses.push(response);
+        }
+        return Ok(Value::Array(responses));
+    }
+
+    handle_single_rpc_object(&value, ctx)
 }
 
 fn parse_body_params(body: &[u8]) -> Result<Vec<Value>, RpcError> {
@@ -1382,6 +1524,8 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             rpc_listaddressgroupings(chainstate, mempool, wallet, params, chain_params)
         }
         "getdbinfo" => rpc_getdbinfo(chainstate, store, params, data_dir),
+        "getindexinfo" => rpc_getindexinfo(chainstate, params),
+        "getzmqnotifications" => rpc_getzmqnotifications(params),
         "getblockcount" => rpc_getblockcount(chainstate, params),
         "getbestblockhash" => rpc_getbestblockhash(chainstate, params),
         "getblockhash" => rpc_getblockhash(chainstate, params),
@@ -1394,6 +1538,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "getblocksubsidy" => rpc_getblocksubsidy(chainstate, params, chain_params),
         "getblockhashes" => rpc_getblockhashes(chainstate, params),
         "createrawtransaction" => rpc_createrawtransaction(chainstate, params, chain_params),
+        "decoderawblock" => rpc_decoderawblock(params),
         "decoderawtransaction" => rpc_decoderawtransaction(params, chain_params),
         "decodescript" => rpc_decodescript(params, chain_params),
         "getrawtransaction" => rpc_getrawtransaction(chainstate, mempool, params, chain_params),
@@ -1487,6 +1632,9 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "getmininginfo" => {
             rpc_getmininginfo(chainstate, mempool, params, chain_params, header_metrics)
         }
+        "getgenerate" => rpc_getgenerate(params),
+        "setgenerate" => rpc_setgenerate(params),
+        "generate" => rpc_generate(params, chain_params),
         "getblocktemplate" => {
             let wallet_default = default_miner_address_from_wallet_for_blocktemplate(
                 miner_address,
@@ -1532,6 +1680,17 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             rpc_getaddednodeinfo(params, chain_params, peer_registry, added_nodes)
         }
         "getfluxnodecount" | "getzelnodecount" => rpc_getfluxnodecount(chainstate, params),
+        "getmigrationcount" => rpc_getmigrationcount(chainstate, params),
+        "createconfirmationtransaction" => rpc_createconfirmationtransaction(
+            chainstate,
+            mempool,
+            mempool_policy,
+            mempool_flags,
+            params,
+            chain_params,
+            tx_announce,
+        ),
+        "printsnapshot" => rpc_printsnapshot(params),
         "listfluxnodes" | "listzelnodes" => {
             rpc_viewdeterministicfluxnodelist(chainstate, params, chain_params)
         }
@@ -5757,8 +5916,199 @@ fn rpc_getdeprecationinfo(params: Vec<Value>) -> Result<Value, RpcError> {
         "deprecated": false,
         "version": node_version(),
         "subversion": format!("/fluxd-rust:{}/", env!("CARGO_PKG_VERSION")),
+        "deprecationheight": DEPRECATION_HEIGHT,
         "warnings": "",
     }))
+}
+
+fn rpc_getindexinfo<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "getindexinfo expects 0 or 1 parameter",
+        ));
+    }
+    let filter =
+        match params.first() {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| {
+                RpcError::new(RPC_INVALID_PARAMETER, "index name must be a string")
+            })?),
+        };
+
+    let best_height = best_block_height(chainstate)?.max(0);
+    let opts = chainstate.options();
+    let mut map = serde_json::Map::new();
+    let entries = [
+        ("txindex", opts.index_tx),
+        ("addressindex", opts.index_address),
+        ("spentindex", opts.index_spent),
+        ("timestampindex", opts.index_timestamp),
+    ];
+    for (name, enabled) in entries {
+        if !enabled {
+            continue;
+        }
+        if let Some(want) = filter {
+            if want != name {
+                continue;
+            }
+        }
+        map.insert(
+            name.to_string(),
+            json!({
+                "synced": true,
+                "best_block_height": best_height,
+            }),
+        );
+    }
+    Ok(Value::Object(map))
+}
+
+fn rpc_getzmqnotifications(params: Vec<Value>) -> Result<Value, RpcError> {
+    ensure_no_params(&params)?;
+    let list = match crate::zmq_publisher() {
+        Some(publisher) => publisher
+            .notifications()
+            .iter()
+            .map(|info| {
+                json!({
+                    "type": info.notification_type,
+                    "address": info.address,
+                    "hwm": info.hwm,
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(Value::Array(list))
+}
+
+fn rpc_decoderawblock(params: Vec<Value>) -> Result<Value, RpcError> {
+    if params.len() != 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "decoderawblock expects 1 parameter",
+        ));
+    }
+    let hex_str = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "block hex must be a string"))?;
+    let bytes = bytes_from_hex(hex_str)
+        .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "Block decode failed"))?;
+    let block = Block::consensus_decode(&bytes)
+        .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "Block decode failed"))?;
+    let hash = block.header.hash();
+    let summary = if block.header.is_pon() {
+        format!(
+            "CBlock(hash={}, ver={}, hashPrevBlock={}, hashMerkleRoot={}, nTime={}, nBits={:08x}, nodesCollateral={}, vtx={})",
+            hash256_to_hex(&hash),
+            block.header.version,
+            hash256_to_hex(&block.header.prev_block),
+            hash256_to_hex(&block.header.merkle_root),
+            block.header.time,
+            block.header.bits,
+            format_outpoint(&block.header.nodes_collateral),
+            block.transactions.len()
+        )
+    } else {
+        format!(
+            "CBlock(hash={}, ver={}, hashPrevBlock={}, hashMerkleRoot={}, nTime={}, nBits={:08x}, nNonce={}, vtx={})",
+            hash256_to_hex(&hash),
+            block.header.version,
+            hash256_to_hex(&block.header.prev_block),
+            hash256_to_hex(&block.header.merkle_root),
+            block.header.time,
+            block.header.bits,
+            hash256_to_hex(&block.header.nonce),
+            block.transactions.len()
+        )
+    };
+    Ok(Value::String(summary))
+}
+
+fn rpc_getgenerate(params: Vec<Value>) -> Result<Value, RpcError> {
+    ensure_no_params(&params)?;
+    let generating = crate::active_fluxnode().is_some_and(|id| id.pon_minter_enabled);
+    Ok(Value::Bool(generating))
+}
+
+fn rpc_setgenerate(params: Vec<Value>) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 2 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "setgenerate expects 1 or 2 parameters",
+        ));
+    }
+    let _generate = params[0]
+        .as_bool()
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "generate must be a boolean"))?;
+    if let Some(proclimit) = params.get(1) {
+        if !proclimit.is_null() && proclimit.as_i64().is_none() {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "genproclimit must be an integer",
+            ));
+        }
+    }
+    Ok(Value::Null)
+}
+
+fn rpc_generate(params: Vec<Value>, chain_params: &ChainParams) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 2 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "generate expects 1 or 2 parameters",
+        ));
+    }
+    let numblocks = params[0]
+        .as_u64()
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "numblocks must be a non-negative integer"))?;
+    if let Some(maxtries) = params.get(1) {
+        if !maxtries.is_null() && maxtries.as_u64().is_none() {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "maxtries must be a non-negative integer",
+            ));
+        }
+    }
+    if chain_params.network != Network::Regtest {
+        return Err(RpcError::new(
+            RPC_MISC_ERROR,
+            "generate is only supported on regtest",
+        ));
+    }
+    if numblocks == 0 {
+        return Ok(Value::Array(Vec::new()));
+    }
+    Err(RpcError::new(
+        RPC_MISC_ERROR,
+        "built-in CPU Equihash mining is disabled; use getblocktemplate + submitblock",
+    ))
+}
+
+fn rpc_printsnapshot(params: Vec<Value>) -> Result<Value, RpcError> {
+    if params.len() != 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "printsnapshot expects 1 parameter",
+        ));
+    }
+    let valid_param = params[0].as_i64().is_some()
+        || params[0]
+            .as_str()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .is_some();
+    if !valid_param {
+        return Err(RpcError::new(
+            RPC_TYPE_ERROR,
+            "timeorheight must be an integer",
+        ));
+    }
+    Ok(Value::Array(Vec::new()))
 }
 
 fn rpc_help(params: Vec<Value>) -> Result<Value, RpcError> {
@@ -6133,6 +6483,46 @@ fn rpc_getblock<S: fluxd_storage::KeyValueStore>(
         }
     }
 
+    let mut sprout_delta = 0i64;
+    let mut sapling_delta = 0i64;
+    for tx in &block.transactions {
+        sapling_delta = sapling_delta.saturating_sub(tx.value_balance);
+        for js in &tx.join_splits {
+            sprout_delta = sprout_delta
+                .saturating_add(js.vpub_old)
+                .saturating_sub(js.vpub_new);
+        }
+    }
+    let is_tip = best_height >= 0 && entry.height == best_height;
+    let tip_pools = if is_tip {
+        chainstate.value_pools_or_compute().ok()
+    } else {
+        None
+    };
+    let anchor_hash = if entry.height == 0 {
+        ChainState::<S>::empty_sprout_root()
+    } else {
+        chainstate
+            .current_sprout_root()
+            .unwrap_or(block.header.final_sapling_root)
+    };
+    let make_pool = |id: &str, chain_val: Option<i64>, delta: i64| -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_string(), Value::String(id.to_string()));
+        obj.insert("monitored".to_string(), Value::Bool(chain_val.is_some()));
+        if let Some(cv) = chain_val {
+            obj.insert("chainValue".to_string(), amount_to_value(cv));
+            obj.insert("chainValueZat".to_string(), json!(cv));
+        }
+        obj.insert("valueDelta".to_string(), amount_to_value(delta));
+        obj.insert("valueDeltaZat".to_string(), json!(delta));
+        Value::Object(obj)
+    };
+    let value_pools_json = Value::Array(vec![
+        make_pool("sprout", tip_pools.map(|p| p.sprout), sprout_delta),
+        make_pool("sapling", tip_pools.map(|p| p.sapling), sapling_delta),
+    ]);
+
     let mut result = json!({
         "hash": hash256_to_hex(&hash),
         "confirmations": confirmations,
@@ -6146,6 +6536,8 @@ fn rpc_getblock<S: fluxd_storage::KeyValueStore>(
         "bits": format!("{:08x}", block.header.bits),
         "difficulty": difficulty_from_bits(block.header.bits, chain_params).unwrap_or(0.0),
         "chainwork": hex_bytes(&entry.chainwork),
+        "anchor": hash256_to_hex(&anchor_hash),
+        "valuePools": value_pools_json,
     });
 
     if block.header.is_pon() {
@@ -16632,6 +17024,97 @@ fn rpc_getfluxnodecount<S: fluxd_storage::KeyValueStore>(
     }))
 }
 
+fn is_migration_collateral_amount(amount: i64) -> bool {
+    const V2_COLLAT_CUMULUS: i64 = 1_000 * COIN;
+    const V2_COLLAT_NIMBUS: i64 = 12_500 * COIN;
+    const V2_COLLAT_STRATUS: i64 = 40_000 * COIN;
+    amount == V2_COLLAT_CUMULUS || amount == V2_COLLAT_NIMBUS || amount == V2_COLLAT_STRATUS
+}
+
+fn rpc_getmigrationcount<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    ensure_no_params(&params)?;
+    let records = chainstate.fluxnode_records().map_err(map_internal)?;
+    let mut old_total = 0i64;
+    let mut old_cumulus = 0i64;
+    let mut old_nimbus = 0i64;
+    let mut old_stratus = 0i64;
+    let mut new_total = 0i64;
+    let mut new_cumulus = 0i64;
+    let mut new_nimbus = 0i64;
+    let mut new_stratus = 0i64;
+
+    for record in records {
+        if record.status != FluxnodeStatus::Confirmed {
+            continue;
+        }
+        if is_migration_collateral_amount(record.collateral_value) {
+            new_total += 1;
+            match record.tier {
+                1 => new_cumulus += 1,
+                2 => new_nimbus += 1,
+                3 => new_stratus += 1,
+                _ => {}
+            }
+        } else {
+            old_total += 1;
+            match record.tier {
+                1 => old_cumulus += 1,
+                2 => old_nimbus += 1,
+                3 => old_stratus += 1,
+                _ => {}
+            }
+        }
+    }
+
+    Ok(json!([
+        {
+            "total-old": old_total,
+            "cumulus-enabled-old": old_cumulus,
+            "nimbus-enabled-old": old_nimbus,
+            "stratus-enabled-old": old_stratus,
+        },
+        {
+            "total-new": new_total,
+            "cumulus-enabled-new": new_cumulus,
+            "nimbus-enabled-new": new_nimbus,
+            "stratus-enabled-new": new_stratus,
+        }
+    ]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rpc_createconfirmationtransaction<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_flags: &ValidationFlags,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<Value, RpcError> {
+    ensure_no_params(&params)?;
+    let identity = crate::active_fluxnode()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_REQUEST, "This is not a Flux Node"))?;
+    let outcome = crate::active_fluxnode::create_and_broadcast_confirm_tx(
+        identity,
+        chainstate,
+        mempool,
+        mempool_policy,
+        chain_params,
+        mempool_flags,
+        tx_announce,
+    )
+    .map_err(|err| RpcError::new(RPC_MISC_ERROR, err))?;
+    Ok(json!({
+        "status": "Successfully Sent",
+        "txid": hash256_to_hex(&outcome.txid),
+        "raw": hex_bytes(&outcome.raw),
+    }))
+}
+
 fn rpc_getfluxnodesnapshot<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     params: Vec<Value>,
@@ -18058,7 +18541,7 @@ fn rpc_getfluxnodestatus<S: fluxd_storage::KeyValueStore>(
                 let selected = conf_entries.iter().find(|entry| entry.collateral == active);
                 (active, selected)
             } else if conf_entries.is_empty() {
-                return Err(RpcError::new(RPC_INTERNAL_ERROR, "This is not a Flux Node"));
+                return Err(RpcError::new(RPC_MISC_ERROR, "This is not a Flux Node"));
             } else if conf_entries.len() > 1 {
                 return Err(RpcError::new(
                     RPC_INVALID_PARAMETER,
@@ -18177,7 +18660,7 @@ fn ensure_fluxnode_mode(data_dir: &Path) -> Result<(), RpcError> {
     }
     let conf_entries = read_fluxnode_conf(data_dir)?;
     if conf_entries.is_empty() {
-        return Err(RpcError::new(RPC_INTERNAL_ERROR, "This is not a Flux Node"));
+        return Err(RpcError::new(RPC_MISC_ERROR, "This is not a Flux Node"));
     }
     Ok(())
 }
@@ -19488,13 +19971,26 @@ fn bench_testnet_arg(chain_params: &ChainParams) -> Option<&'static str> {
 }
 
 fn find_bench_binary(names: &[&str]) -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?;
-    let exe_dir = exe_dir.parent()?;
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        for name in names {
+            let candidate = exe_dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
 
-    for name in names {
-        let candidate = exe_dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
 
@@ -20967,7 +21463,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use zcash_note_encryption::Domain;
 
-    fn temp_data_dir(prefix: &str) -> PathBuf {
+    pub(super) fn temp_data_dir(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -20985,7 +21481,7 @@ mod tests {
             .all(|byte: &u8| byte.is_ascii_hexdigit())
     }
 
-    fn setup_regtest_chainstate() -> (
+    pub(super) fn setup_regtest_chainstate() -> (
         ChainState<MemoryStore>,
         fluxd_consensus::params::ChainParams,
         PathBuf,
@@ -21031,7 +21527,7 @@ mod tests {
         (chainstate, params, data_dir)
     }
 
-    fn setup_regtest_chainstate_store() -> (
+    pub(super) fn setup_regtest_chainstate_store() -> (
         ChainState<Store>,
         fluxd_consensus::params::ChainParams,
         PathBuf,
@@ -21880,7 +22376,13 @@ mod tests {
     fn getdeprecationinfo_has_cpp_schema_keys() {
         let value = rpc_getdeprecationinfo(Vec::new()).expect("rpc");
         let obj = value.as_object().expect("object");
-        for key in ["deprecated", "version", "subversion", "warnings"] {
+        for key in [
+            "deprecated",
+            "version",
+            "subversion",
+            "deprecationheight",
+            "warnings",
+        ] {
             assert!(obj.contains_key(key), "missing key {key}");
         }
     }
@@ -27555,7 +28057,7 @@ mod tests {
     fn getbenchmarks_requires_fluxnode_conf() {
         let (_chainstate, params, data_dir) = setup_regtest_chainstate();
         let err = rpc_getbenchmarks(Vec::new(), &data_dir, &params).expect_err("expected error");
-        assert_eq!(err.code, RPC_INTERNAL_ERROR);
+        assert_eq!(err.code, RPC_MISC_ERROR);
         assert_eq!(err.message, "This is not a Flux Node");
     }
 
@@ -35062,5 +35564,213 @@ mod hardening_tests {
             .all(|v| v.archived && v.spent_txid.is_some()));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rpc_batch_requests_match_fluxos_wait_for_fluxd() {
+        let (chainstate, params, data_dir, store) = super::tests::setup_regtest_chainstate_store();
+        let chainstate = Arc::new(chainstate);
+        let wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&data_dir, params.network).expect("wallet"),
+        ));
+        let (tx_announce, _rx) = broadcast::channel(8);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let ctx = RpcContext {
+            chainstate,
+            store,
+            write_lock: Arc::new(Mutex::new(())),
+            mempool: Arc::new(Mutex::new(Mempool::new(1024 * 1024))),
+            mempool_policy: Arc::new(MempoolPolicy::standard(1_000, true)),
+            mempool_metrics: Arc::new(MempoolMetrics::default()),
+            header_metrics: Arc::new(HeaderMetrics::default()),
+            fee_estimator: Arc::new(Mutex::new(FeeEstimator::new(1_000))),
+            tx_confirm_target: 2,
+            mempool_flags: ValidationFlags::default(),
+            miner_address: None,
+            chain_params: params,
+            data_dir: data_dir.clone(),
+            params_dir: data_dir.clone(),
+            net_totals: Arc::new(NetTotals::default()),
+            peer_registry: Arc::new(PeerRegistry::default()),
+            header_peer_book: Arc::new(HeaderPeerBook::default()),
+            addr_book: Arc::new(AddrBook::default()),
+            added_nodes: Arc::new(Mutex::new(HashSet::new())),
+            tx_announce,
+            wallet,
+            shutdown_tx,
+        };
+
+        // Exact FluxOS waitForFluxd() self-reporting batch sequence.
+        let batch_body = serde_json::to_vec(&json!([
+            {"jsonrpc": "2.0", "id": 0, "method": "getblockcount", "params": []},
+            {"jsonrpc": "2.0", "id": 1, "method": "getindexinfo", "params": []},
+            {"jsonrpc": "2.0", "id": 2, "method": "getzmqnotifications", "params": []},
+            {"jsonrpc": "2.0", "id": 3, "method": "nonexistentmethod", "params": []}
+        ]))
+        .expect("serialize batch");
+
+        let response = handle_rpc_request(&batch_body, &ctx).expect("batch response");
+        let arr = response.as_array().expect("batch array");
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0]["id"], json!(0));
+        assert_eq!(arr[0]["result"], json!(0));
+        assert!(arr[0]["error"].is_null());
+        assert_eq!(arr[1]["id"], json!(1));
+        assert!(arr[1]["result"].is_object());
+        assert!(arr[1]["error"].is_null());
+        assert_eq!(arr[2]["id"], json!(2));
+        assert!(arr[2]["result"].is_array());
+        assert!(arr[2]["error"].is_null());
+        assert_eq!(arr[3]["id"], json!(3));
+        assert_eq!(arr[3]["error"]["code"], json!(RPC_METHOD_NOT_FOUND));
+
+        // Empty batch must be rejected cleanly.
+        let empty_err = handle_rpc_request(b"[]", &ctx).expect_err("empty batch error");
+        assert_eq!(empty_err["error"]["code"], json!(RPC_INVALID_REQUEST));
+
+        // Oversized batch must be rejected cleanly.
+        let oversized: Vec<Value> = (0..=MAX_RPC_BATCH_SIZE)
+            .map(|i| json!({"id": i, "method": "getblockcount", "params": []}))
+            .collect();
+        let oversized_body = serde_json::to_vec(&oversized).expect("serialize oversized");
+        let over_err = handle_rpc_request(&oversized_body, &ctx).expect_err("oversized error");
+        assert_eq!(over_err["error"]["code"], json!(RPC_INVALID_REQUEST));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn rpc_fluxos_parity_methods_and_schemas() {
+        let (chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+
+        // getindexinfo (full options enabled on default ChainState::new)
+        let idx_all = rpc_getindexinfo(&chainstate, Vec::new()).expect("getindexinfo");
+        assert!(idx_all["txindex"]["synced"].as_bool().unwrap_or(false));
+        assert!(idx_all["addressindex"]["synced"].as_bool().unwrap_or(false));
+        assert!(idx_all["spentindex"]["synced"].as_bool().unwrap_or(false));
+        assert!(idx_all["timestampindex"]["synced"]
+            .as_bool()
+            .unwrap_or(false));
+        let idx_filtered =
+            rpc_getindexinfo(&chainstate, vec![json!("addressindex")]).expect("filtered");
+        assert_eq!(idx_filtered.as_object().unwrap().len(), 1);
+        assert!(idx_filtered.get("addressindex").is_some());
+
+        // getzmqnotifications returns an array
+        let zmq = rpc_getzmqnotifications(Vec::new()).expect("getzmqnotifications");
+        assert!(zmq.is_array());
+
+        // getmigrationcount returns exact 2-element old/new array schema
+        let mig = rpc_getmigrationcount(&chainstate, Vec::new()).expect("getmigrationcount");
+        let mig_arr = mig.as_array().expect("migration array");
+        assert_eq!(mig_arr.len(), 2);
+        assert_eq!(mig_arr[0]["total-old"], json!(0));
+        assert_eq!(mig_arr[0]["cumulus-enabled-old"], json!(0));
+        assert_eq!(mig_arr[1]["total-new"], json!(0));
+        assert_eq!(mig_arr[1]["stratus-enabled-new"], json!(0));
+
+        // getblock verbose includes anchor + valuePools matching C++ fluxd v9.1.0
+        let genesis_raw =
+            rpc_getblock(&chainstate, vec![json!(0), json!(0)], &params).expect("raw genesis");
+        let genesis_hex = genesis_raw.as_str().expect("hex string");
+        let genesis_verbose =
+            rpc_getblock(&chainstate, vec![json!(0), json!(1)], &params).expect("verbose genesis");
+        assert!(genesis_verbose
+            .get("anchor")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.len() == 64));
+        let pools = genesis_verbose["valuePools"]
+            .as_array()
+            .expect("valuePools");
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools[0]["id"], json!("sprout"));
+        assert_eq!(pools[1]["id"], json!("sapling"));
+
+        // decoderawblock decodes raw genesis hex cleanly
+        let decoded = rpc_decoderawblock(vec![json!(genesis_hex)]).expect("decoderawblock");
+        assert!(decoded.as_str().unwrap().starts_with("CBlock(hash="));
+
+        // getgenerate / setgenerate / generate / printsnapshot
+        assert_eq!(
+            rpc_getgenerate(Vec::new()).expect("getgenerate"),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            rpc_setgenerate(vec![json!(false)]).expect("setgenerate"),
+            Value::Null
+        );
+        assert_eq!(
+            rpc_generate(vec![json!(0)], &params).expect("generate 0"),
+            json!([])
+        );
+        let mainnet_params = fluxd_consensus::params::chain_params(Network::Mainnet);
+        let gen_err = rpc_generate(vec![json!(1)], &mainnet_params).expect_err("mainnet generate");
+        assert_eq!(gen_err.code, RPC_MISC_ERROR);
+        assert_eq!(
+            rpc_printsnapshot(vec![json!(100)]).expect("printsnapshot"),
+            json!([])
+        );
+
+        // createconfirmationtransaction rejects non-fluxnode with RPC_INVALID_REQUEST (-32600)
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let policy = MempoolPolicy::standard(1_000, true);
+        let flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(8);
+        let confirm_err = rpc_createconfirmationtransaction(
+            &chainstate,
+            &mempool,
+            &policy,
+            &flags,
+            Vec::new(),
+            &params,
+            &tx_announce,
+        )
+        .expect_err("not a fluxnode");
+        assert_eq!(confirm_err.code, RPC_INVALID_REQUEST);
+        assert_eq!(confirm_err.message, "This is not a Flux Node");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn load_or_create_auth_writes_standard_dot_cookie_and_info_file() {
+        let dir = super::tests::temp_data_dir("fluxd-rpc-auth-compat");
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Default mode writes both rpc.cookie and .cookie with identical credentials.
+        let auth = load_or_create_auth(None, None, &dir, None).expect("default auth");
+        let primary = fs::read_to_string(dir.join(RPC_COOKIE_FILE)).expect("rpc.cookie");
+        let standard = fs::read_to_string(dir.join(STANDARD_RPC_COOKIE_FILE)).expect(".cookie");
+        assert_eq!(primary, standard);
+        assert_eq!(primary, format!("{}:{}", auth.user, auth.pass));
+
+        // Override path (relative) resolves inside data_dir.
+        let custom_auth =
+            load_or_create_auth(None, None, &dir, Some(Path::new("run/custom.cookie")))
+                .expect("override auth");
+        let custom_contents = fs::read_to_string(dir.join("run/custom.cookie")).expect("custom");
+        assert_eq!(
+            custom_contents,
+            format!("{}:{}", custom_auth.user, custom_auth.pass)
+        );
+
+        // fluxd.json guard writes {address, pid, rpcport} and removes on Drop.
+        let info_path = dir.join("run/fluxd.json");
+        let addr: SocketAddr = "127.0.0.1:16124".parse().expect("addr");
+        {
+            let _guard = write_rpc_info_file(&info_path, &dir, addr).expect("write info");
+            let parsed: Value =
+                serde_json::from_str(&fs::read_to_string(&info_path).expect("read info"))
+                    .expect("json");
+            assert_eq!(parsed["address"], json!("127.0.0.1"));
+            assert_eq!(parsed["rpcport"], json!(16124));
+            assert_eq!(parsed["pid"], json!(std::process::id()));
+        }
+        assert!(
+            !info_path.exists(),
+            "fluxd.json should be removed cleanly on shutdown drop"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
