@@ -10,15 +10,25 @@ use crate::{Column, KeyValueStore, PrefixVisitor, ReadSnapshot, StoreError, Writ
 const SLOW_COMMIT_THRESHOLD: Duration = Duration::from_millis(500);
 const SLOW_COMMIT_LOG_INTERVAL_SECS: u64 = 30;
 const MIN_JOURNAL_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_WRITE_BUFFER_BYTES: u64 = 1024 * 1024;
+const WRITE_BUFFER_ROTATE_MIN_BYTES: u64 = 256 * 1024;
 const DEFAULT_HOT_MEMTABLE_BYTES: u64 = 64 * 1024 * 1024;
 const MEDIUM_MEMTABLE_CAP_BYTES: u64 = 8 * 1024 * 1024;
 const COLD_MEMTABLE_CAP_BYTES: u64 = 2 * 1024 * 1024;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const DEFAULT_MAX_CACHED_FILES: usize = 512;
+#[cfg(target_os = "windows")]
+const DEFAULT_MAX_CACHED_FILES: usize = 400;
+#[cfg(target_os = "macos")]
+const DEFAULT_MAX_CACHED_FILES: usize = 150;
 
 static LAST_SLOW_COMMIT_LOG_SECS: AtomicU64 = AtomicU64::new(0);
 
 pub struct FjallStore {
     db: Database,
     keyspaces: Arc<Vec<Keyspace>>,
+    column_written_bytes: Vec<AtomicU64>,
     max_write_buffer_bytes: Option<u64>,
     max_journal_bytes: Option<u64>,
     fsync_interval_ms: Option<u64>,
@@ -98,17 +108,17 @@ pub struct FjallTelemetrySnapshot {
     pub compactions_completed: u64,
     pub time_compacting_us: u64,
     pub utxo_segments: u64,
-    pub utxo_flushes_completed: u64,
+    pub utxo_sealed_memtables: u64,
     pub tx_index_segments: u64,
-    pub tx_index_flushes_completed: u64,
+    pub tx_index_sealed_memtables: u64,
     pub spent_index_segments: u64,
-    pub spent_index_flushes_completed: u64,
+    pub spent_index_sealed_memtables: u64,
     pub address_outpoint_segments: u64,
-    pub address_outpoint_flushes_completed: u64,
+    pub address_outpoint_sealed_memtables: u64,
     pub address_delta_segments: u64,
-    pub address_delta_flushes_completed: u64,
+    pub address_delta_sealed_memtables: u64,
     pub header_index_segments: u64,
-    pub header_index_flushes_completed: u64,
+    pub header_index_sealed_memtables: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -168,7 +178,11 @@ impl FjallOptions {
     }
 
     fn keyspace_options(&self, column: Column) -> KeyspaceCreateOptions {
-        KeyspaceCreateOptions::default().max_memtable_size(self.memtable_size_for_column(column))
+        let mut memtable_size = self.memtable_size_for_column(column);
+        if let Some(write_buffer_bytes) = self.write_buffer_bytes {
+            memtable_size = memtable_size.min(write_buffer_bytes.max(MIN_WRITE_BUFFER_BYTES));
+        }
+        KeyspaceCreateOptions::default().max_memtable_size(memtable_size)
     }
 }
 
@@ -181,12 +195,28 @@ impl FjallStore {
         path: impl AsRef<Path>,
         options: FjallOptions,
     ) -> Result<Self, StoreError> {
-        let mut builder = Database::builder(path);
+        let clamped_write_buffer = options
+            .write_buffer_bytes
+            .map(|bytes| bytes.max(MIN_WRITE_BUFFER_BYTES));
+        let clamped_journal = options
+            .journal_bytes
+            .map(|bytes| bytes.max(MIN_JOURNAL_SIZE_BYTES));
+
+        let mut builder = Database::builder(path).max_cached_files(Some(DEFAULT_MAX_CACHED_FILES));
         if let Some(bytes) = options.cache_bytes {
             builder = builder.cache_size(bytes);
         }
-        if let Some(bytes) = options.journal_bytes {
-            builder = builder.max_journaling_size(bytes.max(MIN_JOURNAL_SIZE_BYTES));
+        if let Some(bytes) = clamped_write_buffer {
+            // Fjall 3.1 marks `max_write_buffer_size` as `#[deprecated = "todo"]` and stores it on
+            // `Config` without enforcing it yet; wire it for forward compatibility and also enforce
+            // the global write-buffer budget explicitly in `FjallStore`.
+            #[allow(deprecated)]
+            {
+                builder = builder.max_write_buffer_size(Some(bytes));
+            }
+        }
+        if let Some(bytes) = clamped_journal {
+            builder = builder.max_journaling_size(bytes);
         }
         let workers = match (options.flush_workers, options.compaction_workers) {
             (Some(f), Some(c)) => Some(f.saturating_add(c).max(1)),
@@ -217,8 +247,9 @@ impl FjallStore {
         Ok(Self {
             db,
             keyspaces: Arc::new(keyspaces),
-            max_write_buffer_bytes: options.write_buffer_bytes,
-            max_journal_bytes: options.journal_bytes,
+            column_written_bytes: (0..Column::ALL.len()).map(|_| AtomicU64::new(0)).collect(),
+            max_write_buffer_bytes: clamped_write_buffer,
+            max_journal_bytes: clamped_journal,
             fsync_interval_ms: options.fsync_ms.map(u64::from),
             last_fsync_ms: AtomicU64::new(now_millis()),
             flushes_completed: AtomicU64::new(0),
@@ -231,17 +262,55 @@ impl FjallStore {
             .ok_or_else(|| StoreError::Backend(format!("missing keyspace {}", column.as_str())))
     }
 
+    fn note_column_written(&self, column: Column, bytes: u64) {
+        if bytes > 0 {
+            if let Some(counter) = self.column_written_bytes.get(column.index()) {
+                counter.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn maybe_enforce_write_buffer_limit(&self) {
+        let Some(limit) = self.max_write_buffer_bytes else {
+            return;
+        };
+        if self.db.write_buffer_size() <= limit {
+            return;
+        }
+        let min_rotate_bytes = (limit / 8).clamp(64 * 1024, WRITE_BUFFER_ROTATE_MIN_BYTES);
+        let mut best_idx = None;
+        let mut best_bytes = 0u64;
+        for (idx, counter) in self.column_written_bytes.iter().enumerate() {
+            let written = counter.load(Ordering::Relaxed);
+            if written < min_rotate_bytes || written <= best_bytes {
+                continue;
+            }
+            if let Some(ks) = self.keyspaces.get(idx) {
+                if ks.sealed_memtable_count() < 2 {
+                    best_idx = Some(idx);
+                    best_bytes = written;
+                }
+            }
+        }
+        if let Some(idx) = best_idx {
+            self.column_written_bytes[idx].store(0, Ordering::Relaxed);
+            if let Some(ks) = self.keyspaces.get(idx) {
+                let _ = ks.rotate_memtable();
+            }
+        }
+    }
+
     pub fn telemetry_snapshot(&self) -> FjallTelemetrySnapshot {
-        let (utxo_segments, utxo_flushes_completed) = self.keyspace_telemetry(Column::Utxo);
-        let (tx_index_segments, tx_index_flushes_completed) =
+        let (utxo_segments, utxo_sealed_memtables) = self.keyspace_telemetry(Column::Utxo);
+        let (tx_index_segments, tx_index_sealed_memtables) =
             self.keyspace_telemetry(Column::TxIndex);
-        let (spent_index_segments, spent_index_flushes_completed) =
+        let (spent_index_segments, spent_index_sealed_memtables) =
             self.keyspace_telemetry(Column::SpentIndex);
-        let (address_outpoint_segments, address_outpoint_flushes_completed) =
+        let (address_outpoint_segments, address_outpoint_sealed_memtables) =
             self.keyspace_telemetry(Column::AddressOutpoint);
-        let (address_delta_segments, address_delta_flushes_completed) =
+        let (address_delta_segments, address_delta_sealed_memtables) =
             self.keyspace_telemetry(Column::AddressDelta);
-        let (header_index_segments, header_index_flushes_completed) =
+        let (header_index_segments, header_index_sealed_memtables) =
             self.keyspace_telemetry(Column::HeaderIndex);
 
         FjallTelemetrySnapshot {
@@ -255,17 +324,17 @@ impl FjallStore {
             compactions_completed: self.db.compactions_completed() as u64,
             time_compacting_us: self.db.time_compacting().as_micros() as u64,
             utxo_segments,
-            utxo_flushes_completed,
+            utxo_sealed_memtables,
             tx_index_segments,
-            tx_index_flushes_completed,
+            tx_index_sealed_memtables,
             spent_index_segments,
-            spent_index_flushes_completed,
+            spent_index_sealed_memtables,
             address_outpoint_segments,
-            address_outpoint_flushes_completed,
+            address_outpoint_sealed_memtables,
             address_delta_segments,
-            address_delta_flushes_completed,
+            address_delta_sealed_memtables,
             header_index_segments,
-            header_index_flushes_completed,
+            header_index_sealed_memtables,
         }
     }
 
@@ -291,12 +360,16 @@ impl KeyValueStore for FjallStore {
     fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         let ks = self.keyspace(column)?;
         ks.insert(key, value).map_err(map_err)?;
+        self.note_column_written(column, (key.len().saturating_add(value.len())) as u64);
+        self.maybe_enforce_write_buffer_limit();
         Ok(())
     }
 
     fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
         let ks = self.keyspace(column)?;
         ks.remove(key).map_err(map_err)?;
+        self.note_column_written(column, key.len() as u64);
+        self.maybe_enforce_write_buffer_limit();
         Ok(())
     }
 
@@ -370,20 +443,34 @@ impl KeyValueStore for FjallStore {
         }
 
         let mut fjall_batch = self.db.batch().durability(Some(persist_mode));
+        let mut written_by_col = [0u64; Column::ALL.len()];
         for op in batch.iter() {
             match op {
                 WriteOp::Put { column, key, value } => {
                     let ks = self.keyspace(*column)?;
-                    fjall_batch.insert(ks, key.as_slice(), value.as_slice());
+                    let key_bytes = key.as_slice();
+                    let value_bytes = value.as_slice();
+                    fjall_batch.insert(ks, key_bytes, value_bytes);
+                    written_by_col[column.index()] = written_by_col[column.index()]
+                        .saturating_add((key_bytes.len().saturating_add(value_bytes.len())) as u64);
                 }
                 WriteOp::Delete { column, key } => {
                     let ks = self.keyspace(*column)?;
-                    fjall_batch.remove(ks, key.as_slice());
+                    let key_bytes = key.as_slice();
+                    fjall_batch.remove(ks, key_bytes);
+                    written_by_col[column.index()] =
+                        written_by_col[column.index()].saturating_add(key_bytes.len() as u64);
                 }
             }
         }
         let commit_start = Instant::now();
         fjall_batch.commit().map_err(map_err)?;
+        for (idx, bytes) in written_by_col.into_iter().enumerate() {
+            if bytes > 0 {
+                self.column_written_bytes[idx].fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+        self.maybe_enforce_write_buffer_limit();
         if let Some(now) = sync_now_ms {
             self.last_fsync_ms.store(now, Ordering::Relaxed);
             self.flushes_completed.fetch_add(1, Ordering::Relaxed);

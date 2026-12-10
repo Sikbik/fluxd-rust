@@ -110,17 +110,17 @@ pub struct StatsSnapshot {
     pub db_compactions_completed: Option<u64>,
     pub db_time_compacting_us: Option<u64>,
     pub db_utxo_segments: Option<u64>,
-    pub db_utxo_flushes_completed: Option<u64>,
+    pub db_utxo_sealed_memtables: Option<u64>,
     pub db_tx_index_segments: Option<u64>,
-    pub db_tx_index_flushes_completed: Option<u64>,
+    pub db_tx_index_sealed_memtables: Option<u64>,
     pub db_spent_index_segments: Option<u64>,
-    pub db_spent_index_flushes_completed: Option<u64>,
+    pub db_spent_index_sealed_memtables: Option<u64>,
     pub db_address_outpoint_segments: Option<u64>,
-    pub db_address_outpoint_flushes_completed: Option<u64>,
+    pub db_address_outpoint_sealed_memtables: Option<u64>,
     pub db_address_delta_segments: Option<u64>,
-    pub db_address_delta_flushes_completed: Option<u64>,
+    pub db_address_delta_sealed_memtables: Option<u64>,
     pub db_header_index_segments: Option<u64>,
-    pub db_header_index_flushes_completed: Option<u64>,
+    pub db_header_index_sealed_memtables: Option<u64>,
     pub process_rss_bytes: Option<u64>,
     pub ibd_overlay_active: bool,
     pub ibd_overlay_dirty_bytes: u64,
@@ -331,28 +331,28 @@ impl StatsSnapshot {
         push_json_u64_opt(&mut json, self.db_time_compacting_us);
         json.push_str(",\"db_utxo_segments\":");
         push_json_u64_opt(&mut json, self.db_utxo_segments);
-        json.push_str(",\"db_utxo_flushes_completed\":");
-        push_json_u64_opt(&mut json, self.db_utxo_flushes_completed);
+        json.push_str(",\"db_utxo_sealed_memtables\":");
+        push_json_u64_opt(&mut json, self.db_utxo_sealed_memtables);
         json.push_str(",\"db_tx_index_segments\":");
         push_json_u64_opt(&mut json, self.db_tx_index_segments);
-        json.push_str(",\"db_tx_index_flushes_completed\":");
-        push_json_u64_opt(&mut json, self.db_tx_index_flushes_completed);
+        json.push_str(",\"db_tx_index_sealed_memtables\":");
+        push_json_u64_opt(&mut json, self.db_tx_index_sealed_memtables);
         json.push_str(",\"db_spent_index_segments\":");
         push_json_u64_opt(&mut json, self.db_spent_index_segments);
-        json.push_str(",\"db_spent_index_flushes_completed\":");
-        push_json_u64_opt(&mut json, self.db_spent_index_flushes_completed);
+        json.push_str(",\"db_spent_index_sealed_memtables\":");
+        push_json_u64_opt(&mut json, self.db_spent_index_sealed_memtables);
         json.push_str(",\"db_address_outpoint_segments\":");
         push_json_u64_opt(&mut json, self.db_address_outpoint_segments);
-        json.push_str(",\"db_address_outpoint_flushes_completed\":");
-        push_json_u64_opt(&mut json, self.db_address_outpoint_flushes_completed);
+        json.push_str(",\"db_address_outpoint_sealed_memtables\":");
+        push_json_u64_opt(&mut json, self.db_address_outpoint_sealed_memtables);
         json.push_str(",\"db_address_delta_segments\":");
         push_json_u64_opt(&mut json, self.db_address_delta_segments);
-        json.push_str(",\"db_address_delta_flushes_completed\":");
-        push_json_u64_opt(&mut json, self.db_address_delta_flushes_completed);
+        json.push_str(",\"db_address_delta_sealed_memtables\":");
+        push_json_u64_opt(&mut json, self.db_address_delta_sealed_memtables);
         json.push_str(",\"db_header_index_segments\":");
         push_json_u64_opt(&mut json, self.db_header_index_segments);
-        json.push_str(",\"db_header_index_flushes_completed\":");
-        push_json_u64_opt(&mut json, self.db_header_index_flushes_completed);
+        json.push_str(",\"db_header_index_sealed_memtables\":");
+        push_json_u64_opt(&mut json, self.db_header_index_sealed_memtables);
         json.push_str(",\"process_rss_bytes\":");
         push_json_u64_opt(&mut json, self.process_rss_bytes);
         json.push_str(",\"ibd_overlay_active\":");
@@ -538,38 +538,38 @@ impl StatsSnapshot {
         if let Some(value) = self.db_utxo_segments {
             gauge!("fluxd_db_utxo_segments", value);
         }
-        if let Some(value) = self.db_utxo_flushes_completed {
-            gauge!("fluxd_db_utxo_flushes_completed_total", value);
+        if let Some(value) = self.db_utxo_sealed_memtables {
+            gauge!("fluxd_db_utxo_sealed_memtables", value);
         }
         if let Some(value) = self.db_tx_index_segments {
             gauge!("fluxd_db_tx_index_segments", value);
         }
-        if let Some(value) = self.db_tx_index_flushes_completed {
-            gauge!("fluxd_db_tx_index_flushes_completed_total", value);
+        if let Some(value) = self.db_tx_index_sealed_memtables {
+            gauge!("fluxd_db_tx_index_sealed_memtables", value);
         }
         if let Some(value) = self.db_spent_index_segments {
             gauge!("fluxd_db_spent_index_segments", value);
         }
-        if let Some(value) = self.db_spent_index_flushes_completed {
-            gauge!("fluxd_db_spent_index_flushes_completed_total", value);
+        if let Some(value) = self.db_spent_index_sealed_memtables {
+            gauge!("fluxd_db_spent_index_sealed_memtables", value);
         }
         if let Some(value) = self.db_address_outpoint_segments {
             gauge!("fluxd_db_address_outpoint_segments", value);
         }
-        if let Some(value) = self.db_address_outpoint_flushes_completed {
-            gauge!("fluxd_db_address_outpoint_flushes_completed_total", value);
+        if let Some(value) = self.db_address_outpoint_sealed_memtables {
+            gauge!("fluxd_db_address_outpoint_sealed_memtables", value);
         }
         if let Some(value) = self.db_address_delta_segments {
             gauge!("fluxd_db_address_delta_segments", value);
         }
-        if let Some(value) = self.db_address_delta_flushes_completed {
-            gauge!("fluxd_db_address_delta_flushes_completed_total", value);
+        if let Some(value) = self.db_address_delta_sealed_memtables {
+            gauge!("fluxd_db_address_delta_sealed_memtables", value);
         }
         if let Some(value) = self.db_header_index_segments {
             gauge!("fluxd_db_header_index_segments", value);
         }
-        if let Some(value) = self.db_header_index_flushes_completed {
-            gauge!("fluxd_db_header_index_flushes_completed_total", value);
+        if let Some(value) = self.db_header_index_sealed_memtables {
+            gauge!("fluxd_db_header_index_sealed_memtables", value);
         }
         if let Some(value) = self.process_rss_bytes {
             gauge!("fluxd_process_rss_bytes", value);
@@ -987,21 +987,19 @@ pub fn snapshot_stats<S: KeyValueStore>(
         db_compactions_completed: db.as_ref().map(|db| db.compactions_completed),
         db_time_compacting_us: db.as_ref().map(|db| db.time_compacting_us),
         db_utxo_segments: db.as_ref().map(|db| db.utxo_segments),
-        db_utxo_flushes_completed: db.as_ref().map(|db| db.utxo_flushes_completed),
+        db_utxo_sealed_memtables: db.as_ref().map(|db| db.utxo_sealed_memtables),
         db_tx_index_segments: db.as_ref().map(|db| db.tx_index_segments),
-        db_tx_index_flushes_completed: db.as_ref().map(|db| db.tx_index_flushes_completed),
+        db_tx_index_sealed_memtables: db.as_ref().map(|db| db.tx_index_sealed_memtables),
         db_spent_index_segments: db.as_ref().map(|db| db.spent_index_segments),
-        db_spent_index_flushes_completed: db.as_ref().map(|db| db.spent_index_flushes_completed),
+        db_spent_index_sealed_memtables: db.as_ref().map(|db| db.spent_index_sealed_memtables),
         db_address_outpoint_segments: db.as_ref().map(|db| db.address_outpoint_segments),
-        db_address_outpoint_flushes_completed: db
+        db_address_outpoint_sealed_memtables: db
             .as_ref()
-            .map(|db| db.address_outpoint_flushes_completed),
+            .map(|db| db.address_outpoint_sealed_memtables),
         db_address_delta_segments: db.as_ref().map(|db| db.address_delta_segments),
-        db_address_delta_flushes_completed: db
-            .as_ref()
-            .map(|db| db.address_delta_flushes_completed),
+        db_address_delta_sealed_memtables: db.as_ref().map(|db| db.address_delta_sealed_memtables),
         db_header_index_segments: db.as_ref().map(|db| db.header_index_segments),
-        db_header_index_flushes_completed: db.as_ref().map(|db| db.header_index_flushes_completed),
+        db_header_index_sealed_memtables: db.as_ref().map(|db| db.header_index_sealed_memtables),
         process_rss_bytes,
         ibd_overlay_active: overlay.active,
         ibd_overlay_dirty_bytes: overlay.dirty_bytes as u64,

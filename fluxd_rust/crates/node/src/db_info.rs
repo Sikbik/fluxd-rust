@@ -157,17 +157,17 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
             "compactions_completed": snapshot.compactions_completed,
             "time_compacting_us": snapshot.time_compacting_us,
             "utxo_segments": snapshot.utxo_segments,
-            "utxo_flushes_completed": snapshot.utxo_flushes_completed,
+            "utxo_sealed_memtables": snapshot.utxo_sealed_memtables,
             "tx_index_segments": snapshot.tx_index_segments,
-            "tx_index_flushes_completed": snapshot.tx_index_flushes_completed,
+            "tx_index_sealed_memtables": snapshot.tx_index_sealed_memtables,
             "spent_index_segments": snapshot.spent_index_segments,
-            "spent_index_flushes_completed": snapshot.spent_index_flushes_completed,
+            "spent_index_sealed_memtables": snapshot.spent_index_sealed_memtables,
             "address_outpoint_segments": snapshot.address_outpoint_segments,
-            "address_outpoint_flushes_completed": snapshot.address_outpoint_flushes_completed,
+            "address_outpoint_sealed_memtables": snapshot.address_outpoint_sealed_memtables,
             "address_delta_segments": snapshot.address_delta_segments,
-            "address_delta_flushes_completed": snapshot.address_delta_flushes_completed,
+            "address_delta_sealed_memtables": snapshot.address_delta_sealed_memtables,
             "header_index_segments": snapshot.header_index_segments,
-            "header_index_flushes_completed": snapshot.header_index_flushes_completed,
+            "header_index_sealed_memtables": snapshot.header_index_sealed_memtables,
         })
     });
 

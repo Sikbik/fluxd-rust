@@ -9936,32 +9936,32 @@ fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         (
             "utxo",
             snapshot.db_utxo_segments.unwrap_or(0),
-            snapshot.db_utxo_flushes_completed.unwrap_or(0),
+            snapshot.db_utxo_sealed_memtables.unwrap_or(0),
         ),
         (
             "txindex",
             snapshot.db_tx_index_segments.unwrap_or(0),
-            snapshot.db_tx_index_flushes_completed.unwrap_or(0),
+            snapshot.db_tx_index_sealed_memtables.unwrap_or(0),
         ),
         (
             "spentindex",
             snapshot.db_spent_index_segments.unwrap_or(0),
-            snapshot.db_spent_index_flushes_completed.unwrap_or(0),
+            snapshot.db_spent_index_sealed_memtables.unwrap_or(0),
         ),
         (
             "address_outpoint",
             snapshot.db_address_outpoint_segments.unwrap_or(0),
-            snapshot.db_address_outpoint_flushes_completed.unwrap_or(0),
+            snapshot.db_address_outpoint_sealed_memtables.unwrap_or(0),
         ),
         (
             "address_delta",
             snapshot.db_address_delta_segments.unwrap_or(0),
-            snapshot.db_address_delta_flushes_completed.unwrap_or(0),
+            snapshot.db_address_delta_sealed_memtables.unwrap_or(0),
         ),
         (
             "header_index",
             snapshot.db_header_index_segments.unwrap_or(0),
-            snapshot.db_header_index_flushes_completed.unwrap_or(0),
+            snapshot.db_header_index_sealed_memtables.unwrap_or(0),
         ),
     ];
 
@@ -9969,7 +9969,7 @@ fn draw_db(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let header_row = Row::new(vec![
         Cell::from("KEYSPACE"),
         Cell::from("SEGMENTS"),
-        Cell::from("FLUSHES"),
+        Cell::from("SEALED"),
         Cell::from("DISTRIBUTION"),
     ])
     .style(

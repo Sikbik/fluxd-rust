@@ -255,3 +255,78 @@ fn fjall_survives_sigkill_without_torn_batches() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fjall_options_and_sealed_memtables_telemetry() {
+    let mut dir = std::env::temp_dir();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    dir.push(format!("fluxd_fjall_opts_{}_{nanos}", std::process::id()));
+
+    // Values below Fjall's minimum thresholds (1 MiB write buffer, 64 MiB journal)
+    // must clamp cleanly without panicking.
+    let opts = fluxd_storage::fjall::FjallOptions {
+        cache_bytes: Some(8 * 1024 * 1024),
+        write_buffer_bytes: Some(128 * 1024),
+        journal_bytes: Some(16 * 1024 * 1024),
+        memtable_bytes: Some(4 * 1024 * 1024),
+        flush_workers: Some(1),
+        compaction_workers: Some(1),
+        fsync_ms: Some(1_000),
+        reset_columns: Vec::new(),
+    };
+    let store = FjallStore::open_with_options(&dir, opts).expect("open with options");
+    let snap = store.telemetry_snapshot();
+    assert_eq!(snap.max_write_buffer_bytes, Some(1024 * 1024));
+    assert_eq!(snap.max_journal_bytes, Some(64 * 1024 * 1024));
+    assert_eq!(snap.flushes_completed, 0);
+    assert_eq!(snap.utxo_sealed_memtables, 0);
+    assert_eq!(snap.tx_index_sealed_memtables, 0);
+    assert_eq!(snap.spent_index_sealed_memtables, 0);
+    assert_eq!(snap.address_outpoint_sealed_memtables, 0);
+    assert_eq!(snap.address_delta_sealed_memtables, 0);
+    assert_eq!(snap.header_index_sealed_memtables, 0);
+
+    // Write ~1.5 MiB split across 3 columns (~512 KiB each, each below the 1 MiB per-keyspace cap).
+    // Global write_buffer_bytes enforcement must rotate and flush at least one keyspace to disk.
+    let payload = vec![0x5au8; 4096];
+    for round in 0u32..128 {
+        let mut batch = WriteBatch::new();
+        let key = round.to_be_bytes();
+        batch.put(Column::Utxo, key, payload.clone());
+        batch.put(Column::TxIndex, key, payload.clone());
+        batch.put(Column::SpentIndex, key, payload.clone());
+        store.write_batch(&batch).expect("write batch");
+    }
+
+    let mut saw_flushed_segment = false;
+    for _ in 0..100 {
+        let snap = store.telemetry_snapshot();
+        if snap.utxo_segments + snap.tx_index_segments + snap.spent_index_segments > 0 {
+            saw_flushed_segment = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        saw_flushed_segment,
+        "expected global write_buffer_bytes cap to rotate and flush at least one keyspace"
+    );
+
+    store.sync().expect("sync");
+    let synced = store.telemetry_snapshot();
+    assert!(synced.flushes_completed >= 1);
+    let _ = (
+        synced.utxo_sealed_memtables,
+        synced.tx_index_sealed_memtables,
+        synced.spent_index_sealed_memtables,
+        synced.address_outpoint_sealed_memtables,
+        synced.address_delta_sealed_memtables,
+        synced.header_index_sealed_memtables,
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

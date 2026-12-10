@@ -426,6 +426,7 @@ struct SlabLruCache<K, V> {
     head: usize,
     tail: usize,
     capacity: usize,
+    max_capacity: usize,
 }
 
 impl<K: Copy + Eq + std::hash::Hash, V> SlabLruCache<K, V> {
@@ -437,6 +438,7 @@ impl<K: Copy + Eq + std::hash::Hash, V> SlabLruCache<K, V> {
             head: LRU_NONE,
             tail: LRU_NONE,
             capacity,
+            max_capacity: capacity,
         }
     }
 
@@ -558,17 +560,43 @@ impl<K: Copy + Eq + std::hash::Hash, V> SlabLruCache<K, V> {
         }
     }
 
-    /// Retains at most `max_entries` most-recently-used items and releases excess
-    /// backing allocations (`map`, `nodes`, `free_list`) back to the allocator.
-    fn trim_to(&mut self, max_entries: usize) -> usize {
+    /// Updates the effective cache capacity (clamped to `max_capacity`), evicting
+    /// least-recently-used entries beyond the new cap and shrinking backing
+    /// allocations (`map`, `nodes`, `free_list`) when over-provisioned.
+    fn set_capacity(&mut self, target: usize) -> usize {
         let before = self.map.len();
-        let target = max_entries.min(self.capacity);
-        if before <= target && self.nodes.capacity() <= target.saturating_mul(2).max(64) {
+        let new_cap = target.min(self.max_capacity);
+        self.capacity = new_cap;
+        if new_cap == 0 {
+            if before > 0
+                || self.nodes.capacity() > 64
+                || self.map.capacity() > 64
+                || self.free_list.capacity() > 64
+            {
+                let max_cap = self.max_capacity;
+                *self = Self {
+                    map: HashMap::with_hasher(FastKeyBuildHasher::default()),
+                    nodes: Vec::new(),
+                    free_list: Vec::new(),
+                    head: LRU_NONE,
+                    tail: LRU_NONE,
+                    capacity: 0,
+                    max_capacity: max_cap,
+                };
+            }
+            return before;
+        }
+        let shrink_threshold = new_cap.saturating_mul(2).max(64);
+        if before <= new_cap
+            && self.nodes.capacity() <= shrink_threshold
+            && self.map.capacity() <= shrink_threshold
+            && self.free_list.capacity() <= shrink_threshold
+        {
             return 0;
         }
-        let mut kept: Vec<(K, V)> = Vec::with_capacity(before.min(target));
+        let mut kept: Vec<(K, V)> = Vec::with_capacity(before.min(new_cap));
         let mut cur = self.head;
-        while cur != LRU_NONE && kept.len() < target {
+        while cur != LRU_NONE && kept.len() < new_cap {
             let next = self.nodes[cur].as_ref().map_or(LRU_NONE, |n| n.next);
             if let Some(node) = self.nodes[cur].take() {
                 kept.push((node.key, node.value));
@@ -576,12 +604,32 @@ impl<K: Copy + Eq + std::hash::Hash, V> SlabLruCache<K, V> {
             cur = next;
         }
         let evicted = before.saturating_sub(kept.len());
-        let cap = self.capacity;
-        *self = SlabLruCache::new(cap);
+        let max_cap = self.max_capacity;
+        *self = Self {
+            map: HashMap::with_hasher(FastKeyBuildHasher::default()),
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            capacity: new_cap,
+            max_capacity: max_cap,
+        };
         for (k, v) in kept.into_iter().rev() {
             self.insert(k, v);
         }
         evicted
+    }
+
+    /// Restores the effective cache capacity back to its original `max_capacity`.
+    fn restore_capacity(&mut self) {
+        self.capacity = self.max_capacity;
+    }
+
+    /// Retains at most `max_entries` most-recently-used items, lowers the effective
+    /// capacity to `max_entries.min(max_capacity)`, and releases excess backing
+    /// allocations (`map`, `nodes`, `free_list`) back to the allocator.
+    fn trim_to(&mut self, max_entries: usize) -> usize {
+        self.set_capacity(max_entries)
     }
 }
 
@@ -606,6 +654,10 @@ impl HeaderCache {
 
     fn trim_to(&mut self, max_entries: usize) -> usize {
         self.inner.trim_to(max_entries)
+    }
+
+    fn restore_capacity(&mut self) {
+        self.inner.restore_capacity();
     }
 }
 
@@ -635,6 +687,10 @@ impl UtxoCache {
     fn trim_to(&mut self, max_entries: usize) -> usize {
         self.inner.trim_to(max_entries)
     }
+
+    fn restore_capacity(&mut self) {
+        self.inner.restore_capacity();
+    }
 }
 
 struct FluxnodeKeyCache {
@@ -662,6 +718,10 @@ impl FluxnodeKeyCache {
 
     fn trim_to(&mut self, max_entries: usize) -> usize {
         self.inner.trim_to(max_entries)
+    }
+
+    fn restore_capacity(&mut self) {
+        self.inner.restore_capacity();
     }
 }
 
@@ -2250,8 +2310,9 @@ impl<S: KeyValueStore> ChainState<S> {
         self.expected_bits(prev_hash, height, next_time, params, None)
     }
 
-    /// Trims in-memory IBD caches down to lean steady-state sizes and frees excess
-    /// heap capacity once the node catches up to the network tip.
+    /// Trims in-memory IBD caches down to lean steady-state caps, lowers their
+    /// effective capacity so steady-state sync stays bounded, and frees excess
+    /// heap allocations once the node catches up to the network tip.
     /// Returns `(utxos_evicted, headers_evicted, fluxnode_keys_evicted)`.
     pub fn trim_caches_post_ibd(&self) -> (usize, usize, usize) {
         const POST_IBD_UTXO_CACHE_TARGET: usize = 32_768;
@@ -2273,6 +2334,20 @@ impl<S: KeyValueStore> ChainState<S> {
             .map(|mut cache| cache.trim_to(POST_IBD_FLUXNODE_KEY_CACHE_TARGET))
             .unwrap_or(0);
         (utxos, headers, fn_keys)
+    }
+
+    /// Restores in-memory caches back to their configured IBD `max_capacity`
+    /// when re-entering catch-up / initial block download (`gap > 100`).
+    pub fn restore_ibd_cache_capacities(&self) {
+        if let Ok(mut cache) = self.utxo_cache.lock() {
+            cache.restore_capacity();
+        }
+        if let Ok(mut cache) = self.header_cache.lock() {
+            cache.restore_capacity();
+        }
+        if let Ok(mut cache) = self.fluxnode_key_cache.lock() {
+            cache.restore_capacity();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11830,5 +11905,109 @@ mod tests {
         chainstate
             .recover_flatfiles_on_startup()
             .expect("recover without historical undo");
+    }
+
+    #[test]
+    fn post_ibd_cache_caps_bound_growth_until_ibd_capacities_restored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("undo");
+        let ibd_utxo_cap = 40_000usize;
+        let chainstate = ChainState::new_with_utxo_cache_capacity(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            ibd_utxo_cap,
+        );
+
+        let make_hash = |i: u32| -> Hash256 {
+            let mut hash = [0u8; 32];
+            hash[..4].copy_from_slice(&i.to_le_bytes());
+            hash
+        };
+        let make_outpoint_key = |i: u32| -> OutPointKey {
+            outpoint_key_bytes(&OutPoint {
+                hash: make_hash(i),
+                index: i,
+            })
+        };
+        let dummy_header = |height: i32| HeaderEntry {
+            prev_hash: [0u8; 32],
+            skip_hash: [0u8; 32],
+            height,
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            chainwork: [0u8; 32],
+            status: status_with_header(0),
+        };
+
+        // Lower effective cache capacities for post-IBD steady-state tip sync.
+        let _ = chainstate.trim_caches_post_ibd();
+
+        // Inserting more items than the steady-state caps must stay strictly bounded.
+        {
+            let mut utxos = chainstate.utxo_cache.lock().expect("utxo lock");
+            for i in 0u32..33_500 {
+                utxos.insert(make_outpoint_key(i), vec![1u8; 8].into_boxed_slice());
+            }
+            assert_eq!(utxos.inner.capacity, 32_768);
+            assert_eq!(utxos.inner.max_capacity, ibd_utxo_cap);
+            assert_eq!(utxos.inner.map.len(), 32_768);
+            assert_eq!(utxos.inner.nodes.len(), 32_768);
+        }
+        {
+            let mut headers = chainstate.header_cache.lock().expect("header lock");
+            for i in 0u32..4_500 {
+                headers.insert(make_hash(i), dummy_header(i as i32));
+            }
+            assert_eq!(headers.inner.capacity, 4_096);
+            assert_eq!(headers.inner.max_capacity, HEADER_CACHE_CAPACITY);
+            assert_eq!(headers.inner.map.len(), 4_096);
+            assert_eq!(headers.inner.nodes.len(), 4_096);
+        }
+        {
+            let mut fn_keys = chainstate.fluxnode_key_cache.lock().expect("fn key lock");
+            for i in 0u32..4_500 {
+                fn_keys.insert(make_hash(i), Arc::from(&[2u8; 33][..]));
+            }
+            assert_eq!(fn_keys.inner.capacity, 4_096);
+            assert_eq!(fn_keys.inner.max_capacity, FLUXNODE_KEY_CACHE_CAPACITY);
+            assert_eq!(fn_keys.inner.map.len(), 4_096);
+            assert_eq!(fn_keys.inner.nodes.len(), 4_096);
+        }
+
+        // Restoring IBD cache capacities allows all three caches to grow past steady-state caps again.
+        chainstate.restore_ibd_cache_capacities();
+        {
+            let mut utxos = chainstate.utxo_cache.lock().expect("utxo lock");
+            assert_eq!(utxos.inner.capacity, ibd_utxo_cap);
+            for i in 100_000u32..100_500 {
+                utxos.insert(make_outpoint_key(i), vec![1u8; 8].into_boxed_slice());
+            }
+            assert_eq!(utxos.inner.map.len(), 32_768 + 500);
+        }
+        {
+            let mut headers = chainstate.header_cache.lock().expect("header lock");
+            assert_eq!(headers.inner.capacity, HEADER_CACHE_CAPACITY);
+            for i in 100_000u32..100_500 {
+                headers.insert(make_hash(i), dummy_header(i as i32));
+            }
+            assert_eq!(headers.inner.map.len(), 4_096 + 500);
+        }
+        {
+            let mut fn_keys = chainstate.fluxnode_key_cache.lock().expect("fn key lock");
+            assert_eq!(fn_keys.inner.capacity, FLUXNODE_KEY_CACHE_CAPACITY);
+            for i in 100_000u32..100_500 {
+                fn_keys.insert(make_hash(i), Arc::from(&[3u8; 33][..]));
+            }
+            assert_eq!(fn_keys.inner.map.len(), 4_096 + 500);
+        }
+
+        // Trimming again evicts the excess entries back to the steady-state caps.
+        let (utxos_evicted, headers_evicted, fn_keys_evicted) = chainstate.trim_caches_post_ibd();
+        assert_eq!(utxos_evicted, 500);
+        assert_eq!(headers_evicted, 500);
+        assert_eq!(fn_keys_evicted, 500);
     }
 }

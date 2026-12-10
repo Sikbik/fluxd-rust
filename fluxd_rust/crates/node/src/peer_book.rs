@@ -27,6 +27,7 @@ struct BanListEntry {
 }
 
 const BANLIST_VERSION: u32 = 1;
+pub const MAX_PEER_STATS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PeerPerf {
@@ -80,48 +81,111 @@ impl PeerPerf {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerStats {
+    score: i32,
+    successes: u32,
+    failures: u32,
+    last_seen_seq: u64,
+    perf: PeerPerf,
+}
+
+impl PeerStats {
+    /// Retention priority key (smallest entry is evicted first when at `MAX_PEER_STATS`):
+    /// peers with 0 successes are always evicted before peers with successes, then lowest score,
+    /// then highest failure count, then oldest `last_seen_seq`.
+    fn keep_rank(&self) -> (bool, i32, std::cmp::Reverse<u32>, u64) {
+        (
+            self.successes > 0,
+            self.score,
+            std::cmp::Reverse(self.failures),
+            self.last_seen_seq,
+        )
+    }
+}
+
+#[derive(Default)]
+struct PeerStatsTable {
+    entries: HashMap<SocketAddr, PeerStats>,
+    next_seq: u64,
+}
+
+impl PeerStatsTable {
+    fn touch_for_insert(
+        &mut self,
+        addr: SocketAddr,
+        allow_evict_successful: bool,
+    ) -> Option<&mut PeerStats> {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if !self.entries.contains_key(&addr) && self.entries.len() >= MAX_PEER_STATS {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, stats)| stats.keep_rank())
+                .map(|(k, stats)| (*k, stats.successes > 0));
+            match victim {
+                Some((victim_addr, victim_has_success))
+                    if allow_evict_successful || !victim_has_success =>
+                {
+                    self.entries.remove(&victim_addr);
+                }
+                _ => return None,
+            }
+        }
+        let entry = self.entries.entry(addr).or_default();
+        entry.last_seen_seq = seq;
+        Some(entry)
+    }
+}
+
 #[derive(Default)]
 pub struct HeaderPeerBook {
-    scores: Mutex<HashMap<SocketAddr, i32>>,
-    perf: Mutex<HashMap<SocketAddr, PeerPerf>>,
+    peer_stats: Mutex<PeerStatsTable>,
     banned: Mutex<HashMap<SocketAddr, SystemTime>>,
     revision: AtomicU64,
 }
 
 impl HeaderPeerBook {
     pub fn record_success(&self, addr: SocketAddr) {
-        if let Ok(mut scores) = self.scores.lock() {
-            let entry = scores.entry(addr).or_insert(0);
-            *entry = entry.saturating_add(3);
+        if let Ok(mut table) = self.peer_stats.lock() {
+            if let Some(entry) = table.touch_for_insert(addr, true) {
+                entry.score = entry.score.saturating_add(3);
+                entry.successes = entry.successes.saturating_add(1);
+            }
         }
     }
 
     pub fn record_failure(&self, addr: SocketAddr) {
-        if let Ok(mut scores) = self.scores.lock() {
-            let entry = scores.entry(addr).or_insert(0);
-            *entry = entry.saturating_sub(1);
+        if let Ok(mut table) = self.peer_stats.lock() {
+            if let Some(entry) = table.touch_for_insert(addr, false) {
+                entry.score = entry.score.saturating_sub(1);
+                entry.failures = entry.failures.saturating_add(1);
+            }
         }
     }
 
     pub fn record_rtt(&self, addr: SocketAddr, rtt_ms: u32) {
-        if let Ok(mut perf) = self.perf.lock() {
-            perf.entry(addr).or_default().update_rtt(rtt_ms);
+        if let Ok(mut table) = self.peer_stats.lock() {
+            if let Some(entry) = table.touch_for_insert(addr, true) {
+                entry.perf.update_rtt(rtt_ms);
+            }
         }
     }
 
     pub fn record_throughput(&self, addr: SocketAddr, bytes: u64, elapsed: Duration) {
-        if let Ok(mut perf) = self.perf.lock() {
-            perf.entry(addr)
-                .or_default()
-                .update_throughput(bytes, elapsed);
+        if let Ok(mut table) = self.peer_stats.lock() {
+            if let Some(entry) = table.touch_for_insert(addr, true) {
+                entry.perf.update_throughput(bytes, elapsed);
+            }
         }
     }
 
     #[cfg(test)]
     pub fn throughput_bps(&self, addr: SocketAddr) -> Option<f64> {
-        let perf = self.perf.lock().ok()?;
-        let entry = perf.get(&addr)?;
-        (entry.throughput_samples > 0).then_some(entry.ewma_bps)
+        let table = self.peer_stats.lock().ok()?;
+        let entry = table.entries.get(&addr)?;
+        (entry.perf.throughput_samples > 0).then_some(entry.perf.ewma_bps)
     }
 
     pub fn record_bad_chain(&self, addr: SocketAddr, ban_secs: u64) {
@@ -181,7 +245,11 @@ impl HeaderPeerBook {
 
     pub fn ban_for(&self, addr: SocketAddr, secs: u64) {
         if let Ok(mut banned) = self.banned.lock() {
-            banned.insert(addr, SystemTime::now() + Duration::from_secs(secs));
+            let now = SystemTime::now();
+            if banned.len() >= MAX_PEER_STATS {
+                banned.retain(|_, until| *until > now);
+            }
+            banned.insert(addr, now + Duration::from_secs(secs));
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -217,24 +285,26 @@ impl HeaderPeerBook {
         if limit == 0 {
             return Vec::new();
         }
-        let scores = match self.scores.lock() {
-            Ok(scores) => scores,
-            Err(_) => return Vec::new(),
+        let candidates: Vec<(SocketAddr, i64)> = {
+            let table = match self.peer_stats.lock() {
+                Ok(table) => table,
+                Err(_) => return Vec::new(),
+            };
+            table
+                .entries
+                .iter()
+                .filter(|(_, stats)| stats.score > 0)
+                .map(|(addr, stats)| {
+                    let composite = i64::from(stats.score)
+                        .saturating_mul(10)
+                        .saturating_add(stats.perf.rank_bonus());
+                    (*addr, composite)
+                })
+                .collect()
         };
-        let perf = self.perf.lock().ok();
-        let mut entries: Vec<(SocketAddr, i64)> = scores
-            .iter()
-            .filter(|(addr, score)| **score > 0 && !self.is_banned(**addr))
-            .map(|(addr, score)| {
-                let perf_bonus = perf
-                    .as_ref()
-                    .and_then(|map| map.get(addr))
-                    .map_or(0, PeerPerf::rank_bonus);
-                let composite = i64::from(*score)
-                    .saturating_mul(10)
-                    .saturating_add(perf_bonus);
-                (*addr, composite)
-            })
+        let mut entries: Vec<(SocketAddr, i64)> = candidates
+            .into_iter()
+            .filter(|(addr, _)| !self.is_banned(*addr))
             .collect();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         entries.truncate(limit);
@@ -385,5 +455,67 @@ mod tests {
         assert!(!book.is_banned(outbound));
         assert!(!book.is_ip_banned(ip));
         assert!(!book.unban(outbound));
+    }
+
+    #[test]
+    fn peer_stats_is_capped_and_evicts_lowest_value_peers() {
+        let book = HeaderPeerBook::default();
+        let addr_for = |i: u32| -> SocketAddr {
+            let a = ((i >> 16) & 0xff) as u8;
+            let b = ((i >> 8) & 0xff) as u8;
+            let c = (i & 0xff) as u8;
+            SocketAddr::from(([10, a, b, c], 16125))
+        };
+
+        // Seed proven high-value peers first.
+        let anchor_good = addr_for(0);
+        for _ in 0..5 {
+            book.record_success(anchor_good);
+        }
+        book.record_rtt(anchor_good, 20);
+
+        // Insert 2500 distinct peers across mixed outcomes (failures, single successes, RTT).
+        for i in 1u32..2500 {
+            let addr = addr_for(i);
+            if i % 3 == 0 {
+                book.record_success(addr);
+                book.record_throughput(addr, 1024 * 1024, Duration::from_secs(1));
+            } else {
+                book.record_failure(addr);
+                if i % 5 == 0 {
+                    book.record_failure(addr);
+                }
+            }
+            let len = book.peer_stats.lock().unwrap().entries.len();
+            assert!(
+                len <= MAX_PEER_STATS,
+                "peer_stats exceeded cap: {len} > {MAX_PEER_STATS}"
+            );
+        }
+
+        let table = book.peer_stats.lock().unwrap();
+        assert_eq!(table.entries.len(), MAX_PEER_STATS);
+        assert!(
+            table.entries.contains_key(&anchor_good),
+            "high-value peer with successes must not be evicted by failing churn"
+        );
+        // Every peer with 0 successes should have been evicted ahead of proven peers.
+        let successful_count = table.entries.values().filter(|s| s.successes > 0).count();
+        assert!(successful_count >= 800);
+        drop(table);
+
+        // Additional failing peers must never evict successful peers once all slots are proven.
+        for i in 3000u32..5500 {
+            book.record_success(addr_for(i));
+        }
+        assert_eq!(
+            book.peer_stats.lock().unwrap().entries.len(),
+            MAX_PEER_STATS
+        );
+        let failure_probe = addr_for(99_999);
+        book.record_failure(failure_probe);
+        let table = book.peer_stats.lock().unwrap();
+        assert_eq!(table.entries.len(), MAX_PEER_STATS);
+        assert!(!table.entries.contains_key(&failure_probe));
     }
 }
