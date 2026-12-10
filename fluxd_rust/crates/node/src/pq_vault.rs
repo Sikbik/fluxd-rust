@@ -1,5 +1,5 @@
-//! Zero-fork quantum-resistant P2SH hash-vaults compatible with live Flux mainnet
-//! and C++ `fluxd` v9.1.0.
+//! Post Quantum Hash Vaults (standard P2SH) compatible with live Flux mainnet
+//! and C++ `fluxd` v9.1.0 without requiring a soft fork or hard fork.
 //!
 //! ## Construction
 //! ```text
@@ -53,7 +53,7 @@ const OP_CHECKSIG: u8 = 0xac;
 const OP_CHECKMULTISIG: u8 = 0xae;
 const OP_PUSHDATA1: u8 = 0x4c;
 
-/// A newly generated single-use quantum-resistant P2SH hash-vault.
+/// A newly generated single-use Post Quantum Hash Vault (standard P2SH).
 pub struct PqVaultSpec {
     pub address: String,
     pub script_pubkey: Vec<u8>,
@@ -69,7 +69,7 @@ impl Drop for PqVaultSpec {
     }
 }
 
-/// Builds the canonical 70-byte PQ hash-vault redeem script:
+/// Builds the canonical 70-byte Post Quantum Hash Vault redeem script:
 /// `OP_SHA256 <32-byte commit_hash> OP_EQUALVERIFY <33-byte pubkey> OP_CHECKSIG`.
 pub fn build_pq_vault_redeem_script(commit_hash: &Hash256, pubkey: &[u8; 33]) -> Vec<u8> {
     let mut script = Vec::with_capacity(PQ_VAULT_REDEEM_SCRIPT_LEN);
@@ -84,7 +84,7 @@ pub fn build_pq_vault_redeem_script(commit_hash: &Hash256, pubkey: &[u8; 33]) ->
     script
 }
 
-/// Parses a canonical 70-byte PQ hash-vault redeem script back into `(commit_hash, pubkey)`.
+/// Parses a canonical 70-byte Post Quantum Hash Vault redeem script back into `(commit_hash, pubkey)`.
 pub fn parse_pq_vault_redeem_script(script: &[u8]) -> Option<(Hash256, [u8; 33])> {
     if script.len() != PQ_VAULT_REDEEM_SCRIPT_LEN {
         return None;
@@ -181,7 +181,7 @@ fn derive_pq_seckey(master_seed: &[u8], domain: &[u8], index: u32) -> Result<Sec
     Err("failed to derive valid secp256k1 secret key from master seed".to_string())
 }
 
-/// Deterministically derives a 1-of-1 PQ hash-vault (both 256-bit SHA-256 preimage and
+/// Deterministically derives a 1-of-1 Post Quantum Hash Vault (both 256-bit SHA-256 preimage and
 /// secp256k1 signing key) from `master_seed` at `index` using domain-separated HMAC-SHA256.
 pub fn derive_pq_single_vault(
     master_seed: &[u8],
@@ -241,7 +241,7 @@ pub fn derive_pq_multisig_vault(
     Ok((spec, sorted_sks))
 }
 
-/// Generates a fresh single-use PQ hash-vault bound to `pubkey` with a CSPRNG 256-bit preimage.
+/// Generates a fresh single-use Post Quantum Hash Vault bound to `pubkey` with a CSPRNG 256-bit preimage.
 pub fn generate_pq_vault(pubkey: &[u8; 33], network: Network) -> Result<PqVaultSpec, String> {
     let mut preimage = [0u8; PQ_VAULT_PREIMAGE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut preimage);
@@ -283,7 +283,7 @@ fn push_minimal_data(out: &mut Vec<u8>, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Signs input `input_index` of `tx` spending a PQ hash-vault UTXO and self-verifies
+/// Signs input `input_index` of `tx` spending a Post Quantum Hash Vault UTXO and self-verifies
 /// the resulting `scriptSig` against `STANDARD_SCRIPT_VERIFY_FLAGS`.
 pub fn sign_pq_vault_input(
     tx: &mut Transaction,
@@ -298,7 +298,7 @@ pub fn sign_pq_vault_input(
         return Err("input index out of range".to_string());
     }
     let (expected_commit, expected_pubkey) = parse_pq_vault_redeem_script(redeem_script)
-        .ok_or_else(|| "redeem script is not a canonical PQ hash-vault".to_string())?;
+        .ok_or_else(|| "redeem script is not a canonical Post Quantum Hash Vault".to_string())?;
 
     let actual_commit = sha256(preimage);
     if actual_commit != expected_commit {
@@ -349,7 +349,7 @@ pub fn sign_pq_vault_input(
     Ok(())
 }
 
-/// Zero-fork 2-of-2 Quantum-Resistant Multisig Vault specification.
+/// 2-of-2 Post Quantum Hash Vault multisig specification.
 ///
 /// ## Redeem Script (141 bytes — 100% standard on live Flux mainnet & C++ `fluxd` v9.1.0)
 /// ```text

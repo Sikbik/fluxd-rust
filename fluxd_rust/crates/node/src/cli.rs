@@ -219,7 +219,7 @@ pub fn short_usage() -> String {
             col("ssp [subcmd]")
         ),
         format!(
-            "  {}  Zero-fork post-quantum vaults (new | multisig)",
+            "  {}  Post Quantum Hash Vaults (new | multisig | seed | recover)",
             col("pq [new|multisig|seed|recover]")
         ),
         format!(
@@ -2312,7 +2312,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
         .unwrap_or("pq_1of1");
     println!(
         "{}",
-        bold(&cyan(&format!("Zero-Fork Post-Quantum Vault ({kind})")))
+        bold(&cyan(&format!("Post Quantum Hash Vault ({kind})")))
     );
     if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
         println!("  Vault Address:  {}", green(addr));
@@ -2385,7 +2385,7 @@ _fluxd_rust() {{
         'peers:List connected peers'
         'balance:Show wallet balance'
         'ssp:Manage SSP 2-of-2 mobile multisig'
-        'pq:Create zero-fork post-quantum vaults'
+        'pq:Manage Post Quantum Hash Vaults'
         'fluxnodes:Show FluxNode counts'
         'logs:View node logs'
         'setup:Generate flux.conf'
@@ -2412,7 +2412,7 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("peers", "List connected peers"),
                 ("balance", "Show wallet balance"),
                 ("ssp", "Manage SSP 2-of-2 mobile multisig"),
-                ("pq", "Create zero-fork post-quantum vaults"),
+                ("pq", "Manage Post Quantum Hash Vaults"),
                 ("fluxnodes", "Show FluxNode counts"),
                 ("logs", "View node logs"),
                 ("setup", "Generate flux.conf"),

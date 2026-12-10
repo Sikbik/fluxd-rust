@@ -9957,7 +9957,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
         crate::pq_vault::parse_pq_vault_redeem_script(&redeem_script).ok_or_else(|| {
             RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "redeem script is not a canonical PQ hash-vault",
+                "redeem script is not a canonical Post Quantum Hash Vault",
             )
         })?;
     let pubkey = secp256k1::PublicKey::from_slice(&pubkey_bytes)
@@ -35333,7 +35333,7 @@ mod hardening_tests {
         let params = fluxd_consensus::params::chain_params(Network::Mainnet);
         let wallet = Mutex::new(Wallet::load_or_create(&dir, Network::Mainnet).unwrap());
 
-        // 1. Create a 2-of-2 zero-fork Quantum Multisig Vault and verify `validateaddress` decodes it.
+        // 1. Create a 2-of-2 Post Quantum Hash Vault multisig and verify `validateaddress` decodes it.
         let pq_ms =
             rpc_createpqmultisigvault(&wallet, vec![], &params).expect("createpqmultisigvault");
         assert_eq!(pq_ms["kind"], json!("pq_2of2_multisig"));

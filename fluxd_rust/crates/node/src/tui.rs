@@ -3561,7 +3561,7 @@ impl TuiState {
                 let title = if rec.kind == "pq_2of2_multisig" {
                     "2-of-2 Quantum Multisig Vault"
                 } else {
-                    "1-of-1 PQ Hash-Vault"
+                    "1-of-1 Post Quantum Hash Vault"
                 };
                 Some((title.to_string(), rec.address.clone()))
             }
@@ -10577,7 +10577,7 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
     let selected_is_archived = selected_rec.as_ref().is_some_and(|r| r.archived);
 
     let summary_block = panel_block_accent(
-        "Zero-Fork Post-Quantum Vaults (128-bit SHA-256 + ECDSA)",
+        "Post Quantum Hash Vaults (128-bit SHA-256 + ECDSA)",
         THEME.accent_alt,
     );
     let summary_inner = summary_block.inner(chunks[0]);
@@ -10745,14 +10745,14 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
     if visible_indices.is_empty() {
         if all_vaults.is_empty() {
             inv_lines.push(Line::styled(
-                "No Post-Quantum Vaults created yet.",
+                "No Post Quantum Hash Vaults created yet.",
                 style_muted(),
             ));
             inv_lines.push(Line::raw(""));
             inv_lines.push(Line::from(vec![
                 Span::styled("• Press ", style_muted()),
                 Span::styled("n", style_key()),
-                Span::raw(" for a 1-of-1 PQ Hash-Vault (70B P2SH)"),
+                Span::raw(" for a 1-of-1 Post Quantum Hash Vault (70B P2SH)"),
             ]));
             inv_lines.push(Line::from(vec![
                 Span::styled("• Press ", style_muted()),
@@ -10919,7 +10919,7 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
                     if is_ms {
                         "2-of-2 Quantum Multisig (141B P2SH)"
                     } else {
-                        "1-of-1 PQ Hash-Vault (70B P2SH)"
+                        "1-of-1 Post Quantum Hash Vault (70B P2SH)"
                     },
                     Style::default()
                         .fg(if is_ms {
@@ -10971,7 +10971,7 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
         ]));
     } else {
         spec_lines.push(Line::styled(
-            "How Zero-Fork Post-Quantum Vaults work:",
+            "How Post Quantum Hash Vaults work:",
             Style::default()
                 .fg(THEME.accent_alt)
                 .bg(THEME.panel)
