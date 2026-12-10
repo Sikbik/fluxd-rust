@@ -304,6 +304,36 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 }
             }
         },
+        ("GET", "/logs") => {
+            #[derive(serde::Serialize)]
+            struct LogEntryView {
+                ts_ms: u64,
+                level: &'static str,
+                target: &'static str,
+                file: &'static str,
+                line: u32,
+                msg: String,
+            }
+            let entries = fluxd_log::capture_snapshot(1000)
+                .into_iter()
+                .map(|entry| LogEntryView {
+                    ts_ms: entry.ts_ms,
+                    level: entry.level.as_str(),
+                    target: entry.target,
+                    file: entry.file,
+                    line: entry.line,
+                    msg: entry.msg,
+                })
+                .collect::<Vec<_>>();
+            match serde_json::to_string(&entries) {
+                Ok(body) => ("200 OK", "application/json", body),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    format!("logs error: {err}"),
+                ),
+            }
+        }
         ("GET", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok".to_string()),
         _ => (
             "404 Not Found",

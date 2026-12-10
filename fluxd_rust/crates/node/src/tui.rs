@@ -1668,6 +1668,7 @@ fn execute_ui_button(
         UiButtonAction::LogsClear => {
             logging::clear_captured_logs();
             state.logs.clear();
+            state.remote_logs.clear();
             state.logs_scroll = 0;
             state.logs_follow = true;
             state.logs_paused = false;
@@ -1822,7 +1823,7 @@ fn tui_ensure_ssp_vault(state: &mut TuiState) -> Result<(), String> {
 }
 
 fn tui_ssp_init_or_new_addr(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    if state.is_remote {
+    if !state.can_use_ssp() {
         state.wallet_status = Some("Remote attach mode: SSP vault requires local TUI.".to_string());
         return;
     }
@@ -1898,7 +1899,7 @@ fn tui_ssp_open_send_modal(state: &mut TuiState) {
 }
 
 fn spawn_ssp_sync_poll(state: &mut TuiState, silent: bool) {
-    if state.is_remote || state.ssp_poll_inflight {
+    if !state.can_use_ssp() || state.ssp_poll_inflight {
         return;
     }
     let Some(mut vault) = state.ssp_vault.clone() else {
@@ -1922,7 +1923,7 @@ fn spawn_ssp_sync_poll(state: &mut TuiState, silent: bool) {
 }
 
 fn spawn_ssp_action_poll(state: &mut TuiState) {
-    if state.is_remote || state.ssp_poll_inflight {
+    if !state.can_use_ssp() || state.ssp_poll_inflight {
         return;
     }
     let Some(vault) = state.ssp_vault.clone() else {
@@ -2110,7 +2111,7 @@ fn drain_ssp_async_events(
 }
 
 fn tui_ssp_poll_relay(state: &mut TuiState, _wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    if state.is_remote {
+    if !state.can_use_ssp() {
         state.wallet_status =
             Some("Remote attach mode: SSP relay poll requires local TUI.".to_string());
         return;
@@ -2124,7 +2125,7 @@ fn tui_ssp_poll_relay(state: &mut TuiState, _wallet_ops: Option<&InProcessWallet
 }
 
 fn tui_ssp_toggle_relay(state: &mut TuiState) {
-    if state.is_remote {
+    if !state.can_use_ssp() {
         state.wallet_status =
             Some("Remote attach mode: relay toggle requires local TUI.".to_string());
         return;
@@ -2456,6 +2457,22 @@ struct RemotePeerInfo {
     version: i32,
     start_height: i32,
     user_agent: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct RemoteLogEntry {
+    ts_ms: u64,
+    level: String,
+    target: String,
+    file: String,
+    line: u32,
+    msg: String,
+}
+
+impl RemoteLogEntry {
+    fn parsed_level(&self) -> logging::Level {
+        logging::Level::parse(&self.level).unwrap_or(logging::Level::Info)
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -3126,6 +3143,7 @@ struct TuiState {
     setup_return: Screen,
     advanced: bool,
     is_remote: bool,
+    local_ssp_enabled: bool,
     last_snapshot: Option<StatsSnapshot>,
     last_rate_snapshot: Option<StatsSnapshot>,
     last_error: Option<String>,
@@ -3140,6 +3158,8 @@ struct TuiState {
     logs_paused: bool,
     logs_scroll: u16,
     logs: Vec<logging::CapturedLog>,
+    remote_logs: Vec<RemoteLogEntry>,
+    remote_logs_supported: bool,
     wallet_encrypted: Option<bool>,
     wallet_unlocked_until: Option<u64>,
     wallet_key_count: Option<usize>,
@@ -3206,6 +3226,7 @@ impl TuiState {
             setup_return: Screen::Monitor,
             advanced: false,
             is_remote: false,
+            local_ssp_enabled: false,
             last_snapshot: None,
             last_rate_snapshot: None,
             last_error: None,
@@ -3220,6 +3241,8 @@ impl TuiState {
             logs_paused: false,
             logs_scroll: 0,
             logs: Vec::new(),
+            remote_logs: Vec::new(),
+            remote_logs_supported: false,
             wallet_encrypted: None,
             wallet_unlocked_until: None,
             wallet_key_count: None,
@@ -3282,8 +3305,12 @@ impl TuiState {
         self.ui_buttons.clear();
     }
 
+    fn can_use_ssp(&self) -> bool {
+        !self.is_remote || self.local_ssp_enabled
+    }
+
     fn reload_ssp_vault(&mut self) {
-        if self.is_remote {
+        if !self.can_use_ssp() {
             return;
         }
         if let Ok(loaded) = crate::ssp::SspVaultState::load(&self.data_dir) {
@@ -4051,11 +4078,14 @@ pub fn run_tui(
     Ok(())
 }
 
-pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
+pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> Result<(), String> {
     let endpoint = endpoint.trim().to_string();
     if endpoint.is_empty() {
         return Err("missing --tui-attach endpoint".to_string());
     }
+    let is_local_attach = parse_remote_host_port(&endpoint)
+        .map(|(host, _)| is_loopback_host(&host))
+        .unwrap_or(false);
 
     logging::set_stderr_enabled(false);
     let _guard = TerminalGuard::enter()?;
@@ -4067,10 +4097,17 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let peer_registry = PeerRegistry::default();
     let net_totals = NetTotals::default();
+    let chain_params = fluxd_consensus::params::chain_params(network);
 
     let mut state = TuiState::new();
     state.is_remote = true;
-    state.logs_min_level = logging::Level::Warn;
+    state.data_dir = data_dir;
+    state.network = network;
+    if is_local_attach {
+        state.local_ssp_enabled = true;
+        state.reload_ssp_vault();
+    }
+    state.logs_min_level = logging::Level::Info;
     set_mouse_capture(state.mouse_capture)?;
     let mut next_sample = Instant::now();
     let mut next_peers_refresh = Instant::now();
@@ -4084,6 +4121,25 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
 
         if state.clear_expired_quit_confirm() || state.finish_splash_if_elapsed() {
             needs_redraw = true;
+        }
+        if state.can_use_ssp() {
+            if drain_ssp_async_events(&mut state, None, None, &chain_params) {
+                needs_redraw = true;
+            }
+            if !state.ssp_poll_inflight
+                && matches!(state.screen, Screen::Wallet)
+                && matches!(state.wallet_mode, WalletMode::SspMultisig)
+                && state
+                    .ssp_vault
+                    .as_ref()
+                    .is_some_and(|v| !v.is_paired_flux())
+                && state
+                    .ssp_last_auto_poll
+                    .map(|t| t.elapsed() >= Duration::from_secs(3))
+                    .unwrap_or(true)
+            {
+                spawn_ssp_sync_poll(&mut state, true);
+            }
         }
 
         let now = Instant::now();
@@ -4110,6 +4166,14 @@ pub fn run_remote_tui(endpoint: String) -> Result<(), String> {
             }
             if let Ok(totals) = fetch_remote_net_totals(&endpoint) {
                 state.remote_net_totals = Some(totals);
+            }
+            if !state.logs_paused
+                && (matches!(state.screen, Screen::Logs) || state.remote_logs.is_empty())
+            {
+                if let Ok(logs) = fetch_remote_logs(&endpoint) {
+                    state.remote_logs_supported = true;
+                    state.remote_logs = logs;
+                }
             }
             if matches!(state.screen, Screen::Mempool) && state.advanced {
                 if let Ok(detail) = fetch_remote_mempool(&endpoint) {
@@ -4206,6 +4270,17 @@ fn fetch_remote_net_totals(endpoint: &str) -> Result<RemoteNetTotals, String> {
 
 fn fetch_remote_mempool(endpoint: &str) -> Result<RemoteMempoolSummary, String> {
     fetch_remote_json(endpoint, "/mempool")
+}
+
+fn fetch_remote_logs(endpoint: &str) -> Result<Vec<RemoteLogEntry>, String> {
+    fetch_remote_json(endpoint, "/logs")
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
 }
 
 fn parse_remote_host_port(endpoint: &str) -> Result<(String, u16), String> {
@@ -6464,13 +6539,14 @@ fn draw_header(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect)
     );
 
     if state.is_remote && cursor.saturating_add(9) <= max_x {
-        let label = " REMOTE ";
+        let (label, fg, bg) = if state.local_ssp_enabled {
+            (" ATTACH ", THEME.accent, Color::Rgb(18, 38, 52))
+        } else {
+            (" REMOTE ", THEME.warning, Color::Rgb(46, 37, 18))
+        };
         spans.push(Span::styled(
             label,
-            Style::default()
-                .fg(THEME.warning)
-                .bg(Color::Rgb(46, 37, 18))
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
         ));
         cursor = cursor.saturating_add(label.chars().count() as u16);
         spans.push(Span::styled(" ", Style::default().bg(THEME.panel)));
@@ -10815,7 +10891,9 @@ fn draw_wallet_qr_modal(frame: &mut ratatui::Frame<'_>, state: &TuiState) {
     frame.render_widget(block, area);
 
     let mut lines = Vec::new();
-    if state.is_remote {
+    let allow_qr = !state.is_remote
+        || (state.local_ssp_enabled && matches!(state.wallet_mode, WalletMode::SspMultisig));
+    if !allow_qr {
         lines.push(Line::raw(
             "Read-only remote attach mode: wallet & SSP keys stay on the local node.",
         ));
@@ -11140,7 +11218,11 @@ fn draw_logs(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     let paused = if state.logs_paused { "yes" } else { "no" };
     let follow = if state.logs_follow { "yes" } else { "no" };
     let min_level = state.logs_min_level.as_str();
-    let total = state.logs.len();
+    let total = if state.is_remote {
+        state.remote_logs.len()
+    } else {
+        state.logs.len()
+    };
 
     let mut summary = Vec::new();
     summary.push(Line::from(vec![
@@ -11153,11 +11235,11 @@ fn draw_logs(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
         Span::styled("Lines:", style_muted()),
         Span::raw(format!(" {total}")),
     ]));
-    if state.is_remote {
+    if state.is_remote && !state.remote_logs_supported && state.remote_logs.is_empty() {
         summary.push(Line::from(vec![
-            Span::styled("Remote attach:", style_warn()),
-            Span::raw(" log capture is in-process only (start the daemon with "),
-            Span::styled("--tui", style_key()),
+            Span::styled("Attach mode:", style_warn()),
+            Span::raw(" daemon did not expose /logs yet (restart with updated fluxd-rust or run "),
+            Span::styled("fluxd-rust logs -f", style_key()),
             Span::raw(")."),
         ]));
     } else {
@@ -11181,51 +11263,77 @@ fn draw_logs(frame: &mut ratatui::Frame<'_>, state: &TuiState, area: Rect) {
     frame.render_widget(summary_widget, chunks[0]);
 
     let mut lines: Vec<Line> = Vec::new();
-    for entry in state.logs.iter() {
-        if (entry.level as u8) > (state.logs_min_level as u8) {
-            continue;
+    let mut push_log_line =
+        |ts_ms: u64, level: logging::Level, target: &str, file: &str, line: u32, msg: &str| {
+            if (level as u8) > (state.logs_min_level as u8) {
+                return;
+            }
+            let ts = format_log_ts(ts_ms);
+            let level_style = log_level_style(level);
+            let level_str = level.as_str();
+            let target_s = shorten_suffix(target, 36);
+            let clean_msg = sanitize_log_message(msg);
+            if state.advanced {
+                let location = format!("{}:{}", shorten_suffix(file, 24), line);
+                lines.push(Line::from(vec![
+                    Span::styled(ts, style_muted()),
+                    Span::raw(" "),
+                    Span::styled(level_str, level_style),
+                    Span::raw(" "),
+                    Span::styled(
+                        target_s,
+                        Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(location, style_muted()),
+                    Span::raw(" "),
+                    Span::raw(clean_msg),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled(ts, style_muted()),
+                    Span::raw(" "),
+                    Span::styled(level_str, level_style),
+                    Span::raw(" "),
+                    Span::styled(
+                        target_s,
+                        Style::default().fg(THEME.accent_alt).bg(THEME.panel),
+                    ),
+                    Span::raw(" "),
+                    Span::raw(clean_msg),
+                ]));
+            }
+        };
+    if state.is_remote {
+        for entry in state.remote_logs.iter() {
+            push_log_line(
+                entry.ts_ms,
+                entry.parsed_level(),
+                &entry.target,
+                &entry.file,
+                entry.line,
+                &entry.msg,
+            );
         }
-        let ts = format_log_ts(entry.ts_ms);
-        let level_style = log_level_style(entry.level);
-        let level = entry.level.as_str();
-        let target = shorten_suffix(entry.target, 36);
-        let msg = sanitize_log_message(&entry.msg);
-        if state.advanced {
-            let location = format!("{}:{}", shorten_suffix(entry.file, 24), entry.line);
-            lines.push(Line::from(vec![
-                Span::styled(ts, style_muted()),
-                Span::raw(" "),
-                Span::styled(level, level_style),
-                Span::raw(" "),
-                Span::styled(
-                    target,
-                    Style::default().fg(THEME.accent_alt).bg(THEME.panel),
-                ),
-                Span::raw(" "),
-                Span::styled(location, style_muted()),
-                Span::raw(" "),
-                Span::raw(msg),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(ts, style_muted()),
-                Span::raw(" "),
-                Span::styled(level, level_style),
-                Span::raw(" "),
-                Span::styled(
-                    target,
-                    Style::default().fg(THEME.accent_alt).bg(THEME.panel),
-                ),
-                Span::raw(" "),
-                Span::raw(msg),
-            ]));
+    } else {
+        for entry in state.logs.iter() {
+            push_log_line(
+                entry.ts_ms,
+                entry.level,
+                entry.target,
+                entry.file,
+                entry.line,
+                &entry.msg,
+            );
         }
     }
     if lines.is_empty() {
-        if state.is_remote {
-            lines.push(Line::raw("Remote attach mode does not stream logs."));
+        if state.is_remote && !state.remote_logs_supported {
+            lines.push(Line::raw(
+                "No live /logs stream from daemon yet (restart daemon after updating, or run `fluxd-rust logs -f`).",
+            ));
         } else {
-            lines.push(Line::raw("No captured logs."));
+            lines.push(Line::raw("No captured logs matching current filter."));
         }
     }
 

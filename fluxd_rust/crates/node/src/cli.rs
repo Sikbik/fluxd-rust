@@ -1691,9 +1691,15 @@ fn run_background_start(data_dir: &Path, forward_args: &[String]) -> Result<(), 
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to locate fluxd-rust executable: {err}"))?;
 
-    let mut child = Command::new(exe)
-        .args(forward_args)
-        .arg("--headless")
+    let has_dashboard = forward_args
+        .iter()
+        .any(|a| a == "--dashboard-addr" || a.starts_with("--dashboard-addr="));
+    let mut cmd = Command::new(exe);
+    cmd.args(forward_args).arg("--headless");
+    if !has_dashboard {
+        cmd.args(["--dashboard-addr", "127.0.0.1:18080"]);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))

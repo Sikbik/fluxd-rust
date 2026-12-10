@@ -389,6 +389,7 @@ struct Config {
     fee_estimates_persist_interval_secs: u64,
     status_interval_secs: u64,
     tui: bool,
+    tui_auto_attach: bool,
     tui_start_in_setup: bool,
     dashboard_addr: Option<SocketAddr>,
     db_cache_bytes: Option<u64>,
@@ -451,7 +452,11 @@ pub(crate) fn announce_new_block(hash: Hash256) {
 
 enum CliAction {
     Run(Config),
-    TuiAttach { endpoint: String },
+    TuiAttach {
+        endpoint: String,
+        data_dir: PathBuf,
+        network: Network,
+    },
     Simple(cli::SimpleCommand),
     SnapshotInspect(PathBuf),
     PrintHelp,
@@ -1644,11 +1649,30 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             );
             Ok(())
         }
-        CliAction::TuiAttach { endpoint } => {
-            tui::run_remote_tui(endpoint)?;
+        CliAction::TuiAttach {
+            endpoint,
+            data_dir,
+            network,
+        } => {
+            tui::run_remote_tui(endpoint, data_dir, network)?;
             Ok(())
         }
         CliAction::Run(config) => {
+            if config.tui_auto_attach {
+                let probe_addr = config
+                    .dashboard_addr
+                    .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 18080)));
+                if std::net::TcpStream::connect_timeout(&probe_addr, Duration::from_millis(150))
+                    .is_ok()
+                {
+                    tui::run_remote_tui(
+                        format!("http://{probe_addr}"),
+                        config.data_dir,
+                        config.network,
+                    )?;
+                    return Ok(());
+                }
+            }
             let start_time = Instant::now();
             run_with_config(start_time, config).await
         }
@@ -1674,7 +1698,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         && config.debug_fluxnode_payout_height.is_none()
         && config.debug_fluxnode_payee_candidates.is_none();
 
-    if spawn_tui {
+    if spawn_tui || config.dashboard_addr.is_some() {
         logging::enable_capture(4096);
     }
 
@@ -11536,15 +11560,18 @@ where
             forward_args,
         }));
     }
-    let _ = tui_explicit;
-
+    let data_dir_for_attach = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
     if let Some(endpoint) = tui_attach {
         logging::init(logging::LogConfig {
             level: log_level,
             format: log_format,
             timestamps: log_timestamps,
         });
-        return Ok(CliAction::TuiAttach { endpoint });
+        return Ok(CliAction::TuiAttach {
+            endpoint,
+            data_dir: data_dir_for_attach,
+            network,
+        });
     }
 
     let data_dir = data_dir.unwrap_or_else(resolve_default_data_dir);
@@ -12392,6 +12419,7 @@ where
         fee_estimates_persist_interval_secs,
         status_interval_secs,
         tui,
+        tui_auto_attach: tui_explicit,
         tui_start_in_setup,
         dashboard_addr,
         db_cache_bytes,
@@ -13669,7 +13697,7 @@ mod tests {
 
         // `tui --attach` attaches directly.
         match parse(&["tui", "--attach", "http://127.0.0.1:8080/stats"]).expect("tui attach") {
-            CliAction::TuiAttach { endpoint } => {
+            CliAction::TuiAttach { endpoint, .. } => {
                 assert_eq!(endpoint, "http://127.0.0.1:8080/stats");
             }
             _ => panic!("expected TuiAttach"),
