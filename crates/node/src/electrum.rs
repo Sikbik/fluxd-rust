@@ -2629,6 +2629,7 @@ async fn handle_esplora_http_connection<S: KeyValueStore + Send + Sync + 'static
 pub(crate) struct ParsedHttpRequest {
     pub(crate) method: String,
     pub(crate) path: String,
+    pub(crate) query: Option<String>,
     pub(crate) host: Option<String>,
     pub(crate) body: Vec<u8>,
 }
@@ -2683,7 +2684,10 @@ pub(crate) async fn read_http_request_bounded(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (raw_path.to_string(), None),
+    };
 
     let mut host: Option<String> = None;
     let mut content_length: Option<usize> = None;
@@ -2761,6 +2765,7 @@ pub(crate) async fn read_http_request_bounded(
     Ok(HttpReadOutcome::Request(ParsedHttpRequest {
         method,
         path,
+        query,
         host,
         body,
     }))

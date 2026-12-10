@@ -49,6 +49,7 @@ pub mod coin_control;
 mod dashboard;
 mod db_info;
 pub mod electrum;
+pub mod explorer_ui;
 mod fee_estimator;
 mod mempool;
 mod p2p;
