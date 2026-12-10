@@ -1591,19 +1591,15 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, String> {
             let _ =
                 File::open(&lock_path).and_then(|mut reader| reader.read_to_string(&mut holder));
             let holder = holder.trim();
-            if holder.is_empty() {
-                Err(format!(
-                    "data dir {} is already locked (another fluxd instance may be running); lock file {}",
-                    data_dir.display(),
-                    lock_path.display()
-                ))
+            let who = if holder.is_empty() {
+                String::new()
             } else {
-                Err(format!(
-                    "data dir {} is already locked (another fluxd instance may be running); lock file {} ({holder})",
-                    data_dir.display(),
-                    lock_path.display()
-                ))
-            }
+                format!(" ({holder})")
+            };
+            Err(format!(
+                "A Flux node is already running on {}{who}.\n  • View live dashboard:            fluxd-rust tui\n  • Check status:                   fluxd-rust status\n  • Switch to full interactive TUI: fluxd-rust stop && fluxd-rust start",
+                data_dir.display()
+            ))
         }
         Err(err) => Err(format!(
             "failed to lock data dir {} (lock file {}): {err}",
@@ -10454,6 +10450,22 @@ pub(crate) fn resolve_default_data_dir() -> PathBuf {
     for candidate in candidates {
         if let Some(dir) = read_datadir_pointer(&candidate) {
             return dir;
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if !home.is_empty() {
+            let home_dir = PathBuf::from(home).join(".fluxd-rust");
+            if home_dir.exists() {
+                return home_dir;
+            }
+            if let Some(root) = project_root_from_exe() {
+                let legacy = root.join(DEFAULT_DATA_DIR);
+                if legacy.exists() {
+                    return legacy;
+                }
+            }
+            return home_dir;
         }
     }
 

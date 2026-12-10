@@ -181,9 +181,15 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
 }
 
 pub async fn bind_inbound_p2p(bind_addr: SocketAddr) -> Result<TcpListener, String> {
-    TcpListener::bind(bind_addr)
-        .await
-        .map_err(|err| format!("failed to bind p2p listener {bind_addr}: {err}"))
+    TcpListener::bind(bind_addr).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AddrInUse {
+            format!(
+                "P2P port {bind_addr} is already in use (another Flux node is already running).\n  • View live dashboard:            fluxd-rust tui\n  • Switch to full interactive TUI: fluxd-rust stop && fluxd-rust start"
+            )
+        } else {
+            format!("failed to bind p2p listener {bind_addr}: {err}")
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
