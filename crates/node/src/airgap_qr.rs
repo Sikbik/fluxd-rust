@@ -19,8 +19,8 @@ use std::fmt;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use fluxd_consensus::money::{money_range, COIN, MAX_MONEY};
-use fluxd_consensus::params::Network;
-use fluxd_consensus::upgrades::{UpgradeIndex, NETWORK_UPGRADE_INFO};
+use fluxd_consensus::params::{chain_params, Network};
+use fluxd_consensus::upgrades::current_epoch_branch_id;
 use fluxd_consensus::Hash256;
 use fluxd_primitives::address::{script_pubkey_to_address, wif_to_secret_key};
 use fluxd_primitives::hash::{hash160, sha256};
@@ -269,6 +269,49 @@ pub struct AirGapEnvelope {
     pub change_output_indices: Vec<usize>,
 }
 
+/// Derives Flux's active consensus branch ID locally from `chain_params(network)`,
+/// never trusting an online host's untrusted `envelope.consensus_branch_id`.
+pub fn local_consensus_branch_id(network: Network) -> u32 {
+    let params = chain_params(network);
+    current_epoch_branch_id(i32::MAX, &params.consensus.upgrades)
+}
+
+/// Validates that `tx` is an overwintered transparent transaction safe for offline
+/// air-gapped signing (rejecting legacy non-overwintered transactions that omit input
+/// values from sighash and any transaction containing shielded components).
+fn validate_supported_airgap_tx(tx: &Transaction) -> Result<(), String> {
+    if !tx.f_overwintered {
+        return Err(
+            "air-gap cold signer rejects legacy non-overwintered transactions (must be Overwinter/Sapling v4+ so input values are committed in sighash)"
+                .to_string(),
+        );
+    }
+    if !tx.shielded_spends.is_empty()
+        || !tx.shielded_outputs.is_empty()
+        || !tx.join_splits.is_empty()
+        || tx.value_balance != 0
+    {
+        return Err(
+            "air-gap cold signer rejects transactions containing shielded components (shielded_spends, shielded_outputs, join_splits, or non-zero value_balance)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Builds the canonical 25-byte P2PKH `scriptPubKey` for a public key's HASH160.
+fn p2pkh_script_pubkey_from_pubkey(pubkey: &[u8]) -> Vec<u8> {
+    let pkh = hash160(pubkey);
+    let mut out = Vec::with_capacity(25);
+    out.push(OP_DUP);
+    out.push(OP_HASH160);
+    out.push(0x14);
+    out.extend_from_slice(&pkh);
+    out.push(OP_EQUALVERIFY);
+    out.push(OP_CHECKSIG);
+    out
+}
+
 impl AirGapEnvelope {
     pub fn network_str(network: Network) -> &'static str {
         match network {
@@ -297,16 +340,10 @@ impl AirGapEnvelope {
             .map_err(|err| format!("failed to decode transaction from envelope: {err:?}"))
     }
 
-    /// Resolves the consensus branch ID for sighash & script verification.
-    pub fn effective_branch_id(&self, tx: &Transaction) -> u32 {
-        if let Some(id) = self.consensus_branch_id {
-            return id;
-        }
-        if tx.f_overwintered {
-            NETWORK_UPGRADE_INFO[UpgradeIndex::Pon as usize].branch_id
-        } else {
-            0
-        }
+    /// Resolves the consensus branch ID locally from `network`, ignoring any untrusted
+    /// `consensus_branch_id` field supplied by an online host.
+    pub fn effective_branch_id(&self, network: Network) -> u32 {
+        local_consensus_branch_id(network)
     }
 
     /// Serializes the envelope into compact JSON bytes for `FXQR` framing.
@@ -383,6 +420,7 @@ pub struct AirGapOutputSummary {
 pub struct AirGapInspection {
     pub txid: String,
     pub network: String,
+    pub summary_digest: String,
     pub version: i32,
     pub overwintered: bool,
     pub tx_size_bytes: usize,
@@ -402,9 +440,95 @@ pub struct AirGapInspection {
     pub warnings: Vec<String>,
 }
 
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_summary_digest(
+    network: &str,
+    txid: &str,
+    branch_id: u32,
+    lock_time: u32,
+    expiry_height: u32,
+    inputs: &[(String, u32, i64, Vec<u8>)],
+    outputs: &[(usize, Option<&str>, &[u8], i64, bool)],
+    fee_zat: i64,
+) -> String {
+    let mut preimage = Vec::with_capacity(512);
+    preimage.extend_from_slice(b"fluxd-airgap-summary-v1\0");
+    push_len_prefixed(&mut preimage, network.as_bytes());
+    push_len_prefixed(&mut preimage, txid.as_bytes());
+    preimage.extend_from_slice(&branch_id.to_le_bytes());
+    preimage.extend_from_slice(&lock_time.to_le_bytes());
+    preimage.extend_from_slice(&expiry_height.to_le_bytes());
+    preimage.extend_from_slice(&(inputs.len() as u64).to_le_bytes());
+    for (in_txid, vout, value_zat, spk) in inputs {
+        push_len_prefixed(&mut preimage, in_txid.as_bytes());
+        preimage.extend_from_slice(&vout.to_le_bytes());
+        preimage.extend_from_slice(&value_zat.to_le_bytes());
+        push_len_prefixed(&mut preimage, spk);
+    }
+    preimage.extend_from_slice(&(outputs.len() as u64).to_le_bytes());
+    for &(index, address, spk, value_zat, is_change) in outputs {
+        preimage.extend_from_slice(&(index as u64).to_le_bytes());
+        push_len_prefixed(&mut preimage, address.unwrap_or("").as_bytes());
+        push_len_prefixed(&mut preimage, spk);
+        preimage.extend_from_slice(&value_zat.to_le_bytes());
+        preimage.push(u8::from(is_change));
+    }
+    preimage.extend_from_slice(&fee_zat.to_le_bytes());
+    hex_bytes(&sha256(&preimage))
+}
+
+fn input_owned_by_local_keys(
+    spk_bytes: &[u8],
+    redeem: Option<&[u8]>,
+    local_p2pkh_spks: &HashSet<Vec<u8>>,
+    local_compressed_pks: &HashSet<[u8; 33]>,
+) -> bool {
+    if local_p2pkh_spks.contains(spk_bytes) {
+        return true;
+    }
+    if is_p2sh(spk_bytes) {
+        if let Some(rs) = redeem {
+            if hash160(rs) == spk_bytes[2..22] {
+                if let Some((_, pk)) = parse_pq_vault_redeem_script(rs) {
+                    return local_compressed_pks.contains(&pk);
+                }
+                if let Some(pks) = parse_2of2_redeem_script(rs) {
+                    return local_compressed_pks.contains(&pks[0])
+                        || local_compressed_pks.contains(&pks[1]);
+                }
+                if let Some(parsed) = parse_pq_multisig_redeem_script(rs) {
+                    return local_compressed_pks.contains(&parsed.pubkeys[0])
+                        || local_compressed_pks.contains(&parsed.pubkeys[1]);
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Decodes and inspects an `AirGapEnvelope`, returning a complete visual verification summary
-/// including exact totals, fee, external vs. change outputs, and security warnings.
+/// including exact totals, fee, verified external vs. change outputs, `summary_digest`, and warnings.
 pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, String> {
+    inspect_envelope_with_keys(envelope, None, None)
+}
+
+/// Alias for `inspect_envelope` matching the air-gap inspection API.
+pub fn inspect_airgap_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, String> {
+    inspect_envelope_with_keys(envelope, None, None)
+}
+
+/// Decodes and inspects an `AirGapEnvelope` with optional local network verification and
+/// locally supplied signing keys for cryptographic change-output ownership verification.
+pub fn inspect_envelope_with_keys(
+    envelope: &AirGapEnvelope,
+    expected_network: Option<Network>,
+    local_keys: Option<&[ZeroizingSecretKey]>,
+) -> Result<AirGapInspection, String> {
     if envelope.version != FXPS_VERSION {
         return Err(format!(
             "unsupported FXPS version {} (expected {FXPS_VERSION})",
@@ -412,18 +536,37 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
         ));
     }
     let network = envelope.parse_network()?;
+    if let Some(expected) = expected_network {
+        if network != expected {
+            return Err(format!(
+                "envelope network '{}' does not match expected local network '{}'",
+                AirGapEnvelope::network_str(network),
+                AirGapEnvelope::network_str(expected)
+            ));
+        }
+    }
     let raw_tx = decode_hex(&envelope.unsigned_tx_hex)
         .map_err(|_| "invalid hex in unsigned_tx_hex".to_string())?;
     let tx = Transaction::consensus_decode(&raw_tx)
         .map_err(|err| format!("failed to decode transaction: {err:?}"))?;
+    validate_supported_airgap_tx(&tx)?;
     let txid = tx
         .txid()
         .map(|h| hash256_to_hex(&h))
         .map_err(|err| format!("failed to compute txid: {err:?}"))?;
-    let branch_id = envelope.effective_branch_id(&tx);
+    let branch_id = local_consensus_branch_id(network);
 
     let mut warnings: Vec<String> = Vec::new();
     let mut prevouts_verified = true;
+
+    if let Some(claimed_branch) = envelope.consensus_branch_id {
+        if claimed_branch != branch_id {
+            warnings.push(format!(
+                "Envelope claims consensus_branch_id 0x{claimed_branch:08x}, which does not match local {} branch ID 0x{branch_id:08x}; ignoring envelope value",
+                AirGapEnvelope::network_str(network)
+            ));
+        }
+    }
 
     if tx.fluxnode.is_some()
         || tx.version == FLUXNODE_TX_VERSION
@@ -446,18 +589,21 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
             envelope.inputs.len()
         ));
     }
-    if !tx.shielded_spends.is_empty()
-        || !tx.shielded_outputs.is_empty()
-        || !tx.join_splits.is_empty()
-        || tx.value_balance != 0
-    {
-        warnings.push(
-            "Transaction contains shielded components; verify value_balance carefully".to_string(),
-        );
+
+    let mut local_p2pkh_spks: HashSet<Vec<u8>> = HashSet::new();
+    let mut local_compressed_pks: HashSet<[u8; 33]> = HashSet::new();
+    if let Some(keys) = local_keys {
+        for key in keys {
+            let pk_bytes = key.pubkey_bytes()?;
+            local_p2pkh_spks.insert(p2pkh_script_pubkey_from_pubkey(&pk_bytes));
+            local_compressed_pks.insert(key.compressed_pubkey()?);
+        }
     }
 
+    let mut known_input_spks: HashSet<Vec<u8>> = HashSet::new();
     let mut total_in_zat: i64 = 0;
     let mut input_summaries = Vec::with_capacity(tx.vin.len());
+    let mut digest_inputs: Vec<(String, u32, i64, Vec<u8>)> = Vec::with_capacity(tx.vin.len());
     let mut verified_count = 0usize;
 
     for (idx, vin) in tx.vin.iter().enumerate() {
@@ -496,6 +642,7 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
                 .redeem_script_hex
                 .as_deref()
                 .and_then(|h| decode_hex(h).ok());
+            let mut p2sh_redeem_ok = true;
 
             let (address, script_kind, sigs_req) = match spk.as_deref() {
                 Some(spk_bytes) => {
@@ -505,12 +652,14 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
                                 let expected = &spk_bytes[2..22];
                                 if hash160(rs) != *expected {
                                     prevouts_verified = false;
+                                    p2sh_redeem_ok = false;
                                     warnings.push(format!(
                                         "Input #{idx} redeemScript HASH160 does not match P2SH scriptPubKey"
                                     ));
                                 }
                             }
                             None => {
+                                p2sh_redeem_ok = false;
                                 warnings.push(format!(
                                     "Input #{idx} is P2SH but missing redeem_script_hex"
                                 ));
@@ -551,11 +700,39 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
             if script_verified {
                 verified_count += 1;
             }
+
+            if prevout_matches_vin && p2sh_redeem_ok {
+                if let Some(spk_bytes) = spk.as_deref() {
+                    let trusted_input = match local_keys {
+                        Some(_) => {
+                            script_verified
+                                || input_owned_by_local_keys(
+                                    spk_bytes,
+                                    redeem.as_deref(),
+                                    &local_p2pkh_spks,
+                                    &local_compressed_pks,
+                                )
+                        }
+                        None => true,
+                    };
+                    if trusted_input {
+                        known_input_spks.insert(spk_bytes.to_vec());
+                    }
+                }
+            }
+
             let sigs_present = if script_verified {
                 sigs_req
             } else {
                 meta.signatures.len()
             };
+
+            digest_inputs.push((
+                vin_txid_hex.clone(),
+                vin.prevout.index,
+                meta.value_zat,
+                spk.unwrap_or_default(),
+            ));
 
             input_summaries.push(AirGapInputSummary {
                 index: idx,
@@ -571,6 +748,7 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
             });
         } else {
             prevouts_verified = false;
+            digest_inputs.push((vin_txid_hex.clone(), vin.prevout.index, 0, Vec::new()));
             input_summaries.push(AirGapInputSummary {
                 index: idx,
                 txid: vin_txid_hex,
@@ -599,6 +777,8 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
 
     let mut external_outputs = Vec::new();
     let mut change_outputs = Vec::new();
+    let mut digest_output_meta: Vec<(usize, Option<String>, i64, bool)> =
+        Vec::with_capacity(tx.vout.len());
     let mut total_out_zat: i64 = 0;
     let mut external_out_zat: i64 = 0;
     let mut change_out_zat: i64 = 0;
@@ -620,7 +800,17 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
             warnings.push(format!("Output #{idx} uses unknown/non-standard script"));
         }
         let address = script_pubkey_to_address(&vout.script_pubkey, network);
-        let is_change = change_set.contains(&idx);
+        let claimed_change = change_set.contains(&idx);
+        let locally_proven_change = known_input_spks.contains(&vout.script_pubkey)
+            || local_p2pkh_spks.contains(&vout.script_pubkey);
+        let is_change = claimed_change && locally_proven_change;
+        if claimed_change && !locally_proven_change {
+            warnings.push(format!(
+                "Unverified change claim on output #{idx}: envelope listed index #{idx} in change_output_indices without local ownership proof; treating as external recipient"
+            ));
+        }
+
+        digest_output_meta.push((idx, address.clone(), vout.value, is_change));
         let summary = AirGapOutputSummary {
             index: idx,
             address,
@@ -665,10 +855,35 @@ pub fn inspect_envelope(envelope: &AirGapEnvelope) -> Result<AirGapInspection, S
     }
 
     let signed = !tx.vin.is_empty() && verified_count == tx.vin.len() && prevouts_verified;
+    let network_str = AirGapEnvelope::network_str(network);
+    let digest_outputs: Vec<(usize, Option<&str>, &[u8], i64, bool)> = digest_output_meta
+        .iter()
+        .enumerate()
+        .map(|(i, (idx, addr, val, is_change))| {
+            (
+                *idx,
+                addr.as_deref(),
+                tx.vout[i].script_pubkey.as_slice(),
+                *val,
+                *is_change,
+            )
+        })
+        .collect();
+    let summary_digest = compute_summary_digest(
+        network_str,
+        &txid,
+        branch_id,
+        tx.lock_time,
+        tx.expiry_height,
+        &digest_inputs,
+        &digest_outputs,
+        fee_zat,
+    );
 
     Ok(AirGapInspection {
         txid,
-        network: AirGapEnvelope::network_str(network).to_string(),
+        network: network_str.to_string(),
+        summary_digest,
         version: tx.version,
         overwintered: tx.f_overwintered,
         tx_size_bytes,
@@ -700,6 +915,10 @@ pub fn format_inspection_summary(summary: &AirGapInspection) -> String {
     lines.push(format!(
         "  TxID:         {}",
         sanitize_terminal_text(&summary.txid)
+    ));
+    lines.push(format!(
+        "  SummaryHash:  {}",
+        sanitize_terminal_text(&summary.summary_digest)
     ));
     lines.push(format!(
         "  Version:      {}{}",
@@ -1185,9 +1404,11 @@ pub struct AirGapVerificationStatus {
     pub errors: Vec<String>,
 }
 
-/// Validates envelope prevout alignment strictly before signing or finalizing.
-fn validate_envelope_strict(
+/// Validates envelope structure, network binding, supported transaction type, and
+/// prevout alignment strictly before signing or finalizing.
+pub fn validate_airgap_envelope(
     envelope: &AirGapEnvelope,
+    expected_network: Option<Network>,
 ) -> Result<(Network, Transaction, u32), String> {
     if envelope.version != FXPS_VERSION {
         return Err(format!(
@@ -1196,6 +1417,15 @@ fn validate_envelope_strict(
         ));
     }
     let network = envelope.parse_network()?;
+    if let Some(expected) = expected_network {
+        if network != expected {
+            return Err(format!(
+                "envelope network '{}' does not match expected local network '{}'",
+                AirGapEnvelope::network_str(network),
+                AirGapEnvelope::network_str(expected)
+            ));
+        }
+    }
     let tx = envelope.decode_tx()?;
     if tx.fluxnode.is_some()
         || tx.version == FLUXNODE_TX_VERSION
@@ -1205,6 +1435,7 @@ fn validate_envelope_strict(
             "air-gap cold signer does not support FluxNode special transactions".to_string(),
         );
     }
+    validate_supported_airgap_tx(&tx)?;
     if tx.vin.is_empty() {
         return Err("transaction has no inputs".to_string());
     }
@@ -1260,7 +1491,7 @@ fn validate_envelope_strict(
         ));
     }
 
-    let branch_id = envelope.effective_branch_id(&tx);
+    let branch_id = local_consensus_branch_id(network);
     Ok((network, tx, branch_id))
 }
 
@@ -1275,10 +1506,20 @@ pub fn sign_airgap_envelope(
     envelope: &mut AirGapEnvelope,
     material: &SigningMaterial,
 ) -> Result<AirGapSignOutcome, String> {
+    sign_airgap_envelope_for_network(envelope, None, material)
+}
+
+/// Signs all matching inputs of `envelope` strictly offline, enforcing `expected_network`
+/// if provided and deriving the consensus branch ID locally from `ChainParams`.
+pub fn sign_airgap_envelope_for_network(
+    envelope: &mut AirGapEnvelope,
+    expected_network: Option<Network>,
+    material: &SigningMaterial,
+) -> Result<AirGapSignOutcome, String> {
     if material.keys.is_empty() {
         return Err("no private keys supplied for offline signing".to_string());
     }
-    let (_network, mut tx, branch_id) = validate_envelope_strict(envelope)?;
+    let (network, mut tx, branch_id) = validate_airgap_envelope(envelope, expected_network)?;
     let secp = Secp256k1::new();
 
     // Precompute public keys & HASH160s for provided secret keys.
@@ -1496,8 +1737,9 @@ pub fn sign_airgap_envelope(
         .consensus_encode()
         .map_err(|err| format!("failed to encode signed transaction: {err:?}"))?;
     envelope.unsigned_tx_hex = hex_bytes(&encoded);
+    envelope.consensus_branch_id = Some(branch_id);
 
-    let status = verify_airgap_envelope_status(envelope)?;
+    let status = verify_airgap_envelope_status_for_network(envelope, Some(network))?;
     envelope.signed = status.complete;
 
     if signed_inputs_now == 0 && !status.complete {
@@ -1520,7 +1762,16 @@ pub fn sign_airgap_envelope(
 pub fn verify_airgap_envelope_status(
     envelope: &AirGapEnvelope,
 ) -> Result<AirGapVerificationStatus, String> {
-    let (_network, mut tx, branch_id) = validate_envelope_strict(envelope)?;
+    verify_airgap_envelope_status_for_network(envelope, None)
+}
+
+/// Checks and assembles scripts on `envelope` while enforcing `expected_network` if supplied
+/// and deriving the consensus branch ID locally from `ChainParams`.
+pub fn verify_airgap_envelope_status_for_network(
+    envelope: &AirGapEnvelope,
+    expected_network: Option<Network>,
+) -> Result<AirGapVerificationStatus, String> {
+    let (_network, mut tx, branch_id) = validate_airgap_envelope(envelope, expected_network)?;
     let secp = Secp256k1::verification_only();
 
     let mut signed_inputs = 0usize;
@@ -1622,7 +1873,15 @@ pub fn verify_airgap_envelope_status(
 /// Finalizes a signed `AirGapEnvelope`, requiring every input to pass
 /// `verify_script(..., STANDARD_SCRIPT_VERIFY_FLAGS)`, and returns `(txid, raw_tx_hex)`.
 pub fn finalize_airgap_envelope(envelope: &AirGapEnvelope) -> Result<(String, String), String> {
-    let status = verify_airgap_envelope_status(envelope)?;
+    finalize_airgap_envelope_for_network(envelope, None)
+}
+
+/// Finalizes a signed `AirGapEnvelope`, enforcing `expected_network` if supplied.
+pub fn finalize_airgap_envelope_for_network(
+    envelope: &AirGapEnvelope,
+    expected_network: Option<Network>,
+) -> Result<(String, String), String> {
+    let status = verify_airgap_envelope_status_for_network(envelope, expected_network)?;
     if !status.complete {
         return Err(format!(
             "transaction is incomplete ({}/{} inputs verified): {}",
@@ -1922,7 +2181,7 @@ mod tests {
     use crate::ssp::build_sorted_2of2_script;
 
     fn sapling_branch_id() -> u32 {
-        NETWORK_UPGRADE_INFO[UpgradeIndex::Pon as usize].branch_id
+        local_consensus_branch_id(Network::Mainnet)
     }
 
     fn p2pkh_spk(pubkey: &[u8]) -> Vec<u8> {
@@ -2399,7 +2658,11 @@ mod tests {
     }
 
     #[test]
-    fn airgap_legacy_v1_p2pkh_passes_verify_script() {
+    fn airgap_rejects_legacy_non_overwintered_and_shielded_transactions() {
+        use fluxd_primitives::transaction::{
+            JoinSplit, OutputDescription, SpendDescription, SproutProof,
+        };
+
         let network = Network::Mainnet;
         let wif = secret_key_to_wif(&[0x29u8; 32], network, true);
         let key = ZeroizingSecretKey::from_wif(&wif, network).expect("wif");
@@ -2408,7 +2671,50 @@ mod tests {
             hash: [0x12; 32],
             index: 0,
         };
-        let tx = Transaction {
+        let make_envelope = |tx: &Transaction| AirGapEnvelope {
+            version: FXPS_VERSION,
+            network: "mainnet".to_string(),
+            consensus_branch_id: None,
+            unsigned_tx_hex: hex_bytes(&tx.consensus_encode().unwrap()),
+            inputs: vec![AirGapInputMeta {
+                txid: hash256_to_hex(&prevout.hash),
+                vout: 0,
+                value_zat: 50_000_000,
+                script_pubkey_hex: hex_bytes(&spk),
+                redeem_script_hex: None,
+                script_kind: Some("p2pkh".to_string()),
+                signatures: Vec::new(),
+            }],
+            signed: false,
+            change_output_indices: Vec::new(),
+        };
+
+        let assert_all_rejected = |label: &str, env: AirGapEnvelope| {
+            assert!(
+                validate_airgap_envelope(&env, Some(network)).is_err(),
+                "{label}: validate_airgap_envelope must reject"
+            );
+            assert!(
+                inspect_envelope(&env).is_err(),
+                "{label}: inspect_envelope must reject"
+            );
+            let mut env_for_sign = env;
+            let k = ZeroizingSecretKey::from_wif(&wif, network).expect("wif");
+            assert!(
+                sign_airgap_envelope(
+                    &mut env_for_sign,
+                    &SigningMaterial {
+                        keys: vec![k],
+                        pq_preimages: Vec::new(),
+                    },
+                )
+                .is_err(),
+                "{label}: sign_airgap_envelope must reject"
+            );
+        };
+
+        // 1. Legacy v1 non-overwintered transaction MUST be rejected.
+        let legacy_tx = Transaction {
             f_overwintered: false,
             version: 1,
             version_group_id: 0,
@@ -2432,43 +2738,180 @@ mod tests {
             binding_sig: [0u8; 64],
             fluxnode: None,
         };
+        assert_all_rejected("legacy v1", make_envelope(&legacy_tx));
+
+        // 2. Nonzero value_balance MUST be rejected.
+        let mut vb_tx = build_sapling_tx(vec![prevout.clone()], vec![(49_990_000, spk.clone())]);
+        vb_tx.value_balance = 10_000;
+        assert_all_rejected("nonzero value_balance", make_envelope(&vb_tx));
+
+        // 3. Shielded spends MUST be rejected.
+        let mut spend_tx = build_sapling_tx(vec![prevout.clone()], vec![(49_990_000, spk.clone())]);
+        spend_tx.shielded_spends.push(SpendDescription {
+            cv: [0u8; 32],
+            anchor: [0u8; 32],
+            nullifier: [1u8; 32],
+            rk: [0u8; 32],
+            zkproof: [0u8; 192],
+            spend_auth_sig: [0u8; 64],
+        });
+        assert_all_rejected("shielded_spends", make_envelope(&spend_tx));
+
+        // 4. Shielded outputs MUST be rejected.
+        let mut out_tx = build_sapling_tx(vec![prevout.clone()], vec![(49_990_000, spk.clone())]);
+        out_tx.shielded_outputs.push(OutputDescription {
+            cv: [0u8; 32],
+            cm: [0u8; 32],
+            ephemeral_key: [0u8; 32],
+            enc_ciphertext: [0u8; 580],
+            out_ciphertext: [0u8; 80],
+            zkproof: [0u8; 192],
+        });
+        assert_all_rejected("shielded_outputs", make_envelope(&out_tx));
+
+        // 5. Sprout JoinSplits MUST be rejected.
+        let mut js_tx = build_sapling_tx(vec![prevout.clone()], vec![(49_990_000, spk.clone())]);
+        js_tx.join_splits.push(JoinSplit {
+            vpub_old: 0,
+            vpub_new: 0,
+            anchor: [0u8; 32],
+            nullifiers: [[0u8; 32]; 2],
+            commitments: [[0u8; 32]; 2],
+            ephemeral_key: [0u8; 32],
+            random_seed: [0u8; 32],
+            macs: [[0u8; 32]; 2],
+            proof: SproutProof::Groth([0u8; 192]),
+            ciphertexts: [[0u8; 601]; 2],
+        });
+        assert_all_rejected("join_splits", make_envelope(&js_tx));
+    }
+
+    #[test]
+    fn airgap_verifies_change_ownership_ignores_untrusted_branch_id_and_computes_summary_digest() {
+        let network = Network::Mainnet;
+        let in_key = ZeroizingSecretKey::from_raw_bytes([0x31u8; 32], true).unwrap();
+        let change_key = ZeroizingSecretKey::from_raw_bytes([0x32u8; 32], true).unwrap();
+        let attacker_key = ZeroizingSecretKey::from_raw_bytes([0x33u8; 32], true).unwrap();
+
+        let in_spk = p2pkh_spk(&in_key.pubkey_bytes().unwrap());
+        let change_spk = p2pkh_spk(&change_key.pubkey_bytes().unwrap());
+        let attacker_spk = p2pkh_spk(&attacker_key.pubkey_bytes().unwrap());
+
+        let prevout = OutPoint {
+            hash: [0xab; 32],
+            index: 0,
+        };
+        let tx = build_sapling_tx(
+            vec![prevout.clone()],
+            vec![(60_000_000, attacker_spk), (39_990_000, change_spk)],
+        );
+
+        // Online host maliciously marks BOTH outputs as change AND supplies a bogus branch ID!
         let mut envelope = AirGapEnvelope {
             version: FXPS_VERSION,
             network: "mainnet".to_string(),
-            consensus_branch_id: None,
+            consensus_branch_id: Some(0xdead_beef),
             unsigned_tx_hex: hex_bytes(&tx.consensus_encode().unwrap()),
             inputs: vec![AirGapInputMeta {
                 txid: hash256_to_hex(&prevout.hash),
                 vout: 0,
-                value_zat: 50_000_000,
-                script_pubkey_hex: hex_bytes(&spk),
+                value_zat: 100_000_000,
+                script_pubkey_hex: hex_bytes(&in_spk),
                 redeem_script_hex: None,
-                script_kind: None,
+                script_kind: Some("p2pkh".to_string()),
                 signatures: Vec::new(),
             }],
             signed: false,
-            change_output_indices: Vec::new(),
+            change_output_indices: vec![0, 1],
         };
-        let outcome = sign_airgap_envelope(
+
+        // Without local keys, neither output matches input scriptPubKey -> BOTH treated as external + warnings!
+        let no_key_insp = inspect_envelope(&envelope).expect("inspect without keys");
+        assert_eq!(no_key_insp.external_outputs.len(), 2);
+        assert_eq!(no_key_insp.change_outputs.len(), 0);
+        assert!(no_key_insp
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unverified change claim on output #0")));
+        assert!(no_key_insp
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unverified change claim on output #1")));
+        assert!(no_key_insp
+            .warnings
+            .iter()
+            .any(|w| w.contains("0xdeadbeef")));
+        assert_eq!(no_key_insp.summary_digest.len(), 64);
+
+        // With local keys [in_key, change_key], output #1 is verified change, while forged output #0 remains external!
+        let local_keys = [
+            ZeroizingSecretKey::from_raw_bytes([0x31u8; 32], true).unwrap(),
+            ZeroizingSecretKey::from_raw_bytes([0x32u8; 32], true).unwrap(),
+        ];
+        let keyed_insp =
+            inspect_envelope_with_keys(&envelope, Some(network), Some(&local_keys)).expect("keyed");
+        assert_eq!(keyed_insp.external_outputs.len(), 1);
+        assert_eq!(keyed_insp.external_outputs[0].index, 0);
+        assert!(!keyed_insp.external_outputs[0].is_change);
+        assert_eq!(keyed_insp.change_outputs.len(), 1);
+        assert_eq!(keyed_insp.change_outputs[0].index, 1);
+        assert!(keyed_insp.change_outputs[0].is_change);
+        assert!(keyed_insp
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unverified change claim on output #0")));
+        assert!(!keyed_insp
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unverified change claim on output #1")));
+        assert_ne!(
+            no_key_insp.summary_digest, keyed_insp.summary_digest,
+            "summary_digest must commit to verified is_change classification"
+        );
+        assert!(format_inspection_summary(&keyed_insp).contains(&keyed_insp.summary_digest));
+
+        // Network mismatch must fail closed.
+        assert!(
+            inspect_envelope_with_keys(&envelope, Some(Network::Testnet), Some(&local_keys))
+                .is_err()
+        );
+        assert!(sign_airgap_envelope_for_network(
             &mut envelope,
+            Some(Network::Testnet),
             &SigningMaterial {
-                keys: vec![key],
+                keys: vec![ZeroizingSecretKey::from_raw_bytes([0x31u8; 32], true).unwrap()],
                 pq_preimages: Vec::new(),
             },
         )
-        .expect("sign legacy v1");
+        .is_err());
+
+        // Signing ignores bogus 0xdeadbeef branch ID and produces a valid signature under real mainnet branch ID!
+        let outcome = sign_airgap_envelope_for_network(
+            &mut envelope,
+            Some(network),
+            &SigningMaterial {
+                keys: vec![in_key],
+                pq_preimages: Vec::new(),
+            },
+        )
+        .expect("sign using local branch id");
         assert!(outcome.complete);
-        let (_txid, final_hex) = finalize_airgap_envelope(&envelope).expect("finalize v1");
+        assert_eq!(
+            envelope.consensus_branch_id,
+            Some(local_consensus_branch_id(network))
+        );
+        let (_txid, final_hex) =
+            finalize_airgap_envelope_for_network(&envelope, Some(network)).expect("finalize");
         let final_tx = Transaction::consensus_decode(&decode_hex(&final_hex).unwrap()).unwrap();
         verify_script(
             &final_tx.vin[0].script_sig,
-            &spk,
+            &in_spk,
             &final_tx,
             0,
-            50_000_000,
+            100_000_000,
             STANDARD_SCRIPT_VERIFY_FLAGS,
-            0,
+            local_consensus_branch_id(network),
         )
-        .expect("legacy v1 P2PKH tx must pass STANDARD_SCRIPT_VERIFY_FLAGS");
+        .expect("signature must verify under real local mainnet branch ID, not 0xdeadbeef");
     }
 }

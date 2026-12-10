@@ -395,7 +395,8 @@ fn is_string_only_rpc_param(method: &str, index: usize) -> bool {
         "verifymessage" => matches!(index, 0..=2),
         "sendtoaddress" => matches!(index, 0 | 2 | 3),
         "createpqinheritancevault" | "createpqclawbackvault" => matches!(index, 1..=3),
-        "spendpqtimelockvault" => matches!(index, 0..=2 | 4 | 5),
+        "importpqtimelockvault" => matches!(index, 1 | 2),
+        "spendpqtimelockvault" => matches!(index, 0..=2 | 4..=6),
         _ => false,
     }
 }
@@ -3063,6 +3064,22 @@ mod tests {
         assert_eq!(
             parse_rpc_param_for_method("spendpqtimelockvault", 5, "00001234"),
             Value::String("00001234".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("spendpqtimelockvault", 6, "63a820"),
+            Value::String("63a820".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("importpqtimelockvault", 1, "12345"),
+            Value::String("12345".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method(
+                "importpqtimelockvault",
+                0,
+                "{\"redeem_script_hex\":\"63\"}"
+            ),
+            json!({"redeem_script_hex": "63"})
         );
         assert_eq!(
             parse_rpc_param_for_method("getblockhash", 0, "100"),
