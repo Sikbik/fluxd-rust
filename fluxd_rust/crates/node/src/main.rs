@@ -1643,7 +1643,19 @@ pub(crate) fn trim_process_memory() {
     }
 }
 
+#[cfg(unix)]
+fn set_restrictive_umask() {
+    extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
+    unsafe {
+        let _ = umask(0o077);
+    }
+}
+
 pub async fn run_entry(default_tui: bool) -> Result<(), String> {
+    #[cfg(unix)]
+    set_restrictive_umask();
     let cli = parse_args(default_tui)?;
     match cli {
         CliAction::PrintHelp => {

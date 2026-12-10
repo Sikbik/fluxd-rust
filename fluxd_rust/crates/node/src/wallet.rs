@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Cursor, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -329,35 +330,51 @@ impl Wallet {
                 let wallet = Self::decode(&path, network, &bytes)?;
                 Ok(wallet)
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
-                path,
-                network,
-                keys: Vec::new(),
-                watch_scripts: Vec::new(),
-                redeem_scripts: BTreeMap::new(),
-                address_labels: BTreeMap::new(),
-                tx_history: BTreeSet::new(),
-                tx_received_at: BTreeMap::new(),
-                tx_store: BTreeMap::new(),
-                tx_values: BTreeMap::new(),
-                keypool: VecDeque::new(),
-                sapling_keys: Vec::new(),
-                sapling_viewing_keys: Vec::new(),
-                change_key_hashes: BTreeSet::new(),
-                sapling_scan_height: -1,
-                sapling_scan_hash: [0u8; 32],
-                sapling_next_position: 0,
-                sapling_notes: BTreeMap::new(),
-                sapling_tree: SaplingCommitmentTree::empty(),
-                sapling_witnesses: BTreeMap::new(),
-                revision: 0,
-                locked_outpoints: HashSet::new(),
-                pay_tx_fee_per_kb: 0,
-                encrypted_secrets: None,
-                unlocked_key: None,
-                unlocked_until: 0,
-                unlock_generation: 0,
-            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Refuse to silently initialize an empty wallet if an interrupted atomic-save
+                // temp file is present in `data_dir` (crash recovery guard).
+                let has_stray_tmp = fs::read_dir(data_dir).ok().is_some_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        let name = entry.file_name();
+                        let s = name.to_string_lossy();
+                        s == "wallet.tmp" || s.starts_with("wallet.dat.tmp")
+                    })
+                });
+                if has_stray_tmp {
+                    return Err(WalletError::InvalidData(
+                        "wallet.dat is missing while a temporary wallet file exists; inspect data_dir before continuing",
+                    ));
+                }
+                Ok(Self {
+                    path,
+                    network,
+                    keys: Vec::new(),
+                    watch_scripts: Vec::new(),
+                    redeem_scripts: BTreeMap::new(),
+                    address_labels: BTreeMap::new(),
+                    tx_history: BTreeSet::new(),
+                    tx_received_at: BTreeMap::new(),
+                    tx_store: BTreeMap::new(),
+                    tx_values: BTreeMap::new(),
+                    keypool: VecDeque::new(),
+                    sapling_keys: Vec::new(),
+                    sapling_viewing_keys: Vec::new(),
+                    change_key_hashes: BTreeSet::new(),
+                    sapling_scan_height: -1,
+                    sapling_scan_hash: [0u8; 32],
+                    sapling_next_position: 0,
+                    sapling_notes: BTreeMap::new(),
+                    sapling_tree: SaplingCommitmentTree::empty(),
+                    sapling_witnesses: BTreeMap::new(),
+                    revision: 0,
+                    locked_outpoints: HashSet::new(),
+                    pay_tx_fee_per_kb: 0,
+                    encrypted_secrets: None,
+                    unlocked_key: None,
+                    unlocked_until: 0,
+                    unlock_generation: 0,
+                })
+            }
             Err(err) => Err(WalletError::Io(err)),
         }
     }
@@ -436,6 +453,115 @@ impl Wallet {
     fn can_generate_keys(&mut self) -> bool {
         self.lock_if_expired();
         !self.is_encrypted() || self.unlocked_key.is_some()
+    }
+
+    pub fn require_unlocked_mut(&mut self) -> Result<(), WalletError> {
+        self.require_unlocked()
+    }
+
+    pub fn require_unlocked_ref(&self) -> Result<(), WalletError> {
+        if !self.is_encrypted() {
+            return Ok(());
+        }
+        if self.unlocked_key.is_none()
+            || self.unlocked_until == 0
+            || current_unix_seconds() >= self.unlocked_until
+        {
+            return Err(WalletError::WalletLocked);
+        }
+        Ok(())
+    }
+
+    /// Encrypts a secret string under an explicit 32-byte wallet master key.
+    pub fn seal_secret_with_key(
+        network: Network,
+        key: &[u8; 32],
+        aad_label: &[u8],
+        plaintext: &[u8],
+    ) -> Result<String, WalletError> {
+        let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let cipher = ChaCha20Poly1305::new_from_slice(key)
+            .map_err(|_| WalletError::InvalidData("invalid wallet encryption key"))?;
+        let mut aad = Vec::with_capacity(aad_label.len() + 16);
+        aad.extend_from_slice(aad_label);
+        aad.extend_from_slice(&wallet_secrets_aad(network));
+        let ct = cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| WalletError::InvalidData("external secret encryption failed"))?;
+        Ok(format!(
+            "enc:v1:{}:{}",
+            crate::ssp::hex_encode(&nonce),
+            crate::ssp::hex_encode(&ct)
+        ))
+    }
+
+    /// Decrypts a secret string sealed with `seal_secret_with_key`.
+    pub fn unseal_secret_with_key(
+        network: Network,
+        key: &[u8; 32],
+        aad_label: &[u8],
+        encoded: &str,
+    ) -> Result<Vec<u8>, WalletError> {
+        let rest = encoded
+            .strip_prefix("enc:v1:")
+            .ok_or(WalletError::InvalidData("invalid sealed secret prefix"))?;
+        let (nonce_hex, ct_hex) = rest
+            .split_once(':')
+            .ok_or(WalletError::InvalidData("invalid sealed secret format"))?;
+        let nonce_bytes = crate::ssp::hex_decode(nonce_hex)
+            .map_err(|_| WalletError::InvalidData("invalid sealed secret nonce"))?;
+        let nonce_arr: [u8; WALLET_ENCRYPTION_NONCE_BYTES] = nonce_bytes
+            .try_into()
+            .map_err(|_| WalletError::InvalidData("invalid sealed secret nonce len"))?;
+        let ct = crate::ssp::hex_decode(ct_hex)
+            .map_err(|_| WalletError::InvalidData("invalid sealed secret ciphertext"))?;
+        let cipher = ChaCha20Poly1305::new_from_slice(key)
+            .map_err(|_| WalletError::InvalidData("invalid wallet encryption key"))?;
+        let mut aad = Vec::with_capacity(aad_label.len() + 16);
+        aad.extend_from_slice(aad_label);
+        aad.extend_from_slice(&wallet_secrets_aad(network));
+        cipher
+            .decrypt(
+                (&nonce_arr).into(),
+                Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| WalletError::IncorrectPassphrase)
+    }
+
+    /// Encrypts a secret string under the unlocked wallet master key when `wallet.dat` is
+    /// encrypted. Returns `Ok(None)` if the wallet is not encrypted.
+    pub fn seal_external_secret(
+        &self,
+        aad_label: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Option<String>, WalletError> {
+        if !self.is_encrypted() {
+            return Ok(None);
+        }
+        self.require_unlocked_ref()?;
+        let key = self.unlocked_key.ok_or(WalletError::WalletLocked)?;
+        Self::seal_secret_with_key(self.network, &key, aad_label, plaintext).map(Some)
+    }
+
+    /// Decrypts a secret string sealed with `seal_external_secret`.
+    pub fn unseal_external_secret(
+        &self,
+        aad_label: &[u8],
+        encoded: &str,
+    ) -> Result<Vec<u8>, WalletError> {
+        self.require_unlocked_ref()?;
+        let key = self.unlocked_key.ok_or(WalletError::WalletLocked)?;
+        Self::unseal_secret_with_key(self.network, &key, aad_label, encoded)
     }
 
     fn require_unlocked(&mut self) -> Result<(), WalletError> {
@@ -519,6 +645,9 @@ impl Wallet {
             return Err(err);
         }
         secrets.zeroize();
+        let data_dir = self.data_dir();
+        let _ = crate::pq_vault::encrypt_pq_vault_file_on_disk(&data_dir, self.network, &key);
+        let _ = crate::ssp::encrypt_ssp_vault_file_on_disk(&data_dir, self.network, &key);
         let mut key = key;
         key.zeroize();
         Ok(())
@@ -614,6 +743,19 @@ impl Wallet {
         if let Some(mut prev_key) = prev_unlocked_key {
             prev_key.zeroize();
         }
+        let data_dir = self.data_dir();
+        let _ = crate::pq_vault::reencrypt_pq_vault_file_on_disk(
+            &data_dir,
+            self.network,
+            &old_key,
+            &new_key,
+        );
+        let _ = crate::ssp::reencrypt_ssp_vault_file_on_disk(
+            &data_dir,
+            self.network,
+            &old_key,
+            &new_key,
+        );
         let mut old_key = old_key;
         old_key.zeroize();
         let mut new_key = new_key;
@@ -970,6 +1112,7 @@ impl Wallet {
         &self,
         pubkey: &PublicKey,
     ) -> Result<Option<SecretKey>, WalletError> {
+        self.require_unlocked_ref()?;
         for key in &self.keys {
             let secret = key.secret_key()?;
             let candidate = PublicKey::from_secret_key(secp(), &secret);
@@ -1920,6 +2063,7 @@ impl Wallet {
         &self,
         script_pubkey: &[u8],
     ) -> Result<Option<(SecretKey, Vec<u8>)>, WalletError> {
+        self.require_unlocked_ref()?;
         for key in &self.keys {
             if key.p2pkh_script_pubkey()?.as_slice() != script_pubkey {
                 continue;
@@ -1936,6 +2080,7 @@ impl Wallet {
         address: &str,
         message: &[u8],
     ) -> Result<Option<Vec<u8>>, WalletError> {
+        self.require_unlocked_ref()?;
         for key in &self.keys {
             if key.address(self.network)? != address {
                 continue;
@@ -1958,42 +2103,52 @@ impl Wallet {
     }
 
     pub fn backup_to(&mut self, destination: &Path) -> Result<(), WalletError> {
-        if let Ok(meta) = fs::metadata(destination) {
+        if destination
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(WalletError::InvalidData(
+                "backup destination must not contain parent directory traversal",
+            ));
+        }
+        if let Ok(meta) = fs::symlink_metadata(destination) {
+            if meta.file_type().is_symlink() {
+                return Err(WalletError::InvalidData(
+                    "backup destination must not be a symlink",
+                ));
+            }
             if meta.is_dir() {
                 return Err(WalletError::InvalidData(
                     "backup destination is a directory",
                 ));
             }
+            return Err(WalletError::InvalidData(
+                "refusing to overwrite existing backup destination",
+            ));
         }
 
         // Flush latest state before checking canonical paths and copying.
         self.save()?;
 
         let src_canonical = fs::canonicalize(&self.path)?;
-        let dst_canonical = if destination.exists() {
-            Some(fs::canonicalize(destination)?)
-        } else {
-            let parent = destination
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            if parent.exists() {
-                let file_name = destination
-                    .file_name()
-                    .ok_or(WalletError::InvalidData("invalid backup destination"))?;
-                Some(fs::canonicalize(parent)?.join(file_name))
-            } else {
-                None
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent.exists() {
+            let file_name = destination
+                .file_name()
+                .ok_or(WalletError::InvalidData("invalid backup destination"))?;
+            let dst_canonical = fs::canonicalize(parent)?.join(file_name);
+            if dst_canonical == src_canonical {
+                return Err(WalletError::InvalidData(
+                    "backup destination must differ from wallet.dat",
+                ));
             }
-        };
-        if dst_canonical.as_ref() == Some(&src_canonical) {
-            return Err(WalletError::InvalidData(
-                "backup destination must differ from wallet.dat",
-            ));
         }
 
         let bytes = fs::read(&src_canonical)?;
-        write_file_atomic(destination, &bytes)?;
+        write_private_file_new(destination, &bytes)?;
         Ok(())
     }
 
@@ -3331,16 +3486,88 @@ fn decrypt_wallet_secrets(
         .map_err(|_| WalletError::IncorrectPassphrase)
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
-    if let Some(parent) = path.parent() {
+static PRIVATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+/// Atomically writes a secret file with owner-only permissions (`0o600`) from creation,
+/// `sync_all()` before rename, parent-directory fsync, and a unique temp filename.
+/// Never deletes the existing destination file if rename fails.
+pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write private file through symlink",
+            ));
+        }
     }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+/// Creates a brand-new owner-only (`0o600`) file with `create_new(true)` and `sync_all()`,
+/// refusing to overwrite existing files or follow symlinks.
+pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
+    write_private_file_atomic(path, bytes)?;
     Ok(())
 }
 
