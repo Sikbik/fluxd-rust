@@ -630,6 +630,34 @@ impl Wallet {
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let ciphertext = encrypt_wallet_secrets(self.network, &key, &nonce, &secrets)?;
 
+        let data_dir = self.data_dir();
+        let staged_pq =
+            match crate::pq_vault::stage_encrypt_pq_vault_unlocked(&data_dir, self.network, &key) {
+                Ok(staged) => staged,
+                Err(err) => {
+                    secrets.zeroize();
+                    let mut key = key;
+                    key.zeroize();
+                    return Err(WalletError::Io(std::io::Error::other(format!(
+                        "failed to encrypt pq vault: {err}"
+                    ))));
+                }
+            };
+        let staged_ssp =
+            match crate::ssp::stage_encrypt_ssp_vault_unlocked(&data_dir, self.network, &key) {
+                Ok(staged) => staged,
+                Err(err) => {
+                    drop(staged_pq);
+                    secrets.zeroize();
+                    let mut key = key;
+                    key.zeroize();
+                    return Err(WalletError::Io(std::io::Error::other(format!(
+                        "failed to encrypt ssp vault: {err}"
+                    ))));
+                }
+            };
+
+        let prev_wallet_bytes = fs::read(&self.path).ok();
         self.encrypted_secrets = Some(WalletEncryptedSecrets {
             kdf,
             nonce,
@@ -637,17 +665,47 @@ impl Wallet {
         });
         self.lock_inner();
         if let Err(err) = self.save() {
+            drop(staged_ssp);
+            drop(staged_pq);
             self.encrypted_secrets = None;
-            self.apply_secrets_blob(&secrets)?;
+            let _ = self.apply_secrets_blob(&secrets);
             secrets.zeroize();
             let mut key = key;
             key.zeroize();
             return Err(err);
         }
+
+        let committed_pq = match staged_pq.map(|s| s.commit()).transpose() {
+            Ok(c) => c,
+            Err(err) => {
+                drop(staged_ssp);
+                if let Some(prev_bytes) = prev_wallet_bytes {
+                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
+                }
+                self.encrypted_secrets = None;
+                let _ = self.apply_secrets_blob(&secrets);
+                secrets.zeroize();
+                let mut key = key;
+                key.zeroize();
+                return Err(WalletError::Io(err));
+            }
+        };
+        if let Err(err) = staged_ssp.map(|s| s.commit()).transpose() {
+            if let Some(pq) = committed_pq {
+                let _ = pq.rollback();
+            }
+            if let Some(prev_bytes) = prev_wallet_bytes {
+                let _ = write_private_file_atomic(&self.path, &prev_bytes);
+            }
+            self.encrypted_secrets = None;
+            let _ = self.apply_secrets_blob(&secrets);
+            secrets.zeroize();
+            let mut key = key;
+            key.zeroize();
+            return Err(WalletError::Io(err));
+        }
+
         secrets.zeroize();
-        let data_dir = self.data_dir();
-        let _ = crate::pq_vault::encrypt_pq_vault_file_on_disk(&data_dir, self.network, &key);
-        let _ = crate::ssp::encrypt_ssp_vault_file_on_disk(&data_dir, self.network, &key);
         let mut key = key;
         key.zeroize();
         Ok(())
@@ -716,6 +774,44 @@ impl Wallet {
         let ciphertext = encrypt_wallet_secrets(self.network, &new_key, &nonce, &plaintext)?;
         plaintext.zeroize();
 
+        let data_dir = self.data_dir();
+        let staged_pq = match crate::pq_vault::stage_reencrypt_pq_vault_unlocked(
+            &data_dir,
+            self.network,
+            &old_key,
+            &new_key,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                let mut old_key = old_key;
+                old_key.zeroize();
+                let mut new_key = new_key;
+                new_key.zeroize();
+                return Err(WalletError::Io(std::io::Error::other(format!(
+                    "failed to re-encrypt pq vault: {err}"
+                ))));
+            }
+        };
+        let staged_ssp = match crate::ssp::stage_reencrypt_ssp_vault_unlocked(
+            &data_dir,
+            self.network,
+            &old_key,
+            &new_key,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                drop(staged_pq);
+                let mut old_key = old_key;
+                old_key.zeroize();
+                let mut new_key = new_key;
+                new_key.zeroize();
+                return Err(WalletError::Io(std::io::Error::other(format!(
+                    "failed to re-encrypt ssp vault: {err}"
+                ))));
+            }
+        };
+
+        let prev_wallet_bytes = fs::read(&self.path).ok();
         self.encrypted_secrets = Some(WalletEncryptedSecrets {
             kdf,
             nonce,
@@ -729,6 +825,8 @@ impl Wallet {
         }
 
         if let Err(err) = self.save() {
+            drop(staged_ssp);
+            drop(staged_pq);
             self.encrypted_secrets = Some(prev);
             if let Some(key) = self.unlocked_key.as_mut() {
                 key.zeroize();
@@ -740,22 +838,48 @@ impl Wallet {
             new_key.zeroize();
             return Err(err);
         }
+
+        let committed_pq = match staged_pq.map(|s| s.commit()).transpose() {
+            Ok(c) => c,
+            Err(err) => {
+                drop(staged_ssp);
+                if let Some(prev_bytes) = prev_wallet_bytes {
+                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
+                }
+                self.encrypted_secrets = Some(prev);
+                if let Some(key) = self.unlocked_key.as_mut() {
+                    key.zeroize();
+                }
+                self.unlocked_key = prev_unlocked_key;
+                let mut old_key = old_key;
+                old_key.zeroize();
+                let mut new_key = new_key;
+                new_key.zeroize();
+                return Err(WalletError::Io(err));
+            }
+        };
+        if let Err(err) = staged_ssp.map(|s| s.commit()).transpose() {
+            if let Some(pq) = committed_pq {
+                let _ = pq.rollback();
+            }
+            if let Some(prev_bytes) = prev_wallet_bytes {
+                let _ = write_private_file_atomic(&self.path, &prev_bytes);
+            }
+            self.encrypted_secrets = Some(prev);
+            if let Some(key) = self.unlocked_key.as_mut() {
+                key.zeroize();
+            }
+            self.unlocked_key = prev_unlocked_key;
+            let mut old_key = old_key;
+            old_key.zeroize();
+            let mut new_key = new_key;
+            new_key.zeroize();
+            return Err(WalletError::Io(err));
+        }
+
         if let Some(mut prev_key) = prev_unlocked_key {
             prev_key.zeroize();
         }
-        let data_dir = self.data_dir();
-        let _ = crate::pq_vault::reencrypt_pq_vault_file_on_disk(
-            &data_dir,
-            self.network,
-            &old_key,
-            &new_key,
-        );
-        let _ = crate::ssp::reencrypt_ssp_vault_file_on_disk(
-            &data_dir,
-            self.network,
-            &old_key,
-            &new_key,
-        );
         let mut old_key = old_key;
         old_key.zeroize();
         let mut new_key = new_key;
@@ -1214,6 +1338,7 @@ impl Wallet {
     }
 
     pub fn dump_wif_for_address(&self, address: &str) -> Result<Option<String>, WalletError> {
+        self.require_unlocked_ref()?;
         for key in &self.keys {
             if key.address(self.network)? == address {
                 return Ok(Some(key.wif(self.network)?));
@@ -1223,6 +1348,7 @@ impl Wallet {
     }
 
     pub fn export_wallet_dump(&self, include_sapling_keys: bool) -> Result<String, WalletError> {
+        self.require_unlocked_ref()?;
         #[derive(Clone, Copy)]
         enum TransparentDumpFlag {
             Default,
@@ -1747,6 +1873,7 @@ impl Wallet {
         &self,
         bytes: &[u8; 43],
     ) -> Result<Option<[u8; 169]>, WalletError> {
+        self.require_unlocked_ref()?;
         let Some(addr) = PaymentAddress::from_bytes(bytes) else {
             return Ok(None);
         };
@@ -3517,7 +3644,16 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::i
         .and_then(|n| n.to_str())
         .unwrap_or("secret");
     let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut rand_tag = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut rand_tag);
+    let tmp = path.with_file_name(format!(
+        "{file_name}.tmp.{}.{:02x}{:02x}{:02x}{:02x}.{seq}",
+        std::process::id(),
+        rand_tag[0],
+        rand_tag[1],
+        rand_tag[2],
+        rand_tag[3],
+    ));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -3542,6 +3678,107 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::i
     }
     sync_parent_dir(path);
     Ok(())
+}
+
+/// An owner-only (`0o600`) staged temp file ready for atomic commit with rollback support.
+pub struct StagedPrivateFile {
+    target: PathBuf,
+    tmp: PathBuf,
+    previous_bytes: Option<Vec<u8>>,
+    committed: bool,
+}
+
+pub struct CommittedPrivateFile {
+    target: PathBuf,
+    previous_bytes: Option<Vec<u8>>,
+}
+
+impl StagedPrivateFile {
+    pub fn stage(target: &Path, bytes: &[u8]) -> Result<Self, std::io::Error> {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(target) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write private file through symlink",
+                ));
+            }
+        }
+        let previous_bytes = if target.exists() {
+            Some(fs::read(target)?)
+        } else {
+            None
+        };
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret");
+        let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut rand_tag = [0u8; 4];
+        rand::rngs::OsRng.fill_bytes(&mut rand_tag);
+        let tmp = target.with_file_name(format!(
+            "{file_name}.stage.{}.{:02x}{:02x}{:02x}{:02x}.{seq}",
+            std::process::id(),
+            rand_tag[0],
+            rand_tag[1],
+            rand_tag[2],
+            rand_tag[3],
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut file = opts.open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(Self {
+            target: target.to_path_buf(),
+            tmp,
+            previous_bytes,
+            committed: false,
+        })
+    }
+
+    pub fn commit(mut self) -> Result<CommittedPrivateFile, std::io::Error> {
+        fs::rename(&self.tmp, &self.target)?;
+        self.committed = true;
+        sync_parent_dir(&self.target);
+        Ok(CommittedPrivateFile {
+            target: self.target.clone(),
+            previous_bytes: self.previous_bytes.take(),
+        })
+    }
+}
+
+impl Drop for StagedPrivateFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+impl CommittedPrivateFile {
+    pub fn rollback(self) -> Result<(), std::io::Error> {
+        if let Some(prev) = self.previous_bytes {
+            write_private_file_atomic(&self.target, &prev)?;
+        } else {
+            let _ = fs::remove_file(&self.target);
+        }
+        Ok(())
+    }
 }
 
 /// Creates a brand-new owner-only (`0o600`) file with `create_new(true)` and `sync_all()`,
@@ -3886,5 +4123,67 @@ mod tests {
         let backup_path = data_dir.join("wallet.bak");
         wallet.backup_to(&backup_path).expect("valid backup");
         assert!(backup_path.exists());
+    }
+
+    #[test]
+    fn encrypt_and_passphrase_change_reencrypt_pq_and_ssp_vaults_atomically() {
+        let data_dir = temp_data_dir("fluxd-wallet-vault-reencrypt-test");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        let addr = wallet.generate_new_address(true).expect("addr");
+        let mut pq = crate::pq_vault::PqVaultStore::load_or_create(&data_dir).expect("pq");
+        let (pq_spec, _) = pq
+            .allocate_deterministic_single(Network::Regtest, 100)
+            .expect("pq single");
+        let orig_pq_seed = pq.master_seed_hex.clone();
+        pq.save(&data_dir).expect("save pq");
+
+        let ssp = crate::ssp::SspVaultState::generate_new(None).expect("ssp");
+        let orig_ssp_seed = ssp.master_seed_hex.clone();
+        ssp.save(&data_dir).expect("save ssp");
+
+        // Encrypt wallet + vaults together.
+        wallet
+            .encryptwallet("pass-one")
+            .expect("encryptwallet seals vaults");
+        let sealed_pq = crate::pq_vault::PqVaultStore::load(&data_dir)
+            .expect("load sealed pq")
+            .expect("pq present");
+        let sealed_ssp = crate::ssp::SspVaultState::load(&data_dir)
+            .expect("load sealed ssp")
+            .expect("ssp present");
+        assert!(sealed_pq.master_seed_hex.starts_with("enc:v1:"));
+        assert!(sealed_ssp.master_seed_hex.starts_with("enc:v1:"));
+        assert!(sealed_pq.vaults[0].preimages_hex[0].starts_with("enc:v1:"));
+        assert!(crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &wallet).is_err());
+
+        // Rotate passphrase and verify both vaults decrypt with new passphrase.
+        wallet
+            .walletpassphrasechange("pass-one", "pass-two")
+            .expect("passphrase change reencrypts vaults");
+        wallet
+            .walletpassphrase("pass-two", 60)
+            .expect("unlock with new passphrase");
+        let unsealed_pq =
+            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &wallet)
+                .expect("unseal pq after rotation");
+        let unsealed_ssp = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &wallet)
+            .expect("unseal ssp after rotation")
+            .expect("ssp present");
+        assert_eq!(unsealed_pq.master_seed_hex, orig_pq_seed);
+        assert_eq!(unsealed_ssp.master_seed_hex, orig_ssp_seed);
+        assert_eq!(unsealed_pq.vaults[0].address, pq_spec.address);
+
+        // Expired unlock must reject secret export boundaries immediately.
+        wallet.unlocked_until = 1;
+        assert!(matches!(
+            wallet.dump_wif_for_address(&addr),
+            Err(WalletError::WalletLocked)
+        ));
+        assert!(matches!(
+            wallet.export_wallet_dump(true),
+            Err(WalletError::WalletLocked)
+        ));
     }
 }

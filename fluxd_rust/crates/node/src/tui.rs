@@ -1740,7 +1740,7 @@ fn execute_ui_button(
             Ok(false)
         }
         UiButtonAction::SspToggleRelay => {
-            tui_ssp_toggle_relay(state);
+            tui_ssp_toggle_relay(state, wallet_ops);
             Ok(false)
         }
         UiButtonAction::SspCycleQr => {
@@ -1760,7 +1760,7 @@ fn execute_ui_button(
             Ok(false)
         }
         UiButtonAction::PqOpenSeed => {
-            tui_pq_open_seed_modal(state);
+            tui_pq_open_seed_modal(state, wallet_ops);
             Ok(false)
         }
         UiButtonAction::PqSeedReveal => {
@@ -1778,7 +1778,7 @@ fn execute_ui_button(
             Ok(false)
         }
         UiButtonAction::PqSeedConfirmRotate => {
-            tui_pq_rotate_seed(state);
+            tui_pq_rotate_seed(state, wallet_ops);
             Ok(false)
         }
         UiButtonAction::PqSeedCancelRotate => {
@@ -1796,7 +1796,7 @@ fn execute_ui_button(
             Ok(false)
         }
         UiButtonAction::PqToggleArchive => {
-            tui_pq_toggle_archive(state);
+            tui_pq_toggle_archive(state, wallet_ops);
             Ok(false)
         }
         UiButtonAction::PqToggleShowArchived => {
@@ -1873,18 +1873,41 @@ fn tui_wallet_new_sapling(
     Ok(())
 }
 
-fn tui_ensure_ssp_vault(state: &mut TuiState) -> Result<(), String> {
-    if state.ssp_vault.is_some() {
-        return Ok(());
+fn tui_ensure_ssp_vault(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) -> Result<(), String> {
+    if let Some(existing) = state.ssp_vault.as_ref() {
+        if !existing.is_sealed() {
+            return Ok(());
+        }
     }
-    if let Ok(Some(existing)) = crate::ssp::SspVaultState::load(&state.data_dir) {
-        state.ssp_vault = Some(existing);
-        return Ok(());
-    }
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
     let relay = crate::configured_ssp_relay_url();
-    let fresh = crate::ssp::SspVaultState::generate_new(Some(&relay))?;
-    fresh.save(&state.data_dir)?;
-    state.ssp_vault = Some(fresh);
+    let loaded = if let Some(ops) = wallet_ops {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        crate::ssp::SspVaultState::load_or_create_with_wallet(
+            &state.data_dir,
+            Some(&relay),
+            &guard,
+        )?
+    } else {
+        match crate::ssp::SspVaultState::load(&state.data_dir)? {
+            Some(existing) => existing,
+            None => {
+                let fresh = crate::ssp::SspVaultState::generate_new(Some(&relay))?;
+                fresh.save(&state.data_dir)?;
+                fresh
+            }
+        }
+    };
+    state.ssp_vault = Some(loaded);
     Ok(())
 }
 
@@ -1893,8 +1916,8 @@ fn tui_ssp_init_or_new_addr(state: &mut TuiState, wallet_ops: Option<&InProcessW
         state.wallet_status = Some("Remote attach mode: SSP vault requires local TUI.".to_string());
         return;
     }
-    if state.ssp_vault.is_none() {
-        match tui_ensure_ssp_vault(state) {
+    if state.ssp_vault.is_none() || state.ssp_vault.as_ref().is_some_and(|v| v.is_sealed()) {
+        match tui_ensure_ssp_vault(state, wallet_ops) {
             Ok(()) => {
                 state.ssp_qr_step = 0;
                 state.wallet_status = Some(
@@ -1908,7 +1931,14 @@ fn tui_ssp_init_or_new_addr(state: &mut TuiState, wallet_ops: Option<&InProcessW
         }
         return;
     }
-    let Some(vault) = state.ssp_vault.as_mut() else {
+    let _ssp_lock = match crate::ssp::ssp_vault_lock().lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            state.wallet_status = Some("SSP vault lock poisoned.".to_string());
+            return;
+        }
+    };
+    let Some(mut vault) = state.ssp_vault.clone() else {
         return;
     };
     if !vault.is_paired_flux() {
@@ -1919,17 +1949,34 @@ fn tui_ssp_init_or_new_addr(state: &mut TuiState, wallet_ops: Option<&InProcessW
     }
     vault.next_receive_index = vault.next_receive_index.saturating_add(1);
     let idx = vault.next_receive_index.saturating_sub(1);
-    if let Err(err) = vault.save(&state.data_dir) {
+    let save_res = if let Some(ops) = wallet_ops {
+        match ops.wallet.lock() {
+            Ok(mut guard) => {
+                if let Err(err) = guard.require_unlocked_mut() {
+                    Err(err.to_string())
+                } else {
+                    let res = vault.save_with_wallet(&state.data_dir, &guard);
+                    if res.is_ok() {
+                        if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
+                            if let Some(latest) = addrs.last() {
+                                let _ = guard.import_redeem_script(latest.redeem_script.clone());
+                            }
+                        }
+                    }
+                    res
+                }
+            }
+            Err(_) => Err("wallet lock poisoned".to_string()),
+        }
+    } else {
+        vault.save(&state.data_dir)
+    };
+    if let Err(err) = save_res {
         state.wallet_status = Some(format!("Failed to save SSP vault: {err}"));
         return;
     }
     if let Ok(addrs) = vault.derive_flux_receive_addresses(state.network) {
         if let Some(latest) = addrs.last() {
-            if let Some(ops) = wallet_ops {
-                if let Ok(mut guard) = ops.wallet.lock() {
-                    let _ = guard.import_redeem_script(latest.redeem_script.clone());
-                }
-            }
             state.ssp_selected_addr = addrs.len().saturating_sub(1);
             state.ssp_qr_step = 2;
             state.wallet_status = Some(format!(
@@ -1939,6 +1986,7 @@ fn tui_ssp_init_or_new_addr(state: &mut TuiState, wallet_ops: Option<&InProcessW
             state.wallet_force_refresh = true;
         }
     }
+    state.ssp_vault = Some(vault);
 }
 
 fn tui_ssp_open_send_modal(state: &mut TuiState) {
@@ -2050,15 +2098,30 @@ fn drain_ssp_async_events(
                 silent,
             } => {
                 if outcome.changed {
-                    let _ = updated_vault.save(&state.data_dir);
-                    if let Ok(addrs) = updated_vault.derive_flux_receive_addresses(state.network) {
-                        if let Some(rt) = runtime {
-                            if let Ok(mut guard) = rt.wallet.lock() {
-                                for a in &addrs {
-                                    let _ = guard.import_redeem_script(a.redeem_script.clone());
+                    let save_res = if let Some(rt) = runtime {
+                        let _ssp_lock = crate::ssp::ssp_vault_lock().lock();
+                        if let Ok(mut guard) = rt.wallet.lock() {
+                            let res = updated_vault.save_with_wallet(&state.data_dir, &guard);
+                            if res.is_ok() {
+                                if let Ok(addrs) =
+                                    updated_vault.derive_flux_receive_addresses(state.network)
+                                {
+                                    for a in &addrs {
+                                        let _ = guard.import_redeem_script(a.redeem_script.clone());
+                                    }
                                 }
                             }
+                            res
+                        } else {
+                            Err("wallet lock poisoned".to_string())
                         }
+                    } else {
+                        let _ssp_lock = crate::ssp::ssp_vault_lock().lock();
+                        updated_vault.save(&state.data_dir)
+                    };
+                    if let Err(err) = save_res {
+                        state.wallet_status =
+                            Some(format!("Failed to save synced SSP vault: {err}"));
                     }
                     state.ssp_qr_step = if updated_vault.is_paired_flux() {
                         2
@@ -2176,13 +2239,13 @@ fn drain_ssp_async_events(
     changed
 }
 
-fn tui_ssp_poll_relay(state: &mut TuiState, _wallet_ops: Option<&InProcessWalletOps<'_>>) {
+fn tui_ssp_poll_relay(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if !state.can_use_ssp() {
         state.wallet_status =
             Some("Remote attach mode: SSP relay poll requires local TUI.".to_string());
         return;
     }
-    if let Err(err) = tui_ensure_ssp_vault(state) {
+    if let Err(err) = tui_ensure_ssp_vault(state, wallet_ops) {
         state.wallet_status = Some(format!("SSP init failed: {err}"));
         return;
     }
@@ -2190,19 +2253,25 @@ fn tui_ssp_poll_relay(state: &mut TuiState, _wallet_ops: Option<&InProcessWallet
     spawn_ssp_sync_poll(state, false);
 }
 
-fn tui_ssp_toggle_relay(state: &mut TuiState) {
+fn tui_ssp_toggle_relay(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if !state.can_use_ssp() {
         state.wallet_status =
             Some("Remote attach mode: relay toggle requires local TUI.".to_string());
         return;
     }
-    if let Err(err) = tui_ensure_ssp_vault(state) {
+    if let Err(err) = tui_ensure_ssp_vault(state, wallet_ops) {
         state.wallet_status = Some(format!("SSP init failed: {err}"));
         return;
     }
-    let local_url = crate::built_in_ssp_relay_addr()
-        .map(|a| format!("http://{a}"))
+    let local_url = crate::built_in_ssp_relay_client_url()
         .unwrap_or_else(|| "http://127.0.0.1:3080".to_string());
+    let _ssp_lock = match crate::ssp::ssp_vault_lock().lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            state.wallet_status = Some("SSP vault lock poisoned.".to_string());
+            return;
+        }
+    };
     if let Some(vault) = state.ssp_vault.as_mut() {
         let is_public = vault.relay_url.contains("relay.sspwallet.io");
         vault.relay_url = if is_public {
@@ -2211,7 +2280,21 @@ fn tui_ssp_toggle_relay(state: &mut TuiState) {
             crate::ssp::DEFAULT_SSP_RELAY_URL.to_string()
         };
         let next = vault.relay_url.clone();
-        match vault.save(&state.data_dir) {
+        let save_res = if let Some(ops) = wallet_ops {
+            match ops.wallet.lock() {
+                Ok(mut guard) => {
+                    if let Err(err) = guard.require_unlocked_mut() {
+                        Err(err.to_string())
+                    } else {
+                        vault.save_with_wallet(&state.data_dir, &guard)
+                    }
+                }
+                Err(_) => Err("wallet lock poisoned".to_string()),
+            }
+        } else {
+            vault.save(&state.data_dir)
+        };
+        match save_res {
             Ok(()) => {
                 state.wallet_status = Some(format!("SSP relay switched to {next}"));
             }
@@ -2275,11 +2358,28 @@ fn parse_flux_zatoshis(raw: &str) -> Result<i64, String> {
     Ok(total)
 }
 
-fn tui_ensure_pq_vault(state: &mut TuiState) -> Result<(), String> {
-    if state.pq_vault.is_some() {
-        return Ok(());
+fn tui_ensure_pq_vault(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+) -> Result<(), String> {
+    if let Some(existing) = state.pq_vault.as_ref() {
+        if !existing.is_sealed() {
+            return Ok(());
+        }
     }
-    let store = crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?;
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let store = if let Some(ops) = wallet_ops {
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?
+    } else {
+        crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?
+    };
     state.pq_vault = Some(store);
     // If legacy PQ vaults were migrated out of ssp_vault.json, keep ssp_vault synced.
     if let Ok(loaded_ssp) = crate::ssp::SspVaultState::load(&state.data_dir) {
@@ -2294,37 +2394,58 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
         return;
     }
-    if let Err(err) = tui_ensure_pq_vault(state) {
-        state.wallet_status = Some(format!("Failed to initialize PQ vault store: {err}"));
-        return;
-    }
-    let Some(store) = state.pq_vault.as_mut() else {
-        state.wallet_status = Some("PQ vault store unavailable.".to_string());
-        return;
-    };
-    let (vault, rec) = match store.allocate_deterministic_single(state.network, unix_seconds()) {
-        Ok(res) => res,
-        Err(err) => {
-            state.wallet_status = Some(format!("PQ vault failed: {err}"));
+    let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            state.wallet_status = Some("PQ vault lock poisoned.".to_string());
             return;
         }
     };
-    if let Err(err) = store.save(&state.data_dir) {
-        state.wallet_status = Some(format!("Failed to persist PQ vault: {err}"));
-        return;
-    }
-    if let Some(ops) = wallet_ops {
-        if let Ok(mut guard) = ops.wallet.lock() {
+    let result = if let Some(ops) = wallet_ops {
+        (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
+            let mut guard = ops
+                .wallet
+                .lock()
+                .map_err(|_| "wallet lock poisoned".to_string())?;
+            guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+            let mut store =
+                crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
+            let (vault, rec) =
+                store.allocate_deterministic_single(state.network, unix_seconds())?;
+            store.save_with_wallet(&state.data_dir, &guard)?;
             let _ = guard.import_redeem_script(vault.redeem_script.clone());
+            Ok((
+                store,
+                vault.address.clone(),
+                rec.derivation_index.unwrap_or(0),
+            ))
+        })()
+    } else {
+        (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
+            let mut store = crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?;
+            let (vault, rec) =
+                store.allocate_deterministic_single(state.network, unix_seconds())?;
+            store.save(&state.data_dir)?;
+            Ok((
+                store,
+                vault.address.clone(),
+                rec.derivation_index.unwrap_or(0),
+            ))
+        })()
+    };
+    match result {
+        Ok((store, address, idx)) => {
+            state.pq_vault = Some(store);
+            state.select_pq_vault_by_address(&address);
+            state.wallet_status = Some(format!(
+                "Created Deterministic 1-of-1 PQ Vault (Seed #{idx}): {address}"
+            ));
+            state.wallet_force_refresh = true;
+        }
+        Err(err) => {
+            state.wallet_status = Some(format!("PQ vault failed: {err}"));
         }
     }
-    let idx = rec.derivation_index.unwrap_or(0);
-    state.select_pq_vault_by_address(&vault.address);
-    state.wallet_status = Some(format!(
-        "Created Deterministic 1-of-1 PQ Vault (Seed #{idx}): {}",
-        vault.address
-    ));
-    state.wallet_force_refresh = true;
 }
 
 fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
@@ -2333,46 +2454,67 @@ fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWal
             Some("Remote attach mode: PQ vault creation requires local TUI.".to_string());
         return;
     }
-    if let Err(err) = tui_ensure_pq_vault(state) {
-        state.wallet_status = Some(format!("Failed to initialize PQ vault store: {err}"));
-        return;
-    }
-    let Some(store) = state.pq_vault.as_mut() else {
-        state.wallet_status = Some("PQ vault store unavailable.".to_string());
-        return;
-    };
-    let (vault, rec) = match store.allocate_deterministic_multisig(state.network, unix_seconds()) {
-        Ok(res) => res,
-        Err(err) => {
-            state.wallet_status = Some(format!("PQ 2-of-2 vault failed: {err}"));
+    let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            state.wallet_status = Some("PQ vault lock poisoned.".to_string());
             return;
         }
     };
-    if let Err(err) = store.save(&state.data_dir) {
-        state.wallet_status = Some(format!("Failed to persist PQ multisig vault: {err}"));
-        return;
-    }
-    if let Some(ops) = wallet_ops {
-        if let Ok(mut guard) = ops.wallet.lock() {
+    let result = if let Some(ops) = wallet_ops {
+        (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
+            let mut guard = ops
+                .wallet
+                .lock()
+                .map_err(|_| "wallet lock poisoned".to_string())?;
+            guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+            let mut store =
+                crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
+            let (vault, rec) =
+                store.allocate_deterministic_multisig(state.network, unix_seconds())?;
+            store.save_with_wallet(&state.data_dir, &guard)?;
             let _ = guard.import_redeem_script(vault.redeem_script.clone());
+            Ok((
+                store,
+                vault.address.clone(),
+                rec.derivation_index.unwrap_or(0),
+            ))
+        })()
+    } else {
+        (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
+            let mut store = crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?;
+            let (vault, rec) =
+                store.allocate_deterministic_multisig(state.network, unix_seconds())?;
+            store.save(&state.data_dir)?;
+            Ok((
+                store,
+                vault.address.clone(),
+                rec.derivation_index.unwrap_or(0),
+            ))
+        })()
+    };
+    match result {
+        Ok((store, address, idx)) => {
+            state.pq_vault = Some(store);
+            state.select_pq_vault_by_address(&address);
+            state.wallet_status = Some(format!(
+                "Created Deterministic 2-of-2 PQ Vault (Seed #{idx}): {address}"
+            ));
+            state.wallet_force_refresh = true;
+        }
+        Err(err) => {
+            state.wallet_status = Some(format!("PQ 2-of-2 vault failed: {err}"));
         }
     }
-    let idx = rec.derivation_index.unwrap_or(0);
-    state.select_pq_vault_by_address(&vault.address);
-    state.wallet_status = Some(format!(
-        "Created Deterministic 2-of-2 PQ Vault (Seed #{idx}): {}",
-        vault.address
-    ));
-    state.wallet_force_refresh = true;
 }
 
-fn tui_pq_open_seed_modal(state: &mut TuiState) {
+fn tui_pq_open_seed_modal(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
         state.wallet_status =
             Some("Remote attach mode: PQ seed backup requires local TUI.".to_string());
         return;
     }
-    if let Err(err) = tui_ensure_pq_vault(state) {
+    if let Err(err) = tui_ensure_pq_vault(state, wallet_ops) {
         state.wallet_status = Some(format!("Failed to open PQ seed store: {err}"));
         return;
     }
@@ -2381,32 +2523,43 @@ fn tui_pq_open_seed_modal(state: &mut TuiState) {
     state.wallet_modal = Some(WalletModal::PqSeed);
 }
 
-fn tui_pq_rotate_seed(state: &mut TuiState) {
+fn tui_pq_rotate_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
         return;
     }
-    if let Err(err) = tui_ensure_pq_vault(state) {
-        state.wallet_status = Some(format!("PQ seed rotation failed: {err}"));
+    let Some(ops) = wallet_ops else {
+        state.pq_seed_confirm_rotate = false;
+        state.wallet_status = Some(
+            "PQ seed rotation requires an active local wallet (use `fluxd-rust pq seed --new`)."
+                .to_string(),
+        );
         return;
-    }
-    if let Some(store) = state.pq_vault.as_mut() {
-        if let Err(err) = store.rotate_new_seed() {
-            state.wallet_status = Some(format!("PQ seed rotation failed: {err}"));
-            return;
+    };
+    match crate::rpc::rotate_pq_seed_guarded(
+        ops.chainstate,
+        ops.mempool,
+        ops.wallet,
+        ops.chain_params.network,
+        false,
+    ) {
+        Ok((store, bak)) => {
+            state.pq_vault = Some(store);
+            state.pq_seed_confirm_rotate = false;
+            state.pq_seed_revealed = true;
+            state.clamp_pq_selection();
+            state.wallet_force_refresh = true;
+            state.wallet_status = Some(format!(
+                "✓ Generated a new 24-word PQ seed (backup saved to {}).",
+                bak.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("pq_vault.json.bak")
+            ));
         }
-        if let Err(err) = store.save(&state.data_dir) {
-            state.wallet_status = Some(format!("Failed to save rotated PQ seed: {err}"));
-            return;
+        Err(err) => {
+            state.pq_seed_confirm_rotate = false;
+            state.wallet_status = Some(format!("PQ seed rotation blocked: {err}"));
         }
     }
-    state.pq_seed_confirm_rotate = false;
-    state.pq_seed_revealed = true;
-    state.clamp_pq_selection();
-    state.wallet_force_refresh = true;
-    state.wallet_status = Some(
-        "✓ Generated a brand-new 24-word PQ seed in pq_vault.json (write it down offline!)."
-            .to_string(),
-    );
 }
 
 fn tui_pq_open_recover_modal(state: &mut TuiState) {
@@ -2448,35 +2601,71 @@ fn tui_pq_open_sweep_modal(state: &mut TuiState) {
     };
 }
 
-fn tui_pq_toggle_archive(state: &mut TuiState) {
+fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
         state.wallet_status =
             Some("Remote attach mode: archiving PQ vaults requires local TUI.".to_string());
         return;
     }
-    let Some(real_idx) = state.selected_pq_vault_index() else {
+    let Some(target_addr) = state.selected_pq_vault().map(|v| v.address.clone()) else {
         state.wallet_status = Some("No PQ vault selected.".to_string());
         return;
     };
-    let mut updated_msg = None;
-    if let Some(store) = state.pq_vault.as_mut() {
-        if let Some(rec) = store.vaults.get_mut(real_idx) {
+    let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            state.wallet_status = Some("PQ vault lock poisoned.".to_string());
+            return;
+        }
+    };
+    let res = if let Some(ops) = wallet_ops {
+        (|| -> Result<(crate::pq_vault::PqVaultStore, String), String> {
+            let mut guard = ops
+                .wallet
+                .lock()
+                .map_err(|_| "wallet lock poisoned".to_string())?;
+            guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+            let mut store =
+                crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
+            let Some(rec) = store.vaults.iter_mut().find(|v| v.address == target_addr) else {
+                return Err("selected PQ vault no longer present on disk".to_string());
+            };
             rec.archived = !rec.archived;
             let addr_short = shorten(&rec.address, 22);
-            updated_msg = Some(if rec.archived {
+            let msg = if rec.archived {
                 format!("Archived PQ vault {addr_short} (press u to view archived).")
             } else {
                 format!("Unarchived PQ vault {addr_short} back to active inventory.")
-            });
-            if let Err(err) = store.save(&state.data_dir) {
-                state.wallet_status = Some(format!("Failed to save PQ vault archive state: {err}"));
-                return;
-            }
+            };
+            store.save_with_wallet(&state.data_dir, &guard)?;
+            Ok((store, msg))
+        })()
+    } else {
+        (|| -> Result<(crate::pq_vault::PqVaultStore, String), String> {
+            let mut store = crate::pq_vault::PqVaultStore::load_or_create(&state.data_dir)?;
+            let Some(rec) = store.vaults.iter_mut().find(|v| v.address == target_addr) else {
+                return Err("selected PQ vault no longer present on disk".to_string());
+            };
+            rec.archived = !rec.archived;
+            let addr_short = shorten(&rec.address, 22);
+            let msg = if rec.archived {
+                format!("Archived PQ vault {addr_short} (press u to view archived).")
+            } else {
+                format!("Unarchived PQ vault {addr_short} back to active inventory.")
+            };
+            store.save(&state.data_dir)?;
+            Ok((store, msg))
+        })()
+    };
+    match res {
+        Ok((store, msg)) => {
+            state.pq_vault = Some(store);
+            state.clamp_pq_selection();
+            state.wallet_status = Some(msg);
         }
-    }
-    state.clamp_pq_selection();
-    if let Some(msg) = updated_msg {
-        state.wallet_status = Some(msg);
+        Err(err) => {
+            state.wallet_status = Some(format!("Failed to save PQ vault archive state: {err}"));
+        }
     }
 }
 
@@ -5745,7 +5934,7 @@ fn handle_key(
                         state.pq_seed_revealed = true;
                         state.pq_seed_confirm_rotate = false;
                     } else if state.pq_seed_confirm_rotate {
-                        tui_pq_rotate_seed(state);
+                        tui_pq_rotate_seed(state, wallet_ops);
                     }
                     return Ok(false);
                 }
@@ -6071,7 +6260,7 @@ fn handle_key(
             if matches!(state.screen, Screen::Wallet)
                 && matches!(state.wallet_mode, WalletMode::SspMultisig)
             {
-                tui_ssp_toggle_relay(state);
+                tui_ssp_toggle_relay(state, wallet_ops);
             }
             Ok(false)
         }
@@ -6137,7 +6326,7 @@ fn handle_key(
             if matches!(state.screen, Screen::Wallet)
                 && matches!(state.wallet_mode, WalletMode::PqVault)
             {
-                tui_pq_toggle_archive(state);
+                tui_pq_toggle_archive(state, wallet_ops);
             }
             Ok(false)
         }
@@ -6202,7 +6391,7 @@ fn handle_key(
             if matches!(state.screen, Screen::Wallet)
                 && matches!(state.wallet_mode, WalletMode::PqVault)
             {
-                tui_pq_open_seed_modal(state);
+                tui_pq_open_seed_modal(state, wallet_ops);
             }
             Ok(false)
         }
@@ -13038,9 +13227,16 @@ mod tests {
             &shutdown_tx,
             None,
         )
-        .expect("confirm rotate");
+        .expect("confirm rotate without in-process wallet");
         assert!(!state.pq_seed_confirm_rotate);
-        assert_ne!(state.pq_vault.as_ref().unwrap().master_seed_hex, orig_seed);
+        // Without an active in-process wallet/chainstate to check funded balance & lock state,
+        // TUI seed rotation must fail-closed and preserve the existing seed.
+        assert_eq!(state.pq_vault.as_ref().unwrap().master_seed_hex, orig_seed);
+        assert!(state
+            .wallet_status
+            .as_deref()
+            .unwrap_or("")
+            .contains("active local wallet"));
         execute_ui_button(UiButtonAction::PqSeedClose, &mut state, &shutdown_tx, None)
             .expect("close seed modal");
         assert_eq!(state.wallet_modal, None);

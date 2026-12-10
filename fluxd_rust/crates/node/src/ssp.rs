@@ -41,36 +41,40 @@ pub fn ssp_vault_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-pub fn encrypt_ssp_vault_file_on_disk(
+pub fn stage_encrypt_ssp_vault_unlocked(
     data_dir: &Path,
     network: Network,
     key: &[u8; 32],
-) -> Result<(), String> {
-    let _lock = ssp_vault_lock()
-        .lock()
-        .map_err(|_| "ssp vault lock poisoned".to_string())?;
+) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut state) = SspVaultState::load(data_dir)? else {
-        return Ok(());
+        return Ok(None);
     };
     state.seal_secrets_with_key(network, key)?;
-    state.save(data_dir)
+    let json = serde_json::to_string_pretty(&state)
+        .map_err(|e| format!("failed to serialize ssp vault: {e}"))?;
+    let path = SspVaultState::path_for(data_dir);
+    let staged = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
+        .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
+    Ok(Some(staged))
 }
 
-pub fn reencrypt_ssp_vault_file_on_disk(
+pub fn stage_reencrypt_ssp_vault_unlocked(
     data_dir: &Path,
     network: Network,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
-) -> Result<(), String> {
-    let _lock = ssp_vault_lock()
-        .lock()
-        .map_err(|_| "ssp vault lock poisoned".to_string())?;
+) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut state) = SspVaultState::load(data_dir)? else {
-        return Ok(());
+        return Ok(None);
     };
     state.unseal_secrets_with_key(network, old_key)?;
     state.seal_secrets_with_key(network, new_key)?;
-    state.save(data_dir)
+    let json = serde_json::to_string_pretty(&state)
+        .map_err(|e| format!("failed to serialize ssp vault: {e}"))?;
+    let path = SspVaultState::path_for(data_dir);
+    let staged = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
+        .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
+    Ok(Some(staged))
 }
 
 const BIP32_MAINNET_XPUB: [u8; 4] = [0x04, 0x88, 0xb2, 0x1e];
@@ -895,6 +899,35 @@ impl SspVaultState {
             String::from_utf8(pt.clone()).map_err(|_| "invalid utf8 in sealed ssp seed")?;
         pt.zeroize();
         Ok(())
+    }
+
+    pub fn load_unsealed_with_wallet(
+        data_dir: &Path,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<Option<Self>, String> {
+        let Some(mut state) = Self::load(data_dir)? else {
+            return Ok(None);
+        };
+        if state.is_sealed() {
+            state.unseal_with_wallet(wallet)?;
+        }
+        Ok(Some(state))
+    }
+
+    pub fn load_or_create_with_wallet(
+        data_dir: &Path,
+        relay_url: Option<&str>,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<Self, String> {
+        if let Some(existing) = Self::load_unsealed_with_wallet(data_dir, wallet)? {
+            return Ok(existing);
+        }
+        if wallet.is_encrypted() {
+            wallet.require_unlocked_ref().map_err(|e| e.to_string())?;
+        }
+        let fresh = Self::generate_new(relay_url)?;
+        fresh.save_with_wallet(data_dir, wallet)?;
+        Ok(fresh)
     }
 
     pub fn save_with_wallet(

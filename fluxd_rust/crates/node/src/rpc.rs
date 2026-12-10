@@ -2513,6 +2513,12 @@ fn rpc_encryptwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value
         return Err(RpcError::new(RPC_INVALID_PARAMETER, "passphrase is empty"));
     }
 
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
     let mut guard = wallet
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -2606,6 +2612,12 @@ fn rpc_walletpassphrasechange(
             "new passphrase is empty",
         ));
     }
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
     let mut guard = wallet
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -9946,16 +9958,15 @@ fn rpc_createpqvault(
         let vault = crate::pq_vault::generate_pq_vault(&pubkey_bytes, chain_params.network)
             .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
 
-        let wallet_data_dir = {
+        {
             let mut guard = wallet
                 .lock()
                 .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
             let _ = guard.import_redeem_script(vault.redeem_script.clone());
-            guard.data_dir()
-        };
+        }
 
         record_pq_vault_in_store(
-            &wallet_data_dir,
+            wallet,
             crate::ssp::PqVaultRecord {
                 kind: "pq_1of1".to_string(),
                 address: vault.address.clone(),
@@ -9968,7 +9979,8 @@ fn rpc_createpqvault(
                 spent_txid: None,
                 derivation_index: None,
             },
-        );
+        )
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
 
         return Ok(json!({
             "kind": "pq_1of1",
@@ -9993,11 +10005,9 @@ fn rpc_createpqvault(
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
     guard.require_unlocked_mut().map_err(map_wallet_error)?;
     let wallet_data_dir = guard.data_dir();
-    let mut store = crate::pq_vault::PqVaultStore::load_or_create(&wallet_data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-    store
-        .unseal_with_wallet(&guard)
-        .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
+    let mut store =
+        crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&wallet_data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
     let (vault, rec) = store
         .allocate_deterministic_single(chain_params.network, unix_now_secs())
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
@@ -10226,13 +10236,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
             )
             .unwrap_or_default();
             if remaining_utxos.is_empty() {
-                if let Ok(guard) = wallet.lock() {
-                    mark_pq_vault_spent_in_store(
-                        &guard.data_dir(),
-                        &addr,
-                        &hash256_to_hex(&spend_txid),
-                    );
-                }
+                mark_pq_vault_spent_in_store(wallet, &addr, &hash256_to_hex(&spend_txid));
             }
         }
     }
@@ -10252,25 +10256,40 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn record_pq_vault_in_store(data_dir: &Path, rec: crate::ssp::PqVaultRecord) {
-    let Ok(_lock) = crate::pq_vault::pq_vault_lock().lock() else {
-        return;
-    };
-    let Ok(mut store) = crate::pq_vault::PqVaultStore::load_or_create(data_dir) else {
-        return;
-    };
+fn record_pq_vault_in_store(
+    wallet: &Mutex<Wallet>,
+    rec: crate::ssp::PqVaultRecord,
+) -> Result<(), String> {
+    let _lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+    let data_dir = guard.data_dir();
+    let mut store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)?;
     store.vaults.retain(|v| v.address != rec.address);
     store.vaults.push(rec);
-    let _ = store.save(data_dir);
+    store.save_with_wallet(&data_dir, &guard)
 }
 
-pub(crate) fn mark_pq_vault_spent_in_store(data_dir: &Path, address: &str, txid: &str) {
+pub(crate) fn mark_pq_vault_spent_in_store(wallet: &Mutex<Wallet>, address: &str, txid: &str) {
     let Ok(_lock) = crate::pq_vault::pq_vault_lock().lock() else {
         return;
     };
-    let Ok(Some(mut store)) = crate::pq_vault::PqVaultStore::load_or_migrate(data_dir) else {
+    let Ok(guard) = wallet.lock() else {
         return;
     };
+    let data_dir = guard.data_dir();
+    let Ok(Some(mut store)) =
+        crate::pq_vault::PqVaultStore::load_or_migrate_with_wallet(&data_dir, &guard)
+    else {
+        return;
+    };
+    if store.is_sealed() && store.unseal_with_wallet(&guard).is_err() {
+        return;
+    }
     let mut changed = false;
     for vault in &mut store.vaults {
         if vault.address == address {
@@ -10280,8 +10299,82 @@ pub(crate) fn mark_pq_vault_spent_in_store(data_dir: &Path, address: &str, txid:
         }
     }
     if changed {
-        let _ = store.save(data_dir);
+        let _ = store.save_with_wallet(&data_dir, &guard);
     }
+}
+
+/// Computes total satoshis still owned on-chain or in-mempool across `vaults`, INCLUDING
+/// immature coinbase outputs and confirmed outputs whose only spend is still unconfirmed in
+/// mempool (which could be evicted/RBF'd), so seed rotation or archival never strands funds.
+pub(crate) fn pq_vaults_owned_zat<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    vaults: &[crate::ssp::PqVaultRecord],
+    network: Network,
+) -> Result<i64, String> {
+    if vaults.is_empty() {
+        return Ok(0);
+    }
+    let mut scripts: Vec<Vec<u8>> = Vec::with_capacity(vaults.len());
+    let mut seen_spk: HashSet<Vec<u8>> = HashSet::with_capacity(vaults.len());
+    for vault in vaults {
+        if let Ok(spk) = address_to_script_pubkey(&vault.address, network) {
+            if seen_spk.insert(spk.clone()) {
+                scripts.push(spk);
+            }
+        }
+    }
+    if scripts.is_empty() {
+        return Ok(0);
+    }
+    let mut total: i64 = 0;
+    let mut seen_outpoints: HashSet<OutPoint> = HashSet::new();
+    // 1. All confirmed on-chain UTXOs (including immature coinbase and mempool-spent UTXOs).
+    if chainstate.options().index_address {
+        for script in &scripts {
+            let outpoints = chainstate
+                .address_outpoints(script)
+                .map_err(|e| e.to_string())?;
+            for outpoint in outpoints {
+                if seen_outpoints.insert(outpoint.clone()) {
+                    if let Some(entry) = chainstate
+                        .utxo_entry(&outpoint)
+                        .map_err(|e| e.to_string())?
+                    {
+                        total = total.saturating_add(entry.value);
+                    }
+                }
+            }
+        }
+    } else {
+        let entries = chainstate
+            .scan_utxos_for_scripts(&scripts)
+            .map_err(|e| e.to_string())?;
+        for (outpoint, entry) in entries {
+            if seen_outpoints.insert(outpoint) {
+                total = total.saturating_add(entry.value);
+            }
+        }
+    }
+    // 2. Unconfirmed mempool outputs paying to these vaults.
+    let mempool_guard = mempool
+        .lock()
+        .map_err(|_| "mempool lock poisoned".to_string())?;
+    for entry in mempool_guard.entries() {
+        for (vout_idx, output) in entry.tx.vout.iter().enumerate() {
+            if !seen_spk.contains(&output.script_pubkey) {
+                continue;
+            }
+            let outpoint = OutPoint {
+                hash: entry.txid,
+                index: vout_idx as u32,
+            };
+            if seen_outpoints.insert(outpoint) {
+                total = total.saturating_add(output.value);
+            }
+        }
+    }
+    Ok(total)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -10385,6 +10478,7 @@ pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
         true,
     )
     .map_err(|e| e.message)?;
+    let all_utxo_count = all_utxos.len();
     let mut spendable: Vec<WalletUtxoRow> = all_utxos
         .into_iter()
         .filter(|u| {
@@ -10401,11 +10495,10 @@ pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
             .cmp(&(a.confirmations > 0))
             .then_with(|| b.value.cmp(&a.value))
     });
-    let total_available_utxos = spendable.len();
     if spendable.len() > MAX_PQ_SWEEP_INPUTS {
         spendable.truncate(MAX_PQ_SWEEP_INPUTS);
     }
-    let swept_all_utxos = spendable.len() == total_available_utxos;
+    let swept_all_utxos = spendable.len() == all_utxo_count;
 
     let is_multisig = record.kind == "pq_2of2_multisig";
     let est_input_bytes: i64 = if is_multisig { 390 } else { 220 };
@@ -10657,11 +10750,7 @@ pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
     .map_err(|e| e.message)?;
 
     if swept_all_utxos {
-        let wallet_data_dir = wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?
-            .data_dir();
-        mark_pq_vault_spent_in_store(&wallet_data_dir, &record.address, &txid_hex);
+        mark_pq_vault_spent_in_store(wallet, &record.address, &txid_hex);
     }
 
     Ok(PqSweepOutcome {
@@ -10729,11 +10818,9 @@ fn rpc_createpqmultisigvault(
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         guard.require_unlocked_mut().map_err(map_wallet_error)?;
         let wallet_data_dir = guard.data_dir();
-        let mut store = crate::pq_vault::PqVaultStore::load_or_create(&wallet_data_dir)
-            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        store
-            .unseal_with_wallet(&guard)
-            .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
+        let mut store =
+            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&wallet_data_dir, &guard)
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         let (vault, rec) = store
             .allocate_deterministic_multisig(chain_params.network, unix_now_secs())
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
@@ -10773,16 +10860,15 @@ fn rpc_createpqmultisigvault(
     let vault = crate::pq_vault::generate_pq_multisig_vault(&pk_a, &pk_b, chain_params.network)
         .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
 
-    let wallet_data_dir = {
+    {
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         let _ = guard.import_redeem_script(vault.redeem_script.clone());
-        guard.data_dir()
-    };
+    }
 
     record_pq_vault_in_store(
-        &wallet_data_dir,
+        wallet,
         crate::ssp::PqVaultRecord {
             kind: "pq_2of2_multisig".to_string(),
             address: vault.address.clone(),
@@ -10803,7 +10889,8 @@ fn rpc_createpqmultisigvault(
             spent_txid: None,
             derivation_index: None,
         },
-    );
+    )
+    .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
 
     Ok(json!({
         "kind": "pq_2of2_multisig",
@@ -11065,13 +11152,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
             )
             .unwrap_or_default();
             if remaining_utxos.is_empty() {
-                if let Ok(guard) = wallet.lock() {
-                    mark_pq_vault_spent_in_store(
-                        &guard.data_dir(),
-                        &addr,
-                        &hash256_to_hex(&spend_txid),
-                    );
-                }
+                mark_pq_vault_spent_in_store(wallet, &addr, &hash256_to_hex(&spend_txid));
             }
         }
     }
@@ -11105,6 +11186,47 @@ pub(crate) struct PqRecoverSummary {
     pub vaults: Vec<PqRecoveredVaultRow>,
 }
 
+/// Guarded PQ master-seed rotation shared by both RPC (`getpqseed true`) and TUI.
+/// Acquires `pq_vault_lock -> wallet` in canonical order, checks unlock status, refuses
+/// rotation while deterministic vaults hold any owned on-chain/mempool funds unless
+/// `force_if_funded` is true, creates a sealed `0o600` timestamped backup, and persists sealed.
+pub(crate) fn rotate_pq_seed_guarded<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    network: Network,
+    force_if_funded: bool,
+) -> Result<(crate::pq_vault::PqVaultStore, PathBuf), String> {
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+    let data_dir = guard.data_dir();
+    let mut store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)?;
+    let det_vaults: Vec<crate::ssp::PqVaultRecord> = store
+        .vaults
+        .iter()
+        .filter(|v| v.derivation_index.is_some())
+        .cloned()
+        .collect();
+    if !det_vaults.is_empty() && !force_if_funded {
+        let funded_total = pq_vaults_owned_zat(chainstate, mempool, &det_vaults, network)?;
+        if funded_total > 0 {
+            return Err(format!(
+                "Refusing to rotate PQ master seed while deterministic vaults hold {} FLUX. Sweep funds first or pass force_if_funded=true after verifying your 24-word backup.",
+                crate::format_amount(funded_total as i128)
+            ));
+        }
+    }
+    let bak = store.backup_timestamped_with_wallet(&data_dir, &guard)?;
+    store.rotate_new_seed()?;
+    store.save_with_wallet(&data_dir, &guard)?;
+    Ok((store, bak))
+}
+
 fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -11130,55 +11252,41 @@ fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
             RpcError::new(RPC_INVALID_PARAMETER, "force_if_funded must be a boolean")
         })?,
     };
-    let _pq_lock = crate::pq_vault::pq_vault_lock()
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
-    let mut guard = wallet
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-    guard.require_unlocked_mut().map_err(map_wallet_error)?;
-    let data_dir = guard.data_dir();
-    let mut store = crate::pq_vault::PqVaultStore::load_or_create(&data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-    store
-        .unseal_with_wallet(&guard)
-        .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
-
-    let mut backup_path: Option<String> = None;
-    if generate_new {
-        let det_vaults: Vec<crate::ssp::PqVaultRecord> = store
-            .vaults
-            .iter()
-            .filter(|v| v.derivation_index.is_some())
-            .cloned()
-            .collect();
-        if !det_vaults.is_empty() && !force_if_funded {
-            let balances =
-                pq_vault_balances(chainstate, mempool, &det_vaults, chain_params.network)
-                    .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-            let funded_total: i64 = balances.values().map(|b| b.total_zat()).sum();
-            if funded_total > 0 {
-                return Err(RpcError::new(
-                    RPC_WALLET_ERROR,
-                    format!(
-                        "Refusing to rotate PQ master seed while deterministic vaults hold {} FLUX. Sweep funds first or pass force_if_funded=true after verifying your 24-word backup.",
-                        crate::format_amount(funded_total as i128)
-                    ),
-                ));
+    let (store, data_dir, backup_path) = if generate_new {
+        let (rotated_store, bak) = rotate_pq_seed_guarded(
+            chainstate,
+            mempool,
+            wallet,
+            chain_params.network,
+            force_if_funded,
+        )
+        .map_err(|err| {
+            if err.contains("Refusing to rotate") {
+                RpcError::new(RPC_WALLET_ERROR, err)
+            } else if err.to_ascii_lowercase().contains("locked") {
+                RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err)
+            } else {
+                RpcError::new(RPC_INTERNAL_ERROR, err)
             }
-        }
-        let bak = store
-            .backup_timestamped(&data_dir)
+        })?;
+        let dir = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?
+            .data_dir();
+        (rotated_store, dir, Some(bak.display().to_string()))
+    } else {
+        let _pq_lock = crate::pq_vault::pq_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard.require_unlocked_mut().map_err(map_wallet_error)?;
+        let data_dir = guard.data_dir();
+        let store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        backup_path = Some(bak.display().to_string());
-        store
-            .rotate_new_seed()
-            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        store
-            .save_with_wallet(&data_dir, &guard)
-            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-    }
-    drop(guard);
+        (store, data_dir, None)
+    };
     let words = store
         .mnemonic_24()
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
@@ -11229,13 +11337,17 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         guard.data_dir()
     };
 
-    let mut existing = crate::pq_vault::PqVaultStore::load_or_migrate(&data_dir)?;
-    if let Some(prev) = existing.as_mut() {
+    let existing = {
         let guard = wallet
             .lock()
             .map_err(|_| "wallet lock poisoned".to_string())?;
-        prev.unseal_with_wallet(&guard)?;
-    }
+        let mut loaded =
+            crate::pq_vault::PqVaultStore::load_or_migrate_with_wallet(&data_dir, &guard)?;
+        if let Some(prev) = loaded.as_mut() {
+            prev.unseal_with_wallet(&guard)?;
+        }
+        loaded
+    };
 
     let (mut candidate, replacing_different_seed) =
         match seed_input_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -11247,7 +11359,8 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                         (prev.clone(), false)
                     }
                     Some(prev) => {
-                        let mut fresh = crate::pq_vault::PqVaultStore::from_seed(&raw)?;
+                        let mut fresh =
+                            crate::pq_vault::PqVaultStore::from_seed_for_recovery(&raw)?;
                         for legacy in &prev.vaults {
                             if legacy.derivation_index.is_none() {
                                 fresh.vaults.push(legacy.clone());
@@ -11255,7 +11368,10 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                         }
                         (fresh, true)
                     }
-                    None => (crate::pq_vault::PqVaultStore::from_seed(&raw)?, false),
+                    None => (
+                        crate::pq_vault::PqVaultStore::from_seed_for_recovery(&raw)?,
+                        false,
+                    ),
                 };
                 zeroize::Zeroize::zeroize(&mut raw);
                 result
@@ -11524,8 +11640,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                 .cloned()
                 .collect();
             if !prev_det.is_empty() {
-                let prev_bal = pq_vault_balances(chainstate, mempool, &prev_det, network)?;
-                let prev_total: i64 = prev_bal.values().map(|b| b.total_zat()).sum();
+                let prev_total = pq_vaults_owned_zat(chainstate, mempool, &prev_det, network)?;
                 if prev_total > 0 {
                     return Err(format!(
                         "Refusing to replace active PQ master seed while existing deterministic vaults still hold {} FLUX. Sweep them first.",
@@ -11533,8 +11648,11 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                     ));
                 }
             }
-            // Always create a timestamped 0o600 backup before replacing an existing PQ store.
-            let _ = prev.backup_timestamped(&data_dir)?;
+            // Always create a sealed timestamped 0o600 backup before replacing an existing PQ store.
+            let guard = wallet
+                .lock()
+                .map_err(|_| "wallet lock poisoned".to_string())?;
+            let _ = prev.backup_timestamped_with_wallet(&data_dir, &guard)?;
         }
     }
 
@@ -11648,36 +11766,34 @@ fn rpc_sspinit(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let data_dir = {
-        let guard = wallet
-            .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.data_dir()
-    };
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    guard.require_unlocked_mut().map_err(map_wallet_error)?;
+    let data_dir = guard.data_dir();
 
-    let mut vault = match crate::ssp::SspVaultState::load(&data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
-    {
-        Some(mut existing) => {
-            if let Some(url) = custom_relay {
-                existing.relay_url = url.trim_end_matches('/').to_string();
-                existing
-                    .save(&data_dir)
-                    .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-            }
-            existing
-        }
-        None => {
-            let default_url = crate::configured_ssp_relay_url();
-            let relay = custom_relay.unwrap_or(&default_url);
-            let fresh = crate::ssp::SspVaultState::generate_new(Some(relay))
+    let default_url = crate::configured_ssp_relay_url();
+    let relay = custom_relay.unwrap_or(&default_url);
+    if let Some(url) = custom_relay {
+        crate::ssp_relay::validate_relay_url_security(url)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    }
+    let mut vault =
+        crate::ssp::SspVaultState::load_or_create_with_wallet(&data_dir, Some(relay), &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    if let Some(url) = custom_relay {
+        let trimmed = url.trim_end_matches('/').to_string();
+        if vault.relay_url != trimmed {
+            vault.relay_url = trimmed;
+            vault
+                .save_with_wallet(&data_dir, &guard)
                 .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-            fresh
-                .save(&data_dir)
-                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-            fresh
         }
-    };
+    }
+    drop(guard);
     if vault.relay_url.is_empty() {
         vault.relay_url = crate::configured_ssp_relay_url();
     }
@@ -11718,8 +11834,7 @@ fn rpc_sspsetrelay(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, 
     let normalized = if raw_url.eq_ignore_ascii_case("public") {
         crate::ssp::DEFAULT_SSP_RELAY_URL.to_string()
     } else if raw_url.eq_ignore_ascii_case("local") {
-        crate::built_in_ssp_relay_addr()
-            .map(|a| format!("http://{a}"))
+        crate::built_in_ssp_relay_client_url()
             .unwrap_or_else(|| "http://127.0.0.1:3080".to_string())
     } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
         raw_url.trim_end_matches('/').to_string()
@@ -11772,20 +11887,25 @@ fn rpc_ssppair(
             "ssppair expects either [\"poll\"] or [key_btc_xpub, key_flux_xpub?]",
         ));
     }
-    let data_dir = {
-        let guard = wallet
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let (data_dir, mut vault) = {
+        let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.data_dir()
+        guard.require_unlocked_mut().map_err(map_wallet_error)?;
+        let data_dir = guard.data_dir();
+        let vault = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_WALLET_ERROR,
+                    "SSP vault not initialized yet; call `sspinit` first",
+                )
+            })?;
+        (data_dir, vault)
     };
-    let mut vault = crate::ssp::SspVaultState::load(&data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
-        .ok_or_else(|| {
-            RpcError::new(
-                RPC_WALLET_ERROR,
-                "SSP vault not initialized yet; call `sspinit` first",
-            )
-        })?;
 
     let first = params[0]
         .as_str()
@@ -11818,38 +11938,34 @@ fn rpc_ssppair(
         }
     }
 
-    vault
-        .save(&data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-
-    let derived = vault
-        .derive_flux_receive_addresses(chain_params.network)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-
-    // Import derived 2-of-2 P2SH redeem scripts into the local wallet so UTXOs and balances are tracked automatically.
-    if !derived.is_empty() {
+    {
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        vault
+            .save_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        let derived = vault
+            .derive_flux_receive_addresses(chain_params.network)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         for addr in &derived {
             let _ = guard.import_redeem_script(addr.redeem_script.clone());
         }
+        Ok(json!({
+            "pairedIdentity": vault.is_paired_identity(),
+            "pairedFlux": vault.is_paired_flux(),
+            "syncedRecords": synced_records,
+            "requestedFluxOneTap": requested_flux_one_tap,
+            "relayUrl": vault.relay_url,
+            "walletIdentity": vault.wallet_identity,
+            "wkIdentity": vault.wk_identity,
+            "fluxAddresses": derived.iter().map(|a| json!({
+                "index": a.address_index,
+                "address": a.address,
+                "redeemScript": hex_bytes(&a.redeem_script),
+            })).collect::<Vec<_>>()
+        }))
     }
-
-    Ok(json!({
-        "pairedIdentity": vault.is_paired_identity(),
-        "pairedFlux": vault.is_paired_flux(),
-        "syncedRecords": synced_records,
-        "requestedFluxOneTap": requested_flux_one_tap,
-        "relayUrl": vault.relay_url,
-        "walletIdentity": vault.wallet_identity,
-        "wkIdentity": vault.wk_identity,
-        "fluxAddresses": derived.iter().map(|a| json!({
-            "index": a.address_index,
-            "address": a.address,
-            "redeemScript": hex_bytes(&a.redeem_script),
-        })).collect::<Vec<_>>()
-    }))
 }
 
 #[derive(Clone, Debug)]
@@ -12189,20 +12305,24 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
-    let data_dir = {
-        let guard = wallet
+    let vault = {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+        let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.data_dir()
+        guard.require_unlocked_mut().map_err(map_wallet_error)?;
+        let data_dir = guard.data_dir();
+        crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_WALLET_ERROR,
+                    "SSP vault not initialized; call `sspinit` and `ssppair` first",
+                )
+            })?
     };
-    let vault = crate::ssp::SspVaultState::load(&data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
-        .ok_or_else(|| {
-            RpcError::new(
-                RPC_WALLET_ERROR,
-                "SSP vault not initialized; call `sspinit` and `ssppair` first",
-            )
-        })?;
     if !vault.is_paired_flux() {
         return Err(RpcError::new(
             RPC_WALLET_ERROR,
@@ -12502,15 +12622,19 @@ fn rpc_ssppollaction<S: fluxd_storage::KeyValueStore>(
             "ssppollaction takes no parameters",
         ));
     }
-    let data_dir = {
-        let guard = wallet
+    let vault = {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+        let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.data_dir()
+        guard.require_unlocked_mut().map_err(map_wallet_error)?;
+        let data_dir = guard.data_dir();
+        crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?
+            .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "SSP vault not initialized"))?
     };
-    let vault = crate::ssp::SspVaultState::load(&data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
-        .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "SSP vault not initialized"))?;
     let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
     let Some(rec) = client
         .poll_action(&vault)
@@ -21212,7 +21336,19 @@ fn rpc_setban(
                 bantime = bantime.saturating_sub(now);
             }
 
-            header_peer_book.ban_for(addr, bantime);
+            // If the caller supplied a bare IP (no explicit port), store a wildcard IP ban
+            // (`ip:0`) which covers both outbound connections on any port and inbound connections.
+            let is_bare_ip = addr_raw.parse::<std::net::IpAddr>().is_ok()
+                || (addr_raw.starts_with('[')
+                    && addr_raw.ends_with(']')
+                    && addr_raw[1..addr_raw.len() - 1]
+                        .parse::<std::net::IpAddr>()
+                        .is_ok());
+            if is_bare_ip {
+                header_peer_book.ban_ip_for(addr.ip(), bantime);
+            } else {
+                header_peer_book.ban_for(addr, bantime);
+            }
             peer_registry.request_disconnect(addr);
         }
         "remove" => {

@@ -675,39 +675,43 @@ pub fn pq_vault_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-pub fn encrypt_pq_vault_file_on_disk(
+pub fn stage_encrypt_pq_vault_unlocked(
     data_dir: &Path,
     network: Network,
     key: &[u8; 32],
-) -> Result<(), String> {
-    let _lock = pq_vault_lock()
-        .lock()
-        .map_err(|_| "pq vault lock poisoned".to_string())?;
+) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut store) = PqVaultStore::load(data_dir)? else {
-        return Ok(());
+        return Ok(None);
     };
     store.seal_secrets_with_key(network, key)?;
-    store.save(data_dir)
+    let json = serde_json::to_string_pretty(&store)
+        .map_err(|e| format!("failed to serialize pq vault: {e}"))?;
+    let path = PqVaultStore::path_for(data_dir);
+    let staged = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
+        .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
+    Ok(Some(staged))
 }
 
-pub fn reencrypt_pq_vault_file_on_disk(
+pub fn stage_reencrypt_pq_vault_unlocked(
     data_dir: &Path,
     network: Network,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
-) -> Result<(), String> {
-    let _lock = pq_vault_lock()
-        .lock()
-        .map_err(|_| "pq vault lock poisoned".to_string())?;
+) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut store) = PqVaultStore::load(data_dir)? else {
-        return Ok(());
+        return Ok(None);
     };
     store.unseal_secrets_with_key(network, old_key)?;
     store.seal_secrets_with_key(network, new_key)?;
-    store.save(data_dir)
+    let json = serde_json::to_string_pretty(&store)
+        .map_err(|e| format!("failed to serialize pq vault: {e}"))?;
+    let path = PqVaultStore::path_for(data_dir);
+    let staged = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
+        .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
+    Ok(Some(staged))
 }
 
-/// Decodes a 24-word (256-bit) BIP-39 English mnemonic and verifies its SHA-256 checksum.
+/// Decodes a 24-word (256-bit) or legacy 12-word (128-bit) BIP-39 English mnemonic and verifies its SHA-256 checksum.
 pub fn bip39_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
     let wordlist = bip39_wordlist();
     let raw_words: Vec<String> = phrase
@@ -715,13 +719,15 @@ pub fn bip39_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
         .map(|w| w.trim().to_ascii_lowercase())
         .filter(|w| !w.is_empty())
         .collect();
-    if raw_words.len() != 24 {
-        return Err(format!(
-            "expected 24 BIP-39 words (256-bit post-quantum entropy), got {} word(s)",
-            raw_words.len()
-        ));
-    }
-    let (entropy_bytes, checksum_bits) = (32usize, 8usize);
+    let (entropy_bytes, checksum_bits) = match raw_words.len() {
+        24 => (32usize, 8usize),
+        12 => (16usize, 4usize),
+        other => {
+            return Err(format!(
+                "expected 24 BIP-39 words (or legacy 12 words), got {other} word(s)"
+            ));
+        }
+    };
 
     let total_bits = raw_words.len() * 11;
     let total_bytes = total_bits.div_ceil(8);
@@ -758,7 +764,8 @@ pub fn bip39_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
     Ok(entropy)
 }
 
-/// Parses user-supplied PQ recovery seed input as either a BIP-39 24-word phrase OR 64-char hex.
+/// Parses user-supplied PQ recovery seed input as either a BIP-39 24-word (or legacy 12-word)
+/// phrase OR a 16..=64-byte hex seed (new seeds are always 32 bytes / 24 words).
 pub fn parse_pq_seed_input(input: &str) -> Result<Vec<u8>, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -770,9 +777,9 @@ pub fn parse_pq_seed_input(input: &str) -> Result<Vec<u8>, String> {
     let raw = crate::ssp::hex_decode(trimmed).map_err(|_| {
         "invalid PQ seed (paste a 24-word BIP-39 phrase or a 64-character hex seed)".to_string()
     })?;
-    if raw.len() != 32 {
+    if raw.len() < 16 || raw.len() > 64 {
         return Err(format!(
-            "hex PQ seed must be exactly 32 bytes (64 hex chars for 256-bit post-quantum security), got {} bytes",
+            "hex PQ seed must be 16 to 64 bytes (32 bytes / 64 hex chars recommended), got {} bytes",
             raw.len()
         ));
     }
@@ -817,6 +824,15 @@ impl PqVaultStore {
         if seed.len() != 32 {
             return Err("PQ master seed must be exactly 32 bytes (256-bit entropy)".to_string());
         }
+        Self::from_seed_for_recovery(seed)
+    }
+
+    /// Reconstructs a PQ store from a recovery seed (accepts 32-byte canonical seeds as well as
+    /// legacy 16..=64-byte backups so existing users can always restore their addresses).
+    pub fn from_seed_for_recovery(seed: &[u8]) -> Result<Self, String> {
+        if seed.len() < 16 || seed.len() > 64 {
+            return Err("PQ recovery seed must be between 16 and 64 bytes".to_string());
+        }
         Ok(Self {
             version: 1,
             master_seed_hex: crate::ssp::hex_encode(seed),
@@ -827,13 +843,49 @@ impl PqVaultStore {
     }
 
     /// Writes a timestamped `0o600` backup of this store before any destructive rotation/switch.
-    pub fn backup_timestamped(&self, data_dir: &Path) -> Result<PathBuf, String> {
+    /// When `wallet` is encrypted, ensures the backup on disk is ALWAYS sealed (never plaintext).
+    pub fn backup_timestamped_with_wallet(
+        &self,
+        data_dir: &Path,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<PathBuf, String> {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("failed to serialize pq vault backup: {e}"))?;
+        let live_path = Self::path_for(data_dir);
+        let bytes = if live_path.exists() {
+            // Preserve the exact on-disk (already sealed if wallet is encrypted) representation.
+            fs::read(&live_path)
+                .map_err(|e| format!("failed to read {} for backup: {e}", live_path.display()))?
+        } else if wallet.is_encrypted() {
+            let mut sealed = self.clone();
+            if !sealed.master_seed_hex.starts_with("enc:v1:") {
+                if let Some(ct) = wallet
+                    .seal_external_secret(PQ_VAULT_SEAL_AAD, sealed.master_seed_hex.as_bytes())
+                    .map_err(|e| e.to_string())?
+                {
+                    sealed.master_seed_hex = ct;
+                }
+            }
+            for vault in &mut sealed.vaults {
+                for preimage in &mut vault.preimages_hex {
+                    if !preimage.starts_with("enc:v1:") {
+                        if let Some(ct) = wallet
+                            .seal_external_secret(PQ_VAULT_SEAL_AAD, preimage.as_bytes())
+                            .map_err(|e| e.to_string())?
+                        {
+                            *preimage = ct;
+                        }
+                    }
+                }
+            }
+            serde_json::to_vec_pretty(&sealed)
+                .map_err(|e| format!("failed to serialize sealed pq vault backup: {e}"))?
+        } else {
+            serde_json::to_vec_pretty(self)
+                .map_err(|e| format!("failed to serialize pq vault backup: {e}"))?
+        };
         for suffix in 0u32..1000 {
             let name = if suffix == 0 {
                 format!("{PQ_VAULT_FILE_NAME}.bak.{ts}")
@@ -841,7 +893,7 @@ impl PqVaultStore {
                 format!("{PQ_VAULT_FILE_NAME}.bak.{ts}.{suffix}")
             };
             let path = data_dir.join(name);
-            match crate::wallet::write_private_file_new(&path, json.as_bytes()) {
+            match crate::wallet::write_private_file_new(&path, &bytes) {
                 Ok(()) => return Ok(path),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
@@ -931,6 +983,61 @@ impl PqVaultStore {
         ssp.next_pq_multisig_index = 0;
         store.save(data_dir)?;
         let _ = ssp.save(data_dir);
+        Ok(Some(store))
+    }
+
+    /// Loads and unseals `pq_vault.json` using `wallet`, or generates and persists a new store
+    /// sealed with `wallet` when encrypted. Never writes plaintext secrets for an encrypted wallet.
+    pub fn load_or_create_with_wallet(
+        data_dir: &Path,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<Self, String> {
+        if let Some(mut existing) = Self::load_or_migrate_with_wallet(data_dir, wallet)? {
+            existing.unseal_with_wallet(wallet)?;
+            return Ok(existing);
+        }
+        if wallet.is_encrypted() {
+            wallet.require_unlocked_ref().map_err(|e| e.to_string())?;
+        }
+        let fresh = Self::generate_new()?;
+        fresh.save_with_wallet(data_dir, wallet)?;
+        Ok(fresh)
+    }
+
+    /// Loads `pq_vault.json`, transparently migrating any legacy PQ vaults from `ssp_vault.json`
+    /// while respecting wallet encryption on both files.
+    pub fn load_or_migrate_with_wallet(
+        data_dir: &Path,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<Option<Self>, String> {
+        if let Some(existing) = Self::load(data_dir)? {
+            return Ok(Some(existing));
+        }
+        let Ok(Some(mut ssp)) = crate::ssp::SspVaultState::load(data_dir) else {
+            return Ok(None);
+        };
+        if ssp.pq_vaults.is_empty() {
+            return Ok(None);
+        }
+        if ssp.is_sealed() {
+            ssp.unseal_with_wallet(wallet)?;
+        }
+        let has_det = ssp.pq_vaults.iter().any(|v| v.derivation_index.is_some());
+        let mut store = if has_det {
+            let mut seed = ssp.master_seed_bytes()?;
+            let mut s = Self::from_seed_for_recovery(&seed)?;
+            seed.zeroize();
+            s.next_single_index = ssp.next_pq_single_index;
+            s.next_multisig_index = ssp.next_pq_multisig_index;
+            s
+        } else {
+            Self::generate_new()?
+        };
+        store.vaults = std::mem::take(&mut ssp.pq_vaults);
+        ssp.next_pq_single_index = 0;
+        ssp.next_pq_multisig_index = 0;
+        store.save_with_wallet(data_dir, wallet)?;
+        let _ = ssp.save_with_wallet(data_dir, wallet);
         Ok(Some(store))
     }
 
@@ -1576,5 +1683,29 @@ mod tests {
         assert!(ssp_after.pq_vaults.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_12_word_and_16_byte_hex_pq_seeds_recover_identical_addresses() {
+        // Standard 12-word BIP-39 vector (128-bit all-zero entropy)
+        let mnemonic_12 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let seed_from_words = parse_pq_seed_input(mnemonic_12).expect("12-word BIP-39 accepted");
+        assert_eq!(seed_from_words, vec![0u8; 16]);
+
+        let seed_from_hex = parse_pq_seed_input(&"00".repeat(16)).expect("16-byte hex accepted");
+        assert_eq!(seed_from_hex, seed_from_words);
+
+        let store = PqVaultStore::from_seed_for_recovery(&seed_from_words).expect("recover store");
+        let (derived_direct, _) =
+            derive_pq_single_vault(&seed_from_words, 0, Network::Mainnet).expect("direct derive");
+        let mut store_copy = store.clone();
+        let (derived_store, _) = store_copy
+            .allocate_deterministic_single(Network::Mainnet, 0)
+            .expect("store derive");
+        assert_eq!(derived_direct.address, derived_store.address);
+
+        // Freshly created stores still strictly generate 256-bit (24-word) seeds.
+        let fresh = PqVaultStore::generate_new().expect("generate fresh");
+        assert_eq!(fresh.mnemonic_24().expect("24 words").len(), 24);
     }
 }
