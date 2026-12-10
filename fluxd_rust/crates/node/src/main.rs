@@ -1613,6 +1613,38 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, String> {
     }
 }
 
+/// Caps glibc per-thread malloc arena bloat before multi-threaded runtimes start.
+///
+/// On high-core Linux systems, glibc defaults to `8 * cores` arenas, which can pin
+/// several gigabytes of fragmented RSS across worker threads long after IBD completes.
+pub fn configure_allocator_for_low_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            const M_ARENA_MAX: i32 = -8;
+            extern "C" {
+                fn mallopt(param: i32, value: i32) -> i32;
+            }
+            unsafe {
+                let _ = mallopt(M_ARENA_MAX, 4);
+            }
+        }
+    }
+}
+
+/// Hints the system allocator to return freed heap pages to the OS immediately.
+pub(crate) fn trim_process_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 pub async fn run_entry(default_tui: bool) -> Result<(), String> {
     let cli = parse_args(default_tui)?;
     match cli {
@@ -7391,6 +7423,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         .unwrap_or(-1);
     let mut last_progress_at = Instant::now();
     let mut last_peer_refill_at = Instant::now() - Duration::from_secs(BLOCK_PEER_REFILL_SECS);
+    let mut ibd_memory_dirty = false;
     loop {
         if *shutdown.borrow() {
             if let Some(in_flight) = in_flight_connect.take() {
@@ -7444,10 +7477,27 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             last_progress_at = Instant::now();
         }
         let (gap, best_header_height) = header_gap(chainstate.as_ref())?;
-        if gap == 0 {
+        if gap > 100 {
+            ibd_memory_dirty = true;
+        } else if gap == 0 {
             // While synced at tip waiting for the next 30s PoN block, idle wait time must
             // not trip the block-download stall timer the instant the next header arrives.
             last_progress_at = Instant::now();
+            if ibd_memory_dirty && in_flight_connect.is_none() {
+                ibd_memory_dirty = false;
+                let rss_before = stats::process_rss_bytes();
+                let (utxos, headers, fn_keys) = chainstate.trim_caches_post_ibd();
+                trim_process_memory();
+                let rss_after = stats::process_rss_bytes();
+                log_info!(
+                    "Post-IBD memory trim: evicted {} UTXO / {} header / {} FluxNode cache entries (RSS {:.1} MiB -> {:.1} MiB)",
+                    utxos,
+                    headers,
+                    fn_keys,
+                    rss_before.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                    rss_after.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                );
+            }
         }
 
         if peer_ctx.registry.take_disconnect_request(block_peer.addr()) {
@@ -9792,6 +9842,7 @@ impl<'a, S: KeyValueStore + IbdBatchControl> IbdBatchGuard<'a, S> {
             Ok(())
         })();
         self.chainstate.set_flatfile_sync_on_append(true);
+        trim_process_memory();
         if result.is_ok() {
             self.drain_zmq();
         } else {

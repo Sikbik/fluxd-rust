@@ -557,6 +557,32 @@ impl<K: Copy + Eq + std::hash::Hash, V> SlabLruCache<K, V> {
             self.free_list.push(idx);
         }
     }
+
+    /// Retains at most `max_entries` most-recently-used items and releases excess
+    /// backing allocations (`map`, `nodes`, `free_list`) back to the allocator.
+    fn trim_to(&mut self, max_entries: usize) -> usize {
+        let before = self.map.len();
+        let target = max_entries.min(self.capacity);
+        if before <= target && self.nodes.capacity() <= target.saturating_mul(2).max(64) {
+            return 0;
+        }
+        let mut kept: Vec<(K, V)> = Vec::with_capacity(before.min(target));
+        let mut cur = self.head;
+        while cur != LRU_NONE && kept.len() < target {
+            let next = self.nodes[cur].as_ref().map_or(LRU_NONE, |n| n.next);
+            if let Some(node) = self.nodes[cur].take() {
+                kept.push((node.key, node.value));
+            }
+            cur = next;
+        }
+        let evicted = before.saturating_sub(kept.len());
+        let cap = self.capacity;
+        *self = SlabLruCache::new(cap);
+        for (k, v) in kept.into_iter().rev() {
+            self.insert(k, v);
+        }
+        evicted
+    }
 }
 
 struct HeaderCache {
@@ -576,6 +602,10 @@ impl HeaderCache {
 
     fn insert(&mut self, hash: Hash256, entry: HeaderEntry) {
         self.inner.insert(hash, entry);
+    }
+
+    fn trim_to(&mut self, max_entries: usize) -> usize {
+        self.inner.trim_to(max_entries)
     }
 }
 
@@ -601,6 +631,10 @@ impl UtxoCache {
     fn remove(&mut self, key: &OutPointKey) {
         self.inner.remove(key);
     }
+
+    fn trim_to(&mut self, max_entries: usize) -> usize {
+        self.inner.trim_to(max_entries)
+    }
 }
 
 struct FluxnodeKeyCache {
@@ -624,6 +658,10 @@ impl FluxnodeKeyCache {
 
     fn remove(&mut self, key: &Hash256) {
         self.inner.remove(key);
+    }
+
+    fn trim_to(&mut self, max_entries: usize) -> usize {
+        self.inner.trim_to(max_entries)
     }
 }
 
@@ -2192,7 +2230,31 @@ impl<S: KeyValueStore> ChainState<S> {
         self.expected_bits(prev_hash, height, next_time, params, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Trims in-memory IBD caches down to lean steady-state sizes and frees excess
+    /// heap capacity once the node catches up to the network tip.
+    /// Returns `(utxos_evicted, headers_evicted, fluxnode_keys_evicted)`.
+    pub fn trim_caches_post_ibd(&self) -> (usize, usize, usize) {
+        const POST_IBD_UTXO_CACHE_TARGET: usize = 32_768;
+        const POST_IBD_HEADER_CACHE_TARGET: usize = 4_096;
+        const POST_IBD_FLUXNODE_KEY_CACHE_TARGET: usize = 4_096;
+        let utxos = self
+            .utxo_cache
+            .lock()
+            .map(|mut cache| cache.trim_to(POST_IBD_UTXO_CACHE_TARGET))
+            .unwrap_or(0);
+        let headers = self
+            .header_cache
+            .lock()
+            .map(|mut cache| cache.trim_to(POST_IBD_HEADER_CACHE_TARGET))
+            .unwrap_or(0);
+        let fn_keys = self
+            .fluxnode_key_cache
+            .lock()
+            .map(|mut cache| cache.trim_to(POST_IBD_FLUXNODE_KEY_CACHE_TARGET))
+            .unwrap_or(0);
+        (utxos, headers, fn_keys)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn validate_fluxnode_tx<H1: std::hash::BuildHasher, H2: std::hash::BuildHasher>(
         &self,
@@ -11215,6 +11277,22 @@ mod tests {
         zero.insert(1, 1);
         assert_eq!(zero.get(&1), None);
         assert!(zero.nodes.is_empty());
+
+        // trim_to retains the most-recently-used entries and shrinks backing allocations.
+        let mut big = SlabLruCache::<u32, u32>::new(1024);
+        for i in 0..500u32 {
+            big.insert(i, i * 10);
+        }
+        assert_eq!(big.get(&5), Some(&50)); // promote key 5 to MRU
+        let evicted = big.trim_to(4);
+        assert_eq!(evicted, 496);
+        assert_eq!(big.map.len(), 4);
+        assert!(big.nodes.capacity() <= 16);
+        assert_eq!(big.get(&5), Some(&50));
+        assert_eq!(big.get(&499), Some(&4990));
+        assert_eq!(big.get(&498), Some(&4980));
+        assert_eq!(big.get(&497), Some(&4970));
+        assert_eq!(big.get(&496), None);
     }
 
     #[test]
