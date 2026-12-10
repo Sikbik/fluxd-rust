@@ -6,9 +6,9 @@
 //!   and optionally standalone (`--esplora-addr`)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::utxo::UtxoEntry;
@@ -22,7 +22,7 @@ use fluxd_primitives::hash::{sha256, sha256d_chunks};
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::Transaction;
 use fluxd_script::standard::{classify_script_pubkey, ScriptType};
-use fluxd_storage::KeyValueStore;
+use fluxd_storage::{KeyValueStore, StoreError};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,16 +39,35 @@ pub const ELECTRUM_SERVER_VERSION: &str = concat!("fluxd-rust ", env!("CARGO_PKG
 pub const MAX_ELECTRUM_LINE_BYTES: usize = 256 * 1024;
 pub const MAX_ELECTRUM_BATCH_SIZE: usize = 64;
 pub const MAX_ELECTRUM_CONNECTIONS: usize = 128;
+pub const MAX_ELECTRUM_CONNS_PER_IP: usize = 8;
 pub const ELECTRUM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const ELECTRUM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_SCRIPTHASH_SUBSCRIPTIONS_PER_CONN: usize = 2048;
+pub const MAX_SCRIPTHASH_HISTORY_ITEMS: usize = 2_000;
+pub const MAX_SCRIPTHASH_UTXOS: usize = 2_000;
+const MAX_SCRIPTHASH_DELTA_SCAN: usize = MAX_SCRIPTHASH_HISTORY_ITEMS * 16;
+pub const ELECTRUM_SUBSCRIPTION_DEBOUNCE: Duration = Duration::from_millis(200);
+pub const ELECTRUM_CONN_COST_BUCKET_MAX: f64 = 200.0;
+pub const ELECTRUM_CONN_COST_REFILL_PER_SEC: f64 = 40.0;
+pub const ELECTRUM_IP_COST_BUCKET_MAX: f64 = 400.0;
+pub const ELECTRUM_IP_COST_REFILL_PER_SEC: f64 = 80.0;
+pub const ESPLORA_IP_COST_BUCKET_MAX: f64 = 300.0;
+pub const ESPLORA_IP_COST_REFILL_PER_SEC: f64 = 60.0;
+const MAX_TRACKED_RATE_LIMIT_IPS: usize = 4_096;
+const RATE_LIMIT_IDLE_EVICT_SECS: u64 = 60;
+const MAX_PENDING_SUBSCRIPTION_TXS: usize = 256;
+const MAX_PENDING_SUBSCRIPTION_BLOCKS: usize = 32;
 
 pub const MAX_BLOCK_HEADERS_COUNT: usize = 2016;
 pub const MAX_HEADER_CP_HEIGHT: i32 = 100_000;
+pub const HEADER_CP_CACHE_MAX_ENTRIES: usize = 16;
+pub const HEADER_CP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const TOUCHED_SCRIPTHASH_CACHE_CAPACITY: usize = 64;
 
 pub const MAX_ESPLORA_HEADER_BYTES: usize = 8192;
 pub const MAX_ESPLORA_TX_BODY_BYTES: usize = 512 * 1024;
 pub const MAX_ESPLORA_CONNECTIONS: usize = 64;
+pub const MAX_ESPLORA_CONNS_PER_IP: usize = 16;
 pub const ESPLORA_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_ESPLORA_ADDRESS_CONFIRMED_TXS: usize = 25;
 pub const MAX_ESPLORA_ADDRESS_MEMPOOL_TXS: usize = 50;
@@ -62,6 +81,469 @@ const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 const ELECTRUM_SERVER_ERROR: i64 = 1;
 
+/// Cached Bitcoin/Flux header merkle tree levels for Electrum `cp_height` proofs.
+struct CachedHeaderMerkleTree {
+    levels: Vec<Vec<Hash256>>,
+    approx_bytes: usize,
+}
+
+impl CachedHeaderMerkleTree {
+    fn build(hashes: &[Hash256]) -> Self {
+        if hashes.is_empty() {
+            return Self {
+                levels: Vec::new(),
+                approx_bytes: 0,
+            };
+        }
+        let mut levels: Vec<Vec<Hash256>> = Vec::new();
+        let mut current = hashes.to_vec();
+        let mut total_hashes = current.len();
+        levels.push(current.clone());
+        while current.len() > 1 {
+            let mut next = Vec::with_capacity(current.len().div_ceil(2));
+            let mut i = 0;
+            while i < current.len() {
+                let left = current[i];
+                let right = if i + 1 < current.len() {
+                    current[i + 1]
+                } else {
+                    left
+                };
+                next.push(sha256d_chunks(&[&left, &right]));
+                i += 2;
+            }
+            total_hashes = total_hashes.saturating_add(next.len());
+            levels.push(next.clone());
+            current = next;
+        }
+        Self {
+            levels,
+            approx_bytes: total_hashes.saturating_mul(32),
+        }
+    }
+
+    fn branch_and_root(&self, pos: usize) -> Option<(Vec<Hash256>, Hash256)> {
+        if self.levels.is_empty() || pos >= self.levels[0].len() {
+            return None;
+        }
+        let mut idx = pos;
+        let mut branch = Vec::with_capacity(self.levels.len().saturating_sub(1));
+        for level in &self.levels[..self.levels.len() - 1] {
+            let sibling_idx = idx ^ 1;
+            let sibling = if sibling_idx < level.len() {
+                level[sibling_idx]
+            } else {
+                level[idx]
+            };
+            branch.push(sibling);
+            idx /= 2;
+        }
+        let root = self.levels.last()?[0];
+        Some((branch, root))
+    }
+}
+
+#[derive(Default)]
+struct HeaderCheckpointCacheInner {
+    entries: HashMap<(i32, Hash256), (u64, Arc<CachedHeaderMerkleTree>)>,
+    total_bytes: usize,
+    clock: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+/// Bounded LRU cache for Electrum `cp_height` header merkle trees, keyed by
+/// `(cp_height, tip_hash)` so tip changes and reorgs invalidate stale entries automatically.
+pub struct HeaderCheckpointCache {
+    max_entries: usize,
+    max_bytes: usize,
+    inner: Mutex<HeaderCheckpointCacheInner>,
+}
+
+impl Default for HeaderCheckpointCache {
+    fn default() -> Self {
+        Self::new(HEADER_CP_CACHE_MAX_ENTRIES, HEADER_CP_CACHE_MAX_BYTES)
+    }
+}
+
+impl HeaderCheckpointCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(32),
+            inner: Mutex::new(HeaderCheckpointCacheInner::default()),
+        }
+    }
+
+    fn get(&self, cp_height: i32, tip_hash: Hash256) -> Option<Arc<CachedHeaderMerkleTree>> {
+        let mut guard = self.inner.lock().ok()?;
+        let key = (cp_height, tip_hash);
+        if guard.entries.contains_key(&key) {
+            guard.clock = guard.clock.saturating_add(1);
+            let tick = guard.clock;
+            #[cfg(test)]
+            {
+                guard.hits = guard.hits.saturating_add(1);
+            }
+            if let Some((last_used, tree)) = guard.entries.get_mut(&key) {
+                *last_used = tick;
+                return Some(Arc::clone(tree));
+            }
+        }
+        #[cfg(test)]
+        {
+            guard.misses = guard.misses.saturating_add(1);
+        }
+        None
+    }
+
+    fn insert(&self, cp_height: i32, tip_hash: Hash256, tree: Arc<CachedHeaderMerkleTree>) {
+        if tree.approx_bytes > self.max_bytes {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let key = (cp_height, tip_hash);
+        if let Some((_, existing)) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(existing.approx_bytes);
+        }
+        while guard.entries.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(tree.approx_bytes) > self.max_bytes
+        {
+            let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some((_, evicted)) = guard.entries.remove(&oldest_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+        guard.clock = guard.clock.saturating_add(1);
+        let tick = guard.clock;
+        guard.total_bytes = guard.total_bytes.saturating_add(tree.approx_bytes);
+        guard.entries.insert(key, (tick, tree));
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64, usize) {
+        let guard = self.inner.lock().expect("header cp cache lock");
+        (guard.hits, guard.misses, guard.entries.len())
+    }
+}
+
+#[derive(Default)]
+struct TouchedLruInner {
+    entries: HashMap<Hash256, (u64, Arc<HashSet<[u8; 32]>>)>,
+    clock: u64,
+}
+
+impl TouchedLruInner {
+    fn get(&mut self, key: &Hash256) -> Option<Arc<HashSet<[u8; 32]>>> {
+        if self.entries.contains_key(key) {
+            self.clock = self.clock.saturating_add(1);
+            let tick = self.clock;
+            if let Some((last_used, set)) = self.entries.get_mut(key) {
+                *last_used = tick;
+                return Some(Arc::clone(set));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: Hash256, set: Arc<HashSet<[u8; 32]>>, cap: usize) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= cap {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.entries.insert(key, (self.clock, set));
+    }
+}
+
+/// Shared bounded cache of touched scripthashes for recently announced transactions and blocks
+/// so many Electrum connections do not redundantly decode the same block or query the same UTXOs.
+pub struct TouchedScripthashCache {
+    capacity: usize,
+    tx_touched: Mutex<TouchedLruInner>,
+    block_touched: Mutex<TouchedLruInner>,
+}
+
+impl Default for TouchedScripthashCache {
+    fn default() -> Self {
+        Self::new(TOUCHED_SCRIPTHASH_CACHE_CAPACITY)
+    }
+}
+
+impl TouchedScripthashCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            tx_touched: Mutex::new(TouchedLruInner::default()),
+            block_touched: Mutex::new(TouchedLruInner::default()),
+        }
+    }
+
+    fn get_tx(&self, txid: &Hash256) -> Option<Arc<HashSet<[u8; 32]>>> {
+        self.tx_touched.lock().ok()?.get(txid)
+    }
+
+    fn insert_tx(&self, txid: Hash256, set: Arc<HashSet<[u8; 32]>>) {
+        if let Ok(mut guard) = self.tx_touched.lock() {
+            guard.insert(txid, set, self.capacity);
+        }
+    }
+
+    fn get_block(&self, block_hash: &Hash256) -> Option<Arc<HashSet<[u8; 32]>>> {
+        self.block_touched.lock().ok()?.get(block_hash)
+    }
+
+    fn insert_block(&self, block_hash: Hash256, set: Arc<HashSet<[u8; 32]>>) {
+        if let Ok(mut guard) = self.block_touched.lock() {
+            guard.insert(block_hash, set, self.capacity);
+        }
+    }
+}
+
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their plain IPv4 form
+/// so dual-stack sockets cannot evade per-IP connection or rate limits.
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+struct PerIpConnTracker {
+    max_per_ip: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl PerIpConnTracker {
+    fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip: max_per_ip.max(1),
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+struct PerIpConnPermit {
+    ip: IpAddr,
+    tracker: Arc<PerIpConnTracker>,
+}
+
+impl PerIpConnPermit {
+    fn try_acquire(tracker: Arc<PerIpConnTracker>, ip: IpAddr) -> Option<Self> {
+        let canonical = canonical_ip(ip);
+        let mut guard = tracker.counts.lock().ok()?;
+        let count = guard.entry(canonical).or_insert(0);
+        if *count >= tracker.max_per_ip {
+            return None;
+        }
+        *count += 1;
+        drop(guard);
+        Some(Self {
+            ip: canonical,
+            tracker,
+        })
+    }
+}
+
+impl Drop for PerIpConnPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tracker.counts.lock() {
+            if let Some(count) = guard.get_mut(&self.ip) {
+                if *count <= 1 {
+                    guard.remove(&self.ip);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+struct CostBucket {
+    tokens: f64,
+    last_refill: Instant,
+    capacity: f64,
+    refill_per_sec: f64,
+}
+
+impl CostBucket {
+    fn new_at(capacity: f64, refill_per_sec: f64, now: Instant) -> Self {
+        Self {
+            tokens: capacity,
+            last_refill: now,
+            capacity,
+            refill_per_sec,
+        }
+    }
+
+    fn refill_at(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+    }
+
+    fn can_afford_at(&mut self, cost: f64, now: Instant) -> bool {
+        self.refill_at(now);
+        self.tokens >= cost
+    }
+
+    fn try_consume_at(&mut self, cost: f64, now: Instant) -> bool {
+        self.refill_at(now);
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct PerIpCostTracker {
+    capacity: f64,
+    refill_per_sec: f64,
+    buckets: Mutex<HashMap<IpAddr, CostBucket>>,
+}
+
+impl PerIpCostTracker {
+    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_consume_at(&self, ip: IpAddr, cost: f64, now: Instant) -> bool {
+        let canonical = canonical_ip(ip);
+        let Ok(mut guard) = self.buckets.lock() else {
+            return false;
+        };
+        if !guard.contains_key(&canonical) && guard.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
+            guard.retain(|_, bucket| {
+                now.saturating_duration_since(bucket.last_refill)
+                    < Duration::from_secs(RATE_LIMIT_IDLE_EVICT_SECS)
+            });
+            if guard.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
+                if let Some(oldest_ip) = guard
+                    .iter()
+                    .min_by_key(|(_, bucket)| bucket.last_refill)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest_ip);
+                }
+            }
+        }
+        let bucket = guard
+            .entry(canonical)
+            .or_insert_with(|| CostBucket::new_at(self.capacity, self.refill_per_sec, now));
+        bucket.try_consume_at(cost, now)
+    }
+}
+
+fn consume_request_cost(
+    conn_bucket: &mut CostBucket,
+    ip_tracker: &PerIpCostTracker,
+    client_ip: IpAddr,
+    cost: f64,
+) -> bool {
+    let now = Instant::now();
+    if !conn_bucket.can_afford_at(cost, now) {
+        return false;
+    }
+    if !ip_tracker.try_consume_at(client_ip, cost, now) {
+        return false;
+    }
+    conn_bucket.try_consume_at(cost, now)
+}
+
+fn electrum_method_cost(method: &str, params: &[Value]) -> f64 {
+    match method {
+        "server.ping"
+        | "server.version"
+        | "server.banner"
+        | "server.donation_address"
+        | "server.features"
+        | "blockchain.relayfee"
+        | "blockchain.scripthash.unsubscribe" => 1.0,
+        "blockchain.headers.subscribe" | "blockchain.estimatefee" => 2.0,
+        "blockchain.block.header" => {
+            let has_cp = params.get(1).and_then(Value::as_i64).is_some_and(|v| v > 0);
+            if has_cp {
+                10.0
+            } else {
+                2.0
+            }
+        }
+        "blockchain.block.headers" => {
+            let count = params
+                .get(1)
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(MAX_BLOCK_HEADERS_COUNT as u64);
+            let has_cp = params.get(2).and_then(Value::as_i64).is_some_and(|v| v > 0);
+            let base = 3.0 + (count as f64 / 200.0).ceil();
+            if has_cp {
+                base + 10.0
+            } else {
+                base
+            }
+        }
+        "blockchain.transaction.get" => {
+            let verbose = params.get(1).and_then(Value::as_bool).unwrap_or(false);
+            if verbose {
+                5.0
+            } else {
+                2.0
+            }
+        }
+        "blockchain.transaction.get_merkle"
+        | "blockchain.scripthash.get_balance"
+        | "blockchain.scripthash.listunspent"
+        | "blockchain.scripthash.get_history"
+        | "blockchain.scripthash.subscribe"
+        | "mempool.get_fee_histogram" => 5.0,
+        "blockchain.transaction.broadcast" => 10.0,
+        _ => 1.0,
+    }
+}
+
+fn esplora_route_cost(method: &str, path: &str) -> f64 {
+    if method.eq_ignore_ascii_case("POST") {
+        return 10.0;
+    }
+    if path.contains("/address/") || path.contains("/scripthash/") {
+        5.0
+    } else if path.contains("/tx/") || path.contains("/block/") || path.contains("/mempool") {
+        3.0
+    } else {
+        1.0
+    }
+}
+
 /// Shared node context used by both the Electrum TCP server and the Esplora REST API.
 pub struct ElectrumContext<S> {
     pub chainstate: Arc<ChainState<S>>,
@@ -73,6 +555,8 @@ pub struct ElectrumContext<S> {
     pub chain_params: Arc<ChainParams>,
     pub tx_announce: broadcast::Sender<Hash256>,
     pub block_announce: broadcast::Sender<Hash256>,
+    pub header_cp_cache: Arc<HeaderCheckpointCache>,
+    pub touched_cache: Arc<TouchedScripthashCache>,
 }
 
 /// HTTP response returned by [`handle_esplora_route`].
@@ -122,6 +606,22 @@ impl EsploraResponse {
     fn method_not_allowed(message: impl Into<String>) -> Self {
         Self {
             status: "405 Method Not Allowed",
+            content_type: "text/plain; charset=utf-8",
+            body: message.into(),
+        }
+    }
+
+    fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: "413 Payload Too Large",
+            content_type: "text/plain; charset=utf-8",
+            body: message.into(),
+        }
+    }
+
+    fn too_many_requests(message: impl Into<String>) -> Self {
+        Self {
+            status: "429 Too Many Requests",
             content_type: "text/plain; charset=utf-8",
             body: message.into(),
         }
@@ -359,6 +859,7 @@ enum QueryError {
     InvalidParams(String),
     NotFound(String),
     IndexDisabled(String),
+    LimitExceeded(String),
     BroadcastRejected(String),
     Internal(String),
 }
@@ -369,6 +870,7 @@ impl QueryError {
             QueryError::InvalidParams(msg) => (JSONRPC_INVALID_PARAMS, msg.clone()),
             QueryError::NotFound(msg)
             | QueryError::IndexDisabled(msg)
+            | QueryError::LimitExceeded(msg)
             | QueryError::BroadcastRejected(msg) => (ELECTRUM_SERVER_ERROR, msg.clone()),
             QueryError::Internal(msg) => (JSONRPC_INTERNAL_ERROR, msg.clone()),
         }
@@ -381,6 +883,7 @@ impl QueryError {
             }
             QueryError::NotFound(msg) => EsploraResponse::not_found(msg.clone()),
             QueryError::IndexDisabled(msg) => EsploraResponse::service_unavailable(msg.clone()),
+            QueryError::LimitExceeded(msg) => EsploraResponse::payload_too_large(msg.clone()),
             QueryError::Internal(msg) => EsploraResponse::internal_error(msg.clone()),
         }
     }
@@ -466,18 +969,40 @@ fn collect_confirmed_utxos<S: KeyValueStore>(
 ) -> Result<HashMap<OutPoint, UtxoEntry>, QueryError> {
     require_address_index(chainstate)?;
     let index_key = index_key_from_scripthash(scripthash);
-    let outpoints = chainstate
-        .address_outpoints_by_script_hash(&index_key)
-        .map_err(|err| QueryError::Internal(err.to_string()))?;
-    let mut map = HashMap::with_capacity(outpoints.len());
-    for outpoint in outpoints {
-        if let Some(entry) = chainstate
-            .utxo_entry(&outpoint)
-            .map_err(|err| QueryError::Internal(err.to_string()))?
-        {
-            map.insert(outpoint, entry);
+    let mut map = HashMap::new();
+    let mut visited_outpoints = 0usize;
+    let mut limit_exceeded = false;
+    let mut lookup_err: Option<String> = None;
+
+    let mut visitor = |outpoint: OutPoint| -> Result<(), StoreError> {
+        visited_outpoints = visited_outpoints.saturating_add(1);
+        if visited_outpoints > MAX_SCRIPTHASH_UTXOS {
+            limit_exceeded = true;
+            return Err(StoreError::Backend(String::new()));
         }
+        match chainstate.utxo_entry(&outpoint) {
+            Ok(Some(entry)) => {
+                map.insert(outpoint, entry);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                lookup_err = Some(err.to_string());
+                Err(StoreError::Backend(String::new()))
+            }
+        }
+    };
+
+    let scan_res = chainstate.for_each_address_outpoint_by_script_hash(&index_key, &mut visitor);
+    if limit_exceeded {
+        return Err(QueryError::LimitExceeded(format!(
+            "scripthash UTXO count exceeds server limit of {MAX_SCRIPTHASH_UTXOS}"
+        )));
     }
+    if let Some(msg) = lookup_err {
+        return Err(QueryError::Internal(msg));
+    }
+    scan_res.map_err(|err| QueryError::Internal(err.to_string()))?;
     Ok(map)
 }
 
@@ -490,19 +1015,39 @@ fn scan_mempool_for_scripthash(
         .lock()
         .map_err(|_| QueryError::Internal("mempool lock poisoned".to_string()))?;
 
+    let mut candidate_txids: HashSet<Hash256> = HashSet::new();
+    if let Some(txids) = guard.txids_for_scripthash(scripthash) {
+        if txids.len() > MAX_SCRIPTHASH_HISTORY_ITEMS {
+            return Err(QueryError::LimitExceeded(format!(
+                "scripthash mempool history exceeds server limit of {MAX_SCRIPTHASH_HISTORY_ITEMS} transactions"
+            )));
+        }
+        candidate_txids.extend(txids.iter().copied());
+    }
+
     let mut confirmed_spent = HashSet::new();
     for outpoint in confirmed_utxos.keys() {
-        if guard.is_spent(outpoint) {
+        if let Some(spender) = guard.spender(outpoint) {
             confirmed_spent.insert(outpoint.clone());
+            candidate_txids.insert(spender);
+            if candidate_txids.len() > MAX_SCRIPTHASH_HISTORY_ITEMS {
+                return Err(QueryError::LimitExceeded(format!(
+                    "scripthash mempool history exceeds server limit of {MAX_SCRIPTHASH_HISTORY_ITEMS} transactions"
+                )));
+            }
         }
     }
 
     let mut unconfirmed_utxos = Vec::new();
     let mut unconfirmed_balance = 0i64;
     let mut mempool_stats = AddressStats::default();
-    let mut touched_txs: HashMap<Hash256, (i64, i64, u64)> = HashMap::new();
+    let mut touched_txs: HashMap<Hash256, (i64, i64, u64)> =
+        HashMap::with_capacity(candidate_txids.len());
 
-    for entry in guard.entries() {
+    for txid in candidate_txids {
+        let Some(entry) = guard.get(&txid) else {
+            continue;
+        };
         let mut touches = false;
         let height = if entry.parents.is_empty() {
             0i64
@@ -523,6 +1068,11 @@ fn scan_mempool_for_scripthash(
                     index: vout_idx as u32,
                 };
                 if !guard.is_spent(&outpoint) {
+                    if unconfirmed_utxos.len() >= MAX_SCRIPTHASH_UTXOS {
+                        return Err(QueryError::LimitExceeded(format!(
+                            "scripthash unconfirmed UTXO count exceeds server limit of {MAX_SCRIPTHASH_UTXOS}"
+                        )));
+                    }
                     unconfirmed_utxos.push(ScripthashUtxo {
                         txid: entry.txid,
                         vout: vout_idx as u32,
@@ -598,11 +1148,17 @@ fn query_scripthash_utxos<S: KeyValueStore>(
     let mempool_view =
         scan_mempool_for_scripthash(ctx.mempool.as_ref(), scripthash, &confirmed_utxos)?;
 
-    let mut utxos = Vec::with_capacity(
-        confirmed_utxos
-            .len()
-            .saturating_add(mempool_view.unconfirmed_utxos.len()),
-    );
+    let unspent_confirmed_count = confirmed_utxos
+        .len()
+        .saturating_sub(mempool_view.confirmed_spent.len());
+    let total_utxos = unspent_confirmed_count.saturating_add(mempool_view.unconfirmed_utxos.len());
+    if total_utxos > MAX_SCRIPTHASH_UTXOS {
+        return Err(QueryError::LimitExceeded(format!(
+            "scripthash UTXO count exceeds server limit of {MAX_SCRIPTHASH_UTXOS}"
+        )));
+    }
+
+    let mut utxos = Vec::with_capacity(total_utxos);
     for (outpoint, entry) in &confirmed_utxos {
         if mempool_view.confirmed_spent.contains(outpoint) {
             continue;
@@ -632,21 +1188,47 @@ fn query_scripthash_history<S: KeyValueStore>(
 ) -> Result<Vec<HistoryItem>, QueryError> {
     require_address_index(ctx.chainstate.as_ref())?;
     let index_key = index_key_from_scripthash(scripthash);
-    let deltas = ctx
-        .chainstate
-        .address_deltas_by_script_hash(&index_key)
-        .map_err(|err| QueryError::Internal(err.to_string()))?;
 
     let mut confirmed_txs: BTreeSet<(u32, u32, Hash256)> = BTreeSet::new();
-    for delta in deltas {
+    let mut scanned_deltas = 0usize;
+    let mut limit_exceeded = false;
+    let mut visitor = |delta: fluxd_chainstate::address_deltas::AddressDeltaEntry| {
+        scanned_deltas = scanned_deltas.saturating_add(1);
+        if scanned_deltas > MAX_SCRIPTHASH_DELTA_SCAN {
+            limit_exceeded = true;
+            return Err(StoreError::Backend(String::new()));
+        }
         confirmed_txs.insert((delta.height, delta.tx_index, delta.txid));
+        if confirmed_txs.len() > MAX_SCRIPTHASH_HISTORY_ITEMS {
+            limit_exceeded = true;
+            return Err(StoreError::Backend(String::new()));
+        }
+        Ok(())
+    };
+    let scan_res = ctx
+        .chainstate
+        .for_each_address_delta_by_script_hash(&index_key, &mut visitor);
+    if limit_exceeded {
+        return Err(QueryError::LimitExceeded(format!(
+            "scripthash history exceeds server limit of {MAX_SCRIPTHASH_HISTORY_ITEMS} transactions"
+        )));
     }
+    scan_res.map_err(|err| QueryError::Internal(err.to_string()))?;
 
     let confirmed_utxos = collect_confirmed_utxos(ctx.chainstate.as_ref(), scripthash)?;
     let mempool_view =
         scan_mempool_for_scripthash(ctx.mempool.as_ref(), scripthash, &confirmed_utxos)?;
 
-    let mut history = Vec::with_capacity(confirmed_txs.len() + mempool_view.mempool_txs.len());
+    let total_items = confirmed_txs
+        .len()
+        .saturating_add(mempool_view.mempool_txs.len());
+    if total_items > MAX_SCRIPTHASH_HISTORY_ITEMS {
+        return Err(QueryError::LimitExceeded(format!(
+            "scripthash history exceeds server limit of {MAX_SCRIPTHASH_HISTORY_ITEMS} transactions"
+        )));
+    }
+
+    let mut history = Vec::with_capacity(total_items);
     for (height, _tx_index, txid) in confirmed_txs {
         history.push(HistoryItem {
             tx_hash: hash256_to_hex(&txid),
@@ -671,10 +1253,25 @@ fn query_scripthash_stats<S: KeyValueStore>(
     require_address_index(ctx.chainstate.as_ref())?;
     let index_key = index_key_from_scripthash(scripthash);
     let mut chain_stats = AddressStats::default();
-    let mut confirmed_txids: HashSet<Hash256> = HashSet::new();
+    let mut last_tx: Option<(u32, u32, Hash256)> = None;
+    let mut scanned_deltas = 0usize;
+    let mut limit_exceeded = false;
 
     let mut visitor = |delta: fluxd_chainstate::address_deltas::AddressDeltaEntry| {
-        confirmed_txids.insert(delta.txid);
+        scanned_deltas = scanned_deltas.saturating_add(1);
+        if scanned_deltas > MAX_SCRIPTHASH_DELTA_SCAN {
+            limit_exceeded = true;
+            return Err(StoreError::Backend(String::new()));
+        }
+        let tx_key = (delta.height, delta.tx_index, delta.txid);
+        if last_tx != Some(tx_key) {
+            chain_stats.tx_count = chain_stats.tx_count.saturating_add(1);
+            if chain_stats.tx_count > MAX_SCRIPTHASH_HISTORY_ITEMS as u64 {
+                limit_exceeded = true;
+                return Err(StoreError::Backend(String::new()));
+            }
+            last_tx = Some(tx_key);
+        }
         if delta.spending {
             chain_stats.spent_txo_count = chain_stats.spent_txo_count.saturating_add(1);
             chain_stats.spent_txo_sum = chain_stats
@@ -686,10 +1283,15 @@ fn query_scripthash_stats<S: KeyValueStore>(
         }
         Ok(())
     };
-    ctx.chainstate
-        .for_each_address_delta_by_script_hash(&index_key, &mut visitor)
-        .map_err(|err| QueryError::Internal(err.to_string()))?;
-    chain_stats.tx_count = confirmed_txids.len() as u64;
+    let scan_res = ctx
+        .chainstate
+        .for_each_address_delta_by_script_hash(&index_key, &mut visitor);
+    if limit_exceeded {
+        return Err(QueryError::LimitExceeded(format!(
+            "scripthash history exceeds server limit of {MAX_SCRIPTHASH_HISTORY_ITEMS} transactions"
+        )));
+    }
+    scan_res.map_err(|err| QueryError::Internal(err.to_string()))?;
 
     let confirmed_utxos = collect_confirmed_utxos(ctx.chainstate.as_ref(), scripthash)?;
     let mempool_view =
@@ -806,10 +1408,11 @@ fn broadcast_raw_tx_hex<S: KeyValueStore>(
 }
 
 fn build_header_checkpoint_proof<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
+    ctx: &ElectrumContext<S>,
     target_height: i32,
     cp_height: i32,
     best_height: i32,
+    tip_hash: Hash256,
 ) -> Result<(Vec<String>, String), QueryError> {
     if cp_height < 0 || target_height < 0 || target_height > cp_height || cp_height > best_height {
         return Err(QueryError::InvalidParams(format!(
@@ -821,17 +1424,38 @@ fn build_header_checkpoint_proof<S: KeyValueStore>(
             "cp_height {cp_height} exceeds server limit of {MAX_HEADER_CP_HEIGHT}"
         )));
     }
-    let count = usize::try_from(cp_height + 1)
-        .map_err(|_| QueryError::InvalidParams("invalid cp_height".to_string()))?;
-    let mut hashes = Vec::with_capacity(count);
-    for h in 0..=cp_height {
-        let hash = chainstate
-            .height_hash(h)
-            .map_err(|err| QueryError::Internal(err.to_string()))?
-            .ok_or_else(|| QueryError::NotFound(format!("header hash missing at height {h}")))?;
-        hashes.push(hash);
-    }
-    let (branch, root) = compute_merkle_branch(&hashes, target_height as usize)
+    let tree = if let Some(cached) = ctx.header_cp_cache.get(cp_height, tip_hash) {
+        cached
+    } else {
+        let count = usize::try_from(cp_height + 1)
+            .map_err(|_| QueryError::InvalidParams("invalid cp_height".to_string()))?;
+        let mut hashes = Vec::with_capacity(count);
+        for h in 0..=cp_height {
+            let hash = ctx
+                .chainstate
+                .height_hash(h)
+                .map_err(|err| QueryError::Internal(err.to_string()))?
+                .ok_or_else(|| {
+                    QueryError::NotFound(format!("header hash missing at height {h}"))
+                })?;
+            hashes.push(hash);
+        }
+        let built = Arc::new(CachedHeaderMerkleTree::build(&hashes));
+        // Only cache if active tip did not change while reading height hashes.
+        if ctx
+            .chainstate
+            .best_block()
+            .ok()
+            .flatten()
+            .is_some_and(|tip| tip.hash == tip_hash)
+        {
+            ctx.header_cp_cache
+                .insert(cp_height, tip_hash, Arc::clone(&built));
+        }
+        built
+    };
+    let (branch, root) = tree
+        .branch_and_root(target_height as usize)
         .ok_or_else(|| QueryError::Internal("failed to build header merkle proof".to_string()))?;
     let branch_hex = branch.iter().map(hash256_to_hex).collect();
     Ok((branch_hex, hash256_to_hex(&root)))
@@ -886,12 +1510,36 @@ pub async fn serve_electrum_with_listener<S: KeyValueStore + Send + Sync + 'stat
     listener: TcpListener,
     ctx: Arc<ElectrumContext<S>>,
     idle_timeout: Duration,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    serve_electrum_with_options(
+        listener,
+        ctx,
+        idle_timeout,
+        ELECTRUM_SUBSCRIPTION_DEBOUNCE,
+        MAX_ELECTRUM_CONNS_PER_IP,
+        shutdown,
+    )
+    .await
+}
+
+async fn serve_electrum_with_options<S: KeyValueStore + Send + Sync + 'static>(
+    listener: TcpListener,
+    ctx: Arc<ElectrumContext<S>>,
+    idle_timeout: Duration,
+    subscription_debounce: Duration,
+    max_conns_per_ip: usize,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let conn_limit = Arc::new(Semaphore::new(MAX_ELECTRUM_CONNECTIONS));
+    let ip_conn_tracker = Arc::new(PerIpConnTracker::new(max_conns_per_ip));
+    let ip_cost_tracker = Arc::new(PerIpCostTracker::new(
+        ELECTRUM_IP_COST_BUCKET_MAX,
+        ELECTRUM_IP_COST_REFILL_PER_SEC,
+    ));
 
     loop {
-        let stream = tokio::select! {
+        let (stream, remote_addr) = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -900,7 +1548,7 @@ pub async fn serve_electrum_with_listener<S: KeyValueStore + Send + Sync + 'stat
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _)) => stream,
+                    Ok(pair) => pair,
                     Err(err) => {
                         log_warn!("electrum accept failed: {err}");
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -914,13 +1562,35 @@ pub async fn serve_electrum_with_listener<S: KeyValueStore + Send + Sync + 'stat
             drop(stream);
             continue;
         };
+        let client_ip = canonical_ip(remote_addr.ip());
+        let Some(ip_permit) = PerIpConnPermit::try_acquire(Arc::clone(&ip_conn_tracker), client_ip)
+        else {
+            log_debug!(
+                "refusing electrum connection from {}: per-IP limit ({}) reached",
+                client_ip,
+                max_conns_per_ip
+            );
+            drop(permit);
+            drop(stream);
+            continue;
+        };
 
         let ctx = Arc::clone(&ctx);
+        let ip_cost_tracker = Arc::clone(&ip_cost_tracker);
         let conn_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) =
-                handle_electrum_connection(stream, ctx, idle_timeout, conn_shutdown).await
+            let _ip_permit = ip_permit;
+            if let Err(err) = handle_electrum_connection(
+                stream,
+                client_ip,
+                ctx,
+                idle_timeout,
+                subscription_debounce,
+                ip_cost_tracker,
+                conn_shutdown,
+            )
+            .await
             {
                 log_debug!("electrum connection closed: {err}");
             }
@@ -934,7 +1604,241 @@ pub async fn serve_electrum_with_listener<S: KeyValueStore + Send + Sync + 'stat
 struct ElectrumSessionState {
     headers_subscribed: bool,
     last_header_tip: Option<(i32, Hash256)>,
-    scripthash_subs: HashMap<[u8; 32], (String, Option<String>)>,
+    last_seen_block: Option<(i32, Hash256)>,
+    /// Map from raw Electrum scripthash to `(lowercase_hex, last_status, has_unconfirmed)`.
+    scripthash_subs: HashMap<[u8; 32], (String, Option<String>, bool)>,
+}
+
+#[derive(Default)]
+struct PendingSubUpdates {
+    check_headers: bool,
+    txids: Vec<Hash256>,
+    txid_set: HashSet<Hash256>,
+    blocks: Vec<Hash256>,
+    block_set: HashSet<Hash256>,
+    full_rescan: bool,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl PendingSubUpdates {
+    fn arm(&mut self, debounce: Duration) {
+        if self.deadline.is_none() {
+            self.deadline = Some(tokio::time::Instant::now() + debounce);
+        }
+    }
+
+    fn note_block(&mut self, block_hash: Option<Hash256>, want_headers: bool, want_sh: bool) {
+        if want_headers {
+            self.check_headers = true;
+        }
+        if want_sh && !self.full_rescan {
+            match block_hash {
+                Some(hash) => {
+                    if self.block_set.len() >= MAX_PENDING_SUBSCRIPTION_BLOCKS {
+                        self.full_rescan = true;
+                        self.blocks.clear();
+                        self.block_set.clear();
+                    } else if self.block_set.insert(hash) {
+                        self.blocks.push(hash);
+                    }
+                }
+                None => {
+                    self.full_rescan = true;
+                    self.blocks.clear();
+                    self.block_set.clear();
+                }
+            }
+        }
+    }
+
+    fn note_tx(&mut self, txid: Option<Hash256>) {
+        if self.full_rescan {
+            return;
+        }
+        match txid {
+            Some(id) => {
+                if self.txid_set.len() >= MAX_PENDING_SUBSCRIPTION_TXS {
+                    self.full_rescan = true;
+                    self.txids.clear();
+                    self.txid_set.clear();
+                } else if self.txid_set.insert(id) {
+                    self.txids.push(id);
+                }
+            }
+            None => {
+                self.full_rescan = true;
+                self.txids.clear();
+                self.txid_set.clear();
+            }
+        }
+    }
+}
+
+fn resolve_tx_touched_scripthashes<S: KeyValueStore>(
+    ctx: &ElectrumContext<S>,
+    txid: &Hash256,
+) -> Option<Arc<HashSet<[u8; 32]>>> {
+    if let Some(cached) = ctx.touched_cache.get_tx(txid) {
+        return Some(cached);
+    }
+    let (mut touched, prevouts_to_lookup) = {
+        let guard = ctx.mempool.lock().ok()?;
+        let entry = guard.get(txid)?;
+        let mut set: HashSet<[u8; 32]> = HashSet::new();
+        if let Some(indexed) = guard.scripthashes_for_tx(txid) {
+            set.extend(indexed.iter().copied());
+        } else {
+            for output in &entry.tx.vout {
+                set.insert(scripthash_from_script_pubkey(&output.script_pubkey));
+            }
+        }
+        let mut confirmed_prevouts = Vec::new();
+        for input in &entry.tx.vin {
+            if let Some(prev) = guard.prevout(&input.prevout) {
+                set.insert(scripthash_from_script_pubkey(&prev.script_pubkey));
+            } else {
+                confirmed_prevouts.push(input.prevout.clone());
+            }
+        }
+        (set, confirmed_prevouts)
+    };
+    for outpoint in prevouts_to_lookup {
+        if let Ok(Some(entry)) = ctx.chainstate.utxo_entry(&outpoint) {
+            touched.insert(scripthash_from_script_pubkey(&entry.script_pubkey));
+        }
+    }
+    let arc = Arc::new(touched);
+    ctx.touched_cache.insert_tx(*txid, Arc::clone(&arc));
+    Some(arc)
+}
+
+fn resolve_block_touched_scripthashes<S: KeyValueStore>(
+    ctx: &ElectrumContext<S>,
+    block_hash: &Hash256,
+) -> Option<Arc<HashSet<[u8; 32]>>> {
+    if let Some(cached) = ctx.touched_cache.get_block(block_hash) {
+        return Some(cached);
+    }
+    let loc = ctx.chainstate.block_location(block_hash).ok()??;
+    let bytes = ctx.chainstate.read_block(loc).ok()?;
+    let block = Block::consensus_decode(&bytes).ok()?;
+    let mut touched: HashSet<[u8; 32]> = HashSet::new();
+    let mut has_non_coinbase_inputs = false;
+    for (tx_idx, tx) in block.transactions.iter().enumerate() {
+        for output in &tx.vout {
+            touched.insert(scripthash_from_script_pubkey(&output.script_pubkey));
+        }
+        if tx_idx > 0 && !tx.vin.is_empty() {
+            has_non_coinbase_inputs = true;
+        }
+    }
+    if has_non_coinbase_inputs {
+        let undo = ctx
+            .chainstate
+            .read_block_undo(block_hash, &block.header.prev_block)
+            .ok()??;
+        for spent in &undo.spent {
+            touched.insert(scripthash_from_script_pubkey(&spent.entry.script_pubkey));
+        }
+    }
+    let arc = Arc::new(touched);
+    ctx.touched_cache
+        .insert_block(*block_hash, Arc::clone(&arc));
+    Some(arc)
+}
+
+fn select_affected_subscriptions<S: KeyValueStore>(
+    ctx: &ElectrumContext<S>,
+    subs: &HashMap<[u8; 32], (String, Option<String>, bool)>,
+    last_seen_block: Option<(i32, Hash256)>,
+    blocks: &[Hash256],
+    txids: &[Hash256],
+    full_rescan: bool,
+) -> (Vec<[u8; 32]>, Option<(i32, Hash256)>) {
+    let mut next_seen_block = last_seen_block;
+    if subs.is_empty() {
+        return (Vec::new(), next_seen_block);
+    }
+    if full_rescan {
+        if let Ok(Some(tip)) = ctx.chainstate.best_block() {
+            next_seen_block = Some((tip.height, tip.hash));
+        }
+        return (subs.keys().copied().collect(), next_seen_block);
+    }
+
+    let mut affected: HashSet<[u8; 32]> = HashSet::new();
+    let mut need_full = false;
+
+    for &block_hash in blocks {
+        match ctx.chainstate.header_entry(&block_hash) {
+            Ok(Some(entry)) => {
+                if let Some((_, prev_tip)) = next_seen_block {
+                    if entry.prev_hash != prev_tip {
+                        need_full = true;
+                    }
+                }
+                next_seen_block = Some((entry.height, block_hash));
+            }
+            _ => {
+                need_full = true;
+            }
+        }
+        if need_full {
+            break;
+        }
+        match resolve_block_touched_scripthashes(ctx, &block_hash) {
+            Some(touched) => {
+                for &sh in touched.iter() {
+                    if subs.contains_key(&sh) {
+                        affected.insert(sh);
+                    }
+                }
+                // Any subscription with pending unconfirmed txs could also have been affected
+                // by mempool conflicts or expirations purged when this block connected.
+                for (&sh, (_, _, has_unconfirmed)) in subs {
+                    if *has_unconfirmed {
+                        affected.insert(sh);
+                    }
+                }
+            }
+            None => {
+                need_full = true;
+                break;
+            }
+        }
+    }
+
+    if !need_full {
+        for &txid in txids {
+            match resolve_tx_touched_scripthashes(ctx, &txid) {
+                Some(touched) => {
+                    for &sh in touched.iter() {
+                        if subs.contains_key(&sh) {
+                            affected.insert(sh);
+                        }
+                    }
+                }
+                None => {
+                    // If a block also arrived in the same debounce window, that block's
+                    // touched set (plus unconfirmed subs) covers mined mempool txs; otherwise
+                    // fall back safely so evictions/RBFs are never missed.
+                    if blocks.is_empty() {
+                        need_full = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if need_full {
+        if let Ok(Some(tip)) = ctx.chainstate.best_block() {
+            next_seen_block = Some((tip.height, tip.hash));
+        }
+        return (subs.keys().copied().collect(), next_seen_block);
+    }
+
+    (affected.into_iter().collect(), next_seen_block)
 }
 
 enum ReadLineOutcome {
@@ -1002,46 +1906,82 @@ async fn write_json_line(stream: &mut TcpStream, payload: &Value) -> Result<(), 
 
 async fn handle_electrum_connection<S: KeyValueStore + Send + Sync + 'static>(
     mut stream: TcpStream,
+    client_ip: IpAddr,
     ctx: Arc<ElectrumContext<S>>,
     idle_timeout: Duration,
+    subscription_debounce: Duration,
+    ip_cost_tracker: Arc<PerIpCostTracker>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
     let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut session = ElectrumSessionState::default();
+    let mut conn_cost_bucket = CostBucket::new_at(
+        ELECTRUM_CONN_COST_BUCKET_MAX,
+        ELECTRUM_CONN_COST_REFILL_PER_SEC,
+        Instant::now(),
+    );
+    let mut pending = PendingSubUpdates::default();
     let mut block_rx = ctx.block_announce.subscribe();
     let mut tx_rx = ctx.tx_announce.subscribe();
+    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
 
     loop {
-        let idle_sleep = tokio::time::sleep(idle_timeout);
-        tokio::pin!(idle_sleep);
-
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
-            _ = &mut idle_sleep => {
+            _ = tokio::time::sleep_until(idle_deadline) => {
                 break;
+            }
+            _ = async {
+                if let Some(deadline) = pending.deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if pending.deadline.is_some() => {
+                let batch = std::mem::take(&mut pending);
+                flush_subscription_updates(&mut stream, &ctx, &mut session, batch).await?;
             }
             block_event = block_rx.recv(), if session.headers_subscribed || !session.scripthash_subs.is_empty() => {
                 match block_event {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        push_subscription_updates(&mut stream, &ctx, &mut session, true).await?;
+                    Ok(block_hash) => {
+                        pending.note_block(
+                            Some(block_hash),
+                            session.headers_subscribed,
+                            !session.scripthash_subs.is_empty(),
+                        );
+                        pending.arm(subscription_debounce);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        pending.note_block(
+                            None,
+                            session.headers_subscribed,
+                            !session.scripthash_subs.is_empty(),
+                        );
+                        pending.arm(subscription_debounce);
                     }
                     Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
             tx_event = tx_rx.recv(), if !session.scripthash_subs.is_empty() => {
                 match tx_event {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        push_subscription_updates(&mut stream, &ctx, &mut session, false).await?;
+                    Ok(txid) => {
+                        pending.note_tx(Some(txid));
+                        pending.arm(subscription_debounce);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        pending.note_tx(None);
+                        pending.arm(subscription_debounce);
                     }
                     Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
             read_res = read_line_bounded(&mut stream, &mut read_buf, MAX_ELECTRUM_LINE_BYTES) => {
+                idle_deadline = tokio::time::Instant::now() + idle_timeout;
                 match read_res? {
                     ReadLineOutcome::Eof => break,
                     ReadLineOutcome::TooLarge => {
@@ -1057,7 +1997,16 @@ async fn handle_electrum_connection<S: KeyValueStore + Send + Sync + 'static>(
                         if line.trim().is_empty() {
                             continue;
                         }
-                        if let Some(response) = process_electrum_line(&line, &ctx, &mut session).await {
+                        if let Some(response) = process_electrum_line(
+                            &line,
+                            &ctx,
+                            &mut session,
+                            &mut conn_cost_bucket,
+                            ip_cost_tracker.as_ref(),
+                            client_ip,
+                        )
+                        .await
+                        {
                             write_json_line(&mut stream, &response).await?;
                         }
                     }
@@ -1070,13 +2019,13 @@ async fn handle_electrum_connection<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn push_subscription_updates<S: KeyValueStore + Send + Sync + 'static>(
+async fn flush_subscription_updates<S: KeyValueStore + Send + Sync + 'static>(
     stream: &mut TcpStream,
     ctx: &Arc<ElectrumContext<S>>,
     session: &mut ElectrumSessionState,
-    check_headers: bool,
+    batch: PendingSubUpdates,
 ) -> Result<(), String> {
-    if check_headers && session.headers_subscribed {
+    if batch.check_headers && session.headers_subscribed {
         let ctx_clone = Arc::clone(ctx);
         let tip_res =
             tokio::task::spawn_blocking(move || best_tip_header(ctx_clone.chainstate.as_ref()))
@@ -1098,38 +2047,63 @@ async fn push_subscription_updates<S: KeyValueStore + Send + Sync + 'static>(
         }
     }
 
-    if !session.scripthash_subs.is_empty() {
-        let keys: Vec<([u8; 32], String, Option<String>)> = session
-            .scripthash_subs
-            .iter()
-            .map(|(sh, (hex, status))| (*sh, hex.clone(), status.clone()))
-            .collect();
+    if !session.scripthash_subs.is_empty()
+        && (batch.full_rescan || !batch.blocks.is_empty() || !batch.txids.is_empty())
+    {
+        let subs_snapshot = session.scripthash_subs.clone();
+        let last_seen_block = session.last_seen_block;
+        let blocks = batch.blocks;
+        let txids = batch.txids;
+        let full_rescan = batch.full_rescan;
         let ctx_clone = Arc::clone(ctx);
-        let updates = tokio::task::spawn_blocking(move || {
+        let (updates, next_seen_block) = tokio::task::spawn_blocking(move || {
+            let (candidates, next_seen) = select_affected_subscriptions(
+                ctx_clone.as_ref(),
+                &subs_snapshot,
+                last_seen_block,
+                &blocks,
+                &txids,
+                full_rescan,
+            );
             let mut changed = Vec::new();
-            for (sh, hex, prev_status) in keys {
+            for sh in candidates {
+                let Some((hex, prev_status, prev_unconfirmed)) = subs_snapshot.get(&sh) else {
+                    continue;
+                };
                 if let Ok(history) = query_scripthash_history(ctx_clone.as_ref(), &sh) {
                     let next_status = compute_scripthash_status(&history);
-                    if next_status != prev_status {
-                        changed.push((sh, hex, next_status));
+                    let next_unconfirmed = history.iter().any(|item| item.height <= 0);
+                    if next_status != *prev_status || next_unconfirmed != *prev_unconfirmed {
+                        let status_changed = next_status != *prev_status;
+                        changed.push((
+                            sh,
+                            hex.clone(),
+                            next_status,
+                            next_unconfirmed,
+                            status_changed,
+                        ));
                     }
                 }
             }
-            changed
+            (changed, next_seen)
         })
         .await
         .map_err(|err| err.to_string())?;
 
-        for (sh, hex, next_status) in updates {
+        session.last_seen_block = next_seen_block;
+        for (sh, hex, next_status, next_unconfirmed, status_changed) in updates {
             if let Some(entry) = session.scripthash_subs.get_mut(&sh) {
                 entry.1 = next_status.clone();
+                entry.2 = next_unconfirmed;
             }
-            let notif = json!({
-                "jsonrpc": "2.0",
-                "method": "blockchain.scripthash.subscribe",
-                "params": [hex, next_status],
-            });
-            write_json_line(stream, &notif).await?;
+            if status_changed {
+                let notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "blockchain.scripthash.subscribe",
+                    "params": [hex, next_status],
+                });
+                write_json_line(stream, &notif).await?;
+            }
         }
     }
 
@@ -1140,10 +2114,20 @@ async fn process_electrum_line<S: KeyValueStore + Send + Sync + 'static>(
     line: &str,
     ctx: &Arc<ElectrumContext<S>>,
     session: &mut ElectrumSessionState,
+    conn_cost_bucket: &mut CostBucket,
+    ip_cost_tracker: &PerIpCostTracker,
+    client_ip: IpAddr,
 ) -> Option<Value> {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(val) => val,
         Err(_) => {
+            if !consume_request_cost(conn_cost_bucket, ip_cost_tracker, client_ip, 1.0) {
+                return Some(jsonrpc_error(
+                    Value::Null,
+                    ELECTRUM_SERVER_ERROR,
+                    "rate limit exceeded; slow down requests",
+                ));
+            }
             return Some(jsonrpc_error(
                 Value::Null,
                 JSONRPC_PARSE_ERROR,
@@ -1170,7 +2154,16 @@ async fn process_electrum_line<S: KeyValueStore + Send + Sync + 'static>(
             }
             let mut responses = Vec::with_capacity(items.len());
             for item in items {
-                if let Some(resp) = dispatch_electrum_object(item, ctx, session).await {
+                if let Some(resp) = dispatch_electrum_object(
+                    item,
+                    ctx,
+                    session,
+                    conn_cost_bucket,
+                    ip_cost_tracker,
+                    client_ip,
+                )
+                .await
+                {
                     responses.push(resp);
                 }
             }
@@ -1180,7 +2173,17 @@ async fn process_electrum_line<S: KeyValueStore + Send + Sync + 'static>(
                 Some(Value::Array(responses))
             }
         }
-        Value::Object(_) => dispatch_electrum_object(parsed, ctx, session).await,
+        Value::Object(_) => {
+            dispatch_electrum_object(
+                parsed,
+                ctx,
+                session,
+                conn_cost_bucket,
+                ip_cost_tracker,
+                client_ip,
+            )
+            .await
+        }
         _ => Some(jsonrpc_error(
             Value::Null,
             JSONRPC_INVALID_REQUEST,
@@ -1193,6 +2196,9 @@ async fn dispatch_electrum_object<S: KeyValueStore + Send + Sync + 'static>(
     raw: Value,
     ctx: &Arc<ElectrumContext<S>>,
     session: &mut ElectrumSessionState,
+    conn_cost_bucket: &mut CostBucket,
+    ip_cost_tracker: &PerIpCostTracker,
+    client_ip: IpAddr,
 ) -> Option<Value> {
     let Some(obj) = raw.as_object() else {
         return Some(jsonrpc_error(
@@ -1226,6 +2232,19 @@ async fn dispatch_electrum_object<S: KeyValueStore + Send + Sync + 'static>(
         }
     };
 
+    let cost = electrum_method_cost(&method, &params);
+    if !consume_request_cost(conn_cost_bucket, ip_cost_tracker, client_ip, cost) {
+        return if has_id {
+            Some(jsonrpc_error(
+                id,
+                ELECTRUM_SERVER_ERROR,
+                "rate limit exceeded; slow down requests",
+            ))
+        } else {
+            None
+        };
+    }
+
     let ctx_clone = Arc::clone(ctx);
     let method_for_task = method.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -1257,7 +2276,13 @@ async fn dispatch_electrum_object<S: KeyValueStore + Send + Sync + 'static>(
 enum SessionEffect {
     None,
     SubscribeHeaders(i32, Hash256),
-    SubscribeScripthash([u8; 32], String, Option<String>),
+    SubscribeScripthash(
+        [u8; 32],
+        String,
+        Option<String>,
+        bool,
+        Option<(i32, Hash256)>,
+    ),
     UnsubscribeScripthash([u8; 32]),
 }
 
@@ -1270,13 +2295,19 @@ fn apply_session_effect(
         SessionEffect::SubscribeHeaders(height, hash) => {
             session.headers_subscribed = true;
             session.last_header_tip = Some((height, hash));
+            session.last_seen_block = Some((height, hash));
             None
         }
-        SessionEffect::SubscribeScripthash(sh, hex, status) => {
+        SessionEffect::SubscribeScripthash(sh, hex, status, has_unconfirmed, tip) => {
+            if session.last_seen_block.is_none() {
+                session.last_seen_block = tip;
+            }
             if session.scripthash_subs.contains_key(&sh)
                 || session.scripthash_subs.len() < MAX_SCRIPTHASH_SUBSCRIPTIONS_PER_CONN
             {
-                session.scripthash_subs.insert(sh, (hex, status));
+                session
+                    .scripthash_subs
+                    .insert(sh, (hex, status, has_unconfirmed));
             }
             None
         }
@@ -1479,12 +2510,12 @@ fn execute_electrum_method<S: KeyValueStore>(
             } else {
                 0
             };
-            let best_height = ctx
+            let best_tip = ctx
                 .chainstate
                 .best_block()
                 .map_err(|err| (JSONRPC_INTERNAL_ERROR, err.to_string()))?
-                .map(|tip| tip.height)
                 .ok_or_else(|| (ELECTRUM_SERVER_ERROR, "no best block".to_string()))?;
+            let best_height = best_tip.height;
             if height > best_height {
                 return Err((
                     ELECTRUM_SERVER_ERROR,
@@ -1513,13 +2544,9 @@ fn execute_electrum_method<S: KeyValueStore>(
             if cp_height == 0 {
                 return Ok((Value::String(header_hex), SessionEffect::None));
             }
-            let (branch, root) = build_header_checkpoint_proof(
-                ctx.chainstate.as_ref(),
-                height,
-                cp_height,
-                best_height,
-            )
-            .map_err(|err| err.to_electrum_error())?;
+            let (branch, root) =
+                build_header_checkpoint_proof(ctx, height, cp_height, best_height, best_tip.hash)
+                    .map_err(|err| err.to_electrum_error())?;
             Ok((
                 json!({
                     "header": header_hex,
@@ -1545,12 +2572,11 @@ fn execute_electrum_method<S: KeyValueStore>(
                 0
             };
             let capped_count = requested_count.min(MAX_BLOCK_HEADERS_COUNT);
-            let best_height = ctx
+            let best_tip = ctx
                 .chainstate
                 .best_block()
-                .map_err(|err| (JSONRPC_INTERNAL_ERROR, err.to_string()))?
-                .map(|tip| tip.height)
-                .unwrap_or(-1);
+                .map_err(|err| (JSONRPC_INTERNAL_ERROR, err.to_string()))?;
+            let best_height = best_tip.as_ref().map(|tip| tip.height).unwrap_or(-1);
 
             let mut concat_bytes = Vec::new();
             let mut actual_count = 0usize;
@@ -1583,12 +2609,17 @@ fn execute_electrum_method<S: KeyValueStore>(
             obj.insert("max".to_string(), json!(MAX_BLOCK_HEADERS_COUNT));
 
             if cp_height > 0 && actual_count > 0 {
+                let tip_hash = best_tip
+                    .as_ref()
+                    .map(|tip| tip.hash)
+                    .ok_or_else(|| (ELECTRUM_SERVER_ERROR, "no best block".to_string()))?;
                 let last_height = start_height + (actual_count as i32) - 1;
                 let (branch, root) = build_header_checkpoint_proof(
-                    ctx.chainstate.as_ref(),
+                    ctx,
                     last_height,
                     cp_height,
                     best_height,
+                    tip_hash,
                 )
                 .map_err(|err| err.to_electrum_error())?;
                 obj.insert("branch".to_string(), json!(branch));
@@ -1652,12 +2683,22 @@ fn execute_electrum_method<S: KeyValueStore>(
             let (sh, hex) = parse_scripthash_param(params, method)?;
             let history =
                 query_scripthash_history(ctx, &sh).map_err(|err| err.to_electrum_error())?;
+            let has_unconfirmed = history.iter().any(|item| item.height <= 0);
             let status = compute_scripthash_status(&history);
+            let tip = ctx
+                .chainstate
+                .best_block()
+                .ok()
+                .flatten()
+                .map(|t| (t.height, t.hash));
             let value = match &status {
                 Some(digest) => Value::String(digest.clone()),
                 None => Value::Null,
             };
-            Ok((value, SessionEffect::SubscribeScripthash(sh, hex, status)))
+            Ok((
+                value,
+                SessionEffect::SubscribeScripthash(sh, hex, status, has_unconfirmed, tip),
+            ))
         }
         "blockchain.scripthash.unsubscribe" => {
             let (sh, _) = parse_scripthash_param(params, method)?;
@@ -2186,24 +3227,47 @@ fn format_esplora_address_txs<S: KeyValueStore>(
         }
     }
 
-    // Confirmed transactions (newest block first, capped at MAX_ESPLORA_ADDRESS_CONFIRMED_TXS).
+    // Confirmed transactions (newest block first, bounded stream retaining at most
+    // MAX_ESPLORA_ADDRESS_CONFIRMED_TXS while rejecting addresses exceeding MAX_SCRIPTHASH_HISTORY_ITEMS).
     let index_key = index_key_from_scripthash(scripthash);
-    let deltas = ctx
+    let mut recent_confirmed: BTreeSet<(u32, u32, Hash256)> = BTreeSet::new();
+    let mut last_tx: Option<(u32, u32, Hash256)> = None;
+    let mut distinct_txs = 0usize;
+    let mut scanned_deltas = 0usize;
+    let mut limit_exceeded = false;
+    let mut visitor = |delta: fluxd_chainstate::address_deltas::AddressDeltaEntry| {
+        scanned_deltas = scanned_deltas.saturating_add(1);
+        if scanned_deltas > MAX_SCRIPTHASH_DELTA_SCAN {
+            limit_exceeded = true;
+            return Err(StoreError::Backend(String::new()));
+        }
+        let key = (delta.height, delta.tx_index, delta.txid);
+        if last_tx != Some(key) {
+            distinct_txs = distinct_txs.saturating_add(1);
+            if distinct_txs > MAX_SCRIPTHASH_HISTORY_ITEMS {
+                limit_exceeded = true;
+                return Err(StoreError::Backend(String::new()));
+            }
+            last_tx = Some(key);
+            recent_confirmed.insert(key);
+            if recent_confirmed.len() > MAX_ESPLORA_ADDRESS_CONFIRMED_TXS {
+                let _ = recent_confirmed.pop_first();
+            }
+        }
+        Ok(())
+    };
+    let scan_res = ctx
         .chainstate
-        .address_deltas_by_script_hash(&index_key)
-        .map_err(|err| QueryError::Internal(err.to_string()))?;
-
-    let mut confirmed_txs: BTreeSet<(u32, u32, Hash256)> = BTreeSet::new();
-    for delta in deltas {
-        confirmed_txs.insert((delta.height, delta.tx_index, delta.txid));
+        .for_each_address_delta_by_script_hash(&index_key, &mut visitor);
+    if limit_exceeded {
+        return Err(QueryError::LimitExceeded(format!(
+            "scripthash history exceeds server limit of {MAX_SCRIPTHASH_HISTORY_ITEMS} transactions"
+        )));
     }
+    scan_res.map_err(|err| QueryError::Internal(err.to_string()))?;
 
     let mut block_cache: HashMap<i32, (Hash256, Block)> = HashMap::new();
-    for (height_u32, tx_index, _txid) in confirmed_txs
-        .into_iter()
-        .rev()
-        .take(MAX_ESPLORA_ADDRESS_CONFIRMED_TXS)
-    {
+    for (height_u32, tx_index, _txid) in recent_confirmed.into_iter().rev() {
         let height = height_u32 as i32;
         if let std::collections::hash_map::Entry::Vacant(slot) = block_cache.entry(height) {
             let Some(block_hash) = ctx
@@ -2553,9 +3617,14 @@ pub async fn serve_esplora_with_listener<S: KeyValueStore + Send + Sync + 'stati
         .local_addr()
         .map_err(|err| format!("esplora local_addr failed: {err}"))?;
     let conn_limit = Arc::new(Semaphore::new(MAX_ESPLORA_CONNECTIONS));
+    let ip_conn_tracker = Arc::new(PerIpConnTracker::new(MAX_ESPLORA_CONNS_PER_IP));
+    let ip_cost_tracker = Arc::new(PerIpCostTracker::new(
+        ESPLORA_IP_COST_BUCKET_MAX,
+        ESPLORA_IP_COST_REFILL_PER_SEC,
+    ));
 
     loop {
-        let stream = tokio::select! {
+        let (stream, remote_addr) = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -2564,7 +3633,7 @@ pub async fn serve_esplora_with_listener<S: KeyValueStore + Send + Sync + 'stati
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _)) => stream,
+                    Ok(pair) => pair,
                     Err(err) => {
                         log_warn!("esplora accept failed: {err}");
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2577,10 +3646,27 @@ pub async fn serve_esplora_with_listener<S: KeyValueStore + Send + Sync + 'stati
             drop(stream);
             continue;
         };
+        let client_ip = canonical_ip(remote_addr.ip());
+        let Some(ip_permit) = PerIpConnPermit::try_acquire(Arc::clone(&ip_conn_tracker), client_ip)
+        else {
+            log_debug!(
+                "refusing esplora connection from {}: per-IP limit ({}) reached",
+                client_ip,
+                MAX_ESPLORA_CONNS_PER_IP
+            );
+            drop(permit);
+            drop(stream);
+            continue;
+        };
         let ctx = Arc::clone(&ctx);
+        let ip_cost_tracker = Arc::clone(&ip_cost_tracker);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) = handle_esplora_http_connection(stream, bound_addr, ctx).await {
+            let _ip_permit = ip_permit;
+            if let Err(err) =
+                handle_esplora_http_connection(stream, client_ip, bound_addr, ctx, ip_cost_tracker)
+                    .await
+            {
                 log_debug!("esplora connection error: {err}");
             }
         });
@@ -2591,8 +3677,10 @@ pub async fn serve_esplora_with_listener<S: KeyValueStore + Send + Sync + 'stati
 
 async fn handle_esplora_http_connection<S: KeyValueStore + Send + Sync + 'static>(
     mut stream: TcpStream,
+    client_ip: IpAddr,
     bound_addr: SocketAddr,
     ctx: Arc<ElectrumContext<S>>,
+    ip_cost_tracker: Arc<PerIpCostTracker>,
 ) -> Result<(), String> {
     let parsed = match read_http_request_bounded(
         &mut stream,
@@ -2632,6 +3720,15 @@ async fn handle_esplora_http_connection<S: KeyValueStore + Send + Sync + 'static
     } else {
         parsed.path.clone()
     };
+    let cost = esplora_route_cost(&parsed.method, &stripped);
+    if !ip_cost_tracker.try_consume_at(client_ip, cost, Instant::now()) {
+        let bytes = format_http_response(&EsploraResponse::too_many_requests(
+            "rate limit exceeded; slow down requests",
+        ));
+        let _ = tokio::time::timeout(ESPLORA_IO_TIMEOUT, stream.write_all(&bytes)).await;
+        let _ = tokio::time::timeout(ESPLORA_IO_TIMEOUT, stream.shutdown()).await;
+        return Ok(());
+    }
     let method = parsed.method;
     let body = parsed.body;
     let resp = tokio::task::spawn_blocking(move || {
@@ -3219,6 +4316,8 @@ mod tests {
             chain_params: params,
             tx_announce,
             block_announce,
+            header_cp_cache: Arc::new(HeaderCheckpointCache::default()),
+            touched_cache: Arc::new(TouchedScripthashCache::default()),
         });
 
         TestFixture {
@@ -4139,5 +5238,490 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         handle.await.expect("join").expect("clean shutdown");
+    }
+
+    #[test]
+    fn electrum_and_esplora_enforce_scripthash_utxo_and_history_caps() {
+        use fluxd_chainstate::address_index::address_outpoint_key_with_script_hash;
+        use fluxd_storage::Column;
+
+        let fixture = build_regtest_fixture(ChainStateOptions::full());
+
+        // 1. Seed MAX_SCRIPTHASH_UTXOS + 1 outpoints for a synthetic script -> must fail bounded.
+        let utxo_script = p2pkh_script([0xaa; 20]);
+        let utxo_sh = scripthash_from_script_pubkey(&utxo_script);
+        let utxo_sh_hex = encode_hex(&utxo_sh);
+        let utxo_index_key = index_key_from_scripthash(&utxo_sh);
+        let mut utxo_batch = WriteBatch::new();
+        for i in 0..=(MAX_SCRIPTHASH_UTXOS as u32) {
+            let mut txid = [0u8; 32];
+            txid[..4].copy_from_slice(&i.to_le_bytes());
+            let op = OutPoint {
+                hash: txid,
+                index: 0,
+            };
+            let key = address_outpoint_key_with_script_hash(&utxo_index_key, &op);
+            utxo_batch.put(Column::AddressOutpoint, key, []);
+        }
+        fixture
+            .ctx
+            .chainstate
+            .commit_batch(utxo_batch)
+            .expect("commit oversized utxo index");
+
+        let unspent_err = execute_electrum_method(
+            fixture.ctx.as_ref(),
+            "blockchain.scripthash.listunspent",
+            &[Value::String(utxo_sh_hex.clone())],
+        )
+        .expect_err("listunspent must enforce MAX_SCRIPTHASH_UTXOS");
+        assert_eq!(unspent_err.0, ELECTRUM_SERVER_ERROR);
+        assert!(unspent_err.1.contains(&MAX_SCRIPTHASH_UTXOS.to_string()));
+
+        let bal_err = execute_electrum_method(
+            fixture.ctx.as_ref(),
+            "blockchain.scripthash.get_balance",
+            &[Value::String(utxo_sh_hex.clone())],
+        )
+        .expect_err("get_balance must enforce MAX_SCRIPTHASH_UTXOS");
+        assert_eq!(bal_err.0, ELECTRUM_SERVER_ERROR);
+
+        let esplora_utxo_err = handle_esplora_route(
+            "GET",
+            &format!("/scripthash/{utxo_sh_hex}/utxo"),
+            &[],
+            fixture.ctx.as_ref(),
+        );
+        assert_eq!(esplora_utxo_err.status, "413 Payload Too Large");
+
+        // 2. Seed MAX_SCRIPTHASH_HISTORY_ITEMS + 1 distinct confirmed txs in AddressDelta.
+        let hist_script = p2pkh_script([0xbb; 20]);
+        let hist_sh = scripthash_from_script_pubkey(&hist_script);
+        let hist_sh_hex = encode_hex(&hist_sh);
+        let hist_index_key = index_key_from_scripthash(&hist_sh);
+        let mut hist_batch = WriteBatch::new();
+        for i in 0..=(MAX_SCRIPTHASH_HISTORY_ITEMS as u32) {
+            let mut key = [0u8; 77];
+            key[..32].copy_from_slice(&hist_index_key);
+            key[32..36].copy_from_slice(&1u32.to_be_bytes());
+            key[36..40].copy_from_slice(&i.to_be_bytes());
+            key[40..44].copy_from_slice(&i.to_le_bytes());
+            key[72..76].copy_from_slice(&0u32.to_le_bytes());
+            key[76] = 0;
+            hist_batch.put(Column::AddressDelta, key, 1_000i64.to_le_bytes());
+        }
+        fixture
+            .ctx
+            .chainstate
+            .commit_batch(hist_batch)
+            .expect("commit oversized history index");
+
+        let hist_err = execute_electrum_method(
+            fixture.ctx.as_ref(),
+            "blockchain.scripthash.get_history",
+            &[Value::String(hist_sh_hex.clone())],
+        )
+        .expect_err("get_history must enforce MAX_SCRIPTHASH_HISTORY_ITEMS");
+        assert_eq!(hist_err.0, ELECTRUM_SERVER_ERROR);
+        assert!(hist_err
+            .1
+            .contains(&MAX_SCRIPTHASH_HISTORY_ITEMS.to_string()));
+
+        let sub_err = execute_electrum_method(
+            fixture.ctx.as_ref(),
+            "blockchain.scripthash.subscribe",
+            &[Value::String(hist_sh_hex.clone())],
+        )
+        .expect_err("subscribe must enforce MAX_SCRIPTHASH_HISTORY_ITEMS");
+        assert_eq!(sub_err.0, ELECTRUM_SERVER_ERROR);
+
+        let esplora_stats_err = handle_esplora_route(
+            "GET",
+            &format!("/scripthash/{hist_sh_hex}"),
+            &[],
+            fixture.ctx.as_ref(),
+        );
+        assert_eq!(esplora_stats_err.status, "413 Payload Too Large");
+
+        let esplora_txs_err = handle_esplora_route(
+            "GET",
+            &format!("/scripthash/{hist_sh_hex}/txs"),
+            &[],
+            fixture.ctx.as_ref(),
+        );
+        assert_eq!(esplora_txs_err.status, "413 Payload Too Large");
+    }
+
+    #[tokio::test]
+    async fn electrum_per_ip_conn_cap_and_request_cost_budget_enforced() {
+        // Verify IPv4-mapped IPv6 canonicalization.
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let v4_mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(canonical_ip(v4_mapped), v4);
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(canonical_ip(v6), v6);
+
+        let fixture = build_regtest_fixture(ChainStateOptions::full());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_ctx = Arc::clone(&fixture.ctx);
+        let handle = tokio::spawn(async move {
+            serve_electrum_with_options(
+                listener,
+                server_ctx,
+                Duration::from_secs(30),
+                Duration::from_millis(50),
+                MAX_ELECTRUM_CONNS_PER_IP,
+                shutdown_rx,
+            )
+            .await
+        });
+
+        // Open MAX_ELECTRUM_CONNS_PER_IP (8) active connections and verify each is live.
+        let mut active = Vec::with_capacity(MAX_ELECTRUM_CONNS_PER_IP);
+        for idx in 0..MAX_ELECTRUM_CONNS_PER_IP {
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let resp = send_rpc_line(
+                &mut write_half,
+                &mut reader,
+                &format!(r#"{{"jsonrpc":"2.0","id":{idx},"method":"server.ping"}}"#),
+            )
+            .await;
+            assert!(resp["result"].is_null());
+            active.push((reader, write_half));
+        }
+
+        // 9th concurrent connection from the same IP must be refused/closed cleanly.
+        let extra = TcpStream::connect(addr).await.expect("tcp dial 9th");
+        let (extra_r, mut extra_w) = extra.into_split();
+        let mut extra_reader = BufReader::new(extra_r);
+        let _ = extra_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"server.ping\"}\n")
+            .await;
+        let mut extra_line = String::new();
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            extra_reader.read_line(&mut extra_line),
+        )
+        .await
+        .expect("9th conn should close promptly");
+        match read_res {
+            Ok(0) | Err(_) => {}
+            Ok(_) => panic!(
+                "expected 9th connection over per-IP limit to be rejected, got: {extra_line}"
+            ),
+        }
+
+        // Dropping one active connection frees a per-IP slot.
+        let (mut reader0, mut writer0) = active.remove(0);
+        drop(active);
+
+        // Bursting expensive calls exceeding ELECTRUM_CONN_COST_BUCKET_MAX (200) triggers rate limit.
+        let expensive_batch: Vec<String> = (0..50)
+            .map(|i| {
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{i},"method":"blockchain.scripthash.get_history","params":["{}"]}}"#,
+                    fixture.scripthash_a
+                )
+            })
+            .collect();
+        let batch_line = format!("[{}]", expensive_batch.join(","));
+        let batch_resp = send_rpc_line(&mut writer0, &mut reader0, &batch_line).await;
+        let arr = batch_resp.as_array().expect("batch array");
+        assert_eq!(arr.len(), 50);
+        assert!(arr[0].get("result").is_some(), "early items must succeed");
+        let rate_limited_count = arr
+            .iter()
+            .filter(|item| {
+                item.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|msg| msg.contains("rate limit"))
+            })
+            .count();
+        assert!(
+            rate_limited_count >= 5,
+            "expected tail of 50x5=250 cost batch to hit 200-unit budget, got {rate_limited_count} rate-limited"
+        );
+
+        let _ = shutdown_tx.send(true);
+        handle.await.expect("join").expect("clean shutdown");
+    }
+
+    #[test]
+    fn electrum_subscriptions_are_targeted_to_touched_scripthashes_only() {
+        let fixture = build_regtest_fixture(ChainStateOptions::full());
+
+        // Build a subscription set containing script_a, script_b, and 50 unrelated scripthashes.
+        let sh_a = parse_electrum_scripthash(&fixture.scripthash_a).unwrap();
+        let sh_b = parse_electrum_scripthash(&fixture.scripthash_b).unwrap();
+        let tip = fixture.ctx.chainstate.best_block().unwrap().unwrap();
+        let mut subs: HashMap<[u8; 32], (String, Option<String>, bool)> = HashMap::new();
+        subs.insert(sh_a, (fixture.scripthash_a.clone(), None, false));
+        subs.insert(sh_b, (fixture.scripthash_b.clone(), None, false));
+        for idx in 1u8..=50 {
+            let unrelated_script = p2pkh_script([idx.wrapping_add(0x40); 20]);
+            let sh = scripthash_from_script_pubkey(&unrelated_script);
+            subs.insert(sh, (encode_hex(&sh), None, false));
+        }
+
+        // Insert a mempool tx spending script_b's confirmed UTXO and paying script_a.
+        let mp_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: fixture.spend_txid,
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 95_000,
+                script_pubkey: fixture.script_a.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let mp_hex = encode_hex(&mp_tx.consensus_encode().unwrap());
+        let mp_txid = broadcast_raw_tx_hex(fixture.ctx.as_ref(), &mp_hex).expect("broadcast");
+
+        let (affected, _) = select_affected_subscriptions(
+            fixture.ctx.as_ref(),
+            &subs,
+            Some((tip.height, tip.hash)),
+            &[],
+            &[mp_txid],
+            false,
+        );
+        let affected_set: HashSet<[u8; 32]> = affected.into_iter().collect();
+        assert_eq!(affected_set.len(), 2);
+        assert!(affected_set.contains(&sh_a));
+        assert!(affected_set.contains(&sh_b));
+
+        // An unrelated mempool tx touching none of the 52 subscriptions selects 0 candidates.
+        let unrelated_out = p2pkh_script([0xee; 20]);
+        let unrelated_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0xdd; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 10_000,
+                script_pubkey: unrelated_out,
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let unrelated_txid = unrelated_tx.txid().unwrap();
+        let unrelated_raw = unrelated_tx.consensus_encode().unwrap();
+        let unrelated_len = unrelated_raw.len();
+        fixture
+            .ctx
+            .mempool
+            .lock()
+            .unwrap()
+            .insert(crate::mempool::MempoolEntry {
+                txid: unrelated_txid,
+                tx: unrelated_tx,
+                raw: unrelated_raw,
+                time: 1_700_000_050,
+                height: 102,
+                fee: 1_000,
+                value_in: 11_000,
+                modified_size: unrelated_len,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints: vec![OutPoint {
+                    hash: [0xdd; 32],
+                    index: 0,
+                }],
+                parents: Vec::new(),
+                sigops: 1,
+            })
+            .expect("insert unrelated tx");
+        let (none_affected, _) = select_affected_subscriptions(
+            fixture.ctx.as_ref(),
+            &subs,
+            Some((tip.height, tip.hash)),
+            &[],
+            &[unrelated_txid],
+            false,
+        );
+        assert!(none_affected.is_empty());
+    }
+
+    #[test]
+    fn header_checkpoint_proof_cache_hits_matches_direct_and_invalidates_on_tip_change() {
+        let fixture = build_regtest_fixture(ChainStateOptions::full());
+
+        // 1. First proof for cp_height=100 misses cache; second proof for a different target
+        //    height with the same cp_height hits cache and matches direct merkle calculation.
+        let tip = fixture.ctx.chainstate.best_block().unwrap().unwrap();
+        let (branch1, root1) =
+            build_header_checkpoint_proof(fixture.ctx.as_ref(), 10, 100, tip.height, tip.hash)
+                .expect("cp proof 1");
+        assert!(!branch1.is_empty());
+        assert_eq!(fixture.ctx.header_cp_cache.stats(), (0, 1, 1));
+
+        let (branch2, root2) =
+            build_header_checkpoint_proof(fixture.ctx.as_ref(), 42, 100, tip.height, tip.hash)
+                .expect("cp proof 2");
+        assert_eq!(fixture.ctx.header_cp_cache.stats(), (1, 1, 1));
+        assert_eq!(root1, root2);
+
+        // Verify bit-for-bit equality with uncached compute_merkle_branch (including odd cp_height=99).
+        let hashes_100: Vec<Hash256> = (0..=100)
+            .map(|h| fixture.ctx.chainstate.height_hash(h).unwrap().unwrap())
+            .collect();
+        let (direct_branch, direct_root) = compute_merkle_branch(&hashes_100, 42).unwrap();
+        assert_eq!(root2, hash256_to_hex(&direct_root));
+        assert_eq!(
+            branch2,
+            direct_branch.iter().map(hash256_to_hex).collect::<Vec<_>>()
+        );
+
+        let (branch_odd, root_odd) =
+            build_header_checkpoint_proof(fixture.ctx.as_ref(), 99, 99, tip.height, tip.hash)
+                .expect("odd cp proof");
+        let (direct_odd_branch, direct_odd_root) =
+            compute_merkle_branch(&hashes_100[..=99], 99).unwrap();
+        assert_eq!(root_odd, hash256_to_hex(&direct_odd_root));
+        assert_eq!(
+            branch_odd,
+            direct_odd_branch
+                .iter()
+                .map(hash256_to_hex)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fixture.ctx.header_cp_cache.stats(), (1, 2, 2));
+
+        // 2. Connecting a new block advances tip_hash and invalidates prior (cp_height, tip_hash) key.
+        let tip_entry = fixture
+            .ctx
+            .chainstate
+            .header_entry(&tip.hash)
+            .unwrap()
+            .unwrap();
+        let next_height = tip.height + 1;
+        let next_time = tip_entry
+            .time
+            .saturating_add(fixture.ctx.chain_params.consensus.pow_target_spacing.max(1) as u32);
+        let next_bits = fixture
+            .ctx
+            .chainstate
+            .next_work_required_bits(
+                &tip.hash,
+                next_height,
+                next_time as i64,
+                &fixture.ctx.chain_params.consensus,
+            )
+            .unwrap();
+        let cb = build_regtest_coinbase(
+            next_height,
+            p2pkh_script([0x77; 20]),
+            0,
+            fixture.ctx.chain_params.as_ref(),
+        );
+        let cb_txid = cb.txid().unwrap();
+        let next_header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: tip.hash,
+            merkle_root: cb_txid,
+            final_sapling_root: fixture.ctx.chainstate.sapling_root().unwrap(),
+            time: next_time,
+            bits: next_bits,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let mut hb = WriteBatch::new();
+        fixture
+            .ctx
+            .chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&next_header),
+                &fixture.ctx.chain_params.consensus,
+                &mut hb,
+                false,
+            )
+            .unwrap();
+        fixture.ctx.chainstate.commit_batch(hb).unwrap();
+        let next_block = Block {
+            header: next_header,
+            transactions: vec![cb],
+        };
+        let next_bytes = next_block.consensus_encode().unwrap();
+        let b_next = fixture
+            .ctx
+            .chainstate
+            .connect_block(
+                &next_block,
+                next_height,
+                fixture.ctx.chain_params.as_ref(),
+                &fixture.ctx.mempool_flags,
+                true,
+                None,
+                None,
+                Some(next_bytes.as_slice()),
+                None,
+            )
+            .unwrap();
+        fixture.ctx.chainstate.commit_batch(b_next).unwrap();
+
+        let new_tip = fixture.ctx.chainstate.best_block().unwrap().unwrap();
+        assert_ne!(new_tip.hash, tip.hash);
+        let (_, root_after_tip) = build_header_checkpoint_proof(
+            fixture.ctx.as_ref(),
+            42,
+            100,
+            new_tip.height,
+            new_tip.hash,
+        )
+        .expect("cp proof after tip advance");
+        assert_eq!(root_after_tip, root2);
+        assert_eq!(fixture.ctx.header_cp_cache.stats(), (1, 3, 3));
+
+        // 3. Bounded cache capacity evicts LRU entries cleanly.
+        let tiny_cache = HeaderCheckpointCache::new(2, 1024 * 1024);
+        let t = Arc::new(CachedHeaderMerkleTree::build(&hashes_100[..=4]));
+        tiny_cache.insert(4, [1u8; 32], Arc::clone(&t));
+        tiny_cache.insert(4, [2u8; 32], Arc::clone(&t));
+        assert!(tiny_cache.get(4, [1u8; 32]).is_some()); // touch [1u8; 32]
+        tiny_cache.insert(4, [3u8; 32], Arc::clone(&t)); // evicts [2u8; 32]
+        assert_eq!(tiny_cache.stats().2, 2);
+        assert!(tiny_cache.get(4, [1u8; 32]).is_some());
+        assert!(tiny_cache.get(4, [2u8; 32]).is_none());
     }
 }

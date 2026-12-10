@@ -430,6 +430,7 @@ struct Config {
     dashboard_addr: Option<SocketAddr>,
     electrum_addr: Option<SocketAddr>,
     esplora_addr: Option<SocketAddr>,
+    esplora_enabled: bool,
     db_cache_bytes: Option<u64>,
     db_write_buffer_bytes: Option<u64>,
     db_journal_bytes: Option<u64>,
@@ -3371,6 +3372,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         chain_params: Arc::clone(&params),
         tx_announce: tx_announce.clone(),
         block_announce: block_announce.clone(),
+        header_cp_cache: Arc::new(electrum::HeaderCheckpointCache::default()),
+        touched_cache: Arc::new(electrum::TouchedScripthashCache::default()),
     });
 
     let privacy_mode = config.tor || active_proxy.is_some();
@@ -3390,7 +3393,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             }
         }
     }
-    if (config.electrum_addr.is_some() || config.esplora_addr.is_some())
+    if (config.electrum_addr.is_some()
+        || config.esplora_addr.is_some()
+        || (dashboard_addr.is_some() && config.esplora_enabled))
         && (!chainstate.options().index_tx || !chainstate.options().index_address)
     {
         log_warn!(
@@ -3412,6 +3417,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
         let esplora_ctx = Arc::clone(&electrum_ctx);
+        let esplora_enabled = config.esplora_enabled;
         let dash_shutdown = shutdown_rx.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3435,6 +3441,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     backend,
                     start_time,
                     esplora_ctx,
+                    esplora_enabled,
                     dash_shutdown,
                 )
                 .await
@@ -12542,6 +12549,13 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             "ssprelayserver" | "ssp-relay-server" => push_kv("--ssp-relay-server"),
             "electrumaddr" | "electrum-addr" => push_kv("--electrum-addr"),
             "esploraaddr" | "esplora-addr" => push_kv("--esplora-addr"),
+            "esplora" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--esplora".to_string());
+                } else {
+                    out.push("--no-esplora".to_string());
+                }
+            }
             "watchfluxnode" | "watch-fluxnode" => push_kv("--watch-fluxnode"),
             "watchwebhook" | "watch-webhook" => push_kv("--watch-webhook"),
             "watchwebhookformat" | "watch-webhook-format" => push_kv("--watch-webhook-format"),
@@ -12727,6 +12741,8 @@ where
     let mut electrum_addr_set = false;
     let mut esplora_addr: Option<SocketAddr> = None;
     let mut esplora_addr_set = false;
+    let mut esplora_enabled = false;
+    let mut esplora_enabled_set = false;
     let mut db_cache_mb: u64 = DEFAULT_DB_CACHE_MB;
     let mut db_cache_set = false;
     let mut db_write_buffer_mb: u64 = DEFAULT_DB_WRITE_BUFFER_MB;
@@ -13922,6 +13938,14 @@ where
                 );
                 esplora_addr_set = true;
             }
+            "--esplora" => {
+                esplora_enabled = true;
+                esplora_enabled_set = true;
+            }
+            "--no-esplora" => {
+                esplora_enabled = false;
+                esplora_enabled_set = true;
+            }
             "--help" | "-h" => return Ok(CliAction::PrintHelp),
             "--help-all" | "--advanced-help" => return Ok(CliAction::PrintAdvancedHelp),
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
@@ -14139,6 +14163,21 @@ where
                         )
                     })?;
                     esplora_addr = Some(parsed);
+                }
+            }
+        }
+        if !esplora_enabled_set {
+            if let Some(values) = conf.get("esplora") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(v) => esplora_enabled = v,
+                        None => {
+                            return Err(format!(
+                                "invalid esplora value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -14964,6 +15003,7 @@ where
             "ssprelayserver",
             "electrumaddr",
             "esploraaddr",
+            "esplora",
             "watchfluxnode",
             "watchwebhook",
             "watchwebhookformat",
@@ -15373,6 +15413,7 @@ where
         dashboard_addr,
         electrum_addr,
         esplora_addr,
+        esplora_enabled,
         db_cache_bytes,
         db_write_buffer_bytes,
         db_journal_bytes,
@@ -15829,7 +15870,8 @@ fn usage() -> String {
         "  --verify-workers  Pre-validation worker threads (0 = auto)",
         "  --verify-queue  Pre-validation queue depth (0 = auto)",
         "  --shielded-workers  Shielded verification threads (0 = auto)",
-        "  --dashboard-addr  Bind dashboard HTTP server (disabled by default; also mounts /esplora/...)",
+        "  --dashboard-addr  Bind dashboard HTTP server (disabled by default)",
+        "  --esplora  Mount Esplora-compatible REST API routes under /esplora/... on the dashboard (disabled by default)",
         "  --electrum-addr  Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. 127.0.0.1:50001)",
         "  --esplora-addr  Bind standalone Esplora-compatible REST API server (e.g. 127.0.0.1:3000)",
         "  --watch-fluxnode  Watch a FluxNode (<txid>:<vout>, <ip>[:port], <t-addr>, or <label>=<spec>; repeatable)",
@@ -17894,6 +17936,7 @@ mod tests {
         };
         assert_eq!(cfg.electrum_addr, Some("127.0.0.1:50001".parse().unwrap()));
         assert_eq!(cfg.esplora_addr, Some("127.0.0.1:3000".parse().unwrap()));
+        assert!(!cfg.esplora_enabled);
 
         // CLI overrides flux.conf.
         let action2 = parse_args_from(
@@ -17903,6 +17946,7 @@ mod tests {
                 "--electrum-addr".to_string(),
                 "127.0.0.1:50002".to_string(),
                 "--esplora-addr=127.0.0.1:3001".to_string(),
+                "--esplora".to_string(),
                 "--headless".to_string(),
             ],
             false,
@@ -17913,6 +17957,38 @@ mod tests {
         };
         assert_eq!(cfg2.electrum_addr, Some("127.0.0.1:50002".parse().unwrap()));
         assert_eq!(cfg2.esplora_addr, Some("127.0.0.1:3001".parse().unwrap()));
+        assert!(cfg2.esplora_enabled);
+
+        // `esplora=1` in flux.conf opts in; CLI `--no-esplora` / `-esplora=0` overrides it back off.
+        fs::write(&conf_path, "esplora=1\n").unwrap();
+        let action3 = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "--headless".to_string(),
+            ],
+            false,
+        )
+        .expect("parse esplora=1 conf");
+        let CliAction::Run(cfg3) = action3 else {
+            panic!("expected Run");
+        };
+        assert!(cfg3.esplora_enabled);
+
+        let action4 = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "-esplora=0".to_string(),
+                "--headless".to_string(),
+            ],
+            false,
+        )
+        .expect("parse -esplora=0 override");
+        let CliAction::Run(cfg4) = action4 else {
+            panic!("expected Run");
+        };
+        assert!(!cfg4.esplora_enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }

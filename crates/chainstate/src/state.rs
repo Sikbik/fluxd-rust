@@ -6547,6 +6547,16 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(self.address_index.scan_by_script_hash(script_hash)?)
     }
 
+    pub fn for_each_address_outpoint_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+        visitor: &mut dyn FnMut(OutPoint) -> Result<(), StoreError>,
+    ) -> Result<(), ChainStateError> {
+        self.address_index
+            .for_each_by_script_hash(script_hash, visitor)?;
+        Ok(())
+    }
+
     /// Scans the live UTXO set (`Column::Utxo`) for all unspent outputs matching any
     /// `script_pubkey` in `scripts` without requiring `addressindex` to be enabled.
     pub fn scan_utxos_for_scripts(

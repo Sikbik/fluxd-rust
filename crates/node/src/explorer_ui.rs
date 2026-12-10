@@ -69,6 +69,17 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
 /// Extracts and percent-decodes a single query parameter from a URL query string.
 ///
 /// Caps raw encoded value length before decoding to avoid unbounded allocations.
@@ -83,9 +94,11 @@ pub fn parse_query_param(query: Option<&str>, key: &str) -> Option<String> {
             None => (pair, ""),
         };
         if k == key {
-            // Bound raw percent-encoded length before decoding (3x max decoded size + margin).
-            if v.len() > MAX_SEARCH_QUERY_BYTES * 4 {
-                return Some(v[..MAX_SEARCH_QUERY_BYTES * 4].to_string());
+            // Bound raw percent-encoded length before decoding (3x max decoded size + margin),
+            // staying on a valid UTF-8 char boundary so multi-byte input can never panic.
+            let max_raw_bytes = MAX_SEARCH_QUERY_BYTES * 4;
+            if v.len() > max_raw_bytes {
+                return Some(truncate_utf8_bytes(v, max_raw_bytes).to_string());
             }
             return Some(percent_decode(v));
         }
@@ -1064,15 +1077,24 @@ fn build_address_search_json<S: KeyValueStore>(
     let mut mempool_txids: Vec<(u64, Hash256)> = Vec::new();
 
     {
+        let scripthash = crate::electrum::scripthash_from_script_pubkey(script_pubkey);
         let guard = mempool
             .lock()
             .map_err(|_| "mempool lock poisoned".to_string())?;
+        let mut candidate_txids: HashSet<Hash256> = HashSet::new();
+        if let Some(txids) = guard.txids_for_scripthash(&scripthash) {
+            candidate_txids.extend(txids.iter().copied());
+        }
         for outpoint in confirmed_utxos.keys() {
-            if guard.is_spent(outpoint) {
+            if let Some(spender) = guard.spender(outpoint) {
                 mempool_spent.insert(outpoint.clone());
+                candidate_txids.insert(spender);
             }
         }
-        for entry in guard.entries() {
+        for txid in candidate_txids {
+            let Some(entry) = guard.get(&txid) else {
+                continue;
+            };
             let mut touches = false;
             for (vout_idx, output) in entry.tx.vout.iter().enumerate() {
                 if output.script_pubkey.as_slice() == script_pubkey {
@@ -3604,6 +3626,73 @@ mod tests {
         assert_eq!(parse_recent_blocks_limit(Some("limit=999")).unwrap(), 50);
         assert_eq!(parse_recent_blocks_limit(Some("limit=0")).unwrap(), 0);
         assert!(parse_recent_blocks_limit(Some("limit=abc")).is_err());
+    }
+
+    #[test]
+    fn query_param_parser_never_panics_on_multibyte_utf8_boundaries() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_consensus::params::{chain_params, Network};
+        use fluxd_storage::memory::MemoryStore;
+
+        // 1. Multi-byte 3-byte char ('€'), lossy replacement ('\u{FFFD}'), and 4-byte emoji ('🚀')
+        //    straddling the exact MAX_SEARCH_QUERY_BYTES * 4 (= 512) byte truncation boundary.
+        let max_raw = MAX_SEARCH_QUERY_BYTES * 4;
+        for ch in ['€', '\u{FFFD}', '🚀'] {
+            let mut val = "a".repeat(max_raw - 1);
+            val.push(ch);
+            val.push_str("tail");
+            let query = format!("q={val}");
+            let parsed = parse_query_param(Some(&query), "q").expect("parsed query param");
+            assert!(parsed.len() <= max_raw);
+            assert!(parsed.len() > MAX_SEARCH_QUERY_BYTES);
+            assert_eq!(parsed, "a".repeat(max_raw - 1));
+
+            let limit_query = format!("limit={val}");
+            assert!(parse_recent_blocks_limit(Some(&limit_query)).is_err());
+        }
+
+        // 2. Repeating 3-byte UTF-8 sequence exceeding 512 bytes truncates cleanly on char boundary.
+        let repeated_3b = format!("q={}", "€".repeat(200));
+        let parsed_3b = parse_query_param(Some(&repeated_3b), "q").expect("parsed 3-byte repeat");
+        assert_eq!(parsed_3b.len(), 510);
+        assert!(parsed_3b.chars().all(|c| c == '€'));
+
+        // 3. 127 ASCII bytes + 3-byte / 4-byte UTF-8 char straddling MAX_SEARCH_QUERY_BYTES (128).
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-explorer-utf8-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+        let store = std::sync::Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&blocks_dir, 16 * 1024 * 1024).unwrap();
+        let undo = FlatFileStore::new_with_prefix(&blocks_dir, "undo", 16 * 1024 * 1024).unwrap();
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            store,
+            blocks,
+            undo,
+            100,
+            ChainStateOptions::standard(),
+        );
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let params = chain_params(Network::Regtest);
+
+        for ch in ['€', '🚀'] {
+            let mut near_cap = "a".repeat(MAX_SEARCH_QUERY_BYTES - 1);
+            near_cap.push(ch);
+            let q = format!("q={near_cap}");
+            let (status, body) = handle_search_query(&chainstate, &mempool, &params, Some(&q));
+            assert_eq!(status, "400 Bad Request");
+            assert!(body.contains("exceeds"));
+        }
+
+        // Oversized multi-byte query > 512 bytes also returns 400 Bad Request with zero panic.
+        let (status, body) =
+            handle_search_query(&chainstate, &mempool, &params, Some(&repeated_3b));
+        assert_eq!(status, "400 Bad Request");
+        assert!(body.contains("exceeds"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

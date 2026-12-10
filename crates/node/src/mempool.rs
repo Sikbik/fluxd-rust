@@ -227,6 +227,8 @@ pub struct Mempool {
     sprout_nullifiers: HashMap<Hash256, Hash256>,
     sapling_nullifiers: HashMap<Hash256, Hash256>,
     fluxnode_by_collateral: HashMap<OutPoint, Hash256>,
+    scripthash_txs: HashMap<[u8; 32], HashSet<Hash256>>,
+    tx_scripthashes: HashMap<Hash256, Vec<[u8; 32]>>,
     children: HashMap<Hash256, Vec<Hash256>>,
     prioritisations: HashMap<Hash256, Prioritisation>,
     orphans: HashMap<Hash256, OrphanTx>,
@@ -258,6 +260,8 @@ impl Mempool {
             sprout_nullifiers: HashMap::new(),
             sapling_nullifiers: HashMap::new(),
             fluxnode_by_collateral: HashMap::new(),
+            scripthash_txs: HashMap::new(),
+            tx_scripthashes: HashMap::new(),
             children: HashMap::new(),
             prioritisations: HashMap::new(),
             orphans: HashMap::new(),
@@ -276,6 +280,8 @@ impl Mempool {
         self.sprout_nullifiers.clear();
         self.sapling_nullifiers.clear();
         self.fluxnode_by_collateral.clear();
+        self.scripthash_txs.clear();
+        self.tx_scripthashes.clear();
         self.children.clear();
         self.prioritisations.clear();
         self.orphans.clear();
@@ -361,6 +367,64 @@ impl Mempool {
 
     pub fn entries(&self) -> impl Iterator<Item = &MempoolEntry> {
         self.entries.values()
+    }
+
+    /// Returns the set of mempool txids touching `scripthash` in outputs or unconfirmed
+    /// parent prevouts in O(1), avoiding full mempool scans under the global mutex.
+    pub fn txids_for_scripthash(&self, scripthash: &[u8; 32]) -> Option<&HashSet<Hash256>> {
+        self.scripthash_txs.get(scripthash)
+    }
+
+    /// Returns the indexed Electrum scripthashes touched by `txid` (outputs and unconfirmed
+    /// mempool parent prevouts).
+    pub fn scripthashes_for_tx(&self, txid: &Hash256) -> Option<&[[u8; 32]]> {
+        self.tx_scripthashes.get(txid).map(Vec::as_slice)
+    }
+
+    fn index_entry_scripthashes(&mut self, entry: &MempoolEntry) {
+        let mut touched: HashSet<[u8; 32]> = HashSet::new();
+        for output in &entry.tx.vout {
+            touched.insert(crate::electrum::scripthash_from_script_pubkey(
+                &output.script_pubkey,
+            ));
+        }
+        for input in &entry.tx.vin {
+            if let Some(prev) = self.prevout(&input.prevout) {
+                touched.insert(crate::electrum::scripthash_from_script_pubkey(
+                    &prev.script_pubkey,
+                ));
+            }
+        }
+        if touched.is_empty() {
+            return;
+        }
+        let mut list = Vec::with_capacity(touched.len());
+        for sh in touched {
+            self.scripthash_txs
+                .entry(sh)
+                .or_default()
+                .insert(entry.txid);
+            list.push(sh);
+        }
+        self.tx_scripthashes.insert(entry.txid, list);
+    }
+
+    fn unindex_entry_scripthashes(&mut self, txid: &Hash256) {
+        let Some(touched) = self.tx_scripthashes.remove(txid) else {
+            return;
+        };
+        for sh in touched {
+            let empty = match self.scripthash_txs.get_mut(&sh) {
+                Some(set) => {
+                    set.remove(txid);
+                    set.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                self.scripthash_txs.remove(&sh);
+            }
+        }
     }
 
     pub fn orphan_count(&self) -> usize {
@@ -714,6 +778,7 @@ impl Mempool {
         if let Some(collateral) = fluxnode_collateral {
             self.fluxnode_by_collateral.insert(collateral, entry.txid);
         }
+        self.index_entry_scripthashes(&entry);
         self.total_bytes = self.total_bytes.saturating_add(entry.raw.len());
         self.entries.insert(entry.txid, entry);
         for parent in parents {
@@ -825,6 +890,7 @@ impl Mempool {
         if let Some(collateral) = fluxnode_tx_collateral(&entry.tx) {
             self.fluxnode_by_collateral.insert(collateral.clone(), txid);
         }
+        self.index_entry_scripthashes(&entry);
         for &parent in &entry.parents {
             let children = self.children.entry(parent).or_default();
             if !children.contains(&txid) {
@@ -1108,6 +1174,7 @@ impl Mempool {
     pub fn remove(&mut self, txid: &Hash256) -> Option<MempoolEntry> {
         let entry = self.entries.remove(txid)?;
         self.total_bytes = self.total_bytes.saturating_sub(entry.raw.len());
+        self.unindex_entry_scripthashes(txid);
         for outpoint in &entry.spent_outpoints {
             if self.spent.get(outpoint) == Some(txid) {
                 self.spent.remove(outpoint);
@@ -4163,5 +4230,147 @@ mod security_tests {
             .expect_err("110 KiB ancestor package must be rejected");
         assert_eq!(err.kind, MempoolErrorKind::InvalidTransaction);
         assert!(err.message.contains("too-long-mempool-chain"));
+    }
+
+    #[test]
+    fn mempool_scripthash_secondary_index_tracks_insert_remove_and_clear() {
+        let mut pool = Mempool::new(64 * 1024 * 1024);
+        let script_a = vec![
+            0x76, 0xa9, 0x14, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x88, 0xac,
+        ];
+        let script_b = vec![
+            0x76, 0xa9, 0x14, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+            0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x88, 0xac,
+        ];
+        let sh_a = crate::electrum::scripthash_from_script_pubkey(&script_a);
+        let sh_b = crate::electrum::scripthash_from_script_pubkey(&script_b);
+
+        let parent_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![fluxd_primitives::transaction::TxIn {
+                prevout: OutPoint {
+                    hash: [0x01; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![fluxd_primitives::transaction::TxOut {
+                value: 50_000,
+                script_pubkey: script_a.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let parent_txid = parent_tx.txid().expect("parent txid");
+        let parent_raw = parent_tx.consensus_encode().expect("parent raw");
+        let parent_size = parent_raw.len();
+        pool.insert(MempoolEntry {
+            txid: parent_txid,
+            tx: parent_tx,
+            raw: parent_raw,
+            time: 1_700_000_000,
+            height: 100,
+            fee: 1_000,
+            value_in: 51_000,
+            modified_size: parent_size,
+            priority: 0.0,
+            was_clear_at_entry: true,
+            fee_delta: 0,
+            priority_delta: 0.0,
+            spent_outpoints: vec![OutPoint {
+                hash: [0x01; 32],
+                index: 0,
+            }],
+            parents: Vec::new(),
+            sigops: 1,
+        })
+        .expect("insert parent");
+
+        let child_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![fluxd_primitives::transaction::TxIn {
+                prevout: OutPoint {
+                    hash: parent_txid,
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![fluxd_primitives::transaction::TxOut {
+                value: 49_000,
+                script_pubkey: script_b.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let child_txid = child_tx.txid().expect("child txid");
+        let child_raw = child_tx.consensus_encode().expect("child raw");
+        let child_size = child_raw.len();
+        pool.insert(MempoolEntry {
+            txid: child_txid,
+            tx: child_tx,
+            raw: child_raw,
+            time: 1_700_000_001,
+            height: 100,
+            fee: 1_000,
+            value_in: 50_000,
+            modified_size: child_size,
+            priority: 0.0,
+            was_clear_at_entry: false,
+            fee_delta: 0,
+            priority_delta: 0.0,
+            spent_outpoints: vec![OutPoint {
+                hash: parent_txid,
+                index: 0,
+            }],
+            parents: vec![parent_txid],
+            sigops: 1,
+        })
+        .expect("insert child");
+
+        // Parent pays script_a; child spends script_a (unconfirmed parent) and pays script_b.
+        let txs_a = pool.txids_for_scripthash(&sh_a).expect("sh_a indexed");
+        assert_eq!(txs_a.len(), 2);
+        assert!(txs_a.contains(&parent_txid));
+        assert!(txs_a.contains(&child_txid));
+        let txs_b = pool.txids_for_scripthash(&sh_b).expect("sh_b indexed");
+        assert_eq!(txs_b.len(), 1);
+        assert!(txs_b.contains(&child_txid));
+
+        // Removing child cleans up sh_b completely and leaves only parent under sh_a.
+        assert!(pool.remove(&child_txid).is_some());
+        assert!(pool.txids_for_scripthash(&sh_b).is_none());
+        let txs_a_after = pool
+            .txids_for_scripthash(&sh_a)
+            .expect("parent still in sh_a");
+        assert_eq!(txs_a_after.len(), 1);
+        assert!(txs_a_after.contains(&parent_txid));
+
+        // Clear removes all secondary index entries.
+        pool.clear();
+        assert!(pool.txids_for_scripthash(&sh_a).is_none());
+        assert!(pool.scripthashes_for_tx(&parent_txid).is_none());
     }
 }
