@@ -166,9 +166,11 @@ const HEADER_PUSH_WAIT_SECS: u64 = 15;
 const COMPACT_BLOCK_TIMEOUT_SECS: u64 = 8;
 const BLOCK_STALL_SECS: u64 = 30;
 const BLOCK_PEER_REFILL_SECS: u64 = 10;
-const BLOCK_PEER_BAN_SECS_NOTFOUND: u64 = 300;
 const BLOCK_PEER_BAN_SECS_TIMEOUT: u64 = 120;
 const BLOCK_PEER_BAN_SECS_PROTOCOL: u64 = 900;
+const MAX_CONSECUTIVE_EMPTY_BEHIND_HEADERS: usize = 3;
+const MAX_UNVALIDATED_PON_HEADER_LEAD: i32 = 256;
+const MAX_GOSSIP_ADDRS_PER_BATCH: usize = 64;
 const HEADER_PEER_PROBE_COUNT: usize = 40;
 const HEADER_BATCH_QUEUE: usize = 64;
 const HEADER_BAD_CHAIN_BAN_SECS: u64 = 900;
@@ -690,30 +692,29 @@ impl AddrBook {
                     .entry(addr_bucket_key(existing))
                     .or_insert(0) += 1;
             }
-            for addr in addrs {
+            for addr in addrs.into_iter().take(MAX_GOSSIP_ADDRS_PER_BATCH) {
                 if addr.port() == 0 {
                     continue;
                 }
-                let is_new = !book.contains_key(&addr);
-                if is_new {
-                    let group = addr_bucket_key(&addr);
-                    let group_count = netgroup_counts.get(&group).copied().unwrap_or(0);
-                    if group_count >= MAX_ADDRS_PER_NETGROUP {
-                        continue;
-                    }
+                if book.contains_key(&addr) {
+                    // Do not let untrusted gossip refresh `last_seen` on existing entries.
+                    continue;
+                }
+                let group = addr_bucket_key(&addr);
+                let group_count = netgroup_counts.get(&group).copied().unwrap_or(0);
+                if group_count >= MAX_ADDRS_PER_NETGROUP {
+                    continue;
+                }
+                if book.len() >= ADDR_BOOK_MAX {
+                    prune_addr_book(&mut book, now);
                     if book.len() >= ADDR_BOOK_MAX {
-                        prune_addr_book(&mut book, now);
-                        if book.len() >= ADDR_BOOK_MAX {
-                            break;
-                        }
+                        break;
                     }
-                    *netgroup_counts.entry(group).or_insert(0) += 1;
                 }
+                *netgroup_counts.entry(group).or_insert(0) += 1;
                 let entry = book.entry(addr).or_default();
-                if entry.last_seen == 0 {
-                    inserted += 1;
-                }
                 entry.last_seen = now;
+                inserted += 1;
             }
         }
         if inserted > 0 {
@@ -6321,6 +6322,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
         let mut legacy_batches = 0usize;
         let mut last_headers_at = Instant::now();
         let mut timeout_failures = 0usize;
+        let mut consecutive_empty_while_behind = 0usize;
         let mut probing = true;
         let mut at_tip_push_mode = false;
         let mut consecutive_unsolicited_pushes = 0usize;
@@ -6352,19 +6354,34 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
             };
             if remote_height > 0 && remote_height < download_state.tip_height {
                 let lag = download_state.tip_height.saturating_sub(remote_height);
-                if lag > HEADER_BEHIND_BAN_THRESHOLD {
-                    peer_book.ban_for(peer_addr, HEADER_BEHIND_BAN_SECS);
+                if lag > 4 {
+                    if lag > HEADER_BEHIND_BAN_THRESHOLD {
+                        peer_book.ban_for(peer_addr, HEADER_BEHIND_BAN_SECS);
+                    }
+                    peer_book.record_failure(peer_addr);
+                    addr_book.record_failure(peer_addr);
+                    log_debug!(
+                        "header peer behind (remote {} < tip {}), reconnecting",
+                        remote_height,
+                        download_state.tip_height
+                    );
+                    break;
                 }
-                peer_book.record_failure(peer_addr);
-                addr_book.record_failure(peer_addr);
-                log_debug!(
-                    "header peer behind (remote {} < tip {}), reconnecting",
-                    remote_height,
-                    download_state.tip_height
-                );
-                break;
             }
-            let should_fetch_headers = header_lead == 0 || fetch_gap < header_lead;
+            let pon_active = fluxd_consensus::upgrades::network_upgrade_active(
+                download_state.tip_height,
+                &params.consensus.upgrades,
+                fluxd_consensus::upgrades::UpgradeIndex::Pon,
+            );
+            let effective_header_lead = if header_lead > 0 {
+                header_lead
+            } else if pon_active && download_state.tip_height >= latest_checkpoint {
+                MAX_UNVALIDATED_PON_HEADER_LEAD
+            } else {
+                0
+            };
+            let should_fetch_headers =
+                effective_header_lead == 0 || fetch_gap < effective_header_lead;
             if !should_fetch_headers {
                 tokio::time::sleep(idle_sleep).await;
                 continue;
@@ -6445,9 +6462,22 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     timeout_failures = 0;
                     if headers.is_empty() {
                         if behind {
-                            log_warn!("header peer returned no headers while behind");
+                            consecutive_empty_while_behind =
+                                consecutive_empty_while_behind.saturating_add(1);
+                            log_warn!(
+                                "header peer {} returned no headers while behind ({}/{})",
+                                peer_addr,
+                                consecutive_empty_while_behind,
+                                MAX_CONSECUTIVE_EMPTY_BEHIND_HEADERS
+                            );
                             peer_book.record_failure(peer_addr);
                             addr_book.record_failure(peer_addr);
+                            if consecutive_empty_while_behind
+                                >= MAX_CONSECUTIVE_EMPTY_BEHIND_HEADERS
+                            {
+                                peer_book.ban_for(peer_addr, HEADER_BEHIND_BAN_SECS);
+                                break;
+                            }
                             tokio::time::sleep(idle_sleep).await;
                         } else if last_headers_at.elapsed()
                             > Duration::from_secs(HEADER_IDLE_REPROBE_SECS)
@@ -6564,6 +6594,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     peer.bump_remote_height(download_state.tip_height);
                     addr_book.record_success(peer_addr, &peer);
                     probing = false;
+                    consecutive_empty_while_behind = 0;
                     last_headers_at = Instant::now();
                     let is_full_batch = matches!(&headers, HeaderBatch::Full(_));
                     log_debug!("Received {} headers", headers.len());
@@ -6804,15 +6835,22 @@ fn pick_best_height_peer(peers: Vec<Peer>) -> Option<Peer> {
     if peers.is_empty() {
         return None;
     }
+    let max_trusted_height = if peers.len() >= 3 {
+        let mut heights: Vec<i32> = peers.iter().map(|peer| peer.remote_height()).collect();
+        heights.sort_unstable();
+        heights[heights.len() / 2].saturating_add(10_000)
+    } else {
+        i32::MAX
+    };
     let max_height = peers
         .iter()
-        .map(|peer| peer.remote_height())
+        .map(|peer| peer.remote_height().min(max_trusted_height))
         .max()
         .unwrap_or(-1);
     peers.into_iter().max_by_key(|peer| {
         rank_header_peer_key(
             peer.remote_version(),
-            peer.remote_height(),
+            peer.remote_height().min(max_trusted_height),
             peer.handshake_rtt_ms(),
             max_height,
         )
@@ -7474,7 +7512,12 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 write_lock.as_ref(),
                 &header_cursor,
             )?;
-            if reorg_to_best_header(chainstate.as_ref(), write_lock.as_ref(), &params.consensus)? {
+            let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
+            if let Some((ancestor_hash, ancestor_height)) = reorg_to_best_header_info(
+                chainstate.as_ref(),
+                write_lock.as_ref(),
+                &params.consensus,
+            )? {
                 connect_stored_unconnected_blocks(
                     chainstate.as_ref(),
                     write_lock.as_ref(),
@@ -7483,6 +7526,21 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                     params.as_ref(),
                     flags,
                 )?;
+                if let (Some(old_tip), Ok(Some(new_tip))) = (pre_reorg_tip, chainstate.best_block())
+                {
+                    if new_tip.hash != old_tip.hash {
+                        if let Some(zmq) = zmq_publisher() {
+                            zmq.notify_chain_reorg(
+                                &old_tip.hash,
+                                old_tip.height,
+                                &new_tip.hash,
+                                new_tip.height,
+                                &ancestor_hash,
+                                ancestor_height,
+                            );
+                        }
+                    }
+                }
             }
         }
         let best_block_height = chainstate
@@ -7596,12 +7654,9 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             getdata_batch,
             inflight_per_peer,
         );
-        let in_flight_len = in_flight_connect.as_ref().map_or(0, |job| job.hashes.len());
-        let mut missing =
-            collect_missing_blocks(chainstate.as_ref(), max_fetch.saturating_add(in_flight_len))?;
-        // Exclude hashes already verifying/connecting in the overlapping background batch,
-        // and avoid re-downloading competing-fork blocks already pre-validated and buffered.
-        missing.retain(|hash| {
+        // Walk forward past in-flight and already-buffered competing-fork blocks so deep
+        // forks cannot stall when more than `max_fetch` blocks are buffered on disk.
+        let missing = collect_missing_blocks_filtered(chainstate.as_ref(), max_fetch, |hash| {
             let in_flight_has = in_flight_connect
                 .as_ref()
                 .is_some_and(|job| job.hashes.contains(hash));
@@ -7611,8 +7666,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                     .ok()
                     .flatten()
                     .is_none()
-        });
-        missing.truncate(max_fetch);
+        })?;
         if !missing.is_empty() {
             if gap > 0 && last_progress_at.elapsed() > Duration::from_secs(BLOCK_STALL_SECS) {
                 log_warn!(
@@ -7878,16 +7932,19 @@ fn is_transient_block_error(err: &str) -> bool {
 fn block_peer_ban_secs(err: &str) -> Option<u64> {
     let err = err.to_lowercase();
     if err.contains("notfound") {
-        return Some(BLOCK_PEER_BAN_SECS_NOTFOUND);
+        // Honest peers legitimately reply `notfound` for pruned or competing-fork blocks;
+        // do not ban them so an attacker cannot trigger self-banning via forged headers.
+        return None;
     }
-    if err.contains("reject") || err.contains("invalid block") || err.contains("invalid magic") {
+    if err.contains("reject")
+        || err.contains("invalid block")
+        || err.contains("invalid magic")
+        || err.contains("payload")
+    {
         return Some(BLOCK_PEER_BAN_SECS_PROTOCOL);
     }
     if err.contains("stalled") || err.contains("timeout") || err.contains("timed out") {
         return Some(BLOCK_PEER_BAN_SECS_TIMEOUT);
-    }
-    if err.contains("invalid magic") || err.contains("payload") {
-        return Some(BLOCK_PEER_BAN_SECS_PROTOCOL);
     }
     None
 }
@@ -8225,6 +8282,17 @@ fn collect_missing_blocks<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     max_count: usize,
 ) -> Result<Vec<fluxd_consensus::Hash256>, String> {
+    collect_missing_blocks_filtered(chainstate, max_count, |_| true)
+}
+
+fn collect_missing_blocks_filtered<S: KeyValueStore, F>(
+    chainstate: &ChainState<S>,
+    max_count: usize,
+    mut include: F,
+) -> Result<Vec<fluxd_consensus::Hash256>, String>
+where
+    F: FnMut(&fluxd_consensus::Hash256) -> bool,
+{
     if max_count == 0 {
         return Ok(Vec::new());
     }
@@ -8260,37 +8328,62 @@ fn collect_missing_blocks<S: KeyValueStore>(
         )?
     };
 
-    let start_height = anchor_height.saturating_add(1);
-    if start_height > best_header.height {
+    let mut window_start = anchor_height.saturating_add(1);
+    if window_start > best_header.height {
         return Ok(Vec::new());
     }
 
-    let end_height = start_height
-        .saturating_add(max_count as i32)
-        .saturating_sub(1)
-        .min(best_header.height);
-    let end_hash = chainstate
-        .header_ancestor_hash(&best_header.hash, end_height)
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
-
+    const SCAN_WINDOW: i32 = 512;
     let mut missing = Vec::with_capacity(max_count);
-    let mut hash = end_hash;
-    loop {
-        if hash == anchor_hash {
-            break;
-        }
-        missing.push(hash);
-        let entry = chainstate
-            .header_entry(&hash)
+    let mut prev_anchor_hash = anchor_hash;
+
+    while missing.len() < max_count && window_start <= best_header.height {
+        let window_end = window_start
+            .saturating_add(SCAN_WINDOW - 1)
+            .min(best_header.height);
+        let end_hash = chainstate
+            .header_ancestor_hash(&best_header.hash, window_end)
             .map_err(|err| err.to_string())?
             .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
-        if entry.height <= 0 {
+
+        let mut window_hashes: Vec<(Hash256, bool)> = Vec::new();
+        let mut hash = end_hash;
+        loop {
+            if hash == prev_anchor_hash {
+                break;
+            }
+            let entry = chainstate
+                .header_entry(&hash)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
+            window_hashes.push((hash, entry.is_failed()));
+            if entry.height <= window_start || entry.height <= 0 {
+                break;
+            }
+            hash = entry.prev_hash;
+        }
+        window_hashes.reverse();
+
+        let mut hit_failed = false;
+        for (h, is_failed) in window_hashes {
+            if is_failed {
+                hit_failed = true;
+                break;
+            }
+            if include(&h) {
+                missing.push(h);
+                if missing.len() >= max_count {
+                    break;
+                }
+            }
+        }
+        if hit_failed {
             break;
         }
-        hash = entry.prev_hash;
+        prev_anchor_hash = end_hash;
+        window_start = window_end.saturating_add(1);
     }
-    missing.reverse();
+
     Ok(missing)
 }
 
@@ -8399,33 +8492,42 @@ fn reorg_to_best_header<S: KeyValueStore>(
     params: &fluxd_consensus::params::ConsensusParams,
 ) -> Result<bool, String> {
     let empty = HashSet::new();
-    reorg_to_best_header_with_available(chainstate, write_lock, params, &empty)
+    Ok(reorg_to_best_header_with_available_info(chainstate, write_lock, params, &empty)?.is_some())
 }
 
-fn reorg_to_best_header_with_available<S: KeyValueStore>(
+fn reorg_to_best_header_info<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+    params: &fluxd_consensus::params::ConsensusParams,
+) -> Result<Option<(Hash256, i32)>, String> {
+    let empty = HashSet::new();
+    reorg_to_best_header_with_available_info(chainstate, write_lock, params, &empty)
+}
+
+fn reorg_to_best_header_with_available_info<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     write_lock: &Mutex<()>,
     params: &fluxd_consensus::params::ConsensusParams,
     available: &HashSet<Hash256>,
-) -> Result<bool, String> {
+) -> Result<Option<(Hash256, i32)>, String> {
     let _guard = write_lock
         .lock()
         .map_err(|_| "write lock poisoned".to_string())?;
 
     let best_block = match chainstate.best_block().map_err(|err| err.to_string())? {
         Some(tip) => tip,
-        None => return Ok(false),
+        None => return Ok(None),
     };
     let best_header = match chainstate.best_header().map_err(|err| err.to_string())? {
         Some(tip) => tip,
-        None => return Ok(false),
+        None => return Ok(None),
     };
 
     if best_header.hash == best_block.hash {
-        return Ok(false);
+        return Ok(None);
     }
     if best_header.chainwork <= best_block.chainwork {
-        return Ok(false);
+        return Ok(None);
     }
     if header_descends_from(
         chainstate,
@@ -8433,7 +8535,7 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
         best_block.hash,
         best_block.height,
     )? {
-        return Ok(false);
+        return Ok(None);
     }
 
     let (ancestor_hash, ancestor_height) = find_common_ancestor(
@@ -8452,7 +8554,7 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
             best_block.height,
             ancestor_height
         );
-        return Ok(false);
+        return Ok(None);
     }
 
     // Never unwind past a verified checkpoint on the active chain.
@@ -8466,7 +8568,7 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
                             checkpoint.height,
                             ancestor_height
                         );
-                        return Ok(false);
+                        return Ok(None);
                     }
                     break;
                 }
@@ -8485,7 +8587,7 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
                 "Refusing reorg: missing undo data for active block {}",
                 hash256_to_hex(&active_walk)
             );
-            return Ok(false);
+            return Ok(None);
         }
         let entry = chainstate
             .header_entry(&active_walk)
@@ -8504,7 +8606,7 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
             .map_err(|err| err.to_string())?
             .ok_or_else(|| "missing header entry on competing branch".to_string())?;
         if entry.is_failed() {
-            return Ok(false);
+            return Ok(None);
         }
         let prev = entry.prev_hash;
         competing.push((fork_walk, entry));
@@ -8521,7 +8623,7 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
                 .map_err(|err| err.to_string())?
                 .is_some();
         if !has_data {
-            return Ok(false);
+            return Ok(None);
         }
         if entry.chainwork > best_block.chainwork {
             reached_higher_work = true;
@@ -8529,7 +8631,7 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
         }
     }
     if !reached_higher_work {
-        return Ok(false);
+        return Ok(None);
     }
 
     let mut disconnected: usize = 0;
@@ -8551,24 +8653,15 @@ fn reorg_to_best_header_with_available<S: KeyValueStore>(
     }
 
     if disconnected > 0 {
-        if let Some(zmq) = zmq_publisher() {
-            zmq.notify_chain_reorg(
-                &best_block.hash,
-                best_block.height,
-                &best_header.hash,
-                best_header.height,
-                &ancestor_hash,
-                ancestor_height,
-            );
-        }
         log_info!(
             "Reorg: disconnected {} block(s) to height {} ({})",
             disconnected,
             ancestor_height,
             hash256_to_hex(&ancestor_hash)
         );
+        return Ok(Some((ancestor_hash, ancestor_height)));
     }
-    Ok(disconnected > 0)
+    Ok(None)
 }
 
 fn connect_stored_unconnected_blocks<S: KeyValueStore>(
@@ -8687,6 +8780,19 @@ fn connect_stored_unconnected_blocks<S: KeyValueStore>(
                     purge.mined_entries.as_slice(),
                     current_estimate,
                 );
+            }
+        }
+        if let Some(zmq) = zmq_publisher() {
+            zmq.notify_block_committed(&hash, entry.height, Some(bytes.as_slice()));
+            if zmq.has_topic(zmq::ZmqTopic::HashTx) || zmq.has_topic(zmq::ZmqTopic::RawTx) {
+                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
+                    let raw = if zmq.has_topic(zmq::ZmqTopic::RawTx) {
+                        tx.consensus_encode().ok()
+                    } else {
+                        None
+                    };
+                    zmq.notify_tx(txid, raw.as_deref());
+                }
             }
         }
     }
@@ -9241,6 +9347,7 @@ async fn download_blocks_multi(
     let mut received: HashMap<fluxd_consensus::Hash256, ReceivedBlock> = HashMap::new();
 
     let mut peers = std::mem::take(block_peers);
+    let mut primary_alive = true;
     let mut rounds = 0usize;
     let max_rounds = 3usize;
 
@@ -9250,12 +9357,12 @@ async fn download_blocks_multi(
             .copied()
             .filter(|hash| !received.contains_key(hash))
             .collect();
-        if remaining.is_empty() {
+        if remaining.is_empty() || (!primary_alive && peers.is_empty()) {
             break;
         }
         rounds = rounds.saturating_add(1);
 
-        let total_peers = peers.len().saturating_add(1);
+        let total_peers = peers.len().saturating_add(usize::from(primary_alive));
         let chunk_size = adaptive_chunk_size(
             remaining.len(),
             total_peers,
@@ -9270,7 +9377,7 @@ async fn download_blocks_multi(
         )));
         let done_notify = Arc::new(Notify::new());
         let work_notify = Arc::new(Notify::new());
-        let multi_peer = !peers.is_empty();
+        let multi_peer = total_peers > 1;
 
         let before = received.len();
         let download_start = Instant::now();
@@ -9298,21 +9405,6 @@ async fn download_blocks_multi(
             });
         }
 
-        let coordinator_for_primary = Arc::clone(&coordinator);
-        let notify_for_primary = Arc::clone(&done_notify);
-        let work_for_primary = Arc::clone(&work_notify);
-        let primary_harvest = addr_harvest
-            .as_ref()
-            .map(|(book, port)| (Arc::clone(book), *port));
-        let block_peer_task = fetch_blocks_on_peer_coordinated(
-            block_peer,
-            &coordinator_for_primary,
-            &notify_for_primary,
-            &work_for_primary,
-            inflight_per_peer,
-            multi_peer,
-            primary_harvest,
-        );
         let peer_tasks = async move {
             let mut out = Vec::new();
             while let Some(result) = join_set.join_next().await {
@@ -9324,7 +9416,27 @@ async fn download_blocks_multi(
             out
         };
 
-        let (block_peer_outcome, peer_outcomes) = tokio::join!(block_peer_task, peer_tasks);
+        let (block_peer_outcome, peer_outcomes) = if primary_alive {
+            let coordinator_for_primary = Arc::clone(&coordinator);
+            let notify_for_primary = Arc::clone(&done_notify);
+            let work_for_primary = Arc::clone(&work_notify);
+            let primary_harvest = addr_harvest
+                .as_ref()
+                .map(|(book, port)| (Arc::clone(book), *port));
+            let block_peer_task = fetch_blocks_on_peer_coordinated(
+                block_peer,
+                &coordinator_for_primary,
+                &notify_for_primary,
+                &work_for_primary,
+                inflight_per_peer,
+                multi_peer,
+                primary_harvest,
+            );
+            let (primary_res, secondary_res) = tokio::join!(block_peer_task, peer_tasks);
+            (Some(primary_res), secondary_res)
+        } else {
+            (None, peer_tasks.await)
+        };
 
         if let Ok(mut guard) = coordinator.lock() {
             received.extend(guard.received.drain());
@@ -9332,25 +9444,28 @@ async fn download_blocks_multi(
 
         let mut peer_speeds: Vec<f64> = Vec::new();
         let block_peer_addr = block_peer.addr();
-        if block_peer_outcome.blocks_received > 0 {
-            if let Some(peer_book) = peer_book {
-                peer_book.record_success(block_peer_addr);
-                peer_book.record_throughput(
-                    block_peer_addr,
-                    block_peer_outcome.bytes_received,
-                    block_peer_outcome.elapsed,
-                );
+        if let Some(block_peer_outcome) = block_peer_outcome {
+            if block_peer_outcome.blocks_received > 0 {
+                if let Some(peer_book) = peer_book {
+                    peer_book.record_success(block_peer_addr);
+                    peer_book.record_throughput(
+                        block_peer_addr,
+                        block_peer_outcome.bytes_received,
+                        block_peer_outcome.elapsed,
+                    );
+                }
+                if let Some(bps) = block_peer_outcome.bps() {
+                    peer_speeds.push(bps);
+                }
             }
-            if let Some(bps) = block_peer_outcome.bps() {
-                peer_speeds.push(bps);
-            }
-        }
-        if let Some(err) = block_peer_outcome.error {
-            log_debug!("block peer fetch failed: {err}");
-            if let Some(peer_book) = peer_book {
-                peer_book.record_failure(block_peer_addr);
-                if let Some(secs) = block_peer_ban_secs(&err) {
-                    peer_book.ban_for(block_peer_addr, secs);
+            if let Some(err) = block_peer_outcome.error {
+                primary_alive = false;
+                log_debug!("block peer fetch failed: {err}");
+                if let Some(peer_book) = peer_book {
+                    peer_book.record_failure(block_peer_addr);
+                    if let Some(secs) = block_peer_ban_secs(&err) {
+                        peer_book.ban_for(block_peer_addr, secs);
+                    }
                 }
             }
         }
@@ -9648,20 +9763,32 @@ async fn fetch_blocks_on_peer_coordinated(
                 return finish(blocks_received, bytes_received, Some(message));
             }
             "reject" => {
-                let message = match parse_reject(&payload) {
+                match parse_reject(&payload) {
                     Ok(reject) => {
                         let suffix = reject
                             .data
                             .map(|hash| format!(" {}", hash256_to_hex(&hash)))
                             .unwrap_or_default();
-                        format!(
+                        let message = format!(
                             "peer sent reject for {} (code {} reason {}){}",
                             reject.message, reject.code, reject.reason, suffix
-                        )
+                        );
+                        // Unrelated transaction/message rejects must not drop or ban an active
+                        // block-download peer.
+                        if reject.message != "block" && reject.message != "getdata" {
+                            log_debug!("ignoring non-block reject from {}: {}", addr, message);
+                            continue;
+                        }
+                        return finish(blocks_received, bytes_received, Some(message));
                     }
-                    Err(err) => format!("peer sent reject (unparseable): {err}"),
-                };
-                return finish(blocks_received, bytes_received, Some(message));
+                    Err(err) => {
+                        return finish(
+                            blocks_received,
+                            bytes_received,
+                            Some(format!("peer sent reject (unparseable): {err}")),
+                        );
+                    }
+                }
             }
             _ => {
                 let harvest_ref = addr_harvest
@@ -10115,12 +10242,15 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                             .map_err(|err| err.to_string())?;
                     }
                     let available: HashSet<Hash256> = verified.keys().copied().collect();
-                    if reorg_to_best_header_with_available(
-                        chainstate,
-                        write_lock,
-                        &params.consensus,
-                        &available,
-                    )? {
+                    let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
+                    if let Some((ancestor_hash, ancestor_height)) =
+                        reorg_to_best_header_with_available_info(
+                            chainstate,
+                            write_lock,
+                            &params.consensus,
+                            &available,
+                        )?
+                    {
                         connect_stored_unconnected_blocks(
                             chainstate,
                             write_lock,
@@ -10129,6 +10259,22 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                             params,
                             flags,
                         )?;
+                        if let (Some(old_tip), Ok(Some(new_tip))) =
+                            (pre_reorg_tip, chainstate.best_block())
+                        {
+                            if new_tip.hash != old_tip.hash {
+                                if let Some(zmq) = zmq_publisher() {
+                                    zmq.notify_chain_reorg(
+                                        &old_tip.hash,
+                                        old_tip.height,
+                                        &new_tip.hash,
+                                        new_tip.height,
+                                        &ancestor_hash,
+                                        ancestor_height,
+                                    );
+                                }
+                            }
+                        }
                         return Ok(());
                     }
                     pending.pop_front();
@@ -10202,7 +10348,35 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     verified_block.height,
                     hash256_to_hex(&hash)
                 );
-                let _ = reorg_to_best_header(chainstate, write_lock, &params.consensus)?;
+                let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
+                if let Some((ancestor_hash, ancestor_height)) =
+                    reorg_to_best_header_info(chainstate, write_lock, &params.consensus)?
+                {
+                    connect_stored_unconnected_blocks(
+                        chainstate,
+                        write_lock,
+                        mempool,
+                        fee_estimator,
+                        params,
+                        flags,
+                    )?;
+                    if let (Some(old_tip), Ok(Some(new_tip))) =
+                        (pre_reorg_tip, chainstate.best_block())
+                    {
+                        if new_tip.hash != old_tip.hash {
+                            if let Some(zmq) = zmq_publisher() {
+                                zmq.notify_chain_reorg(
+                                    &old_tip.hash,
+                                    old_tip.height,
+                                    &new_tip.hash,
+                                    new_tip.height,
+                                    &ancestor_hash,
+                                    ancestor_height,
+                                );
+                            }
+                        }
+                    }
+                }
                 return Ok(());
             }
             metrics.record_commit(1, commit_start.elapsed());
@@ -10881,6 +11055,7 @@ where
     let mut ssp_relay_server: Option<SocketAddr> = None;
     let mut ssp_relay_server_set = false;
     let normalized_args = normalize_cli_args(&raw_vec);
+    let normalized_for_forward = normalized_args.clone();
     let mut args = normalized_args.into_iter().peekable();
 
     if let Some(first) = args.peek().map(|value| value.as_str()) {
@@ -11714,9 +11889,16 @@ where
 
     if background {
         let resolved_dir = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
-        let forward_args: Vec<String> = raw_vec
+        let forward_args: Vec<String> = normalized_for_forward
             .into_iter()
-            .filter(|a| a != "-d" && a != "--daemon" && a != "--background")
+            .filter(|a| {
+                a != "-d"
+                    && a != "--daemon"
+                    && a != "--background"
+                    && a != "-daemon"
+                    && !a.starts_with("--daemon=")
+                    && !a.starts_with("-daemon=")
+            })
             .collect();
         return Ok(CliAction::Simple(cli::SimpleCommand::BackgroundStart {
             data_dir: resolved_dir,
@@ -14399,5 +14581,57 @@ mod tests {
         assert!(!is_unsolicited_tip_push(false, &single));
         assert!(!is_unsolicited_tip_push(true, &empty));
         assert!(!is_unsolicited_tip_push(true, &large));
+    }
+
+    #[test]
+    fn background_daemon_flag_variants_strip_daemon_from_child_forward_args() {
+        for flag in ["-daemon", "-daemon=1", "--daemon", "--daemon=1", "-d"] {
+            let action = parse_args_from(
+                [flag, "--network", "regtest"].into_iter().map(String::from),
+                false,
+            )
+            .expect("parse daemon args");
+            match action {
+                CliAction::Simple(cli::SimpleCommand::BackgroundStart { forward_args, .. }) => {
+                    assert!(
+                        !forward_args.iter().any(|arg| {
+                            arg == "-d"
+                                || arg == "--daemon"
+                                || arg == "-daemon"
+                                || arg == "--background"
+                                || arg.starts_with("--daemon=")
+                                || arg.starts_with("-daemon=")
+                        }),
+                        "daemon flag {flag} leaked into child forward_args: {forward_args:?}"
+                    );
+                }
+                _ => panic!("expected BackgroundStart for {flag}"),
+            }
+        }
+    }
+
+    #[test]
+    fn block_peer_ban_does_not_ban_notfound_and_addr_book_bounds_gossip() {
+        assert_eq!(block_peer_ban_secs("peer replied notfound for block"), None);
+        assert_eq!(
+            block_peer_ban_secs("peer invalid block decode"),
+            Some(BLOCK_PEER_BAN_SECS_PROTOCOL)
+        );
+        assert_eq!(
+            block_peer_ban_secs("block peer stalled"),
+            Some(BLOCK_PEER_BAN_SECS_TIMEOUT)
+        );
+
+        let book = AddrBook::default();
+        let mut addrs = Vec::new();
+        for i in 1u16..=100 {
+            let oct3 = (i / 10) as u8 + 1;
+            let oct4 = (i % 10) as u8 + 1;
+            addrs.push(SocketAddr::from(([198, 51, oct3, oct4], 16125)));
+        }
+        let inserted = book.insert_many(addrs.clone());
+        assert_eq!(inserted, MAX_GOSSIP_ADDRS_PER_BATCH);
+        // Re-inserting already-known addresses must not re-count or refresh them via gossip.
+        assert_eq!(book.insert_many(addrs), 0);
     }
 }
