@@ -22,6 +22,7 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **FluxNode Collateral Lock Guard and Coin Control:** Automatically protect active FluxNode collaterals and exact 1,000, 12,500, and 40,000 FLUX collateral UTXOs from accidental spending across wallet sends and funding RPCs, persist coin locks in `coin_control.json`, add `getcoincontrol` and `setautolockcollaterals` RPCs, and add an interactive UTXO Coin Control view inside the TUI Wallet tab.
 - **Post Quantum Time-Locked Inheritance and Clawback Vaults:** Create, track, alarm on, and spend mainnet-compatible P2SH inheritance and anti-theft clawback vaults enforced with BIP 65 time locks, offline recovery kits, and wallet-encrypted storage.
 - **Transaction Dry-Run Simulator:** Dry-run raw transactions through the real consensus script interpreter, sigop accounting, coinbase maturity, locktime, and mempool policy checks without mutating chainstate or broadcasting, via the `simulatetransaction` JSON-RPC method and `fluxd-rust tx simulate` (with offline prevout override support).
+- **Air-Gapped Animated QR Cold Signer:** Inspect, sign, and finalize standard P2PKH, Post Quantum Hash Vault, and 2-of-2 P2SH transactions offline via `fluxd-rust cold` using multi-part CRC-32 verified `FXQR` codes, paired with `exportunsignedtx` and `importsignedqr` RPCs and animated multi-frame QR playback in the terminal UI.
 
 ### Updated
 

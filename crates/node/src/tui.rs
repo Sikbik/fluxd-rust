@@ -97,6 +97,8 @@ const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const REMOTE_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Quiet zone (in modules) kept around every QR code so phone cameras lock on reliably.
 const QR_QUIET_ZONE: usize = 4;
+/// Auto-advance cadence for animated multi-frame `FXQR` codes in the QR modal.
+const QR_ANIMATION_INTERVAL: Duration = Duration::from_millis(650);
 const BREAKPOINT_STANDARD: u16 = 96;
 const BREAKPOINT_WIDE: u16 = 140;
 const MIN_TERM_WIDTH: u16 = 48;
@@ -2821,8 +2823,8 @@ fn execute_ui_click(
         UiButtonAction::PqSweepConfirm => pq_sweep_confirm(state, wallet_ops),
         UiButtonAction::PqSweepBack => state.pq_sweep_form.stage = PqSweepStage::Edit,
         UiButtonAction::QrCopy => {
-            if let Some((label, payload)) = state.qr_frozen.clone() {
-                if link_click && is_transparent_address(&payload) {
+            if let Some((label, payload)) = state.qr_copy_payload() {
+                if link_click && state.qr_frames.len() <= 1 && is_transparent_address(&payload) {
                     explorer_feedback(state, &explorer_address_url(&payload));
                 } else {
                     copy_feedback(state, &payload, &label);
@@ -6532,6 +6534,11 @@ struct TuiState {
     /// `(title, payload)` captured when the QR popup opened. The popup renders this frozen copy
     /// so a background refresh or selection change can never swap the code mid-scan.
     qr_frozen: Option<(String, String)>,
+    /// Frozen multi-frame `FXQR` payload list for animated QR playback while the popup is open.
+    qr_frames: Vec<String>,
+    qr_frame_index: usize,
+    qr_paused: bool,
+    qr_last_advance: Option<Instant>,
     wallet_status: Option<String>,
     wallet_force_refresh: bool,
     wallet_select_after_refresh: Option<String>,
@@ -6665,6 +6672,10 @@ impl TuiState {
             wallet_view_rows: 8,
             wallet_qr_expanded: false,
             qr_frozen: None,
+            qr_frames: Vec::new(),
+            qr_frame_index: 0,
+            qr_paused: false,
+            qr_last_advance: None,
             wallet_status: None,
             wallet_force_refresh: false,
             wallet_select_after_refresh: None,
@@ -6867,8 +6878,20 @@ impl TuiState {
 
     fn open_qr_popup(&mut self) {
         match self.active_wallet_qr_payload() {
-            Some(payload) => {
-                self.qr_frozen = Some(payload);
+            Some((title, payload)) => {
+                if payload.contains(crate::airgap_qr::FXQR_PREFIX) {
+                    if let Ok(frames) = crate::airgap_qr::extract_fxqr_frames_from_text(&payload) {
+                        if frames.len() > 1 {
+                            self.open_qr_frames(title, frames);
+                            return;
+                        }
+                    }
+                }
+                self.qr_frames.clear();
+                self.qr_frame_index = 0;
+                self.qr_paused = false;
+                self.qr_last_advance = None;
+                self.qr_frozen = Some((title, payload));
                 self.wallet_qr_expanded = true;
             }
             None => {
@@ -6882,9 +6905,117 @@ impl TuiState {
         }
     }
 
+    /// Opens the full-size QR popup for a frozen multi-frame `FXQR` sequence.
+    fn open_qr_frames(&mut self, title: String, frames: Vec<String>) {
+        if frames.is_empty() {
+            self.toast(ToastTone::Info, "No QR frames to show yet");
+            return;
+        }
+        let first = frames[0].clone();
+        self.qr_frames = frames;
+        self.qr_frame_index = 0;
+        self.qr_paused = false;
+        self.qr_last_advance = Some(Instant::now());
+        self.qr_frozen = Some((title, first));
+        self.wallet_qr_expanded = true;
+    }
+
     fn close_qr_popup(&mut self) {
         self.wallet_qr_expanded = false;
         self.qr_frozen = None;
+        self.qr_frames.clear();
+        self.qr_frame_index = 0;
+        self.qr_paused = false;
+        self.qr_last_advance = None;
+    }
+
+    fn qr_step_frame(&mut self, delta: isize) {
+        let len = self.qr_frames.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = (self.qr_frame_index % len) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.qr_frame_index = next;
+        self.qr_last_advance = Some(Instant::now());
+        if let Some((_, ref mut payload)) = self.qr_frozen {
+            *payload = self.qr_frames[next].clone();
+        }
+    }
+
+    fn qr_toggle_pause(&mut self) {
+        if self.qr_frames.len() <= 1 {
+            return;
+        }
+        self.qr_paused = !self.qr_paused;
+        self.qr_last_advance = Some(Instant::now());
+    }
+
+    fn advance_qr_animation_if_due(&mut self, now: Instant) -> bool {
+        if !self.wallet_qr_expanded || self.qr_frames.len() <= 1 || self.qr_paused {
+            return false;
+        }
+        let Some(last) = self.qr_last_advance else {
+            self.qr_last_advance = Some(now);
+            return false;
+        };
+        if now.saturating_duration_since(last) < QR_ANIMATION_INTERVAL {
+            return false;
+        }
+        let len = self.qr_frames.len();
+        self.qr_frame_index = (self.qr_frame_index + 1) % len;
+        self.qr_last_advance = Some(now);
+        if let Some((_, ref mut payload)) = self.qr_frozen {
+            *payload = self.qr_frames[self.qr_frame_index].clone();
+        }
+        true
+    }
+
+    fn next_qr_animation_deadline(&self) -> Option<Instant> {
+        if !self.wallet_qr_expanded || self.qr_frames.len() <= 1 || self.qr_paused {
+            return None;
+        }
+        Some(self.qr_last_advance.unwrap_or_else(Instant::now) + QR_ANIMATION_INTERVAL)
+    }
+
+    fn active_qr_modal_display(&self) -> (String, String, bool) {
+        if self.qr_frames.len() > 1 {
+            let base_title = self
+                .qr_frozen
+                .as_ref()
+                .map(|(t, _)| t.as_str())
+                .unwrap_or("Air-Gap QR");
+            let total = self.qr_frames.len();
+            let idx = self.qr_frame_index % total;
+            let suffix = if self.qr_paused { " · Paused" } else { "" };
+            let title = format!("{base_title} [Frame {}/{total}]{suffix}", idx + 1);
+            return (title, self.qr_frames[idx].clone(), true);
+        }
+        if self.qr_frames.len() == 1 {
+            let base_title = self
+                .qr_frozen
+                .as_ref()
+                .map(|(t, _)| t.clone())
+                .unwrap_or_else(|| "Air-Gap QR".to_string());
+            return (base_title, self.qr_frames[0].clone(), false);
+        }
+        let (title, payload) = self
+            .qr_frozen
+            .clone()
+            .unwrap_or_else(|| ("QR".to_string(), String::new()));
+        (title, payload, false)
+    }
+
+    fn qr_copy_payload(&self) -> Option<(String, String)> {
+        if !self.qr_frames.is_empty() {
+            let label = self
+                .qr_frozen
+                .as_ref()
+                .map(|(t, _)| t.clone())
+                .unwrap_or_else(|| "Air-Gap QR".to_string());
+            return Some((label, self.qr_frames.join("\n")));
+        }
+        self.qr_frozen.clone()
     }
 
     fn toggle_qr_popup(&mut self) {
@@ -7927,6 +8058,9 @@ fn next_poll_timeout(state: &TuiState, next_wake: Instant, next_splash_frame: In
     if let Some(deadline) = state.confirm_quit_until {
         wake = wake.min(deadline);
     }
+    if let Some(deadline) = state.next_qr_animation_deadline() {
+        wake = wake.min(deadline);
+    }
     wake.saturating_duration_since(Instant::now()).min(cap)
 }
 
@@ -8112,6 +8246,9 @@ pub fn run_tui(
         }
 
         let now = Instant::now();
+        if state.advance_qr_animation_if_due(now) {
+            needs_redraw = true;
+        }
         if state.splash_active() && now >= next_splash_frame {
             next_splash_frame = now + SPLASH_FRAME_INTERVAL;
             needs_redraw = true;
@@ -8572,6 +8709,9 @@ pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> 
         }
 
         let now = Instant::now();
+        if state.advance_qr_animation_if_due(now) {
+            needs_redraw = true;
+        }
         if state.splash_active() && now >= next_splash_frame {
             next_splash_frame = now + SPLASH_FRAME_INTERVAL;
             needs_redraw = true;
@@ -9535,12 +9675,15 @@ fn handle_wallet_modal_key(
 fn handle_qr_key(key: KeyEvent, state: &mut TuiState) {
     match key.code {
         KeyCode::Esc | KeyCode::Enter => state.close_qr_popup(),
+        KeyCode::Char(' ') => state.qr_toggle_pause(),
+        KeyCode::Left => state.qr_step_frame(-1),
+        KeyCode::Right => state.qr_step_frame(1),
         KeyCode::Char('c') | KeyCode::Char('C') => {
-            if let Some((label, payload)) = state.qr_frozen.clone() {
+            if let Some((label, payload)) = state.qr_copy_payload() {
                 copy_feedback(state, &payload, &label);
             }
         }
-        KeyCode::Char('o') | KeyCode::Char('O') => {
+        KeyCode::Char('o') | KeyCode::Char('O') if state.qr_frames.len() <= 1 => {
             if let Some((_, payload)) = state.qr_frozen.clone() {
                 if is_transparent_address(&payload) {
                     explorer_feedback(state, &explorer_address_url(&payload));
@@ -18718,15 +18861,20 @@ fn draw_wallet_import_watch_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 /// a cropped code.
 fn draw_wallet_qr_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let area = frame.area();
-    let (title, payload) = state
-        .qr_frozen
-        .clone()
-        .unwrap_or_else(|| ("QR".to_string(), String::new()));
-    let matrix = QrMatrix::encode(&payload);
-    let (qr_cols, qr_rows) = matrix
-        .as_ref()
-        .map(|matrix| (matrix.cols(), matrix.rows()))
-        .unwrap_or((0, 0));
+    let (title, payload, is_multiframe) = state.active_qr_modal_display();
+    let (qr_cols, qr_rows) = if state.qr_frames.len() > 1 {
+        state
+            .qr_frames
+            .iter()
+            .filter_map(|f| QrMatrix::encode(f))
+            .fold((0u16, 0u16), |(max_c, max_r), m| {
+                (max_c.max(m.cols()), max_r.max(m.rows()))
+            })
+    } else {
+        QrMatrix::encode(&payload)
+            .map(|matrix| (matrix.cols(), matrix.rows()))
+            .unwrap_or((0, 0))
+    };
     // Border (2) + padding (2) around the code; payload row and action row above and below it.
     let width = qr_cols.saturating_add(4).max(54).min(area.width);
     let height = qr_rows.saturating_add(4).max(9).min(area.height);
@@ -18760,6 +18908,17 @@ fn draw_wallet_qr_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         draw_qr_fitted(frame, qr, &payload, false, style_surface());
     }
     state.register_button(qr, UiButtonAction::QrCopy);
+    let hint = if is_multiframe {
+        if state.qr_paused {
+            "Space resume · ←/→ step"
+        } else {
+            "Space pause · ←/→ step"
+        }
+    } else if is_transparent_address(&payload) {
+        "o opens the explorer"
+    } else {
+        ""
+    };
     draw_modal_actions(
         frame,
         state,
@@ -18768,11 +18927,7 @@ fn draw_wallet_qr_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ("Copy (c)", UiButtonAction::QrCopy, PillTone::Primary),
             ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
-        if is_transparent_address(&payload) {
-            "o opens the explorer"
-        } else {
-            ""
-        },
+        hint,
     );
 }
 
@@ -21730,6 +21885,127 @@ mod tests {
                 "{width}x{height}: inline QR is all or nothing (got {rows} rows)"
             );
         }
+    }
+
+    #[test]
+    fn animated_fxqr_modal_steps_pauses_auto_advances_and_never_crops() {
+        let payload = b"flux-airgap-animated-qr-test-".repeat(16); // 464 bytes -> 3 FXQR frames
+        let frames = crate::airgap_qr::encode_fxqr_payload_frames(
+            &payload,
+            crate::airgap_qr::DEFAULT_FXQR_CHUNK_BYTES,
+        )
+        .expect("encode multi-frame fxqr");
+        assert_eq!(frames.len(), 3);
+
+        // Every FXQR frame carries a 4-module quiet zone on all four sides.
+        for frame in &frames {
+            let matrix = QrMatrix::encode(frame).expect("encode fxqr matrix");
+            let size = matrix.size;
+            for band in 0..QR_QUIET_ZONE {
+                for offset in 0..size {
+                    assert!(!matrix.is_dark(offset, band));
+                    assert!(!matrix.is_dark(offset, size - 1 - band));
+                    assert!(!matrix.is_dark(band, offset));
+                    assert!(!matrix.is_dark(size - 1 - band, offset));
+                }
+            }
+        }
+
+        let mut h = Harness::new("fxqr-anim");
+        populate(&mut h.state, 0);
+        h.state.set_screen(Screen::Wallet);
+        h.state
+            .open_qr_frames("Air-Gap Unsigned Tx".to_string(), frames.clone());
+        assert_eq!(h.state.layer(), Layer::Qr);
+        assert_eq!(h.state.qr_frames, frames);
+
+        // Background wallet refresh cannot mutate the frozen multi-frame list.
+        h.state.update_wallet_addresses(Vec::new());
+        assert_eq!(h.state.qr_frames, frames);
+
+        let half_blocks = |text: &str| {
+            text.lines()
+                .filter(|line| line.contains('▀') || line.contains('▄'))
+                .count()
+        };
+
+        // Large terminal renders [Frame 1/3] with full QR (never cropped).
+        let text = h.render(100, 48);
+        assert!(text.contains("[Frame 1/3]"));
+        assert!(text.contains("Space pause"));
+        assert!(!text.contains("Terminal too small for this QR"));
+        assert!(half_blocks(&text) > 0);
+
+        // Manual forward step (Right arrow) -> Frame 2/3, then Frame 3/3, then wraps to 1/3.
+        h.key(KeyCode::Right);
+        assert_eq!(h.state.qr_frame_index, 1);
+        assert!(h.render(100, 48).contains("[Frame 2/3]"));
+        h.key(KeyCode::Right);
+        assert_eq!(h.state.qr_frame_index, 2);
+        assert!(h.render(100, 48).contains("[Frame 3/3]"));
+        h.key(KeyCode::Right);
+        assert_eq!(h.state.qr_frame_index, 0);
+        assert!(h.render(100, 48).contains("[Frame 1/3]"));
+
+        // Manual backward step (Left arrow) wraps from Frame 1/3 -> Frame 3/3.
+        h.key(KeyCode::Left);
+        assert_eq!(h.state.qr_frame_index, 2);
+        assert!(h.render(100, 48).contains("[Frame 3/3]"));
+
+        // Auto-advance after 650ms moves Frame 3/3 -> Frame 1/3.
+        let base = Instant::now();
+        h.state.qr_last_advance = Some(base);
+        assert!(!h
+            .state
+            .advance_qr_animation_if_due(base + Duration::from_millis(649)));
+        assert_eq!(h.state.qr_frame_index, 2);
+        assert!(h
+            .state
+            .advance_qr_animation_if_due(base + QR_ANIMATION_INTERVAL));
+        assert_eq!(h.state.qr_frame_index, 0);
+
+        // Space pauses auto-advance and updates the title & hint.
+        h.key(KeyCode::Char(' '));
+        assert!(h.state.qr_paused);
+        let paused_text = h.render(100, 48);
+        assert!(paused_text.contains("[Frame 1/3] · Paused"));
+        assert!(paused_text.contains("Space resume"));
+        let paused_base = Instant::now();
+        h.state.qr_last_advance = Some(paused_base);
+        assert!(!h
+            .state
+            .advance_qr_animation_if_due(paused_base + Duration::from_secs(5)));
+        assert_eq!(h.state.qr_frame_index, 0);
+
+        // Space resumes auto-advance.
+        h.key(KeyCode::Char(' '));
+        assert!(!h.state.qr_paused);
+        let resumed_base = Instant::now();
+        h.state.qr_last_advance = Some(resumed_base);
+        assert!(h
+            .state
+            .advance_qr_animation_if_due(resumed_base + QR_ANIMATION_INTERVAL));
+        assert_eq!(h.state.qr_frame_index, 1);
+
+        // Cramped terminals show the resize prompt and NEVER draw a cropped QR.
+        for (width, height) in [(80u16, 24u16), (60, 20), (48, 12)] {
+            let cramped = h.render(width, height);
+            assert!(
+                cramped.contains("Terminal too small for this QR"),
+                "{width}x{height} must show resize prompt for dense FXQR frame"
+            );
+            assert_eq!(
+                half_blocks(&cramped),
+                0,
+                "{width}x{height} must never draw a cropped QR"
+            );
+        }
+
+        // Esc closes modal and clears frozen frames.
+        h.key(KeyCode::Esc);
+        assert_eq!(h.state.layer(), Layer::Base);
+        assert!(h.state.qr_frames.is_empty());
+        assert_eq!(h.state.qr_frozen, None);
     }
 
     // --- Setup wizard ----------------------------------------------------------------------------

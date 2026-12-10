@@ -211,6 +211,8 @@ const RPC_METHODS: &[&str] = &[
     "settxfee",
     "fundrawtransaction",
     "signrawtransaction",
+    "exportunsignedtx",
+    "importsignedqr",
     "sendrawtransaction",
     "sendfrom",
     "sendtoaddress",
@@ -1805,6 +1807,10 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "signrawtransaction" => {
             rpc_signrawtransaction(chainstate, mempool, wallet, params, chain_params)
         }
+        "exportunsignedtx" => {
+            rpc_exportunsignedtx(chainstate, mempool, wallet, params, chain_params)
+        }
+        "importsignedqr" => rpc_importsignedqr(params, chain_params),
         "sendrawtransaction" => rpc_sendrawtransaction(
             chainstate,
             mempool,
@@ -15773,6 +15779,469 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
         out.insert("errors".to_string(), Value::Array(errors));
     }
     Ok(Value::Object(out))
+}
+
+#[derive(Default)]
+struct AirGapRedeemHints {
+    by_index: HashMap<usize, Vec<u8>>,
+    by_outpoint: HashMap<OutPoint, Vec<u8>>,
+    by_script_hash: HashMap<[u8; 20], Vec<u8>>,
+    prevtx_overrides: HashMap<OutPoint, PrevoutInfo>,
+}
+
+fn parse_airgap_redeem_hints(
+    value: &Value,
+    network: Network,
+) -> Result<AirGapRedeemHints, RpcError> {
+    let mut hints = AirGapRedeemHints::default();
+    let owned_parsed;
+    let effective = if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(hints);
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            owned_parsed = serde_json::from_str::<Value>(trimmed).map_err(|err| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("invalid redeem_scripts_json string: {err}"),
+                )
+            })?;
+            &owned_parsed
+        } else {
+            let rs = bytes_from_hex(trimmed)
+                .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "redeemScript must be hex"))?;
+            hints.by_script_hash.insert(hash160(&rs), rs);
+            return Ok(hints);
+        }
+    } else {
+        value
+    };
+
+    match effective {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (key, val) in map {
+                let hex = val.as_str().ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "redeem_scripts_json object values must be hex strings",
+                    )
+                })?;
+                let rs = bytes_from_hex(hex).ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "redeem_scripts_json entry must be valid hex",
+                    )
+                })?;
+                hints.by_script_hash.insert(hash160(&rs), rs.clone());
+                if let Ok(idx) = key.trim().parse::<usize>() {
+                    hints.by_index.insert(idx, rs.clone());
+                } else if let Some((txid_s, vout_s)) = key.trim().split_once(':') {
+                    if let (Ok(txid), Ok(vout)) = (
+                        crate::airgap_qr::parse_display_txid(txid_s),
+                        vout_s.trim().parse::<u32>(),
+                    ) {
+                        hints.by_outpoint.insert(
+                            OutPoint {
+                                hash: txid,
+                                index: vout,
+                            },
+                            rs.clone(),
+                        );
+                    }
+                } else if let Ok(spk) = address_to_script_pubkey(key.trim(), network) {
+                    if spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 0x14 && spk[22] == 0x87 {
+                        let mut h = [0u8; 20];
+                        h.copy_from_slice(&spk[2..22]);
+                        hints.by_script_hash.insert(h, rs.clone());
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                if let Some(hex) = item.as_str() {
+                    let rs = bytes_from_hex(hex).ok_or_else(|| {
+                        RpcError::new(
+                            RPC_INVALID_PARAMETER,
+                            "redeem_scripts_json array entries must be valid hex",
+                        )
+                    })?;
+                    hints.by_script_hash.insert(hash160(&rs), rs.clone());
+                    hints.by_index.insert(idx, rs);
+                } else if let Some(obj) = item.as_object() {
+                    let txid = obj
+                        .get("txid")
+                        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "missing txid"))
+                        .and_then(parse_hash)?;
+                    let vout = obj
+                        .get("vout")
+                        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "missing vout"))
+                        .and_then(|v| parse_u32(v, "vout"))?;
+                    let outpoint = OutPoint {
+                        hash: txid,
+                        index: vout,
+                    };
+                    let redeem_script = match obj.get("redeemScript") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => {
+                            let hex = v.as_str().ok_or_else(|| {
+                                RpcError::new(
+                                    RPC_INVALID_PARAMETER,
+                                    "redeemScript must be a hex string",
+                                )
+                            })?;
+                            let rs = bytes_from_hex(hex).ok_or_else(|| {
+                                RpcError::new(
+                                    RPC_INVALID_PARAMETER,
+                                    "redeemScript must be valid hex",
+                                )
+                            })?;
+                            hints.by_script_hash.insert(hash160(&rs), rs.clone());
+                            hints.by_outpoint.insert(outpoint.clone(), rs.clone());
+                            Some(rs)
+                        }
+                    };
+                    if let Some(spk_val) = obj.get("scriptPubKey").filter(|v| !v.is_null()) {
+                        let spk_hex = spk_val.as_str().ok_or_else(|| {
+                            RpcError::new(
+                                RPC_INVALID_PARAMETER,
+                                "scriptPubKey must be a hex string",
+                            )
+                        })?;
+                        let script_pubkey = bytes_from_hex(spk_hex).ok_or_else(|| {
+                            RpcError::new(RPC_INVALID_PARAMETER, "scriptPubKey must be valid hex")
+                        })?;
+                        let value = match obj.get("amount") {
+                            Some(v) if !v.is_null() => parse_amount(v)?,
+                            _ => {
+                                return Err(RpcError::new(
+                                    RPC_INVALID_PARAMETER,
+                                    "prevtx override with scriptPubKey must also specify amount",
+                                ));
+                            }
+                        };
+                        hints.prevtx_overrides.insert(
+                            outpoint,
+                            PrevoutInfo {
+                                value,
+                                script_pubkey,
+                                redeem_script,
+                            },
+                        );
+                    }
+                } else {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "redeem_scripts_json array elements must be hex strings or objects",
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "redeem_scripts_json must be a JSON object, array, or hex string",
+            ));
+        }
+    }
+
+    Ok(hints)
+}
+
+fn rpc_exportunsignedtx<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 4 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "exportunsignedtx expects 1 to 4 parameters: <rawhex> [redeem_scripts_json] [max_chunk_bytes] [change_output_indices]",
+        ));
+    }
+    let raw_hex = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "rawhex must be a hex string"))?;
+    let raw_bytes = bytes_from_hex(raw_hex)
+        .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+    let tx = Transaction::consensus_decode(&raw_bytes)
+        .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+    if tx.fluxnode.is_some()
+        || tx.version == FLUXNODE_TX_VERSION
+        || tx.version == FLUXNODE_TX_UPGRADEABLE_VERSION
+    {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "exportunsignedtx does not support fluxnode transactions",
+        ));
+    }
+    if tx.vin.is_empty() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "transaction has no inputs",
+        ));
+    }
+
+    let hints = match params.get(1) {
+        Some(v) if !v.is_null() => parse_airgap_redeem_hints(v, chain_params.network)?,
+        _ => AirGapRedeemHints::default(),
+    };
+
+    let max_chunk_bytes = match params.get(2) {
+        None | Some(Value::Null) => crate::airgap_qr::DEFAULT_FXQR_CHUNK_BYTES,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                RpcError::new(RPC_TYPE_ERROR, "max_chunk_bytes must be a positive integer")
+            })? as usize;
+            if !(crate::airgap_qr::MIN_FXQR_CHUNK_BYTES..=crate::airgap_qr::MAX_FXQR_CHUNK_BYTES)
+                .contains(&n)
+            {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "max_chunk_bytes must be between {} and {}",
+                        crate::airgap_qr::MIN_FXQR_CHUNK_BYTES,
+                        crate::airgap_qr::MAX_FXQR_CHUNK_BYTES
+                    ),
+                ));
+            }
+            n
+        }
+    };
+
+    let explicit_change = match params.get(3) {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                RpcError::new(
+                    RPC_TYPE_ERROR,
+                    "change_output_indices must be an array of output indices",
+                )
+            })?;
+            let mut indices = Vec::with_capacity(arr.len());
+            for item in arr {
+                let idx = item.as_u64().ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "change_output_indices elements must be non-negative integers",
+                    )
+                })? as usize;
+                if idx >= tx.vout.len() {
+                    return Err(RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        format!("change output index {idx} out of range"),
+                    ));
+                }
+                indices.push(idx);
+            }
+            Some(indices)
+        }
+    };
+
+    let best_block_height = chainstate
+        .best_block()
+        .map_err(map_internal)?
+        .map(|tip| tip.height)
+        .unwrap_or(0);
+    let best_header_height = chainstate
+        .best_header()
+        .map_err(map_internal)?
+        .map(|tip| tip.height)
+        .unwrap_or(best_block_height);
+    let next_height = best_block_height.max(best_header_height).saturating_add(1);
+    let branch_id = if tx.f_overwintered {
+        Some(current_epoch_branch_id(
+            next_height,
+            &chain_params.consensus.upgrades,
+        ))
+    } else {
+        Some(0)
+    };
+
+    let wallet_guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+
+    let mut inputs = Vec::with_capacity(tx.vin.len());
+    for (idx, vin) in tx.vin.iter().enumerate() {
+        let outpoint = &vin.prevout;
+        let prevout = resolve_prevout_info(chainstate, mempool, outpoint, &hints.prevtx_overrides)?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_TRANSACTION_ERROR,
+                    format!(
+                        "missing prevout for input #{idx} ({}:{})",
+                        hash256_to_hex(&outpoint.hash),
+                        outpoint.index
+                    ),
+                )
+            })?;
+
+        let is_p2sh = prevout.script_pubkey.len() == 23
+            && prevout.script_pubkey[0] == 0xa9
+            && prevout.script_pubkey[1] == 0x14
+            && prevout.script_pubkey[22] == 0x87;
+
+        let mut redeem_script = hints
+            .by_outpoint
+            .get(outpoint)
+            .cloned()
+            .or_else(|| hints.by_index.get(&idx).cloned())
+            .or_else(|| prevout.redeem_script.clone());
+
+        if redeem_script.is_none() && is_p2sh {
+            let mut target_hash = [0u8; 20];
+            target_hash.copy_from_slice(&prevout.script_pubkey[2..22]);
+            redeem_script = hints.by_script_hash.get(&target_hash).cloned().or_else(|| {
+                wallet_guard.redeem_script_for_p2sh_script_pubkey(&prevout.script_pubkey)
+            });
+        }
+
+        if let Some(rs) = redeem_script.as_deref() {
+            if is_p2sh && hash160(rs) != prevout.script_pubkey[2..22] {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("redeemScript for input #{idx} does not match P2SH scriptPubKey"),
+                ));
+            }
+        }
+
+        let script_kind = crate::airgap_qr::classify_airgap_script(
+            &prevout.script_pubkey,
+            redeem_script.as_deref(),
+        );
+        inputs.push(crate::airgap_qr::AirGapInputMeta {
+            txid: hash256_to_hex(&outpoint.hash),
+            vout: outpoint.index,
+            value_zat: prevout.value,
+            script_pubkey_hex: hex_bytes(&prevout.script_pubkey),
+            redeem_script_hex: redeem_script.as_deref().map(hex_bytes),
+            script_kind: Some(script_kind.to_string()),
+            signatures: Vec::new(),
+        });
+    }
+
+    let change_output_indices = match explicit_change {
+        Some(indices) => indices,
+        None => {
+            let change_hashes: HashSet<[u8; 20]> =
+                wallet_guard.change_key_hashes().into_iter().collect();
+            tx.vout
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, out)| {
+                    let is_p2pkh = out.script_pubkey.len() == 25
+                        && out.script_pubkey[0] == 0x76
+                        && out.script_pubkey[1] == 0xa9
+                        && out.script_pubkey[2] == 0x14
+                        && out.script_pubkey[23] == 0x88
+                        && out.script_pubkey[24] == 0xac;
+                    if is_p2pkh {
+                        let mut pkh = [0u8; 20];
+                        pkh.copy_from_slice(&out.script_pubkey[3..23]);
+                        change_hashes.contains(&pkh).then_some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+    };
+    drop(wallet_guard);
+
+    let canonical_raw_hex = hex_bytes(&tx.consensus_encode().map_err(map_internal)?);
+    let envelope = crate::airgap_qr::AirGapEnvelope {
+        version: crate::airgap_qr::FXPS_VERSION,
+        network: crate::airgap_qr::AirGapEnvelope::network_str(chain_params.network).to_string(),
+        consensus_branch_id: branch_id,
+        unsigned_tx_hex: canonical_raw_hex,
+        inputs,
+        signed: false,
+        change_output_indices,
+    };
+
+    let summary = crate::airgap_qr::inspect_envelope(&envelope)
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    let compact = envelope
+        .to_compact_bytes()
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    let crc32 = format!("{:08X}", crate::airgap_qr::crc32_ieee(&compact));
+    let frames = crate::airgap_qr::encode_fxqr_frames(&envelope, max_chunk_bytes)
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+
+    Ok(json!({
+        "frames": frames,
+        "frame_count": frames.len(),
+        "crc32": crc32,
+        "summary": summary,
+    }))
+}
+
+fn rpc_importsignedqr(params: Vec<Value>, chain_params: &ChainParams) -> Result<Value, RpcError> {
+    if params.len() != 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "importsignedqr expects 1 parameter: <frames_array_or_multiline_string>",
+        ));
+    }
+    let frames: Vec<String> = match &params[0] {
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "frames array must not be empty",
+                ));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    RpcError::new(RPC_TYPE_ERROR, "frames array must contain only strings")
+                })?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Value::String(text) => crate::airgap_qr::extract_fxqr_frames_from_text(text)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?,
+        _ => {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "importsignedqr expects an array of FXQR frame strings or a multiline string",
+            ));
+        }
+    };
+
+    let envelope = crate::airgap_qr::reassemble_fxqr_envelope(&frames)
+        .map_err(|err| RpcError::new(RPC_DESERIALIZATION_ERROR, err))?;
+    let env_network = envelope
+        .parse_network()
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+    if env_network != chain_params.network {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "signed envelope network '{}' does not match node network '{}'",
+                crate::airgap_qr::AirGapEnvelope::network_str(env_network),
+                crate::airgap_qr::AirGapEnvelope::network_str(chain_params.network)
+            ),
+        ));
+    }
+
+    let status = crate::airgap_qr::verify_airgap_envelope_status(&envelope)
+        .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+
+    Ok(json!({
+        "txid": status.txid,
+        "hex": status.hex,
+        "complete": status.complete,
+        "signed_inputs": status.signed_inputs,
+        "total_inputs": status.total_inputs,
+        "errors": status.errors,
+    }))
 }
 
 fn compact_size_len(value: usize) -> usize {
@@ -40928,6 +41397,173 @@ mod hardening_tests {
         )
         .expect_err("bad prevouts");
         assert_eq!(bad_ov.code, RPC_INVALID_PARAMETER);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn rpc_exportunsignedtx_and_importsignedqr_roundtrip_p2pkh_and_rejects_bad_frames() {
+        let (chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+
+        // Create a P2PKH funding tx inside mempool so `exportunsignedtx` resolves the prevout
+        // automatically from the local mempool/UTXO state.
+        let sk_raw = [0x47u8; 32];
+        let wif = secret_key_to_wif(&sk_raw, params.network, true);
+        let key = crate::airgap_qr::ZeroizingSecretKey::from_wif(&wif, params.network).unwrap();
+        let in_spk = p2pkh_script_pubkey(&hash160(&key.pubkey_bytes().unwrap()));
+
+        let dest_addr = rpc_getnewaddress(&wallet, Vec::new())
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dest_spk = address_to_script_pubkey(&dest_addr, params.network).unwrap();
+
+        let funding_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x99; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 2 * COIN,
+                script_pubkey: in_spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let funding_txid = funding_tx.txid().unwrap();
+        let funding_raw = funding_tx.consensus_encode().unwrap();
+        let funding_size = funding_raw.len();
+        mempool
+            .lock()
+            .unwrap()
+            .insert(crate::mempool::MempoolEntry {
+                txid: funding_txid,
+                tx: funding_tx,
+                raw: funding_raw,
+                time: 1_700_000_000,
+                height: 1,
+                fee: 1_000,
+                value_in: 2 * COIN + 1_000,
+                modified_size: funding_size,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints: vec![OutPoint {
+                    hash: [0x99; 32],
+                    index: 0,
+                }],
+                parents: Vec::new(),
+                sigops: 1,
+            })
+            .expect("insert funding tx into mempool");
+
+        // Build unsigned spend of funding_tx:0.
+        let unsigned_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: funding_txid,
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 2 * COIN - 20_000,
+                script_pubkey: dest_spk,
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let unsigned_hex = hex_bytes(&unsigned_tx.consensus_encode().unwrap());
+
+        // 1. Online node exports unsigned tx into animated FXQR frames.
+        let exported = rpc_exportunsignedtx(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!(unsigned_hex), Value::Null, json!(180)],
+            &params,
+        )
+        .expect("exportunsignedtx");
+        let frame_count = exported["frame_count"].as_u64().unwrap() as usize;
+        assert!(frame_count >= 2);
+        let frames: Vec<String> = exported["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(frames.len(), frame_count);
+        assert_eq!(exported["summary"]["fee_zat"], json!(20_000));
+        assert_eq!(exported["summary"]["prevouts_verified"], json!(true));
+
+        // 2. Offline cold signer reassembles, signs, and re-frames.
+        let mut envelope = crate::airgap_qr::reassemble_fxqr_envelope(&frames).expect("reassemble");
+        let sign_outcome = crate::airgap_qr::sign_airgap_envelope(
+            &mut envelope,
+            &crate::airgap_qr::SigningMaterial {
+                keys: vec![key],
+                pq_preimages: Vec::new(),
+            },
+        )
+        .expect("offline sign");
+        assert!(sign_outcome.complete);
+        let signed_frames = crate::airgap_qr::encode_fxqr_frames(&envelope, 180).unwrap();
+
+        // 3. Online node imports signed frames as JSON array AND as multiline string.
+        let imported_arr =
+            rpc_importsignedqr(vec![json!(signed_frames.clone())], &params).expect("import array");
+        assert_eq!(imported_arr["complete"], json!(true));
+        assert_eq!(imported_arr["signed_inputs"], json!(1));
+        assert_eq!(imported_arr["total_inputs"], json!(1));
+
+        let multiline = signed_frames.join("\n");
+        let imported_str =
+            rpc_importsignedqr(vec![json!(multiline)], &params).expect("import multiline");
+        assert_eq!(imported_str["hex"], imported_arr["hex"]);
+        assert_eq!(imported_str["txid"], imported_arr["txid"]);
+
+        // 4. Reject network mismatch (e.g., mainnet envelope imported into regtest node).
+        let mut wrong_net = envelope.clone();
+        wrong_net.network = "mainnet".to_string();
+        let wrong_net_frames = crate::airgap_qr::encode_fxqr_frames(&wrong_net, 180).unwrap();
+        assert!(rpc_importsignedqr(vec![json!(wrong_net_frames)], &params).is_err());
+
+        // 5. Reject corrupted CRC-32 frames.
+        let mut bad_frames = signed_frames;
+        let last = bad_frames[0].pop().unwrap();
+        bad_frames[0].push(if last == 'A' { 'B' } else { 'A' });
+        assert!(rpc_importsignedqr(vec![json!(bad_frames)], &params).is_err());
 
         let _ = fs::remove_dir_all(&data_dir);
     }

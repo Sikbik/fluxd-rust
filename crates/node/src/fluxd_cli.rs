@@ -377,6 +377,7 @@ fn is_string_only_rpc_param(method: &str, index: usize) -> bool {
         | "decodescript"
         | "decoderawtransaction"
         | "simulatetransaction"
+        | "exportunsignedtx"
         | "sendrawtransaction"
         | "validateaddress"
         | "getreceivedbyaddress"
