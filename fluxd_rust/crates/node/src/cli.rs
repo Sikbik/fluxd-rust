@@ -220,7 +220,7 @@ pub fn short_usage() -> String {
         ),
         format!(
             "  {}  Zero-fork post-quantum vaults (new | multisig)",
-            col("pq [new|multisig]")
+            col("pq [new|multisig|seed|recover]")
         ),
         format!(
             "  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)",
@@ -2045,7 +2045,183 @@ fn print_ssp_status_summary(val: &Value) {
 
 fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
     let endpoint = resolve_rpc_endpoint(opts)?;
-    let (method, params): (&str, Vec<Value>) = match subcommand.to_ascii_lowercase().as_str() {
+    let sub = subcommand.to_ascii_lowercase();
+    match sub.as_str() {
+        "seed" | "backup" => {
+            let val = rpc_call(&endpoint, "getpqseed", Value::Array(Vec::new()))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            println!(
+                "{}",
+                bold(&cyan("Post-Quantum Master Seed Backup (HMAC-SHA256 v1)"))
+            );
+            if let Some(seed) = val.get("masterSeedHex").and_then(|v| v.as_str()) {
+                println!("  Master Seed:    {}", yellow(seed));
+            }
+            let det = val
+                .get("deterministicVaults")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let leg = val
+                .get("legacyRandomVaults")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let next_s = val
+                .get("nextSingleIndex")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let next_m = val
+                .get("nextMultisigIndex")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            println!(
+                "  Deterministic:  {det} vault(s) (next 1-of-1 index: #{next_s}, next 2-of-2 index: #{next_m})"
+            );
+            if leg > 0 {
+                println!(
+                    "  Legacy Random:  {} vault(s) (back up wallet.dat + ssp_vault.json separately)",
+                    yellow(&leg.to_string())
+                );
+            }
+            if let Some(path) = val.get("vaultFile").and_then(|v| v.as_str()) {
+                println!("  Vault File:     {}", dim(path));
+            }
+            if let Some(w) = val.get("backupWarning").and_then(|v| v.as_str()) {
+                println!("\n  {} {w}", yellow("WARNING:"));
+            }
+            println!(
+                "  {} fluxd-rust pq recover <master_seed_hex>",
+                dim("Recover on a fresh machine:")
+            );
+            return Ok(());
+        }
+        "recover" | "restore" => {
+            let mut seed_hex: Option<String> = None;
+            let mut gap_limit: u32 = 20;
+            let mut force_count: u32 = 0;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--gap-limit" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --gap-limit".to_string())?;
+                        gap_limit = v
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --gap-limit '{v}'"))?;
+                    }
+                    "--count" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --count".to_string())?;
+                        force_count = v
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --count '{v}'"))?;
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: pq recover [seed_hex] [--gap-limit N] [--count N])"
+                        ));
+                    }
+                    pos => {
+                        if seed_hex.is_none() {
+                            seed_hex = Some(pos.to_string());
+                        } else {
+                            return Err(format!("unexpected extra argument '{pos}'"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let params = vec![
+                seed_hex.map(Value::String).unwrap_or(Value::Null),
+                json!(gap_limit),
+                json!(force_count),
+            ];
+            let val = rpc_call(&endpoint, "recoverpqvaults", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let recovered = val
+                .get("recoveredCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let funded = val.get("fundedCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let confirmed = val
+                .get("totalConfirmed")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let unconfirmed = val
+                .get("totalUnconfirmed")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let sc1 = val
+                .get("scannedSingle")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let sc2 = val
+                .get("scannedMultisig")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            println!(
+                "{}",
+                bold(&cyan("Post-Quantum Seed Vault Recovery Complete"))
+            );
+            println!(
+                "  Scanned:        {sc1} 1-of-1 indices · {sc2} 2-of-2 indices (gap limit {gap_limit})"
+            );
+            println!("  Recovered:      {recovered} vault(s) ({funded} funded)");
+            println!(
+                "  Balance Found:  {} FLUX confirmed (+{:.8} unconfirmed)",
+                green(&format!("{confirmed:.8}")),
+                unconfirmed
+            );
+            if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
+                for row in arr {
+                    let kind = row
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pq_1of1");
+                    let idx = row
+                        .get("derivationIndex")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let addr = row.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                    let conf = row.get("confirmed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let unconf = row
+                        .get("unconfirmed")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let tag = if kind == "pq_2of2_multisig" {
+                        "2of2"
+                    } else {
+                        "1of1"
+                    };
+                    println!(
+                        "    [{tag} #{idx}] {}  {:.8} FLUX{}",
+                        green(addr),
+                        conf + unconf,
+                        if unconf > 0.0 { " (unconfirmed)" } else { "" }
+                    );
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let (method, params): (&str, Vec<Value>) = match sub.as_str() {
         "new" | "single" | "1of1" => (
             "createpqvault",
             args.iter().take(1).map(|s| json!(s)).collect(),
@@ -2056,7 +2232,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
         ),
         other => {
             return Err(format!(
-                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b])"
+                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | seed | recover [seed_hex])"
             ));
         }
     };
@@ -2080,6 +2256,20 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
     );
     if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
         println!("  Vault Address:  {}", green(addr));
+    }
+    if val
+        .get("deterministic")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let idx = val
+            .get("derivationIndex")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!(
+            "  Derivation:     {} (single-seed recoverable via `fluxd-rust pq recover`)",
+            green(&format!("Deterministic Seed #{idx}"))
+        );
     }
     if let Some(sz) = val.get("scriptSize").and_then(|v| v.as_u64()) {
         println!("  Redeem Size:    {sz} bytes (standard mainnet P2SH)");
