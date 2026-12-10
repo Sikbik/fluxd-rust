@@ -54,7 +54,7 @@
 # Markdown policy: ignore all .md by default, whitelist public docs
 *.md
 !README.md
-!ROADMAP.md
+!CONTRIBUTING.md
 !SECURITY.md
 !.github/**
 !docs/

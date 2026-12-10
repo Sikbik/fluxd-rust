@@ -24,7 +24,7 @@
 
 - **Zero-to-tip Mainnet sync in 34m 46s** across all **3.20M+ blocks** (1,534 blocks/sec average, peaking above 4,300 b/s in the PoN era) with full PoW, PoN, FluxNode, and Sapling/Sprout verification.
 - **35.8 GiB full archive footprint** (`33.0 GiB` raw blocks + `2.8 GiB` compressed Fjall 3.1 state DB) — keeping 100% of historical blocks with zero data loss while eliminating ~29 GiB of dead historical undo bloat.
-- **~539 MiB steady-state RAM at tip** (full mainnet + TUI + P2P + 100% warm `384 MiB` Fjall cache; `~163 MiB` cold / `~200 MiB` on `--low-ram`), with startup glibc arena capping (`M_ARENA_MAX = 4`) and automatic post-IBD cache/allocator trimming.
+- **~288 MiB steady-state RAM at tip** (default profile, full mainnet + TUI + Tor + warm Fjall cache; `~160 MiB` cold / `--low-ram`, `~540 MiB` on `--fast`), with startup glibc arena capping (`M_ARENA_MAX = 4`) and automatic post-IBD cache/allocator trimming.
 - **One-command UX** (`fluxd-rust start`, `fluxd-rust status`, `fluxd-rust tui`, `fluxd-rust stop`, plus `fluxd-cli` drop-in RPC) with a mouse-driven TUI, animated Flux startup logo, live `/logs` streaming, **2-of-2 Mobile Multisig (SSP-Compatible)**, **Post Quantum Hash Vaults**, and opt-in **Tor SOCKS5 privacy** (`--tor`).
 
 ---
@@ -84,7 +84,7 @@ fluxd-rust stop
 | **FluxNode Mode (`--txindex`)** | **~43 GiB** (compressed Fjall + selective indexer) | **~65 GiB** |
 | **Full Insight Explorer Mode** | **~58 GiB** (add/remove indexes offline without resync) | **~125 GiB** (full `-reindex` required to add indexes) |
 | **State Database Engine** | **Fjall 3.1 LSM** (pure Rust, LZ4, partitioned bloom/index) | **LevelDB** (C++, uncompressed/Snappy, high write amp) |
-| **Steady-State RAM at Tip** | **~539 MiB** (`100%` warm cache; `~200 MiB` `--low-ram`) | **~2.8–4.0 GiB** |
+| **Steady-State RAM at Tip** | **~288 MiB** (warm default profile; `~160 MiB` `--low-ram`, `~540 MiB` `--fast`) | **~2.8–4.0 GiB** |
 | **FluxNode & PoN Verification** | **Multi-core parallel** (`0.00s` serial FluxNode ECDSA) | Predominantly serial block connect loop |
 | **P2P Transport & Privacy** | **Protocol `170021`** (`/FluxdRust:0.1.0/`), **BIP 152** compact blocks, **BIP 155 `addrv2`**, zero-dep **Tor SOCKS5 (`--tor` / `.onion` v3)** | Cleartext v1 P2P (`-proxy`) |
 | **2-of-2 Mobile Multisig (SSP-Compatible)** | **Built-in** (third-party public `relay.sspwallet.io` OR built-in self-hosted relay) | External wallet only |
@@ -112,7 +112,7 @@ All measurements below were captured live on **Flux Mainnet from Genesis (block 
 | **Header Sync (`0 → 3.20M`)** | **`12m 16s`** (parallel Equihash + PoN) | Serial header chain sync | **Multi-core parallel** |
 | **Serial FluxNode ECDSA Time** | **`0.000s`** (`259.6M` sigs pre-verified in parallel) | Serial verification during connect | **Zero serial stall** |
 | **Full Archive Disk Footprint** | **`35.87 GiB`** (`33.0 GiB` blocks + `2.8 GiB` Fjall) | `~47 GiB` (bare) / `~65 GiB` (`txindex`) / `~125 GiB` (explorer) | **-24% to -54% smaller** |
-| **Steady-State RAM at Tip** | **`539 MiB`** (`0.53 GiB` w/ `100%` warm cache; `~163 MiB` cold) | `~2.8–4.0 GiB` | **~5–7x lower idle RAM** |
+| **Steady-State RAM at Tip** | **`288 MiB`** (`0.28 GiB` warm default + TUI + Tor; `~160 MiB` cold/`--low-ram`) | `~2.8–4.0 GiB` | **~10–14x lower idle RAM** |
 
 ### Storage & Memory Footprint
 
