@@ -220,6 +220,10 @@ pub fn short_usage() -> String {
         String::new(),
         hdr("QUICK START"),
         format!(
+            "  {}  Launch interactive TUI (starts node or attaches if running)",
+            col("fluxd-rust")
+        ),
+        format!(
             "  {}  Start your Flux node (interactive TUI dashboard)",
             col("fluxd-rust start")
         ),
