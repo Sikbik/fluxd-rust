@@ -7,12 +7,16 @@ use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::ChainState;
 use fluxd_consensus::params::Network;
 use fluxd_storage::KeyValueStore;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 
 use fluxd_chainstate::validation::ValidationMetrics;
 
+use crate::electrum::{
+    handle_esplora_route, read_http_request_bounded, ElectrumContext, HttpReadOutcome,
+    MAX_ESPLORA_TX_BODY_BYTES,
+};
 use crate::p2p::{NetTotals, PeerKind, PeerRegistry};
 use crate::stats::{snapshot_stats, HeaderMetrics, SyncMetrics};
 use crate::Backend;
@@ -39,13 +43,14 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     network: Network,
     backend: Backend,
     start_time: Instant,
+    esplora_ctx: Arc<ElectrumContext<S>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| format!("dashboard bind failed: {err}"))?;
     let bound_addr = listener.local_addr().unwrap_or(addr);
-    log_info!("Dashboard listening on http://{bound_addr}");
+    log_info!("Dashboard listening on http://{bound_addr} (Esplora API at /esplora/...)");
 
     let conn_limit = Arc::new(Semaphore::new(MAX_DASHBOARD_CONNECTIONS));
 
@@ -82,6 +87,7 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
         let mempool_metrics = Arc::clone(&mempool_metrics);
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
+        let esplora_ctx = Arc::clone(&esplora_ctx);
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(err) = handle_connection(
@@ -100,6 +106,7 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
                 network,
                 backend,
                 start_time,
+                esplora_ctx,
             )
             .await
             {
@@ -110,7 +117,7 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-fn validate_dashboard_host_header(
+pub(crate) fn validate_dashboard_host_header(
     host_header: Option<&str>,
     bound_addr: SocketAddr,
 ) -> Result<(), (&'static str, &'static str)> {
@@ -171,62 +178,70 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     network: Network,
     backend: Backend,
     start_time: Instant,
+    esplora_ctx: Arc<ElectrumContext<S>>,
 ) -> Result<(), String> {
-    let mut buffer = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    let deadline = tokio::time::Instant::now() + DASHBOARD_IO_TIMEOUT;
-    loop {
-        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if buffer.len() >= MAX_REQUEST_BYTES {
-            let response = build_response(
-                "431 Request Header Fields Too Large",
-                "text/plain; charset=utf-8",
-                "headers too large",
-            );
+    let parsed = match read_http_request_bounded(
+        &mut stream,
+        MAX_REQUEST_BYTES,
+        MAX_ESPLORA_TX_BODY_BYTES,
+        DASHBOARD_IO_TIMEOUT,
+    )
+    .await?
+    {
+        HttpReadOutcome::Empty => return Ok(()),
+        HttpReadOutcome::Error(resp) => {
+            let response = build_response(resp.status, resp.content_type, &resp.body);
             let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
             return Ok(());
         }
-        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .map_err(|_| "dashboard read timed out".to_string())?
-            .map_err(|err| err.to_string())?;
-        if read == 0 {
-            if buffer.is_empty() {
-                return Ok(());
-            }
-            break;
-        }
-        let allowed = MAX_REQUEST_BYTES.saturating_sub(buffer.len());
-        buffer.extend_from_slice(&chunk[..read.min(allowed)]);
-    }
+        HttpReadOutcome::Request(req) => req,
+    };
 
-    let request = String::from_utf8_lossy(&buffer);
-    let mut lines = request.lines();
-    let request_line = lines.next().unwrap_or_default();
-    let mut host_header: Option<&str> = None;
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("host") {
-                host_header = Some(v.trim());
-                break;
-            }
-        }
-    }
-    if let Err((status, message)) = validate_dashboard_host_header(host_header, bound_addr) {
+    if let Err((status, message)) =
+        validate_dashboard_host_header(parsed.host.as_deref(), bound_addr)
+    {
         let response = build_response(status, "text/plain; charset=utf-8", message);
         let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
         return Ok(());
     }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or("/");
-    let path = path.split('?').next().unwrap_or(path);
+    let method = parsed.method.as_str();
+    let path = parsed.path.as_str();
+
+    let esplora_sub_path = if path == "/esplora" {
+        Some("/")
+    } else {
+        path.strip_prefix("/esplora/")
+    };
+    if let Some(sub_path) = esplora_sub_path {
+        let method_owned = parsed.method.clone();
+        let sub_path_owned = if sub_path.starts_with('/') {
+            sub_path.to_string()
+        } else {
+            format!("/{sub_path}")
+        };
+        let req_body = parsed.body;
+        let resp = tokio::task::spawn_blocking(move || {
+            handle_esplora_route(
+                &method_owned,
+                &sub_path_owned,
+                &req_body,
+                esplora_ctx.as_ref(),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| crate::electrum::EsploraResponse {
+            status: "500 Internal Server Error",
+            content_type: "text/plain; charset=utf-8",
+            body: format!("esplora task error: {err}"),
+        });
+        let response = build_response(resp.status, resp.content_type, &resp.body);
+        tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response))
+            .await
+            .map_err(|_| "dashboard write timed out".to_string())?
+            .map_err(|err| err.to_string())?;
+        let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.shutdown()).await;
+        return Ok(());
+    }
 
     let (status, content_type, body) = match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -939,5 +954,157 @@ mod tests {
             Ok(())
         );
         assert!(!DASHBOARD_HTML.contains("fonts.googleapis.com"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_mounts_esplora_routes_and_post_tx_bounds() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_chainstate::validation::ValidationFlags;
+        use fluxd_consensus::params::chain_params;
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::WriteBatch;
+        use tokio::io::AsyncReadExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-dash-esplora-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&blocks_dir, 16 * 1024 * 1024).unwrap();
+        let undo = FlatFileStore::new_with_prefix(&blocks_dir, "undo", 16 * 1024 * 1024).unwrap();
+        let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            store,
+            blocks,
+            undo,
+            1000,
+            ChainStateOptions::full(),
+        ));
+        let params = Arc::new(chain_params(Network::Regtest));
+        let flags = ValidationFlags::default();
+        let genesis = crate::build_genesis_block(params.as_ref()).unwrap();
+        let genesis_bytes = genesis.consensus_encode().unwrap();
+        let mut hb = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hb,
+                false,
+            )
+            .unwrap();
+        chainstate.commit_batch(hb).unwrap();
+        let batch = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                params.as_ref(),
+                &flags,
+                true,
+                None,
+                None,
+                Some(genesis_bytes.as_slice()),
+                None,
+            )
+            .unwrap();
+        chainstate.commit_batch(batch).unwrap();
+
+        let mempool = Arc::new(Mutex::new(Mempool::new(1024 * 1024)));
+        let mempool_policy = Arc::new(crate::mempool::MempoolPolicy::standard(100, false));
+        let mempool_metrics = Arc::new(MempoolMetrics::default());
+        let fee_estimator = Arc::new(Mutex::new(crate::fee_estimator::FeeEstimator::new(100)));
+        let (tx_announce, _) = tokio::sync::broadcast::channel(16);
+        let (block_announce, _) = tokio::sync::broadcast::channel(16);
+        let esplora_ctx = Arc::new(ElectrumContext {
+            chainstate: Arc::clone(&chainstate),
+            mempool: Arc::clone(&mempool),
+            mempool_policy,
+            mempool_metrics: Arc::clone(&mempool_metrics),
+            fee_estimator,
+            mempool_flags: flags,
+            chain_params: Arc::clone(&params),
+            tx_announce,
+            block_announce,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store_enum = Arc::new(Store::memory());
+        let sync_metrics = Arc::new(SyncMetrics::default());
+        let header_metrics = Arc::new(HeaderMetrics::default());
+        let validation_metrics = Arc::new(ValidationMetrics::default());
+        let connect_metrics = Arc::new(ConnectMetrics::default());
+        let net_totals = Arc::new(NetTotals::default());
+        let peer_registry = Arc::new(PeerRegistry::default());
+        let start_time = Instant::now();
+
+        // Spawn a short-lived server loop handling 3 requests.
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_connection(
+                    stream,
+                    addr,
+                    Arc::clone(&chainstate),
+                    Arc::clone(&store_enum),
+                    Arc::clone(&sync_metrics),
+                    Arc::clone(&header_metrics),
+                    Arc::clone(&validation_metrics),
+                    Arc::clone(&connect_metrics),
+                    Arc::clone(&mempool),
+                    Arc::clone(&mempool_metrics),
+                    Arc::clone(&net_totals),
+                    Arc::clone(&peer_registry),
+                    Network::Regtest,
+                    Backend::Memory,
+                    start_time,
+                    Arc::clone(&esplora_ctx),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        // 1. GET /esplora/blocks/tip/height
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s1.write_all(
+            format!("GET /esplora/blocks/tip/height HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r1 = String::new();
+        s1.read_to_string(&mut r1).await.unwrap();
+        assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r1.ends_with("\r\n\r\n0"));
+
+        // 2. POST /esplora/tx with invalid hex -> 400 Bad Request
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s2.write_all(
+            format!("POST /esplora/tx HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\n\r\nzzzz")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r2 = String::new();
+        s2.read_to_string(&mut r2).await.unwrap();
+        assert!(r2.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // 3. POST /esplora/tx exceeding body limit -> 413 Payload Too Large
+        let mut s3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let big = MAX_ESPLORA_TX_BODY_BYTES + 10;
+        s3.write_all(
+            format!("POST /esplora/tx HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {big}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r3 = String::new();
+        s3.read_to_string(&mut r3).await.unwrap();
+        assert!(r3.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
