@@ -118,6 +118,122 @@ pub fn pq_vault_address(redeem_script: &[u8], network: Network) -> Result<String
         .ok_or_else(|| "failed to encode PQ vault P2SH address".to_string())
 }
 
+/// Pure-Rust HMAC-SHA256 for quantum-resistant deterministic preimage and key derivation.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    k_block.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
+    out.into()
+}
+
+fn derive_pq_domain_bytes(master_seed: &[u8], domain: &[u8], index: u32, tweak: u8) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(domain.len() + 5);
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(&index.to_be_bytes());
+    if tweak != 0 {
+        msg.push(tweak);
+    }
+    let out = hmac_sha256(master_seed, &msg);
+    msg.zeroize();
+    out
+}
+
+fn derive_pq_seckey(master_seed: &[u8], domain: &[u8], index: u32) -> Result<SecretKey, String> {
+    for tweak in 0u8..=u8::MAX {
+        let mut raw = derive_pq_domain_bytes(master_seed, domain, index, tweak);
+        let res = SecretKey::from_slice(&raw);
+        raw.zeroize();
+        if let Ok(sk) = res {
+            return Ok(sk);
+        }
+    }
+    Err("failed to derive valid secp256k1 secret key from master seed".to_string())
+}
+
+/// Deterministically derives a 1-of-1 PQ hash-vault (both 256-bit SHA-256 preimage and
+/// secp256k1 signing key) from `master_seed` at `index` using domain-separated HMAC-SHA256.
+pub fn derive_pq_single_vault(
+    master_seed: &[u8],
+    index: u32,
+    network: Network,
+) -> Result<(PqVaultSpec, SecretKey), String> {
+    if master_seed.len() < 16 {
+        return Err("master seed must be at least 16 bytes".to_string());
+    }
+    let preimage = derive_pq_domain_bytes(
+        master_seed,
+        b"fluxd-rust:pq-vault-v1:1of1:preimage:",
+        index,
+        0,
+    );
+    let sk = derive_pq_seckey(master_seed, b"fluxd-rust:pq-vault-v1:1of1:seckey:", index)?;
+    let secp = Secp256k1::new();
+    let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+    let spec = generate_pq_vault_with_preimage(&pk, preimage, network)?;
+    Ok((spec, sk))
+}
+
+/// Deterministically derives a 2-of-2 Quantum Multisig vault (both independent 256-bit
+/// SHA-256 preimages and both secp256k1 signing keys, sorted to match `pubkeys_sorted`)
+/// from `master_seed` at `index` using domain-separated HMAC-SHA256.
+pub fn derive_pq_multisig_vault(
+    master_seed: &[u8],
+    index: u32,
+    network: Network,
+) -> Result<(PqMultisigVaultSpec, [SecretKey; 2]), String> {
+    if master_seed.len() < 16 {
+        return Err("master seed must be at least 16 bytes".to_string());
+    }
+    let pre_a = derive_pq_domain_bytes(
+        master_seed,
+        b"fluxd-rust:pq-vault-v1:2of2:preimage:0:",
+        index,
+        0,
+    );
+    let pre_b = derive_pq_domain_bytes(
+        master_seed,
+        b"fluxd-rust:pq-vault-v1:2of2:preimage:1:",
+        index,
+        0,
+    );
+    let sk_a = derive_pq_seckey(master_seed, b"fluxd-rust:pq-vault-v1:2of2:seckey:0:", index)?;
+    let sk_b = derive_pq_seckey(master_seed, b"fluxd-rust:pq-vault-v1:2of2:seckey:1:", index)?;
+    let secp = Secp256k1::new();
+    let pk_a = PublicKey::from_secret_key(&secp, &sk_a).serialize();
+    let pk_b = PublicKey::from_secret_key(&secp, &sk_b).serialize();
+    let spec = generate_pq_multisig_vault_with_preimages(&pk_a, pre_a, &pk_b, pre_b, network)?;
+    let sorted_sks = if pk_a < pk_b {
+        [sk_a, sk_b]
+    } else {
+        [sk_b, sk_a]
+    };
+    Ok((spec, sorted_sks))
+}
+
 /// Generates a fresh single-use PQ hash-vault bound to `pubkey` with a CSPRNG 256-bit preimage.
 pub fn generate_pq_vault(pubkey: &[u8; 33], network: Network) -> Result<PqVaultSpec, String> {
     let mut preimage = [0u8; PQ_VAULT_PREIMAGE_LEN];
@@ -720,5 +836,83 @@ mod tests {
             &v1.redeem_script,
         )
         .is_err());
+    }
+
+    #[test]
+    fn deterministic_pq_vaults_reproduce_identically_and_sign_cleanly() {
+        let seed = [0x42u8; 32];
+        let branch_id = 0x76b8_09bb;
+
+        // 1-of-1 deterministic reproducibility + full spend verification
+        let (v0_a, sk0_a) = derive_pq_single_vault(&seed, 0, Network::Mainnet).expect("derive 0a");
+        let (v0_b, sk0_b) = derive_pq_single_vault(&seed, 0, Network::Mainnet).expect("derive 0b");
+        let (v1, _) = derive_pq_single_vault(&seed, 1, Network::Mainnet).expect("derive 1");
+        assert_eq!(v0_a.address, v0_b.address);
+        assert_eq!(v0_a.preimage, v0_b.preimage);
+        assert_eq!(v0_a.redeem_script, v0_b.redeem_script);
+        assert_eq!(sk0_a.secret_bytes(), sk0_b.secret_bytes());
+        assert_ne!(v0_a.address, v1.address);
+        assert_ne!(v0_a.preimage, v1.preimage);
+
+        let mut tx = sample_sapling_spend_tx(v0_a.script_pubkey.clone(), 99_990_000);
+        sign_pq_vault_input(
+            &mut tx,
+            0,
+            100_000_000,
+            branch_id,
+            &sk0_a,
+            &v0_a.preimage,
+            &v0_a.redeem_script,
+        )
+        .expect("sign deterministic 1-of-1");
+        verify_script(
+            &tx.vin[0].script_sig,
+            &v0_a.script_pubkey,
+            &tx,
+            0,
+            100_000_000,
+            STANDARD_SCRIPT_VERIFY_FLAGS,
+            branch_id,
+        )
+        .expect("verify deterministic 1-of-1");
+
+        // 2-of-2 deterministic reproducibility + full spend verification
+        let (m0_a, [msk0, msk1]) =
+            derive_pq_multisig_vault(&seed, 0, Network::Mainnet).expect("derive 2of2 a");
+        let (m0_b, _) =
+            derive_pq_multisig_vault(&seed, 0, Network::Mainnet).expect("derive 2of2 b");
+        assert_eq!(m0_a.address, m0_b.address);
+        assert_eq!(m0_a.preimages_sorted, m0_b.preimages_sorted);
+        assert_eq!(m0_a.redeem_script, m0_b.redeem_script);
+
+        let mut mtx = sample_sapling_spend_tx(m0_a.script_pubkey.clone(), 99_990_000);
+        let (pk0, sig0) =
+            sign_pq_multisig_partial(&mtx, 0, 100_000_000, branch_id, &msk0, &m0_a.redeem_script)
+                .expect("sig0");
+        let (pk1, sig1) =
+            sign_pq_multisig_partial(&mtx, 0, 100_000_000, branch_id, &msk1, &m0_a.redeem_script)
+                .expect("sig1");
+        assemble_pq_multisig_input(
+            &mut mtx,
+            0,
+            100_000_000,
+            branch_id,
+            (&pk0, &sig0),
+            (&pk1, &sig1),
+            &m0_a.preimages_sorted[0],
+            &m0_a.preimages_sorted[1],
+            &m0_a.redeem_script,
+        )
+        .expect("assemble deterministic 2-of-2");
+        verify_script(
+            &mtx.vin[0].script_sig,
+            &m0_a.script_pubkey,
+            &mtx,
+            0,
+            100_000_000,
+            STANDARD_SCRIPT_VERIFY_FLAGS,
+            branch_id,
+        )
+        .expect("verify deterministic 2-of-2");
     }
 }
