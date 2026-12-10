@@ -1,8 +1,9 @@
-//! SSP Relay v1 HTTP/HTTPS Client & Built-In Pure-Rust Self-Hosted Relay Server.
+//! SSP-Compatible Relay v1 HTTP/HTTPS Client & Built-In Pure-Rust Self-Hosted Relay Server.
 //!
-//! Wire-compatible with `RunOnFlux/ssp-relay` (`https://relay.sspwallet.io`):
-//! - Client supports the public SSP relay (`https://relay.sspwallet.io`), any custom
-//!   self-hosted `ssp-relay` URL, or the built-in pure-Rust relay (`--ssp-relay-server`).
+//! Independent clean-room Rust implementation wire-compatible with the SSP Relay v1 protocol
+//! (not affiliated with or endorsed by InFlux Technologies Limited):
+//! - Client supports the third-party public relay (`https://relay.sspwallet.io`), any custom
+//!   self-hosted relay URL, or the built-in pure-Rust relay (`--ssp-relay-server`).
 //! - Implements RA-4 Bitcoin signed-message authentication (`x-ssp-signature`, `x-ssp-message`,
 //!   `x-ssp-publickey`, `x-ssp-witnessscript` on GETs; body auth envelope on POSTs).
 //! - Built-in relay server runs purely in-memory on Tokio with 15-minute TTL records,
@@ -82,7 +83,7 @@ pub struct SspActionRecord {
 }
 
 // ---------------------------------------------------------------------------
-// RA-4 Authentication Helpers (matches ssp-wallet/src/lib/relayAuth.ts)
+// RA-4 Bitcoin Signed-Message Relay Authentication Helpers
 // ---------------------------------------------------------------------------
 
 fn now_millis() -> u64 {

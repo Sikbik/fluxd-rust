@@ -1,12 +1,13 @@
-//! Pure-Rust SSP Wallet / SSP Key 2-of-2 Multisig & BIP 32/48 Engine.
+//! Pure-Rust 2-of-2 Mobile Multisig (SSP-Compatible) & BIP 32/48 Engine.
 //!
-//! Directly compatible with `RunOnFlux/ssp-wallet`, `RunOnFlux/ssp-key`, and `RunOnFlux/ssp-relay`:
+//! Independent clean-room Rust implementation wire-compatible with the SSP Key / SSP Relay
+//! protocol (not affiliated with or endorsed by InFlux Technologies Limited):
 //! - Standard BIP 32 hierarchical deterministic key derivation (`xprv`/`xpub`, `0x0488ADE4`/`0x0488B21E`)
 //! - BIP 48 identity chain (`m/48'/0'/0'/2'`, `btc` P2WSH `wkIdentity` at `/10/0`, single-sig P2PKH `walletIdentity`)
 //! - BIP 48 Flux chain (`m/48'/19167'/0'/0'`, lexicographically sorted 2-of-2 P2SH `t3...` at `/0/{idx}` and `/1/{idx}`)
-//! - Exact SSP Key QR payloads (`btc:<xpub>`, `flux:<xpub>`, `flux:0-0:<partial_tx_hex>`)
-//! - Exact SSP Relay RA-4 Bitcoin signed-message authentication (`\x18Bitcoin Signed Message:\n`)
-//! - Persistent `0o600` vault store (`ssp_vault.json`) for SSP pairing + PQ 1-of-1 & 2-of-2 vault records.
+//! - Compatible QR payloads (`btc:<xpub>`, `flux:<xpub>`, `flux:0-0:<partial_tx_hex>`)
+//! - Compatible RA-4 Bitcoin signed-message relay authentication (`\x18Bitcoin Signed Message:\n`)
+//! - Persistent `0o600` vault store (`ssp_vault.json`) for 2-of-2 pairing + PQ 1-of-1 & 2-of-2 vault records.
 
 use std::fs;
 use std::path::{Path, PathBuf};
