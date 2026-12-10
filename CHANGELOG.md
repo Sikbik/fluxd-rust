@@ -2,7 +2,7 @@
 
 ## [0.1.1] - 2026-12-10 - Consensus Parity and Security Hardening
 
-Version 0.1.1 adds terminal UI privacy masking, default-hidden 2-of-2 mobile multisig pairing QR codes, and local terminal security hardening for node operators.
+Version 0.1.1 hardens consensus parity, shielded signature verification, compact header sync safety, and terminal UI privacy protections for node operators.
 
 ### Added
 
@@ -11,6 +11,11 @@ Version 0.1.1 adds terminal UI privacy masking, default-hidden 2-of-2 mobile mul
 
 ### Fixed
 
+- **Sapling and Sprout Signature Parity:** Match pre-ZIP-216 RedJubjub signature decoding for Sapling spend authorization and binding signatures, and enforce the exact libsodium 1.0.15 small-order R rejection table for Sprout JoinSplit Ed25519 signatures.
+- **Compact Header Sync and Task Supervision:** Guard all chainwork additions against overflow, validate difficulty targets, timestamps, and linear chain extension on compact headers, buffer pre-checkpoint compact headers in memory until a hardcoded checkpoint matches, allow full headers to overwrite compact header entries, supervise header sync and commit tasks so unexpected panics restart or shut down cleanly, and extend stalled-tip recovery to mark and rewind unfetchable non-descending branches below the last checkpoint.
+- **Emergency Block Multisig Decoding:** Ignore trailing bytes after declared emergency multisig entries and preserve declared count handling on truncated reads while keeping all signature bounds and verification checks intact.
+- **Deterministic FluxNode Payee Selection:** Select the first confirmed FluxNode in deterministic queue order during coinbase payout validation without skipping candidates on missing UTXO lookups, confirmation expiry, or collateral tier mismatches.
+- **Embedded Shielded Verifying Keys:** Always verify consensus shielded proofs with the compiled-in verifying keys instead of trusting on-disk parameter files or cached metadata markers, restricting on-disk parameter files strictly to wallet proving.
 - **Terminal UI Auto-Attach, Config, Setup, and Secret Retention Hardening:** Require bare-launch local auto-attach to verify both a live data-directory lock and a per-run owner-only `dashboard.token` checked on `/healthz` without exposing the token; fail closed when `flux.conf` cannot be read or contains malformed Tor or proxy settings during `--tui-attach`; abbreviate home directory paths in the startup banner; require real Flux data-directory markers (`db/`, `flux.conf`, or `.lock`) before the Setup Wizard lists or deletes a directory; drop and re-seal cached unsealed Post Quantum vault state when leaving the Wallet tab or locking the wallet; and zeroize the Post Quantum recovery seed input buffer on close and submit.
 
 ## [0.1.0] - 2026-12-10 - Pure-Rust Flux Full Node

@@ -11,6 +11,7 @@ const STATUS_HAS_HEADER: u8 = 1 << 0;
 const STATUS_HAS_BLOCK: u8 = 1 << 1;
 const STATUS_FAILED_VALIDATION: u8 = 1 << 2;
 const STATUS_FAILED_MASK: u8 = STATUS_FAILED_VALIDATION;
+const STATUS_COMPACT_HEADER: u8 = 1 << 3;
 
 #[derive(Clone, Debug)]
 pub struct HeaderEntry {
@@ -34,6 +35,10 @@ impl HeaderEntry {
 
     pub fn is_failed(&self) -> bool {
         (self.status & STATUS_FAILED_MASK) != 0
+    }
+
+    pub fn is_compact_header(&self) -> bool {
+        (self.status & STATUS_COMPACT_HEADER) != 0
     }
 
     pub fn chainwork_value(&self) -> U256 {
@@ -222,6 +227,14 @@ pub fn status_without_block(status: u8) -> u8 {
 
 pub fn status_with_failed(status: u8) -> u8 {
     status | STATUS_FAILED_VALIDATION
+}
+
+pub fn status_with_compact_header(status: u8) -> u8 {
+    status | STATUS_COMPACT_HEADER
+}
+
+pub fn status_without_compact_header(status: u8) -> u8 {
+    status & !STATUS_COMPACT_HEADER
 }
 
 pub fn has_header(status: u8) -> bool {

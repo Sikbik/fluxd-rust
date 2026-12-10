@@ -112,8 +112,8 @@ use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
 use fluxd_primitives::{address_to_script_pubkey, AddressError};
 use fluxd_shielded::{
-    default_params_dir, fetch_params, load_params, verify_transaction, ShieldedError,
-    ShieldedParams,
+    default_params_dir, fetch_params, load_params, load_proving_params, verify_transaction,
+    ShieldedError, ShieldedParams,
 };
 use fluxd_storage::fjall::{FjallOptions, FjallStore};
 use fluxd_storage::memory::MemoryStore;
@@ -790,6 +790,22 @@ struct HeaderDownloadState {
     tip_height: i32,
     pending: HashMap<Hash256, HeaderEntry>,
     cache: HeaderValidationCache,
+    /// Pre-checkpoint compact headers held provisionally in memory until the
+    /// contiguous chain reaches and matches a hardcoded consensus checkpoint.
+    provisional_compact: Vec<CompactBlockHeader>,
+    /// Number of unanchored non-genesis PoW compact headers currently buffered.
+    provisional_unanchored_pow: usize,
+}
+
+fn max_checkpoint_span(consensus: &fluxd_consensus::ConsensusParams) -> usize {
+    let mut heights: Vec<i32> = consensus.checkpoints.iter().map(|cp| cp.height).collect();
+    heights.sort_unstable();
+    heights
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]).max(0) as usize)
+        .max()
+        .unwrap_or(0)
+        .max(1)
 }
 
 impl HeaderDownloadState {
@@ -808,7 +824,13 @@ impl HeaderDownloadState {
             tip_height,
             pending: HashMap::new(),
             cache: HeaderValidationCache::default(),
+            provisional_compact: Vec::new(),
+            provisional_unanchored_pow: 0,
         })
+    }
+
+    fn has_provisional_compact(&self) -> bool {
+        !self.provisional_compact.is_empty()
     }
 
     fn reset<S: KeyValueStore>(
@@ -821,13 +843,65 @@ impl HeaderDownloadState {
         self.tip_height = next.tip_height;
         self.pending.clear();
         self.cache = HeaderValidationCache::default();
+        self.provisional_compact.clear();
+        self.provisional_unanchored_pow = 0;
         Ok(())
+    }
+
+    /// Holds pre-checkpoint compact PoW headers provisionally in memory until
+    /// the contiguous chain reaches and matches a hardcoded checkpoint hash.
+    /// Returns a commit-ready `HeaderBatch::Compact` only for checkpoint-anchored
+    /// segments (and post-anchor genesis/PoN headers).
+    fn stage_compact_batch(
+        &mut self,
+        compact: Vec<CompactBlockHeader>,
+        validated: &[(Hash256, HeaderEntry)],
+        consensus: &fluxd_consensus::ConsensusParams,
+    ) -> Result<Option<HeaderBatch>, &'static str> {
+        if compact.len() != validated.len() {
+            return Err("compact header validation length mismatch");
+        }
+        let max_buf = max_checkpoint_span(consensus).saturating_add(2_048);
+        let mut ready: Vec<CompactBlockHeader> = Vec::new();
+        for (hdr, (hash, entry)) in compact.into_iter().zip(validated.iter()) {
+            let is_checkpoint = consensus
+                .checkpoints
+                .iter()
+                .any(|cp| cp.height == entry.height && cp.hash == *hash);
+            if !hdr.header.is_pon() && entry.height > 0 {
+                if !consensus
+                    .checkpoints
+                    .iter()
+                    .any(|cp| cp.height >= entry.height)
+                {
+                    return Err("no upcoming checkpoint for compact headers");
+                }
+                self.provisional_compact.push(hdr);
+                self.provisional_unanchored_pow = self.provisional_unanchored_pow.saturating_add(1);
+                if is_checkpoint {
+                    self.provisional_unanchored_pow = 0;
+                    ready.append(&mut self.provisional_compact);
+                }
+            } else if self.provisional_unanchored_pow > 0 {
+                self.provisional_compact.push(hdr);
+                if is_checkpoint {
+                    self.provisional_unanchored_pow = 0;
+                    ready.append(&mut self.provisional_compact);
+                }
+            } else {
+                ready.push(hdr);
+            }
+            if self.provisional_compact.len() > max_buf {
+                return Err("provisional compact header buffer exceeded checkpoint span");
+            }
+        }
+        Ok((!ready.is_empty()).then_some(HeaderBatch::Compact(ready)))
     }
 
     /// Prunes already-committed entries from `pending` so headers-first sync over
     /// millions of headers uses <1 MiB RAM instead of growing unboundedly.
     fn prune_committed(&mut self, committed_height: i32) {
-        if self.pending.len() <= HEADER_DOWNLOAD_PENDING_CAP {
+        if self.has_provisional_compact() || self.pending.len() <= HEADER_DOWNLOAD_PENDING_CAP {
             return;
         }
         let cutoff = committed_height.saturating_sub(HEADER_DOWNLOAD_PENDING_KEEP_MARGIN);
@@ -3216,54 +3290,30 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     }
 
     let params_start = Instant::now();
-    if config.fetch_params {
+    if config.fetch_params && !config.no_fetch_params {
         if active_proxy.is_some() {
-            // In Tor/proxy privacy mode, never issue clearnet HTTPS downloads for shielded params.
-            // If params are already present locally (e.g. mounted Docker volume), proceed cleanly.
-            if matches!(
-                load_params(&config.params_dir, config.network),
-                Err(ShieldedError::MissingParams(_))
-            ) {
+            // In Tor/proxy privacy mode, never issue clearnet HTTPS downloads for shielded proving params.
+            // If proving params are already present and verified locally, proceed cleanly.
+            if let Err(ShieldedError::MissingParams(_)) =
+                load_proving_params(&config.params_dir, config.network)
+            {
                 return Err(format!(
-                    "Shielded parameters are missing in {}, and clearnet download (--fetch-params) is disabled in Tor/proxy privacy mode.\n\
+                    "Shielded proving parameters are missing in {}, and clearnet download (--fetch-params) is disabled in Tor/proxy privacy mode.\n\
                      Pre-fetch params offline before starting with --tor/--proxy (e.g., copy sapling-spend.params, sapling-output.params, sprout-groth16.params into {}).",
                     config.params_dir.display(),
                     config.params_dir.display()
                 ));
             }
         } else {
-            log_info!("Startup: --fetch-params enabled; downloading shielded params");
+            log_info!("Startup: --fetch-params enabled; downloading shielded proving params");
             fetch_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
         }
     }
-    let shielded_params = match load_params(&config.params_dir, config.network) {
-        Ok(params) => params,
-        Err(err) => {
-            if !config.fetch_params
-                && !config.no_fetch_params
-                && matches!(err, ShieldedError::MissingParams(_))
-            {
-                if active_proxy.is_some() {
-                    return Err(format!(
-                        "Shielded parameters are missing in {}, and automatic clearnet download is disabled in Tor/proxy privacy mode.\n\
-                         Pre-stage sapling-spend.params, sapling-output.params, and sprout-groth16.params into {} before running with --tor/--proxy.",
-                        config.params_dir.display(),
-                        config.params_dir.display()
-                    ));
-                }
-                log_info!(
-                    "Startup: shielded params missing; downloading automatically to {}...",
-                    config.params_dir.display()
-                );
-                fetch_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
-                load_params(&config.params_dir, config.network).map_err(|err| err.to_string())?
-            } else {
-                return Err(err.to_string());
-            }
-        }
-    };
+    // Consensus proof verification always uses compiled-in embedded verifying keys.
+    let shielded_params =
+        load_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
     log_info!(
-        "Startup: loaded shielded params in {}ms",
+        "Startup: loaded embedded shielded verifying keys in {}ms",
         params_start.elapsed().as_millis()
     );
     let flags = validation_flags(
@@ -4102,59 +4152,41 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         "Header sync using 1 active worker (peer probe target {})",
         header_peers
     );
-    let (header_tx, header_rx) = mpsc::channel(HEADER_BATCH_QUEUE);
     let header_notify = Arc::new(Notify::new());
-    let header_chainstate = Arc::clone(&chainstate);
-    let header_params = Arc::clone(&params);
-    let header_seeds = Arc::clone(&seed_addrs);
-    let header_addr_book = Arc::clone(&addr_book);
-    let header_peer_book_handle = Arc::clone(&header_peer_book);
-    let header_commit_chainstate = Arc::clone(&chainstate);
-    let header_commit_params = Arc::clone(&params);
-    let header_commit_lock = Arc::clone(&write_lock);
-    let header_commit_cursor = Arc::clone(&header_cursor);
-    let header_commit_metrics = Arc::clone(&header_metrics);
-    let header_commit_notify = Arc::clone(&header_notify);
-    tokio::spawn(async move {
-        if let Err(err) = header_commit_loop(
-            header_rx,
-            header_commit_chainstate,
-            header_commit_params,
-            header_commit_lock,
-            header_lead,
-            header_verify_workers,
-            header_commit_cursor,
-            header_commit_metrics,
-            header_commit_notify,
-        )
-        .await
-        {
-            log_error!("header commit stopped: {err}");
-        }
-    });
-    let header_sync_metrics = Arc::clone(&header_metrics);
-    let header_sync_cursor = Arc::clone(&header_cursor);
-    let header_peer_ctx_task = header_peer_ctx.clone();
-    tokio::spawn(async move {
-        if let Err(err) = header_sync_loop(
-            header_chainstate,
-            header_params,
-            header_seeds,
-            header_addr_book,
-            header_allow_addr_book,
-            header_peer_book_handle,
-            header_tx,
-            header_lead,
-            header_peers,
-            header_sync_cursor,
-            header_sync_metrics,
-            header_peer_ctx_task,
-        )
-        .await
-        {
-            log_error!("header sync stopped: {err}");
-        }
-    });
+    let header_supervisor_chainstate = Arc::clone(&chainstate);
+    let header_supervisor_params = Arc::clone(&params);
+    let header_supervisor_seeds = Arc::clone(&seed_addrs);
+    let header_supervisor_addr_book = Arc::clone(&addr_book);
+    let header_supervisor_peer_book = Arc::clone(&header_peer_book);
+    let header_supervisor_lock = Arc::clone(&write_lock);
+    let header_supervisor_cursor = Arc::clone(&header_cursor);
+    let header_supervisor_metrics = Arc::clone(&header_metrics);
+    let header_supervisor_notify = Arc::clone(&header_notify);
+    let header_supervisor_peer_ctx = header_peer_ctx.clone();
+    let header_supervisor_shutdown_tx = shutdown_tx.clone();
+    let header_supervisor_shutdown_rx = shutdown_rx.clone();
+    let mut header_supervisor_handle: Option<tokio::task::JoinHandle<()>> =
+        Some(tokio::spawn(async move {
+            supervise_header_pipeline(
+                header_supervisor_chainstate,
+                header_supervisor_params,
+                header_supervisor_seeds,
+                header_supervisor_addr_book,
+                header_allow_addr_book,
+                header_supervisor_peer_book,
+                header_supervisor_lock,
+                header_lead,
+                header_peers,
+                header_verify_workers,
+                header_supervisor_cursor,
+                header_supervisor_metrics,
+                header_supervisor_notify,
+                header_supervisor_peer_ctx,
+                header_supervisor_shutdown_tx,
+                header_supervisor_shutdown_rx,
+            )
+            .await;
+        }));
 
     if config.tx_peers > 0 {
         let relay_peer_ctx = PeerContext {
@@ -4334,6 +4366,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     }
 
     if *shutdown_rx.borrow() {
+        if let Some(handle) = header_supervisor_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
         if let Some(handle) = tor_hidden_service_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
@@ -7919,6 +7954,161 @@ impl HeaderBatch {
     }
 }
 
+const MAX_HEADER_PIPELINE_RESTARTS: usize = 5;
+const HEADER_PIPELINE_RESTART_BACKOFF: Duration = Duration::from_secs(1);
+
+async fn supervise_paired_tasks<F1, Fut1, F2, Fut2>(
+    mut spawn_commit: F1,
+    mut spawn_sync: F2,
+    max_restarts: usize,
+    backoff: Duration,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    F1: FnMut(mpsc::Receiver<HeaderBatch>) -> Fut1,
+    Fut1: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    F2: FnMut(mpsc::Sender<HeaderBatch>) -> Fut2,
+    Fut2: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let mut restarts = 0usize;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let (header_tx, header_rx) = mpsc::channel(HEADER_BATCH_QUEUE);
+        let mut commit_handle = tokio::spawn(spawn_commit(header_rx));
+        let mut sync_handle = tokio::spawn(spawn_sync(header_tx));
+
+        enum ExitSource {
+            Shutdown,
+            Commit(Result<Result<(), String>, tokio::task::JoinError>),
+            Sync(Result<Result<(), String>, tokio::task::JoinError>),
+        }
+
+        let exit = tokio::select! {
+            _ = shutdown_rx.changed() => ExitSource::Shutdown,
+            res = &mut commit_handle => ExitSource::Commit(res),
+            res = &mut sync_handle => ExitSource::Sync(res),
+        };
+
+        let (task_name, reason, unrecoverable) = match exit {
+            ExitSource::Shutdown => {
+                commit_handle.abort();
+                sync_handle.abort();
+                let _ = commit_handle.await;
+                let _ = sync_handle.await;
+                break;
+            }
+            ExitSource::Commit(res) => {
+                sync_handle.abort();
+                let _ = sync_handle.await;
+                match res {
+                    Ok(Ok(())) => ("header commit", "exited unexpectedly".to_string(), false),
+                    Ok(Err(err)) => {
+                        let fatal = err.contains("write lock poisoned");
+                        ("header commit", err, fatal)
+                    }
+                    Err(join_err) => ("header commit", format!("panicked: {join_err}"), false),
+                }
+            }
+            ExitSource::Sync(res) => {
+                commit_handle.abort();
+                let _ = commit_handle.await;
+                match res {
+                    Ok(Ok(())) => ("header sync", "exited unexpectedly".to_string(), false),
+                    Ok(Err(err)) => ("header sync", err, false),
+                    Err(join_err) => ("header sync", format!("panicked: {join_err}"), false),
+                }
+            }
+        };
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        restarts = restarts.saturating_add(1);
+        if unrecoverable || restarts > max_restarts {
+            log_error!(
+                "CRITICAL: {task_name} task failed ({reason}); restart budget exhausted ({restarts}/{max_restarts}), initiating clean shutdown"
+            );
+            let _ = shutdown_tx.send(true);
+            break;
+        }
+
+        log_error!(
+            "CRITICAL: {task_name} task stopped ({reason}); restarting header sync pipeline ({restarts}/{max_restarts})"
+        );
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_header_pipeline<S: KeyValueStore + Send + Sync + 'static>(
+    chainstate: Arc<ChainState<S>>,
+    params: Arc<ChainParams>,
+    seed_addrs: Arc<Vec<SocketAddr>>,
+    addr_book: Arc<AddrBook>,
+    allow_addr_book: bool,
+    peer_book: Arc<HeaderPeerBook>,
+    write_lock: Arc<Mutex<()>>,
+    header_lead: i32,
+    header_peers: usize,
+    header_verify_workers: usize,
+    header_cursor: Arc<Mutex<HeaderCursor>>,
+    header_metrics: Arc<HeaderMetrics>,
+    header_notify: Arc<Notify>,
+    peer_ctx: PeerContext,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let commit_chainstate = Arc::clone(&chainstate);
+    let commit_params = Arc::clone(&params);
+    let commit_lock = Arc::clone(&write_lock);
+    let commit_cursor = Arc::clone(&header_cursor);
+    let commit_metrics = Arc::clone(&header_metrics);
+    let commit_notify = Arc::clone(&header_notify);
+
+    supervise_paired_tasks(
+        move |header_rx| {
+            header_commit_loop(
+                header_rx,
+                Arc::clone(&commit_chainstate),
+                Arc::clone(&commit_params),
+                Arc::clone(&commit_lock),
+                header_lead,
+                header_verify_workers,
+                Arc::clone(&commit_cursor),
+                Arc::clone(&commit_metrics),
+                Arc::clone(&commit_notify),
+            )
+        },
+        move |header_tx| {
+            header_sync_loop(
+                Arc::clone(&chainstate),
+                Arc::clone(&params),
+                Arc::clone(&seed_addrs),
+                Arc::clone(&addr_book),
+                allow_addr_book,
+                Arc::clone(&peer_book),
+                header_tx,
+                header_lead,
+                header_peers,
+                Arc::clone(&header_cursor),
+                Arc::clone(&header_metrics),
+                peer_ctx.clone(),
+            )
+        },
+        MAX_HEADER_PIPELINE_RESTARTS,
+        HEADER_PIPELINE_RESTART_BACKOFF,
+        shutdown_tx,
+        shutdown_rx,
+    )
+    .await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn header_sync_loop<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: Arc<ChainState<S>>,
@@ -8018,6 +8208,10 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
             peer.remote_version(),
             peer.remote_user_agent()
         );
+        // Never carry an unanchored provisional compact header buffer across peer switches.
+        if download_state.has_provisional_compact() {
+            download_state.reset(chainstate.as_ref(), &params)?;
+        }
         let peer_addr = peer.addr();
         let peer_supports_cmpheaders =
             peer.remote_version() >= fluxd_consensus::constants::PROTOCOL_VERSION;
@@ -8100,8 +8294,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
             } else {
                 0
             };
-            let should_fetch_headers =
-                effective_header_lead == 0 || fetch_gap < effective_header_lead;
+            let should_fetch_headers = effective_header_lead == 0
+                || fetch_gap < effective_header_lead
+                || download_state.has_provisional_compact();
             if !should_fetch_headers {
                 tokio::time::sleep(idle_sleep).await;
                 continue;
@@ -8181,6 +8376,15 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     header_metrics.record_request(1, request_start.elapsed());
                     timeout_failures = 0;
                     if headers.is_empty() {
+                        if download_state.has_provisional_compact() {
+                            log_warn!(
+                                "header peer {peer_addr} stopped sending compact headers before reaching checkpoint; discarding provisional buffer"
+                            );
+                            download_state.reset(chainstate.as_ref(), &params)?;
+                            peer_book.record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
+                            addr_book.record_failure(peer_addr);
+                            break;
+                        }
                         if behind {
                             consecutive_empty_while_behind =
                                 consecutive_empty_while_behind.saturating_add(1);
@@ -8223,11 +8427,22 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     peer_book.record_success(peer_addr);
                     if !headers.is_contiguous() {
                         log_warn!("non-continuous headers sequence from peer");
+                        download_state.reset(chainstate.as_ref(), &params)?;
                         peer_book.record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
                         addr_book.record_failure(peer_addr);
                         break;
                     }
                     let first_prev = headers.first_prev_block().unwrap_or([0u8; 32]);
+                    let is_compact_batch = matches!(&headers, HeaderBatch::Compact(_));
+                    if !is_compact_batch && download_state.has_provisional_compact() {
+                        log_warn!(
+                            "header peer {peer_addr} switched away from compact headers before checkpoint; discarding provisional buffer"
+                        );
+                        download_state.reset(chainstate.as_ref(), &params)?;
+                        peer_book.record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
+                        addr_book.record_failure(peer_addr);
+                        break;
+                    }
                     if first_prev != download_state.tip_hash {
                         let prev = first_prev;
                         let prev_entry = download_state
@@ -8235,7 +8450,45 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             .get(&prev)
                             .cloned()
                             .or_else(|| chainstate.header_entry(&prev).ok().flatten());
-                        if let Some(entry) = prev_entry {
+                        if is_compact_batch {
+                            let overlaps_current_tip = !download_state.has_provisional_compact()
+                                && prev_entry.is_some()
+                                && match &headers {
+                                    HeaderBatch::Compact(v) => {
+                                        v.iter().any(|h| h.block_hash() == download_state.tip_hash)
+                                    }
+                                    HeaderBatch::Full(_) => false,
+                                };
+                            if overlaps_current_tip {
+                                log_debug!(
+                                    "compact header batch overlaps current tip {}; continuing linear validation",
+                                    hash256_to_hex(&download_state.tip_hash)
+                                );
+                            } else if is_unsolicited_tip_push(behind, &headers)
+                                && consecutive_unsolicited_pushes < MAX_UNSOLICITED_TIP_PUSHES
+                                && !download_state.has_provisional_compact()
+                            {
+                                consecutive_unsolicited_pushes += 1;
+                                await_existing_getheaders = true;
+                                log_debug!(
+                                    "ignoring unsolicited {}-header compact tip push ({}) from {} while syncing at height {}",
+                                    headers.len(),
+                                    hash256_to_hex(&prev),
+                                    peer_addr,
+                                    download_state.tip_height
+                                );
+                                continue;
+                            } else {
+                                log_warn!(
+                                    "rejecting forking or non-connecting compact header batch from {peer_addr} (prev {})",
+                                    hash256_to_hex(&prev)
+                                );
+                                download_state.reset(chainstate.as_ref(), &params)?;
+                                peer_book.record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
+                                addr_book.record_failure(peer_addr);
+                                break;
+                            }
+                        } else if let Some(entry) = prev_entry {
                             log_debug!(
                             "header batch forks from tip {}; switching to ancestor {} at height {}",
                             hash256_to_hex(&download_state.tip_hash),
@@ -8301,39 +8554,40 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     }
                     let validate_start = Instant::now();
                     let val_res = run_blocking_inline(|| match &headers {
-                        HeaderBatch::Full(full) => chainstate
-                            .validate_headers_batch_with_cache(
-                                full,
-                                &params.consensus,
-                                &mut download_state.pending,
-                                false, // skip PoW here; commit loop validates in parallel
-                                &mut download_state.cache,
-                            )
-                            .map(|_| ()),
+                        HeaderBatch::Full(full) => chainstate.validate_headers_batch_with_cache(
+                            full,
+                            &params.consensus,
+                            &mut download_state.pending,
+                            false, // skip PoW here; commit loop validates in parallel
+                            &mut download_state.cache,
+                        ),
                         HeaderBatch::Compact(compact) => {
                             download_state.cache = HeaderValidationCache::default();
-                            chainstate
-                                .validate_compact_headers_batch(
-                                    compact,
-                                    &params.consensus,
-                                    &mut download_state.pending,
-                                )
-                                .map(|_| ())
+                            chainstate.validate_compact_headers_batch(
+                                compact,
+                                &params.consensus,
+                                &mut download_state.pending,
+                            )
                         }
                     });
-                    if let Err(err) = val_res {
-                        log_warn!("header validation failed: {err}");
-                        download_state.reset(chainstate.as_ref(), &params)?;
-                        peer_book.record_failure(peer_addr);
-                        addr_book.record_failure(peer_addr);
-                        break;
-                    }
-                    header_metrics.record_validate(headers.len() as u64, validate_start.elapsed());
-                    if let Some(hash) = headers.last_hash() {
-                        if let Some(entry) = download_state.pending.get(&hash) {
-                            download_state.tip_hash = hash;
-                            download_state.tip_height = entry.height;
+                    let validated = match val_res {
+                        Ok(validated) => validated,
+                        Err(err) => {
+                            log_warn!("header validation failed: {err}");
+                            download_state.reset(chainstate.as_ref(), &params)?;
+                            if is_compact_batch {
+                                peer_book.record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
+                            } else {
+                                peer_book.record_failure(peer_addr);
+                            }
+                            addr_book.record_failure(peer_addr);
+                            break;
                         }
+                    };
+                    header_metrics.record_validate(headers.len() as u64, validate_start.elapsed());
+                    if let Some((hash, entry)) = validated.last() {
+                        download_state.tip_hash = *hash;
+                        download_state.tip_height = entry.height;
                     }
                     peer.bump_remote_height(download_state.tip_height);
                     addr_book.record_success(peer_addr, &peer);
@@ -8342,8 +8596,32 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     last_headers_at = Instant::now();
                     let is_full_batch = matches!(&headers, HeaderBatch::Full(_));
                     log_debug!("Received {} headers", headers.len());
-                    if header_tx.send(headers).await.is_err() {
-                        return Ok(());
+                    let batch_to_send = match headers {
+                        HeaderBatch::Full(full) => Some(HeaderBatch::Full(full)),
+                        HeaderBatch::Compact(compact) => {
+                            match download_state.stage_compact_batch(
+                                compact,
+                                &validated,
+                                &params.consensus,
+                            ) {
+                                Ok(ready) => ready,
+                                Err(err) => {
+                                    log_warn!(
+                                        "compact header buffering rejected peer {peer_addr}: {err}"
+                                    );
+                                    download_state.reset(chainstate.as_ref(), &params)?;
+                                    peer_book
+                                        .record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
+                                    addr_book.record_failure(peer_addr);
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    if let Some(batch) = batch_to_send {
+                        if header_tx.send(batch).await.is_err() {
+                            return Ok(());
+                        }
                     }
                     download_state.prune_committed(committed_header_height);
                     // If we are still far below the latest checkpoint and stuck on a legacy
@@ -8399,6 +8677,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     continue;
                 }
             }
+        }
+        if download_state.has_provisional_compact() {
+            download_state.reset(chainstate.as_ref(), &params)?;
         }
     }
 }
@@ -8847,8 +9128,10 @@ fn prevalidate_pow_headers<S: KeyValueStore>(
             .header_entry(&hash)
             .map_err(|err| err.to_string())?
         {
-            pending_heights.insert(hash, entry.height);
-            continue;
+            if !entry.is_compact_header() || entry.has_block() {
+                pending_heights.insert(hash, entry.height);
+                continue;
+            }
         }
 
         let height =
@@ -9165,6 +9448,10 @@ fn split_headers_by_lead<S: KeyValueStore>(
     if header_lead <= 0 {
         return Ok((headers, None));
     }
+    // Never slice a checkpoint-anchored compact PoW segment mid-way before its checkpoint.
+    if matches!(&headers, HeaderBatch::Compact(v) if v.iter().any(|h| !h.header.is_pon())) {
+        return Ok((headers, None));
+    }
 
     let best_block_height = chainstate
         .best_block()
@@ -9220,6 +9507,139 @@ fn refresh_header_cursor<S: KeyValueStore>(
     Ok(())
 }
 
+fn recover_stalled_header_tip<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: &ChainParams,
+    write_lock: &Mutex<()>,
+    header_cursor: &Arc<Mutex<HeaderCursor>>,
+    header_notify: &Notify,
+    stalled_root: Hash256,
+    gap: i32,
+) -> Result<bool, String> {
+    let Some(best_header) = chainstate.best_header().map_err(|err| err.to_string())? else {
+        return Ok(false);
+    };
+    let best_block = chainstate.best_block().map_err(|err| err.to_string())?;
+    let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
+    let pon_active_at_header = network_upgrade_active(
+        best_header.height,
+        &params.consensus.upgrades,
+        UpgradeIndex::Pon,
+    );
+    let best_header_descends_from_best_block = match best_block.as_ref() {
+        Some(bb) => {
+            best_header.height >= bb.height
+                && chainstate
+                    .header_ancestor_hash(&best_header.hash, bb.height)
+                    .map_err(|err| err.to_string())?
+                    == Some(bb.hash)
+        }
+        None => {
+            best_header.height >= 0
+                && chainstate
+                    .header_ancestor_hash(&best_header.hash, 0)
+                    .map_err(|err| err.to_string())?
+                    == Some(params.consensus.hash_genesis_block)
+        }
+    };
+    let best_is_checkpoint_anchored = chainstate
+        .is_checkpoint_ancestor(&best_header.hash, best_header.height, &params.consensus)
+        .map_err(|err| err.to_string())?;
+    let stalled_is_unanchored_compact = best_header.height < latest_checkpoint
+        && !best_is_checkpoint_anchored
+        && chainstate
+            .header_entry(&stalled_root)
+            .map_err(|err| err.to_string())?
+            .is_some_and(|e| e.is_compact_header());
+
+    let should_mark_failed = !best_header_descends_from_best_block || stalled_is_unanchored_compact;
+    let should_rewind =
+        should_mark_failed || (pon_active_at_header && best_header.height >= latest_checkpoint);
+    if !should_rewind {
+        return Ok(false);
+    }
+
+    let (rewind_hash, rewind_height) = match best_block.as_ref() {
+        Some(bb) => (bb.hash, bb.height),
+        None => {
+            if chainstate
+                .header_entry(&params.consensus.hash_genesis_block)
+                .map_err(|err| err.to_string())?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            (params.consensus.hash_genesis_block, 0)
+        }
+    };
+    if best_header.hash == rewind_hash {
+        return Ok(false);
+    }
+
+    let is_hardcoded_cp = |h: &Hash256| {
+        *h == params.consensus.hash_genesis_block
+            || params.consensus.checkpoints.iter().any(|cp| cp.hash == *h)
+    };
+
+    let rewind_res: Result<(), String> = {
+        let _guard = write_lock
+            .lock()
+            .map_err(|_| "write lock poisoned".to_string())?;
+        if should_mark_failed {
+            let mut fail_batch = WriteBatch::new();
+            let mut marked = false;
+            if !is_hardcoded_cp(&stalled_root)
+                && chainstate
+                    .header_entry(&stalled_root)
+                    .map_err(|err| err.to_string())?
+                    .is_some()
+            {
+                chainstate
+                    .mark_header_failed(&mut fail_batch, &stalled_root)
+                    .map_err(|err| err.to_string())?;
+                marked = true;
+            }
+            if best_header.hash != stalled_root && !is_hardcoded_cp(&best_header.hash) {
+                chainstate
+                    .mark_header_failed(&mut fail_batch, &best_header.hash)
+                    .map_err(|err| err.to_string())?;
+                marked = true;
+            }
+            if marked {
+                chainstate
+                    .commit_batch(fail_batch)
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        chainstate
+            .set_best_header(&rewind_hash)
+            .map_err(|err| err.to_string())
+    };
+
+    if let Err(err) = rewind_res {
+        log_warn!("failed to rewind stalled header tip: {err}");
+        return Ok(false);
+    }
+
+    if let Ok(mut cursor) = header_cursor.lock() {
+        cursor.tip_hash = Some(rewind_hash);
+        cursor.tip_height = Some(rewind_height);
+        cursor.generation = cursor.generation.saturating_add(1);
+        cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
+        cursor.record_stalled_root(stalled_root);
+    }
+    header_notify.notify_waiters();
+    log_warn!(
+        "Block fetch stalled across fresh peers on branch root {} (gap {}, marked_failed={}); rewound header tip to {} ({})",
+        hash256_to_hex(&stalled_root),
+        gap,
+        should_mark_failed,
+        rewind_height,
+        hash256_to_hex(&rewind_hash),
+    );
+    Ok(true)
+}
+
 #[allow(unreachable_code)]
 #[allow(clippy::too_many_arguments)]
 async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
@@ -9262,7 +9682,6 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     let mut consecutive_stalls = 0u32;
     let mut last_peer_refill_at = Instant::now() - Duration::from_secs(BLOCK_PEER_REFILL_SECS);
     let mut trimmed_at_startup = false;
-    let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
     if let Ok((startup_gap, _)) = header_gap(chainstate.as_ref()) {
         if startup_gap <= 10 {
             let (utxos, headers, fn_keys) = chainstate.trim_caches_post_ibd();
@@ -9489,49 +9908,20 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         if !missing.is_empty() {
             if gap > 0 && last_progress_at.elapsed() > Duration::from_secs(BLOCK_STALL_SECS) {
                 consecutive_stalls = consecutive_stalls.saturating_add(1);
-                let pon_active_at_header = network_upgrade_active(
-                    best_header_height,
-                    &params.consensus.upgrades,
-                    UpgradeIndex::Pon,
-                );
                 if consecutive_stalls >= 2
-                    && pon_active_at_header
-                    && best_header_height >= latest_checkpoint
+                    && recover_stalled_header_tip(
+                        chainstate.as_ref(),
+                        params.as_ref(),
+                        write_lock.as_ref(),
+                        &header_cursor,
+                        header_notify.as_ref(),
+                        missing[0],
+                        gap,
+                    )?
                 {
-                    if let Some(best_block) =
-                        chainstate.best_block().map_err(|err| err.to_string())?
-                    {
-                        let stalled_root = missing[0];
-                        let rewind_res = {
-                            let _guard = write_lock
-                                .lock()
-                                .map_err(|_| "write lock poisoned".to_string())?;
-                            chainstate.set_best_header(&best_block.hash)
-                        };
-                        if let Err(err) = rewind_res {
-                            log_warn!("failed to rewind stalled PoN header tip: {err}");
-                        } else {
-                            if let Ok(mut cursor) = header_cursor.lock() {
-                                cursor.tip_hash = Some(best_block.hash);
-                                cursor.tip_height = Some(best_block.height);
-                                cursor.generation = cursor.generation.saturating_add(1);
-                                cursor.rewind_generation =
-                                    cursor.rewind_generation.saturating_add(1);
-                                cursor.record_stalled_root(stalled_root);
-                            }
-                            header_notify.notify_waiters();
-                            consecutive_stalls = 0;
-                            last_progress_at = Instant::now();
-                            log_warn!(
-                                "PoN block fetch stalled across fresh peers on branch root {} (gap {}); rewound header tip to best block {} ({}) to break withheld-header stall",
-                                hash256_to_hex(&stalled_root),
-                                gap,
-                                best_block.height,
-                                hash256_to_hex(&best_block.hash),
-                            );
-                            continue;
-                        }
-                    }
+                    consecutive_stalls = 0;
+                    last_progress_at = Instant::now();
+                    continue;
                 }
                 log_warn!(
                     "no block progress for {}s; reconnecting block peers",
@@ -17387,6 +17777,8 @@ mod tests {
             tip_height: 9_999,
             pending,
             cache: HeaderValidationCache::default(),
+            provisional_compact: Vec::new(),
+            provisional_unanchored_pow: 0,
         };
 
         state.prune_committed(9_000);
@@ -17396,6 +17788,273 @@ mod tests {
         let mut old_hash = [0u8; 32];
         old_hash[..4].copy_from_slice(&100i32.to_le_bytes());
         assert!(!state.pending.contains_key(&old_hash));
+    }
+
+    #[test]
+    fn header_download_state_holds_unanchored_compact_headers_until_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-compact-provisional-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.join("blocks"), 10_000_000).expect("blocks");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.join("blocks"), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+
+        let h0 = BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0x10; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: vec![0xaa; 32],
+            nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = h0.hash();
+        let h1 = BlockHeader {
+            prev_block: hash0,
+            time: 1_700_000_120,
+            nonce: [1u8; 32],
+            ..h0.clone()
+        };
+        let hash1 = h1.hash();
+        let h2 = BlockHeader {
+            prev_block: hash1,
+            time: 1_700_000_240,
+            nonce: [2u8; 32],
+            ..h0.clone()
+        };
+        let hash2 = h2.hash();
+
+        params.consensus.hash_genesis_block = hash0;
+        params.consensus.checkpoints = vec![
+            fluxd_consensus::params::Checkpoint {
+                height: 0,
+                hash: hash0,
+            },
+            fluxd_consensus::params::Checkpoint {
+                height: 2,
+                hash: hash2,
+            },
+        ];
+
+        let mut seed_batch = WriteBatch::new();
+        chainstate
+            .insert_compact_headers_batch(
+                &[CompactBlockHeader::from_header(h0)],
+                &params.consensus,
+                &mut seed_batch,
+            )
+            .expect("seed genesis");
+        chainstate.commit_batch(seed_batch).expect("commit genesis");
+
+        let mut download_state =
+            HeaderDownloadState::new(&chainstate, &params).expect("init download state");
+
+        // Batch 1: height 1 (pre-checkpoint, unanchored). Must be buffered in memory, NOT flushed.
+        let batch1 = vec![CompactBlockHeader::from_header(h1)];
+        let val1 = chainstate
+            .validate_compact_headers_batch(&batch1, &params.consensus, &mut download_state.pending)
+            .expect("validate height 1");
+        let ready1 = download_state
+            .stage_compact_batch(batch1, &val1, &params.consensus)
+            .expect("stage height 1");
+        assert!(ready1.is_none());
+        assert!(download_state.has_provisional_compact());
+        assert_eq!(
+            chainstate.best_header().expect("best").map(|t| t.hash),
+            Some(hash0)
+        );
+
+        // Batch 2: height 2 (matches checkpoint 2). Must flush both height 1 and height 2 together!
+        let batch2 = vec![CompactBlockHeader::from_header(h2)];
+        let val2 = chainstate
+            .validate_compact_headers_batch(&batch2, &params.consensus, &mut download_state.pending)
+            .expect("validate height 2");
+        let ready2 = download_state
+            .stage_compact_batch(batch2, &val2, &params.consensus)
+            .expect("stage height 2")
+            .expect("checkpoint-anchored batch must flush");
+        assert!(!download_state.has_provisional_compact());
+        assert_eq!(ready2.len(), 2);
+
+        let metrics = HeaderMetrics::default();
+        commit_headers_batch(&chainstate, &params, &ready2, 1, &metrics)
+            .expect("commit checkpoint-anchored batch");
+        assert_eq!(
+            chainstate.best_header().expect("best").map(|t| t.hash),
+            Some(hash2)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_stalled_header_tip_marks_non_descending_branch_failed_below_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-stall-recovery-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.join("blocks"), 10_000_000).expect("blocks");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.join("blocks"), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+
+        let h0 = BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0x10; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: vec![0xaa; 32],
+            nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = h0.hash();
+        let h1_canon = BlockHeader {
+            prev_block: hash0,
+            time: 1_700_000_120,
+            nonce: [1u8; 32],
+            ..h0.clone()
+        };
+        let hash1_canon = h1_canon.hash();
+        let h1_fork = BlockHeader {
+            prev_block: hash0,
+            time: 1_700_000_130,
+            nonce: [2u8; 32],
+            ..h0.clone()
+        };
+        let hash1_fork = h1_fork.hash();
+        let h2_fork = BlockHeader {
+            prev_block: hash1_fork,
+            time: 1_700_000_250,
+            nonce: [3u8; 32],
+            ..h0.clone()
+        };
+        let hash2_fork = h2_fork.hash();
+
+        params.consensus.hash_genesis_block = hash0;
+        // Latest checkpoint is 1000, strictly above both best_block (1) and best_header (2).
+        params.consensus.checkpoints = vec![
+            fluxd_consensus::params::Checkpoint {
+                height: 0,
+                hash: hash0,
+            },
+            fluxd_consensus::params::Checkpoint {
+                height: 1_000,
+                hash: [0xee; 32],
+            },
+        ];
+
+        // Commit genesis + canonical block 1 as best_block, plus higher-work unfetchable fork (1..=2)
+        // as best_header (below latest checkpoint 1000!).
+        let mut batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[h0.clone(), h1_canon.clone()],
+                &params.consensus,
+                &mut batch,
+                false,
+            )
+            .expect("insert canonical headers");
+        chainstate.commit_batch(batch).expect("commit canonical");
+        let mut bb_batch = WriteBatch::new();
+        bb_batch.put(
+            fluxd_storage::Column::Meta,
+            b"best_block".to_vec(),
+            hash1_canon.to_vec(),
+        );
+        chainstate.commit_batch(bb_batch).expect("set best_block");
+
+        let mut fork_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[h1_fork, h2_fork],
+                &params.consensus,
+                &mut fork_batch,
+                false,
+            )
+            .expect("insert fork headers");
+        chainstate.commit_batch(fork_batch).expect("commit fork");
+        assert_eq!(
+            chainstate.best_header().expect("best").map(|t| t.hash),
+            Some(hash2_fork)
+        );
+
+        let write_lock = Mutex::new(());
+        let cursor = Arc::new(Mutex::new(
+            init_header_cursor(&chainstate, &params).expect("cursor"),
+        ));
+        let notify = Notify::new();
+
+        let rewound = recover_stalled_header_tip(
+            &chainstate,
+            &params,
+            &write_lock,
+            &cursor,
+            &notify,
+            hash1_fork,
+            1,
+        )
+        .expect("recover stall");
+        assert!(rewound);
+        assert_eq!(
+            chainstate.best_header().expect("best").map(|t| t.hash),
+            Some(hash1_canon)
+        );
+        assert!(chainstate
+            .header_entry(&hash1_fork)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(chainstate
+            .header_entry(&hash2_fork)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        let cursor_guard = cursor.lock().expect("cursor lock");
+        assert_eq!(cursor_guard.rewind_generation, 1);
+        assert!(cursor_guard.is_stalled_root(&hash1_fork));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supervise_paired_tasks_restarts_after_panic_and_shuts_down_on_budget_exhaustion() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sync_attempts = Arc::new(AtomicUsize::new(0));
+        let sync_attempts_clone = Arc::clone(&sync_attempts);
+
+        supervise_paired_tasks(
+            |_rx| async { std::future::pending::<Result<(), String>>().await },
+            move |_tx| {
+                let attempts = Arc::clone(&sync_attempts_clone);
+                async move {
+                    attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    panic!("simulated header_sync_loop panic");
+                }
+            },
+            2,
+            Duration::from_millis(5),
+            shutdown_tx,
+            shutdown_rx.clone(),
+        )
+        .await;
+
+        // Initial run + 2 restarts = 3 total attempts, then clean shutdown signal.
+        assert_eq!(sync_attempts.load(AtomicOrdering::SeqCst), 3);
+        assert!(*shutdown_rx.borrow());
     }
 
     #[test]

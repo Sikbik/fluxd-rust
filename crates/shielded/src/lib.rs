@@ -4,7 +4,10 @@ mod verify;
 
 use std::fmt;
 
-pub use params::{default_params_dir, fetch_params, load_embedded_params, load_params, ParamPaths};
+pub use params::{
+    default_params_dir, fetch_params, load_embedded_params, load_params, load_proving_params,
+    ParamPaths,
+};
 pub use sprout::{
     dummy_auth_path, dummy_joinsplit_input, joinsplit_hsig, prove_joinsplit, sprout_proving_key,
     JoinSplitKeypair, SproutEncryptedNote, SproutError, SproutJoinSplitInput,
