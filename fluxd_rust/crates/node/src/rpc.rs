@@ -11618,22 +11618,32 @@ fn rpc_sspsetrelay(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, 
         format!("https://{}", raw_url.trim_end_matches('/'))
     };
 
-    let data_dir = {
-        let guard = wallet
-            .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.data_dir()
-    };
+    crate::ssp_relay::validate_relay_url_security(&normalized)
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    guard.require_unlocked_mut().map_err(map_wallet_error)?;
+    let data_dir = guard.data_dir();
     let mut vault = match crate::ssp::SspVaultState::load(&data_dir)
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
     {
-        Some(existing) => existing,
+        Some(mut existing) => {
+            existing
+                .unseal_with_wallet(&guard)
+                .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
+            existing
+        }
         None => crate::ssp::SspVaultState::generate_new(Some(&normalized))
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?,
     };
     vault.relay_url = normalized.clone();
     vault
-        .save(&data_dir)
+        .save_with_wallet(&data_dir, &guard)
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
 
     Ok(json!({

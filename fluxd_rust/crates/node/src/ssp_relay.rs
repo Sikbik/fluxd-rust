@@ -21,16 +21,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::ssp::{
     btc_p2pkh_address, btc_p2wsh_address, hex_decode, hex_encode, sign_btc_message,
-    ssp_flux_chain_id, verify_btc_message, SspVaultState,
+    ssp_flux_chain_id, verify_btc_message, ExtendedPubKey, SspVaultState,
 };
 
 pub const RELAY_RECORD_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_RELAY_HTTP_BYTES: usize = 256 * 1024;
 const RELAY_CLIENT_TIMEOUT_SECS: u64 = 12;
+const MAX_RELAY_CONCURRENT_CONNS: usize = 64;
+const MAX_RELAY_SYNC_ENTRIES: usize = 1024;
+const MAX_RELAY_ACTION_ENTRIES: usize = 1024;
+const MAX_RELAY_SYNC_RECORDS_PER_WALLET: usize = 16;
+const MAX_RELAY_SEEN_NONCES: usize = 8192;
+const RELAY_NONCE_TTL: Duration = Duration::from_secs(10 * 60);
+const RELAY_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,7 +176,7 @@ fn verify_auth_fields(
     message: &str,
     pubkey_hex: &str,
     witness_script_hex: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(String, Option<[[u8; 33]; 2]>), String> {
     let parsed: Value =
         serde_json::from_str(message).map_err(|_| "invalid auth message JSON".to_string())?;
     let action = parsed
@@ -188,6 +195,13 @@ fn verify_auth_fields(
     if identity != expected_identity {
         return Err("auth identity mismatch".to_string());
     }
+    let nonce = parsed
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.len() <= 128)
+        .ok_or_else(|| "auth message missing valid nonce".to_string())?
+        .to_string();
     let ts = parsed
         .get("timestamp")
         .and_then(|v| v.as_u64())
@@ -197,7 +211,10 @@ fn verify_auth_fields(
         return Err("auth timestamp outside 10-minute window".to_string());
     }
     if let Some(expected_hash) = expected_data_hash {
-        let got_hash = parsed.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let got_hash = parsed
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "auth message missing data hash".to_string())?;
         if got_hash != expected_hash {
             return Err("auth data hash mismatch".to_string());
         }
@@ -209,7 +226,9 @@ fn verify_auth_fields(
         .map_err(|_| "auth publicKey must be 33 bytes".to_string())?;
 
     // Verify pubkey binds to `expected_identity` (either P2PKH single-sig or P2WSH 2-of-2 witnessScript).
-    if expected_identity.starts_with("bc1") || expected_identity.starts_with("tb1") {
+    let multisig_pubkeys = if expected_identity.starts_with("bc1")
+        || expected_identity.starts_with("tb1")
+    {
         let ws_hex = witness_script_hex
             .ok_or_else(|| "multisig identity auth requires witnessScript".to_string())?;
         let ws = hex_decode(ws_hex)?;
@@ -222,14 +241,42 @@ fn verify_auth_fields(
         if pubkey != pubkeys[0] && pubkey != pubkeys[1] {
             return Err("signer publicKey is not a member of wkIdentity witnessScript".to_string());
         }
+        Some(pubkeys)
     } else {
         let derived = btc_p2pkh_address(&pubkey);
         if derived != expected_identity {
             return Err("signer publicKey does not match walletIdentity".to_string());
         }
-    }
+        None
+    };
 
-    verify_btc_message(message, signature, &pubkey)
+    verify_btc_message(message, signature, &pubkey)?;
+    Ok((nonce, multisig_pubkeys))
+}
+
+/// Ensures remote SSP relay URLs use HTTPS (plaintext HTTP is only permitted for loopback).
+pub fn validate_relay_url_security(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") {
+        return Ok(());
+    }
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return Err("SSP relay URL must use https:// (or http:// on loopback only)".to_string());
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let is_loopback =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    if !is_loopback {
+        return Err(format!(
+            "refusing insecure plaintext http:// SSP relay URL '{trimmed}'; use https:// for remote relays"
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +307,7 @@ impl SspRelayClient {
     /// Polls `GET /v1/sync/<walletIdentity>` with RA-4 signed read headers.
     /// Returns all pending sync records posted by SSP Key (empty if 404/none).
     pub fn poll_sync(&self, vault: &SspVaultState) -> Result<Vec<SspSyncRecord>, String> {
+        validate_relay_url_security(&self.base_url)?;
         let path = format!("/v1/sync/{}", vault.wallet_identity);
         let url = format!("{}{}", self.base_url, path);
         let (sk, pk) = vault.identity_signing_key()?;
@@ -317,6 +365,7 @@ impl SspRelayClient {
         pubkey: &[u8; 33],
         witness_script_hex: Option<&str>,
     ) -> Result<(), String> {
+        validate_relay_url_security(&self.base_url)?;
         let url = format!("{}/v1/sync", self.base_url);
         let raw = serde_json::to_value(record).map_err(|e| e.to_string())?;
         let signed = build_signed_post_body(
@@ -349,6 +398,7 @@ impl SspRelayClient {
         vault: &SspVaultState,
         action: &SspActionRecord,
     ) -> Result<(), String> {
+        validate_relay_url_security(&self.base_url)?;
         let wk_id = vault
             .wk_identity
             .as_deref()
@@ -407,6 +457,7 @@ impl SspRelayClient {
 
     /// Polls `GET /v1/action/<wkIdentity>` with RA-4 signed headers.
     pub fn poll_action(&self, vault: &SspVaultState) -> Result<Option<SspActionRecord>, String> {
+        validate_relay_url_security(&self.base_url)?;
         let wk_id = vault
             .wk_identity
             .as_deref()
@@ -488,7 +539,7 @@ pub fn classify_tx_action_response(rec: &SspActionRecord) -> SspTxActionOutcome 
             }
             if clean.len() > 64 {
                 if let Ok(raw) = hex_decode(clean) {
-                    if !raw.is_empty() {
+                    if fluxd_primitives::transaction::Transaction::consensus_decode(&raw).is_ok() {
                         return SspTxActionOutcome::ApprovedRawTx(raw);
                     }
                 }
@@ -501,7 +552,9 @@ pub fn classify_tx_action_response(rec: &SspActionRecord) -> SspTxActionOutcome 
                     .and_then(|v| v.as_str())
                 {
                     if let Ok(raw) = hex_decode(hex) {
-                        if raw.len() > 32 {
+                        if fluxd_primitives::transaction::Transaction::consensus_decode(&raw)
+                            .is_ok()
+                        {
                             return SspTxActionOutcome::ApprovedRawTx(raw);
                         }
                     }
@@ -512,11 +565,7 @@ pub fn classify_tx_action_response(rec: &SspActionRecord) -> SspTxActionOutcome 
                     }
                 }
             }
-            if !payload.is_empty() {
-                SspTxActionOutcome::ApprovedTxid(payload.to_string())
-            } else {
-                SspTxActionOutcome::Pending
-            }
+            SspTxActionOutcome::Pending
         }
         _ => SspTxActionOutcome::Pending,
     }
@@ -552,16 +601,57 @@ pub fn poll_and_apply_ssp_sync(
 
     for rec in &records {
         if rec.chain.eq_ignore_ascii_case("btc") && !rec.key_xpub.is_empty() {
-            let needs_update = vault.key_btc_xpub.as_deref() != Some(rec.key_xpub.as_str());
-            if needs_update && vault.pair_btc_key_xpub(&rec.key_xpub).is_ok() {
+            // Never allow relay responses to overwrite an already-established BTC cosigner pairing.
+            if vault.key_btc_xpub.is_some() {
+                continue;
+            }
+            if let Some(sig) = rec
+                .key_xpub_signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Ok(k_xpub) = ExtendedPubKey::from_base58(&rec.key_xpub) else {
+                    continue;
+                };
+                let Ok(k_id_pub) = k_xpub.derive_child(10).and_then(|c| c.derive_child(0)) else {
+                    continue;
+                };
+                if verify_btc_message(&rec.key_xpub, sig, &k_id_pub.pubkey).is_err() {
+                    continue;
+                }
+            }
+            if vault.pair_btc_key_xpub(&rec.key_xpub).is_ok() {
                 out.changed = true;
             }
         } else if (rec.chain.eq_ignore_ascii_case(flux_chain)
             || rec.chain.eq_ignore_ascii_case("flux"))
             && !rec.key_xpub.is_empty()
         {
-            let needs_update = vault.key_flux_xpub.as_deref() != Some(rec.key_xpub.as_str());
-            if needs_update && vault.pair_flux_key_xpub(&rec.key_xpub, network).is_ok() {
+            // Never allow relay responses to overwrite an already-established Flux cosigner pairing.
+            if vault.key_flux_xpub.is_some() {
+                continue;
+            }
+            if let Some(sig) = rec
+                .key_xpub_signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some(key_btc_str) = vault.key_btc_xpub.as_deref() else {
+                    continue;
+                };
+                let Ok(k_btc) = ExtendedPubKey::from_base58(key_btc_str) else {
+                    continue;
+                };
+                let Ok(k_id_pub) = k_btc.derive_child(10).and_then(|c| c.derive_child(0)) else {
+                    continue;
+                };
+                if verify_btc_message(&rec.key_xpub, sig, &k_id_pub.pubkey).is_err() {
+                    continue;
+                }
+            }
+            if vault.pair_flux_key_xpub(&rec.key_xpub, network).is_ok() {
                 out.changed = true;
             }
         }
@@ -601,6 +691,7 @@ struct StoredAction {
 struct RelayStore {
     syncs: HashMap<String, StoredSync>,
     actions: HashMap<String, StoredAction>,
+    seen_nonces: HashMap<String, Instant>,
 }
 
 impl RelayStore {
@@ -608,6 +699,21 @@ impl RelayStore {
         let now = Instant::now();
         self.syncs.retain(|_, v| v.expires_at > now);
         self.actions.retain(|_, v| v.expires_at > now);
+        self.seen_nonces.retain(|_, exp| *exp > now);
+    }
+
+    fn record_nonce(&mut self, identity: &str, nonce: &str) -> Result<(), String> {
+        self.sweep_expired();
+        let key = format!("{identity}:{nonce}");
+        if self.seen_nonces.contains_key(&key) {
+            return Err("auth nonce replay detected".to_string());
+        }
+        if self.seen_nonces.len() >= MAX_RELAY_SEEN_NONCES {
+            return Err("relay nonce cache capacity reached".to_string());
+        }
+        self.seen_nonces
+            .insert(key, Instant::now() + RELAY_NONCE_TTL);
+        Ok(())
     }
 }
 
@@ -624,6 +730,7 @@ pub async fn spawn_ssp_relay_server(
         .local_addr()
         .map_err(|e| format!("failed to read SSP relay local addr: {e}"))?;
     let store = Arc::new(Mutex::new(RelayStore::default()));
+    let conn_limit = Arc::new(Semaphore::new(MAX_RELAY_CONCURRENT_CONNS));
 
     tokio::spawn(async move {
         loop {
@@ -635,13 +742,29 @@ pub async fn spawn_ssp_relay_server(
                 }
                 accept = listener.accept() => {
                     match accept {
-                        Ok((stream, _peer)) => {
+                        Ok((mut stream, _peer)) => {
+                            let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                tokio::spawn(async move {
+                                    let _ = send_json_response(
+                                        &mut stream,
+                                        503,
+                                        "Service Unavailable",
+                                        json!({"status": "error", "message": "relay busy"}),
+                                    )
+                                    .await;
+                                });
+                                continue;
+                            };
                             let store = Arc::clone(&store);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let _ = handle_relay_connection(stream, store).await;
                             });
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            log_warn!("SSP relay accept error (retrying): {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
             }
@@ -655,13 +778,14 @@ async fn handle_relay_connection(
     mut stream: TcpStream,
     store: Arc<Mutex<RelayStore>>,
 ) -> Result<(), ()> {
+    let deadline = tokio::time::Instant::now() + RELAY_REQUEST_DEADLINE;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
     let mut content_len = 0usize;
 
     loop {
-        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
@@ -686,14 +810,45 @@ async fn handle_relay_connection(
                 for line in head.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            let parsed = v.trim().parse::<usize>().unwrap_or(usize::MAX);
+                            if parsed > MAX_RELAY_HTTP_BYTES {
+                                let _ = send_json_response(
+                                    &mut stream,
+                                    413,
+                                    "Payload Too Large",
+                                    json!({"status": "error", "message": "payload too large"}),
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                            content_len = parsed;
                         }
                     }
                 }
             }
         }
         if let Some(end) = header_end {
-            if buf.len() >= end.saturating_add(content_len) {
+            let Some(expected_total) = end.checked_add(content_len) else {
+                let _ = send_json_response(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    json!({"status": "error", "message": "invalid content-length"}),
+                )
+                .await;
+                return Ok(());
+            };
+            if expected_total > MAX_RELAY_HTTP_BYTES {
+                let _ = send_json_response(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    json!({"status": "error", "message": "payload too large"}),
+                )
+                .await;
+                return Ok(());
+            }
+            if buf.len() >= expected_total {
                 break;
             }
         }
@@ -716,10 +871,12 @@ async fn handle_relay_connection(
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let body_bytes = &buf[end..buf.len().min(end + content_len)];
+    let body_end = end.saturating_add(content_len).min(buf.len());
+    let body_bytes = &buf[end..body_end];
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, x-ssp-signature, x-ssp-message, x-ssp-publickey, x-ssp-witnessscript\r\nConnection: close\r\n\r\n";
+        let resp =
+            "HTTP/1.1 204 No Content\r\nAllow: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes()).await;
         return Ok(());
     }
@@ -738,29 +895,29 @@ async fn send_json_response(
 ) -> Result<(), ()> {
     let payload = body.to_string();
     let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         payload.len(),
         payload
     );
     stream.write_all(resp.as_bytes()).await.map_err(|_| ())
 }
 
-fn check_read_headers_if_present(
+fn check_read_headers_required(
     path: &str,
     identity: &str,
     headers: &HashMap<String, String>,
-) -> Result<(), String> {
-    let sig = headers.get("x-ssp-signature");
-    let msg = headers.get("x-ssp-message");
-    let pk = headers.get("x-ssp-publickey");
-    if sig.is_none() && msg.is_none() && pk.is_none() {
-        return Ok(()); // allow legacy unsigned SSP Key reads while enforcing any supplied signature
-    }
-    let (Some(sig), Some(msg), Some(pk)) = (sig, msg, pk) else {
-        return Err("incomplete RA-4 read auth headers".to_string());
-    };
+) -> Result<String, String> {
+    let sig = headers
+        .get("x-ssp-signature")
+        .ok_or_else(|| "missing x-ssp-signature header".to_string())?;
+    let msg = headers
+        .get("x-ssp-message")
+        .ok_or_else(|| "missing x-ssp-message header".to_string())?;
+    let pk = headers
+        .get("x-ssp-publickey")
+        .ok_or_else(|| "missing x-ssp-publickey header".to_string())?;
     let expected_hash = hex_encode(&sha256(format!("GET {path}").as_bytes()));
-    verify_auth_fields(
+    let (nonce, _) = verify_auth_fields(
         identity,
         "read",
         Some(&expected_hash),
@@ -768,7 +925,8 @@ fn check_read_headers_if_present(
         msg,
         pk,
         headers.get("x-ssp-witnessscript").map(String::as_str),
-    )
+    )?;
+    Ok(nonce)
 }
 
 fn strip_json_auth_fields_preserving_order(raw_json: &[u8], strip_witness: bool) -> Option<String> {
@@ -864,21 +1022,24 @@ fn strip_json_auth_fields_preserving_order(raw_json: &[u8], strip_witness: bool)
     Some(format!("{{{}}}", kept.join(",")))
 }
 
-fn check_post_auth_if_present(
+fn check_post_auth_required(
     expected_identity: &str,
     expected_action: &str,
     raw_body: &[u8],
     raw_obj: &serde_json::Map<String, Value>,
-) -> Result<bool, String> {
-    let sig = raw_obj.get("signature").and_then(|v| v.as_str());
-    let msg = raw_obj.get("message").and_then(|v| v.as_str());
-    let pk = raw_obj.get("publicKey").and_then(|v| v.as_str());
-    if sig.is_none() && msg.is_none() && pk.is_none() {
-        return Ok(false);
-    }
-    let (Some(sig), Some(msg), Some(pk)) = (sig, msg, pk) else {
-        return Err("incomplete POST auth fields".to_string());
-    };
+) -> Result<(String, Option<[[u8; 33]; 2]>), String> {
+    let sig = raw_obj
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing POST auth signature".to_string())?;
+    let msg = raw_obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing POST auth message".to_string())?;
+    let pk = raw_obj
+        .get("publicKey")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing POST auth publicKey".to_string())?;
     let ws = raw_obj.get("witnessScript").and_then(|v| v.as_str());
 
     // Build candidate body hashes matching both wire-order JS `JSON.stringify`
@@ -902,18 +1063,21 @@ fn check_post_auth_if_present(
         Value::Object(stripped).to_string().as_bytes(),
     )));
 
-    // First verify signature, identity derivation, timestamp, and action.
-    verify_auth_fields(expected_identity, expected_action, None, sig, msg, pk, ws)?;
+    // First verify signature, identity derivation, timestamp, nonce, and action.
+    let (nonce, multisig_pubkeys) =
+        verify_auth_fields(expected_identity, expected_action, None, sig, msg, pk, ws)?;
 
-    // Then verify the signed `data` field matches one of the valid payload hashes.
+    // Enforce that the signed `data` field is present and matches one of the valid payload hashes.
     let parsed: Value =
         serde_json::from_str(msg).map_err(|e| format!("invalid auth message JSON: {e}"))?;
-    if let Some(claimed_hash) = parsed.get("data").and_then(|v| v.as_str()) {
-        if !candidate_hashes.iter().any(|h| h == claimed_hash) {
-            return Err("auth data hash mismatch".to_string());
-        }
+    let claimed_hash = parsed
+        .get("data")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "auth message missing required data hash".to_string())?;
+    if !candidate_hashes.iter().any(|h| h == claimed_hash) {
+        return Err("auth data hash mismatch".to_string());
     }
-    Ok(true)
+    Ok((nonce, multisig_pubkeys))
 }
 
 fn route_relay_request(
@@ -948,17 +1112,26 @@ fn route_relay_request(
                     json!({ "status": "error", "message": "missing id" }),
                 );
             }
-            if let Err(err) = check_read_headers_if_present(path, id, headers) {
+            let nonce = match check_read_headers_required(path, id, headers) {
+                Ok(n) => n,
+                Err(err) => {
+                    return (
+                        401,
+                        "Unauthorized",
+                        json!({ "status": "error", "message": err }),
+                    );
+                }
+            };
+            let Ok(mut guard) = store.lock() else {
+                return (500, "Internal Server Error", json!({ "status": "error" }));
+            };
+            if let Err(err) = guard.record_nonce(id, &nonce) {
                 return (
                     401,
                     "Unauthorized",
                     json!({ "status": "error", "message": err }),
                 );
             }
-            let Ok(mut guard) = store.lock() else {
-                return (500, "Internal Server Error", json!({ "status": "error" }));
-            };
-            guard.sweep_expired();
             if let Some(entry) = guard.syncs.get(id) {
                 return (
                     200,
@@ -981,17 +1154,26 @@ fn route_relay_request(
                     json!({ "status": "error", "message": "missing id" }),
                 );
             }
-            if let Err(err) = check_read_headers_if_present(path, id, headers) {
+            let nonce = match check_read_headers_required(path, id, headers) {
+                Ok(n) => n,
+                Err(err) => {
+                    return (
+                        401,
+                        "Unauthorized",
+                        json!({ "status": "error", "message": err }),
+                    );
+                }
+            };
+            let Ok(mut guard) = store.lock() else {
+                return (500, "Internal Server Error", json!({ "status": "error" }));
+            };
+            if let Err(err) = guard.record_nonce(id, &nonce) {
                 return (
                     401,
                     "Unauthorized",
                     json!({ "status": "error", "message": err }),
                 );
             }
-            let Ok(mut guard) = store.lock() else {
-                return (500, "Internal Server Error", json!({ "status": "error" }));
-            };
-            guard.sweep_expired();
             if let Some(entry) = guard.actions.get(id) {
                 return (
                     200,
@@ -1029,9 +1211,9 @@ fn route_relay_request(
                 json!({ "status": "error", "message": "invalid sync payload" }),
             );
         };
-        let authenticated =
-            match check_post_auth_if_present(&record.wk_identity, "sync", body_bytes, raw_obj) {
-                Ok(auth) => auth,
+        let (nonce, multisig_pubkeys) =
+            match check_post_auth_required(&record.wk_identity, "sync", body_bytes, raw_obj) {
+                Ok(v) => v,
                 Err(err) => {
                     return (
                         401,
@@ -1040,11 +1222,41 @@ fn route_relay_request(
                     );
                 }
             };
+        // Bind storage key `wallet_identity` to one of the two pubkeys inside `wk_identity` witnessScript.
+        if let Some(pks) = multisig_pubkeys {
+            let matches_wallet_id = btc_p2pkh_address(&pks[0]) == record.wallet_identity
+                || btc_p2pkh_address(&pks[1]) == record.wallet_identity;
+            if !matches_wallet_id {
+                return (
+                    401,
+                    "Unauthorized",
+                    json!({
+                        "status": "error",
+                        "message": "walletIdentity does not match either key in wkIdentity witnessScript"
+                    }),
+                );
+            }
+        }
 
         let Ok(mut guard) = store.lock() else {
             return (500, "Internal Server Error", json!({ "status": "error" }));
         };
-        guard.sweep_expired();
+        if let Err(err) = guard.record_nonce(&record.wk_identity, &nonce) {
+            return (
+                401,
+                "Unauthorized",
+                json!({ "status": "error", "message": err }),
+            );
+        }
+        if !guard.syncs.contains_key(&record.wallet_identity)
+            && guard.syncs.len() >= MAX_RELAY_SYNC_ENTRIES
+        {
+            return (
+                503,
+                "Service Unavailable",
+                json!({ "status": "error", "message": "relay sync capacity reached" }),
+            );
+        }
         if let Some(existing) = guard.syncs.get(&record.wallet_identity) {
             if existing.wk_identity != record.wk_identity {
                 return (
@@ -1056,16 +1268,6 @@ fn route_relay_request(
                     }),
                 );
             }
-            if existing.authenticated && !authenticated {
-                return (
-                    401,
-                    "Unauthorized",
-                    json!({
-                        "status": "error",
-                        "message": "unsigned sync cannot overwrite signed live record"
-                    }),
-                );
-            }
         }
         let entry = guard
             .syncs
@@ -1073,12 +1275,19 @@ fn route_relay_request(
             .or_insert_with(|| StoredSync {
                 records: Vec::new(),
                 wk_identity: record.wk_identity.clone(),
-                authenticated,
+                authenticated: true,
                 expires_at: Instant::now() + RELAY_RECORD_TTL,
             });
         entry.records.retain(|r| r.chain != record.chain);
+        if entry.records.len() >= MAX_RELAY_SYNC_RECORDS_PER_WALLET {
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": "too many sync chains for wallet" }),
+            );
+        }
         entry.records.push(record);
-        entry.authenticated |= authenticated;
+        entry.authenticated = true;
         entry.expires_at = Instant::now() + RELAY_RECORD_TTL;
         return (200, "OK", json!({ "status": "success" }));
     }
@@ -1105,20 +1314,37 @@ fn route_relay_request(
                 json!({ "status": "error", "message": "invalid action payload" }),
             );
         };
-        if let Err(err) =
-            check_post_auth_if_present(&record.wk_identity, "action", body_bytes, raw_obj)
-        {
+        let (nonce, _) =
+            match check_post_auth_required(&record.wk_identity, "action", body_bytes, raw_obj) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        401,
+                        "Unauthorized",
+                        json!({ "status": "error", "message": err }),
+                    );
+                }
+            };
+
+        let Ok(mut guard) = store.lock() else {
+            return (500, "Internal Server Error", json!({ "status": "error" }));
+        };
+        if let Err(err) = guard.record_nonce(&record.wk_identity, &nonce) {
             return (
                 401,
                 "Unauthorized",
                 json!({ "status": "error", "message": err }),
             );
         }
-
-        let Ok(mut guard) = store.lock() else {
-            return (500, "Internal Server Error", json!({ "status": "error" }));
-        };
-        guard.sweep_expired();
+        if !guard.actions.contains_key(&record.wk_identity)
+            && guard.actions.len() >= MAX_RELAY_ACTION_ENTRIES
+        {
+            return (
+                503,
+                "Service Unavailable",
+                json!({ "status": "error", "message": "relay action capacity reached" }),
+            );
+        }
         guard.actions.insert(
             record.wk_identity.clone(),
             StoredAction {
@@ -1315,6 +1541,117 @@ mod tests {
         assert_eq!(chain_req.action, "chainsyncrequest");
         assert_eq!(chain_req.chain, "btc");
         assert!(chain_req.payload.contains("\"chain\":\"flux\""));
+
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[test]
+    fn ssp_relay_enforces_mandatory_auth_replay_protection_https_and_no_xpub_overwrite() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let bound = rt
+            .block_on(spawn_ssp_relay_server(
+                "127.0.0.1:0".parse().unwrap(),
+                shutdown_rx,
+            ))
+            .expect("spawn relay");
+        let base_url = format!("http://{bound}");
+
+        // 1. Remote plaintext HTTP URLs must be rejected; loopback HTTP and remote HTTPS allowed.
+        assert!(validate_relay_url_security("https://relay.sspwallet.io").is_ok());
+        assert!(validate_relay_url_security("http://127.0.0.1:3080").is_ok());
+        assert!(validate_relay_url_security("http://evil.example.com:3080").is_err());
+
+        // 2. Arbitrary payload in txid action must NOT be classified as ApprovedTxid.
+        let bogus_action = SspActionRecord {
+            chain: "flux".to_string(),
+            path: "0-0".to_string(),
+            wk_identity: "bc1qtest".to_string(),
+            action: "txid".to_string(),
+            payload: "not-a-valid-txid-or-raw-tx".to_string(),
+            utxos: None,
+        };
+        assert_eq!(
+            classify_tx_action_response(&bogus_action),
+            SspTxActionOutcome::Pending
+        );
+
+        // 3. Unsigned GET and POST to relay must be rejected with 401.
+        let unauth_get = minreq::get(format!("{base_url}/v1/sync/1TestIdentity"))
+            .with_timeout(5)
+            .send()
+            .expect("send get");
+        assert_eq!(unauth_get.status_code, 401);
+
+        let unauth_post = minreq::post(format!("{base_url}/v1/action"))
+            .with_timeout(5)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "chain": "flux",
+                    "path": "0-0",
+                    "wkIdentity": "bc1qtest",
+                    "action": "txid",
+                    "payload": "a".repeat(64)
+                })
+                .to_string(),
+            )
+            .send()
+            .expect("send post");
+        assert_eq!(unauth_post.status_code, 401);
+
+        // 4. Replay of a signed GET request must fail on the second attempt (401).
+        let wallet = SspVaultState::from_seed(&[0x12; 32], Some(&base_url)).unwrap();
+        let path = format!("/v1/sync/{}", wallet.wallet_identity);
+        let (sk, pk) = wallet.identity_signing_key().unwrap();
+        let headers = build_read_auth_headers(&path, &wallet.wallet_identity, &sk, &pk, None);
+        let mut req1 = minreq::get(format!("{base_url}{path}")).with_timeout(5);
+        let mut req2 = minreq::get(format!("{base_url}{path}")).with_timeout(5);
+        for (k, v) in &headers {
+            req1 = req1.with_header(*k, v.as_str());
+            req2 = req2.with_header(*k, v.as_str());
+        }
+        assert_eq!(req1.send().unwrap().status_code, 404);
+        assert_eq!(req2.send().unwrap().status_code, 401);
+
+        // 5. Already-paired cosigner xpubs must NEVER be overwritten by relay poll.
+        let mut paired_wallet = SspVaultState::from_seed(&[0x22; 32], Some(&base_url)).unwrap();
+        let legit_phone = SspVaultState::from_seed(&[0x33; 32], Some(&base_url)).unwrap();
+        let attacker_phone = SspVaultState::from_seed(&[0x44; 32], Some(&base_url)).unwrap();
+        let wk_id = paired_wallet
+            .pair_btc_key_xpub(&legit_phone.wallet_btc_xpub)
+            .unwrap();
+        paired_wallet
+            .pair_flux_key_xpub(&legit_phone.wallet_flux_xpub, Network::Mainnet)
+            .unwrap();
+        let orig_btc = paired_wallet.key_btc_xpub.clone();
+        let orig_flux = paired_wallet.key_flux_xpub.clone();
+        let (p_sk, p_pk) = legit_phone.identity_signing_key().unwrap();
+        let client = SspRelayClient::new(&base_url);
+        let malicious_rec = SspSyncRecord {
+            chain: "flux".to_string(),
+            wallet_identity: paired_wallet.wallet_identity.clone(),
+            key_xpub: attacker_phone.wallet_flux_xpub.clone(),
+            wk_identity: wk_id,
+            generated_address: None,
+            wallet_xpub: None,
+            redeem_script: None,
+            witness_script: paired_wallet.wk_witness_script_hex.clone(),
+            key_xpub_signature: None,
+        };
+        client
+            .post_sync(
+                &malicious_rec,
+                &p_sk,
+                &p_pk,
+                paired_wallet.wk_witness_script_hex.as_deref(),
+            )
+            .expect("post sync");
+        let outcome =
+            poll_and_apply_ssp_sync(&mut paired_wallet, Network::Mainnet, false).expect("poll");
+        assert!(!outcome.changed);
+        assert_eq!(paired_wallet.key_btc_xpub, orig_btc);
+        assert_eq!(paired_wallet.key_flux_xpub, orig_flux);
 
         let _ = shutdown_tx.send(true);
     }
