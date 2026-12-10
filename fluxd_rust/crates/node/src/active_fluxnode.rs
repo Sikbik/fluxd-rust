@@ -693,6 +693,122 @@ pub fn try_manage_active_fluxnode<S: KeyValueStore>(
     Ok(Some(txid))
 }
 
+#[derive(Clone, Debug)]
+pub struct ConfirmTxBroadcastOutcome {
+    pub txid: Hash256,
+    pub raw: Vec<u8>,
+}
+
+/// Explicitly builds, operator-signs, benchmark-signs (via `fluxbench-cli`), validates, and
+/// broadcasts a deterministic FluxNode confirmation transaction (backing the
+/// `createconfirmationtransaction` RPC used by FluxOS).
+#[allow(clippy::too_many_arguments)]
+pub fn create_and_broadcast_confirm_tx<S: KeyValueStore>(
+    identity: &ActiveFluxnodeIdentity,
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    params: &ChainParams,
+    flags: &ValidationFlags,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<ConfirmTxBroadcastOutcome, String> {
+    let best_block = chainstate
+        .best_block()
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "chainstate has no active tip".to_string())?;
+    let height = best_block.height;
+    let record = chainstate
+        .fluxnode_record(&identity.collateral)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| {
+            "configured FluxNode collateral not found in deterministic list".to_string()
+        })?;
+
+    if let Some(expected_pubkey) = chainstate
+        .fluxnode_key_bytes(record.operator_pubkey)
+        .map_err(|err| err.to_string())?
+    {
+        if expected_pubkey.as_ref() != identity.public_key_bytes.as_slice() {
+            let msg = "configured fluxnodeprivkey does not match on-chain FluxNode operator pubkey";
+            identity.set_last_error(msg);
+            return Err(msg.to_string());
+        }
+    }
+
+    let update_type = if record.status == FluxnodeStatus::Started {
+        FLUXNODE_UPDATE_INITIAL_CONFIRM
+    } else {
+        FLUXNODE_UPDATE_CONFIRM
+    };
+    let sig_time = unix_now_u32();
+    let op_signed = build_operator_signed_confirm_tx(
+        identity,
+        &record,
+        update_type,
+        sig_time,
+        height,
+        &params.consensus,
+    )?;
+
+    let bench_signed = match sign_confirm_with_fluxbench(&op_signed, &record, height, params) {
+        Ok(tx) => tx,
+        Err(err) => {
+            identity.set_last_error(err.clone());
+            return Err(format!(
+                "Benchmark failed to sign new confirmation transaction: {err}"
+            ));
+        }
+    };
+
+    let raw = bench_signed
+        .consensus_encode()
+        .map_err(|err| format!("failed to encode benchmark-signed confirm tx: {err}"))?;
+    let txid = bench_signed
+        .txid()
+        .map_err(|err| format!("failed to compute confirm txid: {err}"))?;
+
+    let empty_prevouts = HashMap::new();
+    let entry = mempool::build_mempool_entry(
+        chainstate,
+        &empty_prevouts,
+        params,
+        flags,
+        mempool_policy,
+        bench_signed,
+        raw.clone(),
+        false,
+    )
+    .map_err(|err| format!("confirm tx rejected by mempool validation: {err}"))?;
+
+    {
+        let mut guard = mempool
+            .lock()
+            .map_err(|_| "mempool lock poisoned".to_string())?;
+        guard
+            .insert(entry)
+            .map_err(|err| format!("failed to insert confirm tx into mempool: {err}"))?;
+    }
+    let _ = tx_announce.send(txid);
+
+    if let Ok(mut guard) = identity.runtime.lock() {
+        guard.last_tried_confirm_height = height;
+        guard.last_confirm_txid = Some(txid);
+        guard.last_error = None;
+    }
+    identity.clear_last_error();
+    log_info!(
+        "Active FluxNode (RPC): broadcast {} confirm tx {} at height {}",
+        if update_type == FLUXNODE_UPDATE_INITIAL_CONFIRM {
+            "INITIAL"
+        } else {
+            "UPDATE"
+        },
+        hash256_to_hex(&txid),
+        height
+    );
+    Ok(ConfirmTxBroadcastOutcome { txid, raw })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn active_fluxnode_loop<S: KeyValueStore + Send + Sync + 'static>(
     identity: Arc<ActiveFluxnodeIdentity>,

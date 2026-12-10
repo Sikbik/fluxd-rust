@@ -38,6 +38,24 @@ impl ZmqTopic {
             ZmqTopic::ChainReorg => b"chainreorg",
         }
     }
+
+    pub fn rpc_type_name(self) -> &'static str {
+        match self {
+            ZmqTopic::HashBlock => "pubhashblock",
+            ZmqTopic::HashTx => "pubhashtx",
+            ZmqTopic::RawBlock => "pubrawblock",
+            ZmqTopic::RawTx => "pubrawtx",
+            ZmqTopic::HashBlockHeight => "pubhashblockheight",
+            ZmqTopic::ChainReorg => "pubchainreorg",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ZmqNotificationInfo {
+    pub notification_type: &'static str,
+    pub address: String,
+    pub hwm: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -68,6 +86,7 @@ struct ZmqEnvelope {
 pub struct ZmqPublisher {
     senders: HashMap<ZmqTopic, broadcast::Sender<ZmqEnvelope>>,
     sequences: HashMap<ZmqTopic, AtomicU32>,
+    notifications: Vec<ZmqNotificationInfo>,
 }
 
 impl ZmqPublisher {
@@ -88,19 +107,27 @@ impl ZmqPublisher {
 
         let mut senders = HashMap::new();
         let mut sequences = HashMap::new();
+        let mut notifications = Vec::new();
 
         for (addr, topics) in by_addr {
             let listener = TcpListener::bind(addr)
                 .await
                 .map_err(|err| format!("failed to bind ZMQ PUB on {addr}: {err}"))?;
+            let bound = listener.local_addr().unwrap_or(addr);
+            let address_str = format!("tcp://{bound}");
             let (tx, _) = broadcast::channel::<ZmqEnvelope>(ZMTP_CHANNEL_CAPACITY);
             for topic in &topics {
                 senders.insert(*topic, tx.clone());
                 sequences.insert(*topic, AtomicU32::new(0));
+                notifications.push(ZmqNotificationInfo {
+                    notification_type: topic.rpc_type_name(),
+                    address: address_str.clone(),
+                    hwm: ZMTP_CHANNEL_CAPACITY as u32,
+                });
             }
             let shutdown_rx = shutdown.clone();
             log_info!(
-                "ZMQ PUB listening on tcp://{addr} ({} topic(s))",
+                "ZMQ PUB listening on {address_str} ({} topic(s))",
                 topics.len()
             );
             tokio::spawn(async move {
@@ -108,7 +135,16 @@ impl ZmqPublisher {
             });
         }
 
-        Ok(Some(Arc::new(Self { senders, sequences })))
+        notifications.sort_by_key(|n| n.notification_type);
+        Ok(Some(Arc::new(Self {
+            senders,
+            sequences,
+            notifications,
+        })))
+    }
+
+    pub fn notifications(&self) -> &[ZmqNotificationInfo] {
+        &self.notifications
     }
 
     pub fn has_topic(&self, topic: ZmqTopic) -> bool {
