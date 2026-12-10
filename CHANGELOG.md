@@ -11,6 +11,7 @@ Version 0.1.1 hardens consensus parity, shielded signature verification, compact
 
 ### Updated
 
+- **Mainnet Benchmark Documentation and Charts:** Updated the repository README, added a detailed benchmark and feature comparison guide, and published refreshed SVG charts using measured same-machine mainnet telemetry comparing full sync time, chain-era throughput, database growth, on-disk breakdown, steady-state memory, and exact tip parity against C++ `fluxd v9.1.0`.
 - **Vault, Cosigner, Backup, and Import Guards:** Enforce coin-control locks and FluxNode collateral protection in `sspsend`, release vault locks during 2-of-2 relay HTTP requests, refuse manual `ssppair` cosigner overwrites while paired or funded unless explicitly forced on unfunded addresses, apply sync and tip-age checks before Post Quantum seed rotation and inheritance vault creation, reject already-elapsed locktimes in `createpqinheritancevault` unless overridden, warn during Post Quantum seed recovery when `addressindex` is disabled while preserving known derivation indices, include `coin_control.json` and `pq_vault.json.bak.*` files in `backupwallet`, and enforce regular-file, 64 MiB size, and zeroized-buffer checks on `importwallet` and `z_importwallet`.
 
 ### Fixed
