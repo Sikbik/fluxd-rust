@@ -493,19 +493,9 @@ async fn run_validation_session(
                         retry_delay = min_retry;
                     }
                     Ok(_) => {
-                        let stall_reason = format!(
-                            "no archival peer able to supply snapshot ancestor block at height {next_height}"
-                        );
-                        if escalate_if_stalled(
-                            cfg,
-                            &mut validator_opt,
-                            last_progress,
-                            max_stall,
-                            target_height,
-                            &stall_reason,
-                        ) {
-                            return;
-                        }
+                        // A local network outage with zero reachable peers must never poison an
+                        // honest snapshot with a permanent `Mismatch`; keep retrying cleanly.
+                        last_progress = Instant::now();
                         if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                             break;
                         }
@@ -514,19 +504,8 @@ async fn run_validation_session(
                     }
                     Err(err) => {
                         log_warn!("AssumeUTXO background peer connect retrying: {err}");
-                        let stall_reason = format!(
-                            "peer connect failed while fetching block {next_height}: {err}"
-                        );
-                        if escalate_if_stalled(
-                            cfg,
-                            &mut validator_opt,
-                            last_progress,
-                            max_stall,
-                            target_height,
-                            &stall_reason,
-                        ) {
-                            return;
-                        }
+                        // Transient local connectivity loss does not imply a forged snapshot.
+                        last_progress = Instant::now();
                         if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                             break;
                         }
@@ -714,20 +693,23 @@ async fn run_validation_session(
                     "AssumeUTXO background validation hit transient storage/I/O error (retrying in {}s): {err}",
                     retry_delay.as_secs()
                 );
+                // Transient storage or disk-full errors must never trigger a false permanent
+                // `Mismatch`; reset the stall clock and continue retrying cleanly.
+                last_progress = Instant::now();
             } else {
                 log_warn!("AssumeUTXO background batch error: {err}");
                 peer_opt = None;
-            }
-            let stall_reason = format!("repeated batch failure: {err}");
-            if escalate_if_stalled(
-                cfg,
-                &mut validator_opt,
-                last_progress,
-                max_stall,
-                target_height,
-                &stall_reason,
-            ) {
-                return;
+                let stall_reason = format!("repeated batch failure: {err}");
+                if escalate_if_stalled(
+                    cfg,
+                    &mut validator_opt,
+                    last_progress,
+                    max_stall,
+                    target_height,
+                    &stall_reason,
+                ) {
+                    return;
+                }
             }
             if wait_or_shutdown(retry_delay, &mut cfg.shutdown_rx).await {
                 break;

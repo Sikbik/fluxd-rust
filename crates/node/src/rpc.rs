@@ -13262,10 +13262,13 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     }
 
     const MAX_CLAWBACK_SYNC_GAP_BLOCKS: i32 = 6;
-    let best_block_height = chainstate
-        .best_block()
-        .map_err(map_internal)?
-        .map(|tip| tip.height)
+    const MAX_CLAWBACK_TIP_AGE_SECS: i64 = 2 * 60 * 60;
+    let best_block_tip = chainstate.best_block().map_err(map_internal)?;
+    let best_block_height = best_block_tip.as_ref().map(|tip| tip.height).unwrap_or(0);
+    let best_block_time = best_block_tip
+        .as_ref()
+        .and_then(|tip| chainstate.header_entry(&tip.hash).ok().flatten())
+        .map(|entry| i64::from(entry.time))
         .unwrap_or(0);
     let best_header_height = chainstate
         .best_header()
@@ -13274,13 +13277,20 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         .unwrap_or(best_block_height);
     let header_gap = best_header_height.saturating_sub(best_block_height);
     if !allow_unsynced {
-        let non_regtest_unbootstrapped = chain_params.network != Network::Regtest
-            && (best_block_height <= 0 || best_header_height <= 0);
-        if non_regtest_unbootstrapped || header_gap > MAX_CLAWBACK_SYNC_GAP_BLOCKS {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tip_age_secs = now_unix.saturating_sub(best_block_time);
+        let non_regtest_stale = chain_params.network != Network::Regtest
+            && (best_block_height <= 0
+                || best_header_height <= 0
+                || (best_block_time > 0 && tip_age_secs > MAX_CLAWBACK_TIP_AGE_SECS));
+        if non_regtest_stale || header_gap > MAX_CLAWBACK_SYNC_GAP_BLOCKS {
             return Err(RpcError::new(
                 RPC_CLIENT_IN_INITIAL_DOWNLOAD,
                 format!(
-                    "Cannot safely compute clawback unlock height while node is not synced (best_block={best_block_height}, best_header={best_header_height}, gap={header_gap}). Wait until synced to tip or pass allow_unsynced=true only if you understand the unlock height may already be in the past."
+                    "Cannot safely compute clawback unlock height while node is not synced or tip is stale (best_block={best_block_height}, best_header={best_header_height}, gap={header_gap}, tip_age_secs={tip_age_secs}). Wait until synced to tip or pass allow_unsynced=true only if you understand the unlock height may already be in the past."
                 ),
             ));
         }

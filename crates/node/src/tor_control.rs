@@ -494,27 +494,22 @@ impl LocalOnionEndpoint {
         format!("{}:{}", self.host, self.port)
     }
 
-    /// Returns a redacted representation (e.g. `abcdef…uvwx.onion:16125`) safe for unauthenticated
-    /// log buffers and `/logs` endpoints so clearnet hosts cannot be correlated to `.onion` IDs.
+    /// Returns a fixed masked representation (`<redacted>.onion:<port>`) containing zero characters
+    /// of the hidden service ID, safe for unauthenticated log buffers and `/logs` endpoints so
+    /// clearnet hosts cannot be correlated against gossiped `.onion` addresses.
     pub fn redacted_display_addr(&self) -> String {
         redact_onion_addr(&self.display_addr())
     }
 }
 
-/// Redacts a Tor v3 `.onion[:port]` address so logs never leak the full hidden service hostname.
+/// Replaces any Tor v3 `.onion[:port]` hostname with a fixed zero-fingerprint mask
+/// (`<redacted>.onion[:port]`) so logs never leak linkable host characters.
 pub fn redact_onion_addr(addr: &str) -> String {
     let trimmed = addr.trim();
-    let Some(split) = trimmed.rfind(".onion") else {
-        return "hidden.onion".to_string();
-    };
-    let (host, suffix) = trimmed.split_at(split);
-    let chars: Vec<char> = host.chars().collect();
-    if chars.len() <= 12 {
-        return format!("{host}{suffix}");
+    match trimmed.rfind(".onion") {
+        Some(split) => format!("<redacted>{}", &trimmed[split..]),
+        None => "<redacted>.onion".to_string(),
     }
-    let head: String = chars.iter().take(6).collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{head}…{tail}{suffix}")
 }
 
 /// Configuration for automatic Tor v3 hidden service creation (`--tor-listen`).

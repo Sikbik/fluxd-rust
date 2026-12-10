@@ -1610,6 +1610,9 @@ struct ElectrumSessionState {
     last_seen_block: Option<(i32, Hash256)>,
     /// Map from raw Electrum scripthash to `(lowercase_hex, last_status, has_unconfirmed)`.
     scripthash_subs: HashMap<[u8; 32], (String, Option<String>, bool)>,
+    /// Remainder of affected scripthashes deferred to subsequent debounce ticks so no
+    /// subscription update is ever silently dropped on reorgs or full rescans.
+    deferred_scripthashes: std::collections::VecDeque<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -1948,6 +1951,9 @@ async fn handle_electrum_connection<S: KeyValueStore + Send + Sync + 'static>(
             }, if pending.deadline.is_some() => {
                 let batch = std::mem::take(&mut pending);
                 flush_subscription_updates(&mut stream, &ctx, &mut session, batch).await?;
+                if !session.deferred_scripthashes.is_empty() {
+                    pending.arm(subscription_debounce);
+                }
             }
             block_event = block_rx.recv(), if session.headers_subscribed || !session.scripthash_subs.is_empty() => {
                 match block_event {
@@ -2051,31 +2057,48 @@ async fn flush_subscription_updates<S: KeyValueStore + Send + Sync + 'static>(
     }
 
     if !session.scripthash_subs.is_empty()
-        && (batch.full_rescan || !batch.blocks.is_empty() || !batch.txids.is_empty())
+        && (!session.deferred_scripthashes.is_empty()
+            || batch.full_rescan
+            || !batch.blocks.is_empty()
+            || !batch.txids.is_empty())
     {
         let subs_snapshot = session.scripthash_subs.clone();
+        let mut deferred_in = std::mem::take(&mut session.deferred_scripthashes);
         let last_seen_block = session.last_seen_block;
         let blocks = batch.blocks;
         let txids = batch.txids;
         let full_rescan = batch.full_rescan;
+        let has_new_events = full_rescan || !blocks.is_empty() || !txids.is_empty();
         let ctx_clone = Arc::clone(ctx);
-        let (updates, next_seen_block) = tokio::task::spawn_blocking(move || {
-            let (candidates, next_seen) = select_affected_subscriptions(
-                ctx_clone.as_ref(),
-                &subs_snapshot,
-                last_seen_block,
-                &blocks,
-                &txids,
-                full_rescan,
-            );
+        let (updates, next_seen_block, deferred_out) = tokio::task::spawn_blocking(move || {
+            let (new_candidates, next_seen) = if has_new_events {
+                select_affected_subscriptions(
+                    ctx_clone.as_ref(),
+                    &subs_snapshot,
+                    last_seen_block,
+                    &blocks,
+                    &txids,
+                    full_rescan,
+                )
+            } else {
+                (Vec::new(), last_seen_block)
+            };
+            let mut queued_set: HashSet<[u8; 32]> = deferred_in.iter().copied().collect();
+            for sh in new_candidates {
+                if queued_set.insert(sh) {
+                    deferred_in.push_back(sh);
+                }
+            }
             let mut changed = Vec::new();
-            for sh in candidates
-                .into_iter()
-                .take(MAX_SUBSCRIPTION_RECOMPUTES_PER_TICK)
-            {
+            let mut processed = 0usize;
+            while processed < MAX_SUBSCRIPTION_RECOMPUTES_PER_TICK {
+                let Some(sh) = deferred_in.pop_front() else {
+                    break;
+                };
                 let Some((hex, prev_status, prev_unconfirmed)) = subs_snapshot.get(&sh) else {
                     continue;
                 };
+                processed += 1;
                 if let Ok(history) = query_scripthash_history(ctx_clone.as_ref(), &sh) {
                     let next_status = compute_scripthash_status(&history);
                     let next_unconfirmed = history.iter().any(|item| item.height <= 0);
@@ -2091,12 +2114,13 @@ async fn flush_subscription_updates<S: KeyValueStore + Send + Sync + 'static>(
                     }
                 }
             }
-            (changed, next_seen)
+            (changed, next_seen, deferred_in)
         })
         .await
         .map_err(|err| err.to_string())?;
 
         session.last_seen_block = next_seen_block;
+        session.deferred_scripthashes = deferred_out;
         for (sh, hex, next_status, next_unconfirmed, status_changed) in updates {
             if let Some(entry) = session.scripthash_subs.get_mut(&sh) {
                 entry.1 = next_status.clone();

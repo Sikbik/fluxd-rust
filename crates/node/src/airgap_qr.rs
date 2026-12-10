@@ -482,33 +482,54 @@ fn compute_summary_digest(
     hex_bytes(&sha256(&preimage))
 }
 
-fn input_owned_by_local_keys(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalInputOwnership {
+    NotOwned,
+    SoloOwned,
+    SharedCosigner,
+}
+
+fn classify_input_local_ownership(
     spk_bytes: &[u8],
     redeem: Option<&[u8]>,
     local_p2pkh_spks: &HashSet<Vec<u8>>,
     local_compressed_pks: &HashSet<[u8; 33]>,
-) -> bool {
+) -> LocalInputOwnership {
     if local_p2pkh_spks.contains(spk_bytes) {
-        return true;
+        return LocalInputOwnership::SoloOwned;
     }
     if is_p2sh(spk_bytes) {
         if let Some(rs) = redeem {
             if hash160(rs) == spk_bytes[2..22] {
                 if let Some((_, pk)) = parse_pq_vault_redeem_script(rs) {
-                    return local_compressed_pks.contains(&pk);
+                    return if local_compressed_pks.contains(&pk) {
+                        LocalInputOwnership::SoloOwned
+                    } else {
+                        LocalInputOwnership::NotOwned
+                    };
                 }
                 if let Some(pks) = parse_2of2_redeem_script(rs) {
-                    return local_compressed_pks.contains(&pks[0])
-                        || local_compressed_pks.contains(&pks[1]);
+                    let own0 = local_compressed_pks.contains(&pks[0]);
+                    let own1 = local_compressed_pks.contains(&pks[1]);
+                    return match (own0, own1) {
+                        (true, true) => LocalInputOwnership::SoloOwned,
+                        (true, false) | (false, true) => LocalInputOwnership::SharedCosigner,
+                        (false, false) => LocalInputOwnership::NotOwned,
+                    };
                 }
                 if let Some(parsed) = parse_pq_multisig_redeem_script(rs) {
-                    return local_compressed_pks.contains(&parsed.pubkeys[0])
-                        || local_compressed_pks.contains(&parsed.pubkeys[1]);
+                    let own0 = local_compressed_pks.contains(&parsed.pubkeys[0]);
+                    let own1 = local_compressed_pks.contains(&parsed.pubkeys[1]);
+                    return match (own0, own1) {
+                        (true, true) => LocalInputOwnership::SoloOwned,
+                        (true, false) | (false, true) => LocalInputOwnership::SharedCosigner,
+                        (false, false) => LocalInputOwnership::NotOwned,
+                    };
                 }
             }
         }
     }
-    false
+    LocalInputOwnership::NotOwned
 }
 
 /// Decodes and inspects an `AirGapEnvelope`, returning a complete visual verification summary
@@ -601,6 +622,8 @@ pub fn inspect_envelope_with_keys(
     }
 
     let mut known_input_spks: HashSet<Vec<u8>> = HashSet::new();
+    let mut shared_cosigner_input_spks: HashSet<Vec<u8>> = HashSet::new();
+    let mut all_input_spks: Vec<Option<Vec<u8>>> = Vec::with_capacity(tx.vin.len());
     let mut total_in_zat: i64 = 0;
     let mut input_summaries = Vec::with_capacity(tx.vin.len());
     let mut digest_inputs: Vec<(String, u32, i64, Vec<u8>)> = Vec::with_capacity(tx.vin.len());
@@ -701,27 +724,40 @@ pub fn inspect_envelope_with_keys(
                 verified_count += 1;
             }
 
+            all_input_spks.push(if prevout_matches_vin && p2sh_redeem_ok {
+                spk.clone()
+            } else {
+                None
+            });
             if prevout_matches_vin && p2sh_redeem_ok {
                 if let Some(spk_bytes) = spk.as_deref() {
-                    let trusted_input = match local_keys {
+                    match local_keys {
                         // Security invariant (H1): When local signing keys are supplied, prove
                         // ownership strictly from those keys. Never trust a pre-signed foreign
                         // input (`script_verified`) as evidence that an output back to that
-                        // script belongs to the operator's wallet.
-                        Some(_) => input_owned_by_local_keys(
+                        // script belongs to the operator's wallet, and do not silently trust a
+                        // mixed shared 2-of-2 script where an attacker holds the other co-signer.
+                        Some(_) => match classify_input_local_ownership(
                             spk_bytes,
                             redeem.as_deref(),
                             &local_p2pkh_spks,
                             &local_compressed_pks,
-                        ),
-                        None => true,
-                    };
-                    if trusted_input {
-                        known_input_spks.insert(spk_bytes.to_vec());
-                    } else {
-                        warnings.push(format!(
-                            "Input #{idx} is NOT owned by the provided local signing keys (foreign/external input); verify all outputs carefully"
-                        ));
+                        ) {
+                            LocalInputOwnership::SoloOwned => {
+                                known_input_spks.insert(spk_bytes.to_vec());
+                            }
+                            LocalInputOwnership::SharedCosigner => {
+                                shared_cosigner_input_spks.insert(spk_bytes.to_vec());
+                            }
+                            LocalInputOwnership::NotOwned => {
+                                warnings.push(format!(
+                                    "Input #{idx} is NOT owned by the provided local signing keys (foreign/external input); verify all outputs carefully"
+                                ));
+                            }
+                        },
+                        None => {
+                            known_input_spks.insert(spk_bytes.to_vec());
+                        }
                     }
                 }
             }
@@ -753,6 +789,7 @@ pub fn inspect_envelope_with_keys(
             });
         } else {
             prevouts_verified = false;
+            all_input_spks.push(None);
             digest_inputs.push((vin_txid_hex.clone(), vin.prevout.index, 0, Vec::new()));
             input_summaries.push(AirGapInputSummary {
                 index: idx,
@@ -806,10 +843,20 @@ pub fn inspect_envelope_with_keys(
         }
         let address = script_pubkey_to_address(&vout.script_pubkey, network);
         let claimed_change = change_set.contains(&idx);
+        let shared_uniform_change = shared_cosigner_input_spks.contains(&vout.script_pubkey)
+            && !all_input_spks.is_empty()
+            && all_input_spks
+                .iter()
+                .all(|inp| inp.as_deref() == Some(vout.script_pubkey.as_slice()));
         let locally_proven_change = known_input_spks.contains(&vout.script_pubkey)
-            || local_p2pkh_spks.contains(&vout.script_pubkey);
+            || local_p2pkh_spks.contains(&vout.script_pubkey)
+            || shared_uniform_change;
         let is_change = claimed_change && locally_proven_change;
-        if claimed_change && !locally_proven_change {
+        if claimed_change && shared_uniform_change {
+            warnings.push(format!(
+                "Change output #{idx} returns to a shared 2-of-2 P2SH script; verify both co-signer keys before signing"
+            ));
+        } else if claimed_change && !locally_proven_change {
             warnings.push(format!(
                 "Unverified change claim on output #{idx}: envelope listed index #{idx} in change_output_indices without local ownership proof; treating as external recipient"
             ));
