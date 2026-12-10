@@ -1,10 +1,11 @@
-//! BIP 324 Opportunistic Encrypted P2P Transport (`P2pTransport`).
+//! Opportunistic v2 Encrypted P2P Transport (`P2pTransport`).
 //!
-//! Provides an async transport layer over `tokio::net::TcpStream` (compatible with both direct TCP
-//! and SOCKS5-proxied Tor streams) that transparently handles:
-//! - BIP 324 v2 initiator & responder handshakes (ephemeral secp256k1 ECDH, bounded random garbage,
-//!   16-byte HKDF garbage terminators, garbage-authenticated encrypted version packets, and decoy
-//!   packet support)
+//! Inspired by BIP 324, provides an async transport layer over `tokio::net::TcpStream`
+//! (compatible with both direct TCP and SOCKS5-proxied Tor streams) that transparently handles:
+//! - Opportunistic v2 initiator & responder handshakes (ephemeral 33-byte compressed secp256k1
+//!   ECDH + HKDF-SHA256 + ChaCha20-Poly1305 AEAD, bounded random garbage, 16-byte HKDF garbage
+//!   terminators, garbage-authenticated encrypted version packets, and decoy packet support;
+//!   ElligatorSwift wire-indistinguishability is planned as a future enhancement)
 //! - Seamless responder auto-detection of v1 cleartext peers by checking the first 4 bytes against
 //!   the active Flux network magic (`Mainnet` / `Testnet` / `Regtest`)
 //! - Compact 1-byte BIP 324 short-ID message framing with `0x00` + 12-byte ASCII fallback

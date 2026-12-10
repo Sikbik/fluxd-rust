@@ -72,9 +72,15 @@ Currently supported keys:
 - `externalip` (public IPv4/IPv6 to advertise to clearnet P2P peers; ignored under `tor`/`proxy`)
 - `tor` (`1|0`; fail-closed Tor SOCKS5 privacy mode auto-detecting `127.0.0.1:9050` / `9150`)
 - `torlisten` (`1|0`; implies `tor=1`, binds inbound P2P strictly to `127.0.0.1`, registers a persistent Tor v3 hidden service via ControlPort, and participates in the BIP 155 `addrv2` `.onion` mesh)
-- `torcontrol` (`host:port`; Tor ControlPort endpoint for `torlisten=1`, default `127.0.0.1:9051`)
-- `torpassword` (optional `HASHEDPASSWORD` credential for Tor ControlPort authentication)
+- `torcontrol` (`host:port`; Tor ControlPort endpoint for `torlisten=1`, default `127.0.0.1:9051`; must be loopback `127.0.0.1` or `::1` unless `allowremotetorcontrol=1`)
+- `allowremotetorcontrol` (`1|0`; explicitly permits non-loopback `torcontrol` endpoints, default `0`; use only over a trusted encrypted tunnel)
+- `torallownullauth` (`1|0`; explicitly permits unauthenticated `NULL` Tor ControlPort auth, default `0`)
+- `torpasswordfile` (path to file containing Tor ControlPort `HASHEDPASSWORD` credential; bounded read, zeroized on drop, and preferred over `torpassword`)
+- `torpassword` (optional `HASHEDPASSWORD` credential for Tor ControlPort authentication; prefer `torpasswordfile` or `SAFECOOKIE`)
 - `torcookie` (optional explicit path to Tor's `SAFECOOKIE` auth cookie file)
+- `allownonloopbackintor` (`1|0`; explicitly permits non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `tor=1` or `proxy=` is active, default `0`)
+- `v2transport` (`1|0`; enables opportunistic v2 encrypted P2P transport using ephemeral compressed secp256k1 ECDH, HKDF-SHA256, and ChaCha20-Poly1305 AEAD framing, default `1`)
+- `v2only` (`1|0`; requires v2 encrypted P2P transport for all peers with no v1 cleartext fallback, default `0`)
 - `proxy` (`host:port`; explicit SOCKS5 proxy for all outbound P2P with RFC 1929 stream isolation; disables clearnet DNS seeds, external-IP gossip, remote SSP relay calls, and clearnet shielded param downloads)
 - `explorer` / `insightexplorer` (`1|0`; enables `txindex`, `spentindex`, `addressindex`, `timestampindex`, and `blockfilterindex`)
 - `txindex`, `spentindex`, `addressindex`, `timestampindex` (`1|0`; optional secondary indexes, off by default)
@@ -90,7 +96,7 @@ Currently supported keys:
 - `addnode` (repeatable; `ip`/`ip:port` or `host`/`host:port`)
 - `assumeutxocheckpoint` (repeatable; `<height>:<blockhash>:<file_sha256>[:<state_commitment>]` pinned AssumeUTXO snapshot checkpoint)
 - `watchfluxnode` (repeatable; `<txid>:<vout>`, `<ip>[:port]`, `<t-address>`, or `<label>=<spec>`)
-- `watchwebhook` (HTTPS webhook URL for watchtower alerts; loopback `http://` allowed for local relays; non-loopback blocked under `tor`/`proxy`)
+- `watchwebhook` (HTTPS webhook URL for watchtower alerts; loopback `http://` allowed for local relays; under `tor`/`proxy`, only literal loopback IPs `127.0.0.1` and `[::1]` are allowed)
 - `watchwebhookformat` (`auto|discord|slack|generic`; default `auto`)
 - `watchconfirmwarnblocks` (blocks remaining before confirmation expiry triggers a warning; default `60`)
 - `mineraddress` (default coinbase/miner address for `getblocktemplate`)
@@ -203,9 +209,15 @@ RPC defaults:
 - `--no-p2p-listen` - disable inbound P2P listener (useful for running multiple local instances).
 - `--tor` - route all outbound P2P through a local Tor SOCKS5 proxy (`127.0.0.1:9050` / `9150`, fail-closed).
 - `--tor-listen` - automatically create/reload a persistent Tor v3 hidden service via Tor ControlPort (`ADD_ONION`), bind inbound P2P strictly to `127.0.0.1`, and exchange `.onion` peers via BIP 155 `addrv2` (implies `--tor`).
-- `--tor-control IP:PORT` - Tor ControlPort address for `--tor-listen` (default: `127.0.0.1:9051`).
-- `--tor-password PASS` - Tor ControlPort `HASHEDPASSWORD` credential (optional; defaults to `SAFECOOKIE` / `NULL` via `PROTOCOLINFO`).
+- `--tor-control IP:PORT` - Tor ControlPort address for `--tor-listen` (default: `127.0.0.1:9051`; restricted to loopback `127.0.0.1` or `::1` unless `--allow-remote-tor-control` is set).
+- `--allow-remote-tor-control` - explicitly allow a non-loopback `--tor-control` endpoint (use only over a trusted tunnel so ControlPort credentials and onion private keys never cross cleartext networks).
+- `--tor-allow-null-auth` - explicitly opt in to unauthenticated `NULL` Tor ControlPort authentication (disabled by default; `SAFECOOKIE` and `HASHEDPASSWORD` are preferred).
+- `--tor-password-file PATH` - read the Tor ControlPort `HASHEDPASSWORD` credential from a file (4 KiB max, zeroized on drop, preferred over `--tor-password`).
+- `--tor-password PASS` - Tor ControlPort `HASHEDPASSWORD` credential (optional; prefer `--tor-password-file` or `SAFECOOKIE` to avoid exposing credentials in process listings).
 - `--tor-cookie PATH` - explicit path to Tor's `SAFECOOKIE` authentication cookie file (optional).
+- `--allow-non-loopback-in-tor` - explicitly allow non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `--tor` or `--proxy` is active (refused by default).
+- `--v2transport` / `--no-v2transport` - enable or disable opportunistic v2 encrypted P2P transport (default: enabled). Inspired by BIP 324, this transport uses ephemeral 33-byte compressed secp256k1 ECDH + RFC 5869 HKDF-SHA256 + forward-secret ChaCha20-Poly1305 AEAD packet framing (rekeying every 224 packets), with automatic v1 cleartext fallback for legacy Flux peers. Because ephemeral keys use standard compressed secp256k1 encoding rather than ElligatorSwift (planned as a future enhancement), it protects confidentiality and integrity against passive eavesdroppers but does not disguise traffic shape against active DPI; use `--tor` when traffic obfuscation is required.
+- `--v2-only` - require v2 encrypted P2P transport for all peers and refuse v1 cleartext fallback.
 - `--proxy IP:PORT` - explicit SOCKS5 proxy for all outbound P2P (fail-closed).
 - `--addnode HOST[:PORT]` - add a manual peer (repeatable; can also be set via `flux.conf` `addnode=...`).
 - `--maxconnections N` - maximum total peer connections (inbound + outbound) (default: 125).
@@ -285,7 +297,7 @@ If you do not specify user/pass, the daemon writes `rpc.cookie` into `--data-dir
 
 Endpoints:
 - `/` - HTML dashboard.
-- `/stats` - JSON stats.
+- `/stats` - JSON stats (intentionally omits `local_onion` so an unauthenticated endpoint cannot link a clearnet IP to the node's `.onion` hidden service; use authenticated `getnetworkinfo` RPC or the in-process TUI to inspect `local_onion`).
 - `/metrics` - Prometheus-style plaintext metrics (derived from `/stats`).
 - `/healthz` - simple liveness probe.
 - `/esplora/...` - Esplora-compatible REST API mounted alongside the dashboard (see below).
@@ -306,7 +318,7 @@ Endpoints:
 - Index requirements:
   - Start the node with `--explorer` (or `--txindex --addressindex`) for confirmed transaction lookups and scripthash/address queries; without those indexes enabled, affected endpoints return a clear error rather than scanning the full UTXO set.
 - Privacy note:
-  - When `--tor` privacy mode is enabled, bind `--electrum-addr`, `--esplora-addr`, and `--dashboard-addr` to loopback (`127.0.0.1`); binding to a non-loopback address logs a startup warning.
+  - When `--tor` or `--proxy` privacy mode is enabled, `--electrum-addr`, `--esplora-addr`, and `--dashboard-addr` must bind to loopback (`127.0.0.1` or `[::1]`). Binding to a non-loopback address is refused at startup unless `--allow-non-loopback-in-tor` (`allownonloopbackintor=1`) is explicitly set.
 
 ## Secondary indexes & BIP 157/158 compact block filters
 
@@ -329,7 +341,7 @@ Monitor your FluxNode fleet directly from the local deterministic FluxNode list 
 - `--watch-webhook URL` (`flux.conf`: `watchwebhook=...`)
   - Sends asynchronous JSON notifications (5-second timeout) on DOS entry, list removal, low confirmation TTL, payout receipt, PoN block minting, and recovery to confirmed status.
   - Enforces `https://` for non-loopback endpoints (`http://127.0.0.1` / `http://[::1]` / `http://localhost` permitted for local relays).
-  - **Fail-closed under Tor/proxy:** when `--tor` or `--proxy` is active, any non-loopback webhook URL is refused with a warning to prevent clearnet IP leaks.
+  - **Fail-closed under Tor/proxy:** when `--tor` or `--proxy` is active, only literal loopback IP addresses (`127.0.0.1` / `[::1]`) are accepted; non-loopback URLs and hostnames (including `localhost`) are refused to prevent OS DNS resolution and clearnet IP leaks.
 - `--watch-webhook-format auto|discord|slack|generic` (`flux.conf`: `watchwebhookformat=...`, default `auto`)
   - Auto-detects Discord (`{"content": ...}`) and Slack (`{"text": ...}`) endpoints, falling back to structured JSON for generic/ntfy receivers.
 - `--watch-confirm-warn-blocks N` (`flux.conf`: `watchconfirmwarnblocks=...`, default `60`)

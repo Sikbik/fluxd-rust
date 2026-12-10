@@ -4138,7 +4138,7 @@ fn render_completions(shell: &str) -> Result<String, String> {
     elif [[ "${{COMP_WORDS[1]}}" == "tx" && ${{COMP_CWORD}} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "simulate help" -- "$cur") )
     else
-        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --tor-password --tor-cookie --proxy --external-ip --v2transport --no-v2transport --v2-only --expected-checksum --background-verify --assumeutxo-checkpoint --watch --json --offline --prevout --tip-height --tip-time --data-dir --help --help-all" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --allow-remote-tor-control --tor-allow-null-auth --tor-password-file --tor-password --tor-cookie --allow-non-loopback-in-tor --proxy --external-ip --v2transport --no-v2transport --v2-only --expected-checksum --background-verify --assumeutxo-checkpoint --watch --json --offline --prevout --tip-height --tip-time --data-dir --help --help-all" -- "$cur") )
     fi
 }}
 complete -F _fluxd_rust_completions fluxd-rust
@@ -4208,8 +4208,24 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                     "tor-control",
                     "Tor ControlPort host:port (default 127.0.0.1:9051)",
                 ),
+                (
+                    "allow-remote-tor-control",
+                    "Permit non-loopback Tor ControlPort address",
+                ),
+                (
+                    "tor-allow-null-auth",
+                    "Allow unauthenticated NULL Tor ControlPort auth",
+                ),
+                (
+                    "tor-password-file",
+                    "File containing Tor ControlPort password",
+                ),
                 ("tor-password", "Tor ControlPort password"),
                 ("tor-cookie", "Tor ControlPort SAFECOOKIE file path"),
+                (
+                    "allow-non-loopback-in-tor",
+                    "Permit non-loopback dashboard/Electrum/Esplora bind in Tor mode",
+                ),
                 ("proxy", "Route outbound P2P through a SOCKS5 proxy"),
                 ("external-ip", "Public IP to advertise to P2P peers"),
                 ("v2transport", "Enable BIP 324 encrypted P2P transport"),

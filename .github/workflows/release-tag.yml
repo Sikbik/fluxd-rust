@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-tag
@@ -22,6 +22,8 @@ jobs:
     name: Tag and publish release
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.publish.outputs.tag }}
       created: ${{ steps.publish.outputs.created }}
@@ -32,7 +34,7 @@ jobs:
             echo "::error::Release tags may only be published from refs/heads/main (got ${GITHUB_REF:-unset})."
             exit 1
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Validate VERSION and CHANGELOG.md
@@ -52,3 +54,5 @@ jobs:
       release_tag: ${{ needs.tag-release.outputs.tag }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write

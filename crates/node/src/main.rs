@@ -393,8 +393,13 @@ struct Config {
     tor: bool,
     tor_listen: bool,
     tor_control: Option<SocketAddr>,
-    tor_password: Option<String>,
+    allow_remote_tor_control: bool,
+    tor_allow_null_auth: bool,
+    tor_password: Option<zeroize::Zeroizing<String>>,
+    tor_password_file: Option<PathBuf>,
+    tor_password_from_argv: bool,
     tor_cookie: Option<PathBuf>,
+    allow_non_loopback_in_tor: bool,
     proxy: Option<SocketAddr>,
     external_ip: Option<IpAddr>,
     rpc_addr: Option<SocketAddr>,
@@ -3368,21 +3373,21 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         block_announce: block_announce.clone(),
     });
 
-    if let Some(addr) = dashboard_addr {
-        if let Some(warn) = electrum::non_loopback_tor_warning("--dashboard-addr", addr, config.tor)
-        {
-            log_warn!("{warn}");
-        }
-    }
-    if let Some(addr) = config.electrum_addr {
-        if let Some(warn) = electrum::non_loopback_tor_warning("--electrum-addr", addr, config.tor)
-        {
-            log_warn!("{warn}");
-        }
-    }
-    if let Some(addr) = config.esplora_addr {
-        if let Some(warn) = electrum::non_loopback_tor_warning("--esplora-addr", addr, config.tor) {
-            log_warn!("{warn}");
+    let privacy_mode = config.tor || active_proxy.is_some();
+    for (flag, addr_opt) in [
+        ("--dashboard-addr", dashboard_addr),
+        ("--electrum-addr", config.electrum_addr),
+        ("--esplora-addr", config.esplora_addr),
+    ] {
+        if let Some(addr) = addr_opt {
+            if let Some(warn) = electrum::validate_tor_service_bind(
+                flag,
+                addr,
+                privacy_mode,
+                config.allow_non_loopback_in_tor,
+            )? {
+                log_warn!("{warn}");
+            }
         }
     }
     if (config.electrum_addr.is_some() || config.esplora_addr.is_some())
@@ -3483,16 +3488,42 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let control_addr = config
             .tor_control
             .unwrap_or_else(tor_control::default_tor_control_addr);
-        let hs_cfg = tor_control::TorHiddenServiceConfig::new(
+        tor_control::validate_tor_control_addr(control_addr, config.allow_remote_tor_control)?;
+        if !control_addr.ip().is_loopback() {
+            log_warn!(
+                "Connecting to non-loopback Tor ControlPort {control_addr} (--allow-remote-tor-control enabled); ensure the link is protected by an encrypted tunnel"
+            );
+        }
+        let resolved_tor_password = if let Some(pw_path) = config.tor_password_file.as_deref() {
+            if config.tor_password.is_some() {
+                log_warn!(
+                    "Both --tor-password-file and --tor-password/torpassword are configured; preferring --tor-password-file ({}) and ignoring inline password",
+                    pw_path.display()
+                );
+            }
+            Some(tor_control::read_tor_password_file(pw_path)?)
+        } else if let Some(pw) = config.tor_password.as_ref() {
+            if config.tor_password_from_argv {
+                log_warn!(
+                    "Passing --tor-password on the command line exposes credentials in process listings; prefer --tor-password-file or SAFECOOKIE authentication"
+                );
+            }
+            Some(pw.clone())
+        } else {
+            None
+        };
+        let mut hs_cfg = tor_control::TorHiddenServiceConfig::new(
             control_addr,
             tor_control::TorControlAuth {
-                password: config.tor_password.clone(),
+                password: resolved_tor_password,
                 cookie_file: config.tor_cookie.clone(),
+                allow_null_auth: config.tor_allow_null_auth,
             },
             params.default_port,
             bound_port,
             Some(data_dir.join(tor_control::ONION_KEY_FILE_NAME)),
         );
+        hs_cfg.allow_remote_control = config.allow_remote_tor_control;
         let (local_onion, hs_handle) =
             tor_control::start_tor_hidden_service(hs_cfg, shutdown_rx.clone())
                 .await
@@ -3501,7 +3532,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                         "Failed to establish Tor v3 hidden service (--tor-listen) via ControlPort {control_addr}: {err}\n\
                          Refusing to start without an active Tor hidden service. \
                          Ensure Tor ControlPort is enabled (`ControlPort 9051` and `CookieAuthentication 1` in torrc) \
-                         or pass --tor-control / --tor-cookie / --tor-password."
+                         or pass --tor-control / --tor-cookie / --tor-password-file."
                     )
                 })?;
         let _ = LOCAL_ONION.set(local_onion.clone());
@@ -12355,8 +12386,30 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
                 }
             }
             "tor-control" | "torcontrol" => push_kv("--tor-control"),
+            "allow-remote-tor-control" | "allowremotetorcontrol" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--allow-remote-tor-control".to_string());
+                } else {
+                    out.push("--no-allow-remote-tor-control".to_string());
+                }
+            }
+            "tor-allow-null-auth" | "torallownullauth" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--tor-allow-null-auth".to_string());
+                } else {
+                    out.push("--no-tor-allow-null-auth".to_string());
+                }
+            }
             "tor-password" | "torpassword" => push_kv("--tor-password"),
+            "tor-password-file" | "torpasswordfile" => push_kv("--tor-password-file"),
             "tor-cookie" | "torcookie" => push_kv("--tor-cookie"),
+            "allow-non-loopback-in-tor" | "allownonloopbackintor" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--allow-non-loopback-in-tor".to_string());
+                } else {
+                    out.push("--no-allow-non-loopback-in-tor".to_string());
+                }
+            }
             "v2transport" | "v2-transport" => {
                 if parse_cli_bool(arg, opt_val)? {
                     out.push("--v2transport".to_string());
@@ -12599,10 +12652,19 @@ where
     let mut tor_listen_set = false;
     let mut tor_control: Option<SocketAddr> = None;
     let mut tor_control_set = false;
-    let mut tor_password: Option<String> = None;
+    let mut allow_remote_tor_control = false;
+    let mut allow_remote_tor_control_set = false;
+    let mut tor_allow_null_auth = false;
+    let mut tor_allow_null_auth_set = false;
+    let mut tor_password: Option<zeroize::Zeroizing<String>> = None;
     let mut tor_password_set = false;
+    let mut tor_password_from_argv = false;
+    let mut tor_password_file: Option<PathBuf> = None;
+    let mut tor_password_file_set = false;
     let mut tor_cookie: Option<PathBuf> = None;
     let mut tor_cookie_set = false;
+    let mut allow_non_loopback_in_tor = false;
+    let mut allow_non_loopback_in_tor_set = false;
     let mut proxy: Option<SocketAddr> = None;
     let mut proxy_set = false;
     let mut external_ip: Option<IpAddr> = None;
@@ -13173,12 +13235,43 @@ where
                 })?);
                 tor_control_set = true;
             }
+            "--allow-remote-tor-control" => {
+                allow_remote_tor_control = true;
+                allow_remote_tor_control_set = true;
+            }
+            "--no-allow-remote-tor-control" => {
+                allow_remote_tor_control = false;
+                allow_remote_tor_control_set = true;
+            }
+            "--tor-allow-null-auth" => {
+                tor_allow_null_auth = true;
+                tor_allow_null_auth_set = true;
+            }
+            "--no-tor-allow-null-auth" => {
+                tor_allow_null_auth = false;
+                tor_allow_null_auth_set = true;
+            }
             "--tor-password" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for --tor-password\n{}", usage()))?;
-                tor_password = Some(value);
+                tor_password = Some(zeroize::Zeroizing::new(value));
                 tor_password_set = true;
+                tor_password_from_argv = true;
+            }
+            "--tor-password-file" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --tor-password-file\n{}", usage()))?;
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "invalid empty --tor-password-file path\n{}",
+                        usage()
+                    ));
+                }
+                tor_password_file = Some(PathBuf::from(trimmed));
+                tor_password_file_set = true;
             }
             "--tor-cookie" => {
                 let value = args
@@ -13190,6 +13283,14 @@ where
                 }
                 tor_cookie = Some(PathBuf::from(trimmed));
                 tor_cookie_set = true;
+            }
+            "--allow-non-loopback-in-tor" => {
+                allow_non_loopback_in_tor = true;
+                allow_non_loopback_in_tor_set = true;
+            }
+            "--no-allow-non-loopback-in-tor" => {
+                allow_non_loopback_in_tor = false;
+                allow_non_loopback_in_tor_set = true;
             }
             "--proxy" => {
                 let value = args
@@ -14299,10 +14400,44 @@ where
                 }
             }
         }
+        if !allow_remote_tor_control_set {
+            if let Some(raw) = conf.get("allowremotetorcontrol").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => allow_remote_tor_control = v,
+                    None => {
+                        return Err(format!(
+                            "invalid allowremotetorcontrol value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if !tor_allow_null_auth_set {
+            if let Some(raw) = conf.get("torallownullauth").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => tor_allow_null_auth = v,
+                    None => {
+                        return Err(format!(
+                            "invalid torallownullauth value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
         if !tor_password_set {
             if let Some(raw) = conf.get("torpassword").and_then(|v| v.last()) {
                 if !raw.is_empty() {
-                    tor_password = Some(raw.clone());
+                    tor_password = Some(zeroize::Zeroizing::new(raw.clone()));
+                }
+            }
+        }
+        if !tor_password_file_set {
+            if let Some(raw) = conf.get("torpasswordfile").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    tor_password_file = Some(PathBuf::from(trimmed));
                 }
             }
         }
@@ -14311,6 +14446,19 @@ where
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     tor_cookie = Some(PathBuf::from(trimmed));
+                }
+            }
+        }
+        if !allow_non_loopback_in_tor_set {
+            if let Some(raw) = conf.get("allownonloopbackintor").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => allow_non_loopback_in_tor = v,
+                    None => {
+                        return Err(format!(
+                            "invalid allownonloopbackintor value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
                 }
             }
         }
@@ -14787,10 +14935,14 @@ where
             "testnet",
             "timestampindex",
             "tor",
+            "torallownullauth",
             "torcontrol",
             "torcookie",
             "torlisten",
             "torpassword",
+            "torpasswordfile",
+            "allowremotetorcontrol",
+            "allownonloopbackintor",
             "txconfirmtarget",
             "txindex",
             "v2only",
@@ -14871,6 +15023,24 @@ where
         p2p_listen = true;
     } else if (tor || proxy.is_some()) && !p2p_listen_set {
         p2p_listen = false;
+    }
+    if let Some(addr) = tor_control {
+        tor_control::validate_tor_control_addr(addr, allow_remote_tor_control)?;
+    }
+    let privacy_mode = tor || proxy.is_some();
+    for (flag, addr_opt) in [
+        ("--dashboard-addr", dashboard_addr),
+        ("--electrum-addr", electrum_addr),
+        ("--esplora-addr", esplora_addr),
+    ] {
+        if let Some(addr) = addr_opt {
+            let _ = electrum::validate_tor_service_bind(
+                flag,
+                addr,
+                privacy_mode,
+                allow_non_loopback_in_tor,
+            )?;
+        }
     }
     if v2_only && !v2_transport {
         return Err(
@@ -15166,8 +15336,13 @@ where
         tor,
         tor_listen,
         tor_control,
+        allow_remote_tor_control,
+        tor_allow_null_auth,
         tor_password,
+        tor_password_file,
+        tor_password_from_argv,
         tor_cookie,
+        allow_non_loopback_in_tor,
         proxy,
         external_ip,
         rpc_addr,
@@ -15608,9 +15783,13 @@ fn usage() -> String {
         "  --no-p2p-listen  Disable inbound P2P listener",
         "  --tor  Fail-closed Tor SOCKS5 privacy mode (auto-detects 127.0.0.1:9050/9150)",
         "  --tor-listen  Auto-create a Tor v3 hidden service via ControlPort (implies --tor; loopback P2P bind only)",
-        "  --tor-control  Tor ControlPort address (default: 127.0.0.1:9051)",
-        "  --tor-password  Tor ControlPort HASHEDPASSWORD credential",
+        "  --tor-control  Tor ControlPort address (loopback only by default; default: 127.0.0.1:9051)",
+        "  --allow-remote-tor-control  Permit non-loopback Tor ControlPort address (use only over trusted tunnels)",
+        "  --tor-allow-null-auth  Allow unauthenticated NULL Tor ControlPort auth (opt-in; default: off)",
+        "  --tor-password-file  File containing Tor ControlPort HASHEDPASSWORD credential (preferred over --tor-password)",
+        "  --tor-password  Tor ControlPort HASHEDPASSWORD credential (prefer --tor-password-file to avoid argv exposure)",
         "  --tor-cookie  Explicit Tor ControlPort SAFECOOKIE file path",
+        "  --allow-non-loopback-in-tor  Permit non-loopback --dashboard-addr/--electrum-addr/--esplora-addr under --tor/--proxy",
         "  --proxy  Explicit SOCKS5 proxy HOST:PORT for outbound P2P (fail-closed)",
         "  --external-ip  Public IPv4/IPv6 to advertise to clearnet P2P peers",
         "  --v2transport / --no-v2transport  Enable/disable BIP 324 encrypted P2P transport (default: enabled)",
@@ -17377,7 +17556,10 @@ mod tests {
                     cfg.tor_control,
                     Some(SocketAddr::from(([127, 0, 0, 1], 9151)))
                 );
-                assert_eq!(cfg.tor_password.as_deref(), Some("secret"));
+                assert_eq!(
+                    cfg.tor_password.as_deref().map(String::as_str),
+                    Some("secret")
+                );
                 assert_eq!(cfg.tor_cookie, Some(PathBuf::from("/tmp/tor.cookie")));
             }
             _ => panic!("expected CliAction::Run"),
@@ -17448,7 +17630,10 @@ mod tests {
                     cfg.tor_control,
                     Some(SocketAddr::from(([127, 0, 0, 1], 9051)))
                 );
-                assert_eq!(cfg.tor_password.as_deref(), Some("confpass"));
+                assert_eq!(
+                    cfg.tor_password.as_deref().map(String::as_str),
+                    Some("confpass")
+                );
                 assert_eq!(
                     cfg.tor_cookie,
                     Some(PathBuf::from("/run/tor/control.authcookie"))
@@ -17457,6 +17642,125 @@ mod tests {
             _ => panic!("expected CliAction::Run"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_tor_control_loopback_and_non_loopback_service_bind_guards() {
+        let empty_dir = std::env::temp_dir().join(format!(
+            "fluxd-tor-hardening-parse-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&empty_dir);
+        fs::create_dir_all(&empty_dir).expect("create tempdir");
+        let dir_arg = format!("--data-dir={}", empty_dir.display());
+
+        // 1. Non-loopback --tor-control is refused by default, allowed with --allow-remote-tor-control.
+        let remote_err = parse_args_from(
+            vec![
+                "start".to_string(),
+                dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--tor-control=192.168.1.50:9051".to_string(),
+            ],
+            false,
+        )
+        .err()
+        .expect("remote --tor-control must fail closed");
+        assert!(remote_err.contains("--allow-remote-tor-control"));
+
+        let remote_ok = parse_args_from(
+            vec![
+                "start".to_string(),
+                dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--tor-control=192.168.1.50:9051".to_string(),
+                "--allow-remote-tor-control".to_string(),
+                "--tor-allow-null-auth".to_string(),
+                "--tor-password-file=/run/secrets/tor_pw".to_string(),
+            ],
+            false,
+        )
+        .expect("explicit --allow-remote-tor-control must succeed");
+        match remote_ok {
+            CliAction::Run(cfg) => {
+                assert!(cfg.allow_remote_tor_control);
+                assert!(cfg.tor_allow_null_auth);
+                assert_eq!(
+                    cfg.tor_password_file,
+                    Some(PathBuf::from("/run/secrets/tor_pw"))
+                );
+                assert_eq!(cfg.tor_control, Some("192.168.1.50:9051".parse().unwrap()));
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        // 2. Non-loopback --dashboard-addr / --electrum-addr / --esplora-addr refused under --tor and --proxy.
+        for (privacy_args, bind_flag, bind_addr) in [
+            (vec!["--tor"], "--dashboard-addr", "0.0.0.0:8080"),
+            (vec!["--tor"], "--electrum-addr", "0.0.0.0:50001"),
+            (vec!["--tor"], "--esplora-addr", "0.0.0.0:3000"),
+            (
+                vec!["--proxy=127.0.0.1:9050"],
+                "--dashboard-addr",
+                "192.168.1.10:8080",
+            ),
+            (
+                vec!["--proxy=127.0.0.1:9050"],
+                "--electrum-addr",
+                "192.168.1.10:50001",
+            ),
+        ] {
+            let mut argv = vec!["start".to_string(), dir_arg.clone()];
+            argv.extend(privacy_args.iter().map(|s| s.to_string()));
+            argv.push(format!("{bind_flag}={bind_addr}"));
+            let err = parse_args_from(argv.clone(), false)
+                .err()
+                .expect("non-loopback service bind in Tor/proxy mode must fail closed");
+            assert!(
+                err.contains("--allow-non-loopback-in-tor"),
+                "unexpected error for {bind_flag}={bind_addr}: {err}"
+            );
+
+            // Explicit override allows starting.
+            argv.push("--allow-non-loopback-in-tor".to_string());
+            match parse_args_from(argv, false).expect("override must succeed") {
+                CliAction::Run(cfg) => assert!(cfg.allow_non_loopback_in_tor),
+                _ => panic!("expected CliAction::Run"),
+            }
+        }
+
+        // Loopback binds remain allowed under --tor without override.
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                dir_arg.clone(),
+                "--tor".to_string(),
+                "--dashboard-addr=127.0.0.1:8080".to_string(),
+                "--electrum-addr=[::1]:50001".to_string(),
+            ],
+            false,
+        )
+        .is_ok());
+
+        // 3. flux.conf keys parity (`allowremotetorcontrol`, `torallownullauth`, `torpasswordfile`, `allownonloopbackintor`).
+        fs::write(
+            empty_dir.join("flux.conf"),
+            "tor=1\ntorcontrol=10.0.0.2:9051\nallowremotetorcontrol=1\ntorallownullauth=1\ntorpasswordfile=/etc/tor/pw\nelectrumaddr=0.0.0.0:50001\nallownonloopbackintor=1\n",
+        )
+        .unwrap();
+        match parse_args_from(vec!["start".to_string(), dir_arg], false)
+            .expect("flux.conf override keys must parse cleanly")
+        {
+            CliAction::Run(cfg) => {
+                assert!(cfg.allow_remote_tor_control);
+                assert!(cfg.tor_allow_null_auth);
+                assert!(cfg.allow_non_loopback_in_tor);
+                assert_eq!(cfg.tor_password_file, Some(PathBuf::from("/etc/tor/pw")));
+                assert_eq!(cfg.electrum_addr, Some("0.0.0.0:50001".parse().unwrap()));
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+        let _ = fs::remove_dir_all(&empty_dir);
     }
 
     #[test]

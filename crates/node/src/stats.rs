@@ -391,11 +391,9 @@ impl StatsSnapshot {
             Some(value) => json.push_str(&json_string(value)),
             None => json.push_str("null"),
         }
-        json.push_str(",\"local_onion\":");
-        match &self.local_onion {
-            Some(value) => json.push_str(&json_string(value)),
-            None => json.push_str("null"),
-        }
+        // Intentionally omit `local_onion` from unauthenticated `/stats` HTTP JSON so an exposed
+        // dashboard endpoint cannot link a clearnet host IP to the node's `.onion` hidden service.
+        // `local_onion` remains available in-process (TUI) and via authenticated `getnetworkinfo` RPC.
         json.push_str(",\"assumeutxo_progress\":");
         match self.assumeutxo_progress {
             Some(value) if value.is_finite() => json.push_str(&value.to_string()),
@@ -1119,7 +1117,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stats_snapshot_local_onion_json_roundtrip_and_serde_default() {
+    fn stats_snapshot_omits_local_onion_from_public_json_and_preserves_serde_default() {
         let onion = format!(
             "{}:16125",
             crate::tor_control::tor_v3_pubkey_to_onion(&[0x2au8; 32])
@@ -1129,16 +1127,22 @@ mod tests {
             local_onion: Some(onion.clone()),
             ..StatsSnapshot::default()
         };
+        // In-process snapshot still holds `local_onion` for local TUI inspection.
+        assert_eq!(snap.local_onion.as_deref(), Some(onion.as_str()));
+
+        // Unauthenticated `/stats` JSON output must omit `local_onion` to prevent clearnet/onion correlation.
         let json = snap.to_json();
+        assert!(
+            !json.contains("local_onion"),
+            "/stats JSON must omit local_onion key: {json}"
+        );
+        assert!(
+            !json.contains(&onion),
+            "/stats JSON must not leak .onion hostname: {json}"
+        );
         let decoded: StatsSnapshot = serde_json::from_str(&json).expect("decode snapshot json");
         assert_eq!(decoded.proxy.as_deref(), Some("127.0.0.1:9050"));
-        assert_eq!(decoded.local_onion.as_deref(), Some(onion.as_str()));
-
-        // Legacy daemon JSON omitting `local_onion` must still deserialize cleanly.
-        let legacy = json.replace(&format!(",\"local_onion\":\"{onion}\""), "");
-        let decoded_legacy: StatsSnapshot =
-            serde_json::from_str(&legacy).expect("decode legacy snapshot json");
-        assert_eq!(decoded_legacy.local_onion, None);
+        assert_eq!(decoded.local_onion, None);
     }
 
     #[test]

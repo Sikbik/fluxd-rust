@@ -1067,6 +1067,7 @@ pub struct ValidatedWebhookUrl {
     pub host: String,
     pub path: String,
     pub is_loopback: bool,
+    pub is_literal_loopback_ip: bool,
 }
 
 /// Parses and validates webhook URL syntax + HTTPS requirement (ignoring Tor/proxy state).
@@ -1105,6 +1106,7 @@ pub fn validate_webhook_url_syntax(raw_url: &str) -> Result<ValidatedWebhookUrl,
 
     let host = extract_authority_host(authority)
         .ok_or_else(|| "invalid watchtower webhook URL host or port".to_string())?;
+    let is_literal_loopback = is_literal_loopback_ip(&host);
     let is_loopback = is_loopback_host(&host);
 
     if scheme == "http" && !is_loopback {
@@ -1119,18 +1121,23 @@ pub fn validate_webhook_url_syntax(raw_url: &str) -> Result<ValidatedWebhookUrl,
         host,
         path: path.to_string(),
         is_loopback,
+        is_literal_loopback_ip: is_literal_loopback,
     })
 }
 
 /// Validates webhook URL syntax, HTTPS requirement, and fail-closed Tor/proxy privacy invariant.
+///
+/// Under `--tor`/`--proxy` privacy mode, ONLY literal loopback IP addresses (`127.0.0.1` / `127.x`
+/// or `[::1]` verified via `IpAddr::is_loopback()`) are accepted; hostnames including `localhost`
+/// are rejected so OS DNS resolution or `/etc/hosts` overrides can never leak clearnet traffic.
 pub fn validate_webhook_url_with_proxy_flag(
     raw_url: &str,
     proxy_active: bool,
 ) -> Result<ValidatedWebhookUrl, String> {
     let parsed = validate_webhook_url_syntax(raw_url)?;
-    if proxy_active && !parsed.is_loopback {
+    if proxy_active && !parsed.is_literal_loopback_ip {
         return Err(
-            "watchtower webhook delivery to non-loopback URL is disabled while --tor/--proxy privacy mode is active to prevent clearnet IP leak; use a local loopback relay instead"
+            "watchtower webhook delivery requires a literal loopback IP (127.0.0.1 or [::1]) while --tor/--proxy privacy mode is active; hostnames (including localhost) and non-loopback URLs are disabled to prevent OS DNS resolution and clearnet IP leaks"
                 .to_string(),
         );
     }
@@ -1180,6 +1187,16 @@ fn extract_authority_host(authority: &str) -> Option<String> {
         return None;
     }
     Some(host.to_ascii_lowercase())
+}
+
+fn is_literal_loopback_ip(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -2235,7 +2252,7 @@ fn spawn_webhook_worker(
                     Err(err) => {
                         let is_proxy_block = proxy_active
                             && validate_webhook_url_syntax(&config.url)
-                                .is_ok_and(|parsed| !parsed.is_loopback);
+                                .is_ok_and(|parsed| !parsed.is_literal_loopback_ip);
                         if let Ok(mut guard) = stats.lock() {
                             if is_proxy_block {
                                 guard.blocked_count = guard.blocked_count.saturating_add(1);
@@ -2280,11 +2297,11 @@ fn build_webhook_status_snapshot(
     let proxy_active = crate::configured_p2p_proxy().is_some();
     let syntax = validate_webhook_url_syntax(&cfg.url);
     let (enabled, blocked_by_proxy, blocked_reason) = match &syntax {
-        Ok(parsed) if proxy_active && !parsed.is_loopback => (
+        Ok(parsed) if proxy_active && !parsed.is_literal_loopback_ip => (
             false,
             true,
             Some(
-                "non-loopback webhook blocked while --tor/--proxy privacy mode is active"
+                "webhook blocked while --tor/--proxy privacy mode is active (use a literal loopback IP such as 127.0.0.1 or [::1])"
                     .to_string(),
             ),
         ),
@@ -2967,5 +2984,60 @@ mod tests {
         assert_eq!(received_json["event"], "entered_dos");
         assert_eq!(received_json["label"], "stratus-eu");
         assert_eq!(received_json["height"], 2_100_123);
+    }
+
+    #[test]
+    fn watchtower_proxy_mode_requires_literal_loopback_ip_and_rejects_localhost() {
+        // Under proxy/Tor mode, hostname "localhost" must be rejected (no OS DNS / /etc/hosts).
+        let localhost_http =
+            validate_webhook_url_with_proxy_flag("http://localhost:8080/hook", true)
+                .expect_err("http://localhost:8080/hook must be rejected under proxy mode");
+        assert!(
+            localhost_http.contains("literal loopback IP"),
+            "unexpected error: {localhost_http}"
+        );
+        assert!(
+            validate_webhook_url_with_proxy_flag("https://localhost:8080/hook", true).is_err(),
+            "https://localhost:8080/hook must also be rejected under proxy mode"
+        );
+        assert!(
+            validate_webhook_url_with_proxy_flag("http://[::ffff:127.0.0.1]:8080/hook", true)
+                .is_err(),
+            "IPv4-mapped IPv6 address must be rejected under strict IpAddr::is_loopback() check"
+        );
+
+        // Literal IPv4 and IPv6 loopback addresses remain allowed under proxy mode.
+        let v4 = validate_webhook_url_with_proxy_flag("http://127.0.0.1:8080/hook", true)
+            .expect("http://127.0.0.1:8080/hook must be allowed under proxy mode");
+        assert!(v4.is_literal_loopback_ip);
+        let v6 = validate_webhook_url_with_proxy_flag("http://[::1]:8080/hook", true)
+            .expect("http://[::1]:8080/hook must be allowed under proxy mode");
+        assert!(v6.is_literal_loopback_ip);
+
+        // Sending directly with proxy_active=true also fails closed before DNS/connect.
+        let alert = WatchtowerAlert {
+            id: 2,
+            timestamp: 1_700_000_001,
+            height: 2_100_124,
+            kind: WatchAlertKind::EnteredDos,
+            severity: AlertSeverity::Critical,
+            node_key: "ab".repeat(32) + ":0",
+            label: Some("local-relay".to_string()),
+            tier: WatchTier::Cumulus,
+            message: "test".to_string(),
+            webhook_dispatched: false,
+        };
+        assert!(send_webhook_alert_with_proxy_flag(
+            &WebhookConfig {
+                url: "http://localhost:8080/hook".to_string(),
+                format: WebhookFormat::Generic,
+            },
+            &alert,
+            true,
+        )
+        .is_err());
+
+        // Clearnet mode (proxy_active=false) continues allowing http://localhost.
+        assert!(validate_webhook_url_with_proxy_flag("http://localhost:8080/hook", false).is_ok());
     }
 }
