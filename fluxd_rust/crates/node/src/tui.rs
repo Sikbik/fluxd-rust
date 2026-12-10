@@ -10862,7 +10862,12 @@ fn draw_wallet_pq(frame: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Re
                 style_muted(),
             ));
         }
-        frame.render_widget(Paragraph::new(qr_lines).style(style_panel()), qr_inner);
+        frame.render_widget(
+            Paragraph::new(qr_lines)
+                .wrap(Wrap { trim: false })
+                .style(style_panel()),
+            qr_inner,
+        );
     }
 }
 
