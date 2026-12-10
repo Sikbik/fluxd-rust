@@ -3781,6 +3781,7 @@ pub(crate) struct ParsedHttpRequest {
     pub(crate) path: String,
     pub(crate) query: Option<String>,
     pub(crate) host: Option<String>,
+    pub(crate) attach_token: Option<zeroize::Zeroizing<String>>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -3850,6 +3851,7 @@ pub(crate) async fn read_http_request_bounded(
     };
 
     let mut host: Option<String> = None;
+    let mut attach_token: Option<zeroize::Zeroizing<String>> = None;
     let mut content_length: Option<usize> = None;
     for line in lines {
         let trimmed = line.trim();
@@ -3861,6 +3863,8 @@ pub(crate) async fn read_http_request_bounded(
             let val = v.trim();
             if key.eq_ignore_ascii_case("host") {
                 host = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("x-fluxd-attach-token") {
+                attach_token = Some(zeroize::Zeroizing::new(val.to_string()));
             } else if key.eq_ignore_ascii_case("content-length") {
                 match val.parse::<usize>() {
                     Ok(len) => content_length = Some(len),
@@ -3927,6 +3931,7 @@ pub(crate) async fn read_http_request_bounded(
         path,
         query,
         host,
+        attach_token,
         body,
     }))
 }

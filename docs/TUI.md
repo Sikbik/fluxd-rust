@@ -4,12 +4,13 @@
 
 ## Launch
 
-- **Default interactive TUI (recommended)**: run bare `fluxd-rust` in a terminal to launch the node directly in the TUI (or automatically attach to an already-running local daemon on `127.0.0.1:18080`). Explicit `fluxd-rust start` or `fluxd --tui [other flags...]` also launch in-process, while `--headless` / `--no-tui` / `-d` run without the TUI.
-- **Explicit local attach**: `fluxd-rust tui` (probes loopback `127.0.0.1:18080` automatically)
+- **Default interactive TUI (recommended)**: run bare `fluxd-rust` in a terminal to launch the node directly in the TUI (or automatically attach to an already-running local daemon on loopback). Auto-attach verifies both that the data-directory `.lock` is held by a live process and that the local dashboard authenticates the per-run `0600` `dashboard.token` on `/healthz` via `X-Fluxd-Attach-Token` (returning `X-Fluxd-Attach-Verified: 1` without exposing the token). Explicit `fluxd-rust start` or `fluxd --tui [other flags...]` also launch in-process, while `--headless` / `--no-tui` / `-d` run without the TUI. Pass `--tui-privacy` to start with Privacy Mode enabled immediately.
+- **Explicit local attach**: `fluxd-rust tui` (verifies the local data-directory lock and per-run `dashboard.token` before attaching)
 - **Remote attach**: `fluxd-rust tui --attach <host[:port]>` (or `fluxd --tui-attach <host[:port]>`)
   - Polls `http://<host[:port]>/{stats,peers,nettotals,logs}` (plain HTTP only; the port defaults to `18080` when omitted; pass it explicitly if the dashboard listens elsewhere, for example `8080`, and use an SSH tunnel for remote hosts)
   - When the Pool view is open, it also polls `http://<host[:port]>/mempool`
   - Polling runs on a background thread (2 s connect, 3 s read timeouts), so the UI stays responsive when the daemon is slow or unreachable
+  - Tor/proxy policy fails closed: if `flux.conf` cannot be read or parsed (or contains a malformed `proxy=`, `tor=`, or `torlisten=` entry), non-loopback `--tui-attach` endpoints are refused
   - Attach mode is read-only for wallet and vault operations (use the in-process TUI or authenticated RPC / `fluxd-cli` to mutate vaults)
 
 ## Layout
@@ -39,6 +40,7 @@ The shell adapts to the terminal width and stays usable at `80x24`:
 - `?`, `h` or `F1`: toggle the help overlay (scrollable)
 - `a`: toggle advanced metrics
 - `b`: toggle the telemetry rail
+- `Shift+P`: toggle **Privacy Mode** (also available via the clickable `Privacy:off` / `Privacy:on` footer pill, `/privacy` in the command palette, or `--tui-privacy` at launch). Turning Privacy Mode on immediately hides any revealed `.onion` address, SSP pairing QR, PQ backup seed, RPC password, or expanded QR popup, and masks wallet balances (`•••• FLUX`), transparent/Sapling/2-of-2/PQ/timelock addresses, txids, commit hashes, QR panels (replaced by a dimmed placeholder mosaic with a centered `[ Privacy Mode (P) ]` button), watched FluxNode identities (`node #N (hidden)`), Setup RPC username, and `$HOME` path prefixes (`~`) across Setup, Live Activity, and Logs.
 - `s` or `F2`: open the setup wizard (on the Peers and Pool tabs `s` cycles the sort column, so use `F2` there)
 - `q`: quit, after a confirmation (requests graceful shutdown in in-process mode). Inside text-entry modals `q` is just a letter.
 - `Ctrl+C` twice within 2 seconds: graceful exit from anywhere, including modals
@@ -69,8 +71,8 @@ The shell adapts to the terminal width and stays usable at `80x24`:
 Press `[` / `]` (or click the wallet mode pills) to switch between:
 
 - **Standard (`t`/`z`)**: Transparent & Sapling balance summaries, address list with receive QR, recent wallet transactions (`T` moves the focus to them), watch-only import (`i`, Standard mode only), and send modal (`x`).
-- **2-of-2 Mobile Multisig (SSP-Compatible)**: BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH compatible with mobile SSP Key apps via the third-party public relay (`https://relay.sspwallet.io`) or the built-in self-hosted relay (`--ssp-relay-server`).
-- **Post Quantum Hash Vaults**: Mainnet-compatible P2SH hashlock + ECDSA vaults (1-of-1 and 2-of-2) backed by a 24-word BIP-39 deterministic master seed, single-use auto-archiving after spend, guarded seed rotation/recovery, and a dedicated **Time-Locked Vaults (`k`)** view tracking Inheritance and Clawback BIP 65 countdowns, expired-vault deposit warnings, live mempool spend alarms, and secret-safe CLI spend hints.
+- **2-of-2 Mobile Multisig (SSP-Compatible)**: BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH compatible with mobile SSP Key apps via the third-party public relay (`https://relay.sspwallet.io`) or the built-in self-hosted relay (`--ssp-relay-server`). Private Step 1 and Step 2 pairing QRs and pairing identifiers (`Wallet ID` and `Paired key`) are hidden by default behind a greyed-out synthetic QR mosaic with a centered `[ Show Pairing QR (v) ]` button; click the button or press `v` to reveal (and `[ Hide (v) ]` or `v` to hide again). Pressing `Enter` while hidden refuses to open the full-size QR popup, and pairing QRs re-hide automatically when switching tabs, switching wallet modes, or enabling Privacy Mode.
+- **Post Quantum Hash Vaults**: Mainnet-compatible P2SH hashlock + ECDSA vaults (1-of-1 and 2-of-2) backed by a 24-word BIP-39 deterministic master seed, single-use auto-archiving after spend, guarded seed rotation/recovery (with zeroized recovery seed input and automatic drop/re-seal of cached unsealed vault state when leaving the Wallet tab or when the wallet locks), and a dedicated **Time-Locked Vaults (`k`)** view tracking Inheritance and Clawback BIP 65 countdowns, expired-vault deposit warnings, live mempool spend alarms, and secret-safe CLI spend hints.
 - **Consensus VM Dry-Run Simulator (`m` or `/simulate`)**: Available from the Wallet and Pool tabs; paste raw transaction hex to execute read-only script VM, sigop, locktime, fee, and mempool policy checks without mutating chainstate or broadcasting.
 
 Common keys: `n` / `N` new address or vault, `x` send or sweep, `m` VM dry-run simulator, `k` timelock vaults (in PQ mode) or cycle QR (in SSP mode), `Enter` QR popup, `c` copy, `o` open in the explorer.
@@ -89,5 +91,5 @@ The setup wizard writes or updates `flux.conf` in the selected data dir (preserv
 - `o`: **Tor Hidden Service (`--tor-listen`)**, toggling `torlisten=1` so the node automatically mints a persistent Tor v3 `.onion` service over the Tor control port.
 - `f`: **BIP 157/158 Compact Block Filters (`--blockfilterindex`)**, toggling `blockfilterindex=1` for private light-client filter serving.
 - `w`: write `flux.conf`, `b`: back up the wallet
-- `d`: delete a data dir. The wizard asks you to type the directory name to confirm, and refuses to delete the data dir of the running node.
+- `d`: delete a data dir. The wizard only lists and permits deletion of directories that contain a real Flux data-directory marker (`db/`, `flux.conf`, or `.lock`), asks you to type the directory name to confirm, and refuses to delete the data dir of any running node.
 - Changes apply on restart.
