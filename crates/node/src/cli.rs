@@ -2742,6 +2742,490 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             }
             return Ok(());
         }
+        "inheritance-new" => {
+            let mut locktime: Option<u32> = None;
+            let mut heir_pubkey: Option<String> = None;
+            let mut heir_commit: Option<String> = None;
+            let mut label: Option<String> = None;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--locktime" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --locktime".to_string())?;
+                        locktime = Some(
+                            v.parse::<u32>()
+                                .map_err(|_| format!("invalid --locktime '{v}'"))?,
+                        );
+                    }
+                    "--heir-pubkey" => {
+                        i += 1;
+                        heir_pubkey = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --heir-pubkey".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--heir-commit" => {
+                        i += 1;
+                        heir_commit = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --heir-commit".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--label" => {
+                        i += 1;
+                        label = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --label".to_string())?
+                                .clone(),
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq inheritance-new --locktime <height-or-unix> [--heir-pubkey <hex>] [--heir-commit <hex>] [--label <name>])"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let lt = locktime.ok_or_else(|| {
+                "usage: fluxd-rust pq inheritance-new --locktime <height-or-unix> [--heir-pubkey <hex>] [--heir-commit <hex>] [--label <name>]".to_string()
+            })?;
+            let params = vec![
+                json!(lt),
+                heir_pubkey.map(Value::String).unwrap_or(Value::Null),
+                heir_commit.map(Value::String).unwrap_or(Value::Null),
+                label.map(Value::String).unwrap_or(Value::Null),
+            ];
+            let val = rpc_call(&endpoint, "createpqinheritancevault", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            println!(
+                "{}",
+                bold(&cyan("Post-Quantum Inheritance Vault (BIP 65 OP_CLTV)"))
+            );
+            if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
+                println!("  Vault Address:  {}", green(addr));
+            }
+            if let Some(lbl) = val.get("label").and_then(|v| v.as_str()) {
+                println!(
+                    "  Label:          {}",
+                    crate::p2p::sanitize_terminal_text(lbl)
+                );
+            }
+            let lt_kind = val
+                .get("locktimeKind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("block_height");
+            println!("  Heir Locktime:  {lt} ({lt_kind})");
+            if let Some(rem) = val.get("blocksRemaining").and_then(|v| v.as_u64()) {
+                println!("  Blocks Left:    {rem}");
+            }
+            if let Some(sz) = val.get("scriptSize").and_then(|v| v.as_u64()) {
+                println!("  Redeem Size:    {sz} bytes (standard mainnet P2SH, 2 sigops)");
+            }
+            if let Some(rs) = val.get("redeemScript").and_then(|v| v.as_str()) {
+                println!("  Redeem Script:  {rs}");
+            }
+            if let Some(pre) = val.get("ownerPreimage").and_then(|v| v.as_str()) {
+                println!("  Owner Preimg:   {}", yellow(pre));
+            }
+            if let Some(kit) = val.get("heirRecoveryKit") {
+                println!(
+                    "\n  {}",
+                    bold("Heir Recovery Kit (store offline for heir):")
+                );
+                if let Some(pk) = kit.get("heir_pubkey_hex").and_then(|v| v.as_str()) {
+                    println!("    Heir Pubkey:  {pk}");
+                }
+                if let Some(wif) = kit.get("heir_privkey_wif").and_then(|v| v.as_str()) {
+                    println!("    Heir WIF:     {}", yellow(wif));
+                }
+                if let Some(pre) = kit.get("heir_preimage_hex").and_then(|v| v.as_str()) {
+                    println!("    Heir Preimg:  {}", yellow(pre));
+                }
+                if let Some(instr) = kit.get("spend_instructions").and_then(|v| v.as_str()) {
+                    println!("    Instructions: {}", dim(instr));
+                }
+            }
+            if let Some(w) = val.get("singleUseWarning").and_then(|v| v.as_str()) {
+                println!("\n  {} {w}", yellow("NOTE:"));
+            }
+            return Ok(());
+        }
+        "clawback-new" => {
+            let mut delay_blocks: Option<u32> = None;
+            let mut emergency_pubkey: Option<String> = None;
+            let mut emergency_commit: Option<String> = None;
+            let mut label: Option<String> = None;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--delay-blocks" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --delay-blocks".to_string())?;
+                        delay_blocks = Some(
+                            v.parse::<u32>()
+                                .map_err(|_| format!("invalid --delay-blocks '{v}'"))?,
+                        );
+                    }
+                    "--emergency-pubkey" => {
+                        i += 1;
+                        emergency_pubkey = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --emergency-pubkey".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--emergency-commit" => {
+                        i += 1;
+                        emergency_commit = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --emergency-commit".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--label" => {
+                        i += 1;
+                        label = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --label".to_string())?
+                                .clone(),
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq clawback-new --delay-blocks <n> [--emergency-pubkey <hex>] [--emergency-commit <hex>] [--label <name>])"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let delay = delay_blocks.ok_or_else(|| {
+                "usage: fluxd-rust pq clawback-new --delay-blocks <n> [--emergency-pubkey <hex>] [--emergency-commit <hex>] [--label <name>]".to_string()
+            })?;
+            let params = vec![
+                json!(delay),
+                emergency_pubkey.map(Value::String).unwrap_or(Value::Null),
+                emergency_commit.map(Value::String).unwrap_or(Value::Null),
+                label.map(Value::String).unwrap_or(Value::Null),
+            ];
+            let val = rpc_call(&endpoint, "createpqclawbackvault", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            println!(
+                "{}",
+                bold(&cyan(
+                    "Post-Quantum Anti-Theft Clawback Vault (BIP 65 OP_CLTV)"
+                ))
+            );
+            if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
+                println!("  Vault Address:  {}", green(addr));
+            }
+            if let Some(lbl) = val.get("label").and_then(|v| v.as_str()) {
+                println!(
+                    "  Label:          {}",
+                    crate::p2p::sanitize_terminal_text(lbl)
+                );
+            }
+            let unlock = val
+                .get("unlockLocktime")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let created_h = val
+                .get("creationHeight")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            println!("  Hot Unlock:     block {unlock} (tip {created_h} + {delay} blocks)");
+            if let Some(sz) = val.get("scriptSize").and_then(|v| v.as_u64()) {
+                println!("  Redeem Size:    {sz} bytes (standard mainnet P2SH, 2 sigops)");
+            }
+            if let Some(rs) = val.get("redeemScript").and_then(|v| v.as_str()) {
+                println!("  Redeem Script:  {rs}");
+            }
+            if let Some(kit) = val.get("emergencyRecoveryKit") {
+                println!(
+                    "\n  {}",
+                    bold("Emergency Cold Clawback Kit (store offline; spends immediately):")
+                );
+                if let Some(pk) = kit.get("emergency_pubkey_hex").and_then(|v| v.as_str()) {
+                    println!("    Emerg Pubkey: {pk}");
+                }
+                if let Some(wif) = kit.get("emergency_privkey_wif").and_then(|v| v.as_str()) {
+                    println!("    Emerg WIF:    {}", yellow(wif));
+                }
+                if let Some(pre) = kit.get("emergency_preimage_hex").and_then(|v| v.as_str()) {
+                    println!("    Emerg Preimg: {}", yellow(pre));
+                }
+            }
+            if let Some(note) = val.get("securityNote").and_then(|v| v.as_str()) {
+                println!("\n  {} {note}", yellow("NOTE:"));
+            }
+            return Ok(());
+        }
+        "timelock-list" => {
+            let mut include_archived = true;
+            for arg in args {
+                match arg.as_str() {
+                    "--all" | "--archived" | "-a" => include_archived = true,
+                    "--active" => include_archived = false,
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq timelock-list [--all | --active])"
+                        ));
+                    }
+                }
+            }
+            let val = rpc_call(
+                &endpoint,
+                "listpqtimelockvaults",
+                Value::Array(vec![json!(include_archived)]),
+            )?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let tip = val
+                .get("currentHeight")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let active = val.get("activeCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let archived = val
+                .get("archivedCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let confirmed = val
+                .get("totalConfirmed")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let unconfirmed = val
+                .get("totalUnconfirmed")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            println!(
+                "{} (tip #{tip} · {active} active · {archived} archived · {} FLUX)",
+                bold(&cyan("Post-Quantum Time-Locked Vaults")),
+                green(&format!("{:.8}", confirmed + unconfirmed))
+            );
+            if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
+                if arr.is_empty() {
+                    println!("  No PQ time-locked vaults yet. Create one with:");
+                    println!("    fluxd-rust pq inheritance-new --locktime <height-or-unix>");
+                    println!("    fluxd-rust pq clawback-new --delay-blocks <n>");
+                }
+                for row in arr {
+                    let kind = row
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let addr = row.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                    let lbl = row
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(|s| format!(" ({})", crate::p2p::sanitize_terminal_text(s)))
+                        .unwrap_or_default();
+                    let status = row
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("locked");
+                    let lt = row.get("locktime").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let conf = row.get("confirmed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let unconf = row
+                        .get("unconfirmed")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let rem_desc = if let Some(b) =
+                        row.get("blocksRemaining").and_then(|v| v.as_u64())
+                    {
+                        format!("lock={lt}, {b} blk left")
+                    } else if let Some(s) = row.get("secondsRemaining").and_then(|v| v.as_u64()) {
+                        format!("lock={lt}s, {s}s left")
+                    } else {
+                        format!("lock={lt}")
+                    };
+                    let badge = match status {
+                        "spent" => dim("[SPENT]"),
+                        "unlocked" => green("[UNLOCKED]"),
+                        _ => yellow("[LOCKED]"),
+                    };
+                    let tag = if kind == "clawback" {
+                        "CLAWBACK"
+                    } else {
+                        "INHERIT"
+                    };
+                    println!(
+                        "  [{tag}] {}{}  {:.8} FLUX  ({rem_desc}) {badge}",
+                        green(addr),
+                        lbl,
+                        conf + unconf
+                    );
+                }
+            }
+            return Ok(());
+        }
+        "timelock-spend" => {
+            let mut positional: Vec<String> = Vec::new();
+            let mut fee_zat: Option<i64> = None;
+            let mut privkey_wif: Option<String> = None;
+            let mut preimage_hex: Option<String> = None;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--fee" | "--fee-zat" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --fee".to_string())?;
+                        fee_zat = Some(
+                            v.parse::<i64>()
+                                .map_err(|_| format!("invalid --fee '{v}'"))?,
+                        );
+                    }
+                    "--privkey-wif" => {
+                        i += 1;
+                        privkey_wif = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --privkey-wif".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--preimage" => {
+                        i += 1;
+                        preimage_hex = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --preimage".to_string())?
+                                .clone(),
+                        );
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq timelock-spend <vault_addr> <owner|heir|emergency|hot> <dest_addr> [--fee <zat>] [--privkey-wif <wif>] [--preimage <hex>])"
+                        ));
+                    }
+                    pos => positional.push(pos.to_string()),
+                }
+                i += 1;
+            }
+            if positional.len() != 3 {
+                return Err(
+                    "usage: fluxd-rust pq timelock-spend <vault_addr> <owner|heir|emergency|hot> <dest_addr> [--fee <zat>] [--privkey-wif <wif>] [--preimage <hex>]".to_string(),
+                );
+            }
+            if (privkey_wif.is_some() || preimage_hex.is_some())
+                && !endpoint.addr.ip().is_loopback()
+            {
+                return Err(format!(
+                    "Refusing to send a private key or PQ preimage over unencrypted HTTP to non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    endpoint.addr
+                ));
+            }
+            let params = vec![
+                json!(positional[0]),
+                json!(positional[1]),
+                json!(positional[2]),
+                fee_zat.map(|f| json!(f)).unwrap_or(Value::Null),
+                privkey_wif.map(Value::String).unwrap_or(Value::Null),
+                preimage_hex.map(Value::String).unwrap_or(Value::Null),
+            ];
+            let val = rpc_call(&endpoint, "spendpqtimelockvault", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            println!("{}", bold(&cyan("PQ Time-Locked Vault Spend Broadcast")));
+            if let Some(txid) = val.get("txid").and_then(|v| v.as_str()) {
+                println!("  TXID:           {}", green(txid));
+            }
+            if let Some(branch) = val.get("branch").and_then(|v| v.as_str()) {
+                println!("  Branch:         {branch}");
+            }
+            if let Some(dest) = val.get("destination").and_then(|v| v.as_str()) {
+                println!("  Destination:    {dest}");
+            }
+            if let Some(amt) = val.get("amount").and_then(|v| v.as_f64()) {
+                let fee = val.get("fee").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                println!("  Amount:         {amt:.8} FLUX (fee {fee:.8} FLUX)");
+            }
+            return Ok(());
+        }
+        "timelock-alarms" | "alarms" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "unknown argument '{}' (expected: fluxd-rust pq alarms)",
+                    args[0]
+                ));
+            }
+            let val = rpc_call(&endpoint, "checkpqvaultalarms", Value::Array(Vec::new()))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let tracked = val
+                .get("trackedVaults")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let count = val.get("alertCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            println!(
+                "{} ({tracked} tracked vault(s) · {count} alert(s))",
+                bold(&cyan("PQ Time-Locked Vault Mempool Alarms"))
+            );
+            if let Some(arr) = val.get("alerts").and_then(|v| v.as_array()) {
+                if arr.is_empty() {
+                    println!(
+                        "  {} No pending timelock vault spends detected in mempool.",
+                        green("✓")
+                    );
+                }
+                for alert in arr {
+                    let sev = alert
+                        .get("severity")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("info");
+                    let addr = alert
+                        .get("vault_address")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let branch = alert.get("branch").and_then(|v| v.as_str()).unwrap_or("");
+                    let txid = alert.get("txid").and_then(|v| v.as_str()).unwrap_or("");
+                    let msg = crate::p2p::sanitize_terminal_text(
+                        alert.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                    let sev_badge = match sev {
+                        "critical" => red("[CRITICAL]"),
+                        "high" => yellow("[HIGH]"),
+                        _ => dim("[INFO]"),
+                    };
+                    println!("  {sev_badge} {addr} branch={branch} txid={txid}");
+                    println!("    {msg}");
+                }
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -2756,7 +3240,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
         ),
         other => {
             return Err(format!(
-                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | list [--all] | balance | seed [--new] | recover [seed | --stdin])"
+                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | list [--all] | balance | seed [--new] | recover [seed | --stdin] | inheritance-new --locktime <n> | clawback-new --delay-blocks <n> | timelock-list | timelock-spend <addr> <branch> <dest> | alarms)"
             ));
         }
     };
@@ -3103,6 +3587,63 @@ mod tests {
             .expect("should match pq");
         match pq_cmd {
             SimpleCommand::Pq { subcommand, .. } => assert_eq!(subcommand, "multisig"),
+            _ => panic!("expected SimpleCommand::Pq"),
+        }
+
+        let inh_cmd = try_parse_simple_command(&[
+            "pq".to_string(),
+            "inheritance-new".to_string(),
+            "--locktime".to_string(),
+            "2500000".to_string(),
+            "--label".to_string(),
+            "estate".to_string(),
+        ])
+        .expect("parse pq inheritance-new")
+        .expect("should match pq");
+        match inh_cmd {
+            SimpleCommand::Pq {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "inheritance-new");
+                assert_eq!(args, vec!["--locktime", "2500000", "--label", "estate"]);
+            }
+            _ => panic!("expected SimpleCommand::Pq"),
+        }
+
+        let claw_cmd = try_parse_simple_command(&[
+            "pq".to_string(),
+            "clawback-new".to_string(),
+            "--delay-blocks".to_string(),
+            "144".to_string(),
+        ])
+        .expect("parse pq clawback-new")
+        .expect("should match pq");
+        match claw_cmd {
+            SimpleCommand::Pq {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "clawback-new");
+                assert_eq!(args, vec!["--delay-blocks", "144"]);
+            }
+            _ => panic!("expected SimpleCommand::Pq"),
+        }
+
+        let spend_cmd = try_parse_simple_command(&[
+            "pq".to_string(),
+            "timelock-spend".to_string(),
+            "t3VaultAddr".to_string(),
+            "heir".to_string(),
+            "t1DestAddr".to_string(),
+        ])
+        .expect("parse pq timelock-spend")
+        .expect("should match pq");
+        match spend_cmd {
+            SimpleCommand::Pq {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "timelock-spend");
+                assert_eq!(args, vec!["t3VaultAddr", "heir", "t1DestAddr"]);
+            }
             _ => panic!("expected SimpleCommand::Pq"),
         }
     }
