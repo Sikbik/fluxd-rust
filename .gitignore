@@ -8,7 +8,8 @@
 *.exe
 
 # Rust local caches
-/fluxd_rust/.cargo/
+/fluxd_rust/.cargo/*
+!/fluxd_rust/.cargo/config.toml
 /fluxd_rust/.cargo-home/
 /fluxd_rust/.cargo_home/
 /.cargo_home/

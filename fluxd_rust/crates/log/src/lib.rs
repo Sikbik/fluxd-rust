@@ -5,8 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Level {
     Error = 1,
@@ -173,15 +171,21 @@ pub fn log(
                 let _ = writeln!(out, "{args}");
             }
             Format::Json => {
-                let line = json!({
-                    "ts_ms": ts_ms,
-                    "level": level.as_str(),
-                    "target": target,
-                    "file": file,
-                    "line": line,
-                    "msg": msg.as_deref().unwrap_or_default(),
-                });
-                let _ = writeln!(out, "{line}");
+                let mut json_line = String::with_capacity(160);
+                json_line.push_str("{\"ts_ms\":");
+                json_line.push_str(&ts_ms.to_string());
+                json_line.push_str(",\"level\":");
+                push_json_str(&mut json_line, level.as_str());
+                json_line.push_str(",\"target\":");
+                push_json_str(&mut json_line, target);
+                json_line.push_str(",\"file\":");
+                push_json_str(&mut json_line, file);
+                json_line.push_str(",\"line\":");
+                json_line.push_str(&line.to_string());
+                json_line.push_str(",\"msg\":");
+                push_json_str(&mut json_line, msg.as_deref().unwrap_or_default());
+                json_line.push('}');
+                let _ = writeln!(out, "{json_line}");
             }
         }
     }
@@ -292,9 +296,37 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
     (year, m, d)
 }
 
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_string_escaping_is_rfc8259_compliant() {
+        let mut out = String::new();
+        push_json_str(&mut out, "hi \"flux\"\n\\tab\t\u{0001}");
+        assert_eq!(out, "\"hi \\\"flux\\\"\\n\\\\tab\\t\\u0001\"");
+    }
 
     #[test]
     fn parse_level() {

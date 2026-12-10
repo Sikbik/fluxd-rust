@@ -1,12 +1,11 @@
 [package]
 name = "fluxd-fluxnode"
 version = "0.1.0"
-edition = "2021"
-license = "MIT"
-publish = false
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
 fluxd-consensus = { path = "../consensus" }
 fluxd-primitives = { path = "../primitives" }
 fluxd-storage = { path = "../storage" }
-secp256k1 = "0.29"

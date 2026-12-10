@@ -1,13 +1,13 @@
 [package]
 name = "fluxd-pon"
 version = "0.1.0"
-edition = "2021"
-license = "MIT"
-publish = false
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
 fluxd-consensus = { path = "../consensus" }
 fluxd-primitives = { path = "../primitives" }
 fluxd-pow = { path = "../pow" }
-primitive-types = "0.14"
-secp256k1 = "0.29"
+primitive-types.workspace = true
+secp256k1.workspace = true

@@ -1451,15 +1451,12 @@ fn run_doctor(
             .write(true)
             .open(&lock_path)
             .ok()
-            .map(|f| {
-                use fs2::FileExt;
-                match f.try_lock_exclusive() {
-                    Ok(()) => {
-                        let _ = f.unlock();
-                        false
-                    }
-                    Err(_) => true,
+            .map(|f| match f.try_lock() {
+                Ok(()) => {
+                    let _ = f.unlock();
+                    false
                 }
+                Err(_) => true,
             })
             .unwrap_or(false);
         if is_locked {

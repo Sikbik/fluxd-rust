@@ -18,6 +18,53 @@ resolver = "2"
 edition = "2021"
 license = "MIT"
 publish = false
+rust-version = "1.89"
+
+[workspace.dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+base64 = "0.22"
+bech32 = "0.11"
+bellman = { version = "0.14", default-features = false, features = ["groth16"] }
+blake2b_simd = "1.0"
+bls12_381 = "0.8"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+crossbeam-channel = "0.5"
+crossterm = { version = "0.29", default-features = false, features = ["events"] }
+# Pinned to 2.x until zcash_primitives migrates off digest 0.11.0-pre.9;
+# .cargo/config.toml enforces curve25519_dalek_backend="serial" to disable
+# the vulnerable AVX-512 path (RUSTSEC-2026-0620).
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+fjall = "3.1"
+group = "0.13"
+incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
+jubjub = "0.10"
+minreq = { version = "3.0.0", default-features = false, features = ["https"] }
+primitive-types = { version = "0.14", default-features = false, features = ["std"] }
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
+rand_chacha = "0.3"
+rand_core = "0.6"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+rayon = "1.10"
+redjubjub = { version = "0.8", default-features = false, features = ["std"] }
+ripemd = "0.1"
+sapling-crypto = "0.5"
+secp256k1 = "0.29"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.10"
+sha2 = "0.10"
+smallvec = { version = "1.15", features = ["const_generics"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+transparent = { package = "zcash_transparent", version = "0.6.3", default-features = false, features = ["std"] }
+x25519-dalek = { version = "2.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize", "static_secrets"] }
+zcash_note_encryption = "0.4"
+zcash_primitives = { version = "0.26", default-features = false, features = ["std"] }
+zcash_proofs = { version = "0.26", default-features = false }
+zcash_protocol = { version = "0.7.2", default-features = false, features = ["std"] }
+zeroize = "1.8"
+zip32 = "0.2"
 
 [profile.release]
 opt-level = 3

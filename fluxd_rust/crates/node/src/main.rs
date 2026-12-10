@@ -106,7 +106,6 @@ use fluxd_storage::fjall::{FjallOptions, FjallStore};
 use fluxd_storage::memory::MemoryStore;
 use fluxd_storage::overlay::{OverlayFlushStats, OverlayMetrics, WriteOverlayStore};
 use fluxd_storage::{KeyValueStore, StoreError, WriteBatch};
-use fs2::FileExt;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -1722,7 +1721,7 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, String> {
         .open(&lock_path)
         .map_err(|err| format!("failed to open lock file {}: {err}", lock_path.display()))?;
 
-    match file.try_lock_exclusive() {
+    match file.try_lock() {
         Ok(()) => {
             let pid = std::process::id();
             let _ = file.set_len(0);
@@ -1731,7 +1730,7 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, String> {
             let _ = file.flush();
             Ok(DataDirLock { _file: file })
         }
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+        Err(std::fs::TryLockError::WouldBlock) => {
             let mut holder = String::new();
             let _ =
                 File::open(&lock_path).and_then(|mut reader| reader.read_to_string(&mut holder));
@@ -1746,7 +1745,7 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, String> {
                 data_dir.display()
             ))
         }
-        Err(err) => Err(format!(
+        Err(std::fs::TryLockError::Error(err)) => Err(format!(
             "failed to lock data dir {} (lock file {}): {err}",
             data_dir.display(),
             lock_path.display()
