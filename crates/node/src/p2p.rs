@@ -400,7 +400,7 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, c, _] = v4.octets();
-            if a == 0
+            !(a == 0
                 || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -410,11 +410,7 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
                 || (a == 100 && (b & 0xc0) == 64)
                 || (a == 192 && b == 0 && c == 0)
                 || (a == 198 && (b == 18 || b == 19))
-                || a >= 240
-            {
-                return false;
-            }
-            true
+                || a >= 240)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {

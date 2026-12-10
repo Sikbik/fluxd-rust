@@ -21342,7 +21342,10 @@ mod tests {
             );
             setup.refresh_data_sets();
             assert!(
-                !setup.data_sets.iter().any(|p| p == &link_path),
+                !setup
+                    .data_sets
+                    .iter()
+                    .any(|p| p == &link_path || p.file_name() == link_path.file_name()),
                 "discovery must ignore symlink candidates"
             );
         }
@@ -21361,6 +21364,7 @@ mod tests {
         // 2. Typed delete confirmation isolates pointer/wheel events on the dataset list.
         let sibling = h.root.join("data-sibling");
         fs::create_dir_all(&sibling).unwrap();
+        let canonical_sibling = fs::canonicalize(&sibling).unwrap();
         h.state.setup_open = true;
         {
             let setup = h.state.setup.as_mut().unwrap();
@@ -21368,7 +21372,7 @@ mod tests {
             let sib_idx = setup
                 .data_sets
                 .iter()
-                .position(|p| p == &sibling)
+                .position(|p| p == &canonical_sibling)
                 .expect("sibling listed");
             setup.data_set_index = sib_idx;
             setup.request_delete_selected();
