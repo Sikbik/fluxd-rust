@@ -57,6 +57,9 @@ use crate::mempool::MempoolPolicy;
 use crate::p2p::{NetTotals, PeerKind, PeerRegistry, TransportVersion};
 use crate::stats::{self, HeaderMetrics, MempoolMetrics, StatsSnapshot, SyncMetrics};
 use crate::wallet::{SaplingAddressInfo, TransparentAddressInfo, Wallet};
+use crate::watchtower::{
+    format_eta_compact, AlertSeverity, WatchNodeStatus, WatchtowerEngine, WatchtowerSnapshot,
+};
 use crate::RunProfile;
 use crate::{Backend, Store};
 
@@ -6257,6 +6260,7 @@ struct TuiState {
     /// Attach mode: `(height, unix time)` of the last observed tip advance.
     remote_tip_observed: Option<(i32, u64)>,
     fluxnode_tiers: Option<FluxnodeTierCounts>,
+    watchtower_snapshot: Option<WatchtowerSnapshot>,
     peers_sort: PeerSort,
     peers_sort_desc: bool,
     peers_table: TableState,
@@ -6378,6 +6382,7 @@ impl TuiState {
             recent_blocks_tip: None,
             remote_tip_observed: None,
             fluxnode_tiers: None,
+            watchtower_snapshot: None,
             peers_sort: PeerSort::Height,
             peers_sort_desc: true,
             peers_table: TableState::default(),
@@ -7395,6 +7400,7 @@ pub struct TuiInit {
     pub mempool_flags_rx: Receiver<ValidationFlags>,
     pub wallet: Arc<Mutex<Wallet>>,
     pub tx_announce: broadcast::Sender<Hash256>,
+    pub watchtower: Arc<WatchtowerEngine>,
 }
 
 fn wallet_ops_for<'a>(
@@ -7748,10 +7754,22 @@ pub fn run_tui(
                             }
                         }
 
-                        if matches!(state.screen, Screen::Fluxnode) && now >= next_tier_refresh {
-                            state.fluxnode_tiers =
-                                count_fluxnode_tiers(runtime.chainstate.as_ref());
-                            next_tier_refresh = now + FLUXNODE_TIER_REFRESH;
+                        if matches!(state.screen, Screen::Fluxnode) {
+                            let mut wt = runtime.watchtower.snapshot();
+                            if now >= next_tier_refresh {
+                                state.fluxnode_tiers =
+                                    count_fluxnode_tiers(runtime.chainstate.as_ref());
+                                if wt.watched_targets > 0 && wt.nodes.is_empty() {
+                                    if let Ok((fresh, _)) = runtime
+                                        .watchtower
+                                        .refresh(runtime.chainstate.as_ref(), chain_params.as_ref())
+                                    {
+                                        wt = fresh;
+                                    }
+                                }
+                                next_tier_refresh = now + FLUXNODE_TIER_REFRESH;
+                            }
+                            state.watchtower_snapshot = Some(wt);
                         }
 
                         let wallet_snapshot = match runtime.wallet.lock() {
@@ -13011,63 +13029,437 @@ fn draw_fluxnode_benchmark(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     render_lines(frame, inner, lines, style_panel());
 }
 
-/// FluxNode tab: tier census cards, PoN validator readiness, benchmark / operator state, and a
-/// FluxNode-scoped activity feed.
+/// Renders the Fleet Watchtower panel inside the `2:FluxNode` tab, adapting gracefully across
+/// narrow, standard, and wide terminal breakpoints.
+fn draw_fluxnode_watchtower(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+    let theme = th();
+    let snap = state.watchtower_snapshot.as_ref();
+    let has_critical = snap.is_some_and(|s| s.summary.dos > 0 || s.summary.missing > 0);
+    let has_expiring = snap.is_some_and(|s| {
+        s.confirm_warn_blocks > 0
+            && s.nodes.iter().any(|n| {
+                matches!(
+                    n.status,
+                    WatchNodeStatus::Confirmed | WatchNodeStatus::Started
+                ) && n
+                    .blocks_until_confirm_expiry
+                    .is_some_and(|ttl| ttl < s.confirm_warn_blocks)
+            })
+    });
+    let accent = if has_critical {
+        theme.danger
+    } else if has_expiring {
+        theme.warning
+    } else if snap.is_some_and(|s| !s.nodes.is_empty()) {
+        theme.success
+    } else {
+        theme.accent
+    };
+
+    let title = match snap {
+        Some(s) if !s.nodes.is_empty() => {
+            let mut parts = vec![format!("{} OK", fmt_int(s.summary.confirmed as i64))];
+            if s.summary.dos > 0 {
+                parts.push(format!("{} DOS", fmt_int(s.summary.dos as i64)));
+            }
+            if s.summary.missing > 0 {
+                parts.push(format!("{} MISS", fmt_int(s.summary.missing as i64)));
+            }
+            if s.summary.started > 0 {
+                parts.push(format!("{} START", fmt_int(s.summary.started as i64)));
+            }
+            format!(
+                "Fleet Watchtower · {} ({})",
+                fmt_int(s.nodes.len() as i64),
+                parts.join(" · ")
+            )
+        }
+        _ => "Fleet Watchtower".to_string(),
+    };
+
+    let block = panel_block_accent(title, accent);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 12 || inner.height == 0 {
+        return;
+    }
+
+    let width = inner.width as usize;
+    let rows = inner.height as usize;
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows);
+
+    let Some(snap) = snap else {
+        lines.push(Line::from(Span::styled(
+            shorten("No watched FluxNodes configured.", width),
+            style_muted(),
+        )));
+        if rows >= 2 {
+            lines.push(Line::from(Span::styled(
+                shorten(
+                    "Use --watch-fluxnode <txid:vout|ip|addr> or RPC watchfluxnode add.",
+                    width,
+                ),
+                style_faint(),
+            )));
+        }
+        render_lines(frame, inner, lines, style_panel());
+        return;
+    };
+
+    if snap.nodes.is_empty() && snap.alerts.is_empty() {
+        lines.push(Line::from(Span::styled(
+            shorten("No watched FluxNodes configured.", width),
+            style_muted(),
+        )));
+        if rows >= 2 {
+            lines.push(Line::from(Span::styled(
+                shorten(
+                    "Use --watch-fluxnode <txid:vout|ip|addr> or RPC watchfluxnode add.",
+                    width,
+                ),
+                style_faint(),
+            )));
+        }
+        if rows >= 3 && snap.webhook.configured {
+            let wh_line = if snap.webhook.blocked_by_proxy {
+                "Webhook: blocked in Tor/proxy mode (fail-closed)".to_string()
+            } else {
+                format!(
+                    "Webhook: {} ({})",
+                    snap.webhook.format.as_deref().unwrap_or("auto"),
+                    snap.webhook.endpoint.as_deref().unwrap_or("<configured>")
+                )
+            };
+            let style = if snap.webhook.blocked_by_proxy {
+                style_warn()
+            } else {
+                style_muted()
+            };
+            lines.push(Line::from(Span::styled(shorten(&wh_line, width), style)));
+        }
+        render_lines(frame, inner, lines, style_panel());
+        return;
+    }
+
+    // Reserve lines for recent watchtower alerts when present and height allows.
+    let alert_rows = if snap.alerts.is_empty() || rows < 3 {
+        0
+    } else if rows >= 9 {
+        snap.alerts.len().min(3)
+    } else if rows >= 6 {
+        snap.alerts.len().min(2)
+    } else {
+        1
+    };
+
+    // Optional column header + webhook indicator on comfortable heights.
+    let show_header = rows >= 4 + usize::from(alert_rows > 0) && width >= 54;
+    if show_header {
+        let left_hdr = if width >= 88 {
+            "NODE               TIER     STATUS      RANK           PAYOUT ETA       CONFIRM"
+        } else {
+            "NODE          TIER STATUS      RANK         ETA    TTL"
+        };
+        let wh_badge = if snap.webhook.configured {
+            if snap.webhook.blocked_by_proxy {
+                Some(("webhook:tor-blocked", style_warn()))
+            } else if snap.webhook.enabled {
+                Some(("webhook:armed", style_ok()))
+            } else {
+                Some(("webhook:off", style_muted()))
+            }
+        } else {
+            None
+        };
+        if let Some((badge, bstyle)) = wh_badge {
+            lines.push(spread_line(
+                &shorten(left_hdr, width.saturating_sub(badge.len() + 2)),
+                style_faint(),
+                badge,
+                bstyle,
+                width,
+            ));
+        } else {
+            lines.push(Line::from(Span::styled(
+                shorten(left_hdr, width),
+                style_faint(),
+            )));
+        }
+    }
+
+    let node_budget = rows.saturating_sub(lines.len()).saturating_sub(alert_rows);
+    let total_nodes = snap.nodes.len();
+    let max_node_lines = if total_nodes > node_budget && node_budget >= 2 {
+        node_budget - 1
+    } else {
+        node_budget.min(total_nodes)
+    };
+
+    for node in snap.nodes.iter().take(max_node_lines) {
+        let raw_name = crate::p2p::sanitize_terminal_text(&node.display_name());
+        let (pill_text, pill_tone) = match node.status {
+            WatchNodeStatus::Confirmed => ("CONFIRMED", PillTone::Success),
+            WatchNodeStatus::Started => ("STARTED", PillTone::Active),
+            WatchNodeStatus::Dos => ("DOS", PillTone::Danger),
+            WatchNodeStatus::Missing => ("MISSING", PillTone::Warning),
+        };
+        let rank_str = match (node.rank, node.tier_total) {
+            (Some(r), Some(t)) => format!("#{} / {}", fmt_int(r as i64), fmt_int(t as i64)),
+            _ => NA.to_string(),
+        };
+        let eta_str = match (node.est_seconds_to_payout, node.est_blocks_to_payout) {
+            (Some(secs), Some(blocks)) if width >= 88 => {
+                format!(
+                    "~{} ({}b)",
+                    format_eta_compact(secs),
+                    fmt_int(blocks as i64)
+                )
+            }
+            (Some(secs), _) => format!("~{}", format_eta_compact(secs)),
+            _ => NA.to_string(),
+        };
+        let (ttl_str, ttl_style) = match (node.blocks_until_confirm_expiry, node.dos_eligible_in) {
+            (Some(ttl), _) => {
+                let st = if snap.confirm_warn_blocks > 0 && ttl < snap.confirm_warn_blocks {
+                    style_warn()
+                } else {
+                    style_ok()
+                };
+                (format!("TTL {}b", fmt_int(i64::from(ttl))), st)
+            }
+            (None, Some(dos_rem)) => (
+                format!("DOS {}b", fmt_int(i64::from(dos_rem))),
+                style_error(),
+            ),
+            _ => (NA.to_string(), style_muted()),
+        };
+
+        if width >= 88 {
+            let name_col = pad_right(&shorten_middle(&raw_name, 18), 19);
+            let tier_col = pad_right(node.tier.as_str(), 8);
+            let rank_col = pad_right(&rank_str, 14);
+            let eta_col = pad_right(&eta_str, 16);
+            let mut spans = vec![
+                Span::styled(name_col, style_text()),
+                Span::styled(tier_col, style_muted()),
+                Span::styled(format!(" {pill_text} "), pill_style(pill_tone, false)),
+                Span::raw(" "),
+                Span::styled(rank_col, style_value()),
+                Span::styled(eta_col, style_accent()),
+                Span::styled(ttl_str, ttl_style),
+            ];
+            if width >= 112 && (node.observed_payouts > 0 || node.observed_pon_mints > 0) {
+                spans.push(Span::styled(
+                    format!(
+                        "  P:{} M:{}",
+                        node.observed_payouts, node.observed_pon_mints
+                    ),
+                    style_faint(),
+                ));
+            }
+            lines.push(Line::from(spans));
+        } else if width >= 54 {
+            let name_col = pad_right(&shorten_middle(&raw_name, 12), 13);
+            let tier_col = pad_right(node.tier.short_label(), 4);
+            let rank_col = pad_right(&rank_str, 12);
+            let eta_col = pad_right(&eta_str, 7);
+            lines.push(Line::from(vec![
+                Span::styled(name_col, style_text()),
+                Span::styled(tier_col, style_muted()),
+                Span::styled(format!(" {pill_text} "), pill_style(pill_tone, false)),
+                Span::raw(" "),
+                Span::styled(rank_col, style_value()),
+                Span::styled(eta_col, style_accent()),
+                Span::styled(ttl_str, ttl_style),
+            ]));
+        } else {
+            let name_w = width.saturating_sub(pill_text.len() + 14).max(4);
+            let tail = if rank_str != NA {
+                format!(" {rank_str}")
+            } else if ttl_str != NA {
+                format!(" {ttl_str}")
+            } else {
+                String::new()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(shorten_middle(&raw_name, name_w), style_text()),
+                Span::raw(" "),
+                Span::styled(format!(" {pill_text} "), pill_style(pill_tone, false)),
+                Span::styled(
+                    shorten(&tail, width.saturating_sub(name_w + pill_text.len() + 3)),
+                    style_muted(),
+                ),
+            ]));
+        }
+    }
+
+    if total_nodes > max_node_lines && lines.len() < rows.saturating_sub(alert_rows) {
+        let hidden = total_nodes - max_node_lines;
+        lines.push(Line::from(Span::styled(
+            shorten(&format!("… +{hidden} more watched node(s)"), width),
+            style_faint(),
+        )));
+    }
+
+    if alert_rows > 0 {
+        for alert in snap.alerts.iter().take(alert_rows) {
+            if lines.len() >= rows {
+                break;
+            }
+            let (glyph, glyph_style) = match alert.severity {
+                AlertSeverity::Critical => ("! ", style_error()),
+                AlertSeverity::Warning => ("▲ ", style_warn()),
+                AlertSeverity::Info => ("• ", style_accent()),
+            };
+            let who = crate::p2p::sanitize_terminal_text(
+                alert.label.as_deref().unwrap_or(&alert.node_key),
+            );
+            let msg = crate::p2p::sanitize_terminal_text(&alert.message);
+            let text = format!("Alert #{}: {who} — {msg}", alert.height);
+            lines.push(Line::from(vec![
+                Span::styled(glyph, glyph_style),
+                Span::styled(shorten(&text, width.saturating_sub(2)), style_muted()),
+            ]));
+        }
+    }
+
+    render_lines(frame, inner, lines, style_panel());
+}
+
+/// FluxNode tab: tier census cards, PoN validator readiness, benchmark / operator state,
+/// Fleet Watchtower panel, and a FluxNode-scoped activity feed.
 fn draw_fluxnode(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     if area.width < 24 || area.height < 6 {
         return;
     }
-    let feed_rows: u16 = if area.height >= 26 { 6 } else { 0 };
-    let [tiers, middle, feed] = Layout::vertical([
-        Constraint::Length(5),
-        Constraint::Min(0),
-        Constraint::Length(feed_rows),
-    ])
-    .areas(area);
-    draw_fluxnode_tier_cards(frame, state, tiers);
+    let has_watchtower_data = state
+        .watchtower_snapshot
+        .as_ref()
+        .is_some_and(|s| !s.nodes.is_empty() || !s.alerts.is_empty());
 
-    if middle.height >= 3 {
-        if middle.width >= 104 {
+    if area.height >= 26 {
+        let feed_rows: u16 = if area.height >= 34 { 6 } else { 5 };
+        let (middle_constraint, wt_constraint) = if has_watchtower_data {
+            let mid_h: u16 = if area.height >= 38 { 12 } else { 10 };
+            (Constraint::Length(mid_h), Constraint::Min(7))
+        } else {
+            (Constraint::Min(9), Constraint::Length(4))
+        };
+        let [tiers, middle, watchtower, feed] = Layout::vertical([
+            Constraint::Length(5),
+            middle_constraint,
+            wt_constraint,
+            Constraint::Length(feed_rows),
+        ])
+        .areas(area);
+
+        draw_fluxnode_tier_cards(frame, state, tiers);
+
+        if middle.height >= 3 {
+            if middle.width >= 104 {
+                let [left, _gap, right] = Layout::horizontal([
+                    Constraint::Percentage(54),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
+                .areas(middle);
+                draw_fluxnode_readiness(frame, state, left);
+                draw_fluxnode_benchmark(frame, state, right);
+            } else {
+                let operator_rows: u16 = if crate::active_fluxnode().is_some() {
+                    9
+                } else {
+                    7
+                };
+                let [top, bottom] = Layout::vertical([
+                    Constraint::Min(4),
+                    Constraint::Length(operator_rows.min(middle.height / 2)),
+                ])
+                .areas(middle);
+                draw_fluxnode_readiness(frame, state, top);
+                draw_fluxnode_benchmark(frame, state, bottom);
+            }
+        }
+
+        if watchtower.height >= 3 {
+            draw_fluxnode_watchtower(frame, state, watchtower);
+        }
+
+        if feed_rows > 0 {
+            let entries = collect_activity(state, feed.height as usize, |target, msg| {
+                let haystack = format!("{target} {msg}").to_ascii_lowercase();
+                [
+                    "fluxnode",
+                    "pon",
+                    "bench",
+                    "confirm",
+                    "minter",
+                    "watchtower",
+                ]
+                .iter()
+                .any(|needle| haystack.contains(needle))
+            });
+            draw_activity_feed(
+                frame,
+                feed,
+                "FluxNode Activity",
+                th().success,
+                &entries,
+                "No FluxNode or PoN events captured yet.",
+            );
+        }
+        return;
+    }
+
+    // Compact terminal heights (< 26 rows, e.g. 80x24): preserve activation guide legibility
+    // while giving Fleet Watchtower dedicated space whenever nodes are watched.
+    let [tiers, body] = Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
+    draw_fluxnode_tier_cards(frame, state, tiers);
+    if body.height < 3 {
+        return;
+    }
+
+    if has_watchtower_data {
+        let wt_rows = (body.height / 2).max(5).min(body.height.saturating_sub(3));
+        let [top, watchtower] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(wt_rows)]).areas(body);
+        if top.width >= 60 {
             let [left, _gap, right] = Layout::horizontal([
                 Constraint::Percentage(54),
                 Constraint::Length(1),
                 Constraint::Min(0),
             ])
-            .areas(middle);
+            .areas(top);
             draw_fluxnode_readiness(frame, state, left);
             draw_fluxnode_benchmark(frame, state, right);
         } else {
-            // Stacked: the operator panel takes what it needs, readiness gets the rest.
-            let operator_rows: u16 = if crate::active_fluxnode().is_some() {
-                10
-            } else {
-                8
-            };
-            let [top, bottom] = Layout::vertical([
-                Constraint::Min(4),
-                Constraint::Length(operator_rows.min(middle.height / 2)),
-            ])
-            .areas(middle);
             draw_fluxnode_readiness(frame, state, top);
+        }
+        draw_fluxnode_watchtower(frame, state, watchtower);
+    } else {
+        let operator_rows: u16 = if crate::active_fluxnode().is_some() {
+            10
+        } else {
+            8
+        };
+        let [top, bottom] = Layout::vertical([
+            Constraint::Min(4),
+            Constraint::Length(operator_rows.min(body.height / 2)),
+        ])
+        .areas(body);
+        draw_fluxnode_readiness(frame, state, top);
+        if bottom.width >= 64 {
+            let [left, _gap, right] = Layout::horizontal([
+                Constraint::Percentage(50),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(bottom);
+            draw_fluxnode_benchmark(frame, state, left);
+            draw_fluxnode_watchtower(frame, state, right);
+        } else {
             draw_fluxnode_benchmark(frame, state, bottom);
         }
-    }
-
-    if feed_rows > 0 {
-        let entries = collect_activity(state, feed.height as usize, |target, msg| {
-            let haystack = format!("{target} {msg}").to_ascii_lowercase();
-            ["fluxnode", "pon", "bench", "confirm", "minter"]
-                .iter()
-                .any(|needle| haystack.contains(needle))
-        });
-        draw_activity_feed(
-            frame,
-            feed,
-            "FluxNode Activity",
-            th().success,
-            &entries,
-            "No FluxNode or PoN events captured yet.",
-        );
     }
 }
 
@@ -18140,6 +18532,7 @@ mod tests {
         wallet: Arc<Mutex<Wallet>>,
         chain_params: ChainParams,
         tx_announce: broadcast::Sender<Hash256>,
+        data_dir: PathBuf,
     }
 
     impl TestWalletEnv {
@@ -18178,6 +18571,7 @@ mod tests {
                 wallet,
                 chain_params,
                 tx_announce,
+                data_dir: data_dir.to_path_buf(),
             }
         }
 
@@ -18213,6 +18607,10 @@ mod tests {
                 mempool_flags_rx: rx,
                 wallet: Arc::clone(&self.wallet),
                 tx_announce: self.tx_announce.clone(),
+                watchtower: Arc::new(WatchtowerEngine::load_or_new(
+                    self.data_dir.clone(),
+                    crate::watchtower::WatchtowerConfig::default(),
+                )),
             }
         }
     }
@@ -18961,10 +19359,165 @@ mod tests {
             "Stratus",
             "PoN Validator Readiness",
             "Benchmark & Operator",
+            "Fleet Watchtower",
             "FluxNode Activity",
         ] {
             assert!(text.contains(needle), "FluxNode tab should show {needle}");
         }
+    }
+
+    #[test]
+    fn tui_fluxnode_tab_renders_fleet_watchtower_across_breakpoints() {
+        use crate::watchtower::{
+            FleetSummary, WatchAlertKind, WatchTier, WatchedNodeSnapshot, WatchtowerAlert,
+            WebhookStatusSnapshot,
+        };
+
+        let mut h = Harness::new("fluxnode-watchtower");
+        populate(&mut h.state, 0);
+        h.state.set_screen(Screen::Fluxnode);
+        h.state.watchtower_snapshot = Some(WatchtowerSnapshot {
+            tip_height: 2_100_000,
+            tip_time: 1_760_000_000,
+            pon_active: true,
+            block_spacing_seconds: 30,
+            confirm_warn_blocks: 60,
+            watched_targets: 3,
+            summary: FleetSummary {
+                total_nodes: 3,
+                confirmed: 1,
+                started: 0,
+                dos: 1,
+                missing: 1,
+            },
+            nodes: vec![
+                WatchedNodeSnapshot {
+                    state_key: format!("{}:0", "aa".repeat(32)),
+                    target: format!("{}:0", "aa".repeat(32)),
+                    label: Some("stratus-eu".to_string()),
+                    collateral: Some(format!("{}:0", "aa".repeat(32))),
+                    ip: Some("198.51.100.1:16125".to_string()),
+                    payment_address: None,
+                    tier: WatchTier::Stratus,
+                    status: WatchNodeStatus::Confirmed,
+                    rank: Some(42),
+                    tier_total: Some(1_800),
+                    est_blocks_to_payout: Some(42),
+                    est_seconds_to_payout: Some(1_260),
+                    est_payout_zatoshi: Some(900_000_000),
+                    blocks_until_confirm_expiry: Some(510),
+                    dos_eligible_in: None,
+                    start_height: Some(2_090_000),
+                    confirmed_height: Some(2_090_010),
+                    last_confirmed_height: Some(2_099_869),
+                    last_paid_height: Some(2_098_200),
+                    observed_payouts: 2,
+                    observed_pon_mints: 1,
+                    last_pon_mint_height: Some(2_099_950),
+                },
+                WatchedNodeSnapshot {
+                    state_key: format!("{}:0", "bb".repeat(32)),
+                    target: format!("{}:0", "bb".repeat(32)),
+                    label: Some("nimbus-us".to_string()),
+                    collateral: Some(format!("{}:0", "bb".repeat(32))),
+                    ip: Some("198.51.100.2:16125".to_string()),
+                    payment_address: None,
+                    tier: WatchTier::Nimbus,
+                    status: WatchNodeStatus::Dos,
+                    rank: None,
+                    tier_total: Some(2_400),
+                    est_blocks_to_payout: None,
+                    est_seconds_to_payout: None,
+                    est_payout_zatoshi: None,
+                    blocks_until_confirm_expiry: None,
+                    dos_eligible_in: Some(120),
+                    start_height: Some(2_099_400),
+                    confirmed_height: None,
+                    last_confirmed_height: None,
+                    last_paid_height: None,
+                    observed_payouts: 0,
+                    observed_pon_mints: 0,
+                    last_pon_mint_height: None,
+                },
+                WatchedNodeSnapshot {
+                    state_key: format!("{}:0", "cc".repeat(32)),
+                    target: format!("{}:0", "cc".repeat(32)),
+                    label: Some("cumulus-ap".to_string()),
+                    collateral: Some(format!("{}:0", "cc".repeat(32))),
+                    ip: None,
+                    payment_address: None,
+                    tier: WatchTier::Unknown,
+                    status: WatchNodeStatus::Missing,
+                    rank: None,
+                    tier_total: None,
+                    est_blocks_to_payout: None,
+                    est_seconds_to_payout: None,
+                    est_payout_zatoshi: None,
+                    blocks_until_confirm_expiry: None,
+                    dos_eligible_in: None,
+                    start_height: None,
+                    confirmed_height: None,
+                    last_confirmed_height: None,
+                    last_paid_height: None,
+                    observed_payouts: 0,
+                    observed_pon_mints: 0,
+                    last_pon_mint_height: None,
+                },
+            ],
+            alerts: vec![WatchtowerAlert {
+                id: 1,
+                timestamp: 1_760_000_000,
+                height: 2_100_000,
+                kind: WatchAlertKind::EnteredDos,
+                severity: AlertSeverity::Critical,
+                node_key: format!("{}:0", "bb".repeat(32)),
+                label: Some("nimbus-us".to_string()),
+                tier: WatchTier::Nimbus,
+                message: "entered DOS list (eligible for removal in 120 blocks)".to_string(),
+                webhook_dispatched: false,
+            }],
+            webhook: WebhookStatusSnapshot {
+                configured: true,
+                enabled: false,
+                format: Some("discord".to_string()),
+                endpoint: Some("https://discord.com/<redacted>".to_string()),
+                blocked_by_proxy: true,
+                blocked_reason: Some("blocked under Tor".to_string()),
+                ..Default::default()
+            },
+        });
+
+        // Wide & standard breakpoints display full Fleet Watchtower details + pills + alerts.
+        for (width, height) in [(160u16, 48u16), (120, 32)] {
+            let text = h.render(width, height);
+            for needle in [
+                "Fleet Watchtower",
+                "stratus-eu",
+                "CONFIRMED",
+                "#42 / 1,800",
+                "~21m",
+                "TTL 510b",
+                "nimbus-us",
+                "DOS",
+                "cumulus-ap",
+                "MISSING",
+                "entered DOS list",
+                "webhook:tor-blocked",
+            ] {
+                assert!(
+                    text.contains(needle),
+                    "Fleet Watchtower missing '{needle}' at {width}x{height}"
+                );
+            }
+        }
+
+        // Narrow (80x24) and ultra-compact (40x12, 24x8) breakpoints render cleanly with zero panics.
+        let narrow = h.render(80, 24);
+        assert!(narrow.contains("Fleet Watchtower"));
+        assert!(narrow.contains("CONFIRMED"));
+        assert!(narrow.contains("#42 / 1,800"));
+        let _ = h.render(40, 12);
+        let _ = h.render(24, 8);
     }
 
     #[test]
