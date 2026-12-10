@@ -55,6 +55,99 @@ const INBOUND_MAX_BYTES_SENT_PER_WINDOW: usize = 32 * 1024 * 1024;
 const INBOUND_MAX_BYTES_RECV_PER_WINDOW: usize = 16 * 1024 * 1024;
 const INBOUND_ADDR_BUCKET_MAX: f64 = 1000.0;
 const INBOUND_ADDR_RATE_PER_SEC: f64 = 0.1;
+const CFCHECKPT_CACHE_CAPACITY: usize = 64;
+
+#[derive(Default)]
+struct CfCheckptCacheInner {
+    entries: HashMap<(u8, Hash256, Hash256), (u64, Arc<Vec<Hash256>>)>,
+    clock: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+/// Bounded LRU cache of BIP 157 `cfcheckpt` filter header lists keyed by
+/// `(filter_type, stop_hash, tip_hash)` so repeated P2P requests avoid O(height) DB scans
+/// while tip advances and reorgs invalidate stale entries automatically.
+struct CfCheckptCache {
+    capacity: usize,
+    inner: Mutex<CfCheckptCacheInner>,
+}
+
+impl Default for CfCheckptCache {
+    fn default() -> Self {
+        Self::new(CFCHECKPT_CACHE_CAPACITY)
+    }
+}
+
+impl CfCheckptCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            inner: Mutex::new(CfCheckptCacheInner::default()),
+        }
+    }
+
+    fn get(
+        &self,
+        filter_type: u8,
+        stop_hash: Hash256,
+        tip_hash: Hash256,
+    ) -> Option<Arc<Vec<Hash256>>> {
+        let mut guard = self.inner.lock().ok()?;
+        let key = (filter_type, stop_hash, tip_hash);
+        if guard.entries.contains_key(&key) {
+            guard.clock = guard.clock.saturating_add(1);
+            let tick = guard.clock;
+            #[cfg(test)]
+            {
+                guard.hits = guard.hits.saturating_add(1);
+            }
+            if let Some((last_used, headers)) = guard.entries.get_mut(&key) {
+                *last_used = tick;
+                return Some(Arc::clone(headers));
+            }
+        }
+        #[cfg(test)]
+        {
+            guard.misses = guard.misses.saturating_add(1);
+        }
+        None
+    }
+
+    fn insert(
+        &self,
+        filter_type: u8,
+        stop_hash: Hash256,
+        tip_hash: Hash256,
+        headers: Arc<Vec<Hash256>>,
+    ) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let key = (filter_type, stop_hash, tip_hash);
+        if !guard.entries.contains_key(&key) && guard.entries.len() >= self.capacity {
+            if let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| *k)
+            {
+                guard.entries.remove(&oldest_key);
+            }
+        }
+        guard.clock = guard.clock.saturating_add(1);
+        let tick = guard.clock;
+        guard.entries.insert(key, (tick, headers));
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64, usize) {
+        let guard = self.inner.lock().expect("cfcheckpt cache lock");
+        (guard.hits, guard.misses, guard.entries.len())
+    }
+}
 
 struct InboundAddrRateLimiter {
     tokens: f64,
@@ -303,6 +396,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
 
     let conn_semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
     let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let cfcheckpt_cache = Arc::new(CfCheckptCache::default());
 
     loop {
         let (stream, remote_addr) = tokio::select! {
@@ -382,6 +476,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let flags = flags.clone();
         let tx_announce = tx_announce.clone();
         let block_announce = block_announce.clone();
+        let cfcheckpt_cache = Arc::clone(&cfcheckpt_cache);
         let peer_shutdown = shutdown.clone();
 
         tokio::spawn(async move {
@@ -405,6 +500,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 flags,
                 tx_announce,
                 block_announce,
+                cfcheckpt_cache,
                 peer_shutdown,
             )
             .await
@@ -447,6 +543,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
     block_announce: broadcast::Sender<Hash256>,
+    cfcheckpt_cache: Arc<CfCheckptCache>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let v2_enabled = peer_registry.v2_transport_enabled();
@@ -565,6 +662,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &fee_estimator,
                     &flags,
                     &tx_announce,
+                    &cfcheckpt_cache,
                     &mut known,
                     &mut requested,
                     &mut peer_fee_filter_per_kb,
@@ -663,6 +761,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     fee_estimator: &Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
+    cfcheckpt_cache: &Arc<CfCheckptCache>,
     known: &mut HashSet<Hash256>,
     requested: &mut HashSet<Hash256>,
     peer_fee_filter_per_kb: &mut i64,
@@ -804,7 +903,15 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
             handle_getcfheaders(peer, limiter, misbehavior, chainstate, payload).await?
         }
         "getcfcheckpt" => {
-            handle_getcfcheckpt(peer, limiter, misbehavior, chainstate, payload).await?
+            handle_getcfcheckpt(
+                peer,
+                limiter,
+                misbehavior,
+                chainstate,
+                cfcheckpt_cache,
+                payload,
+            )
+            .await?
         }
         "inv" => {
             handle_inv(
@@ -1701,6 +1808,7 @@ async fn handle_getcfcheckpt<S: KeyValueStore + Send + Sync + 'static>(
     limiter: &mut InboundRateLimiter,
     misbehavior: &mut InboundMisbehavior,
     chainstate: &Arc<ChainState<S>>,
+    cfcheckpt_cache: &Arc<CfCheckptCache>,
     payload: &[u8],
 ) -> Result<(), String> {
     if !chainstate.options().block_filter_index {
@@ -1717,10 +1825,18 @@ async fn handle_getcfcheckpt<S: KeyValueStore + Send + Sync + 'static>(
         return Ok(());
     }
     let cs = Arc::clone(chainstate);
+    let cache = Arc::clone(cfcheckpt_cache);
     let lookup = tokio::task::spawn_blocking(move || -> Result<Bip157Lookup<CFCheckpt>, String> {
         let Some(best_block) = cs.best_block().map_err(|err| err.to_string())? else {
             return Ok(Bip157Lookup::Ignore);
         };
+        if let Some(cached_headers) = cache.get(req.filter_type, req.stop_hash, best_block.hash) {
+            return Ok(Bip157Lookup::Ready(CFCheckpt {
+                filter_type: BIP157_FILTER_TYPE_BASIC,
+                stop_hash: req.stop_hash,
+                filter_headers: (*cached_headers).clone(),
+            }));
+        }
         let Some(stop_entry) = cs
             .header_entry(&req.stop_hash)
             .map_err(|err| err.to_string())?
@@ -1769,6 +1885,18 @@ async fn handle_getcfcheckpt<S: KeyValueStore + Send + Sync + 'static>(
             != Some(req.stop_hash)
         {
             return Ok(Bip157Lookup::Ignore);
+        }
+        if cs
+            .best_block()
+            .map_err(|err| err.to_string())?
+            .is_some_and(|tip| tip.hash == best_block.hash)
+        {
+            cache.insert(
+                req.filter_type,
+                req.stop_hash,
+                best_block.hash,
+                Arc::new(filter_headers.clone()),
+            );
         }
         Ok(Bip157Lookup::Ready(CFCheckpt {
             filter_type: BIP157_FILTER_TYPE_BASIC,
@@ -2308,11 +2436,13 @@ mod tests {
             .expect("send getcfcheckpt");
         let (in_cmd, in_payload) = server_peer.read_message().await.expect("server read");
         assert_eq!(in_cmd, "getcfcheckpt");
+        let cfcheckpt_cache = Arc::new(CfCheckptCache::default());
         handle_getcfcheckpt(
             &mut server_peer,
             &mut limiter,
             &mut misbehavior,
             &chainstate,
+            &cfcheckpt_cache,
             &in_payload,
         )
         .await
@@ -2435,6 +2565,7 @@ mod tests {
             &mut limiter,
             &mut misbehavior,
             &disabled_cs,
+            &cfcheckpt_cache,
             &build_getcfcheckpt_payload(&GetCFCheckpt {
                 filter_type: BIP157_FILTER_TYPE_BASIC,
                 stop_hash: hashes[1],
@@ -2451,6 +2582,246 @@ mod tests {
                 .is_err(),
             "invalid/ignored BIP 157 requests must not emit any response frames"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn getcfcheckpt_cache_hits_on_repeat_and_invalidates_on_tip_change() {
+        use crate::p2p::{build_getcfcheckpt_payload, parse_cfcheckpt, GetCFCheckpt};
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::index::{status_with_block, ChainIndex, HeaderEntry};
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_primitives::hash::sha256d;
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::WriteBatch;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-cfcheckpt-cache-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&dir, 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(&dir, "undo", 10_000_000).expect("undo");
+        let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            1024,
+            ChainStateOptions {
+                block_filter_index: true,
+                ..ChainStateOptions::standard()
+            },
+        ));
+        let index = ChainIndex::new(Arc::clone(&store));
+
+        // Seed 2,005 heights (0..=2004) with valid BIP 157 filter headers.
+        let mut hashes = Vec::with_capacity(2_006);
+        let mut expected_filter_headers = Vec::with_capacity(2_006);
+        let mut prev_block = [0u8; 32];
+        let mut prev_filter_header = [0u8; 32];
+        let mut batch = WriteBatch::new();
+        for h in 0..=2_004i32 {
+            let block_hash = sha256d(&h.to_le_bytes());
+            let entry = HeaderEntry {
+                prev_hash: prev_block,
+                skip_hash: [0u8; 32],
+                height: h,
+                time: 1_700_000_000 + h as u32,
+                bits: 0x207fffff,
+                chainwork: [0u8; 32],
+                status: status_with_block(0),
+            };
+            index.put_header(&mut batch, &block_hash, &entry);
+            index.set_height_hash(&mut batch, h, &block_hash);
+
+            let filter_bytes = vec![(h & 0xff) as u8, ((h >> 8) & 0xff) as u8];
+            let filter_hash = sha256d(&filter_bytes);
+            let filter_header = fluxd_chainstate::gcs_filter::compute_filter_header(
+                &filter_hash,
+                &prev_filter_header,
+            );
+            batch.put(fluxd_storage::Column::BlockFilter, block_hash, filter_bytes);
+            batch.put(
+                fluxd_storage::Column::BlockFilterHeader,
+                block_hash,
+                fluxd_chainstate::gcs_filter::encode_filter_header_record(
+                    &filter_hash,
+                    &filter_header,
+                ),
+            );
+            prev_block = block_hash;
+            prev_filter_header = filter_header;
+            hashes.push(block_hash);
+            expected_filter_headers.push(filter_header);
+        }
+        index.set_best_header(&mut batch, &hashes[2_004]);
+        index.set_best_block(&mut batch, &hashes[2_004]);
+        chainstate.commit_batch(batch).expect("commit chain");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let registry = Arc::new(crate::p2p::PeerRegistry::default());
+        let totals = Arc::new(crate::p2p::NetTotals::default());
+        let magic = [0xaa, 0xbb, 0xcc, 0xdd];
+        let (client_res, accept_res) = tokio::join!(
+            Peer::connect(
+                addr,
+                magic,
+                PeerKind::Relay,
+                Arc::clone(&registry),
+                Arc::clone(&totals)
+            ),
+            listener.accept()
+        );
+        let mut client = client_res.expect("client connect");
+        let (server_stream, remote) = accept_res.expect("accept");
+        let mut server_peer = Peer::from_inbound(
+            server_stream,
+            remote,
+            magic,
+            PeerKind::Relay,
+            registry,
+            totals,
+        );
+        let mut limiter = InboundRateLimiter::new();
+        let peer_book = Arc::new(crate::peer_book::HeaderPeerBook::default());
+        let mut misbehavior = InboundMisbehavior::new(remote.ip(), peer_book);
+        let cache = Arc::new(CfCheckptCache::new(2));
+
+        let req_payload = build_getcfcheckpt_payload(&GetCFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: hashes[2_004],
+        });
+
+        // 1. First request misses cache and populates it.
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cache,
+            &req_payload,
+        )
+        .await
+        .expect("first getcfcheckpt");
+        let (cmd1, p1) = timeout(Duration::from_secs(5), client.read_message())
+            .await
+            .expect("read 1 timeout")
+            .expect("read 1");
+        assert_eq!(cmd1, "cfcheckpt");
+        let parsed1 = parse_cfcheckpt(&p1).expect("parse 1");
+        assert_eq!(
+            parsed1.filter_headers,
+            vec![
+                expected_filter_headers[1_000],
+                expected_filter_headers[2_000]
+            ]
+        );
+        assert_eq!(cache.stats(), (0, 1, 1));
+
+        // 2. Repeated request with the same tip hits the cache.
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cache,
+            &req_payload,
+        )
+        .await
+        .expect("second getcfcheckpt");
+        let (cmd2, p2) = timeout(Duration::from_secs(5), client.read_message())
+            .await
+            .expect("read 2 timeout")
+            .expect("read 2");
+        assert_eq!(cmd2, "cfcheckpt");
+        assert_eq!(
+            parse_cfcheckpt(&p2).expect("parse 2").filter_headers,
+            parsed1.filter_headers
+        );
+        assert_eq!(cache.stats(), (1, 1, 1));
+
+        // 3. Advancing tip invalidates previous (filter_type, stop_hash, tip_hash) key.
+        let h_next = 2_005i32;
+        let next_hash = sha256d(&h_next.to_le_bytes());
+        let mut b_next = WriteBatch::new();
+        index.put_header(
+            &mut b_next,
+            &next_hash,
+            &HeaderEntry {
+                prev_hash: hashes[2_004],
+                skip_hash: [0u8; 32],
+                height: h_next,
+                time: 1_700_002_005,
+                bits: 0x207fffff,
+                chainwork: [0u8; 32],
+                status: status_with_block(0),
+            },
+        );
+        index.set_height_hash(&mut b_next, h_next, &next_hash);
+        let filter_bytes = vec![0x05, 0x08];
+        let filter_hash = sha256d(&filter_bytes);
+        let filter_header =
+            fluxd_chainstate::gcs_filter::compute_filter_header(&filter_hash, &prev_filter_header);
+        b_next.put(fluxd_storage::Column::BlockFilter, next_hash, filter_bytes);
+        b_next.put(
+            fluxd_storage::Column::BlockFilterHeader,
+            next_hash,
+            fluxd_chainstate::gcs_filter::encode_filter_header_record(&filter_hash, &filter_header),
+        );
+        index.set_best_header(&mut b_next, &next_hash);
+        index.set_best_block(&mut b_next, &next_hash);
+        chainstate.commit_batch(b_next).expect("commit next block");
+
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cache,
+            &req_payload,
+        )
+        .await
+        .expect("post-tip-change getcfcheckpt");
+        let (cmd3, p3) = timeout(Duration::from_secs(5), client.read_message())
+            .await
+            .expect("read 3 timeout")
+            .expect("read 3");
+        assert_eq!(cmd3, "cfcheckpt");
+        assert_eq!(
+            parse_cfcheckpt(&p3).expect("parse 3").filter_headers,
+            parsed1.filter_headers
+        );
+        assert_eq!(cache.stats(), (1, 2, 2));
+
+        // 4. LRU capacity bound (capacity = 2) evicts oldest entry on 3rd distinct key.
+        let req_next = build_getcfcheckpt_payload(&GetCFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: next_hash,
+        });
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cache,
+            &req_next,
+        )
+        .await
+        .expect("evicting getcfcheckpt");
+        let (_cmd4, _p4) = timeout(Duration::from_secs(5), client.read_message())
+            .await
+            .expect("read 4 timeout")
+            .expect("read 4");
+        let (hits, misses, len) = cache.stats();
+        assert_eq!(hits, 1);
+        assert_eq!(misses, 3);
+        assert_eq!(len, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

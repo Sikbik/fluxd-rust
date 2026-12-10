@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mempool::{
     dust_threshold, is_dust, is_standard_op_return, signals_opt_in_rbf, Mempool, MempoolPolicy,
-    ASYNC_RPC_OPERATION_DEFAULT_MINERS_FEE, FREE_TX_SIZE_LIMIT,
+    MempoolPrevout, ASYNC_RPC_OPERATION_DEFAULT_MINERS_FEE, FREE_TX_SIZE_LIMIT,
 };
 use crate::p2p::sanitize_terminal_text;
 use crate::pq_vault::{parse_pq_multisig_redeem_script, parse_pq_vault_redeem_script};
@@ -949,6 +949,93 @@ impl ReadOnlyStateView for OfflineStateView {
     }
 }
 
+/// Minimal, lock-free snapshot of mempool facts relevant to simulating a single transaction.
+///
+/// Captured under a brief mempool lock so script VM and shielded proof verification run
+/// without holding the global mempool mutex.
+#[derive(Clone, Debug, Default)]
+pub struct SimMempoolSnapshot {
+    pub already_in_mempool: bool,
+    pub prevouts: HashMap<OutPoint, MempoolPrevout>,
+    /// Conflicting mempool spender `(conflict_txid, is_replaceable)` keyed by spent `OutPoint`.
+    pub input_conflicts: HashMap<OutPoint, (Hash256, bool)>,
+    pub sprout_nullifier_conflicts: HashMap<Hash256, Hash256>,
+    pub sapling_nullifier_conflicts: HashMap<Hash256, Hash256>,
+}
+
+impl SimMempoolSnapshot {
+    /// Captures only the mempool prevouts, existence, and conflict entries referenced by `tx`.
+    pub fn from_mempool(mempool: &Mempool, tx: &Transaction, txid: &Hash256) -> Self {
+        let already_in_mempool = mempool.contains(txid);
+        let mut prevouts = HashMap::new();
+        let mut input_conflicts = HashMap::new();
+        for input in &tx.vin {
+            if !prevouts.contains_key(&input.prevout) {
+                if let Some(prev) = mempool.prevout(&input.prevout) {
+                    prevouts.insert(input.prevout.clone(), prev);
+                }
+            }
+            if !input_conflicts.contains_key(&input.prevout) {
+                if let Some(conflict_txid) = mempool.spender(&input.prevout) {
+                    if conflict_txid != *txid {
+                        let replaceable = mempool.is_replaceable(&conflict_txid);
+                        input_conflicts.insert(input.prevout.clone(), (conflict_txid, replaceable));
+                    }
+                }
+            }
+        }
+        let mut sprout_nullifier_conflicts = HashMap::new();
+        for js in &tx.join_splits {
+            for nf in &js.nullifiers {
+                if !sprout_nullifier_conflicts.contains_key(nf) {
+                    if let Some(conflict) = mempool.sprout_nullifier_spender(nf) {
+                        if conflict != *txid {
+                            sprout_nullifier_conflicts.insert(*nf, conflict);
+                        }
+                    }
+                }
+            }
+        }
+        let mut sapling_nullifier_conflicts = HashMap::new();
+        for spend in &tx.shielded_spends {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                sapling_nullifier_conflicts.entry(spend.nullifier)
+            {
+                if let Some(conflict) = mempool.sapling_nullifier_spender(&spend.nullifier) {
+                    if conflict != *txid {
+                        slot.insert(conflict);
+                    }
+                }
+            }
+        }
+        Self {
+            already_in_mempool,
+            prevouts,
+            input_conflicts,
+            sprout_nullifier_conflicts,
+            sapling_nullifier_conflicts,
+        }
+    }
+}
+
+/// Decodes a raw transaction hex payload within `MAX_SIM_RAW_TX_BYTES` without holding
+/// chainstate or mempool locks.
+pub fn decode_sim_transaction(
+    raw_tx_hex: &str,
+) -> Result<(Transaction, Hash256, usize), TxSimError> {
+    let trimmed = raw_tx_hex.trim();
+    if trimmed.is_empty() {
+        return Err(TxSimError::InvalidHex("empty transaction hex".to_string()));
+    }
+    let raw = hex_decode_bounded(trimmed, MAX_SIM_RAW_TX_BYTES).map_err(TxSimError::InvalidHex)?;
+    let tx = Transaction::consensus_decode(&raw)
+        .map_err(|err| TxSimError::DecodeFailed(err.to_string()))?;
+    let txid = tx
+        .txid()
+        .map_err(|err| TxSimError::DecodeFailed(err.to_string()))?;
+    Ok((tx, txid, raw.len()))
+}
+
 // ---------------------------------------------------------------------------
 // Core Dry-Run Simulation Engine
 // ---------------------------------------------------------------------------
@@ -984,11 +1071,43 @@ pub fn simulate_transaction_with_options<S: KeyValueStore>(
     override_prevouts: &[SimPrevoutOverride],
     options: &SimOptions,
 ) -> Result<SimulationReport, TxSimError> {
+    let (tx, txid, size_bytes) = decode_sim_transaction(raw_tx_hex)?;
+    let snapshot = mempool.map(|mp| SimMempoolSnapshot::from_mempool(mp, &tx, &txid));
+    simulate_decoded_transaction_with_options(
+        &tx,
+        txid,
+        size_bytes,
+        chainstate,
+        snapshot.as_ref(),
+        chain_params,
+        policy,
+        override_prevouts,
+        options,
+    )
+}
+
+/// Runs a 100% read-only dry-run simulation on an already-decoded transaction using a
+/// pre-captured [`SimMempoolSnapshot`] so callers do not hold the mempool mutex across
+/// script VM or shielded proof verification.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_decoded_transaction_with_options<S: KeyValueStore>(
+    tx: &Transaction,
+    txid: Hash256,
+    size_bytes: usize,
+    chainstate: &ChainState<S>,
+    mempool_snapshot: Option<&SimMempoolSnapshot>,
+    chain_params: &ChainParams,
+    policy: &MempoolPolicy,
+    override_prevouts: &[SimPrevoutOverride],
+    options: &SimOptions,
+) -> Result<SimulationReport, TxSimError> {
     let view = ChainStateView { chainstate };
     simulate_with_view(
-        raw_tx_hex,
+        tx,
+        txid,
+        size_bytes,
         &view,
-        mempool,
+        mempool_snapshot,
         chain_params,
         policy,
         override_prevouts,
@@ -1006,6 +1125,7 @@ pub fn simulate_transaction_offline(
     tip_height_override: Option<i32>,
     tip_time_override: Option<i64>,
 ) -> Result<SimulationReport, TxSimError> {
+    let (tx, txid, size_bytes) = decode_sim_transaction(raw_tx_hex)?;
     let default_tip_height = match chain_params.network {
         Network::Mainnet | Network::Testnet => {
             let pon_h =
@@ -1025,7 +1145,9 @@ pub fn simulate_transaction_offline(
         shielded_params: None,
     };
     simulate_with_view(
-        raw_tx_hex,
+        &tx,
+        txid,
+        size_bytes,
         &OfflineStateView,
         None,
         chain_params,
@@ -1038,27 +1160,18 @@ pub fn simulate_transaction_offline(
 
 #[allow(clippy::too_many_arguments)]
 fn simulate_with_view<V: ReadOnlyStateView>(
-    raw_tx_hex: &str,
+    tx: &Transaction,
+    txid: Hash256,
+    size_bytes: usize,
     view: &V,
-    mempool: Option<&Mempool>,
+    mempool: Option<&SimMempoolSnapshot>,
     chain_params: &ChainParams,
     policy: &MempoolPolicy,
     override_prevouts: &[SimPrevoutOverride],
     options: &SimOptions,
     is_offline: bool,
 ) -> Result<SimulationReport, TxSimError> {
-    let trimmed = raw_tx_hex.trim();
-    if trimmed.is_empty() {
-        return Err(TxSimError::InvalidHex("empty transaction hex".to_string()));
-    }
-    let raw = hex_decode_bounded(trimmed, MAX_SIM_RAW_TX_BYTES).map_err(TxSimError::InvalidHex)?;
-    let tx = Transaction::consensus_decode(&raw)
-        .map_err(|err| TxSimError::DecodeFailed(err.to_string()))?;
-    let txid = tx
-        .txid()
-        .map_err(|err| TxSimError::DecodeFailed(err.to_string()))?;
     let txid_hex = hash256_to_hex(&txid);
-    let size_bytes = raw.len();
 
     let (chain_tip_height, chain_tip_time) = match view.tip_height_and_time()? {
         Some((h, t)) => (h, t),
@@ -1083,7 +1196,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
         UpgradeIndex::Flux,
     );
 
-    let locktime_ready = is_final_tx(&tx, next_height, tip_time);
+    let locktime_ready = is_final_tx(tx, next_height, tip_time);
 
     let mut consensus_valid = true;
     let mut standard_valid = true;
@@ -1140,7 +1253,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
 
     if !is_fluxnode {
         check_regular_tx_consensus_header(
-            &tx,
+            tx,
             next_height,
             sapling_active,
             flux_rebrand_active,
@@ -1150,7 +1263,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
         );
     } else {
         check_fluxnode_tx_rules(
-            &tx,
+            tx,
             &txid,
             next_height,
             chain_params,
@@ -1187,7 +1300,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
     }
 
     if let Some(mp) = mempool {
-        if mp.contains(&txid) {
+        if mp.already_in_mempool {
             warnings.push("transaction is already present in the local mempool".to_string());
         }
     }
@@ -1207,7 +1320,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
 
     // 3. Inspect every input: prevout resolution, script classification, disassembly, real VM execution
     let precomputed = if tx.f_overwintered {
-        PrecomputedTransactionData::new(&tx).ok()
+        PrecomputedTransactionData::new(tx).ok()
     } else {
         None
     };
@@ -1241,33 +1354,33 @@ fn simulate_with_view<V: ReadOnlyStateView>(
             })
         } else if let Some(confirmed) = view.confirmed_utxo(&input.prevout)? {
             Some(confirmed)
-        } else if let Some(mp_prev) = mempool.and_then(|mp| mp.prevout(&input.prevout)) {
-            Some(ResolvedPrevout {
-                source: PrevoutSource::Mempool,
-                value: mp_prev.value,
-                script_pubkey: mp_prev.script_pubkey,
-                height: None,
-                is_coinbase: false,
-            })
         } else {
-            None
+            mempool
+                .and_then(|mp| mp.prevouts.get(&input.prevout))
+                .map(|mp_prev| ResolvedPrevout {
+                    source: PrevoutSource::Mempool,
+                    value: mp_prev.value,
+                    script_pubkey: mp_prev.script_pubkey.clone(),
+                    height: None,
+                    is_coinbase: false,
+                })
         };
 
         if let Some(mp) = mempool {
             if !override_map.contains_key(&input.prevout) {
-                if let Some(conflict_txid) = mp.spender(&input.prevout) {
-                    if conflict_txid != txid {
-                        let conflict_hex = hash256_to_hex(&conflict_txid);
-                        if signals_opt_in_rbf(&tx) && mp.is_replaceable(&conflict_txid) {
-                            warnings.push(format!(
-                                "input {idx} conflicts with replaceable mempool tx {conflict_hex} (BIP 125 RBF candidate)"
-                            ));
-                        } else {
-                            standard_valid = false;
-                            rejections.push(format!(
-                                "input {idx} conflicts with mempool tx {conflict_hex}"
-                            ));
-                        }
+                if let Some(&(conflict_txid, conflict_replaceable)) =
+                    mp.input_conflicts.get(&input.prevout)
+                {
+                    let conflict_hex = hash256_to_hex(&conflict_txid);
+                    if signals_opt_in_rbf(tx) && conflict_replaceable {
+                        warnings.push(format!(
+                            "input {idx} conflicts with replaceable mempool tx {conflict_hex} (BIP 125 RBF candidate)"
+                        ));
+                    } else {
+                        standard_valid = false;
+                        rejections.push(format!(
+                            "input {idx} conflicts with mempool tx {conflict_hex}"
+                        ));
                     }
                 }
             }
@@ -1483,7 +1596,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
                 let std_res = verify_script_with_precomputed(
                     &input.script_sig,
                     &prev.script_pubkey,
-                    &tx,
+                    tx,
                     idx,
                     prev.value,
                     STANDARD_SCRIPT_VERIFY_FLAGS,
@@ -1497,7 +1610,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
                         let block_res = verify_script_with_precomputed(
                             &input.script_sig,
                             &prev.script_pubkey,
-                            &tx,
+                            tx,
                             idx,
                             prev.value,
                             BLOCK_SCRIPT_VERIFY_FLAGS,
@@ -1717,7 +1830,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
 
     // 6. Shielded value accounting & state checks
     let (shielded_in, shielded_out) = compute_shielded_values(
-        &tx,
+        tx,
         is_fluxnode,
         &mut consensus_valid,
         &mut standard_valid,
@@ -1726,15 +1839,14 @@ fn simulate_with_view<V: ReadOnlyStateView>(
 
     if has_shielded {
         check_shielded_duplicate_nullifiers(
-            &tx,
+            tx,
             mempool,
-            &txid,
             &mut consensus_valid,
             &mut standard_valid,
             &mut rejections,
         );
         if !is_offline {
-            for err in view.check_shielded_anchors_and_nullifiers(&tx)? {
+            for err in view.check_shielded_anchors_and_nullifiers(tx)? {
                 consensus_valid = false;
                 standard_valid = false;
                 rejections.push(err);
@@ -1749,7 +1861,7 @@ fn simulate_with_view<V: ReadOnlyStateView>(
         if options.check_shielded {
             match options.shielded_params.as_ref() {
                 Some(params) => {
-                    if let Err(err) = verify_transaction(&tx, branch_id, params) {
+                    if let Err(err) = verify_transaction(tx, branch_id, params) {
                         consensus_valid = false;
                         standard_valid = false;
                         rejections.push(format!("shielded verification failed: {err}"));
@@ -2119,8 +2231,7 @@ fn compute_shielded_values(
 
 fn check_shielded_duplicate_nullifiers(
     tx: &Transaction,
-    mempool: Option<&Mempool>,
-    txid: &Hash256,
+    mempool: Option<&SimMempoolSnapshot>,
     consensus_valid: &mut bool,
     standard_valid: &mut bool,
     rejections: &mut Vec<String>,
@@ -2133,15 +2244,13 @@ fn check_shielded_duplicate_nullifiers(
                 *standard_valid = false;
                 rejections.push(format!("duplicate sprout nullifier {}", hash256_to_hex(nf)));
             }
-            if let Some(conflict) = mempool.and_then(|mp| mp.sprout_nullifier_spender(nf)) {
-                if conflict != *txid {
-                    *standard_valid = false;
-                    rejections.push(format!(
-                        "sprout nullifier {} conflicts with mempool tx {}",
-                        hash256_to_hex(nf),
-                        hash256_to_hex(&conflict)
-                    ));
-                }
+            if let Some(conflict) = mempool.and_then(|mp| mp.sprout_nullifier_conflicts.get(nf)) {
+                *standard_valid = false;
+                rejections.push(format!(
+                    "sprout nullifier {} conflicts with mempool tx {}",
+                    hash256_to_hex(nf),
+                    hash256_to_hex(conflict)
+                ));
             }
         }
     }
@@ -2157,16 +2266,14 @@ fn check_shielded_duplicate_nullifiers(
             ));
         }
         if let Some(conflict) =
-            mempool.and_then(|mp| mp.sapling_nullifier_spender(&spend.nullifier))
+            mempool.and_then(|mp| mp.sapling_nullifier_conflicts.get(&spend.nullifier))
         {
-            if conflict != *txid {
-                *standard_valid = false;
-                rejections.push(format!(
-                    "sapling nullifier {} conflicts with mempool tx {}",
-                    hash256_to_hex(&spend.nullifier),
-                    hash256_to_hex(&conflict)
-                ));
-            }
+            *standard_valid = false;
+            rejections.push(format!(
+                "sapling nullifier {} conflicts with mempool tx {}",
+                hash256_to_hex(&spend.nullifier),
+                hash256_to_hex(conflict)
+            ));
         }
     }
 }

@@ -7861,27 +7861,37 @@ fn rpc_simulatetransaction<S: fluxd_storage::KeyValueStore>(
         shielded_params: mempool_flags.shielded_params.clone(),
     };
 
-    let report = {
-        let mp_guard = mempool
-            .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
-        crate::tx_sim::simulate_transaction_with_options(
-            raw_hex,
-            chainstate,
-            Some(&mp_guard),
-            chain_params,
-            mempool_policy,
-            &overrides,
-            &options,
-        )
-    }
-    .map_err(|err| match err {
+    let map_sim_err = |err| match err {
         crate::tx_sim::TxSimError::InvalidHex(msg)
         | crate::tx_sim::TxSimError::DecodeFailed(msg) => {
             RpcError::new(RPC_DESERIALIZATION_ERROR, msg)
         }
         crate::tx_sim::TxSimError::Storage(msg) => RpcError::new(RPC_INTERNAL_ERROR, msg),
-    })?;
+    };
+
+    // Decode hex and consensus transaction outside the mempool mutex, then snapshot ONLY
+    // the referenced mempool prevouts and conflict metadata and drop the lock immediately
+    // before running consensus script VM and shielded proof verification.
+    let (tx, txid, size_bytes) =
+        crate::tx_sim::decode_sim_transaction(raw_hex).map_err(map_sim_err)?;
+    let mempool_snapshot = {
+        let mp_guard = mempool
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
+        crate::tx_sim::SimMempoolSnapshot::from_mempool(&mp_guard, &tx, &txid)
+    };
+    let report = crate::tx_sim::simulate_decoded_transaction_with_options(
+        &tx,
+        txid,
+        size_bytes,
+        chainstate,
+        Some(&mempool_snapshot),
+        chain_params,
+        mempool_policy,
+        &overrides,
+        &options,
+    )
+    .map_err(map_sim_err)?;
 
     serde_json::to_value(&report).map_err(|err| {
         RpcError::new(
@@ -41399,6 +41409,281 @@ mod hardening_tests {
         assert_eq!(bad_ov.code, RPC_INVALID_PARAMETER);
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn simulatetransaction_releases_mempool_lock_before_simulation_and_resolves_mempool_prevouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MempoolLockCheckStore {
+            inner: fluxd_storage::memory::MemoryStore,
+            mempool: Arc<Mutex<Mempool>>,
+            checked_gets: Arc<AtomicUsize>,
+        }
+
+        impl fluxd_storage::KeyValueStore for MempoolLockCheckStore {
+            fn get(
+                &self,
+                column: fluxd_storage::Column,
+                key: &[u8],
+            ) -> Result<Option<Vec<u8>>, fluxd_storage::StoreError> {
+                assert!(
+                    self.mempool.try_lock().is_ok(),
+                    "mempool mutex must NOT be held during chainstate lookup / script simulation"
+                );
+                self.checked_gets.fetch_add(1, Ordering::Relaxed);
+                self.inner.get(column, key)
+            }
+
+            fn put(
+                &self,
+                column: fluxd_storage::Column,
+                key: &[u8],
+                value: &[u8],
+            ) -> Result<(), fluxd_storage::StoreError> {
+                self.inner.put(column, key, value)
+            }
+
+            fn delete(
+                &self,
+                column: fluxd_storage::Column,
+                key: &[u8],
+            ) -> Result<(), fluxd_storage::StoreError> {
+                self.inner.delete(column, key)
+            }
+
+            fn scan_prefix(
+                &self,
+                column: fluxd_storage::Column,
+                prefix: &[u8],
+            ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, fluxd_storage::StoreError> {
+                self.inner.scan_prefix(column, prefix)
+            }
+
+            fn for_each_prefix<'a>(
+                &self,
+                column: fluxd_storage::Column,
+                prefix: &[u8],
+                visitor: &mut fluxd_storage::PrefixVisitor<'a>,
+            ) -> Result<(), fluxd_storage::StoreError> {
+                self.inner.for_each_prefix(column, prefix, visitor)
+            }
+
+            fn snapshot(&self) -> Box<dyn fluxd_storage::ReadSnapshot> {
+                self.inner.snapshot()
+            }
+
+            fn write_batch(
+                &self,
+                batch: &fluxd_storage::WriteBatch,
+            ) -> Result<(), fluxd_storage::StoreError> {
+                self.inner.write_batch(batch)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-sim-lockfree-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let blocks_dir = dir.join("blocks");
+        fs::create_dir_all(&blocks_dir).expect("blocks dir");
+
+        let mempool = Arc::new(Mutex::new(Mempool::new(1024 * 1024)));
+        let checked_gets = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(MempoolLockCheckStore {
+            inner: fluxd_storage::memory::MemoryStore::new(),
+            mempool: Arc::clone(&mempool),
+            checked_gets: Arc::clone(&checked_gets),
+        });
+        let blocks = fluxd_chainstate::flatfiles::FlatFileStore::new(&blocks_dir, 16 * 1024 * 1024)
+            .expect("blocks");
+        let undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
+            &blocks_dir,
+            "undo",
+            16 * 1024 * 1024,
+        )
+        .expect("undo");
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            store,
+            blocks,
+            undo,
+            100,
+            fluxd_chainstate::state::ChainStateOptions::standard(),
+        );
+        let params = fluxd_consensus::params::chain_params(Network::Regtest);
+        let flags = ValidationFlags::default();
+        let genesis = crate::build_genesis_block(&params).expect("genesis");
+        let genesis_bytes = genesis.consensus_encode().expect("genesis bytes");
+        let mut hb = fluxd_storage::WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hb,
+                false,
+            )
+            .expect("header");
+        chainstate.commit_batch(hb).expect("commit header");
+        let b0 = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                true,
+                None,
+                None,
+                Some(genesis_bytes.as_slice()),
+                None,
+            )
+            .expect("connect genesis");
+        chainstate.commit_batch(b0).expect("commit genesis");
+
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x55u8; 32]).expect("sk");
+        let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+        let spk = {
+            let h = hash160(&pk);
+            let mut s = vec![0x76, 0xa9, 0x14];
+            s.extend_from_slice(&h);
+            s.extend_from_slice(&[0x88, 0xac]);
+            s
+        };
+
+        // Insert unconfirmed parent tx in mempool.
+        let parent_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x66u8; 32],
+                    index: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 20_000_000,
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let parent_txid = parent_tx.txid().expect("parent txid");
+        let parent_raw = parent_tx.consensus_encode().expect("parent raw");
+        let parent_size = parent_raw.len();
+        mempool
+            .lock()
+            .unwrap()
+            .insert(crate::mempool::MempoolEntry {
+                txid: parent_txid,
+                tx: parent_tx,
+                raw: parent_raw,
+                time: 1_700_000_000,
+                height: 0,
+                fee: 1_000,
+                value_in: 20_001_000,
+                modified_size: parent_size,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints: vec![OutPoint {
+                    hash: [0x66u8; 32],
+                    index: 0,
+                }],
+                parents: Vec::new(),
+                sigops: 1,
+            })
+            .expect("insert parent");
+
+        // Build and sign child tx spending the mempool parent output.
+        let mut child_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: parent_txid,
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 19_990_000,
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let digest = signature_hash(
+            &child_tx,
+            Some(0),
+            &spk,
+            20_000_000,
+            SighashType(SIGHASH_ALL),
+            0,
+        )
+        .unwrap();
+        let mut sig = secp.sign_ecdsa(&Message::from_digest(digest), &sk);
+        sig.normalize_s();
+        let mut sig_bytes = sig.serialize_der().to_vec();
+        sig_bytes.push(SIGHASH_ALL as u8);
+        let mut script_sig = Vec::new();
+        script_sig.push(sig_bytes.len() as u8);
+        script_sig.extend_from_slice(&sig_bytes);
+        script_sig.push(pk.len() as u8);
+        script_sig.extend_from_slice(&pk);
+        child_tx.vin[0].script_sig = script_sig;
+
+        let child_hex = hex_bytes(&child_tx.consensus_encode().unwrap());
+        let mempool_policy = MempoolPolicy::standard(100, true);
+        checked_gets.store(0, Ordering::Relaxed);
+
+        let res = rpc_simulatetransaction(
+            &chainstate,
+            mempool.as_ref(),
+            &mempool_policy,
+            &flags,
+            vec![json!(child_hex)],
+            &params,
+        )
+        .expect("rpc simulatetransaction mempool parent");
+        assert!(
+            checked_gets.load(Ordering::Relaxed) > 0,
+            "expected chainstate storage reads during simulation"
+        );
+        assert_eq!(res["verdict"], json!("WOULD_ACCEPT"));
+        assert_eq!(res["consensus_valid"], json!(true));
+        assert_eq!(res["standard_valid"], json!(true));
+        assert_eq!(res["fee_zat"], json!(10_000));
+        assert_eq!(res["inputs"][0]["prevout_source"], json!("mempool"));
+        assert_eq!(res["inputs"][0]["vm_status"], json!("PASS"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

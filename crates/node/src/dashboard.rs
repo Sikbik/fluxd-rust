@@ -45,13 +45,20 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     backend: Backend,
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
+    esplora_enabled: bool,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| format!("dashboard bind failed: {err}"))?;
     let bound_addr = listener.local_addr().unwrap_or(addr);
-    log_info!("Dashboard listening on http://{bound_addr} (Esplora API at /esplora/...)");
+    if esplora_enabled {
+        log_info!(
+            "Dashboard listening on http://{bound_addr} (Esplora API enabled at /esplora/...)"
+        );
+    } else {
+        log_info!("Dashboard listening on http://{bound_addr} (Esplora API disabled; pass --esplora to enable)");
+    }
     serve_dashboard_with_listener(
         listener,
         chainstate,
@@ -68,6 +75,7 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
         backend,
         start_time,
         esplora_ctx,
+        esplora_enabled,
         shutdown,
     )
     .await
@@ -90,6 +98,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
     backend: Backend,
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
+    esplora_enabled: bool,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let bound_addr = listener
@@ -150,6 +159,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
                 backend,
                 start_time,
                 esplora_ctx,
+                esplora_enabled,
             )
             .await
             {
@@ -222,11 +232,17 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     backend: Backend,
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
+    esplora_enabled: bool,
 ) -> Result<(), String> {
+    let max_body_bytes = if esplora_enabled {
+        MAX_ESPLORA_TX_BODY_BYTES
+    } else {
+        MAX_REQUEST_BYTES
+    };
     let parsed = match read_http_request_bounded(
         &mut stream,
         MAX_REQUEST_BYTES,
-        MAX_ESPLORA_TX_BODY_BYTES,
+        max_body_bytes,
         DASHBOARD_IO_TIMEOUT,
     )
     .await?
@@ -251,40 +267,42 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     let path = parsed.path.as_str();
     let query = parsed.query.clone();
 
-    let esplora_sub_path = if path == "/esplora" {
-        Some("/")
-    } else {
-        path.strip_prefix("/esplora/")
-    };
-    if let Some(sub_path) = esplora_sub_path {
-        let method_owned = parsed.method.clone();
-        let sub_path_owned = if sub_path.starts_with('/') {
-            sub_path.to_string()
+    if esplora_enabled {
+        let esplora_sub_path = if path == "/esplora" {
+            Some("/")
         } else {
-            format!("/{sub_path}")
+            path.strip_prefix("/esplora/")
         };
-        let req_body = parsed.body;
-        let resp = tokio::task::spawn_blocking(move || {
-            handle_esplora_route(
-                &method_owned,
-                &sub_path_owned,
-                &req_body,
-                esplora_ctx.as_ref(),
-            )
-        })
-        .await
-        .unwrap_or_else(|err| crate::electrum::EsploraResponse {
-            status: "500 Internal Server Error",
-            content_type: "text/plain; charset=utf-8",
-            body: format!("esplora task error: {err}"),
-        });
-        let response = build_response(resp.status, resp.content_type, &resp.body);
-        tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response))
+        if let Some(sub_path) = esplora_sub_path {
+            let method_owned = parsed.method.clone();
+            let sub_path_owned = if sub_path.starts_with('/') {
+                sub_path.to_string()
+            } else {
+                format!("/{sub_path}")
+            };
+            let req_body = parsed.body;
+            let resp = tokio::task::spawn_blocking(move || {
+                handle_esplora_route(
+                    &method_owned,
+                    &sub_path_owned,
+                    &req_body,
+                    esplora_ctx.as_ref(),
+                )
+            })
             .await
-            .map_err(|_| "dashboard write timed out".to_string())?
-            .map_err(|err| err.to_string())?;
-        let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.shutdown()).await;
-        return Ok(());
+            .unwrap_or_else(|err| crate::electrum::EsploraResponse {
+                status: "500 Internal Server Error",
+                content_type: "text/plain; charset=utf-8",
+                body: format!("esplora task error: {err}"),
+            });
+            let response = build_response(resp.status, resp.content_type, &resp.body);
+            tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response))
+                .await
+                .map_err(|_| "dashboard write timed out".to_string())?
+                .map_err(|err| err.to_string())?;
+            let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.shutdown()).await;
+            return Ok(());
+        }
     }
 
     let is_html = matches!((method, path), ("GET", "/") | ("GET", "/index.html"));
@@ -914,6 +932,8 @@ mod tests {
             chain_params: Arc::clone(&params),
             tx_announce,
             block_announce,
+            header_cp_cache: Arc::new(crate::electrum::HeaderCheckpointCache::default()),
+            touched_cache: Arc::new(crate::electrum::TouchedScripthashCache::default()),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -937,6 +957,7 @@ mod tests {
             Backend::Memory,
             Instant::now(),
             Arc::clone(&esplora_ctx),
+            false,
             shutdown_rx,
         ));
 
@@ -1085,6 +1106,34 @@ mod tests {
         let (reb_hdrs, _) = http_get(addr, "evil.example:8080", "/api/pon/status").await;
         assert!(reb_hdrs.starts_with("HTTP/1.1 403 Forbidden\r\n"));
 
+        // 7. Esplora routes return 404 Not Found by default unless opted in with --esplora
+        for disabled_esplora in ["/esplora", "/esplora/blocks/tip/height", "/esplora/mempool"] {
+            let (eh, _) = http_get(addr, &host, disabled_esplora).await;
+            assert!(
+                eh.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "esplora route {disabled_esplora} must return 404 when disabled, got: {eh}"
+            );
+        }
+        {
+            use tokio::io::AsyncReadExt;
+            let mut post_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            post_stream
+                .write_all(
+                    format!(
+                        "POST /esplora/tx HTTP/1.1\r\nHost: {host}\r\nContent-Length: 4\r\n\r\n0000"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut post_resp = String::new();
+            post_stream.read_to_string(&mut post_resp).await.unwrap();
+            assert!(
+                post_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "POST /esplora/tx must return 404 when disabled, got: {post_resp}"
+            );
+        }
+
         let _ = shutdown_tx.send(true);
         srv.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1208,6 +1257,8 @@ mod tests {
             chain_params: Arc::clone(&params),
             tx_announce,
             block_announce,
+            header_cp_cache: Arc::new(crate::electrum::HeaderCheckpointCache::default()),
+            touched_cache: Arc::new(crate::electrum::TouchedScripthashCache::default()),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1221,7 +1272,7 @@ mod tests {
         let peer_registry = Arc::new(PeerRegistry::default());
         let start_time = Instant::now();
 
-        // Spawn a short-lived server loop handling 3 requests.
+        // Spawn a short-lived server loop handling 3 requests with Esplora explicitly opted in.
         let srv = tokio::spawn(async move {
             for _ in 0..3 {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -1242,6 +1293,7 @@ mod tests {
                     Backend::Memory,
                     start_time,
                     Arc::clone(&esplora_ctx),
+                    true,
                 )
                 .await
                 .unwrap();

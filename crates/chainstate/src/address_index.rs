@@ -110,6 +110,21 @@ impl<S: KeyValueStore> AddressIndex<S> {
         }
         Ok(outpoints)
     }
+
+    pub fn for_each_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+        visitor: &mut dyn FnMut(OutPoint) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut adapter = |key: &[u8], _value: &[u8]| {
+            let Some(outpoint) = outpoint_from_key(key) else {
+                return Ok(());
+            };
+            visitor(outpoint)
+        };
+        self.store
+            .for_each_prefix(Column::AddressOutpoint, script_hash, &mut adapter)
+    }
 }
 
 fn normalized_p2pk_hash(script_pubkey: &[u8]) -> Option<Hash256> {
