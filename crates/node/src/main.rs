@@ -54,6 +54,7 @@ mod p2p;
 mod p2p_server;
 mod peer_book;
 mod pon_minter;
+pub mod pq_timelock;
 pub mod pq_vault;
 mod rpc;
 mod socks5;

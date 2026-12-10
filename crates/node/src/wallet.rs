@@ -646,10 +646,27 @@ impl Wallet {
                     ))));
                 }
             };
+        let staged_pq_timelock = match crate::pq_timelock::stage_encrypt_pq_timelock_unlocked(
+            &data_dir,
+            self.network,
+            &key,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                drop(staged_pq);
+                secrets.zeroize();
+                let mut key = key;
+                key.zeroize();
+                return Err(WalletError::Io(std::io::Error::other(format!(
+                    "failed to encrypt pq timelock vaults: {err}"
+                ))));
+            }
+        };
         let staged_ssp =
             match crate::ssp::stage_encrypt_ssp_vault_unlocked(&data_dir, self.network, &key) {
                 Ok(staged) => staged,
                 Err(err) => {
+                    drop(staged_pq_timelock);
                     drop(staged_pq);
                     secrets.zeroize();
                     let mut key = key;
@@ -669,6 +686,7 @@ impl Wallet {
         self.lock_inner();
         if let Err(err) = self.save() {
             drop(staged_ssp);
+            drop(staged_pq_timelock);
             drop(staged_pq);
             self.encrypted_secrets = None;
             let _ = self.apply_secrets_blob(&secrets);
@@ -682,6 +700,25 @@ impl Wallet {
             Ok(c) => c,
             Err(err) => {
                 drop(staged_ssp);
+                drop(staged_pq_timelock);
+                if let Some(prev_bytes) = prev_wallet_bytes {
+                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
+                }
+                self.encrypted_secrets = None;
+                let _ = self.apply_secrets_blob(&secrets);
+                secrets.zeroize();
+                let mut key = key;
+                key.zeroize();
+                return Err(WalletError::Io(err));
+            }
+        };
+        let committed_pq_timelock = match staged_pq_timelock.map(|s| s.commit()).transpose() {
+            Ok(c) => c,
+            Err(err) => {
+                drop(staged_ssp);
+                if let Some(pq) = committed_pq {
+                    let _ = pq.rollback();
+                }
                 if let Some(prev_bytes) = prev_wallet_bytes {
                     let _ = write_private_file_atomic(&self.path, &prev_bytes);
                 }
@@ -694,6 +731,9 @@ impl Wallet {
             }
         };
         if let Err(err) = staged_ssp.map(|s| s.commit()).transpose() {
+            if let Some(tl) = committed_pq_timelock {
+                let _ = tl.rollback();
+            }
             if let Some(pq) = committed_pq {
                 let _ = pq.rollback();
             }
@@ -795,6 +835,24 @@ impl Wallet {
                 ))));
             }
         };
+        let staged_pq_timelock = match crate::pq_timelock::stage_reencrypt_pq_timelock_unlocked(
+            &data_dir,
+            self.network,
+            &old_key,
+            &new_key,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                drop(staged_pq);
+                let mut old_key = old_key;
+                old_key.zeroize();
+                let mut new_key = new_key;
+                new_key.zeroize();
+                return Err(WalletError::Io(std::io::Error::other(format!(
+                    "failed to re-encrypt pq timelock vaults: {err}"
+                ))));
+            }
+        };
         let staged_ssp = match crate::ssp::stage_reencrypt_ssp_vault_unlocked(
             &data_dir,
             self.network,
@@ -803,6 +861,7 @@ impl Wallet {
         ) {
             Ok(staged) => staged,
             Err(err) => {
+                drop(staged_pq_timelock);
                 drop(staged_pq);
                 let mut old_key = old_key;
                 old_key.zeroize();
@@ -829,6 +888,7 @@ impl Wallet {
 
         if let Err(err) = self.save() {
             drop(staged_ssp);
+            drop(staged_pq_timelock);
             drop(staged_pq);
             self.encrypted_secrets = Some(prev);
             if let Some(key) = self.unlocked_key.as_mut() {
@@ -846,6 +906,29 @@ impl Wallet {
             Ok(c) => c,
             Err(err) => {
                 drop(staged_ssp);
+                drop(staged_pq_timelock);
+                if let Some(prev_bytes) = prev_wallet_bytes {
+                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
+                }
+                self.encrypted_secrets = Some(prev);
+                if let Some(key) = self.unlocked_key.as_mut() {
+                    key.zeroize();
+                }
+                self.unlocked_key = prev_unlocked_key;
+                let mut old_key = old_key;
+                old_key.zeroize();
+                let mut new_key = new_key;
+                new_key.zeroize();
+                return Err(WalletError::Io(err));
+            }
+        };
+        let committed_pq_timelock = match staged_pq_timelock.map(|s| s.commit()).transpose() {
+            Ok(c) => c,
+            Err(err) => {
+                drop(staged_ssp);
+                if let Some(pq) = committed_pq {
+                    let _ = pq.rollback();
+                }
                 if let Some(prev_bytes) = prev_wallet_bytes {
                     let _ = write_private_file_atomic(&self.path, &prev_bytes);
                 }
@@ -862,6 +945,9 @@ impl Wallet {
             }
         };
         if let Err(err) = staged_ssp.map(|s| s.commit()).transpose() {
+            if let Some(tl) = committed_pq_timelock {
+                let _ = tl.rollback();
+            }
             if let Some(pq) = committed_pq {
                 let _ = pq.rollback();
             }

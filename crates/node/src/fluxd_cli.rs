@@ -392,6 +392,8 @@ fn is_string_only_rpc_param(method: &str, index: usize) -> bool {
         | "importaddress" => matches!(index, 0 | 1),
         "verifymessage" => matches!(index, 0..=2),
         "sendtoaddress" => matches!(index, 0 | 2 | 3),
+        "createpqinheritancevault" | "createpqclawbackvault" => matches!(index, 1..=3),
+        "spendpqtimelockvault" => matches!(index, 0..=2 | 4 | 5),
         _ => false,
     }
 }
@@ -3040,6 +3042,22 @@ mod tests {
         }
 
         // Heuristic coercion remains active for other methods/positions.
+        assert_eq!(
+            parse_rpc_param_for_method("createpqinheritancevault", 0, "2500000"),
+            json!(2500000)
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("createpqinheritancevault", 3, "12345"),
+            Value::String("12345".to_string())
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("spendpqtimelockvault", 3, "10000"),
+            json!(10000)
+        );
+        assert_eq!(
+            parse_rpc_param_for_method("spendpqtimelockvault", 5, "00001234"),
+            Value::String("00001234".to_string())
+        );
         assert_eq!(
             parse_rpc_param_for_method("getblockhash", 0, "100"),
             json!(100)
