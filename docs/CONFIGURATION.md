@@ -9,9 +9,11 @@ and how they affect behavior.
   - `fjall` is the default persistent store.
   - `memory` is non-persistent and only intended for testing.
 - `--node-mode full|lite`
-  - `full` (default) stores full block/undo flatfiles and maintains all secondary indexes.
+  - `full` (default) stores full block/undo flatfiles; secondary explorer indexes (`--txindex`,
+    `--spentindex`, `--addressindex`, `--timestampindex`) and BIP 157/158 compact block filters
+    (`--blockfilterindex`) are opt-in and off by default.
   - `lite` enables aggressive pruning of on-disk flatfiles (blocks + undo) and disables
-    disk-heavy secondary indexes (txindex/spentindex/address/timestamp + stored headers).
+    disk-heavy secondary indexes (txindex/spentindex/address/timestamp/blockfilter + stored headers).
   - `lite` mode is intended for transaction relay and tip-focused operation; historical RPCs will
     be limited and peers may receive `notfound` for pruned blocks.
 - `--data-dir PATH`
@@ -72,6 +74,9 @@ Currently supported keys:
 - `torpassword` (optional `HASHEDPASSWORD` credential for Tor ControlPort authentication)
 - `torcookie` (optional explicit path to Tor's `SAFECOOKIE` auth cookie file)
 - `proxy` (`host:port`; explicit SOCKS5 proxy for all outbound P2P with RFC 1929 stream isolation; disables clearnet DNS seeds, external-IP gossip, remote SSP relay calls, and clearnet shielded param downloads)
+- `explorer` / `insightexplorer` (`1|0`; enables `txindex`, `spentindex`, `addressindex`, `timestampindex`, and `blockfilterindex`)
+- `txindex`, `spentindex`, `addressindex`, `timestampindex` (`1|0`; optional secondary indexes, off by default)
+- `blockfilterindex` (`1|0|basic`; enables BIP 157/158 basic compact block filter index, advertises `NODE_COMPACT_FILTERS`, serves `getcfilters`/`getcfheaders`/`getcfcheckpt` over P2P, and enables `getblockfilter` RPC; off by default)
 - `lite` / `prune` (`1|0` or MB; enables lightweight pruned node mode)
 - `daemon` (`1|0`; starts plain `fluxd-rust start` in background mode when not running under systemd / `--headless`)
 - `rpcuser`, `rpcpassword`
@@ -295,6 +300,17 @@ Endpoints:
   - Start the node with `--explorer` (or `--txindex --addressindex`) for confirmed transaction lookups and scripthash/address queries; without those indexes enabled, affected endpoints return a clear error rather than scanning the full UTXO set.
 - Privacy note:
   - When `--tor` privacy mode is enabled, bind `--electrum-addr`, `--esplora-addr`, and `--dashboard-addr` to loopback (`127.0.0.1`); binding to a non-loopback address logs a startup warning.
+
+## Secondary indexes & BIP 157/158 compact block filters
+
+- `--explorer` (alias: `--insightexplorer`) - enable all Insight block-explorer indexes (`txindex`, `spentindex`, `addressindex`, `timestampindex`) and `blockfilterindex`.
+- `--txindex`, `--spentindex`, `--addressindex`, `--timestampindex` - enable individual secondary indexes (off by default).
+- `--blockfilterindex` (also accepts `-blockfilterindex=1` / `-blockfilterindex=basic` or `blockfilterindex=1` in `flux.conf`)
+  - Builds and maintains BIP 158 basic compact block filters (`Column::BlockFilter`) and chained BIP 157 filter headers (`Column::BlockFilterHeader`) atomically during block connect/disconnect.
+  - Advertises the `NODE_COMPACT_FILTERS` (`1 << 6`) service bit in P2P `version` handshakes, serves `getcfilters`, `getcfheaders`, and `getcfcheckpt` to light clients, and enables the `getblockfilter <blockhash> [filtertype]` RPC.
+  - Off by default with zero DB schema changes for existing nodes.
+- `--reindex-txindex`, `--reindex-spentindex`, `--reindex-addressindex`, `--reindex-blockfilterindex`
+  - Selectively rebuild an individual secondary index from local block flatfiles under `--data-dir/blocks` (requires full mode, not `--lite`).
 
 ## Maintenance modes
 

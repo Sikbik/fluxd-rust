@@ -330,3 +330,99 @@ fn fjall_options_and_sealed_memtables_telemetry() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fjall_block_filter_columns_roundtrip_durability_and_cold_budget() {
+    let opts = fluxd_storage::fjall::FjallOptions {
+        memtable_bytes: Some(64 * 1024 * 1024),
+        ..Default::default()
+    };
+    assert_eq!(
+        opts.memtable_size_for_column(Column::BlockFilter),
+        2 * 1024 * 1024
+    );
+    assert_eq!(
+        opts.memtable_size_for_column(Column::BlockFilterHeader),
+        2 * 1024 * 1024
+    );
+
+    let mut dir = std::env::temp_dir();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    dir.push(format!("fluxd_fjall_bf_{}_{nanos}", std::process::id()));
+
+    let block_hash_a = [0x11u8; 32];
+    let block_hash_b = [0x22u8; 32];
+    let filter_a = vec![0x02, 0xde, 0xad, 0xbe, 0xef];
+    let header_a = [0x33u8; 64];
+    let filter_b = vec![0x01, 0xca, 0xfe];
+    let header_b = [0x44u8; 64];
+
+    {
+        let store = FjallStore::open(&dir).expect("open");
+        let mut batch = WriteBatch::new();
+        batch.put(Column::BlockFilter, block_hash_a, filter_a.clone());
+        batch.put(Column::BlockFilterHeader, block_hash_a, header_a);
+        batch.put(Column::BlockFilter, block_hash_b, filter_b.clone());
+        batch.put(Column::BlockFilterHeader, block_hash_b, header_b);
+        store.write_batch(&batch).expect("write filter batch");
+
+        let mut rollback = WriteBatch::new();
+        rollback.delete(Column::BlockFilter, block_hash_b);
+        rollback.delete(Column::BlockFilterHeader, block_hash_b);
+        store.write_batch(&rollback).expect("rollback block_b");
+        store.sync().expect("sync");
+    }
+
+    {
+        let reopened = FjallStore::open(&dir).expect("reopen");
+        assert_eq!(
+            reopened
+                .get(Column::BlockFilter, &block_hash_a)
+                .expect("get filter a"),
+            Some(filter_a)
+        );
+        assert_eq!(
+            reopened
+                .get(Column::BlockFilterHeader, &block_hash_a)
+                .expect("get header a"),
+            Some(header_a.to_vec())
+        );
+        assert_eq!(
+            reopened
+                .get(Column::BlockFilter, &block_hash_b)
+                .expect("get filter b"),
+            None
+        );
+        assert_eq!(
+            reopened
+                .get(Column::BlockFilterHeader, &block_hash_b)
+                .expect("get header b"),
+            None
+        );
+    }
+
+    // Selective reset must wipe only the requested filter columns.
+    let reset_opts = fluxd_storage::fjall::FjallOptions {
+        reset_columns: vec![Column::BlockFilter, Column::BlockFilterHeader],
+        ..Default::default()
+    };
+    let reset = FjallStore::open_with_options(&dir, reset_opts).expect("reopen with reset");
+    assert_eq!(
+        reset
+            .get(Column::BlockFilter, &block_hash_a)
+            .expect("after reset filter"),
+        None
+    );
+    assert_eq!(
+        reset
+            .get(Column::BlockFilterHeader, &block_hash_a)
+            .expect("after reset header"),
+        None
+    );
+    drop(reset);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

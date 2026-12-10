@@ -25,7 +25,19 @@ const READ_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
 const READ_BUF_COMPACT_THRESHOLD: usize = 64 * 1024;
 const READ_BUF_CHUNK_RESERVE: usize = 64 * 1024;
 pub const NODE_NETWORK: u64 = 1;
+/// BIP 157 compact block filter serving bit (1 << 6).
+pub const NODE_COMPACT_FILTERS: u64 = 1 << 6;
 pub const NODE_NETWORK_LIMITED: u64 = 1 << 10;
+/// BIP 157 basic filter type (`0x00`).
+pub const BIP157_FILTER_TYPE_BASIC: u8 = 0x00;
+/// Maximum number of filters per BIP 157 `getcfilters` request.
+pub const BIP157_MAX_CFILTERS_RANGE: u32 = 1_000;
+/// Maximum number of filter headers per BIP 157 `getcfheaders` request.
+pub const BIP157_MAX_CFHEADERS_RANGE: u32 = 2_000;
+/// Block height stride between BIP 157 `cfcheckpt` filter header checkpoints.
+pub const BIP157_CFCHECKPT_INTERVAL: u32 = 1_000;
+#[allow(dead_code)]
+const MAX_CFCHECKPT_HEADERS: usize = 100_000;
 pub const MSG_TX: u32 = 1;
 pub const MSG_BLOCK: u32 = 2;
 /// Flux v9.1.0 BIP 152 compact block inv type (11; type 4 is MSG_SPORK on Flux).
@@ -1028,6 +1040,247 @@ impl Peer {
         let payload = build_sendcmpct_payload(high_bandwidth, version);
         self.send_message("sendcmpct", &payload).await
     }
+
+    #[cfg(test)]
+    pub async fn send_getcfilters(&mut self, req: &GetCFilters) -> Result<(), String> {
+        let payload = build_getcfilters_payload(req);
+        self.send_message("getcfilters", &payload).await
+    }
+
+    #[cfg(test)]
+    pub async fn send_getcfheaders(&mut self, req: &GetCFHeaders) -> Result<(), String> {
+        let payload = build_getcfheaders_payload(req);
+        self.send_message("getcfheaders", &payload).await
+    }
+
+    #[cfg(test)]
+    pub async fn send_getcfcheckpt(&mut self, req: &GetCFCheckpt) -> Result<(), String> {
+        let payload = build_getcfcheckpt_payload(req);
+        self.send_message("getcfcheckpt", &payload).await
+    }
+}
+
+/// BIP 157 `getcfilters` request payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GetCFilters {
+    pub filter_type: u8,
+    pub start_height: u32,
+    pub stop_hash: fluxd_consensus::Hash256,
+}
+
+/// BIP 157 `cfilter` response payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CFilter {
+    pub filter_type: u8,
+    pub block_hash: fluxd_consensus::Hash256,
+    pub filter: Vec<u8>,
+}
+
+/// BIP 157 `getcfheaders` request payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GetCFHeaders {
+    pub filter_type: u8,
+    pub start_height: u32,
+    pub stop_hash: fluxd_consensus::Hash256,
+}
+
+/// BIP 157 `cfheaders` response payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CFHeaders {
+    pub filter_type: u8,
+    pub stop_hash: fluxd_consensus::Hash256,
+    pub prev_filter_header: fluxd_consensus::Hash256,
+    pub filter_hashes: Vec<fluxd_consensus::Hash256>,
+}
+
+/// BIP 157 `getcfcheckpt` request payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GetCFCheckpt {
+    pub filter_type: u8,
+    pub stop_hash: fluxd_consensus::Hash256,
+}
+
+/// BIP 157 `cfcheckpt` response payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CFCheckpt {
+    pub filter_type: u8,
+    pub stop_hash: fluxd_consensus::Hash256,
+    pub filter_headers: Vec<fluxd_consensus::Hash256>,
+}
+
+#[allow(dead_code)]
+pub fn build_getcfilters_payload(msg: &GetCFilters) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(37);
+    encoder.write_u8(msg.filter_type);
+    encoder.write_u32_le(msg.start_height);
+    encoder.write_hash_le(&msg.stop_hash);
+    encoder.into_inner()
+}
+
+pub fn parse_getcfilters(payload: &[u8]) -> Result<GetCFilters, String> {
+    let mut decoder = Decoder::new(payload);
+    let filter_type = decoder.read_u8().map_err(|err| err.to_string())?;
+    let start_height = decoder.read_u32_le().map_err(|err| err.to_string())?;
+    let stop_hash = decoder.read_hash_le().map_err(|err| err.to_string())?;
+    if !decoder.is_empty() {
+        return Err("trailing bytes in getcfilters payload".to_string());
+    }
+    Ok(GetCFilters {
+        filter_type,
+        start_height,
+        stop_hash,
+    })
+}
+
+pub fn build_cfilter_payload(msg: &CFilter) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(38 + msg.filter.len());
+    encoder.write_u8(msg.filter_type);
+    encoder.write_hash_le(&msg.block_hash);
+    encoder.write_varint(msg.filter.len() as u64);
+    encoder.write_bytes(&msg.filter);
+    encoder.into_inner()
+}
+
+#[allow(dead_code)]
+pub fn parse_cfilter(payload: &[u8]) -> Result<CFilter, String> {
+    let mut decoder = Decoder::new(payload);
+    let filter_type = decoder.read_u8().map_err(|err| err.to_string())?;
+    let block_hash = decoder.read_hash_le().map_err(|err| err.to_string())?;
+    let filter_len = decoder.read_varint().map_err(|err| err.to_string())?;
+    let filter_len =
+        usize::try_from(filter_len).map_err(|_| "cfilter length overflow".to_string())?;
+    if filter_len > MAX_PAYLOAD_SIZE {
+        return Err("cfilter payload too large".to_string());
+    }
+    let filter = decoder
+        .read_bytes(filter_len)
+        .map_err(|err| err.to_string())?;
+    if !decoder.is_empty() {
+        return Err("trailing bytes in cfilter payload".to_string());
+    }
+    Ok(CFilter {
+        filter_type,
+        block_hash,
+        filter,
+    })
+}
+
+#[allow(dead_code)]
+pub fn build_getcfheaders_payload(msg: &GetCFHeaders) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(37);
+    encoder.write_u8(msg.filter_type);
+    encoder.write_u32_le(msg.start_height);
+    encoder.write_hash_le(&msg.stop_hash);
+    encoder.into_inner()
+}
+
+pub fn parse_getcfheaders(payload: &[u8]) -> Result<GetCFHeaders, String> {
+    let mut decoder = Decoder::new(payload);
+    let filter_type = decoder.read_u8().map_err(|err| err.to_string())?;
+    let start_height = decoder.read_u32_le().map_err(|err| err.to_string())?;
+    let stop_hash = decoder.read_hash_le().map_err(|err| err.to_string())?;
+    if !decoder.is_empty() {
+        return Err("trailing bytes in getcfheaders payload".to_string());
+    }
+    Ok(GetCFHeaders {
+        filter_type,
+        start_height,
+        stop_hash,
+    })
+}
+
+pub fn build_cfheaders_payload(msg: &CFHeaders) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(74 + msg.filter_hashes.len().saturating_mul(32));
+    encoder.write_u8(msg.filter_type);
+    encoder.write_hash_le(&msg.stop_hash);
+    encoder.write_hash_le(&msg.prev_filter_header);
+    encoder.write_varint(msg.filter_hashes.len() as u64);
+    for hash in &msg.filter_hashes {
+        encoder.write_hash_le(hash);
+    }
+    encoder.into_inner()
+}
+
+#[allow(dead_code)]
+pub fn parse_cfheaders(payload: &[u8]) -> Result<CFHeaders, String> {
+    let mut decoder = Decoder::new(payload);
+    let filter_type = decoder.read_u8().map_err(|err| err.to_string())?;
+    let stop_hash = decoder.read_hash_le().map_err(|err| err.to_string())?;
+    let prev_filter_header = decoder.read_hash_le().map_err(|err| err.to_string())?;
+    let count = decoder.read_varint().map_err(|err| err.to_string())?;
+    let count = usize::try_from(count).map_err(|_| "cfheaders count overflow".to_string())?;
+    if count > BIP157_MAX_CFHEADERS_RANGE as usize {
+        return Err("cfheaders count exceeds BIP 157 limit".to_string());
+    }
+    let mut filter_hashes = Vec::with_capacity(decoder.bounded_capacity(count, 32));
+    for _ in 0..count {
+        filter_hashes.push(decoder.read_hash_le().map_err(|err| err.to_string())?);
+    }
+    if !decoder.is_empty() {
+        return Err("trailing bytes in cfheaders payload".to_string());
+    }
+    Ok(CFHeaders {
+        filter_type,
+        stop_hash,
+        prev_filter_header,
+        filter_hashes,
+    })
+}
+
+#[allow(dead_code)]
+pub fn build_getcfcheckpt_payload(msg: &GetCFCheckpt) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(33);
+    encoder.write_u8(msg.filter_type);
+    encoder.write_hash_le(&msg.stop_hash);
+    encoder.into_inner()
+}
+
+pub fn parse_getcfcheckpt(payload: &[u8]) -> Result<GetCFCheckpt, String> {
+    let mut decoder = Decoder::new(payload);
+    let filter_type = decoder.read_u8().map_err(|err| err.to_string())?;
+    let stop_hash = decoder.read_hash_le().map_err(|err| err.to_string())?;
+    if !decoder.is_empty() {
+        return Err("trailing bytes in getcfcheckpt payload".to_string());
+    }
+    Ok(GetCFCheckpt {
+        filter_type,
+        stop_hash,
+    })
+}
+
+pub fn build_cfcheckpt_payload(msg: &CFCheckpt) -> Vec<u8> {
+    let mut encoder = Encoder::with_capacity(42 + msg.filter_headers.len().saturating_mul(32));
+    encoder.write_u8(msg.filter_type);
+    encoder.write_hash_le(&msg.stop_hash);
+    encoder.write_varint(msg.filter_headers.len() as u64);
+    for header in &msg.filter_headers {
+        encoder.write_hash_le(header);
+    }
+    encoder.into_inner()
+}
+
+#[allow(dead_code)]
+pub fn parse_cfcheckpt(payload: &[u8]) -> Result<CFCheckpt, String> {
+    let mut decoder = Decoder::new(payload);
+    let filter_type = decoder.read_u8().map_err(|err| err.to_string())?;
+    let stop_hash = decoder.read_hash_le().map_err(|err| err.to_string())?;
+    let count = decoder.read_varint().map_err(|err| err.to_string())?;
+    let count = usize::try_from(count).map_err(|_| "cfcheckpt count overflow".to_string())?;
+    if count > MAX_CFCHECKPT_HEADERS {
+        return Err("cfcheckpt count too large".to_string());
+    }
+    let mut filter_headers = Vec::with_capacity(decoder.bounded_capacity(count, 32));
+    for _ in 0..count {
+        filter_headers.push(decoder.read_hash_le().map_err(|err| err.to_string())?);
+    }
+    if !decoder.is_empty() {
+        return Err("trailing bytes in cfcheckpt payload".to_string());
+    }
+    Ok(CFCheckpt {
+        filter_type,
+        stop_hash,
+        filter_headers,
+    })
 }
 
 pub fn build_sendcmpct_payload(high_bandwidth: bool, version: u64) -> Vec<u8> {
@@ -1744,6 +1997,102 @@ mod tests {
         let lite_info = parse_version(&lite).expect("parse lite version");
         assert_eq!(lite_info.services, NODE_NETWORK_LIMITED);
         assert_eq!(lite_info.services & NODE_NETWORK, 0);
+        assert_eq!(lite_info.services & NODE_COMPACT_FILTERS, 0);
+
+        let cf = build_version_payload(100, true, NODE_NETWORK | NODE_COMPACT_FILTERS);
+        let cf_info = parse_version(&cf).expect("parse compact filter version");
+        assert_eq!(cf_info.services, NODE_NETWORK | NODE_COMPACT_FILTERS);
+        assert_ne!(cf_info.services & NODE_COMPACT_FILTERS, 0);
+    }
+
+    #[test]
+    fn bip157_wire_messages_roundtrip_and_reject_invalid_payloads() {
+        // 1. getcfilters
+        let req_filters = GetCFilters {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 42_000,
+            stop_hash: [0x11; 32],
+        };
+        let raw = build_getcfilters_payload(&req_filters);
+        assert_eq!(raw.len(), 37);
+        assert_eq!(
+            parse_getcfilters(&raw).expect("parse getcfilters"),
+            req_filters
+        );
+        let mut bad = raw.clone();
+        bad.push(0x00);
+        assert!(parse_getcfilters(&bad).is_err());
+        assert!(parse_getcfilters(&raw[..36]).is_err());
+
+        // 2. cfilter
+        let cfilter = CFilter {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            block_hash: [0x22; 32],
+            filter: vec![0x03, 0xde, 0xad, 0xbe, 0xef],
+        };
+        let raw = build_cfilter_payload(&cfilter);
+        assert_eq!(parse_cfilter(&raw).expect("parse cfilter"), cfilter);
+        let mut bad = raw.clone();
+        bad.push(0xff);
+        assert!(parse_cfilter(&bad).is_err());
+        assert!(parse_cfilter(&raw[..raw.len() - 1]).is_err());
+
+        // 3. getcfheaders
+        let req_headers = GetCFHeaders {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 100,
+            stop_hash: [0x33; 32],
+        };
+        let raw = build_getcfheaders_payload(&req_headers);
+        assert_eq!(raw.len(), 37);
+        assert_eq!(
+            parse_getcfheaders(&raw).expect("parse getcfheaders"),
+            req_headers
+        );
+        let mut bad = raw.clone();
+        bad.push(0x01);
+        assert!(parse_getcfheaders(&bad).is_err());
+
+        // 4. cfheaders (including oversized > 2000 count rejection)
+        let cfheaders = CFHeaders {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: [0x44; 32],
+            prev_filter_header: [0x55; 32],
+            filter_hashes: vec![[0x66; 32], [0x77; 32], [0x88; 32]],
+        };
+        let raw = build_cfheaders_payload(&cfheaders);
+        assert_eq!(parse_cfheaders(&raw).expect("parse cfheaders"), cfheaders);
+        let mut oversized_enc = Encoder::new();
+        oversized_enc.write_u8(BIP157_FILTER_TYPE_BASIC);
+        oversized_enc.write_hash_le(&[0x44; 32]);
+        oversized_enc.write_hash_le(&[0x55; 32]);
+        oversized_enc.write_varint(u64::from(BIP157_MAX_CFHEADERS_RANGE) + 1);
+        assert!(parse_cfheaders(&oversized_enc.into_inner()).is_err());
+
+        // 5. getcfcheckpt
+        let req_checkpt = GetCFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: [0x99; 32],
+        };
+        let raw = build_getcfcheckpt_payload(&req_checkpt);
+        assert_eq!(raw.len(), 33);
+        assert_eq!(
+            parse_getcfcheckpt(&raw).expect("parse getcfcheckpt"),
+            req_checkpt
+        );
+        assert!(parse_getcfcheckpt(&raw[..32]).is_err());
+
+        // 6. cfcheckpt
+        let cfcheckpt = CFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: [0xaa; 32],
+            filter_headers: vec![[0xbb; 32], [0xcc; 32]],
+        };
+        let raw = build_cfcheckpt_payload(&cfcheckpt);
+        assert_eq!(parse_cfcheckpt(&raw).expect("parse cfcheckpt"), cfcheckpt);
+        let mut bad = raw.clone();
+        bad.push(0x00);
+        assert!(parse_cfcheckpt(&bad).is_err());
     }
 
     #[test]

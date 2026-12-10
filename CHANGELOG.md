@@ -15,3 +15,4 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **Drop-In CLI and Telemetry:** Control the node with a drop-in JSON-RPC command-line client, local HTTP dashboard, Prometheus metrics, and ZMQ notifications.
 - **Contributor and Safety Guidelines:** Document consensus parity, fail-closed Tor privacy, wallet lock-ordering, verification commands, and release-note rules in repository guidelines.
 - **Built-In Electrum and Esplora Server:** Run an embedded Electrum 1.4 TCP server and Esplora REST API directly from the node for lightweight wallet and explorer queries.
+- **Compact Block Filters (BIP 157 and BIP 158):** Enable optional `--blockfilterindex` storage, peer serving for light clients, offline index rebuilding, and the `getblockfilter` RPC.

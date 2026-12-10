@@ -147,6 +147,19 @@ Undo entries are pruned as the chain advances to retain only the most recent
 - `AnchorSapling` - Sapling anchor roots (keys only; values are empty) for existence checks.
 - `NullifierSprout`, `NullifierSapling` - spent nullifier sets.
 
+## BlockFilter & BlockFilterHeader (BIP 157/158)
+
+Optional index enabled via `--blockfilterindex` / `blockfilterindex=1` (or `--explorer`). Off by default; adding these columns does not alter `db_schema_version` for existing databases.
+
+- `BlockFilter`:
+  - Key: `block_hash` (32 bytes)
+  - Value: raw BIP 158 basic Golomb-Rice compact block filter bytes (`CompactSize(N) || bitstream`)
+- `BlockFilterHeader`:
+  - Key: `block_hash` (32 bytes)
+  - Value: 64 bytes (`filter_hash (32 bytes) || filter_header (32 bytes)`), where `filter_hash = sha256d(filter_bytes)` and `filter_header = sha256d(filter_hash || prev_filter_header)` (`prev_filter_header = [0u8; 32]` at genesis).
+
+Maintained atomically in `connect_block` / rolled back in `disconnect_block`, served over P2P (`getcfilters`, `getcfheaders`, `getcfcheckpt`) and RPC (`getblockfilter`), and selectively rebuildable from flatfiles via `--reindex-blockfilterindex`.
+
 ## Meta
 
 - `best_header` / `best_block` hashes
