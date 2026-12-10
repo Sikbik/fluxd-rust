@@ -23,6 +23,7 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **Post Quantum Time-Locked Inheritance and Clawback Vaults:** Create, track, alarm on, and spend mainnet-compatible P2SH inheritance and anti-theft clawback vaults enforced with BIP 65 time locks, offline recovery kits, and wallet-encrypted storage.
 - **Transaction Dry-Run Simulator:** Dry-run raw transactions through the real consensus script interpreter, sigop accounting, coinbase maturity, locktime, and mempool policy checks without mutating chainstate or broadcasting, via the `simulatetransaction` JSON-RPC method and `fluxd-rust tx simulate` (with offline prevout override support).
 - **Air-Gapped Animated QR Cold Signer:** Inspect, sign, and finalize standard P2PKH, Post Quantum Hash Vault, and 2-of-2 P2SH transactions offline via `fluxd-rust cold` using multi-part CRC-32 verified `FXQR` codes, paired with `exportunsignedtx` and `importsignedqr` RPCs and animated multi-frame QR playback in the terminal UI.
+- **Built-In Local PoN Explorer and Mempool Visualizer:** Upgrade the local HTTP dashboard into a self-contained offline block explorer featuring a live Proof-of-Nodes slot countdown ring, clickable block train, FluxNode tier and locked collateral breakdown, mempool fee-rate histogram, local search for heights, hashes, and transparent addresses, and strict Content-Security-Policy hardening with zero external requests.
 
 ### Updated
 
