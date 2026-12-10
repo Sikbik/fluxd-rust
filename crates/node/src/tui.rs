@@ -60,6 +60,10 @@ use crate::fee_estimator::FeeEstimator;
 use crate::mempool::Mempool;
 use crate::mempool::MempoolPolicy;
 use crate::p2p::{NetTotals, PeerKind, PeerRegistry, TransportVersion};
+use crate::splash::{
+    self, SplashCache, SplashPaletteMode, SplashRenderParams, SPLASH_DURATION,
+    SPLASH_FRAME_INTERVAL,
+};
 use crate::stats::{self, HeaderMetrics, MempoolMetrics, StatsSnapshot, SyncMetrics};
 use crate::wallet::{SaplingAddressInfo, TransparentAddressInfo, Wallet};
 use crate::watchtower::{
@@ -71,8 +75,6 @@ use crate::{Backend, Store};
 const HISTORY_SAMPLES: usize = 900;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const UI_TICK: Duration = Duration::from_millis(250);
-const SPLASH_DURATION: Duration = Duration::from_millis(1650);
-const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(55);
 const QUIT_CONFIRM_TTL: Duration = Duration::from_secs(5);
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const TOAST_MAX_VISIBLE: usize = 3;
@@ -216,168 +218,6 @@ impl WalletMode {
 enum WalletPane {
     Addresses,
     Transactions,
-}
-
-/// Official Flux mark vector geometry (`viewBox="0 0 30.71 30.71"`, brand badge `#2b61d1`).
-const FLUX_SVG_VIEWBOX: f64 = 30.71;
-const FLUX_SVG_CENTER: f64 = 15.355;
-
-/// Top chevron roof (`Path_74`).
-const FLUX_POLY_ROOF: &[(f64, f64)] = &[
-    (24.05, 10.53),
-    (24.05, 12.58),
-    (20.33, 10.43),
-    (19.33, 9.85),
-    (18.33, 10.43),
-    (13.59, 13.17),
-    (12.59, 13.75),
-    (12.59, 15.00),
-    (10.74, 13.90),
-    (9.74, 13.32),
-    (8.74, 13.90),
-    (7.00, 14.89),
-    (7.00, 10.53),
-    (15.52, 5.62),
-];
-
-/// Large right-center hexagon (`Path_75`).
-const FLUX_POLY_BIG_HEX: &[(f64, f64)] = &[
-    (24.05, 14.91),
-    (24.05, 20.38),
-    (19.32, 23.11),
-    (14.59, 20.38),
-    (14.59, 14.91),
-    (19.33, 12.18),
-];
-
-/// Small lower-left hexagon (`Path_76`).
-const FLUX_POLY_SMALL_HEX: &[(f64, f64)] = &[
-    (12.46, 17.22),
-    (12.46, 20.37),
-    (9.73, 21.94),
-    (7.00, 20.37),
-    (7.00, 17.22),
-    (9.72, 15.65),
-];
-
-/// Bottom-center diagonal facet (`Path_73`).
-const FLUX_POLY_BOTTOM: &[(f64, f64)] = &[
-    (17.29, 24.27),
-    (15.53, 25.27),
-    (11.75, 23.09),
-    (13.47, 22.09),
-    (13.54, 22.09),
-];
-
-fn point_in_polygon(x: f64, y: f64, poly: &[(f64, f64)]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    let mut j = n.saturating_sub(1);
-    for i in 0..n {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn blend_rgb(bg: (f64, f64, f64), fg: (f64, f64, f64), alpha: f64) -> (f64, f64, f64) {
-    let a = alpha.clamp(0.0, 1.0);
-    (
-        bg.0 + (fg.0 - bg.0) * a,
-        bg.1 + (fg.1 - bg.1) * a,
-        bg.2 + (fg.2 - bg.2) * a,
-    )
-}
-
-/// Evaluates one MSAA-antialiased pixel of the official Flux logo at normalized `(nx, ny)` in `[0, 1]`.
-fn sample_official_flux_pixel(px: usize, py: usize, size: usize, progress: f64) -> Color {
-    const BG: (f64, f64, f64) = (9.0, 13.0, 20.0);
-    const MSAA: usize = 4;
-
-    let circle_t = smoothstep(0.00, 0.30, progress);
-    let active_radius = FLUX_SVG_CENTER * (0.20 + 0.80 * circle_t);
-    let active_radius_sq = active_radius * active_radius;
-
-    let roof_a = smoothstep(0.18, 0.44, progress);
-    let small_hex_a = smoothstep(0.32, 0.56, progress);
-    let big_hex_a = smoothstep(0.42, 0.68, progress);
-    let bottom_a = smoothstep(0.52, 0.76, progress);
-    let shimmer_pos = if progress > 0.58 {
-        ((progress - 0.58) / 0.42) * 1.6 - 0.3
-    } else {
-        -10.0
-    };
-
-    let mut acc = (0.0f64, 0.0f64, 0.0f64);
-    let inv_size = FLUX_SVG_VIEWBOX / size as f64;
-    let sub_step = 1.0 / MSAA as f64;
-
-    for sy in 0..MSAA {
-        let vy = (py as f64 + (sy as f64 + 0.5) * sub_step) * inv_size;
-        let dy = vy - FLUX_SVG_CENTER;
-        for sx in 0..MSAA {
-            let vx = (px as f64 + (sx as f64 + 0.5) * sub_step) * inv_size;
-            let dx = vx - FLUX_SVG_CENTER;
-
-            let mut c = BG;
-            if dx * dx + dy * dy <= active_radius_sq {
-                // Official Flux Blue `#2b61d1` (43, 97, 209) with subtle top-left directional depth.
-                let nx = vx / FLUX_SVG_VIEWBOX;
-                let ny = vy / FLUX_SVG_VIEWBOX;
-                let shade = ((nx * 0.45 + ny * 0.55) - 0.5).clamp(-0.5, 0.5);
-                let blue = (
-                    (43.0 - shade * 20.0).clamp(24.0, 68.0),
-                    (97.0 - shade * 30.0).clamp(64.0, 128.0),
-                    (209.0 - shade * 36.0).clamp(164.0, 238.0),
-                );
-                c = blend_rgb(c, blue, circle_t);
-
-                // Official 4 white Flux geometric pieces with staged assembly reveal.
-                let piece_alpha = if roof_a > 0.0 && point_in_polygon(vx, vy, FLUX_POLY_ROOF) {
-                    roof_a
-                } else if big_hex_a > 0.0 && point_in_polygon(vx, vy, FLUX_POLY_BIG_HEX) {
-                    big_hex_a
-                } else if small_hex_a > 0.0 && point_in_polygon(vx, vy, FLUX_POLY_SMALL_HEX) {
-                    small_hex_a
-                } else if bottom_a > 0.0 && point_in_polygon(vx, vy, FLUX_POLY_BOTTOM) {
-                    bottom_a
-                } else {
-                    0.0
-                };
-
-                if piece_alpha > 0.0 {
-                    c = blend_rgb(c, (248.0, 251.0, 255.0), piece_alpha);
-                }
-
-                // Subtle diagonal specular sheen sweeping once the mark assembles.
-                let diag = nx * 0.55 + ny * 0.45;
-                let dist = (diag - shimmer_pos).abs();
-                if dist < 0.14 {
-                    let sheen = (1.0 - dist / 0.14) * (if piece_alpha > 0.0 { 0.35 } else { 0.24 });
-                    c = blend_rgb(c, (215.0, 240.0, 255.0), sheen);
-                }
-            }
-            acc.0 += c.0;
-            acc.1 += c.1;
-            acc.2 += c.2;
-        }
-    }
-
-    let inv_samples = 1.0 / (MSAA * MSAA) as f64;
-    Color::Rgb(
-        (acc.0 * inv_samples).round().clamp(0.0, 255.0) as u8,
-        (acc.1 * inv_samples).round().clamp(0.0, 255.0) as u8,
-        (acc.2 * inv_samples).round().clamp(0.0, 255.0) as u8,
-    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -632,10 +472,6 @@ fn style_key() -> Style {
 
 fn style_accent() -> Style {
     fg(th().accent)
-}
-
-fn style_title() -> Style {
-    fg_bold(th().text)
 }
 
 fn style_error() -> Style {
@@ -6594,6 +6430,7 @@ struct TuiState {
     last_ctrl_c: Option<Instant>,
     confirm_quit_until: Option<Instant>,
     splash_started_at: Option<Instant>,
+    splash_cache: Option<SplashCache>,
     toasts: VecDeque<Toast>,
     toasted_wallet_status: Option<String>,
     toasted_setup_status: Option<String>,
@@ -6727,6 +6564,7 @@ impl TuiState {
             last_ctrl_c: None,
             confirm_quit_until: None,
             splash_started_at: Some(Instant::now()),
+            splash_cache: None,
             toasts: VecDeque::new(),
             toasted_wallet_status: None,
             toasted_setup_status: None,
@@ -7338,12 +7176,14 @@ impl TuiState {
     fn finish_splash_if_elapsed(&mut self) -> bool {
         if self.splash_started_at.is_some() && !self.splash_active() {
             self.splash_started_at = None;
+            self.splash_cache = None;
             return true;
         }
         false
     }
 
     fn dismiss_splash(&mut self) -> bool {
+        self.splash_cache = None;
         self.splash_started_at.take().is_some()
     }
 
@@ -10556,150 +10396,23 @@ fn startup_stage_index(state: &TuiState) -> usize {
     }
 }
 
-fn luminance(color: Color) -> u32 {
-    match color {
-        Color::Rgb(r, g, b) => {
-            (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000
-        }
-        _ => 0,
-    }
-}
-
-fn adapt_color(color: Color) -> Color {
-    match color {
-        Color::Rgb(r, g, b) => rgb(r, g, b),
-        other => other,
-    }
-}
-
-fn draw_startup_splash(frame: Frame<'_, '_>, state: &TuiState, progress: f64) {
-    let area = frame.area();
-    let theme = th();
-
-    // Square logo raster, two vertical pixels per terminal row.
-    let logo_px: usize = if area.height >= 32 && area.width >= 44 {
-        36
-    } else if area.height >= 24 && area.width >= 34 {
-        28
-    } else if area.height >= 18 && area.width >= 24 {
-        18
-    } else {
-        0
+fn draw_startup_splash(frame: Frame<'_, '_>, state: &mut TuiState, progress: f64) {
+    let mode = match color_mode() {
+        ColorMode::TrueColor => SplashPaletteMode::TrueColor,
+        ColorMode::Ansi256 => SplashPaletteMode::Ansi256,
+        ColorMode::Mono => SplashPaletteMode::Mono,
     };
-    let logo_rows = logo_px / 2;
-    let content_height = logo_rows as u16 + 8;
-    let top = area.y + area.height.saturating_sub(content_height) / 2;
-    let mut y = top;
-
-    if logo_px > 0 {
-        let mut logo_lines: Vec<Line<'static>> = Vec::with_capacity(logo_rows);
-        for row in 0..logo_rows {
-            let mut spans: Vec<Span<'static>> = Vec::with_capacity(logo_px);
-            for px in 0..logo_px {
-                let top_px = sample_official_flux_pixel(px, row * 2, logo_px, progress);
-                let bottom_px = sample_official_flux_pixel(px, row * 2 + 1, logo_px, progress);
-                if is_mono() {
-                    // High-contrast monochrome: bright geometry as solid blocks, disc as shade.
-                    let lit = |color: Color| luminance(color) > 170;
-                    let glyph = match (lit(top_px), lit(bottom_px)) {
-                        (true, true) => "█",
-                        (true, false) => "▀",
-                        (false, true) => "▄",
-                        (false, false) => {
-                            if luminance(top_px) > 40 || luminance(bottom_px) > 40 {
-                                "░"
-                            } else {
-                                " "
-                            }
-                        }
-                    };
-                    spans.push(Span::raw(glyph));
-                } else {
-                    spans.push(Span::styled(
-                        "▀",
-                        Style::default()
-                            .fg(adapt_color(top_px))
-                            .bg(adapt_color(bottom_px)),
-                    ));
-                }
-            }
-            logo_lines.push(Line::from(spans).alignment(Alignment::Center));
-        }
-        let rect = Rect::new(area.x, y, area.width, logo_rows as u16);
-        render_lines(frame, rect, logo_lines, style_base());
-        y += logo_rows as u16 + 1;
-    }
-
-    let row = |frame: Frame<'_, '_>, line: Line<'static>, y: &mut u16| {
-        if *y < area.bottom() {
-            render_lines(
-                frame,
-                Rect::new(area.x, *y, area.width, 1),
-                vec![line],
-                style_base(),
-            );
-        }
-        *y += 1;
+    let stage_index = startup_stage_index(state);
+    let startup_status = state.startup_status.as_deref();
+    let params = SplashRenderParams {
+        progress,
+        stage_index,
+        startup_status,
+        version: env!("CARGO_PKG_VERSION"),
+        mode,
+        map_rgb: rgb,
     };
-
-    let full_title = "F L U X D - R U S T";
-    let reveal = ((progress * 1.9).clamp(0.0, 1.0) * full_title.len() as f64).round() as usize;
-    let visible_title: String = full_title.chars().take(reveal).collect();
-    row(frame, centered_line(visible_title, style_title()), &mut y);
-    row(
-        frame,
-        centered_line(
-            format!(
-                "Pure-Rust Flux Node  ·  v{}  ·  Protocol 170021",
-                env!("CARGO_PKG_VERSION")
-            ),
-            style_accent(),
-        ),
-        &mut y,
-    );
-    y += 1;
-
-    // Stage tracker.
-    const STAGES: [&str; 4] = ["Database", "Params", "Network", "Ready"];
-    let current = startup_stage_index(state);
-    let mut stage_spans: Vec<Span<'static>> = Vec::new();
-    for (idx, name) in STAGES.iter().enumerate() {
-        if idx > 0 {
-            stage_spans.push(Span::styled(" ── ", style_faint()));
-        }
-        let (dot, style) = if idx < current {
-            ("● ", fg(theme.success))
-        } else if idx == current {
-            ("◉ ", fg_bold(theme.accent))
-        } else {
-            ("○ ", style_faint())
-        };
-        stage_spans.push(Span::styled(format!("{dot}{name}"), style));
-    }
-    row(
-        frame,
-        Line::from(stage_spans).alignment(Alignment::Center),
-        &mut y,
-    );
-
-    let bar_width = area.width.saturating_sub(8).min(46) as usize;
-    let bar = Line::from(render_block_gauge(progress, bar_width, theme.accent))
-        .alignment(Alignment::Center);
-    row(frame, bar, &mut y);
-
-    let status_text = state
-        .startup_status
-        .clone()
-        .unwrap_or_else(|| "Ready: launching dashboard...".to_string());
-    row(
-        frame,
-        Line::from(vec![
-            Span::styled(status_text, style_muted()),
-            Span::styled("   ·   press any key to skip", style_faint()),
-        ])
-        .alignment(Alignment::Center),
-        &mut y,
-    );
+    splash::draw_emerald_splash(frame, &mut state.splash_cache, &params);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

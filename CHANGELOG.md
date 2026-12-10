@@ -28,3 +28,4 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 ### Updated
 
 - **Project Branding and Documentation:** Replace the repository README banner with a custom emerald medallion Flux logo, add standalone logo and social preview assets, and refresh the banner steady-state RAM metric to 288 MiB.
+- **Emerald Medallion TUI Startup Splash:** Replace the startup splash with a 30 FPS half-block emerald medallion renderer featuring brushed dark-titanium bezel lighting, dual-arc emerald ring ignition, staggered 3D beveled crystal Flux shards, diagonal specular sweep, fixed-width wordmark reveal, and a sub-cell emerald gradient progress bar.
