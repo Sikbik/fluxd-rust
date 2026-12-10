@@ -9,9 +9,11 @@ and how they affect behavior.
   - `fjall` is the default persistent store.
   - `memory` is non-persistent and only intended for testing.
 - `--node-mode full|lite`
-  - `full` (default) stores full block/undo flatfiles and maintains all secondary indexes.
+  - `full` (default) stores full block/undo flatfiles; secondary explorer indexes (`--txindex`,
+    `--spentindex`, `--addressindex`, `--timestampindex`) and BIP 157/158 compact block filters
+    (`--blockfilterindex`) are opt-in and off by default.
   - `lite` enables aggressive pruning of on-disk flatfiles (blocks + undo) and disables
-    disk-heavy secondary indexes (txindex/spentindex/address/timestamp + stored headers).
+    disk-heavy secondary indexes (txindex/spentindex/address/timestamp/blockfilter + stored headers).
   - `lite` mode is intended for transaction relay and tip-focused operation; historical RPCs will
     be limited and peers may receive `notfound` for pruned blocks.
 - `--data-dir PATH`
@@ -19,10 +21,14 @@ and how they affect behavior.
   - Layout:
     - `db/` - Fjall keyspace.
     - `blocks/` - flatfile block store.
+    - `assumeutxo-verify/` - isolated temporary verification store while background AssumeUTXO validation is active (automatically removed once verified).
     - `peers.dat` - persisted peer address manager (success/fail stats, last-seen, last-height).
+    - `onion_peers.dat` - isolated Tor v3 `.onion` peer book learned via BIP 155 `addrv2` (Tor/proxy mode only; mode `0600`).
+    - `onion_v3_private_key` - persistent Ed25519-V3 Tor hidden service key created by `--tor-listen` (mode `0600`).
     - `banlist.dat` - persisted peer bans (best-effort).
     - `mempool.dat` - persisted mempool transactions (when enabled).
     - `fee_estimates.dat` - persisted fee estimator samples (when enabled).
+    - `watchtower.json` - persisted FluxNode watchtower targets added via RPC (mode `0600`).
     - `rpc.cookie` - RPC auth cookie when not using `--rpc-user`/`--rpc-pass`.
 - `--conf PATH`
   - Config file path (default: `<data-dir>/flux.conf`).
@@ -65,7 +71,20 @@ Currently supported keys:
 - `port` (TCP port for inbound P2P listener)
 - `externalip` (public IPv4/IPv6 to advertise to clearnet P2P peers; ignored under `tor`/`proxy`)
 - `tor` (`1|0`; fail-closed Tor SOCKS5 privacy mode auto-detecting `127.0.0.1:9050` / `9150`)
+- `torlisten` (`1|0`; implies `tor=1`, binds inbound P2P strictly to `127.0.0.1`, registers a persistent Tor v3 hidden service via ControlPort, and participates in the BIP 155 `addrv2` `.onion` mesh)
+- `torcontrol` (`host:port`; Tor ControlPort endpoint for `torlisten=1`, default `127.0.0.1:9051`; must be loopback `127.0.0.1` or `::1` unless `allowremotetorcontrol=1`)
+- `allowremotetorcontrol` (`1|0`; explicitly permits non-loopback `torcontrol` endpoints, default `0`; use only over a trusted encrypted tunnel)
+- `torallownullauth` (`1|0`; explicitly permits unauthenticated `NULL` Tor ControlPort auth, default `0`)
+- `torpasswordfile` (path to file containing Tor ControlPort `HASHEDPASSWORD` credential; bounded read, zeroized on drop, and preferred over `torpassword`)
+- `torpassword` (optional `HASHEDPASSWORD` credential for Tor ControlPort authentication; prefer `torpasswordfile` or `SAFECOOKIE`)
+- `torcookie` (optional explicit path to Tor's `SAFECOOKIE` auth cookie file)
+- `allownonloopbackintor` (`1|0`; explicitly permits non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `tor=1` or `proxy=` is active, default `0`)
+- `v2transport` (`1|0`; enables opportunistic v2 encrypted P2P transport using ephemeral compressed secp256k1 ECDH, HKDF-SHA256, and ChaCha20-Poly1305 AEAD framing, default `1`)
+- `v2only` (`1|0`; requires v2 encrypted P2P transport for all peers with no v1 cleartext fallback, default `0`)
 - `proxy` (`host:port`; explicit SOCKS5 proxy for all outbound P2P with RFC 1929 stream isolation; disables clearnet DNS seeds, external-IP gossip, remote SSP relay calls, and clearnet shielded param downloads)
+- `explorer` / `insightexplorer` (`1|0`; enables `txindex`, `spentindex`, `addressindex`, `timestampindex`, and `blockfilterindex`)
+- `txindex`, `spentindex`, `addressindex`, `timestampindex` (`1|0`; optional secondary indexes, off by default)
+- `blockfilterindex` (`1|0|basic`; enables BIP 157/158 basic compact block filter index, advertises `NODE_COMPACT_FILTERS`, serves `getcfilters`/`getcfheaders`/`getcfcheckpt` over P2P, and enables `getblockfilter` RPC; off by default)
 - `lite` / `prune` (`1|0` or MB; enables lightweight pruned node mode)
 - `daemon` (`1|0`; starts plain `fluxd-rust start` in background mode when not running under systemd / `--headless`)
 - `rpcuser`, `rpcpassword`
@@ -75,7 +94,14 @@ Currently supported keys:
 - `logformat` (`text|json`)
 - `logtimestamps` (`1|0`)
 - `addnode` (repeatable; `ip`/`ip:port` or `host`/`host:port`)
+- `assumeutxocheckpoint` (repeatable; `<height>:<blockhash>:<file_sha256>[:<state_commitment>]` pinned AssumeUTXO snapshot checkpoint)
+- `watchfluxnode` (repeatable; `<txid>:<vout>`, `<ip>[:port]`, `<t-address>`, or `<label>=<spec>`)
+- `watchwebhook` (HTTPS webhook URL for watchtower alerts; loopback `http://` allowed for local relays; under `tor`/`proxy`, only literal loopback IPs `127.0.0.1` and `[::1]` are allowed)
+- `watchwebhookformat` (`auto|discord|slack|generic`; default `auto`)
+- `watchconfirmwarnblocks` (blocks remaining before confirmation expiry triggers a warning; default `60`)
 - `mineraddress` (default coinbase/miner address for `getblocktemplate`)
+- `electrumaddr` (`host:port`; enables built-in Electrum 1.4 JSON-RPC TCP server; maps to `--electrum-addr`)
+- `esploraaddr` (`host:port`; enables standalone Esplora-compatible REST API server; maps to `--esplora-addr`)
 - `testnet=1` / `regtest=1` (network selection; CLI `--network ...` overrides)
 
 RPC allowlist notes:
@@ -181,6 +207,18 @@ RPC defaults:
 
 - `--p2p-addr IP:PORT` - bind address for inbound P2P connections (default: `0.0.0.0:<net p2p port>`).
 - `--no-p2p-listen` - disable inbound P2P listener (useful for running multiple local instances).
+- `--tor` - route all outbound P2P through a local Tor SOCKS5 proxy (`127.0.0.1:9050` / `9150`, fail-closed).
+- `--tor-listen` - automatically create/reload a persistent Tor v3 hidden service via Tor ControlPort (`ADD_ONION`), bind inbound P2P strictly to `127.0.0.1`, and exchange `.onion` peers via BIP 155 `addrv2` (implies `--tor`).
+- `--tor-control IP:PORT` - Tor ControlPort address for `--tor-listen` (default: `127.0.0.1:9051`; restricted to loopback `127.0.0.1` or `::1` unless `--allow-remote-tor-control` is set).
+- `--allow-remote-tor-control` - explicitly allow a non-loopback `--tor-control` endpoint (use only over a trusted tunnel so ControlPort credentials and onion private keys never cross cleartext networks).
+- `--tor-allow-null-auth` - explicitly opt in to unauthenticated `NULL` Tor ControlPort authentication (disabled by default; `SAFECOOKIE` and `HASHEDPASSWORD` are preferred).
+- `--tor-password-file PATH` - read the Tor ControlPort `HASHEDPASSWORD` credential from a file (4 KiB max, zeroized on drop, preferred over `--tor-password`).
+- `--tor-password PASS` - Tor ControlPort `HASHEDPASSWORD` credential (optional; prefer `--tor-password-file` or `SAFECOOKIE` to avoid exposing credentials in process listings).
+- `--tor-cookie PATH` - explicit path to Tor's `SAFECOOKIE` authentication cookie file (optional).
+- `--allow-non-loopback-in-tor` - explicitly allow non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `--tor` or `--proxy` is active (refused by default).
+- `--v2transport` / `--no-v2transport` - enable or disable opportunistic v2 encrypted P2P transport (default: enabled). Inspired by BIP 324, this transport uses ephemeral 33-byte compressed secp256k1 ECDH + RFC 5869 HKDF-SHA256 + forward-secret ChaCha20-Poly1305 AEAD packet framing (rekeying every 224 packets), with automatic v1 cleartext fallback for legacy Flux peers. Because ephemeral keys use standard compressed secp256k1 encoding rather than ElligatorSwift (planned as a future enhancement), it protects confidentiality and integrity against passive eavesdroppers but does not disguise traffic shape against active DPI; use `--tor` when traffic obfuscation is required.
+- `--v2-only` - require v2 encrypted P2P transport for all peers and refuse v1 cleartext fallback.
+- `--proxy IP:PORT` - explicit SOCKS5 proxy for all outbound P2P (fail-closed).
 - `--addnode HOST[:PORT]` - add a manual peer (repeatable; can also be set via `flux.conf` `addnode=...`).
 - `--maxconnections N` - maximum total peer connections (inbound + outbound) (default: 125).
 - `--getdata-batch N` - max blocks per getdata request (default: 128).
@@ -259,12 +297,75 @@ If you do not specify user/pass, the daemon writes `rpc.cookie` into `--data-dir
 
 Endpoints:
 - `/` - HTML dashboard.
-- `/stats` - JSON stats.
+- `/stats` - JSON stats (intentionally omits `local_onion` so an unauthenticated endpoint cannot link a clearnet IP to the node's `.onion` hidden service; use authenticated `getnetworkinfo` RPC or the in-process TUI to inspect `local_onion`).
 - `/metrics` - Prometheus-style plaintext metrics (derived from `/stats`).
 - `/healthz` - simple liveness probe.
+- `/esplora/...` - Esplora-compatible REST API mounted alongside the dashboard (see below).
+
+## Light-wallet servers (Electrum & Esplora)
+
+- `--electrum-addr IP:PORT` (`flux.conf`: `electrumaddr=IP:PORT`)
+  - Opt-in built-in Electrum Protocol 1.4 JSON-RPC TCP server (for example `127.0.0.1:50001`).
+  - Supports single and batch JSON-RPC 2.0 requests (capped at 64 items per batch, 256 KiB max line length), header & scripthash subscriptions, transaction lookup/merkle proof/broadcast, fee estimation, and mempool fee histograms.
+- `--esplora-addr IP:PORT` (`flux.conf`: `esploraaddr=IP:PORT`)
+  - Optional standalone Esplora-compatible HTTP REST server (also mounted under `/esplora/...` whenever `--dashboard-addr` is enabled).
+  - Endpoints:
+    - `GET /blocks/tip/height`, `GET /blocks/tip/hash`, `GET /block/:hash`, `GET /block-height/:height`
+    - `GET /tx/:txid`, `GET /tx/:txid/hex`, `GET /tx/:txid/status`, `POST /tx`
+    - `GET /address/:address`, `GET /address/:address/utxo`, `GET /address/:address/txs`
+    - `GET /scripthash/:scripthash`, `GET /scripthash/:scripthash/utxo`, `GET /scripthash/:scripthash/txs`
+    - `GET /fee-estimates`, `GET /mempool`
+- Index requirements:
+  - Start the node with `--explorer` (or `--txindex --addressindex`) for confirmed transaction lookups and scripthash/address queries; without those indexes enabled, affected endpoints return a clear error rather than scanning the full UTXO set.
+- Privacy note:
+  - When `--tor` or `--proxy` privacy mode is enabled, `--electrum-addr`, `--esplora-addr`, and `--dashboard-addr` must bind to loopback (`127.0.0.1` or `[::1]`). Binding to a non-loopback address is refused at startup unless `--allow-non-loopback-in-tor` (`allownonloopbackintor=1`) is explicitly set.
+
+## Secondary indexes & BIP 157/158 compact block filters
+
+- `--explorer` (alias: `--insightexplorer`) - enable all Insight block-explorer indexes (`txindex`, `spentindex`, `addressindex`, `timestampindex`) and `blockfilterindex`.
+- `--txindex`, `--spentindex`, `--addressindex`, `--timestampindex` - enable individual secondary indexes (off by default).
+- `--blockfilterindex` (also accepts `-blockfilterindex=1` / `-blockfilterindex=basic` or `blockfilterindex=1` in `flux.conf`)
+  - Builds and maintains BIP 158 basic compact block filters (`Column::BlockFilter`) and chained BIP 157 filter headers (`Column::BlockFilterHeader`) atomically during block connect/disconnect.
+  - Advertises the `NODE_COMPACT_FILTERS` (`1 << 6`) service bit in P2P `version` handshakes, serves `getcfilters`, `getcfheaders`, and `getcfcheckpt` to light clients, and enables the `getblockfilter <blockhash> [filtertype]` RPC.
+  - Off by default with zero DB schema changes for existing nodes.
+- `--reindex-txindex`, `--reindex-spentindex`, `--reindex-addressindex`, `--reindex-blockfilterindex`
+  - Selectively rebuild an individual secondary index from local block flatfiles under `--data-dir/blocks` (requires full mode, not `--lite`).
+
+## FluxNode Watchtower
+
+Monitor your FluxNode fleet directly from the local deterministic FluxNode list without external APIs:
+
+- `--watch-fluxnode SPEC` (repeatable; `flux.conf`: `watchfluxnode=...`)
+  - Accepts a collateral outpoint (`<txid>:<vout>`), FluxNode IP (`<ip>` or `<ip>:<port>`), payment address (`t1...`/`t3...`), or labeled target (`<label>=<spec>`).
+  - Targets added at runtime via `watchfluxnode "add" <target> [label]` are persisted atomically to `<data-dir>/watchtower.json` and merged with CLI/conf entries.
+- `--watch-webhook URL` (`flux.conf`: `watchwebhook=...`)
+  - Sends asynchronous JSON notifications (5-second timeout) on DOS entry, list removal, low confirmation TTL, payout receipt, PoN block minting, and recovery to confirmed status.
+  - Enforces `https://` for non-loopback endpoints (`http://127.0.0.1` / `http://[::1]` / `http://localhost` permitted for local relays).
+  - **Fail-closed under Tor/proxy:** when `--tor` or `--proxy` is active, only literal loopback IP addresses (`127.0.0.1` / `[::1]`) are accepted; non-loopback URLs and hostnames (including `localhost`) are refused to prevent OS DNS resolution and clearnet IP leaks.
+- `--watch-webhook-format auto|discord|slack|generic` (`flux.conf`: `watchwebhookformat=...`, default `auto`)
+  - Auto-detects Discord (`{"content": ...}`) and Slack (`{"text": ...}`) endpoints, falling back to structured JSON for generic/ntfy receivers.
+- `--watch-confirm-warn-blocks N` (`flux.conf`: `watchconfirmwarnblocks=...`, default `60`)
+  - Emits a `confirm_expiring_soon` alert when remaining confirmation blocks fall below `N` (`0` disables expiry warnings).
+
+RPC methods:
+- `watchfluxnode <"add"|"remove"|"list"|"status"> [target] [label]`
+- `getwatchtowerstatus`
 
 ## Maintenance modes
 
 - `--scan-flatfiles` - scan flatfiles for index mismatches, then exit.
 - `--scan-supply` - scan blocks in the local DB and print coinbase totals, then exit.
 - `--scan-fluxnodes` - scan fluxnode records in the local DB and print summary stats, then exit.
+
+## Snapshots and AssumeUTXO
+
+- `snapshot export <file>` - export a consistent `FLUXSNAP` v1 state snapshot and print `file_sha256`.
+- `snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>]`
+  - Imports a snapshot into an empty database while verifying the full-file SHA-256 checksum in a single pass.
+  - `--background-verify` activates AssumeUTXO mode: records the deterministic UTXO and FluxNode state commitment so the daemon serves tip sync, RPCs, and mempool immediately while validating blocks `0..=snapshot_height` from genesis in an isolated background store.
+  - Refuses unauthenticated imports under `--background-verify` unless `--expected-checksum` or a matching `--assumeutxo-checkpoint` is provided.
+- `--assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]`
+  - Repeatable operator-pinned AssumeUTXO checkpoint (also configurable via `assumeutxocheckpoint=` in `flux.conf`).
+- RPCs:
+  - `getchainstates` - inspect active chainstate status, `snapshot_blockhash`, `background_validation_height`, `background_validation_progress`, and verification status (`active_validating`, `verified`, or `mismatch`).
+  - `loadtxoutset <path> <expected_sha256> [background_verify=true]` - activate an authenticated snapshot over JSON-RPC into an empty database.

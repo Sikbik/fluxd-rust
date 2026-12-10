@@ -168,7 +168,9 @@ impl FjallOptions {
             | Column::Fluxnode
             | Column::FluxnodeKey
             | Column::FluxnodeDelegates
-            | Column::UnconnectedBlock => base.min(COLD_MEMTABLE_CAP_BYTES),
+            | Column::UnconnectedBlock
+            | Column::BlockFilter
+            | Column::BlockFilterHeader => base.min(COLD_MEMTABLE_CAP_BYTES),
         }
     }
 

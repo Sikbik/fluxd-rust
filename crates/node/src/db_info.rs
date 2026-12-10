@@ -59,6 +59,7 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
     let txindex_version = meta_u32(crate::TXINDEX_VERSION_KEY)?;
     let spentindex_version = meta_u32(crate::SPENTINDEX_VERSION_KEY)?;
     let addressindex_version = meta_u32(crate::ADDRESSINDEX_VERSION_KEY)?;
+    let blockfilterindex_version = meta_u32(crate::BLOCKFILTERINDEX_VERSION_KEY)?;
 
     let db_dir = data_dir.join("db");
     let blocks_dir = data_dir.join("blocks");
@@ -207,6 +208,8 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
             "expected_spentindex_version": crate::SPENTINDEX_VERSION,
             "addressindex_version": addressindex_version,
             "expected_addressindex_version": crate::ADDRESSINDEX_VERSION,
+            "blockfilterindex_version": blockfilterindex_version,
+            "expected_blockfilterindex_version": crate::BLOCKFILTERINDEX_VERSION,
         },
         "paths": {
             "data_dir": data_dir.display().to_string(),

@@ -11,3 +11,4 @@
 - [`OPERATIONS.md`](OPERATIONS.md) — production deployment, systemd service, snapshots, and maintenance.
 - [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) — common sync, networking, and operational issues.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — branching workflow (`development` → `main`), verification, and consensus guidelines.
+- [`CHANGELOG.md`](CHANGELOG.md) — `VERSION` and `CHANGELOG.md` release versioning rules and commands.

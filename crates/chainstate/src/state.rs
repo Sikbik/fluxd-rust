@@ -1044,6 +1044,7 @@ pub struct ChainStateOptions {
     pub index_spent: bool,
     pub index_address: bool,
     pub index_timestamp: bool,
+    pub block_filter_index: bool,
     pub prune_blocks: bool,
     pub prune_undo: bool,
 }
@@ -1053,7 +1054,8 @@ impl ChainStateOptions {
     /// keeps full block flatfiles (`data*.dat`) and headers, prunes dead historical
     /// undo flatfiles (`undo*.dat`) past the reorg window, and leaves heavy Insight
     /// explorer secondary indexes (`txindex`, `spentindex`, `addressindex`,
-    /// `timestampindex`) disabled until opted in via `--explorer` / `--txindex`.
+    /// `timestampindex`) and BIP 157/158 compact block filters (`block_filter_index`)
+    /// disabled until opted in via `--explorer` / `--txindex` / `--blockfilterindex`.
     pub const fn standard() -> Self {
         Self {
             store_block_headers: true,
@@ -1061,6 +1063,7 @@ impl ChainStateOptions {
             index_spent: false,
             index_address: false,
             index_timestamp: false,
+            block_filter_index: false,
             prune_blocks: false,
             prune_undo: true,
         }
@@ -1073,6 +1076,7 @@ impl ChainStateOptions {
             index_spent: true,
             index_address: true,
             index_timestamp: true,
+            block_filter_index: false,
             prune_blocks: false,
             prune_undo: true,
         }
@@ -1085,6 +1089,7 @@ impl ChainStateOptions {
             index_spent: false,
             index_address: false,
             index_timestamp: false,
+            block_filter_index: false,
             prune_blocks: true,
             prune_undo: true,
         }
@@ -3757,6 +3762,13 @@ impl<S: KeyValueStore> ChainState<S> {
             .iter()
             .map(|tx| tx.vout.len())
             .sum::<usize>();
+        let capture_filter_scripts =
+            self.options.block_filter_index && !dry_run && !(store_undo || run_script_checks);
+        let mut filter_spent_scripts: Vec<Vec<u8>> = if capture_filter_scripts {
+            Vec::with_capacity(estimated_inputs)
+        } else {
+            Vec::new()
+        };
         batch.reserve(
             estimated_inputs
                 .saturating_mul(4)
@@ -4224,6 +4236,8 @@ impl<S: KeyValueStore> ChainState<S> {
                             outpoint: prevout,
                             entry,
                         });
+                    } else if capture_filter_scripts && !entry.script_pubkey.is_empty() {
+                        filter_spent_scripts.push(entry.script_pubkey);
                     }
                 }
                 tx_value_in = tx_value_in
@@ -4881,6 +4895,45 @@ impl<S: KeyValueStore> ChainState<S> {
             index_time += index_start.elapsed();
         }
 
+        if self.options.block_filter_index {
+            let index_start = Instant::now();
+            let prev_filter_header = if height == 0 || block.header.prev_block == [0u8; 32] {
+                Some([0u8; 32])
+            } else {
+                self.block_filter_header(&block.header.prev_block)?
+                    .map(|(_, header)| header)
+            };
+            if let Some(prev_header) = prev_filter_header {
+                let spent_slices: Vec<&[u8]> = if capture_filter_scripts {
+                    filter_spent_scripts.iter().map(Vec::as_slice).collect()
+                } else {
+                    undo.spent
+                        .iter()
+                        .map(|spent| spent.entry.script_pubkey.as_slice())
+                        .collect()
+                };
+                let filter = crate::gcs_filter::BasicBlockFilter::from_block_with_script_slices(
+                    &block_hash,
+                    block,
+                    &spent_slices,
+                );
+                let filter_hash = filter.filter_hash();
+                let filter_header =
+                    crate::gcs_filter::compute_filter_header(&filter_hash, &prev_header);
+                let header_record =
+                    crate::gcs_filter::encode_filter_header_record(&filter_hash, &filter_header);
+                batch.put(Column::BlockFilter, block_hash, filter.content);
+                batch.put(Column::BlockFilterHeader, block_hash, header_record);
+            } else {
+                fluxd_log::log_warn!(
+                    "missing previous block filter header at height {} (prev {}); run --reindex-blockfilterindex to rebuild compact block filters",
+                    height,
+                    hash256_to_hex(&block.header.prev_block),
+                );
+            }
+            index_time += index_start.elapsed();
+        }
+
         let mut entry = header_entry;
         entry.status = status_with_block(entry.status);
         let index_start = Instant::now();
@@ -5177,6 +5230,13 @@ impl<S: KeyValueStore> ChainState<S> {
             ts_key.extend_from_slice(hash);
             batch.delete(Column::TimestampIndex, ts_key);
             batch.delete(Column::BlockTimestamp, hash);
+        }
+
+        if self.options.block_filter_index
+            || self.store.get(Column::BlockFilterHeader, hash)?.is_some()
+        {
+            batch.delete(Column::BlockFilter, hash);
+            batch.delete(Column::BlockFilterHeader, hash);
         }
 
         let (
@@ -6170,6 +6230,300 @@ impl<S: KeyValueStore> ChainState<S> {
         self.tx_index.get(txid).map_err(ChainStateError::from)
     }
 
+    /// Reads the stored BIP 157/158 basic filter header record `(filter_hash, filter_header)`
+    /// for `block_hash` without loading the filter body.
+    pub fn block_filter_header(
+        &self,
+        block_hash: &Hash256,
+    ) -> Result<Option<(Hash256, Hash256)>, ChainStateError> {
+        let Some(bytes) = self.store.get(Column::BlockFilterHeader, block_hash)? else {
+            return Ok(None);
+        };
+        let decoded = crate::gcs_filter::decode_filter_header_record(&bytes).ok_or(
+            ChainStateError::CorruptIndex("invalid block filter header entry"),
+        )?;
+        Ok(Some(decoded))
+    }
+
+    /// Reads the stored BIP 157/158 basic compact block filter and header chain tuple
+    /// `(filter_bytes, filter_hash, filter_header)` for `block_hash`.
+    pub fn block_filter(
+        &self,
+        block_hash: &Hash256,
+    ) -> Result<Option<(Vec<u8>, Hash256, Hash256)>, ChainStateError> {
+        let Some((filter_hash, filter_header)) = self.block_filter_header(block_hash)? else {
+            return Ok(None);
+        };
+        let Some(filter_bytes) = self.store.get(Column::BlockFilter, block_hash)? else {
+            return Ok(None);
+        };
+        Ok(Some((filter_bytes, filter_hash, filter_header)))
+    }
+
+    /// Rebuilds the BIP 157/158 basic compact block filter index (`Column::BlockFilter` and
+    /// `Column::BlockFilterHeader`) for the active chain from height `0` through `best_block`.
+    ///
+    /// Resolves spent prevout `scriptPubKey`s from `BlockUndo` when available, from `TxIndex`
+    /// when complete, or by tracking live unspent output scripts across the sequential flatfile
+    /// scan so standard full nodes without `txindex` or historical undo can rebuild offline.
+    pub fn rebuild_block_filter_index<F>(&self, mut on_progress: F) -> Result<u64, ChainStateError>
+    where
+        F: FnMut(i32, i32),
+    {
+        const COMMIT_BATCH_BLOCKS: usize = 500;
+        const TX_SCRIPT_CACHE_CAP: usize = 50_000;
+        const BLOCK_READ_CACHE_CAP: usize = 64;
+
+        let Some(best) = self.index.best_block()? else {
+            return Ok(0);
+        };
+        if best.height < 0 {
+            return Ok(0);
+        }
+
+        // Probe whether txindex covers the active chain (genesis + mid + tip) before using the
+        // bounded-memory txindex resolution path; otherwise replay live unspent scripts from
+        // genesis so nodes with `txindex=0` and pruned undo can still rebuild cleanly.
+        let txindex_has_height = |h: i32| -> Result<bool, ChainStateError> {
+            let Some(hash) = self.index.height_hash(h)? else {
+                return Ok(false);
+            };
+            let Some(loc) = self.block_location(&hash)? else {
+                return Ok(false);
+            };
+            let bytes = self.read_block(loc)?;
+            let block = Block::consensus_decode(&bytes)
+                .map_err(|_| ChainStateError::CorruptIndex("invalid block bytes"))?;
+            let Some(cb) = block.transactions.first() else {
+                return Ok(false);
+            };
+            let txid = cb.txid()?;
+            Ok(self.tx_index.get(&txid)?.is_some())
+        };
+        let has_complete_txindex = self.options.index_tx
+            && txindex_has_height(0)?
+            && txindex_has_height(best.height / 2)?
+            && txindex_has_height(best.height)?;
+
+        let mut live_scripts: HashMap<OutPointKey, Box<[u8]>, FastKeyBuildHasher> =
+            HashMap::with_hasher(FastKeyBuildHasher::default());
+        let mut tx_script_cache: HashMap<Hash256, Vec<Box<[u8]>>, FastKeyBuildHasher> =
+            HashMap::with_hasher(FastKeyBuildHasher::default());
+        let mut tx_script_order: VecDeque<Hash256> = VecDeque::new();
+        let mut block_cache: HashMap<(u32, u64), Block> = HashMap::new();
+        let mut block_cache_order: VecDeque<(u32, u64)> = VecDeque::new();
+
+        let mut prev_filter_header = [0u8; 32];
+        let mut batch = WriteBatch::new();
+        batch.reserve(COMMIT_BATCH_BLOCKS * 2);
+        let mut pending_blocks = 0usize;
+        let mut rebuilt = 0u64;
+
+        for height in 0..=best.height {
+            let hash = self
+                .index
+                .height_hash(height)?
+                .ok_or(ChainStateError::CorruptIndex("missing height index entry"))?;
+            let location = self
+                .block_location(&hash)?
+                .ok_or(ChainStateError::CorruptIndex("missing block index entry"))?;
+            let bytes = self.read_block(location)?;
+            let block = Block::consensus_decode(&bytes)
+                .map_err(|_| ChainStateError::CorruptIndex("invalid block bytes"))?;
+
+            let mut spent_scripts: Vec<Vec<u8>> = Vec::new();
+            if has_complete_txindex {
+                if let Some(undo) = self.read_block_undo(&hash, &block.header.prev_block)? {
+                    spent_scripts.reserve(undo.spent.len());
+                    for spent in undo.spent {
+                        if !spent.entry.script_pubkey.is_empty() {
+                            spent_scripts.push(spent.entry.script_pubkey);
+                        }
+                    }
+                    for tx in &block.transactions {
+                        let txid = tx.txid()?;
+                        let scripts: Vec<Box<[u8]>> = tx
+                            .vout
+                            .iter()
+                            .map(|o| o.script_pubkey.clone().into_boxed_slice())
+                            .collect();
+                        if tx_script_cache.insert(txid, scripts).is_none() {
+                            tx_script_order.push_back(txid);
+                            while tx_script_cache.len() > TX_SCRIPT_CACHE_CAP {
+                                if let Some(evicted) = tx_script_order.pop_front() {
+                                    tx_script_cache.remove(&evicted);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut block_created: HashMap<Hash256, Vec<Box<[u8]>>, FastKeyBuildHasher> =
+                        HashMap::with_hasher(FastKeyBuildHasher::default());
+                    for (tx_index, tx) in block.transactions.iter().enumerate() {
+                        let txid = tx.txid()?;
+                        if tx_index != 0 {
+                            for input in &tx.vin {
+                                let script_opt: Option<&[u8]> = block_created
+                                    .get(&input.prevout.hash)
+                                    .and_then(|outs| outs.get(input.prevout.index as usize))
+                                    .map(Box::as_ref)
+                                    .or_else(|| {
+                                        tx_script_cache
+                                            .get(&input.prevout.hash)
+                                            .and_then(|outs| outs.get(input.prevout.index as usize))
+                                            .map(Box::as_ref)
+                                    });
+                                if let Some(script) = script_opt {
+                                    if !script.is_empty() {
+                                        spent_scripts.push(script.to_vec());
+                                    }
+                                    continue;
+                                }
+                                let tx_loc =
+                                    self.tx_index
+                                        .get(&input.prevout.hash)?
+                                        .ok_or(ChainStateError::CorruptIndex(
+                                        "missing txindex entry while rebuilding block filter index",
+                                    ))?;
+                                let cache_key = (tx_loc.block.file_id, tx_loc.block.offset);
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    block_cache.entry(cache_key)
+                                {
+                                    let prev_bytes = self.read_block(tx_loc.block)?;
+                                    let prev_block =
+                                        Block::consensus_decode(&prev_bytes).map_err(|_| {
+                                            ChainStateError::CorruptIndex(
+                                                "invalid prevout block bytes",
+                                            )
+                                        })?;
+                                    e.insert(prev_block);
+                                    block_cache_order.push_back(cache_key);
+                                    while block_cache.len() > BLOCK_READ_CACHE_CAP {
+                                        if let Some(evicted) = block_cache_order.pop_front() {
+                                            block_cache.remove(&evicted);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                let prev_block = block_cache.get(&cache_key).ok_or(
+                                    ChainStateError::CorruptIndex("missing cached prevout block"),
+                                )?;
+                                let prev_tx = prev_block
+                                    .transactions
+                                    .get(tx_loc.index as usize)
+                                    .ok_or(ChainStateError::CorruptIndex(
+                                        "txindex tx offset out of bounds",
+                                    ))?;
+                                let prev_out = prev_tx
+                                    .vout
+                                    .get(input.prevout.index as usize)
+                                    .ok_or(ChainStateError::CorruptIndex(
+                                        "txindex vout offset out of bounds",
+                                    ))?;
+                                if !prev_out.script_pubkey.is_empty() {
+                                    spent_scripts.push(prev_out.script_pubkey.clone());
+                                }
+                                let prev_scripts: Vec<Box<[u8]>> = prev_tx
+                                    .vout
+                                    .iter()
+                                    .map(|o| o.script_pubkey.clone().into_boxed_slice())
+                                    .collect();
+                                if tx_script_cache
+                                    .insert(input.prevout.hash, prev_scripts)
+                                    .is_none()
+                                {
+                                    tx_script_order.push_back(input.prevout.hash);
+                                    while tx_script_cache.len() > TX_SCRIPT_CACHE_CAP {
+                                        if let Some(evicted) = tx_script_order.pop_front() {
+                                            tx_script_cache.remove(&evicted);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let scripts: Vec<Box<[u8]>> = tx
+                            .vout
+                            .iter()
+                            .map(|o| o.script_pubkey.clone().into_boxed_slice())
+                            .collect();
+                        block_created.insert(txid, scripts.clone());
+                        if tx_script_cache.insert(txid, scripts).is_none() {
+                            tx_script_order.push_back(txid);
+                            while tx_script_cache.len() > TX_SCRIPT_CACHE_CAP {
+                                if let Some(evicted) = tx_script_order.pop_front() {
+                                    tx_script_cache.remove(&evicted);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (tx_index, tx) in block.transactions.iter().enumerate() {
+                    let txid = tx.txid()?;
+                    if tx_index != 0 {
+                        for input in &tx.vin {
+                            let key = outpoint_key_bytes(&input.prevout);
+                            let script = live_scripts
+                                .remove(&key)
+                                .ok_or(ChainStateError::MissingInput)?;
+                            if !script.is_empty() {
+                                spent_scripts.push(script.into_vec());
+                            }
+                        }
+                    }
+                    for (out_index, output) in tx.vout.iter().enumerate() {
+                        if is_unspendable(&output.script_pubkey) {
+                            continue;
+                        }
+                        let outpoint = OutPoint {
+                            hash: txid,
+                            index: out_index as u32,
+                        };
+                        live_scripts.insert(
+                            outpoint_key_bytes(&outpoint),
+                            output.script_pubkey.clone().into_boxed_slice(),
+                        );
+                    }
+                }
+            }
+
+            let filter =
+                crate::gcs_filter::BasicBlockFilter::from_block(&hash, &block, &spent_scripts);
+            let filter_hash = filter.filter_hash();
+            let filter_header =
+                crate::gcs_filter::compute_filter_header(&filter_hash, &prev_filter_header);
+            let header_record =
+                crate::gcs_filter::encode_filter_header_record(&filter_hash, &filter_header);
+
+            batch.put(Column::BlockFilter, hash, filter.content);
+            batch.put(Column::BlockFilterHeader, hash, header_record);
+            prev_filter_header = filter_header;
+            pending_blocks += 1;
+            rebuilt = rebuilt.saturating_add(1);
+
+            if pending_blocks >= COMMIT_BATCH_BLOCKS {
+                let commit = std::mem::replace(&mut batch, WriteBatch::new());
+                batch.reserve(COMMIT_BATCH_BLOCKS * 2);
+                self.commit_batch(commit)?;
+                pending_blocks = 0;
+            }
+            on_progress(height, best.height);
+        }
+
+        if !batch.is_empty() {
+            self.commit_batch(batch)?;
+        }
+
+        Ok(rebuilt)
+    }
+
     pub fn spent_info(
         &self,
         outpoint: &OutPoint,
@@ -6184,6 +6538,23 @@ impl<S: KeyValueStore> ChainState<S> {
         script_pubkey: &[u8],
     ) -> Result<Vec<OutPoint>, ChainStateError> {
         Ok(self.address_index.scan(script_pubkey)?)
+    }
+
+    pub fn address_outpoints_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+    ) -> Result<Vec<OutPoint>, ChainStateError> {
+        Ok(self.address_index.scan_by_script_hash(script_hash)?)
+    }
+
+    pub fn for_each_address_outpoint_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+        visitor: &mut dyn FnMut(OutPoint) -> Result<(), StoreError>,
+    ) -> Result<(), ChainStateError> {
+        self.address_index
+            .for_each_by_script_hash(script_hash, visitor)?;
+        Ok(())
     }
 
     /// Scans the live UTXO set (`Column::Utxo`) for all unspent outputs matching any
@@ -6222,6 +6593,13 @@ impl<S: KeyValueStore> ChainState<S> {
         script_pubkey: &[u8],
     ) -> Result<Vec<crate::address_deltas::AddressDeltaEntry>, ChainStateError> {
         Ok(self.address_deltas.scan(script_pubkey)?)
+    }
+
+    pub fn address_deltas_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+    ) -> Result<Vec<crate::address_deltas::AddressDeltaEntry>, ChainStateError> {
+        Ok(self.address_deltas.scan_by_script_hash(script_hash)?)
     }
 
     pub fn address_delta_value_for_script_hash(
@@ -6269,6 +6647,16 @@ impl<S: KeyValueStore> ChainState<S> {
         visitor: &mut dyn FnMut(crate::address_deltas::AddressDeltaEntry) -> Result<(), StoreError>,
     ) -> Result<(), ChainStateError> {
         self.address_deltas.for_each(script_pubkey, visitor)?;
+        Ok(())
+    }
+
+    pub fn for_each_address_delta_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+        visitor: &mut dyn FnMut(crate::address_deltas::AddressDeltaEntry) -> Result<(), StoreError>,
+    ) -> Result<(), ChainStateError> {
+        self.address_deltas
+            .for_each_by_script_hash(script_hash, visitor)?;
         Ok(())
     }
 
@@ -12804,5 +13192,300 @@ mod tests {
         assert_eq!(utxos_evicted, 500);
         assert_eq!(headers_evicted, 500);
         assert_eq!(fn_keys_evicted, 500);
+    }
+
+    #[test]
+    fn block_filter_index_connect_match_header_chain_disconnect_and_rebuild() {
+        use crate::gcs_filter::{compute_filter_header, match_any_bytes};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("undo");
+        let opts = ChainStateOptions {
+            block_filter_index: true,
+            prune_undo: false,
+            ..ChainStateOptions::standard()
+        };
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            1024,
+            opts,
+        );
+
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        params.consensus.coinbase_must_be_protected = false;
+        params.funding.exchange_height = i64::MAX;
+        params.funding.foundation_height = i64::MAX;
+        params.swap_pool.start_height = i64::MAX;
+        let flags = ValidationFlags::default();
+
+        // Standard P2PKH scripts for genesis, mature spend, output, OP_RETURN, and non-matching query.
+        let script_genesis = vec![
+            0x76, 0xa9, 0x14, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x88,
+            0xac,
+        ];
+        let script_miner = vec![
+            0x76, 0xa9, 0x14, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0x88,
+            0xac,
+        ];
+        let script_recipient = vec![
+            0x76, 0xa9, 0x14, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0x88,
+            0xac,
+        ];
+        let script_op_return = vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef];
+        let script_unrelated = vec![
+            0x76, 0xa9, 0x14, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0x88,
+            0xac,
+        ];
+
+        // Build genesis (height 0) with a spendable output (`script_genesis` via anyone-can-spend
+        // OP_TRUE wrapper or skipped script checks via prevalidated connect).
+        let coinbase0 = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x01, 0x00],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: 100_000,
+                script_pubkey: script_genesis.clone(),
+            }],
+        );
+        let cb0_txid = coinbase0.txid().expect("cb0 txid");
+        let h0 = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: cb0_txid,
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = h0.hash();
+        params.consensus.hash_genesis_block = hash0;
+
+        let genesis = Block {
+            header: h0.clone(),
+            transactions: vec![coinbase0],
+        };
+        let mut hdr_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&h0),
+                &params.consensus,
+                &mut hdr_batch,
+                false,
+            )
+            .expect("insert genesis header");
+        chainstate
+            .commit_batch(hdr_batch)
+            .expect("commit genesis header");
+
+        let mut block_hashes = vec![hash0];
+        let mut prev_hash = hash0;
+        let b0 = chainstate
+            .connect_block(&genesis, 0, &params, &flags, true, None, None, None, None)
+            .expect("connect genesis");
+        chainstate.commit_batch(b0).expect("commit genesis");
+
+        // Advance past COINBASE_MATURITY (100 blocks) so genesis coinbase is spendable at height 100.
+        let mut block100_saved: Option<Block> = None;
+        for height in 1..=100 {
+            let cb = make_tx(
+                vec![TxIn {
+                    prevout: OutPoint::null(),
+                    script_sig: vec![0x02, (height & 0xff) as u8, ((height >> 8) & 0xff) as u8],
+                    sequence: u32::MAX,
+                }],
+                vec![TxOut {
+                    value: 50_000,
+                    script_pubkey: script_miner.clone(),
+                }],
+            );
+            let mut txs = vec![cb];
+            if height == 100 {
+                // Spend genesis coinbase (`script_genesis`) -> pay `script_recipient` + `OP_RETURN`.
+                let spend_tx = make_tx(
+                    vec![TxIn {
+                        prevout: OutPoint {
+                            hash: cb0_txid,
+                            index: 0,
+                        },
+                        script_sig: vec![0x51],
+                        sequence: u32::MAX,
+                    }],
+                    vec![
+                        TxOut {
+                            value: 90_000,
+                            script_pubkey: script_recipient.clone(),
+                        },
+                        TxOut {
+                            value: 0,
+                            script_pubkey: script_op_return.clone(),
+                        },
+                    ],
+                );
+                txs.push(spend_tx);
+            }
+            let block_time = 1_700_000_000 + (height as u32) * 120;
+            let bits = chainstate
+                .next_work_required_bits(
+                    &prev_hash,
+                    height,
+                    i64::from(block_time),
+                    &params.consensus,
+                )
+                .expect("expected bits");
+            let header = BlockHeader {
+                version: CURRENT_VERSION,
+                prev_block: prev_hash,
+                merkle_root: [height as u8; 32],
+                final_sapling_root: [0u8; 32],
+                time: block_time,
+                bits,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            let h = header.hash();
+            let mut hb = WriteBatch::new();
+            chainstate
+                .insert_headers_batch_with_pow(
+                    std::slice::from_ref(&header),
+                    &params.consensus,
+                    &mut hb,
+                    false,
+                )
+                .expect("insert header");
+            chainstate.commit_batch(hb).expect("commit header");
+
+            let block = Block {
+                header,
+                transactions: txs,
+            };
+            if height == 100 {
+                block100_saved = Some(block.clone());
+            }
+            let batch = chainstate
+                .connect_block(
+                    &block, height, &params, &flags, true, None, None, None, None,
+                )
+                .expect("connect block");
+            chainstate.commit_batch(batch).expect("commit block");
+            block_hashes.push(h);
+            prev_hash = h;
+        }
+
+        // Verify cryptographic filter header chain from genesis [0; 32] across all 101 blocks.
+        let mut expected_prev_header = [0u8; 32];
+        let mut saved_filters = Vec::new();
+        for (height, hash) in block_hashes.iter().enumerate() {
+            let (filter_bytes, filter_hash, filter_header) = chainstate
+                .block_filter(hash)
+                .expect("read filter")
+                .expect("filter present");
+            assert_eq!(filter_hash, fluxd_primitives::hash::sha256d(&filter_bytes));
+            let expected_header = compute_filter_header(&filter_hash, &expected_prev_header);
+            assert_eq!(
+                filter_header, expected_header,
+                "filter header chain mismatch at height {height}"
+            );
+            expected_prev_header = filter_header;
+            saved_filters.push((filter_bytes, filter_hash, filter_header));
+        }
+
+        // Block 100 filter must match:
+        // - output script (`script_recipient` and `script_miner`)
+        // - spent prevout script (`script_genesis`)
+        // And must NOT match `OP_RETURN` or `script_unrelated`.
+        let hash100 = block_hashes[100];
+        let (ref f100_bytes, _, _) = saved_filters[100];
+        assert!(match_any_bytes(&hash100, f100_bytes, &[&script_recipient]).expect("match out"));
+        assert!(match_any_bytes(&hash100, f100_bytes, &[&script_miner]).expect("match coinbase"));
+        assert!(match_any_bytes(&hash100, f100_bytes, &[&script_genesis]).expect("match spent"));
+        assert!(!match_any_bytes(&hash100, f100_bytes, &[&script_op_return]).expect("op_return"));
+        assert!(!match_any_bytes(&hash100, f100_bytes, &[&script_unrelated]).expect("unrelated"));
+
+        // Reorg: disconnect block 100 and verify both BlockFilter and BlockFilterHeader are removed.
+        let disc = chainstate
+            .disconnect_block(&hash100)
+            .expect("disconnect block 100");
+        chainstate.commit_batch(disc).expect("commit disconnect");
+        assert!(chainstate
+            .block_filter(&hash100)
+            .expect("read after disconnect")
+            .is_none());
+        assert!(chainstate
+            .block_filter_header(&hash100)
+            .expect("read header after disconnect")
+            .is_none());
+        // Block 99 remains intact.
+        assert_eq!(
+            chainstate.block_filter(&block_hashes[99]).expect("read 99"),
+            Some(saved_filters[99].clone())
+        );
+
+        // Reconnect block 100 and verify the exact filter + chained header are restored.
+        let reconnect_batch = chainstate
+            .connect_block(
+                block100_saved.as_ref().expect("saved block 100"),
+                100,
+                &params,
+                &flags,
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("reconnect block 100");
+        chainstate
+            .commit_batch(reconnect_batch)
+            .expect("commit reconnect");
+        assert_eq!(
+            chainstate.block_filter(&hash100).expect("read reconnected"),
+            Some(saved_filters[100].clone())
+        );
+
+        // Wipe all filter entries AND all BlockUndo entries to simulate an existing standard node
+        // (txindex=0, pruned undo) and rebuild offline with `rebuild_block_filter_index` including
+        // block 100's spent prevout!
+        let mut wipe = WriteBatch::new();
+        for hash in &block_hashes {
+            wipe.delete(Column::BlockFilter, *hash);
+            wipe.delete(Column::BlockFilterHeader, *hash);
+            wipe.delete(Column::BlockUndo, *hash);
+        }
+        chainstate.commit_batch(wipe).expect("wipe filters + undo");
+        assert!(chainstate
+            .block_filter(&block_hashes[0])
+            .expect("wiped 0")
+            .is_none());
+
+        let mut progress_calls = 0usize;
+        let rebuilt = chainstate
+            .rebuild_block_filter_index(|_, _| progress_calls += 1)
+            .expect("rebuild filter index");
+        assert_eq!(rebuilt, 101);
+        assert_eq!(progress_calls, 101);
+
+        for (height, hash) in block_hashes.iter().enumerate() {
+            assert_eq!(
+                chainstate
+                    .block_filter(hash)
+                    .expect("rebuilt read")
+                    .expect("rebuilt present"),
+                saved_filters[height],
+                "rebuilt filter mismatch at height {height}"
+            );
+        }
     }
 }

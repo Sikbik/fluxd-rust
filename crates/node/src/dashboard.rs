@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -7,13 +7,19 @@ use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::ChainState;
 use fluxd_consensus::params::Network;
 use fluxd_storage::KeyValueStore;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 
 use fluxd_chainstate::validation::ValidationMetrics;
 
-use crate::p2p::{NetTotals, PeerKind, PeerRegistry};
+use crate::electrum::{
+    canonical_ip, esplora_route_cost, handle_esplora_route, read_http_request_bounded,
+    ElectrumContext, HttpReadOutcome, PerIpConnPermit, PerIpConnTracker, PerIpCostTracker,
+    ESPLORA_IP_COST_BUCKET_MAX, ESPLORA_IP_COST_REFILL_PER_SEC, MAX_ESPLORA_TX_BODY_BYTES,
+};
+use crate::explorer_ui;
+use crate::p2p::{sanitize_terminal_text, NetTotals, PeerKind, PeerRegistry};
 use crate::stats::{snapshot_stats, HeaderMetrics, SyncMetrics};
 use crate::Backend;
 use crate::Store;
@@ -21,7 +27,9 @@ use crate::{mempool::Mempool, stats::MempoolMetrics};
 
 const MAX_REQUEST_BYTES: usize = 8192;
 const MAX_DASHBOARD_CONNECTIONS: usize = 64;
+const MAX_DASHBOARD_CONNS_PER_IP: usize = 16;
 const DASHBOARD_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const DASHBOARD_SERVICE_HEADER: (&str, &str) = ("X-Fluxd-Service", "fluxd-dashboard");
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
@@ -39,18 +47,75 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     network: Network,
     backend: Backend,
     start_time: Instant,
-    mut shutdown: watch::Receiver<bool>,
+    esplora_ctx: Arc<ElectrumContext<S>>,
+    esplora_enabled: bool,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| format!("dashboard bind failed: {err}"))?;
     let bound_addr = listener.local_addr().unwrap_or(addr);
-    log_info!("Dashboard listening on http://{bound_addr}");
+    if esplora_enabled {
+        log_info!(
+            "Dashboard listening on http://{bound_addr} (Esplora API enabled at /esplora/...)"
+        );
+    } else {
+        log_info!("Dashboard listening on http://{bound_addr} (Esplora API disabled; pass --esplora to enable)");
+    }
+    serve_dashboard_with_listener(
+        listener,
+        chainstate,
+        store,
+        metrics,
+        header_metrics,
+        validation_metrics,
+        connect_metrics,
+        mempool,
+        mempool_metrics,
+        net_totals,
+        peer_registry,
+        network,
+        backend,
+        start_time,
+        esplora_ctx,
+        esplora_enabled,
+        shutdown,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>(
+    listener: TcpListener,
+    chainstate: Arc<ChainState<S>>,
+    store: Arc<Store>,
+    metrics: Arc<SyncMetrics>,
+    header_metrics: Arc<HeaderMetrics>,
+    validation_metrics: Arc<ValidationMetrics>,
+    connect_metrics: Arc<ConnectMetrics>,
+    mempool: Arc<Mutex<Mempool>>,
+    mempool_metrics: Arc<MempoolMetrics>,
+    net_totals: Arc<NetTotals>,
+    peer_registry: Arc<PeerRegistry>,
+    network: Network,
+    backend: Backend,
+    start_time: Instant,
+    esplora_ctx: Arc<ElectrumContext<S>>,
+    esplora_enabled: bool,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|err| format!("dashboard local_addr failed: {err}"))?;
     let conn_limit = Arc::new(Semaphore::new(MAX_DASHBOARD_CONNECTIONS));
+    let ip_conn_tracker = Arc::new(PerIpConnTracker::new(MAX_DASHBOARD_CONNS_PER_IP));
+    let ip_cost_tracker = Arc::new(PerIpCostTracker::new(
+        ESPLORA_IP_COST_BUCKET_MAX,
+        ESPLORA_IP_COST_REFILL_PER_SEC,
+    ));
 
     loop {
-        let stream = tokio::select! {
+        let (stream, remote_addr) = tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
@@ -59,7 +124,7 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _)) => stream,
+                    Ok(pair) => pair,
                     Err(err) => {
                         log_warn!("dashboard accept failed: {err}");
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -69,6 +134,13 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
             }
         };
         let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let client_ip = canonical_ip(remote_addr.ip());
+        let Some(ip_permit) = PerIpConnPermit::try_acquire(Arc::clone(&ip_conn_tracker), client_ip)
+        else {
+            drop(permit);
             drop(stream);
             continue;
         };
@@ -82,10 +154,14 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
         let mempool_metrics = Arc::clone(&mempool_metrics);
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
+        let esplora_ctx = Arc::clone(&esplora_ctx);
+        let ip_cost_tracker = Arc::clone(&ip_cost_tracker);
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_permit = ip_permit;
             if let Err(err) = handle_connection(
                 stream,
+                client_ip,
                 bound_addr,
                 chainstate,
                 store,
@@ -100,6 +176,9 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
                 network,
                 backend,
                 start_time,
+                esplora_ctx,
+                esplora_enabled,
+                ip_cost_tracker,
             )
             .await
             {
@@ -110,7 +189,7 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-fn validate_dashboard_host_header(
+pub(crate) fn validate_dashboard_host_header(
     host_header: Option<&str>,
     bound_addr: SocketAddr,
 ) -> Result<(), (&'static str, &'static str)> {
@@ -154,9 +233,27 @@ fn is_allowed_dashboard_host(host_header: &str, bound_addr: SocketAddr) -> bool 
     false
 }
 
+fn dashboard_route_cost(method: &str, path: &str, esplora_enabled: bool) -> f64 {
+    if esplora_enabled {
+        if path == "/esplora" {
+            return esplora_route_cost(method, "/");
+        }
+        if let Some(sub) = path.strip_prefix("/esplora") {
+            return esplora_route_cost(method, sub);
+        }
+    }
+    match path {
+        "/api/search" => 5.0,
+        "/api/blocks/recent" | "/api/pon/status" | "/api/mempool/histogram" => 2.0,
+        "/healthz" | "/" | "/index.html" => 0.5,
+        _ => 1.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     mut stream: tokio::net::TcpStream,
+    client_ip: IpAddr,
     bound_addr: SocketAddr,
     chainstate: Arc<ChainState<S>>,
     store: Arc<Store>,
@@ -171,66 +268,208 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     network: Network,
     backend: Backend,
     start_time: Instant,
+    esplora_ctx: Arc<ElectrumContext<S>>,
+    esplora_enabled: bool,
+    ip_cost_tracker: Arc<PerIpCostTracker>,
 ) -> Result<(), String> {
-    let mut buffer = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    let deadline = tokio::time::Instant::now() + DASHBOARD_IO_TIMEOUT;
-    loop {
-        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if buffer.len() >= MAX_REQUEST_BYTES {
-            let response = build_response(
-                "431 Request Header Fields Too Large",
-                "text/plain; charset=utf-8",
-                "headers too large",
-            );
+    let max_body_bytes = if esplora_enabled {
+        MAX_ESPLORA_TX_BODY_BYTES
+    } else {
+        MAX_REQUEST_BYTES
+    };
+    let parsed = match read_http_request_bounded(
+        &mut stream,
+        MAX_REQUEST_BYTES,
+        max_body_bytes,
+        DASHBOARD_IO_TIMEOUT,
+    )
+    .await?
+    {
+        HttpReadOutcome::Empty => return Ok(()),
+        HttpReadOutcome::Error(resp) => {
+            let response = build_response(resp.status, resp.content_type, &resp.body);
             let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
             return Ok(());
         }
-        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .map_err(|_| "dashboard read timed out".to_string())?
-            .map_err(|err| err.to_string())?;
-        if read == 0 {
-            if buffer.is_empty() {
-                return Ok(());
-            }
-            break;
-        }
-        let allowed = MAX_REQUEST_BYTES.saturating_sub(buffer.len());
-        buffer.extend_from_slice(&chunk[..read.min(allowed)]);
-    }
+        HttpReadOutcome::Request(req) => req,
+    };
 
-    let request = String::from_utf8_lossy(&buffer);
-    let mut lines = request.lines();
-    let request_line = lines.next().unwrap_or_default();
-    let mut host_header: Option<&str> = None;
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("host") {
-                host_header = Some(v.trim());
-                break;
-            }
-        }
-    }
-    if let Err((status, message)) = validate_dashboard_host_header(host_header, bound_addr) {
+    if let Err((status, message)) =
+        validate_dashboard_host_header(parsed.host.as_deref(), bound_addr)
+    {
         let response = build_response(status, "text/plain; charset=utf-8", message);
         let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
         return Ok(());
     }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or("/");
-    let path = path.split('?').next().unwrap_or(path);
+    let method = parsed.method.as_str();
+    let path = parsed.path.as_str();
+    let query = parsed.query.clone();
 
+    let route_cost = dashboard_route_cost(method, path, esplora_enabled);
+    if !ip_cost_tracker.try_consume_at(client_ip, route_cost, Instant::now()) {
+        let response = build_response(
+            "429 Too Many Requests",
+            "text/plain; charset=utf-8",
+            "rate limit exceeded",
+        );
+        let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response)).await;
+        let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.shutdown()).await;
+        return Ok(());
+    }
+
+    if esplora_enabled {
+        let esplora_sub_path = if path == "/esplora" {
+            Some("/")
+        } else {
+            path.strip_prefix("/esplora/")
+        };
+        if let Some(sub_path) = esplora_sub_path {
+            let method_owned = parsed.method.clone();
+            let sub_path_owned = if sub_path.starts_with('/') {
+                sub_path.to_string()
+            } else {
+                format!("/{sub_path}")
+            };
+            let req_body = parsed.body;
+            let resp = tokio::task::spawn_blocking(move || {
+                handle_esplora_route(
+                    &method_owned,
+                    &sub_path_owned,
+                    &req_body,
+                    esplora_ctx.as_ref(),
+                )
+            })
+            .await
+            .unwrap_or_else(|err| crate::electrum::EsploraResponse {
+                status: "500 Internal Server Error",
+                content_type: "text/plain; charset=utf-8",
+                body: format!("esplora task error: {err}"),
+            });
+            let response = build_response(resp.status, resp.content_type, &resp.body);
+            tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response))
+                .await
+                .map_err(|_| "dashboard write timed out".to_string())?
+                .map_err(|err| err.to_string())?;
+            let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.shutdown()).await;
+            return Ok(());
+        }
+    }
+
+    let is_html = matches!((method, path), ("GET", "/") | ("GET", "/index.html"));
     let (status, content_type, body) = match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            ("200 OK", "text/html; charset=utf-8", dashboard_html())
+        ("GET", "/") | ("GET", "/index.html") => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            explorer_ui::render_explorer_html(),
+        ),
+        ("GET", "/api/blocks/recent") => {
+            match explorer_ui::parse_recent_blocks_limit(query.as_deref()) {
+                Err(err) => (
+                    "400 Bad Request",
+                    "application/json",
+                    serde_json::json!({ "error": err }).to_string(),
+                ),
+                Ok(limit) => {
+                    let cs = Arc::clone(&chainstate);
+                    let params = Arc::clone(&esplora_ctx.chain_params);
+                    match tokio::task::spawn_blocking(move || {
+                        explorer_ui::build_recent_blocks(cs.as_ref(), params.as_ref(), limit)
+                    })
+                    .await
+                    {
+                        Ok(Ok(blocks)) => match serde_json::to_string(&blocks) {
+                            Ok(body) => ("200 OK", "application/json", body),
+                            Err(err) => (
+                                "500 Internal Server Error",
+                                "application/json",
+                                serde_json::json!({ "error": format!("encode error: {err}") })
+                                    .to_string(),
+                            ),
+                        },
+                        Ok(Err(err)) => (
+                            "500 Internal Server Error",
+                            "application/json",
+                            serde_json::json!({ "error": err }).to_string(),
+                        ),
+                        Err(err) => (
+                            "500 Internal Server Error",
+                            "application/json",
+                            serde_json::json!({ "error": format!("blocks task error: {err}") })
+                                .to_string(),
+                        ),
+                    }
+                }
+            }
+        }
+        ("GET", "/api/pon/status") => {
+            let cs = Arc::clone(&chainstate);
+            let params = Arc::clone(&esplora_ctx.chain_params);
+            match tokio::task::spawn_blocking(move || {
+                explorer_ui::build_pon_status_now(cs.as_ref(), params.as_ref())
+            })
+            .await
+            {
+                Ok(Ok(status_view)) => match serde_json::to_string(&status_view) {
+                    Ok(body) => ("200 OK", "application/json", body),
+                    Err(err) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        serde_json::json!({ "error": format!("encode error: {err}") }).to_string(),
+                    ),
+                },
+                Ok(Err(err)) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    serde_json::json!({ "error": err }).to_string(),
+                ),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    serde_json::json!({ "error": format!("pon status task error: {err}") })
+                        .to_string(),
+                ),
+            }
+        }
+        ("GET", "/api/mempool/histogram") => match mempool.lock() {
+            Err(_) => (
+                "500 Internal Server Error",
+                "application/json",
+                serde_json::json!({ "error": "mempool lock poisoned" }).to_string(),
+            ),
+            Ok(guard) => {
+                let hist = explorer_ui::build_mempool_histogram(&guard);
+                match serde_json::to_string(&hist) {
+                    Ok(body) => ("200 OK", "application/json", body),
+                    Err(err) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        serde_json::json!({ "error": format!("mempool histogram error: {err}") })
+                            .to_string(),
+                    ),
+                }
+            }
+        },
+        ("GET", "/api/search") => {
+            let cs = Arc::clone(&chainstate);
+            let mp = Arc::clone(&mempool);
+            let params = Arc::clone(&esplora_ctx.chain_params);
+            match tokio::task::spawn_blocking(move || {
+                explorer_ui::handle_search_query(
+                    cs.as_ref(),
+                    mp.as_ref(),
+                    params.as_ref(),
+                    query.as_deref(),
+                )
+            })
+            .await
+            {
+                Ok((status, body)) => (status, "application/json", body),
+                Err(err) => (
+                    "500 Internal Server Error",
+                    "application/json",
+                    serde_json::json!({ "error": format!("search task error: {err}") }).to_string(),
+                ),
+            }
         }
         ("GET", "/stats") | ("GET", "/metrics") => {
             let want_prom = path == "/metrics";
@@ -264,7 +503,12 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                     "text/plain; version=0.0.4; charset=utf-8",
                     stats.to_prometheus(),
                 ),
-                Ok(Ok(stats)) => ("200 OK", "application/json", stats.to_json()),
+                Ok(Ok(mut stats)) => {
+                    // Defense-in-depth: never expose the node's `.onion` hidden service address on
+                    // the unauthenticated `/stats` HTTP endpoint.
+                    stats.local_onion = None;
+                    ("200 OK", "application/json", stats.to_json())
+                }
                 Ok(Err(err)) => (
                     "500 Internal Server Error",
                     "text/plain; charset=utf-8",
@@ -309,12 +553,15 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 user_agent: String,
                 bytes_recv: u64,
                 bytes_sent: u64,
+                transport_protocol_type: &'static str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                v2_session_id: Option<String>,
             }
             let peers = peer_registry.snapshot();
             let view = peers
                 .into_iter()
                 .map(|peer| PeerInfoView {
-                    addr: peer.addr.to_string(),
+                    addr: peer.display_addr(),
                     kind: match peer.kind {
                         PeerKind::Block => "block",
                         PeerKind::Header => "header",
@@ -324,9 +571,11 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                     inbound: peer.inbound,
                     version: peer.version,
                     start_height: peer.start_height,
-                    user_agent: peer.user_agent,
+                    user_agent: sanitize_terminal_text(&peer.user_agent),
                     bytes_recv: peer.bytes_recv,
                     bytes_sent: peer.bytes_sent,
+                    transport_protocol_type: peer.transport_protocol.as_str(),
+                    v2_session_id: peer.v2_session_id,
                 })
                 .collect::<Vec<_>>();
             match serde_json::to_string(&view) {
@@ -456,7 +705,22 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
         ),
     };
 
-    let response = build_response(status, content_type, &body);
+    let is_healthz = matches!((method, path), ("GET", "/healthz"));
+    let response = if is_html {
+        build_response_with_headers(
+            status,
+            content_type,
+            &body,
+            &[
+                ("Content-Security-Policy", explorer_ui::EXPLORER_CSP_HEADER),
+                ("Referrer-Policy", "no-referrer"),
+            ],
+        )
+    } else if is_healthz {
+        build_response_with_headers(status, content_type, &body, &[DASHBOARD_SERVICE_HEADER])
+    } else {
+        build_response(status, content_type, &body)
+    };
     tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response))
         .await
         .map_err(|_| "dashboard write timed out".to_string())?
@@ -466,453 +730,36 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
 }
 
 fn build_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
+    build_response_with_headers(status, content_type, body, &[])
+}
+
+fn build_response_with_headers(
+    status: &str,
+    content_type: &str,
+    body: &str,
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
     let mut response = String::new();
     response.push_str("HTTP/1.1 ");
     response.push_str(status);
     response.push_str("\r\nContent-Type: ");
     response.push_str(content_type);
-    response.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ");
+    response.push_str(
+        "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY",
+    );
+    for (name, value) in extra_headers {
+        response.push_str("\r\n");
+        response.push_str(name);
+        response.push_str(": ");
+        response.push_str(value);
+    }
+    response.push_str("\r\nConnection: close\r\nContent-Length: ");
     response.push_str(&body.len().to_string());
     response.push_str("\r\n\r\n");
     let mut bytes = response.into_bytes();
     bytes.extend_from_slice(body.as_bytes());
     bytes
 }
-
-fn dashboard_html() -> String {
-    DASHBOARD_HTML.to_string()
-}
-
-const DASHBOARD_HTML: &str = r#"<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Fluxd Node Dashboard</title>
-    <style>
-      :root {
-        --bg-color: #0b0e14;
-        --card-bg: rgba(20, 25, 35, 0.6);
-        --card-border: rgba(255, 255, 255, 0.08);
-        --text-main: #e2e8f0;
-        --text-muted: #94a3b8;
-        --accent-primary: #2d7ff9; /* RunOnFlux Blue */
-        --accent-glow: rgba(45, 127, 249, 0.4);
-        --success: #10b981;
-        --gradient-start: #0f172a;
-        --gradient-end: #020617;
-      }
-
-      * {
-        box-sizing: border-box;
-      }
-
-      body {
-        margin: 0;
-        font-family: 'Inter', system-ui, -apple-system, sans-serif;
-        background: radial-gradient(circle at top center, #1e293b 0%, var(--bg-color) 40%);
-        background-color: var(--bg-color);
-        color: var(--text-main);
-        min-height: 100vh;
-        -webkit-font-smoothing: antialiased;
-      }
-
-      main {
-        max-width: 1200px;
-        margin: 0 auto;
-        padding: 40px 20px;
-      }
-
-      header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 60px;
-        position: relative;
-      }
-
-      .brand {
-        display: flex;
-        flex-direction: column;
-      }
-
-      h1 {
-        font-size: 32px;
-        font-weight: 700;
-        letter-spacing: -0.03em;
-        margin: 0;
-        background: linear-gradient(135deg, #fff 0%, #94a3b8 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-      }
-
-      .subtitle {
-        font-size: 14px;
-        color: var(--accent-primary);
-        font-weight: 600;
-        letter-spacing: 0.05em;
-        text-transform: uppercase;
-        margin-bottom: 4px;
-      }
-
-      .status-pill {
-        background: rgba(16, 185, 129, 0.1);
-        border: 1px solid rgba(16, 185, 129, 0.2);
-        color: var(--success);
-        padding: 6px 16px;
-        border-radius: 99px;
-        font-size: 13px;
-        font-weight: 500;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        backdrop-filter: blur(4px);
-      }
-
-      .status-pill.syncing {
-        background: rgba(45, 127, 249, 0.1);
-        border: 1px solid rgba(45, 127, 249, 0.2);
-        color: var(--accent-primary);
-      }
-
-      .status-dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        background: currentColor;
-        box-shadow: 0 0 10px currentColor;
-        animation: pulse 2s infinite;
-      }
-
-      .grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-        gap: 24px;
-      }
-
-      .card {
-        background: var(--card-bg);
-        border: 1px solid var(--card-border);
-        border-radius: 16px;
-        padding: 24px;
-        transition: transform 0.2s, box-shadow 0.2s;
-        backdrop-filter: blur(12px);
-      }
-
-      .card:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 8px 30px rgba(0,0,0,0.2);
-        border-color: rgba(255,255,255,0.15);
-      }
-
-      .card.wide {
-        grid-column: span 2;
-      }
-
-      .label {
-        font-size: 12px;
-        font-weight: 600;
-        color: var(--text-muted);
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        margin-bottom: 12px;
-      }
-
-      .value {
-        font-size: 24px;
-        font-weight: 600;
-        color: #fff;
-        font-feature-settings: "tnum";
-      }
-
-      .value.mono {
-        font-family: 'SF Mono', 'Monaco', 'Inconsolata', monospace;
-        font-size: 15px;
-        color: var(--accent-primary);
-        word-break: break-all;
-        line-height: 1.4;
-      }
-
-      .footer {
-        margin-top: 60px;
-        padding-top: 20px;
-        border-top: 1px solid var(--card-border);
-        display: flex;
-        justify-content: space-between;
-        color: var(--text-muted);
-        font-size: 13px;
-      }
-
-      @keyframes pulse {
-        0% { opacity: 1; transform: scale(1); }
-        50% { opacity: 0.5; transform: scale(0.8); }
-        100% { opacity: 1; transform: scale(1); }
-      }
-
-      @media (max-width: 768px) {
-        .card.wide {
-          grid-column: span 1;
-        }
-      }
-    </style>
-  </head>
-  <body>
-    <main>
-      <header>
-        <div class="brand">
-          <span class="subtitle">Fluxd Node</span>
-          <h1>Dashboard</h1>
-        </div>
-        <div class="status-pill syncing" id="syncStatus">
-          <span class="status-dot"></span>
-          <span id="syncState">INITIALIZING</span>
-        </div>
-      </header>
-
-      <div class="grid">
-        <div class="card">
-          <div class="label">Network</div>
-          <div class="value" id="network">--</div>
-        </div>
-        <div class="card">
-          <div class="label">Backend</div>
-          <div class="value" id="backend">--</div>
-        </div>
-        <div class="card">
-          <div class="label">Uptime</div>
-          <div class="value" id="uptime">--</div>
-        </div>
-        
-        <div class="card">
-          <div class="label">Best Header Height</div>
-          <div class="value" id="bestHeaderHeight">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Best Block Height</div>
-          <div class="value" id="bestBlockHeight">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Sync Gap</div>
-          <div class="value" id="headerGap">0</div>
-        </div>
-
-        <div class="card">
-          <div class="label">Headers / Sec</div>
-          <div class="value" id="headersPerSec">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Blocks / Sec</div>
-          <div class="value" id="blocksPerSec">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Header Count</div>
-          <div class="value" id="headerCount">0</div>
-        </div>
-
-        <div class="card">
-          <div class="label">Download (ms)</div>
-          <div class="value" id="downloadMs">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Verify (ms)</div>
-          <div class="value" id="verifyMs">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Storage (ms)</div>
-          <div class="value" id="commitMs">0</div>
-        </div>
-        
-        <div class="card">
-          <div class="label">Validation (ms)</div>
-          <div class="value" id="validateMs">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Script (ms)</div>
-          <div class="value" id="scriptMs">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Shielded (ms)</div>
-          <div class="value" id="shieldedMs">0</div>
-        </div>
-
-        <div class="card">
-          <div class="label">UTXO (ms)</div>
-          <div class="value" id="utxoMs">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Index (ms)</div>
-          <div class="value" id="indexMs">0</div>
-        </div>
-        <div class="card">
-          <div class="label">Anchor (ms)</div>
-          <div class="value" id="anchorMs">0</div>
-        </div>
-	        <div class="card">
-	          <div class="label">Flatfile (ms)</div>
-	          <div class="value" id="flatfileMs">0</div>
-	        </div>
-	        <div class="card">
-	          <div class="label">Fluxnode Tx (ms)</div>
-	          <div class="value" id="fluxnodeTxMs">0</div>
-	        </div>
-	        <div class="card">
-	          <div class="label">Fluxnode Sig (ms)</div>
-	          <div class="value" id="fluxnodeSigMs">0</div>
-	        </div>
-	        <div class="card">
-	          <div class="label">PoN Sig (ms)</div>
-	          <div class="value" id="ponSigMs">0</div>
-	        </div>
-	        <div class="card">
-	          <div class="label">Payout (ms)</div>
-	          <div class="value" id="payoutMs">0</div>
-	        </div>
-
-        <div class="card wide">
-          <div class="label">Best Header Hash</div>
-          <div class="value mono" id="bestHeaderHash">--</div>
-        </div>
-        <div class="card wide">
-          <div class="label">Best Block Hash</div>
-          <div class="value mono" id="bestBlockHash">--</div>
-        </div>
-      </div>
-
-      <div class="footer">
-        <div id="lastUpdate">Connecting...</div>
-        <div>Fluxd Rust Node</div>
-      </div>
-    </main>
-
-    <script>
-      const $ = (id) => document.getElementById(id);
-      const syncStatus = $("syncStatus");
-      let lastSample = null;
-
-      function formatUptime(totalSecs) {
-        if (!totalSecs) return "-";
-        const d = Math.floor(totalSecs / 86400);
-        const h = Math.floor((totalSecs % 86400) / 3600);
-        const m = Math.floor((totalSecs % 3600) / 60);
-        if (d > 0) return `${d}d ${h}h ${m}m`;
-        if (h > 0) return `${h}h ${m}m`;
-        return `${m}m ${Math.floor(totalSecs % 60)}s`;
-      }
-
-      function updateUI(data) {
-        // Calculate rates
-        let blocksPerSec = 0;
-        let headersPerSec = 0;
-        
-        // Timings
-        let downloadMs = 0;
-        let verifyMs = 0;
-        let commitMs = 0;
-        let validateMs = 0;
-        let scriptMs = 0;
-        let shieldedMs = 0;
-        let utxoMs = 0;
-        let indexMs = 0;
-        let anchorMs = 0;
-        let flatfileMs = 0;
-        let fluxnodeTxMs = 0;
-        let fluxnodeSigMs = 0;
-        let ponSigMs = 0;
-        let payoutMs = 0;
-
-        if (lastSample && data.unix_time_secs > lastSample.unix_time_secs) {
-          const dt = data.unix_time_secs - lastSample.unix_time_secs;
-          
-          if (dt > 0) {
-            blocksPerSec = ((data.block_count - lastSample.block_count) / dt).toFixed(1);
-            headersPerSec = ((data.header_count - lastSample.header_count) / dt).toFixed(1);
-          }
-
-          const calcMs = (keyPrefix, countKey) => {
-             const deltaUs = data[`${keyPrefix}_us`] - lastSample[`${keyPrefix}_us`];
-             const deltaCount = data[countKey] - lastSample[countKey];
-             return deltaCount > 0 ? (deltaUs / 1000 / deltaCount).toFixed(2) : 0;
-          };
-
-          downloadMs = calcMs('download', 'download_blocks');
-          verifyMs = calcMs('verify', 'verify_blocks');
-          commitMs = calcMs('commit', 'commit_blocks');
-          validateMs = calcMs('validate', 'validate_blocks');
-          scriptMs = calcMs('script', 'script_blocks');
-          shieldedMs = calcMs('shielded', 'shielded_txs');
-          utxoMs = calcMs('utxo', 'utxo_blocks');
-          indexMs = calcMs('index', 'index_blocks');
-          anchorMs = calcMs('anchor', 'anchor_blocks');
-          flatfileMs = calcMs('flatfile', 'flatfile_blocks');
-          fluxnodeTxMs = calcMs('fluxnode_tx', 'verify_blocks');
-          fluxnodeSigMs = calcMs('fluxnode_sig', 'verify_blocks');
-          ponSigMs = calcMs('pon_sig', 'pon_sig_blocks');
-          payoutMs = calcMs('payout', 'payout_blocks');
-        }
-
-        // Update DOM
-        $("network").textContent = data.network;
-        $("backend").textContent = data.backend;
-        $("uptime").textContent = formatUptime(data.uptime_secs);
-        
-        $("bestHeaderHeight").textContent = data.best_header_height.toLocaleString();
-        $("bestBlockHeight").textContent = data.best_block_height.toLocaleString();
-        $("headerGap").textContent = data.header_gap.toLocaleString();
-        $("headerCount").textContent = data.header_count.toLocaleString();
-        
-        $("blocksPerSec").textContent = blocksPerSec;
-        $("headersPerSec").textContent = headersPerSec;
-
-        const setMs = (id, val) => $(id).textContent = val > 0 ? val : "-";
-        
-        setMs("downloadMs", downloadMs);
-        setMs("verifyMs", verifyMs);
-        setMs("commitMs", commitMs);
-        setMs("validateMs", validateMs);
-        setMs("scriptMs", scriptMs);
-        setMs("shieldedMs", shieldedMs);
-        setMs("utxoMs", utxoMs);
-        setMs("indexMs", indexMs);
-        setMs("anchorMs", anchorMs);
-        setMs("flatfileMs", flatfileMs);
-        setMs("fluxnodeTxMs", fluxnodeTxMs);
-        setMs("fluxnodeSigMs", fluxnodeSigMs);
-        setMs("ponSigMs", ponSigMs);
-        setMs("payoutMs", payoutMs);
-
-        $("bestHeaderHash").textContent = data.best_header_hash || "-";
-        $("bestBlockHash").textContent = data.best_block_hash || "-";
-
-        $("lastUpdate").textContent = "Updated: " + new Date().toLocaleTimeString();
-        $("syncState").textContent = data.sync_state.toUpperCase();
-
-        if (data.sync_state === "synced") {
-          syncStatus.className = "status-pill";
-        } else {
-          syncStatus.className = "status-pill syncing";
-        }
-
-        lastSample = data;
-      }
-
-      async function fetchStats() {
-        try {
-          const res = await fetch("/stats", { cache: "no-store" });
-          if (res.ok) {
-            const data = await res.json();
-            updateUI(data);
-          }
-        } catch (e) {
-          console.error("Stats fetch failed", e);
-        }
-      }
-
-      fetchStats();
-      setInterval(fetchStats, 2000);
-    </script>
-  </body>
-</html>
-"#;
 
 #[cfg(test)]
 mod tests {
@@ -938,6 +785,640 @@ mod tests {
             validate_dashboard_host_header(Some("127.0.0.1:8080"), loopback),
             Ok(())
         );
-        assert!(!DASHBOARD_HTML.contains("fonts.googleapis.com"));
+        let html = explorer_ui::render_explorer_html();
+        assert!(!html.contains("fonts.googleapis.com"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+    }
+
+    async fn http_get(addr: SocketAddr, host: &str, path: &str) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+        (headers.to_string(), body.to_string())
+    }
+
+    #[tokio::test]
+    async fn dashboard_serves_explorer_ui_and_api_endpoints_end_to_end() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_chainstate::validation::ValidationFlags;
+        use fluxd_consensus::params::chain_params;
+        use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus, KeyId};
+        use fluxd_primitives::address::script_pubkey_to_address;
+        use fluxd_primitives::encoding::{Encodable, Encoder};
+        use fluxd_primitives::outpoint::OutPoint;
+        use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::{Column, KeyValueStore, WriteBatch};
+
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-dash-explorer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&blocks_dir, 16 * 1024 * 1024).unwrap();
+        let undo = FlatFileStore::new_with_prefix(&blocks_dir, "undo", 16 * 1024 * 1024).unwrap();
+        let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            1000,
+            ChainStateOptions::full(),
+        ));
+        let params = Arc::new(chain_params(Network::Regtest));
+        let flags = ValidationFlags::default();
+        let genesis = crate::build_genesis_block(params.as_ref()).unwrap();
+        let genesis_hash_hex = crate::stats::hash256_to_hex(&genesis.header.hash());
+        let genesis_coinbase_txid_hex =
+            crate::stats::hash256_to_hex(&genesis.transactions[0].txid().unwrap());
+        let genesis_bytes = genesis.consensus_encode().unwrap();
+
+        let mut hb = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hb,
+                false,
+            )
+            .unwrap();
+        chainstate.commit_batch(hb).unwrap();
+        let batch = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                params.as_ref(),
+                &flags,
+                true,
+                None,
+                None,
+                Some(genesis_bytes.as_slice()),
+                None,
+            )
+            .unwrap();
+        chainstate.commit_batch(batch).unwrap();
+
+        // Populate deterministic FluxNode records (2 Cumulus, 1 Nimbus, 1 Stratus, 1 DOS, 1 Started)
+        let mut fn_batch = WriteBatch::new();
+        let sample_nodes = [
+            (1u8, 1u8, FluxnodeStatus::Confirmed),
+            (2u8, 1u8, FluxnodeStatus::Confirmed),
+            (3u8, 2u8, FluxnodeStatus::Confirmed),
+            (4u8, 3u8, FluxnodeStatus::Confirmed),
+            (5u8, 2u8, FluxnodeStatus::DosProtection),
+            (6u8, 1u8, FluxnodeStatus::Started),
+        ];
+        for (id, tier, status) in sample_nodes {
+            let collateral = OutPoint {
+                hash: [id; 32],
+                index: 0,
+            };
+            let rec = FluxnodeRecord {
+                collateral: collateral.clone(),
+                status,
+                tier,
+                start_height: 0,
+                confirmed_height: u32::from(status == FluxnodeStatus::Confirmed),
+                last_confirmed_height: u32::from(status == FluxnodeStatus::Confirmed),
+                last_paid_height: 0,
+                collateral_value: 0,
+                operator_pubkey: KeyId([id; 32]),
+                collateral_pubkey: None,
+                p2sh_script: None,
+                delegates: None,
+                ip: "127.0.0.1:16125".to_string(),
+                ip_raw: None,
+            };
+            let mut enc = Encoder::new();
+            collateral.consensus_encode(&mut enc);
+            fn_batch.put(Column::Fluxnode, enc.into_inner(), rec.encode());
+        }
+        store.write_batch(&fn_batch).unwrap();
+
+        // Insert 3 mempool transactions with distinct fee rates (0 sat/vB, ~2 sat/vB, ~15 sat/vB)
+        let mempool = Arc::new(Mutex::new(Mempool::new(4 * 1024 * 1024)));
+        let mut p2pkh = vec![0x76, 0xa9, 0x14];
+        p2pkh.extend_from_slice(&[0x42u8; 20]);
+        p2pkh.extend_from_slice(&[0x88, 0xac]);
+        let regtest_addr = script_pubkey_to_address(&p2pkh, Network::Regtest).unwrap();
+
+        let mut inserted_mempool_txid = String::new();
+        for (idx, fee_multiplier) in [(1u8, 0i64), (2u8, 2i64), (3u8, 15i64)] {
+            let tx = Transaction {
+                f_overwintered: false,
+                version: 1,
+                version_group_id: 0,
+                vin: vec![TxIn {
+                    prevout: OutPoint {
+                        hash: [idx + 0x50; 32],
+                        index: 0,
+                    },
+                    script_sig: vec![0x51],
+                    sequence: 0xffff_ffff,
+                }],
+                vout: vec![TxOut {
+                    value: 50_000_000,
+                    script_pubkey: p2pkh.clone(),
+                }],
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: None,
+            };
+            let raw = tx.consensus_encode().unwrap();
+            let txid = tx.txid().unwrap();
+            let fee = fee_multiplier * (raw.len() as i64);
+            if idx == 3 {
+                inserted_mempool_txid = crate::stats::hash256_to_hex(&txid);
+            }
+            let entry = crate::mempool::MempoolEntry {
+                txid,
+                tx,
+                raw,
+                time: 1_700_000_000 + u64::from(idx),
+                height: 0,
+                fee,
+                value_in: 50_000_000 + fee,
+                modified_size: 100,
+                priority: 0.0,
+                was_clear_at_entry: true,
+                fee_delta: 0,
+                priority_delta: 0.0,
+                spent_outpoints: vec![OutPoint {
+                    hash: [idx + 0x50; 32],
+                    index: 0,
+                }],
+                parents: Vec::new(),
+                sigops: 1,
+            };
+            mempool.lock().unwrap().insert(entry).unwrap();
+        }
+
+        let mempool_policy = Arc::new(crate::mempool::MempoolPolicy::standard(100, false));
+        let mempool_metrics = Arc::new(MempoolMetrics::default());
+        let fee_estimator = Arc::new(Mutex::new(crate::fee_estimator::FeeEstimator::new(100)));
+        let (tx_announce, _) = tokio::sync::broadcast::channel(16);
+        let (block_announce, _) = tokio::sync::broadcast::channel(16);
+        let esplora_ctx = Arc::new(ElectrumContext {
+            chainstate: Arc::clone(&chainstate),
+            mempool: Arc::clone(&mempool),
+            mempool_policy,
+            mempool_metrics: Arc::clone(&mempool_metrics),
+            fee_estimator,
+            mempool_flags: flags,
+            chain_params: Arc::clone(&params),
+            tx_announce,
+            block_announce,
+            header_cp_cache: Arc::new(crate::electrum::HeaderCheckpointCache::default()),
+            touched_cache: Arc::new(crate::electrum::TouchedScripthashCache::default()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = addr.to_string();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let srv = tokio::spawn(serve_dashboard_with_listener(
+            listener,
+            Arc::clone(&chainstate),
+            Arc::new(Store::memory()),
+            Arc::new(SyncMetrics::default()),
+            Arc::new(HeaderMetrics::default()),
+            Arc::new(ValidationMetrics::default()),
+            Arc::new(ConnectMetrics::default()),
+            Arc::clone(&mempool),
+            Arc::clone(&mempool_metrics),
+            Arc::new(NetTotals::default()),
+            Arc::new(PeerRegistry::default()),
+            Network::Regtest,
+            Backend::Memory,
+            Instant::now(),
+            Arc::clone(&esplora_ctx),
+            false,
+            shutdown_rx,
+        ));
+
+        // 1. GET / serves self-contained HTML with strict CSP and security headers
+        let (hdrs, html) = http_get(addr, &host, "/").await;
+        assert!(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(hdrs.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(hdrs.contains(&format!(
+            "Content-Security-Policy: {}",
+            explorer_ui::EXPLORER_CSP_HEADER
+        )));
+        assert!(hdrs.contains("X-Content-Type-Options: nosniff"));
+        assert!(hdrs.contains("X-Frame-Options: DENY"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("innerHTML"));
+
+        // 2. GET /api/blocks/recent?limit=10
+        let (hdrs, body) = http_get(addr, &host, "/api/blocks/recent?limit=10").await;
+        assert!(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+        let recent: Vec<explorer_ui::RecentBlockView> = serde_json::from_str(&body).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].height, 0);
+        assert_eq!(recent[0].hash, genesis_hash_hex);
+        assert_eq!(recent[0].tx_count, 1);
+        assert!(recent[0].size_bytes > 0);
+        assert!(!recent[0].is_pon);
+
+        let (bad_lim_hdrs, _) = http_get(addr, &host, "/api/blocks/recent?limit=nope").await;
+        assert!(bad_lim_hdrs.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // 3. GET /api/pon/status
+        let (hdrs, body) = http_get(addr, &host, "/api/pon/status").await;
+        assert!(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+        let pon: explorer_ui::PonStatusView = serde_json::from_str(&body).unwrap();
+        assert_eq!(pon.network, "Regtest");
+        assert_eq!(pon.tip_height, 0);
+        assert_eq!(pon.tip_hash.as_deref(), Some(genesis_hash_hex.as_str()));
+        assert!(!pon.pon_active);
+        assert_eq!(pon.slot_duration_secs, 120);
+        assert_eq!(
+            pon.seconds_into_slot + pon.seconds_until_next_slot,
+            pon.slot_duration_secs as u64
+        );
+        assert_eq!(pon.cumulus_count, 2);
+        assert_eq!(pon.nimbus_count, 1);
+        assert_eq!(pon.stratus_count, 1);
+        assert_eq!(pon.total_confirmed, 4);
+        assert_eq!(pon.dos_count, 1);
+        assert_eq!(pon.started_count, 1);
+        assert_eq!(pon.total_collateral_flux, 2 * 1_000 + 12_500 + 40_000);
+
+        // 4. GET /api/mempool/histogram
+        let (hdrs, body) = http_get(addr, &host, "/api/mempool/histogram").await;
+        assert!(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+        let hist: explorer_ui::MempoolHistogramView = serde_json::from_str(&body).unwrap();
+        assert_eq!(hist.tx_count, 3);
+        assert!(hist.total_bytes > 0);
+        assert!(hist.total_fee_zat > 0);
+        assert_eq!(hist.min_fee_rate, 0.0);
+        assert_eq!(hist.max_fee_rate, 15.0);
+        assert_eq!(hist.recent_txs.len(), 3);
+        assert_eq!(hist.buckets[0].tx_count, 1); // 0 sat/vB
+        assert_eq!(hist.buckets[2].tx_count, 1); // 2 sat/vB -> [2, 5)
+        assert_eq!(hist.buckets[4].tx_count, 1); // 15 sat/vB -> [10, 25)
+
+        // 5. GET /api/search?q=... across height, block hash, mempool tx, confirmed tx, address, errors
+        let (h_h, b_h) = http_get(addr, &host, "/api/search?q=0").await;
+        assert!(h_h.starts_with("HTTP/1.1 200 OK\r\n"));
+        let v_h: serde_json::Value = serde_json::from_str(&b_h).unwrap();
+        assert_eq!(v_h["type"], "block");
+        assert_eq!(v_h["height"], 0);
+        assert_eq!(v_h["hash"], genesis_hash_hex);
+
+        let (h_bh, b_bh) =
+            http_get(addr, &host, &format!("/api/search?q={genesis_hash_hex}")).await;
+        assert!(h_bh.starts_with("HTTP/1.1 200 OK\r\n"));
+        let v_bh: serde_json::Value = serde_json::from_str(&b_bh).unwrap();
+        assert_eq!(v_bh["type"], "block");
+        assert_eq!(v_bh["height"], 0);
+
+        let (h_mp, b_mp) = http_get(
+            addr,
+            &host,
+            &format!("/api/search?q={inserted_mempool_txid}"),
+        )
+        .await;
+        assert!(h_mp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let v_mp: serde_json::Value = serde_json::from_str(&b_mp).unwrap();
+        assert_eq!(v_mp["type"], "tx");
+        assert_eq!(v_mp["confirmed"], false);
+        assert_eq!(v_mp["txid"], inserted_mempool_txid);
+
+        let (h_ctx, b_ctx) = http_get(
+            addr,
+            &host,
+            &format!("/api/search?q={genesis_coinbase_txid_hex}"),
+        )
+        .await;
+        assert!(h_ctx.starts_with("HTTP/1.1 200 OK\r\n"));
+        let v_ctx: serde_json::Value = serde_json::from_str(&b_ctx).unwrap();
+        assert_eq!(v_ctx["type"], "tx");
+        assert_eq!(v_ctx["confirmed"], true);
+        assert_eq!(v_ctx["is_coinbase"], true);
+
+        let (h_addr, b_addr) =
+            http_get(addr, &host, &format!("/api/search?q={regtest_addr}")).await;
+        assert!(h_addr.starts_with("HTTP/1.1 200 OK\r\n"));
+        let v_addr: serde_json::Value = serde_json::from_str(&b_addr).unwrap();
+        assert_eq!(v_addr["type"], "address");
+        assert_eq!(v_addr["index_required"], false);
+        assert_eq!(v_addr["unconfirmed_balance_zat"], 150_000_000);
+
+        // Missing, oversized (>128 bytes), and invalid queries -> 400 / 404
+        let (h_empty, _) = http_get(addr, &host, "/api/search").await;
+        assert!(h_empty.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        let oversized = "a".repeat(explorer_ui::MAX_SEARCH_QUERY_BYTES + 1);
+        let (h_big, _) = http_get(addr, &host, &format!("/api/search?q={oversized}")).await;
+        assert!(h_big.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        let (h_bad, _) = http_get(addr, &host, "/api/search?q=not-a-valid-query").await;
+        assert!(h_bad.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        let (h_oob, _) = http_get(addr, &host, "/api/search?q=999999").await;
+        assert!(h_oob.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        // 6. Existing endpoints & DNS-rebinding Host check remain 100% intact
+        for legacy in [
+            "/stats", "/metrics", "/peers", "/mempool", "/logs", "/healthz",
+        ] {
+            let (lh, body) = http_get(addr, &host, legacy).await;
+            assert!(
+                lh.starts_with("HTTP/1.1 200 OK\r\n"),
+                "legacy route {legacy} failed: {lh}"
+            );
+            if legacy == "/stats" {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).expect("/stats must return valid JSON");
+                assert!(
+                    parsed.get("local_onion").is_none(),
+                    "unauthenticated /stats JSON must omit local_onion"
+                );
+            }
+        }
+        let (reb_hdrs, _) = http_get(addr, "evil.example:8080", "/api/pon/status").await;
+        assert!(reb_hdrs.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+        // 7. Esplora routes return 404 Not Found by default unless opted in with --esplora
+        for disabled_esplora in ["/esplora", "/esplora/blocks/tip/height", "/esplora/mempool"] {
+            let (eh, _) = http_get(addr, &host, disabled_esplora).await;
+            assert!(
+                eh.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "esplora route {disabled_esplora} must return 404 when disabled, got: {eh}"
+            );
+        }
+        {
+            use tokio::io::AsyncReadExt;
+            let mut post_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            post_stream
+                .write_all(
+                    format!(
+                        "POST /esplora/tx HTTP/1.1\r\nHost: {host}\r\nContent-Length: 4\r\n\r\n0000"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut post_resp = String::new();
+            post_stream.read_to_string(&mut post_resp).await.unwrap();
+            assert!(
+                post_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "POST /esplora/tx must return 404 when disabled, got: {post_resp}"
+            );
+        }
+
+        let _ = shutdown_tx.send(true);
+        srv.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_address_returns_index_required_hint_when_addressindex_disabled() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_consensus::params::chain_params;
+        use fluxd_primitives::address::script_pubkey_to_address;
+        use fluxd_storage::memory::MemoryStore;
+
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-dash-noindex-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&blocks_dir, 16 * 1024 * 1024).unwrap();
+        let undo = FlatFileStore::new_with_prefix(&blocks_dir, "undo", 16 * 1024 * 1024).unwrap();
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            store,
+            blocks,
+            undo,
+            100,
+            ChainStateOptions::standard(),
+        );
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let params = chain_params(Network::Regtest);
+
+        let mut p2pkh = vec![0x76, 0xa9, 0x14];
+        p2pkh.extend_from_slice(&[0x11u8; 20]);
+        p2pkh.extend_from_slice(&[0x88, 0xac]);
+        let addr = script_pubkey_to_address(&p2pkh, Network::Regtest).unwrap();
+
+        let (status, body) = explorer_ui::handle_search_query(
+            &chainstate,
+            &mempool,
+            &params,
+            Some(&format!("q={addr}")),
+        );
+        assert_eq!(status, "200 OK");
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["type"], "address");
+        assert_eq!(val["index_required"], true);
+        assert!(val["hint"].as_str().unwrap().contains("--addressindex"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dashboard_mounts_esplora_routes_and_post_tx_bounds() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_chainstate::validation::ValidationFlags;
+        use fluxd_consensus::params::chain_params;
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::WriteBatch;
+        use tokio::io::AsyncReadExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-dash-esplora-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocks_dir = dir.join("blocks");
+        std::fs::create_dir_all(&blocks_dir).unwrap();
+
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&blocks_dir, 16 * 1024 * 1024).unwrap();
+        let undo = FlatFileStore::new_with_prefix(&blocks_dir, "undo", 16 * 1024 * 1024).unwrap();
+        let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            store,
+            blocks,
+            undo,
+            1000,
+            ChainStateOptions::full(),
+        ));
+        let params = Arc::new(chain_params(Network::Regtest));
+        let flags = ValidationFlags::default();
+        let genesis = crate::build_genesis_block(params.as_ref()).unwrap();
+        let genesis_bytes = genesis.consensus_encode().unwrap();
+        let mut hb = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&genesis.header),
+                &params.consensus,
+                &mut hb,
+                false,
+            )
+            .unwrap();
+        chainstate.commit_batch(hb).unwrap();
+        let batch = chainstate
+            .connect_block(
+                &genesis,
+                0,
+                params.as_ref(),
+                &flags,
+                true,
+                None,
+                None,
+                Some(genesis_bytes.as_slice()),
+                None,
+            )
+            .unwrap();
+        chainstate.commit_batch(batch).unwrap();
+
+        let mempool = Arc::new(Mutex::new(Mempool::new(1024 * 1024)));
+        let mempool_policy = Arc::new(crate::mempool::MempoolPolicy::standard(100, false));
+        let mempool_metrics = Arc::new(MempoolMetrics::default());
+        let fee_estimator = Arc::new(Mutex::new(crate::fee_estimator::FeeEstimator::new(100)));
+        let (tx_announce, _) = tokio::sync::broadcast::channel(16);
+        let (block_announce, _) = tokio::sync::broadcast::channel(16);
+        let esplora_ctx = Arc::new(ElectrumContext {
+            chainstate: Arc::clone(&chainstate),
+            mempool: Arc::clone(&mempool),
+            mempool_policy,
+            mempool_metrics: Arc::clone(&mempool_metrics),
+            fee_estimator,
+            mempool_flags: flags,
+            chain_params: Arc::clone(&params),
+            tx_announce,
+            block_announce,
+            header_cp_cache: Arc::new(crate::electrum::HeaderCheckpointCache::default()),
+            touched_cache: Arc::new(crate::electrum::TouchedScripthashCache::default()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store_enum = Arc::new(Store::memory());
+        let sync_metrics = Arc::new(SyncMetrics::default());
+        let header_metrics = Arc::new(HeaderMetrics::default());
+        let validation_metrics = Arc::new(ValidationMetrics::default());
+        let connect_metrics = Arc::new(ConnectMetrics::default());
+        let net_totals = Arc::new(NetTotals::default());
+        let peer_registry = Arc::new(PeerRegistry::default());
+        let start_time = Instant::now();
+
+        // Spawn a short-lived server loop handling 5 requests with Esplora explicitly opted in
+        // and a tight per-IP cost budget so we can verify both Esplora routes and 429 throttling.
+        let ip_cost_tracker = Arc::new(PerIpCostTracker::new(22.0, 0.0));
+        let srv = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (stream, remote_addr) = listener.accept().await.unwrap();
+                handle_connection(
+                    stream,
+                    canonical_ip(remote_addr.ip()),
+                    addr,
+                    Arc::clone(&chainstate),
+                    Arc::clone(&store_enum),
+                    Arc::clone(&sync_metrics),
+                    Arc::clone(&header_metrics),
+                    Arc::clone(&validation_metrics),
+                    Arc::clone(&connect_metrics),
+                    Arc::clone(&mempool),
+                    Arc::clone(&mempool_metrics),
+                    Arc::clone(&net_totals),
+                    Arc::clone(&peer_registry),
+                    Network::Regtest,
+                    Backend::Memory,
+                    start_time,
+                    Arc::clone(&esplora_ctx),
+                    true,
+                    Arc::clone(&ip_cost_tracker),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        // 1. GET /esplora/blocks/tip/height (cost 1.0 -> remaining 21.0)
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s1.write_all(
+            format!("GET /esplora/blocks/tip/height HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r1 = String::new();
+        s1.read_to_string(&mut r1).await.unwrap();
+        assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r1.ends_with("\r\n\r\n0"));
+
+        // 2. POST /esplora/tx with invalid hex -> 400 Bad Request (cost 10.0 -> remaining 11.0)
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s2.write_all(
+            format!("POST /esplora/tx HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\n\r\nzzzz")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r2 = String::new();
+        s2.read_to_string(&mut r2).await.unwrap();
+        assert!(r2.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // 3. POST /esplora/tx exceeding body limit -> 413 Payload Too Large (rejected at reader)
+        let mut s3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let big = MAX_ESPLORA_TX_BODY_BYTES + 10;
+        s3.write_all(
+            format!("POST /esplora/tx HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {big}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r3 = String::new();
+        s3.read_to_string(&mut r3).await.unwrap();
+        assert!(r3.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+
+        // 4. GET /healthz emits X-Fluxd-Service: fluxd-dashboard (cost 0.5 -> remaining 10.5)
+        let mut s4 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s4.write_all(format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut r4 = String::new();
+        s4.read_to_string(&mut r4).await.unwrap();
+        assert!(r4.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r4.contains("X-Fluxd-Service: fluxd-dashboard"));
+
+        // 5. GET /esplora/address/t1abc/txs (cost 15.0 > remaining 10.5) -> 429 Too Many Requests
+        let mut s5 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s5.write_all(
+            format!("GET /esplora/address/t1abc/txs HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r5 = String::new();
+        s5.read_to_string(&mut r5).await.unwrap();
+        assert!(
+            r5.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "expected 429 rate limit, got: {r5}"
+        );
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

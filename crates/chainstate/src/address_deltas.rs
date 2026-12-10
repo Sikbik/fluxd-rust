@@ -105,7 +105,14 @@ impl<S: KeyValueStore> AddressDeltaIndex<S> {
         let Some(prefix) = address_index::address_prefix(script_pubkey) else {
             return Ok(Vec::new());
         };
-        let entries = self.store.scan_prefix(Column::AddressDelta, &prefix)?;
+        self.scan_by_script_hash(&prefix)
+    }
+
+    pub fn scan_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+    ) -> Result<Vec<AddressDeltaEntry>, StoreError> {
+        let entries = self.store.scan_prefix(Column::AddressDelta, script_hash)?;
         let mut out = Vec::with_capacity(entries.len());
         for (key, value) in entries {
             let Some(entry) = decode_entry(&key, &value) else {
@@ -124,6 +131,14 @@ impl<S: KeyValueStore> AddressDeltaIndex<S> {
         let Some(prefix) = address_index::address_prefix(script_pubkey) else {
             return Ok(());
         };
+        self.for_each_by_script_hash(&prefix, visitor)
+    }
+
+    pub fn for_each_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+        visitor: &mut dyn FnMut(AddressDeltaEntry) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let mut adapter = |key: &[u8], value: &[u8]| {
             let Some(entry) = decode_entry(key, value) else {
                 return Ok(());
@@ -131,7 +146,7 @@ impl<S: KeyValueStore> AddressDeltaIndex<S> {
             visitor(entry)
         };
         self.store
-            .for_each_prefix(Column::AddressDelta, &prefix, &mut adapter)
+            .for_each_prefix(Column::AddressDelta, script_hash, &mut adapter)
     }
 }
 

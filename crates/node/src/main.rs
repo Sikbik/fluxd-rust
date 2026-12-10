@@ -40,26 +40,39 @@ macro_rules! log_trace {
 }
 
 mod active_fluxnode;
+pub mod airgap_qr;
+mod assumeutxo_bg;
 pub mod bip324;
+pub mod bip324_transport;
 mod cli;
+pub mod coin_control;
 mod dashboard;
 mod db_info;
+pub mod electrum;
+pub mod explorer_ui;
 mod fee_estimator;
 mod mempool;
 mod p2p;
 mod p2p_server;
 mod peer_book;
 mod pon_minter;
+pub mod pq_timelock;
 pub mod pq_vault;
 mod rpc;
 mod socks5;
+mod splash;
 pub mod ssp;
 pub mod ssp_relay;
 mod stats;
+mod tor_control;
 mod tui;
+mod tui_features;
+mod tui_visuals;
 mod tx_relay;
+pub mod tx_sim;
 mod verify_chain;
 mod wallet;
+pub mod watchtower;
 mod zmq;
 
 use std::cmp::Ordering;
@@ -68,7 +81,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -112,9 +125,9 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinSet;
 
 use crate::p2p::{
-    parse_addr, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers, parse_inv,
-    parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, MSG_BLOCK, NODE_NETWORK,
-    NODE_NETWORK_LIMITED,
+    parse_addr_with_services, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers,
+    parse_inv, parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, TransportPreference,
+    MSG_BLOCK, NODE_COMPACT_FILTERS, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_P2P_V2,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -203,6 +216,8 @@ pub(crate) const SPENTINDEX_VERSION_KEY: &[u8] = b"spentindex_version";
 pub(crate) const SPENTINDEX_VERSION: u32 = 1;
 pub(crate) const ADDRESSINDEX_VERSION_KEY: &[u8] = b"addressindex_version";
 pub(crate) const ADDRESSINDEX_VERSION: u32 = 1;
+pub(crate) const BLOCKFILTERINDEX_VERSION_KEY: &[u8] = b"blockfilterindex_version";
+pub(crate) const BLOCKFILTERINDEX_VERSION: u32 = 1;
 const PEERS_FILE_VERSION: u32 = 2;
 const PEERS_FILE_VERSION_V1: u32 = 1;
 const MEMPOOL_FILE_VERSION: u32 = 1;
@@ -347,15 +362,19 @@ struct Config {
     reindex_txindex: bool,
     reindex_spentindex: bool,
     reindex_addressindex: bool,
+    reindex_blockfilterindex: bool,
     index_tx: bool,
     index_spent: bool,
     index_address: bool,
     index_timestamp: bool,
+    block_filter_index: bool,
     db_info: bool,
     db_info_keys: bool,
     db_integrity: bool,
     snapshot_action: Option<SnapshotAction>,
     snapshot_expected_checksum: Option<String>,
+    snapshot_background_verify: bool,
+    assumeutxo_checkpoints: Vec<fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint>,
     miner_address: Option<String>,
     tx_confirm_target: u32,
     scan_flatfiles: bool,
@@ -371,7 +390,18 @@ struct Config {
     log_timestamps: bool,
     p2p_listen: bool,
     p2p_addr: Option<SocketAddr>,
+    v2_transport: bool,
+    v2_only: bool,
     tor: bool,
+    tor_listen: bool,
+    tor_control: Option<SocketAddr>,
+    allow_remote_tor_control: bool,
+    tor_allow_null_auth: bool,
+    tor_password: Option<zeroize::Zeroizing<String>>,
+    tor_password_file: Option<PathBuf>,
+    tor_password_from_argv: bool,
+    tor_cookie: Option<PathBuf>,
+    allow_non_loopback_in_tor: bool,
     proxy: Option<SocketAddr>,
     external_ip: Option<IpAddr>,
     rpc_addr: Option<SocketAddr>,
@@ -400,6 +430,9 @@ struct Config {
     tui_auto_attach: bool,
     tui_start_in_setup: bool,
     dashboard_addr: Option<SocketAddr>,
+    electrum_addr: Option<SocketAddr>,
+    esplora_addr: Option<SocketAddr>,
+    esplora_enabled: bool,
     db_cache_bytes: Option<u64>,
     db_write_buffer_bytes: Option<u64>,
     db_journal_bytes: Option<u64>,
@@ -415,6 +448,9 @@ struct Config {
     ibd_batch_mb: u64,
     zmq: zmq::ZmqConfig,
     active_fluxnode: active_fluxnode::ActiveFluxnodeConfig,
+    watchtower_targets: Vec<watchtower::WatchTarget>,
+    watchtower_webhook: Option<watchtower::WebhookConfig>,
+    watchtower_confirm_warn_blocks: u32,
     ssp_relay_url: String,
     ssp_relay_server: Option<SocketAddr>,
 }
@@ -422,14 +458,42 @@ struct Config {
 static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::OnceLock::new();
 static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeIdentity>> =
     std::sync::OnceLock::new();
+static WATCHTOWER: std::sync::OnceLock<Arc<watchtower::WatchtowerEngine>> =
+    std::sync::OnceLock::new();
 static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 static P2P_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static LOCAL_ONION: std::sync::OnceLock<tor_control::LocalOnionEndpoint> =
+    std::sync::OnceLock::new();
+static DASHBOARD_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static ELECTRUM_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static ESPLORA_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static ESPLORA_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ONION_ADDR_BOOK: std::sync::OnceLock<Arc<tor_control::OnionAddrBook>> =
+    std::sync::OnceLock::new();
 static ONION_ADDNODES: std::sync::OnceLock<Mutex<Vec<(String, u16)>>> = std::sync::OnceLock::new();
 static EXTERNAL_IP_TRACKER: std::sync::OnceLock<Mutex<ExternalIpTracker>> =
     std::sync::OnceLock::new();
 static BLOCK_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
 static BLOCK_ANNOUNCE: std::sync::OnceLock<broadcast::Sender<Hash256>> = std::sync::OnceLock::new();
+static ASSUMEUTXO_CHECKPOINTS: std::sync::OnceLock<
+    Vec<fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint>,
+> = std::sync::OnceLock::new();
+static ASSUMEUTXO_ACTIVATE_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
+
+pub(crate) fn configured_assumeutxo_checkpoints(
+) -> &'static [fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint] {
+    ASSUMEUTXO_CHECKPOINTS
+        .get()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+pub(crate) fn notify_assumeutxo_activated() {
+    if let Some(notify) = ASSUMEUTXO_ACTIVATE_NOTIFY.get() {
+        notify.notify_one();
+    }
+}
 
 const EXTERNAL_IP_QUORUM: usize = 3;
 const EXTERNAL_IP_VOTE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -543,6 +607,35 @@ pub(crate) fn configured_p2p_proxy() -> Option<SocketAddr> {
     P2P_PROXY.get().copied()
 }
 
+pub(crate) fn configured_local_onion() -> Option<String> {
+    LOCAL_ONION.get().map(|ep| ep.display_addr())
+}
+
+pub(crate) fn configured_dashboard_addr() -> Option<SocketAddr> {
+    DASHBOARD_ADDR.get().copied()
+}
+
+pub(crate) fn configured_electrum_addr() -> Option<SocketAddr> {
+    ELECTRUM_ADDR.get().copied()
+}
+
+pub(crate) fn configured_esplora_addr() -> Option<SocketAddr> {
+    ESPLORA_ADDR.get().copied()
+}
+
+pub(crate) fn configured_esplora_enabled() -> bool {
+    ESPLORA_ENABLED.load(AtomicOrdering::Relaxed)
+}
+
+pub(crate) fn configured_local_onion_endpoint() -> Option<&'static tor_control::LocalOnionEndpoint>
+{
+    LOCAL_ONION.get()
+}
+
+pub(crate) fn global_onion_addr_book() -> Option<&'static Arc<tor_control::OnionAddrBook>> {
+    ONION_ADDR_BOOK.get()
+}
+
 pub(crate) fn register_onion_addnode(host: String, port: u16) {
     let lock = ONION_ADDNODES.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut list) = lock.lock() {
@@ -631,6 +724,11 @@ pub(crate) fn zmq_publisher() -> Option<&'static Arc<zmq::ZmqPublisher>> {
 
 pub(crate) fn active_fluxnode() -> Option<&'static Arc<active_fluxnode::ActiveFluxnodeIdentity>> {
     ACTIVE_FLUXNODE.get()
+}
+
+#[allow(dead_code)]
+pub(crate) fn watchtower_engine() -> Option<&'static Arc<watchtower::WatchtowerEngine>> {
+    WATCHTOWER.get()
 }
 
 pub(crate) fn notify_new_block() {
@@ -880,6 +978,10 @@ impl AddrBook {
     }
 
     fn insert_many(&self, addrs: Vec<SocketAddr>) -> usize {
+        self.insert_many_with_services(addrs.into_iter().map(|addr| (addr, 0)).collect())
+    }
+
+    fn insert_many_with_services(&self, addrs: Vec<(SocketAddr, u64)>) -> usize {
         const MAX_ADDRS_PER_NETGROUP: usize = 64;
         if addrs.is_empty() {
             return 0;
@@ -893,12 +995,16 @@ impl AddrBook {
                     .entry(addr_bucket_key(existing))
                     .or_insert(0) += 1;
             }
-            for addr in addrs.into_iter().take(MAX_GOSSIP_ADDRS_PER_BATCH) {
+            for (addr, services) in addrs.into_iter().take(MAX_GOSSIP_ADDRS_PER_BATCH) {
                 if addr.port() == 0 || !p2p::is_globally_routable_ip(addr.ip()) {
                     continue;
                 }
-                if book.contains_key(&addr) {
-                    // Do not let untrusted gossip refresh `last_seen` on existing entries.
+                if let Some(existing) = book.get_mut(&addr) {
+                    // Do not let untrusted gossip refresh `last_seen` on existing entries,
+                    // but record advertised service hints if previously unknown.
+                    if existing.last_services == 0 && services != 0 {
+                        existing.last_services = services;
+                    }
                     continue;
                 }
                 let group = addr_bucket_key(&addr);
@@ -920,6 +1026,9 @@ impl AddrBook {
                 *netgroup_counts.entry(group).or_insert(0) += 1;
                 let entry = book.entry(addr).or_default();
                 entry.last_seen = now;
+                if services != 0 {
+                    entry.last_services = services;
+                }
                 inserted += 1;
             }
         }
@@ -981,6 +1090,24 @@ impl AddrBook {
 
     fn sample(&self, limit: usize) -> Vec<SocketAddr> {
         self.sample_for_height(limit, i32::MIN)
+    }
+
+    fn sample_with_services(&self, limit: usize) -> Vec<(SocketAddr, u64)> {
+        let addrs = self.sample_for_height(limit, i32::MIN);
+        let Ok(book) = self.entries.lock() else {
+            return addrs.into_iter().map(|a| (a, NODE_NETWORK)).collect();
+        };
+        addrs
+            .into_iter()
+            .map(|addr| {
+                let services = book
+                    .get(&addr)
+                    .map(|e| e.last_services)
+                    .filter(|&s| s != 0)
+                    .unwrap_or(NODE_NETWORK);
+                (addr, services)
+            })
+            .collect()
     }
 
     fn sample_for_height(&self, limit: usize, min_height: i32) -> Vec<SocketAddr> {
@@ -1231,6 +1358,9 @@ fn addr_score(entry: &AddrBookEntry, now: u64, min_height: i32) -> i64 {
     // Prefer full-history NODE_NETWORK peers and v9.1.0+ (cmpheaders / compact block) peers.
     if (entry.last_services & NODE_NETWORK) != 0 {
         score += 350;
+    }
+    if (entry.last_services & NODE_P2P_V2) != 0 {
+        score += 50;
     }
     if entry.last_version >= fluxd_consensus::constants::PROTOCOL_VERSION {
         score += 400;
@@ -1967,19 +2097,53 @@ fn probe_fluxd_dashboard_healthz(addr: SocketAddr, timeout: Duration) -> bool {
         return false;
     };
     let text = String::from_utf8_lossy(&buf[..n]);
-    text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
+    let status_ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
+    status_ok
+        && text
+            .to_ascii_lowercase()
+            .contains("\r\nx-fluxd-service: fluxd-dashboard")
+}
+
+fn normalize_local_dashboard_probe_addr(addr: SocketAddr) -> Option<SocketAddr> {
+    if addr.ip().is_loopback() {
+        Some(addr)
+    } else if addr.ip().is_unspecified() {
+        let local_ip = match addr.ip() {
+            IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        };
+        Some(SocketAddr::new(local_ip, addr.port()))
+    } else {
+        None
+    }
+}
+
+fn resolve_tui_auto_attach(
+    tui_explicit: bool,
+    default_tui: bool,
+    tui: bool,
+    raw_args_empty: bool,
+    background: bool,
+    headless_set: bool,
+) -> bool {
+    tui_explicit || (default_tui && tui && raw_args_empty && !background && !headless_set)
 }
 
 fn discover_local_dashboard_addr(
     data_dir: &Path,
     explicit: Option<SocketAddr>,
 ) -> Option<SocketAddr> {
-    if let Some(addr) = explicit {
+    if let Some(addr) = explicit.and_then(normalize_local_dashboard_probe_addr) {
         return probe_fluxd_dashboard_healthz(addr, Duration::from_millis(200)).then_some(addr);
     }
     let addr_file = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
     if let Ok(raw) = fs::read_to_string(&addr_file) {
-        if let Ok(addr) = raw.trim().parse::<SocketAddr>() {
+        if let Some(addr) = raw
+            .trim()
+            .parse::<SocketAddr>()
+            .ok()
+            .and_then(normalize_local_dashboard_probe_addr)
+        {
             if probe_fluxd_dashboard_healthz(addr, Duration::from_millis(200)) {
                 return Some(addr);
             }
@@ -2124,11 +2288,29 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let _data_dir_lock = lock_data_dir(data_dir)?;
 
     let net_totals = Arc::new(NetTotals::default());
-    let local_services = match config.node_mode {
+    let block_filter_enabled = matches!(config.node_mode, NodeMode::Full)
+        && (config.block_filter_index || config.reindex_blockfilterindex);
+    let mut local_services = match config.node_mode {
         NodeMode::Full => NODE_NETWORK,
         NodeMode::Lite => NODE_NETWORK_LIMITED,
     };
-    let peer_registry = Arc::new(PeerRegistry::new_with_services(local_services));
+    if block_filter_enabled {
+        local_services |= NODE_COMPACT_FILTERS;
+    }
+    if config.v2_transport {
+        local_services |= NODE_P2P_V2;
+    }
+    let peer_registry = Arc::new(PeerRegistry::new_with_transport(
+        local_services,
+        config.v2_only,
+    ));
+    if config.v2_only {
+        log_info!("BIP 324 v2 encrypted P2P transport: strict (--v2-only)");
+    } else if config.v2_transport {
+        log_info!("BIP 324 v2 encrypted P2P transport: enabled (opportunistic with v1 fallback)");
+    } else {
+        log_info!("BIP 324 v2 encrypted P2P transport: disabled (--no-v2transport)");
+    }
 
     let mut tui_thread = TuiThreadGuard::new(shutdown_tx.clone());
     let mut tui_init_tx: Option<crossbeam_channel::Sender<tui::TuiInit>> = None;
@@ -2199,6 +2381,15 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 ));
             }
         }
+        let assumeutxo_verify_path = data_dir.join(assumeutxo_bg::ASSUMEUTXO_VERIFY_DIR);
+        if let Err(err) = fs::remove_dir_all(&assumeutxo_verify_path) {
+            if err.kind() != ErrorKind::NotFound {
+                return Err(format!(
+                    "failed to remove AssumeUTXO verify dir {}: {err}",
+                    assumeutxo_verify_path.display()
+                ));
+            }
+        }
         let _ = fs::remove_file(data_dir.join(MEMPOOL_FILE_NAME));
         let _ = fs::remove_file(data_dir.join(FEE_ESTIMATES_FILE_NAME));
         let _ = fs::remove_file(&reindex_flag_path);
@@ -2227,10 +2418,12 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
     }
 
+    let any_selective_reindex = config.reindex_txindex
+        || config.reindex_spentindex
+        || config.reindex_addressindex
+        || config.reindex_blockfilterindex;
     let mut reset_columns = Vec::new();
-    if matches!(config.backend, Backend::Fjall)
-        && (config.reindex_txindex || config.reindex_spentindex || config.reindex_addressindex)
-    {
+    if matches!(config.backend, Backend::Fjall) && any_selective_reindex {
         if config.reindex_txindex {
             log_info!("Selective reindex: resetting txindex keyspace");
             reset_columns.push(fluxd_storage::Column::TxIndex);
@@ -2244,9 +2437,12 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             reset_columns.push(fluxd_storage::Column::AddressOutpoint);
             reset_columns.push(fluxd_storage::Column::AddressDelta);
         }
-    } else if matches!(config.backend, Backend::Memory)
-        && (config.reindex_txindex || config.reindex_spentindex || config.reindex_addressindex)
-    {
+        if config.reindex_blockfilterindex {
+            log_info!("Selective reindex: resetting blockfilterindex keyspaces");
+            reset_columns.push(fluxd_storage::Column::BlockFilter);
+            reset_columns.push(fluxd_storage::Column::BlockFilterHeader);
+        }
+    } else if matches!(config.backend, Backend::Memory) && any_selective_reindex {
         log_warn!("Selective reindex flags are only meaningful for --backend fjall; ignoring for memory backend");
     }
 
@@ -2263,6 +2459,25 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     ensure_secondary_index_versions(store.as_ref())?;
     fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
         .map_err(|err| err.to_string())?;
+    let assumeutxo_mismatch = Arc::new(AtomicBool::new(false));
+    if let Some(state) = fluxd_chainstate::assumeutxo::load_assumeutxo_state(store.as_ref())
+        .map_err(|err| err.to_string())?
+    {
+        if let Some(reason) = state.status.mismatch_reason() {
+            assumeutxo_mismatch.store(true, AtomicOrdering::SeqCst);
+            let _ = shutdown_tx.send(true);
+            let msg = format!(
+                "AssumeUTXO background verification previously detected a state mismatch at height {}: {reason}. \
+                 Refusing to serve untrusted snapshot database. \
+                 Operator action required: wipe ONLY `db/`, `blocks/`, and `assumeutxo-verify/` \
+                 (preserve `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf`) \
+                 and re-sync from genesis or a verified snapshot.",
+                state.snapshot_height
+            );
+            log_error!("!!! CONSENSUS ALERT: {msg} !!!");
+            return Err(msg);
+        }
+    }
     log_info!(
         "Startup: ensured schemas in {}ms",
         schema_start.elapsed().as_millis()
@@ -2278,6 +2493,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
             index_spent: config.index_spent || config.reindex_spentindex,
             index_address: config.index_address || config.reindex_addressindex,
             index_timestamp: config.index_timestamp,
+            block_filter_index: config.block_filter_index || config.reindex_blockfilterindex,
             ..ChainStateOptions::standard()
         },
         NodeMode::Lite => ChainStateOptions::lite(),
@@ -2363,22 +2579,36 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 return Ok(());
             }
             SnapshotAction::Import(in_path) => {
-                if config.snapshot_expected_checksum.is_none() {
-                    log_warn!(
-                        "Importing snapshot {} WITHOUT --expected-checksum: headers and consensus checkpoints are verified, but UTXO and FluxNode state is NOT authenticated against a trusted SHA-256 digest. Pass --expected-checksum <file_sha256> from a trusted source.",
-                        in_path.display()
-                    );
-                }
                 let file = fs::File::open(in_path).map_err(|err| {
                     format!("failed to open snapshot {}: {err}", in_path.display())
                 })?;
-                let summary = chainstate
-                    .import_snapshot_with_checksum(
-                        &params,
-                        file,
-                        config.snapshot_expected_checksum.as_deref(),
-                    )
-                    .map_err(|err| err.to_string())?;
+                let (summary, assumeutxo_state) = if config.snapshot_background_verify {
+                    let (summary, state) =
+                        fluxd_chainstate::assumeutxo::activate_assumeutxo_snapshot(
+                            chainstate.as_ref(),
+                            &params,
+                            file,
+                            config.snapshot_expected_checksum.as_deref(),
+                            &config.assumeutxo_checkpoints,
+                        )
+                        .map_err(|err| err.to_string())?;
+                    (summary, Some(state))
+                } else {
+                    if config.snapshot_expected_checksum.is_none() {
+                        log_warn!(
+                            "Importing snapshot {} WITHOUT --expected-checksum: headers and consensus checkpoints are verified, but UTXO and FluxNode state is NOT authenticated against a trusted SHA-256 digest. Pass --expected-checksum <file_sha256> from a trusted source.",
+                            in_path.display()
+                        );
+                    }
+                    let summary = chainstate
+                        .import_snapshot_with_checksum(
+                            &params,
+                            file,
+                            config.snapshot_expected_checksum.as_deref(),
+                        )
+                        .map_err(|err| err.to_string())?;
+                    (summary, None)
+                };
                 // Mark blocks dir as pruned so `--reindex` refuses destructive re-index
                 // when historical block flatfiles are not present.
                 let blocks_dir = data_dir.join("blocks");
@@ -2388,24 +2618,32 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     format!("snapshot_height={}\n", summary.height),
                 );
                 let elapsed = started.elapsed().as_secs_f64();
+                let mut payload = serde_json::json!({
+                    "action": "import",
+                    "path": in_path.display().to_string(),
+                    "network": format!("{:?}", summary.network).to_ascii_lowercase(),
+                    "height": summary.height,
+                    "block_hash": hash256_to_hex(&summary.block_hash),
+                    "total_records": summary.total_records,
+                    "utxo_records": summary.utxo_records,
+                    "fluxnode_records": summary.fluxnode_records,
+                    "header_records": summary.header_records,
+                    "checksum": hash256_to_hex(&summary.checksum),
+                    "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
+                    "checksum_verified": config.snapshot_expected_checksum.is_some() || assumeutxo_state.is_some(),
+                    "background_verify": assumeutxo_state.is_some(),
+                    "elapsed_secs": elapsed,
+                });
+                if let Some(state) = assumeutxo_state {
+                    payload["assumeutxo_status"] = serde_json::json!(state.status.as_str());
+                    payload["state_commitment"] =
+                        serde_json::json!(fluxd_chainstate::snapshot::format_sha256_hex(
+                            &state.snapshot_state_commitment
+                        ));
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "action": "import",
-                        "path": in_path.display().to_string(),
-                        "network": format!("{:?}", summary.network).to_ascii_lowercase(),
-                        "height": summary.height,
-                        "block_hash": hash256_to_hex(&summary.block_hash),
-                        "total_records": summary.total_records,
-                        "utxo_records": summary.utxo_records,
-                        "fluxnode_records": summary.fluxnode_records,
-                        "header_records": summary.header_records,
-                        "checksum": hash256_to_hex(&summary.checksum),
-                        "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
-                        "checksum_verified": config.snapshot_expected_checksum.is_some(),
-                        "elapsed_secs": elapsed,
-                    }))
-                    .map_err(|err| err.to_string())?
+                    serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?
                 );
                 return Ok(());
             }
@@ -2435,6 +2673,11 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
 
     match load_peers_file(&peers_path) {
         Ok(entries) => {
+            for (addr, entry) in &entries {
+                if (entry.last_services & NODE_P2P_V2) != 0 {
+                    peer_registry.note_peer_v2_capable(*addr);
+                }
+            }
             let loaded = addr_book.load_entries(entries);
             if loaded > 0 {
                 log_info!("Loaded {loaded} peers from {}", peers_path.display());
@@ -2498,6 +2741,32 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         None
     };
 
+    let onion_book_opt: Option<(Arc<tor_control::OnionAddrBook>, PathBuf)> =
+        if !is_offline_tool && active_proxy.is_some() {
+            let onion_book = Arc::new(tor_control::OnionAddrBook::default());
+            let onion_peers_path = data_dir.join(tor_control::ONION_PEERS_FILE_NAME);
+            match onion_book.load_file(&onion_peers_path) {
+                Ok(loaded) => {
+                    if loaded > 0 {
+                        log_info!(
+                            "Loaded {loaded} .onion v3 peer(s) from {}",
+                            onion_peers_path.display()
+                        );
+                    }
+                }
+                Err(err) => log_warn!("failed to load {}: {err}", onion_peers_path.display()),
+            }
+            let _ = ONION_ADDR_BOOK.set(Arc::clone(&onion_book));
+            {
+                let book_for_persist = Arc::clone(&onion_book);
+                let path_for_persist = onion_peers_path.clone();
+                thread::spawn(move || persist_onion_peers_loop(book_for_persist, path_for_persist));
+            }
+            Some((onion_book, onion_peers_path))
+        } else {
+            None
+        };
+
     if !is_offline_tool && !config.addnode_nodes.is_empty() {
         if let Ok(mut guard) = added_nodes.lock() {
             guard.extend(config.addnode_nodes.iter().cloned());
@@ -2520,6 +2789,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
         if onion_count > 0 {
             log_info!("Loaded {onion_count} .onion v3 addnode(s) for Tor/SOCKS5 routing");
+        }
+        for &addr in &resolved {
+            peer_registry.note_peer_v2_capable(addr);
         }
         let inserted = addr_book.insert_many(resolved);
         log_info!(
@@ -2747,6 +3019,24 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     );
     let wallet = Arc::new(Mutex::new(wallet));
 
+    let watchtower_engine = Arc::new(watchtower::WatchtowerEngine::load_or_new(
+        data_dir.to_path_buf(),
+        watchtower::WatchtowerConfig {
+            initial_targets: config.watchtower_targets.clone(),
+            webhook: config.watchtower_webhook.clone(),
+            confirm_warn_blocks: config.watchtower_confirm_warn_blocks,
+            alert_cooldown_secs: watchtower::DEFAULT_ALERT_COOLDOWN_SECS,
+        },
+    ));
+    let _ = WATCHTOWER.set(Arc::clone(&watchtower_engine));
+    if watchtower_engine.has_targets() {
+        log_info!(
+            "FluxNode Watchtower initialized with {} watched target(s) (confirm_warn_blocks={})",
+            watchtower_engine.list_targets().len(),
+            config.watchtower_confirm_warn_blocks
+        );
+    }
+
     if spawn_tui {
         if let (Some(tui_init_tx), Some(mempool_flags_rx)) =
             (tui_init_tx.as_ref(), mempool_flags_rx.take())
@@ -2766,6 +3056,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 mempool_flags_rx,
                 wallet: Arc::clone(&wallet),
                 tx_announce: tx_announce.clone(),
+                watchtower: Arc::clone(&watchtower_engine),
             });
         }
     }
@@ -2851,6 +3142,22 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         if config.reindex_addressindex {
             rebuild_addressindex(chainstate.as_ref(), write_lock.as_ref())?;
         }
+        if config.reindex_blockfilterindex {
+            rebuild_blockfilterindex(chainstate.as_ref(), write_lock.as_ref())?;
+        } else if chainstate_options.block_filter_index {
+            if let Ok(Some(best)) = chainstate.best_block() {
+                if chainstate
+                    .block_filter_header(&best.hash)
+                    .map_err(|err| err.to_string())?
+                    .is_none()
+                {
+                    log_warn!(
+                        "Compact block filter index (--blockfilterindex) is enabled, but tip height {} has no filter header; run once with --reindex-blockfilterindex to build historical filters",
+                        best.height
+                    );
+                }
+            }
+        }
     }
 
     {
@@ -2875,6 +3182,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let added_nodes = Arc::clone(&added_nodes);
         let tx_announce = tx_announce.clone();
         let wallet = Arc::clone(&wallet);
+        let watchtower = Arc::clone(&watchtower_engine);
+        let assumeutxo_mismatch = Arc::clone(&assumeutxo_mismatch);
         let shutdown_tx = shutdown_tx.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2907,6 +3216,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     added_nodes,
                     tx_announce,
                     wallet,
+                    watchtower,
+                    assumeutxo_mismatch,
                     shutdown_tx,
                 )
                 .await
@@ -3137,7 +3448,52 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         status_interval_secs,
     );
 
+    let electrum_ctx = Arc::new(electrum::ElectrumContext {
+        chainstate: Arc::clone(&chainstate),
+        mempool: Arc::clone(&mempool),
+        mempool_policy: Arc::clone(&mempool_policy),
+        mempool_metrics: Arc::clone(&mempool_metrics),
+        fee_estimator: Arc::clone(&fee_estimator),
+        mempool_flags: flags.clone(),
+        chain_params: Arc::clone(&params),
+        tx_announce: tx_announce.clone(),
+        block_announce: block_announce.clone(),
+        header_cp_cache: Arc::new(electrum::HeaderCheckpointCache::default()),
+        touched_cache: Arc::new(electrum::TouchedScripthashCache::default()),
+    });
+
+    let privacy_mode = config.tor || active_proxy.is_some();
+    for (flag, addr_opt) in [
+        ("--dashboard-addr", dashboard_addr),
+        ("--electrum-addr", config.electrum_addr),
+        ("--esplora-addr", config.esplora_addr),
+    ] {
+        if let Some(addr) = addr_opt {
+            if let Some(warn) = electrum::validate_tor_service_bind(
+                flag,
+                addr,
+                privacy_mode,
+                config.allow_non_loopback_in_tor,
+            )? {
+                log_warn!("{warn}");
+            }
+        }
+    }
+    if (config.electrum_addr.is_some()
+        || config.esplora_addr.is_some()
+        || (dashboard_addr.is_some() && config.esplora_enabled))
+        && (!chainstate.options().index_tx || !chainstate.options().index_address)
+    {
+        log_warn!(
+            "Electrum/Esplora server enabled without --txindex/--addressindex; enable --explorer (or --txindex --addressindex) for full transaction and scripthash queries"
+        );
+    }
+
     let _dashboard_addr_guard = if let Some(addr) = dashboard_addr {
+        let _ = DASHBOARD_ADDR.set(addr);
+        if config.esplora_enabled {
+            ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
+        }
         let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
         let _ = fs::write(&dash_addr_path, format!("{addr}\n"));
         let chainstate = Arc::clone(&chainstate);
@@ -3150,6 +3506,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         let mempool_metrics = Arc::clone(&mempool_metrics);
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
+        let esplora_ctx = Arc::clone(&electrum_ctx);
+        let esplora_enabled = config.esplora_enabled;
         let dash_shutdown = shutdown_rx.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3172,6 +3530,8 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                     network,
                     backend,
                     start_time,
+                    esplora_ctx,
+                    esplora_enabled,
                     dash_shutdown,
                 )
                 .await
@@ -3187,7 +3547,150 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         None
     };
 
-    if config.p2p_listen && active_proxy.is_none() {
+    if let Some(addr) = config.electrum_addr {
+        let _ = ELECTRUM_ADDR.set(addr);
+        let ctx = Arc::clone(&electrum_ctx);
+        let electrum_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = electrum::serve_electrum(addr, ctx, electrum_shutdown).await {
+                log_error!("{err}");
+            }
+        });
+    }
+
+    if let Some(addr) = config.esplora_addr {
+        let _ = ESPLORA_ADDR.set(addr);
+        ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
+        let ctx = Arc::clone(&electrum_ctx);
+        let esplora_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = electrum::serve_esplora(addr, ctx, esplora_shutdown).await {
+                log_error!("{err}");
+            }
+        });
+    }
+
+    let mut tor_hidden_service_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if config.tor_listen && active_proxy.is_some() {
+        // Hard privacy invariant: when --tor-listen is active, bind inbound P2P strictly to
+        // 127.0.0.1:<port> (never 0.0.0.0 or any public interface) and never initialize
+        // clearnet external IP discovery.
+        let local_port = config
+            .p2p_addr
+            .map(|a| a.port())
+            .unwrap_or(params.default_port);
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
+        let listener = p2p_server::bind_inbound_p2p(bind_addr).await?;
+        let bound_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(local_port);
+        let control_addr = config
+            .tor_control
+            .unwrap_or_else(tor_control::default_tor_control_addr);
+        tor_control::validate_tor_control_addr(control_addr, config.allow_remote_tor_control)?;
+        if !control_addr.ip().is_loopback() {
+            log_warn!(
+                "Connecting to non-loopback Tor ControlPort {control_addr} (--allow-remote-tor-control enabled); ensure the link is protected by an encrypted tunnel"
+            );
+        }
+        let resolved_tor_password = if let Some(pw_path) = config.tor_password_file.as_deref() {
+            if config.tor_password.is_some() {
+                log_warn!(
+                    "Both --tor-password-file and --tor-password/torpassword are configured; preferring --tor-password-file ({}) and ignoring inline password",
+                    pw_path.display()
+                );
+            }
+            Some(tor_control::read_tor_password_file(pw_path)?)
+        } else if let Some(pw) = config.tor_password.as_ref() {
+            if config.tor_password_from_argv {
+                log_warn!(
+                    "Passing --tor-password on the command line exposes credentials in process listings; prefer --tor-password-file or SAFECOOKIE authentication"
+                );
+            }
+            Some(pw.clone())
+        } else {
+            None
+        };
+        let mut hs_cfg = tor_control::TorHiddenServiceConfig::new(
+            control_addr,
+            tor_control::TorControlAuth {
+                password: resolved_tor_password,
+                cookie_file: config.tor_cookie.clone(),
+                allow_null_auth: config.tor_allow_null_auth,
+            },
+            params.default_port,
+            bound_port,
+            Some(data_dir.join(tor_control::ONION_KEY_FILE_NAME)),
+        );
+        hs_cfg.allow_remote_control = config.allow_remote_tor_control;
+        let (local_onion, hs_handle) =
+            tor_control::start_tor_hidden_service(hs_cfg, shutdown_rx.clone())
+                .await
+                .map_err(|err| {
+                    format!(
+                        "Failed to establish Tor v3 hidden service (--tor-listen) via ControlPort {control_addr}: {err}\n\
+                         Refusing to start without an active Tor hidden service. \
+                         Ensure Tor ControlPort is enabled (`ControlPort 9051` and `CookieAuthentication 1` in torrc) \
+                         or pass --tor-control / --tor-cookie / --tor-password-file."
+                    )
+                })?;
+        let _ = LOCAL_ONION.set(local_onion.clone());
+        tor_hidden_service_handle = Some(hs_handle);
+        log_info!(
+            "Tor v3 hidden service active: {} (forwarding port {} -> 127.0.0.1:{}; run `fluxd-cli getnetworkinfo` or reveal in TUI for full address)",
+            local_onion.redacted_display_addr(),
+            local_onion.port,
+            bound_port
+        );
+
+        let onion_ctx = onion_book_opt
+            .as_ref()
+            .map(|(book, _)| p2p_server::InboundOnionContext {
+                onion_book: Arc::clone(book),
+                local_onion: Some(local_onion),
+            });
+        let chainstate = Arc::clone(&chainstate);
+        let params = Arc::clone(&params);
+        let addr_book = Arc::clone(&addr_book);
+        let peer_book = Arc::clone(&header_peer_book);
+        let peer_registry = Arc::clone(&peer_registry);
+        let net_totals = Arc::clone(&net_totals);
+        let max_connections = config.max_connections;
+        let mempool = Arc::clone(&mempool);
+        let mempool_policy = Arc::clone(&mempool_policy);
+        let mempool_metrics = Arc::clone(&mempool_metrics);
+        let fee_estimator = Arc::clone(&fee_estimator);
+        let flags = flags.clone();
+        let tx_announce = tx_announce.clone();
+        let block_announce = block_announce.clone();
+        let p2p_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = p2p_server::serve_inbound_p2p(
+                listener,
+                chainstate,
+                params,
+                addr_book,
+                onion_ctx,
+                peer_book,
+                peer_registry,
+                net_totals,
+                max_connections,
+                mempool,
+                mempool_policy,
+                mempool_metrics,
+                fee_estimator,
+                flags,
+                tx_announce,
+                block_announce,
+                p2p_shutdown,
+            )
+            .await
+            {
+                log_warn!("p2p listener stopped: {err}");
+            }
+        });
+    } else if config.p2p_listen && active_proxy.is_none() {
         let bind_addr = config.p2p_addr.unwrap_or_else(|| {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), params.default_port)
         });
@@ -3226,6 +3729,7 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 chainstate,
                 params,
                 addr_book,
+                None,
                 peer_book,
                 peer_registry,
                 net_totals,
@@ -3248,12 +3752,10 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         log_info!("P2P listener disabled (--no-p2p-listen)");
     }
 
-    let start_height = start_height(&chainstate)?;
-    let min_peer_height = chainstate
-        .best_header()
-        .map_err(|err| err.to_string())?
-        .map(|tip| tip.height)
-        .unwrap_or(start_height);
+    let _ = ASSUMEUTXO_CHECKPOINTS.set(config.assumeutxo_checkpoints.clone());
+    let assumeutxo_activate_notify = Arc::new(Notify::new());
+    let _ = ASSUMEUTXO_ACTIVATE_NOTIFY.set(Arc::clone(&assumeutxo_activate_notify));
+
     let block_peer_ctx = PeerContext {
         net_totals: Arc::clone(&net_totals),
         registry: Arc::clone(&peer_registry),
@@ -3264,9 +3766,48 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         registry: Arc::clone(&peer_registry),
         kind: PeerKind::Header,
     };
+
+    let mut assumeutxo_bg_handle: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(
+        assumeutxo_bg::assumeutxo_background_loop(assumeutxo_bg::BackgroundVerifyConfig {
+            primary_chainstate: Arc::clone(&chainstate),
+            primary_store: Arc::clone(&store),
+            write_lock: Arc::clone(&write_lock),
+            params: Arc::clone(&params),
+            flags: flags.clone(),
+            backend,
+            data_dir: data_dir.clone(),
+            addr_book: Arc::clone(&addr_book),
+            header_peer_book: Arc::clone(&header_peer_book),
+            peer_ctx: block_peer_ctx.clone(),
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_rx: shutdown_rx.clone(),
+            activate_notify: Arc::clone(&assumeutxo_activate_notify),
+            mismatch_detected: Arc::clone(&assumeutxo_mismatch),
+            max_stall_duration: None,
+        }),
+    ));
+
+    let start_height = start_height(&chainstate)?;
+    let min_peer_height = chainstate
+        .best_header()
+        .map_err(|err| err.to_string())?
+        .map(|tip| tip.height)
+        .unwrap_or(start_height);
     let mut retry_delay = Duration::from_secs(1);
     let initial_peer_count = block_peers_target.saturating_add(1);
+    let mut peer_connect_shutdown = shutdown_rx.clone();
     let (mut block_peer, mut block_peers) = loop {
+        if *peer_connect_shutdown.borrow() {
+            if assumeutxo_mismatch.load(AtomicOrdering::Acquire) {
+                return Err(
+                    "AssumeUTXO background verification detected a state mismatch and triggered fail-closed shutdown. \
+                     Wipe ONLY `db/`, `blocks/`, and `assumeutxo-verify/` (preserve `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf`) \
+                     and re-sync from genesis or a verified snapshot."
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
         match connect_to_peers(
             params.as_ref(),
             initial_peer_count,
@@ -3296,25 +3837,31 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
                 break (primary, peers);
             }
             Ok(_) => {
-                if *shutdown_rx.borrow() {
-                    return Ok(());
+                if *peer_connect_shutdown.borrow() {
+                    continue;
                 }
                 log_warn!(
                     "block peer connect returned no peers; retrying in {}s",
                     retry_delay.as_secs()
                 );
-                tokio::time::sleep(retry_delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay) => {}
+                    _ = peer_connect_shutdown.changed() => {}
+                }
                 retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(30));
             }
             Err(err) => {
-                if *shutdown_rx.borrow() {
-                    return Ok(());
+                if *peer_connect_shutdown.borrow() {
+                    continue;
                 }
                 log_warn!(
                     "block peer connect failed: {err}; retrying in {}s",
                     retry_delay.as_secs()
                 );
-                tokio::time::sleep(retry_delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay) => {}
+                    _ = peer_connect_shutdown.changed() => {}
+                }
                 retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(30));
             }
         }
@@ -3333,6 +3880,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let seed_addrs = if !config.header_peer_addrs.is_empty() {
         match parse_peer_addrs(&config.header_peer_addrs, params.default_port) {
             Ok(addrs) => {
+                for &addr in &addrs {
+                    peer_registry.note_peer_v2_capable(addr);
+                }
                 log_info!("Using {} header peer(s) from --header-peer", addrs.len());
                 addrs
             }
@@ -3474,6 +4024,23 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let block_notify = Arc::new(Notify::new());
     let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
 
+    let wt_engine = Arc::clone(&watchtower_engine);
+    let wt_chainstate = Arc::clone(&chainstate);
+    let wt_params = Arc::clone(&params);
+    let wt_block_notify = Arc::clone(&block_notify);
+    let wt_shutdown = shutdown_rx.clone();
+    let mut watchtower_handle: Option<tokio::task::JoinHandle<()>> =
+        Some(tokio::spawn(async move {
+            watchtower::watchtower_loop(
+                wt_engine,
+                wt_chainstate,
+                wt_params,
+                wt_block_notify,
+                wt_shutdown,
+            )
+            .await;
+        }));
+
     let mut active_fluxnode_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut pon_minter_handle: Option<tokio::task::JoinHandle<()>> = None;
     let active_identity = if config.active_fluxnode.enabled {
@@ -3581,12 +4148,32 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
     }
 
+    if let Some((onion_book, onion_peers_path)) = &onion_book_opt {
+        if !onion_book.is_empty() {
+            if let Err(err) = onion_book.save_file(onion_peers_path) {
+                log_warn!(
+                    "failed to save {} on shutdown: {err}",
+                    onion_peers_path.display()
+                );
+            }
+        }
+    }
+
     if *shutdown_rx.borrow() {
+        if let Some(handle) = tor_hidden_service_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
         if let Some(handle) = pon_minter_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
         if let Some(handle) = active_fluxnode_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
+        if let Some(handle) = assumeutxo_bg_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
+        if let Some(handle) = watchtower_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -3596,6 +4183,15 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         if let Err(err) = chainstate.sync() {
             log_warn!("failed to sync chainstate on shutdown: {err}");
         }
+    }
+
+    if assumeutxo_mismatch.load(AtomicOrdering::Acquire) {
+        return Err(
+            "AssumeUTXO background verification detected a state mismatch and shut down fail-closed. \
+             Wipe ONLY `db/`, `blocks/`, and `assumeutxo-verify/` (preserve `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf`) \
+             and re-sync from genesis or a verified snapshot."
+                .to_string(),
+        );
     }
 
     Ok(())
@@ -4632,6 +5228,17 @@ fn ensure_secondary_index_versions(store: &Store) -> Result<(), String> {
             fluxd_storage::Column::AddressDelta,
         ],
     )?;
+    let _ = ensure_index_schema_version(
+        store,
+        "blockfilterindex",
+        BLOCKFILTERINDEX_VERSION_KEY,
+        BLOCKFILTERINDEX_VERSION,
+        "--reindex-blockfilterindex",
+        &[
+            fluxd_storage::Column::BlockFilter,
+            fluxd_storage::Column::BlockFilterHeader,
+        ],
+    )?;
     Ok(())
 }
 
@@ -4717,7 +5324,12 @@ fn select_anchor_peers(peer_registry: &PeerRegistry) -> Vec<SocketAddr> {
     let mut outbound: Vec<_> = peer_registry
         .snapshot()
         .into_iter()
-        .filter(|peer| !peer.inbound && peer.addr.port() != 0)
+        .filter(|peer| {
+            !peer.inbound
+                && peer.addr.port() != 0
+                && peer.remote_host.is_none()
+                && p2p::is_globally_routable_ip(peer.addr.ip())
+        })
         .collect();
     outbound.sort_by_key(|peer| peer.connected_since);
     let mut out = Vec::new();
@@ -4867,6 +5479,22 @@ fn persist_banlist_loop(peer_book: Arc<HeaderPeerBook>, path: PathBuf) {
             continue;
         }
         if let Err(err) = peer_book.save_banlist(&path) {
+            log_warn!("failed to persist {}: {err}", path.display());
+            continue;
+        }
+        last_revision = revision;
+    }
+}
+
+fn persist_onion_peers_loop(onion_book: Arc<tor_control::OnionAddrBook>, path: PathBuf) {
+    let mut last_revision = onion_book.revision();
+    loop {
+        thread::sleep(Duration::from_secs(PEERS_PERSIST_INTERVAL_SECS));
+        let revision = onion_book.revision();
+        if revision == last_revision {
+            continue;
+        }
+        if let Err(err) = onion_book.save_file(&path) {
             log_warn!("failed to persist {}: {err}", path.display());
             continue;
         }
@@ -5104,11 +5732,9 @@ async fn connect_to_peers(
         .into_iter()
         .map(|p| p.display_addr())
         .collect();
+    let max_onion_candidates = count.saturating_mul(3).clamp(6, 18);
     let onion_candidates: Vec<(String, u16)> = if configured_p2p_proxy().is_some() {
-        onion_addnodes_snapshot()
-            .into_iter()
-            .filter(|(host, port)| !already_connected_display.contains(&format!("{host}:{port}")))
-            .collect()
+        collect_onion_candidates(&already_connected_display, max_onion_candidates)
     } else {
         Vec::new()
     };
@@ -5133,11 +5759,20 @@ async fn connect_to_peers(
     let mut failures_logged = 0usize;
     const MAX_CONNECT_ERRORS_LOGGED: usize = 8;
     let mut join_set = JoinSet::new();
+    let mut next_onion_index = 0usize;
+    let max_onion_parallel = onion_candidates
+        .len()
+        .min(count.saturating_mul(2).clamp(4, 12));
     if let Some(proxy) = configured_p2p_proxy() {
-        for (onion_host, onion_port) in onion_candidates {
+        while next_onion_index < onion_candidates.len() && join_set.len() < max_onion_parallel {
+            let (onion_host, onion_port) = onion_candidates[next_onion_index].clone();
+            if let Some(onion_book) = global_onion_addr_book() {
+                onion_book.record_attempt(&onion_host, onion_port);
+            }
             let magic = params.message_start;
             let peer_ctx = peer_ctx.clone();
             join_set.spawn(async move {
+                let host_tag = onion_host.clone();
                 match connect_and_handshake_onion(
                     onion_host,
                     onion_port,
@@ -5148,14 +5783,20 @@ async fn connect_to_peers(
                 )
                 .await
                 {
-                    Ok((addr, peer)) => (addr, Ok(peer)),
-                    Err(err) => (SocketAddr::from(([0, 0, 0, 0], onion_port)), Err(err)),
+                    Ok((addr, peer)) => (addr, Some((host_tag, onion_port)), Ok(peer)),
+                    Err(err) => (
+                        SocketAddr::from(([0, 0, 0, 0], onion_port)),
+                        Some((host_tag, onion_port)),
+                        Err(err),
+                    ),
                 }
             });
+            next_onion_index += 1;
         }
     }
     let mut next_index = 0usize;
-    let max_parallel = candidates.len().min(count.saturating_mul(4).clamp(12, 28));
+    let max_parallel =
+        (candidates.len() + max_onion_parallel).min(count.saturating_mul(4).clamp(12, 28));
 
     while next_index < candidates.len() && join_set.len() < max_parallel {
         let addr = candidates[next_index];
@@ -5166,16 +5807,19 @@ async fn connect_to_peers(
         }
         join_set.spawn(async move {
             let result = connect_and_handshake(addr, magic, start_height, peer_ctx).await;
-            (addr, result.map(|(_addr, peer)| peer))
+            (addr, None, result.map(|(_addr, peer)| peer))
         });
         next_index += 1;
     }
 
     while let Some(result) = join_set.join_next().await {
         match result {
-            Ok((addr, Ok(peer))) => {
-                let is_routable = p2p::is_globally_routable_ip(addr.ip());
-                if is_routable {
+            Ok((addr, onion_meta, Ok(peer))) => {
+                if let Some((ref onion_host, onion_port)) = onion_meta {
+                    if let Some(onion_book) = global_onion_addr_book() {
+                        onion_book.record_success(onion_host, onion_port);
+                    }
+                } else if p2p::is_globally_routable_ip(addr.ip()) {
                     if let Some(addr_book) = addr_book {
                         addr_book.record_success(addr, &peer);
                     }
@@ -5209,7 +5853,12 @@ async fn connect_to_peers(
                     limited_fallback.push(peer);
                 } else if connected_addrs.insert(addr) {
                     log_debug!(
-                        "Connected to {addr} (height {} rtt {}ms ver {} ua {})",
+                        "Connected to {} (transport {}{} height {} rtt {}ms ver {} ua {})",
+                        peer.display_addr(),
+                        peer.transport_protocol().as_str(),
+                        peer.v2_session_id_prefix()
+                            .map(|sid| format!(" sid={sid}"))
+                            .unwrap_or_default(),
                         remote_height,
                         peer.handshake_rtt_ms(),
                         remote_version,
@@ -5222,8 +5871,12 @@ async fn connect_to_peers(
                     break;
                 }
             }
-            Ok((addr, Err(err))) => {
-                if p2p::is_globally_routable_ip(addr.ip()) {
+            Ok((addr, onion_meta, Err(err))) => {
+                if let Some((ref onion_host, onion_port)) = onion_meta {
+                    if let Some(onion_book) = global_onion_addr_book() {
+                        onion_book.record_failure(onion_host, onion_port);
+                    }
+                } else if p2p::is_globally_routable_ip(addr.ip()) {
                     if let Some(addr_book) = addr_book {
                         addr_book.record_failure(addr);
                     }
@@ -5239,6 +5892,39 @@ async fn connect_to_peers(
             }
         }
 
+        if next_onion_index < onion_candidates.len() {
+            if let Some(proxy) = configured_p2p_proxy() {
+                let (onion_host, onion_port) = onion_candidates[next_onion_index].clone();
+                if let Some(onion_book) = global_onion_addr_book() {
+                    onion_book.record_attempt(&onion_host, onion_port);
+                }
+                let magic = params.message_start;
+                let peer_ctx = peer_ctx.clone();
+                join_set.spawn(async move {
+                    let host_tag = onion_host.clone();
+                    match connect_and_handshake_onion(
+                        onion_host,
+                        onion_port,
+                        proxy,
+                        magic,
+                        start_height,
+                        peer_ctx,
+                    )
+                    .await
+                    {
+                        Ok((addr, peer)) => (addr, Some((host_tag, onion_port)), Ok(peer)),
+                        Err(err) => (
+                            SocketAddr::from(([0, 0, 0, 0], onion_port)),
+                            Some((host_tag, onion_port)),
+                            Err(err),
+                        ),
+                    }
+                });
+                next_onion_index += 1;
+                continue;
+            }
+        }
+
         if next_index < candidates.len() {
             let addr = candidates[next_index];
             let magic = params.message_start;
@@ -5248,7 +5934,7 @@ async fn connect_to_peers(
             }
             join_set.spawn(async move {
                 let result = connect_and_handshake(addr, magic, start_height, peer_ctx).await;
-                (addr, result.map(|(_addr, peer)| peer))
+                (addr, None, result.map(|(_addr, peer)| peer))
             });
             next_index += 1;
         }
@@ -5299,6 +5985,53 @@ async fn connect_to_peers(
     }
 }
 
+fn collect_onion_candidates(
+    already_connected_display: &HashSet<String>,
+    limit: usize,
+) -> Vec<(String, u16)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let self_onion = configured_local_onion();
+    let self_pubkey = configured_local_onion_endpoint().map(|ep| ep.pubkey);
+    let mut seen: HashSet<(String, u16)> = HashSet::new();
+    let mut out = Vec::new();
+
+    for (host, port) in onion_addnodes_snapshot() {
+        let display = format!("{host}:{port}");
+        if self_onion.as_deref() == Some(display.as_str())
+            || already_connected_display.contains(&display)
+        {
+            continue;
+        }
+        if seen.insert((host.clone(), port)) {
+            out.push((host, port));
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+
+    if let Some(onion_book) = global_onion_addr_book() {
+        let remaining = limit.saturating_sub(out.len());
+        for (host, port) in onion_book.sample_hosts(remaining.saturating_mul(2), self_pubkey) {
+            let display = format!("{host}:{port}");
+            if self_onion.as_deref() == Some(display.as_str())
+                || already_connected_display.contains(&display)
+            {
+                continue;
+            }
+            if seen.insert((host.clone(), port)) {
+                out.push((host, port));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn connect_and_handshake(
     addr: SocketAddr,
     magic: [u8; 4],
@@ -5306,23 +6039,31 @@ async fn connect_and_handshake(
     peer_ctx: PeerContext,
 ) -> Result<(SocketAddr, Peer), String> {
     let proxy = configured_p2p_proxy();
-    let connect_timeout = Duration::from_secs(if proxy.is_some() {
-        20
-    } else {
-        DEFAULT_CONNECT_TIMEOUT_SECS
+    let transport_pref = peer_ctx.registry.outbound_transport_preference(addr);
+    let connect_timeout = Duration::from_secs(match (proxy.is_some(), transport_pref) {
+        (true, TransportPreference::V2WithV1Fallback) => 30,
+        (true, _) => 20,
+        (false, TransportPreference::V2WithV1Fallback) => {
+            DEFAULT_CONNECT_TIMEOUT_SECS + bip324_transport::V2_PROBE_TIMEOUT_SECS + 2
+        }
+        (false, TransportPreference::V2Only) => {
+            DEFAULT_CONNECT_TIMEOUT_SECS + bip324_transport::V2_STRICT_HANDSHAKE_TIMEOUT_SECS
+        }
+        (false, TransportPreference::V1Only) => DEFAULT_CONNECT_TIMEOUT_SECS,
     });
     let handshake_timeout = Duration::from_secs(if proxy.is_some() {
         25
     } else {
         DEFAULT_HANDSHAKE_TIMEOUT_SECS
     });
-    let connect = Peer::connect_with_proxy(
+    let connect = Peer::connect_with_transport(
         addr,
         proxy,
         magic,
         peer_ctx.kind,
         Arc::clone(&peer_ctx.registry),
         Arc::clone(&peer_ctx.net_totals),
+        transport_pref,
     );
     let peer = match tokio::time::timeout(connect_timeout, connect).await {
         Ok(Ok(peer)) => peer,
@@ -5346,6 +6087,15 @@ async fn connect_and_handshake(
                     )
                     .await;
                 }
+            } else if peer.wants_addrv2() {
+                if let Some(local_onion) = configured_local_onion_endpoint() {
+                    let services = peer_ctx.registry.local_services();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer.send_self_onion_addr(&local_onion.pubkey, local_onion.port, services),
+                    )
+                    .await;
+                }
             }
             Ok((addr, peer))
         }
@@ -5362,7 +6112,14 @@ async fn connect_and_handshake_onion(
     start_height: i32,
     peer_ctx: PeerContext,
 ) -> Result<(SocketAddr, Peer), String> {
-    let connect = Peer::connect_onion(
+    let transport_pref = if peer_ctx.registry.v2_only() {
+        TransportPreference::V2Only
+    } else if peer_ctx.registry.v2_transport_enabled() {
+        TransportPreference::V2WithV1Fallback
+    } else {
+        TransportPreference::V1Only
+    };
+    let connect = Peer::connect_onion_with_transport(
         &onion_host,
         port,
         proxy,
@@ -5370,6 +6127,7 @@ async fn connect_and_handshake_onion(
         peer_ctx.kind,
         Arc::clone(&peer_ctx.registry),
         Arc::clone(&peer_ctx.net_totals),
+        transport_pref,
     );
     let mut peer = match tokio::time::timeout(Duration::from_secs(45), connect).await {
         Ok(Ok(peer)) => peer,
@@ -5378,7 +6136,19 @@ async fn connect_and_handshake_onion(
     };
     let synthetic_addr = peer.addr();
     match tokio::time::timeout(Duration::from_secs(45), peer.handshake(start_height)).await {
-        Ok(Ok(())) => Ok((synthetic_addr, peer)),
+        Ok(Ok(())) => {
+            if peer.wants_addrv2() {
+                if let Some(local_onion) = configured_local_onion_endpoint() {
+                    let services = peer_ctx.registry.local_services();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer.send_self_onion_addr(&local_onion.pubkey, local_onion.port, services),
+                    )
+                    .await;
+                }
+            }
+            Ok((synthetic_addr, peer))
+        }
         Ok(Err(err)) => Err(format!("handshake failed for {onion_host}:{port}: {err}")),
         Err(_) => Err(format!("handshake timed out for {onion_host}:{port}")),
     }
@@ -5491,14 +6261,39 @@ pub(crate) fn harvest_addr_payload(
     payload: &[u8],
     default_port: u16,
 ) -> usize {
-    let Ok(addrs) = parse_addr(payload) else {
+    let Ok(addrs) = parse_addr_with_services(payload) else {
         return 0;
     };
-    let filtered: Vec<SocketAddr> = addrs
+    let filtered: Vec<(SocketAddr, u64)> = addrs
         .into_iter()
-        .filter(|addr| is_routable_peer_addr(*addr, default_port))
+        .filter(|(addr, _)| is_routable_peer_addr(*addr, default_port))
         .collect();
-    addr_book.insert_many(filtered)
+    addr_book.insert_many_with_services(filtered)
+}
+
+pub(crate) fn harvest_addrv2_payload_with_onion(
+    addr_book: &AddrBook,
+    onion_book: Option<&tor_control::OnionAddrBook>,
+    exclude_local_onion: Option<[u8; 32]>,
+    payload: &[u8],
+    default_port: u16,
+) -> (usize, usize) {
+    let Ok(parsed) = p2p::parse_addrv2_full(payload) else {
+        return (0, 0);
+    };
+    let filtered: Vec<(SocketAddr, u64)> = parsed
+        .clearnet_with_services
+        .into_iter()
+        .filter(|(addr, _)| is_routable_peer_addr(*addr, default_port))
+        .collect();
+    let clearnet_added = addr_book.insert_many_with_services(filtered);
+    let onion_added = match onion_book {
+        Some(book) if !parsed.tor_v3.is_empty() => {
+            book.insert_many_addrv2(&parsed.tor_v3, exclude_local_onion)
+        }
+        _ => 0,
+    };
+    (clearnet_added, onion_added)
 }
 
 pub(crate) fn harvest_addrv2_payload(
@@ -5506,14 +6301,20 @@ pub(crate) fn harvest_addrv2_payload(
     payload: &[u8],
     default_port: u16,
 ) -> usize {
-    let Ok(addrs) = p2p::parse_addrv2(payload) else {
-        return 0;
+    let onion_book = if configured_p2p_proxy().is_some() {
+        global_onion_addr_book().map(|b| b.as_ref())
+    } else {
+        None
     };
-    let filtered: Vec<SocketAddr> = addrs
-        .into_iter()
-        .filter(|addr| is_routable_peer_addr(*addr, default_port))
-        .collect();
-    addr_book.insert_many(filtered)
+    let exclude_local = configured_local_onion_endpoint().map(|ep| ep.pubkey);
+    let (clearnet_added, onion_added) = harvest_addrv2_payload_with_onion(
+        addr_book,
+        onion_book,
+        exclude_local,
+        payload,
+        default_port,
+    );
+    clearnet_added + onion_added
 }
 
 async fn addr_discovery_loop(
@@ -5542,7 +6343,12 @@ async fn addr_discovery_loop(
                 candidates.push(addr);
             }
         }
-        if candidates.is_empty() {
+        let onion_probes = if configured_p2p_proxy().is_some() {
+            collect_onion_candidates(&HashSet::new(), 2)
+        } else {
+            Vec::new()
+        };
+        if candidates.is_empty() && onion_probes.is_empty() {
             tokio::time::sleep(sleep_dur).await;
             continue;
         }
@@ -5574,6 +6380,31 @@ async fn addr_discovery_loop(
                 }
             });
         }
+        if let Some(proxy) = configured_p2p_proxy() {
+            for (onion_host, onion_port) in onion_probes {
+                let addr_book = Arc::clone(&addr_book);
+                let default_port = params.default_port;
+                let peer_ctx = peer_ctx.clone();
+                join_set.spawn(async move {
+                    if let Err(err) = discover_addrs_from_onion_peer(
+                        onion_host.clone(),
+                        onion_port,
+                        proxy,
+                        magic,
+                        start_height,
+                        default_port,
+                        addr_book,
+                        peer_ctx,
+                    )
+                    .await
+                    {
+                        log_debug!(
+                            "onion addr discovery failed for {onion_host}:{onion_port}: {err}"
+                        );
+                    }
+                });
+            }
+        }
         while join_set.join_next().await.is_some() {}
         tokio::time::sleep(sleep_dur).await;
     }
@@ -5596,9 +6427,59 @@ async fn discover_addrs_from_peer(
         }
     };
     addr_book.record_success(addr, &peer);
+    collect_getaddr_responses(&mut peer, &addr.to_string(), default_port, &addr_book).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_addrs_from_onion_peer(
+    onion_host: String,
+    onion_port: u16,
+    proxy: SocketAddr,
+    magic: [u8; 4],
+    start_height: i32,
+    default_port: u16,
+    addr_book: Arc<AddrBook>,
+    peer_ctx: PeerContext,
+) -> Result<(), String> {
+    if let Some(onion_book) = global_onion_addr_book() {
+        onion_book.record_attempt(&onion_host, onion_port);
+    }
+    let (_addr, mut peer) = match connect_and_handshake_onion(
+        onion_host.clone(),
+        onion_port,
+        proxy,
+        magic,
+        start_height,
+        peer_ctx,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            if let Some(onion_book) = global_onion_addr_book() {
+                onion_book.record_failure(&onion_host, onion_port);
+            }
+            return Err(err);
+        }
+    };
+    if let Some(onion_book) = global_onion_addr_book() {
+        onion_book.record_success(&onion_host, onion_port);
+    }
+    let label = format!("{onion_host}:{onion_port}");
+    collect_getaddr_responses(&mut peer, &label, default_port, &addr_book).await
+}
+
+async fn collect_getaddr_responses(
+    peer: &mut Peer,
+    peer_label: &str,
+    default_port: u16,
+    addr_book: &AddrBook,
+) -> Result<(), String> {
     peer.send_getaddr().await?;
     let deadline = Instant::now() + Duration::from_secs(ADDR_DISCOVERY_TIMEOUT_SECS);
-    let mut new_addrs = Vec::new();
+    let mut new_addrs: Vec<(SocketAddr, u64)> = Vec::new();
+    let mut new_onions = Vec::new();
+    let tor_active = configured_p2p_proxy().is_some();
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -5608,20 +6489,26 @@ async fn discover_addrs_from_peer(
         let message = tokio::time::timeout(remaining, peer.read_message()).await;
         match message {
             Ok(Ok((command, payload))) => match command.as_str() {
-                "addr" => match parse_addr(&payload) {
+                "addr" => match parse_addr_with_services(&payload) {
                     Ok(addrs) => new_addrs.extend(
                         addrs
                             .into_iter()
-                            .filter(|addr| is_routable_peer_addr(*addr, default_port)),
+                            .filter(|(addr, _)| is_routable_peer_addr(*addr, default_port)),
                     ),
                     Err(err) => return Err(err),
                 },
-                "addrv2" => match p2p::parse_addrv2(&payload) {
-                    Ok(addrs) => new_addrs.extend(
-                        addrs
-                            .into_iter()
-                            .filter(|addr| is_routable_peer_addr(*addr, default_port)),
-                    ),
+                "addrv2" => match p2p::parse_addrv2_full(&payload) {
+                    Ok(parsed) => {
+                        new_addrs.extend(
+                            parsed
+                                .clearnet_with_services
+                                .into_iter()
+                                .filter(|(addr, _)| is_routable_peer_addr(*addr, default_port)),
+                        );
+                        if tor_active {
+                            new_onions.extend(parsed.tor_v3);
+                        }
+                    }
                     Err(err) => return Err(err),
                 },
                 "ping" => {
@@ -5634,18 +6521,37 @@ async fn discover_addrs_from_peer(
         }
         // Don't stop on a 1-address post-verack self-announcement; wait for the bulk
         // `getaddr` reply (typically 100-1000 addrs) or deadline.
-        if new_addrs.len() >= ADDR_DISCOVERY_MIN_BULK_ADDRS {
+        if new_addrs.len() + new_onions.len() >= ADDR_DISCOVERY_MIN_BULK_ADDRS {
             break;
         }
     }
-    let added = addr_book.insert_many(new_addrs);
+    for &(discovered_addr, services) in &new_addrs {
+        if (services & NODE_P2P_V2) != 0 {
+            peer.note_peer_v2_capable(discovered_addr);
+        }
+    }
+    let added = addr_book.insert_many_with_services(new_addrs);
     if added > 0 {
         log_debug!(
             "Addr discovery: learned {} addrs from {} (book {})",
             added,
-            addr,
+            peer_label,
             addr_book.len()
         );
+    }
+    if tor_active && !new_onions.is_empty() {
+        if let Some(onion_book) = global_onion_addr_book() {
+            let exclude_local = configured_local_onion_endpoint().map(|ep| ep.pubkey);
+            let added_onions = onion_book.insert_many_addrv2(&new_onions, exclude_local);
+            if added_onions > 0 {
+                log_debug!(
+                    "Addr discovery: learned {} .onion v3 peer(s) from {} (onion book {})",
+                    added_onions,
+                    peer_label,
+                    onion_book.len()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -6423,6 +7329,54 @@ fn rebuild_addressindex<S: KeyValueStore>(
     Ok(())
 }
 
+fn rebuild_blockfilterindex<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+) -> Result<(), String> {
+    let Some(best) = chainstate.best_block().map_err(|err| err.to_string())? else {
+        log_info!("Block filter index rebuild requested but no blocks are present");
+        return Ok(());
+    };
+
+    log_info!(
+        "Rebuilding BIP 157/158 compact block filter index up to height {}",
+        best.height
+    );
+    let mut last_progress = Instant::now();
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    let rebuilt = chainstate
+        .rebuild_block_filter_index(|height, _tip| {
+            if height > 0 && height % 100_000 == 0 {
+                log_info!(
+                    "Rebuilt compact block filter index at height {} (elapsed {:?})",
+                    height,
+                    last_progress.elapsed()
+                );
+                last_progress = Instant::now();
+            }
+        })
+        .map_err(|err| err.to_string())?;
+
+    let mut version_batch = WriteBatch::new();
+    version_batch.put(
+        fluxd_storage::Column::Meta,
+        BLOCKFILTERINDEX_VERSION_KEY,
+        BLOCKFILTERINDEX_VERSION.to_le_bytes(),
+    );
+    chainstate
+        .commit_batch(version_batch)
+        .map_err(|err| err.to_string())?;
+
+    log_info!(
+        "Compact block filter index rebuild complete ({} blocks, tip height {})",
+        rebuilt,
+        best.height
+    );
+    Ok(())
+}
+
 fn resolve_prevout_txout<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     tx_cache: &mut TxOutCache,
@@ -6529,7 +7483,7 @@ fn ensure_genesis<S: KeyValueStore>(
     Ok(())
 }
 
-fn build_genesis_block(params: &ChainParams) -> Result<Block, String> {
+pub(crate) fn build_genesis_block(params: &ChainParams) -> Result<Block, String> {
     let (nonce_hex, solution_hex, bits) = match params.network {
         Network::Mainnet => (
             GENESIS_MAINNET_NONCE_HEX,
@@ -7326,6 +8280,38 @@ async fn connect_to_cached_seed(
         }
     }
     if candidates.is_empty() {
+        if let Some(proxy) = configured_p2p_proxy() {
+            let onion_candidates =
+                collect_onion_candidates(&HashSet::new(), target_peers.clamp(1, 4));
+            if !onion_candidates.is_empty() {
+                let mut onion_peers = Vec::new();
+                for (host, port) in onion_candidates {
+                    if let Ok((_addr, peer)) = connect_and_handshake_onion(
+                        host.clone(),
+                        port,
+                        proxy,
+                        params.message_start,
+                        start_height,
+                        peer_ctx.clone(),
+                    )
+                    .await
+                    {
+                        if let Some(onion_book) = global_onion_addr_book() {
+                            onion_book.record_success(&host, port);
+                        }
+                        onion_peers.push(peer);
+                        if onion_peers.len() >= target_peers.max(1) {
+                            break;
+                        }
+                    } else if let Some(onion_book) = global_onion_addr_book() {
+                        onion_book.record_failure(&host, port);
+                    }
+                }
+                if let Some(best) = pick_best_height_peer(onion_peers) {
+                    return Ok(best);
+                }
+            }
+        }
         return Err("no cached peer addresses available".to_string());
     }
     candidates.shuffle(&mut rand::thread_rng());
@@ -11522,11 +12508,70 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
                     out.push("--no-tor".to_string());
                 }
             }
+            "tor-listen" | "torlisten" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--tor-listen".to_string());
+                } else {
+                    out.push("--no-tor-listen".to_string());
+                }
+            }
+            "tor-control" | "torcontrol" => push_kv("--tor-control"),
+            "allow-remote-tor-control" | "allowremotetorcontrol" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--allow-remote-tor-control".to_string());
+                } else {
+                    out.push("--no-allow-remote-tor-control".to_string());
+                }
+            }
+            "tor-allow-null-auth" | "torallownullauth" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--tor-allow-null-auth".to_string());
+                } else {
+                    out.push("--no-tor-allow-null-auth".to_string());
+                }
+            }
+            "tor-password" | "torpassword" => push_kv("--tor-password"),
+            "tor-password-file" | "torpasswordfile" => push_kv("--tor-password-file"),
+            "tor-cookie" | "torcookie" => push_kv("--tor-cookie"),
+            "allow-non-loopback-in-tor" | "allownonloopbackintor" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--allow-non-loopback-in-tor".to_string());
+                } else {
+                    out.push("--no-allow-non-loopback-in-tor".to_string());
+                }
+            }
+            "v2transport" | "v2-transport" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--v2transport".to_string());
+                } else {
+                    out.push("--no-v2transport".to_string());
+                }
+            }
+            "nov2transport" | "no-v2transport" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--no-v2transport".to_string());
+                } else {
+                    out.push("--v2transport".to_string());
+                }
+            }
+            "v2only" | "v2-only" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--v2-only".to_string());
+                } else {
+                    out.push("--no-v2-only".to_string());
+                }
+            }
             "proxy" => push_kv("--proxy"),
             "externalip" | "external-ip" => push_kv("--external-ip"),
             "port" => push_kv("--port"),
             "bind" | "p2p-addr" | "p2paddr" => push_kv("--p2p-addr"),
             "addnode" => push_kv("--addnode"),
+            "assumeutxocheckpoint" | "assumeutxo-checkpoint" => push_kv("--assumeutxo-checkpoint"),
+            "background-verify" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--background-verify".to_string());
+                }
+            }
             "dbcache" | "db-cache-mb" => push_kv("--db-cache-mb"),
             "maxmempool" | "mempool-max-mb" => push_kv("--mempool-max-mb"),
             "rpcport" | "rpc-port" => push_kv("--rpc-port"),
@@ -11562,6 +12607,22 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             "timestampindex" => {
                 if parse_cli_bool(arg, opt_val)? {
                     out.push("--timestampindex".to_string());
+                }
+            }
+            "blockfilterindex" => {
+                let enabled = match opt_val {
+                    Some(v) if v.trim().eq_ignore_ascii_case("basic") => true,
+                    other => parse_cli_bool(arg, other)?,
+                };
+                if enabled {
+                    out.push("--blockfilterindex".to_string());
+                } else {
+                    out.push("--no-blockfilterindex".to_string());
+                }
+            }
+            "reindex-blockfilterindex" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--reindex-blockfilterindex".to_string());
                 }
             }
             "fluxnode" | "zelnode" => {
@@ -11609,6 +12670,21 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             }
             "ssprelay" | "ssp-relay" => push_kv("--ssp-relay"),
             "ssprelayserver" | "ssp-relay-server" => push_kv("--ssp-relay-server"),
+            "electrumaddr" | "electrum-addr" => push_kv("--electrum-addr"),
+            "esploraaddr" | "esplora-addr" => push_kv("--esplora-addr"),
+            "esplora" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--esplora".to_string());
+                } else {
+                    out.push("--no-esplora".to_string());
+                }
+            }
+            "watchfluxnode" | "watch-fluxnode" => push_kv("--watch-fluxnode"),
+            "watchwebhook" | "watch-webhook" => push_kv("--watch-webhook"),
+            "watchwebhookformat" | "watch-webhook-format" => push_kv("--watch-webhook-format"),
+            "watchconfirmwarnblocks" | "watch-confirm-warn-blocks" => {
+                push_kv("--watch-confirm-warn-blocks")
+            }
             // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
             "server" | "printtoconsole" | "shrinkdebugfile" => {
                 let _ = parse_cli_bool(arg, opt_val)?;
@@ -11635,6 +12711,11 @@ where
     I: IntoIterator<Item = String>,
 {
     let raw_vec: Vec<String> = raw_args.into_iter().collect();
+    if raw_vec.first().map(String::as_str) == Some("cold") {
+        if let Some(simple_cmd) = cli::try_parse_simple_command(&raw_vec)? {
+            return Ok(CliAction::Simple(simple_cmd));
+        }
+    }
     let normalized_args = normalize_cli_args(&raw_vec)?;
     if let Some(simple_cmd) = cli::try_parse_simple_command(&normalized_args)? {
         return Ok(CliAction::Simple(simple_cmd));
@@ -11657,6 +12738,7 @@ where
     let mut reindex_txindex = false;
     let mut reindex_spentindex = false;
     let mut reindex_addressindex = false;
+    let mut reindex_blockfilterindex = false;
     let mut index_tx = false;
     let mut index_tx_set = false;
     let mut index_spent = false;
@@ -11665,11 +12747,16 @@ where
     let mut index_address_set = false;
     let mut index_timestamp = false;
     let mut index_timestamp_set = false;
+    let mut block_filter_index = false;
+    let mut block_filter_index_set = false;
     let mut db_info = false;
     let mut db_info_keys = false;
     let mut db_integrity = false;
     let mut snapshot_action: Option<SnapshotAction> = None;
     let mut snapshot_expected_checksum: Option<String> = None;
+    let mut snapshot_background_verify = false;
+    let mut assumeutxo_checkpoint_specs: Vec<String> = Vec::new();
+    let mut assumeutxo_checkpoint_seen: HashSet<String> = HashSet::new();
     let mut scan_flatfiles = false;
     let mut scan_supply = false;
     let mut scan_fluxnodes = false;
@@ -11688,11 +12775,33 @@ where
     let mut log_timestamps_set = false;
     let mut p2p_listen = true;
     let mut p2p_listen_set = false;
+    let mut v2_transport = true;
+    let mut v2_transport_set = false;
+    let mut v2_only = false;
+    let mut v2_only_set = false;
     let mut p2p_addr: Option<SocketAddr> = None;
     let mut p2p_addr_set = false;
+    let mut p2p_bind_explicit = false;
     let mut p2p_port_cli: Option<u16> = None;
     let mut tor = false;
     let mut tor_set = false;
+    let mut tor_listen = false;
+    let mut tor_listen_set = false;
+    let mut tor_control: Option<SocketAddr> = None;
+    let mut tor_control_set = false;
+    let mut allow_remote_tor_control = false;
+    let mut allow_remote_tor_control_set = false;
+    let mut tor_allow_null_auth = false;
+    let mut tor_allow_null_auth_set = false;
+    let mut tor_password: Option<zeroize::Zeroizing<String>> = None;
+    let mut tor_password_set = false;
+    let mut tor_password_from_argv = false;
+    let mut tor_password_file: Option<PathBuf> = None;
+    let mut tor_password_file_set = false;
+    let mut tor_cookie: Option<PathBuf> = None;
+    let mut tor_cookie_set = false;
+    let mut allow_non_loopback_in_tor = false;
+    let mut allow_non_loopback_in_tor_set = false;
     let mut proxy: Option<SocketAddr> = None;
     let mut proxy_set = false;
     let mut external_ip: Option<IpAddr> = None;
@@ -11751,6 +12860,12 @@ where
     let mut tui_explicit = false;
     let mut tui_attach: Option<String> = None;
     let mut dashboard_addr: Option<SocketAddr> = None;
+    let mut electrum_addr: Option<SocketAddr> = None;
+    let mut electrum_addr_set = false;
+    let mut esplora_addr: Option<SocketAddr> = None;
+    let mut esplora_addr_set = false;
+    let mut esplora_enabled = false;
+    let mut esplora_enabled_set = false;
     let mut db_cache_mb: u64 = DEFAULT_DB_CACHE_MB;
     let mut db_cache_set = false;
     let mut db_write_buffer_mb: u64 = DEFAULT_DB_WRITE_BUFFER_MB;
@@ -11788,6 +12903,14 @@ where
     let mut ssp_relay_url_set = false;
     let mut ssp_relay_server: Option<SocketAddr> = None;
     let mut ssp_relay_server_set = false;
+    let mut watchtower_targets: Vec<watchtower::WatchTarget> = Vec::new();
+    let mut watchtower_target_keys: HashSet<String> = HashSet::new();
+    let mut watchtower_webhook_url: Option<String> = None;
+    let mut watchtower_webhook_url_set = false;
+    let mut watchtower_webhook_format = watchtower::WebhookFormat::Auto;
+    let mut watchtower_webhook_format_set = false;
+    let mut watchtower_confirm_warn_blocks: u32 = watchtower::DEFAULT_CONFIRM_WARN_BLOCKS;
+    let mut watchtower_confirm_warn_blocks_set = false;
     let normalized_for_forward = normalized_args.clone();
     let mut args = normalized_args.into_iter().peekable();
 
@@ -11946,6 +13069,37 @@ where
                 }
                 snapshot_expected_checksum = Some(value.to_string());
             }
+            "--background-verify" => {
+                snapshot_background_verify = true;
+            }
+            "--assumeutxo-checkpoint" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --assumeutxo-checkpoint\n{}", usage())
+                })?;
+                let spec = value.trim().to_string();
+                if spec.is_empty() {
+                    return Err(format!(
+                        "missing value for --assumeutxo-checkpoint\n{}",
+                        usage()
+                    ));
+                }
+                if assumeutxo_checkpoint_seen.insert(spec.clone()) {
+                    assumeutxo_checkpoint_specs.push(spec);
+                }
+            }
+            arg if arg.starts_with("--assumeutxo-checkpoint=") => {
+                let value = arg.strip_prefix("--assumeutxo-checkpoint=").unwrap_or("");
+                let spec = value.trim().to_string();
+                if spec.is_empty() {
+                    return Err(format!(
+                        "missing value for --assumeutxo-checkpoint\n{}",
+                        usage()
+                    ));
+                }
+                if assumeutxo_checkpoint_seen.insert(spec.clone()) {
+                    assumeutxo_checkpoint_specs.push(spec);
+                }
+            }
             "--profile" => {
                 let value = args
                     .next()
@@ -12009,6 +13163,9 @@ where
             "--reindex-addressindex" => {
                 reindex_addressindex = true;
             }
+            "--reindex-blockfilterindex" => {
+                reindex_blockfilterindex = true;
+            }
             "--explorer" | "--insightexplorer" => {
                 index_tx = true;
                 index_tx_set = true;
@@ -12018,6 +13175,8 @@ where
                 index_address_set = true;
                 index_timestamp = true;
                 index_timestamp_set = true;
+                block_filter_index = true;
+                block_filter_index_set = true;
             }
             "--txindex" => {
                 index_tx = true;
@@ -12034,6 +13193,14 @@ where
             "--timestampindex" => {
                 index_timestamp = true;
                 index_timestamp_set = true;
+            }
+            "--blockfilterindex" => {
+                block_filter_index = true;
+                block_filter_index_set = true;
+            }
+            "--no-blockfilterindex" => {
+                block_filter_index = false;
+                block_filter_index_set = true;
             }
             "--db-info" => {
                 db_info = true;
@@ -12167,6 +13334,7 @@ where
                         .ok_or_else(|| format!("invalid p2p addr '{value}'\n{}", usage()))?,
                 );
                 p2p_addr_set = true;
+                p2p_bind_explicit = true;
             }
             "--port" => {
                 let value = args
@@ -12185,6 +13353,83 @@ where
             "--no-tor" => {
                 tor = false;
                 tor_set = true;
+            }
+            "--tor-listen" => {
+                tor_listen = true;
+                tor_listen_set = true;
+            }
+            "--no-tor-listen" => {
+                tor_listen = false;
+                tor_listen_set = true;
+            }
+            "--tor-control" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --tor-control\n{}", usage()))?;
+                tor_control = Some(value.parse::<SocketAddr>().map_err(|_| {
+                    format!(
+                        "invalid --tor-control '{value}' (expected host:port, e.g. 127.0.0.1:9051)\n{}",
+                        usage()
+                    )
+                })?);
+                tor_control_set = true;
+            }
+            "--allow-remote-tor-control" => {
+                allow_remote_tor_control = true;
+                allow_remote_tor_control_set = true;
+            }
+            "--no-allow-remote-tor-control" => {
+                allow_remote_tor_control = false;
+                allow_remote_tor_control_set = true;
+            }
+            "--tor-allow-null-auth" => {
+                tor_allow_null_auth = true;
+                tor_allow_null_auth_set = true;
+            }
+            "--no-tor-allow-null-auth" => {
+                tor_allow_null_auth = false;
+                tor_allow_null_auth_set = true;
+            }
+            "--tor-password" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --tor-password\n{}", usage()))?;
+                tor_password = Some(zeroize::Zeroizing::new(value));
+                tor_password_set = true;
+                tor_password_from_argv = true;
+            }
+            "--tor-password-file" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --tor-password-file\n{}", usage()))?;
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "invalid empty --tor-password-file path\n{}",
+                        usage()
+                    ));
+                }
+                tor_password_file = Some(PathBuf::from(trimmed));
+                tor_password_file_set = true;
+            }
+            "--tor-cookie" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --tor-cookie\n{}", usage()))?;
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("invalid empty --tor-cookie path\n{}", usage()));
+                }
+                tor_cookie = Some(PathBuf::from(trimmed));
+                tor_cookie_set = true;
+            }
+            "--allow-non-loopback-in-tor" => {
+                allow_non_loopback_in_tor = true;
+                allow_non_loopback_in_tor_set = true;
+            }
+            "--no-allow-non-loopback-in-tor" => {
+                allow_non_loopback_in_tor = false;
+                allow_non_loopback_in_tor_set = true;
             }
             "--proxy" => {
                 let value = args
@@ -12224,6 +13469,22 @@ where
             "--no-p2p-listen" | "--no-listen" => {
                 p2p_listen = false;
                 p2p_listen_set = true;
+            }
+            "--v2transport" => {
+                v2_transport = true;
+                v2_transport_set = true;
+            }
+            "--no-v2transport" => {
+                v2_transport = false;
+                v2_transport_set = true;
+            }
+            "--v2-only" => {
+                v2_only = true;
+                v2_only_set = true;
+            }
+            "--no-v2-only" => {
+                v2_only = false;
+                v2_only_set = true;
             }
             "--rpc-addr" => {
                 let value = args
@@ -12370,6 +13631,48 @@ where
                 })?;
                 ssp_relay_server = Some(parsed);
                 ssp_relay_server_set = true;
+            }
+            "--watch-fluxnode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --watch-fluxnode\n{}", usage()))?;
+                let parsed = watchtower::WatchTarget::parse(&value)
+                    .map_err(|err| {
+                        format!("invalid --watch-fluxnode '{value}': {err}\n{}", usage())
+                    })?
+                    .with_source(watchtower::WatchTargetSource::Config);
+                let key = parsed.canonical_key();
+                if watchtower_target_keys.insert(key) {
+                    watchtower_targets.push(parsed);
+                }
+            }
+            "--watch-webhook" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --watch-webhook\n{}", usage()))?;
+                let trimmed = value.trim();
+                watchtower::validate_webhook_url_syntax(trimmed).map_err(|err| {
+                    format!("invalid --watch-webhook '{trimmed}': {err}\n{}", usage())
+                })?;
+                watchtower_webhook_url = Some(trimmed.to_string());
+                watchtower_webhook_url_set = true;
+            }
+            "--watch-webhook-format" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --watch-webhook-format\n{}", usage())
+                })?;
+                watchtower_webhook_format = watchtower::WebhookFormat::parse(&value)
+                    .map_err(|err| format!("{err}\n{}", usage()))?;
+                watchtower_webhook_format_set = true;
+            }
+            "--watch-confirm-warn-blocks" => {
+                let value = args.next().ok_or_else(|| {
+                    format!("missing value for --watch-confirm-warn-blocks\n{}", usage())
+                })?;
+                watchtower_confirm_warn_blocks = value.parse::<u32>().map_err(|_| {
+                    format!("invalid --watch-confirm-warn-blocks '{value}'\n{}", usage())
+                })?;
+                watchtower_confirm_warn_blocks_set = true;
             }
             "--network" => {
                 let value = args
@@ -12736,6 +14039,36 @@ where
                         .map_err(|_| format!("invalid dashboard addr '{value}'\n{}", usage()))?,
                 );
             }
+            "--electrum-addr" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --electrum-addr\n{}", usage()))?;
+                electrum_addr = Some(
+                    value
+                        .parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid electrum addr '{value}'\n{}", usage()))?,
+                );
+                electrum_addr_set = true;
+            }
+            "--esplora-addr" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --esplora-addr\n{}", usage()))?;
+                esplora_addr = Some(
+                    value
+                        .parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid esplora addr '{value}'\n{}", usage()))?,
+                );
+                esplora_addr_set = true;
+            }
+            "--esplora" => {
+                esplora_enabled = true;
+                esplora_enabled_set = true;
+            }
+            "--no-esplora" => {
+                esplora_enabled = false;
+                esplora_enabled_set = true;
+            }
             "--help" | "-h" => return Ok(CliAction::PrintHelp),
             "--help-all" | "--advanced-help" => return Ok(CliAction::PrintAdvancedHelp),
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
@@ -12768,8 +14101,8 @@ where
     let data_dir_for_attach = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
     if let Some(endpoint) = tui_attach {
         let mut attach_proxy = proxy;
-        let mut attach_tor = tor;
-        if !proxy_set && !tor_set {
+        let mut attach_tor = tor || tor_listen;
+        if !proxy_set && !tor_set && !tor_listen_set {
             let attach_conf = conf_path
                 .clone()
                 .unwrap_or_else(|| data_dir_for_attach.join("flux.conf"));
@@ -12781,6 +14114,11 @@ where
                 }
                 if attach_proxy.is_none() {
                     if let Some(raw) = conf.get("tor").and_then(|v| v.last()) {
+                        if matches!(parse_conf_bool(raw), Some(true)) {
+                            attach_tor = true;
+                        }
+                    }
+                    if let Some(raw) = conf.get("torlisten").and_then(|v| v.last()) {
                         if matches!(parse_conf_bool(raw), Some(true)) {
                             attach_tor = true;
                         }
@@ -12923,6 +14261,110 @@ where
                 }
             }
         }
+        if !electrum_addr_set {
+            if let Some(raw) = conf.get("electrumaddr").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<SocketAddr>().map_err(|_| {
+                        format!(
+                            "invalid electrumaddr '{trimmed}' in {} (expected host:port)",
+                            conf_file.display()
+                        )
+                    })?;
+                    electrum_addr = Some(parsed);
+                }
+            }
+        }
+        if !esplora_addr_set {
+            if let Some(raw) = conf.get("esploraaddr").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<SocketAddr>().map_err(|_| {
+                        format!(
+                            "invalid esploraaddr '{trimmed}' in {} (expected host:port)",
+                            conf_file.display()
+                        )
+                    })?;
+                    esplora_addr = Some(parsed);
+                }
+            }
+        }
+        if !esplora_enabled_set {
+            if let Some(values) = conf.get("esplora") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(v) => esplora_enabled = v,
+                        None => {
+                            return Err(format!(
+                                "invalid esplora value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(values) = conf.get("watchfluxnode") {
+            for raw in values {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parsed = watchtower::WatchTarget::parse(trimmed)
+                    .map_err(|err| {
+                        format!(
+                            "invalid watchfluxnode '{trimmed}' in {}: {err}",
+                            conf_file.display()
+                        )
+                    })?
+                    .with_source(watchtower::WatchTargetSource::Config);
+                let key = parsed.canonical_key();
+                if watchtower_target_keys.insert(key) {
+                    watchtower_targets.push(parsed);
+                }
+            }
+        }
+        if !watchtower_webhook_url_set {
+            if let Some(raw) = conf.get("watchwebhook").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    watchtower::validate_webhook_url_syntax(trimmed).map_err(|err| {
+                        format!(
+                            "invalid watchwebhook '{trimmed}' in {}: {err}",
+                            conf_file.display()
+                        )
+                    })?;
+                    watchtower_webhook_url = Some(trimmed.to_string());
+                }
+            }
+        }
+        if !watchtower_webhook_format_set {
+            if let Some(raw) = conf.get("watchwebhookformat").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    watchtower_webhook_format =
+                        watchtower::WebhookFormat::parse(trimmed).map_err(|err| {
+                            format!(
+                                "invalid watchwebhookformat '{trimmed}' in {}: {err}",
+                                conf_file.display()
+                            )
+                        })?;
+                }
+            }
+        }
+        if !watchtower_confirm_warn_blocks_set {
+            if let Some(raw) = conf.get("watchconfirmwarnblocks").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    watchtower_confirm_warn_blocks = trimmed.parse::<u32>().map_err(|_| {
+                        format!(
+                            "invalid watchconfirmwarnblocks '{trimmed}' in {}",
+                            conf_file.display()
+                        )
+                    })?;
+                }
+            }
+        }
 
         if !ibd_batch_mb_set {
             if let Some(raw) = conf.get("ibdbatchmb").and_then(|v| v.last()) {
@@ -12984,6 +14426,38 @@ where
             }
         }
 
+        if !v2_transport_set {
+            if let Some(values) = conf.get("v2transport") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(value) => v2_transport = value,
+                        None => {
+                            return Err(format!(
+                                "invalid v2transport value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !v2_only_set {
+            if let Some(values) = conf.get("v2only") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(value) => v2_only = value,
+                        None => {
+                            return Err(format!(
+                                "invalid v2only value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if !p2p_addr_set {
             if let Some(values) = conf.get("bind") {
                 if let Some(raw) = values.last() {
@@ -12992,6 +14466,7 @@ where
                             || format!("invalid bind '{raw}' in {}", conf_file.display()),
                         )?,
                     );
+                    p2p_bind_explicit = true;
                 }
             }
             if let Some(values) = conf.get("port") {
@@ -13060,6 +14535,95 @@ where
                 }
             }
         }
+        if !tor_listen_set {
+            if let Some(raw) = conf.get("torlisten").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => tor_listen = v,
+                    None => {
+                        return Err(format!(
+                            "invalid torlisten value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if !tor_control_set {
+            if let Some(raw) = conf.get("torcontrol").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed.parse::<SocketAddr>().map_err(|_| {
+                        format!(
+                            "invalid torcontrol '{trimmed}' in {} (expected host:port)",
+                            conf_file.display()
+                        )
+                    })?;
+                    tor_control = Some(parsed);
+                }
+            }
+        }
+        if !allow_remote_tor_control_set {
+            if let Some(raw) = conf.get("allowremotetorcontrol").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => allow_remote_tor_control = v,
+                    None => {
+                        return Err(format!(
+                            "invalid allowremotetorcontrol value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if !tor_allow_null_auth_set {
+            if let Some(raw) = conf.get("torallownullauth").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => tor_allow_null_auth = v,
+                    None => {
+                        return Err(format!(
+                            "invalid torallownullauth value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if !tor_password_set {
+            if let Some(raw) = conf.get("torpassword").and_then(|v| v.last()) {
+                if !raw.is_empty() {
+                    tor_password = Some(zeroize::Zeroizing::new(raw.clone()));
+                }
+            }
+        }
+        if !tor_password_file_set {
+            if let Some(raw) = conf.get("torpasswordfile").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    tor_password_file = Some(PathBuf::from(trimmed));
+                }
+            }
+        }
+        if !tor_cookie_set {
+            if let Some(raw) = conf.get("torcookie").and_then(|v| v.last()) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    tor_cookie = Some(PathBuf::from(trimmed));
+                }
+            }
+        }
+        if !allow_non_loopback_in_tor_set {
+            if let Some(raw) = conf.get("allownonloopbackintor").and_then(|v| v.last()) {
+                match parse_conf_bool(raw) {
+                    Some(v) => allow_non_loopback_in_tor = v,
+                    None => {
+                        return Err(format!(
+                            "invalid allownonloopbackintor value '{raw}' in {}",
+                            conf_file.display()
+                        ));
+                    }
+                }
+            }
+        }
         if !external_ip_set {
             if let Some(raw) = conf.get("externalip").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -13082,6 +14646,7 @@ where
             || reindex_txindex
             || reindex_spentindex
             || reindex_addressindex
+            || reindex_blockfilterindex
             || db_info
             || db_integrity
             || snapshot_action.is_some()
@@ -13282,6 +14847,15 @@ where
             }
         }
 
+        if let Some(values) = conf.get("assumeutxocheckpoint") {
+            for raw in values {
+                let spec = raw.trim().to_string();
+                if !spec.is_empty() && assumeutxo_checkpoint_seen.insert(spec.clone()) {
+                    assumeutxo_checkpoint_specs.push(spec);
+                }
+            }
+        }
+
         if let Some(values) = conf.get("insightexplorer").or_else(|| conf.get("explorer")) {
             if let Some(raw) = values.last() {
                 match parse_conf_bool(raw) {
@@ -13297,6 +14871,9 @@ where
                         }
                         if !index_timestamp_set {
                             index_timestamp = enabled;
+                        }
+                        if !block_filter_index_set {
+                            block_filter_index = enabled;
                         }
                     }
                     None => {
@@ -13363,6 +14940,25 @@ where
                                 "invalid timestampindex value '{raw}' in {}",
                                 conf_file.display()
                             ));
+                        }
+                    }
+                }
+            }
+        }
+        if !block_filter_index_set {
+            if let Some(values) = conf.get("blockfilterindex") {
+                if let Some(raw) = values.last() {
+                    if raw.trim().eq_ignore_ascii_case("basic") {
+                        block_filter_index = true;
+                    } else {
+                        match parse_conf_bool(raw) {
+                            Some(v) => block_filter_index = v,
+                            None => {
+                                return Err(format!(
+                                    "invalid blockfilterindex value '{raw}' in {}",
+                                    conf_file.display()
+                                ));
+                            }
                         }
                     }
                 }
@@ -13456,8 +15052,10 @@ where
             "addnode",
             "addressindex",
             "arcane",
+            "assumeutxocheckpoint",
             "assumevalid",
             "bind",
+            "blockfilterindex",
             "checkpoints",
             "daemon",
             "datadir",
@@ -13499,8 +15097,18 @@ where
             "testnet",
             "timestampindex",
             "tor",
+            "torallownullauth",
+            "torcontrol",
+            "torcookie",
+            "torlisten",
+            "torpassword",
+            "torpasswordfile",
+            "allowremotetorcontrol",
+            "allownonloopbackintor",
             "txconfirmtarget",
             "txindex",
+            "v2only",
+            "v2transport",
             "zelnode",
             "zelnodeindex",
             "zelnodeoutpoint",
@@ -13516,6 +15124,13 @@ where
             "zmqpubfluxnodestatus",
             "ssprelay",
             "ssprelayserver",
+            "electrumaddr",
+            "esploraaddr",
+            "esplora",
+            "watchfluxnode",
+            "watchwebhook",
+            "watchwebhookformat",
+            "watchconfirmwarnblocks",
             "ibdbatchmb",
         ];
         let mut unsupported: Vec<String> = conf
@@ -13540,8 +15155,60 @@ where
         let port = rpc_port_cli.unwrap_or_else(|| base.port());
         rpc_addr = Some(SocketAddr::new(ip, port));
     }
-    if (tor || proxy.is_some()) && !p2p_listen_set {
+    if tor_listen {
+        if tor_set && !tor && proxy.is_none() {
+            return Err(format!(
+                "--tor-listen requires Tor privacy mode and cannot be combined with --no-tor\n{}",
+                usage()
+            ));
+        }
+        if p2p_listen_set && !p2p_listen {
+            return Err(format!(
+                "--tor-listen requires inbound P2P listening and cannot be combined with --no-p2p-listen\n{}",
+                usage()
+            ));
+        }
+        if p2p_bind_explicit && p2p_addr.is_some_and(|a| !a.ip().is_loopback()) {
+            return Err(format!(
+                "--tor-listen requires a loopback P2P bind address (127.0.0.1); refusing non-loopback bind\n{}",
+                usage()
+            ));
+        }
+        if let Some(addr) = p2p_addr {
+            p2p_addr = Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                addr.port(),
+            ));
+        }
+        if proxy.is_none() {
+            tor = true;
+        }
+        p2p_listen = true;
+    } else if (tor || proxy.is_some()) && !p2p_listen_set {
         p2p_listen = false;
+    }
+    if let Some(addr) = tor_control {
+        tor_control::validate_tor_control_addr(addr, allow_remote_tor_control)?;
+    }
+    let privacy_mode = tor || proxy.is_some();
+    for (flag, addr_opt) in [
+        ("--dashboard-addr", dashboard_addr),
+        ("--electrum-addr", electrum_addr),
+        ("--esplora-addr", esplora_addr),
+    ] {
+        if let Some(addr) = addr_opt {
+            let _ = electrum::validate_tor_service_bind(
+                flag,
+                addr,
+                privacy_mode,
+                allow_non_loopback_in_tor,
+            )?;
+        }
+    }
+    if v2_only && !v2_transport {
+        return Err(
+            "cannot combine --no-v2transport / v2transport=0 with --v2-only / v2only=1".to_string(),
+        );
     }
 
     logging::init(logging::LogConfig {
@@ -13772,6 +15439,18 @@ where
 
     let tui_start_in_setup = tui && !conf_exists;
 
+    let mut assumeutxo_checkpoints = Vec::with_capacity(assumeutxo_checkpoint_specs.len());
+    for spec in &assumeutxo_checkpoint_specs {
+        let cp = fluxd_chainstate::assumeutxo::parse_checkpoint_spec(network, spec)
+            .map_err(|err| format!("invalid --assumeutxo-checkpoint '{spec}': {err}"))?;
+        assumeutxo_checkpoints.push(cp);
+    }
+
+    let watchtower_webhook = watchtower_webhook_url.map(|url| watchtower::WebhookConfig {
+        url,
+        format: watchtower_webhook_format,
+    });
+
     Ok(CliAction::Run(Config {
         backend,
         data_dir,
@@ -13787,15 +15466,19 @@ where
         reindex_txindex,
         reindex_spentindex,
         reindex_addressindex,
+        reindex_blockfilterindex,
         index_tx,
         index_spent,
         index_address,
         index_timestamp,
+        block_filter_index,
         db_info,
         db_info_keys,
         db_integrity,
         snapshot_action,
         snapshot_expected_checksum,
+        snapshot_background_verify,
+        assumeutxo_checkpoints,
         miner_address,
         tx_confirm_target,
         scan_flatfiles,
@@ -13811,7 +15494,18 @@ where
         log_timestamps,
         p2p_listen,
         p2p_addr,
+        v2_transport,
+        v2_only,
         tor,
+        tor_listen,
+        tor_control,
+        allow_remote_tor_control,
+        tor_allow_null_auth,
+        tor_password,
+        tor_password_file,
+        tor_password_from_argv,
+        tor_cookie,
+        allow_non_loopback_in_tor,
         proxy,
         external_ip,
         rpc_addr,
@@ -13837,9 +15531,19 @@ where
         fee_estimates_persist_interval_secs,
         status_interval_secs,
         tui,
-        tui_auto_attach: tui_explicit,
+        tui_auto_attach: resolve_tui_auto_attach(
+            tui_explicit,
+            default_tui,
+            tui,
+            raw_vec.is_empty(),
+            background,
+            headless_set,
+        ),
         tui_start_in_setup,
         dashboard_addr,
+        electrum_addr,
+        esplora_addr,
+        esplora_enabled,
         db_cache_bytes,
         db_write_buffer_bytes,
         db_journal_bytes,
@@ -13855,6 +15559,9 @@ where
         ibd_batch_mb,
         zmq: zmq_config,
         active_fluxnode,
+        watchtower_targets,
+        watchtower_webhook,
+        watchtower_confirm_warn_blocks,
         ssp_relay_url,
         ssp_relay_server,
     }))
@@ -14196,7 +15903,7 @@ fn usage() -> String {
         "  scan-supply     Alias for --scan-supply",
         "  scan-fluxnodes  Alias for --scan-fluxnodes",
         "  snapshot export <file>   Export a consensus snapshot (prints file_sha256 for verification)",
-        "  snapshot import <file> [--expected-checksum <sha256>]  Import a snapshot into an empty DB",
+        "  snapshot import <file> [--expected-checksum <sha256>] [--background-verify] [--assumeutxo-checkpoint <spec>]  Import a snapshot into an empty DB",
         "  snapshot inspect <file>  Inspect snapshot header metadata without modifying DB",
         "",
         "Options:",
@@ -14209,6 +15916,8 @@ fn usage() -> String {
         "  --conf  Config file path (default: <data-dir>/flux.conf)",
         "  --params-dir    Shielded params directory (default: ~/.zcash-params)",
         "  --expected-checksum <sha256>  Verify full-file SHA-256 (file_sha256 / sha256sum) during `snapshot import`",
+        "  --background-verify  Activate AssumeUTXO mode on `snapshot import` so startup verifies blocks 0..=snapshot_height in the background",
+        "  --assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]  Pin a trusted AssumeUTXO snapshot checkpoint (repeatable)",
         "  --profile  Apply a preset for sync/DB/worker tuning (low|default|high)",
         "  --log-level  Log verbosity (error|warn|info|debug|trace) (default: info)",
         "  --log-format  Log output format (text|json) (default: text)",
@@ -14220,11 +15929,13 @@ fn usage() -> String {
         "  --reindex-txindex  Rebuild txindex from blocks under --data-dir/blocks",
         "  --reindex-spentindex  Rebuild spent index from blocks under --data-dir/blocks",
         "  --reindex-addressindex  Rebuild address index (outpoints + deltas) from blocks under --data-dir/blocks",
-        "  --explorer  Enable all Insight block-explorer indexes (txindex, spentindex, addressindex, timestampindex)",
+        "  --reindex-blockfilterindex  Rebuild BIP 157/158 compact block filter index from blocks under --data-dir/blocks",
+        "  --explorer  Enable all Insight block-explorer indexes (txindex, spentindex, addressindex, timestampindex, blockfilterindex)",
         "  --txindex  Maintain transaction lookup index (off by default, matching C++ fluxd)",
         "  --spentindex  Maintain spent-output index (off by default)",
         "  --addressindex  Maintain address outpoint & delta indexes (off by default)",
         "  --timestampindex  Maintain block timestamp index (off by default)",
+        "  --blockfilterindex  Maintain BIP 157/158 basic compact block filters & advertise NODE_COMPACT_FILTERS (off by default)",
         "  --db-info  Print DB/flatfile size breakdown and fjall telemetry, then exit",
         "  --db-info-keys  Like --db-info, but also counts keys/bytes in each DB partition (slow)",
         "  --db-integrity  Print DB/flatfile sanity + verify last 288 blocks (checklevel 5), then exit nonzero on failure",
@@ -14241,6 +15952,19 @@ fn usage() -> String {
         "  --txconfirmtarget  Fee estimation target in blocks when paytxfee is unset (default: 2)",
         "  --p2p-addr  Bind P2P listener (default: 0.0.0.0:16125 mainnet, 26125 testnet)",
         "  --no-p2p-listen  Disable inbound P2P listener",
+        "  --tor  Fail-closed Tor SOCKS5 privacy mode (auto-detects 127.0.0.1:9050/9150)",
+        "  --tor-listen  Auto-create a Tor v3 hidden service via ControlPort (implies --tor; loopback P2P bind only)",
+        "  --tor-control  Tor ControlPort address (loopback only by default; default: 127.0.0.1:9051)",
+        "  --allow-remote-tor-control  Permit non-loopback Tor ControlPort address (use only over trusted tunnels)",
+        "  --tor-allow-null-auth  Allow unauthenticated NULL Tor ControlPort auth (opt-in; default: off)",
+        "  --tor-password-file  File containing Tor ControlPort HASHEDPASSWORD credential (preferred over --tor-password)",
+        "  --tor-password  Tor ControlPort HASHEDPASSWORD credential (prefer --tor-password-file to avoid argv exposure)",
+        "  --tor-cookie  Explicit Tor ControlPort SAFECOOKIE file path",
+        "  --allow-non-loopback-in-tor  Permit non-loopback --dashboard-addr/--electrum-addr/--esplora-addr under --tor/--proxy",
+        "  --proxy  Explicit SOCKS5 proxy HOST:PORT for outbound P2P (fail-closed)",
+        "  --external-ip  Public IPv4/IPv6 to advertise to clearnet P2P peers",
+        "  --v2transport / --no-v2transport  Enable/disable BIP 324 encrypted P2P transport (default: enabled)",
+        "  --v2-only  Require BIP 324 v2 encrypted transport for all peers (no v1 cleartext fallback)",
         "  --addnode  Add a manual peer (HOST[:PORT], repeatable)",
         "  --rpc-addr  Bind JSON-RPC server (default: 127.0.0.1:16124 mainnet, 26124 testnet)",
         "  --rpc-user  JSON-RPC basic auth username (required unless cookie exists)",
@@ -14277,6 +16001,13 @@ fn usage() -> String {
         "  --verify-queue  Pre-validation queue depth (0 = auto)",
         "  --shielded-workers  Shielded verification threads (0 = auto)",
         "  --dashboard-addr  Bind dashboard HTTP server (disabled by default)",
+        "  --esplora  Mount Esplora-compatible REST API routes under /esplora/... on the dashboard (disabled by default)",
+        "  --electrum-addr  Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. 127.0.0.1:50001)",
+        "  --esplora-addr  Bind standalone Esplora-compatible REST API server (e.g. 127.0.0.1:3000)",
+        "  --watch-fluxnode  Watch a FluxNode (<txid>:<vout>, <ip>[:port], <t-addr>, or <label>=<spec>; repeatable)",
+        "  --watch-webhook  Webhook URL for FluxNode watchtower alerts (HTTPS required unless loopback; blocked under --tor/--proxy)",
+        "  --watch-webhook-format  Watchtower webhook payload format (auto|discord|slack|generic, default: auto)",
+        "  --watch-confirm-warn-blocks  Alert when FluxNode confirmation TTL falls below N blocks (default: 60)",
     ]
     .join("\n")
 }
@@ -15169,19 +16900,46 @@ mod tests {
                 assert!(!cfg.index_spent);
                 assert!(!cfg.index_address);
                 assert!(!cfg.index_timestamp);
+                assert!(!cfg.block_filter_index);
+                assert!(!cfg.reindex_blockfilterindex);
                 assert!(cfg.assume_valid_checkpoints);
             }
             _ => panic!("expected Run"),
         }
 
-        // `--explorer` opts into all four Insight explorer indexes.
+        // `--explorer` opts into all explorer indexes including blockfilterindex.
         match parse(&["start", "--headless", "--explorer"]).expect("explorer start") {
             CliAction::Run(cfg) => {
                 assert!(cfg.index_tx);
                 assert!(cfg.index_spent);
                 assert!(cfg.index_address);
                 assert!(cfg.index_timestamp);
+                assert!(cfg.block_filter_index);
                 assert!(cfg.assume_valid_checkpoints);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // Granular `--blockfilterindex`, `-blockfilterindex=basic`, and `--reindex-blockfilterindex`.
+        match parse(&["start", "--headless", "--blockfilterindex"]).expect("blockfilterindex") {
+            CliAction::Run(cfg) => {
+                assert!(cfg.block_filter_index);
+                assert!(!cfg.index_tx);
+                assert!(!cfg.reindex_blockfilterindex);
+            }
+            _ => panic!("expected Run"),
+        }
+        match parse(&["-blockfilterindex=basic", "--headless"]).expect("blockfilterindex=basic") {
+            CliAction::Run(cfg) => {
+                assert!(cfg.block_filter_index);
+            }
+            _ => panic!("expected Run"),
+        }
+        match parse(&["start", "--headless", "--reindex-blockfilterindex"])
+            .expect("reindex-blockfilterindex")
+        {
+            CliAction::Run(cfg) => {
+                assert!(cfg.reindex_blockfilterindex);
             }
             _ => panic!("expected Run"),
         }
@@ -15244,6 +17002,9 @@ mod tests {
             "/tmp/snap.fluxsnap",
             "--expected-checksum",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--background-verify",
+            "--assumeutxo-checkpoint",
+            "42:00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         ])
         .expect("snapshot import")
         {
@@ -15256,9 +17017,20 @@ mod tests {
                     cfg.snapshot_expected_checksum.as_deref(),
                     Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
                 );
+                assert!(cfg.snapshot_background_verify);
+                assert_eq!(cfg.assumeutxo_checkpoints.len(), 1);
+                assert_eq!(cfg.assumeutxo_checkpoints[0].height, 42);
             }
             _ => panic!("expected Run"),
         }
+        assert!(parse(&[
+            "snapshot",
+            "import",
+            "/tmp/snap.fluxsnap",
+            "--assumeutxo-checkpoint",
+            "bad-spec",
+        ])
+        .is_err());
         match parse(&["snapshot", "inspect", "/tmp/snap.fluxsnap"]).expect("snapshot inspect") {
             CliAction::SnapshotInspect(path) => {
                 assert_eq!(path, PathBuf::from("/tmp/snap.fluxsnap"));
@@ -15902,6 +17674,304 @@ mod tests {
     }
 
     #[test]
+    fn tor_listen_cli_and_conf_enforce_privacy_invariants() {
+        let empty_dir = std::env::temp_dir().join(format!(
+            "fluxd-tor-listen-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&empty_dir);
+        fs::create_dir_all(&empty_dir).expect("create empty tempdir");
+        let empty_dir_arg = format!("--data-dir={}", empty_dir.display());
+
+        // --tor-listen implies --tor and inbound P2P listening.
+        let run = parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+            ],
+            false,
+        )
+        .expect("--tor-listen");
+        match run {
+            CliAction::Run(cfg) => {
+                assert!(cfg.tor_listen);
+                assert!(cfg.tor, "--tor-listen must imply --tor");
+                assert!(cfg.p2p_listen, "--tor-listen must keep inbound P2P enabled");
+                assert_eq!(cfg.tor_control, None);
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        // --tor-listen with --port normalizes bind IP to 127.0.0.1.
+        let with_port = parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--port=16129".to_string(),
+                "--tor-control=127.0.0.1:9151".to_string(),
+                "--tor-password=secret".to_string(),
+                "--tor-cookie=/tmp/tor.cookie".to_string(),
+            ],
+            false,
+        )
+        .expect("--tor-listen with port and control flags");
+        match with_port {
+            CliAction::Run(cfg) => {
+                assert!(cfg.tor_listen && cfg.tor && cfg.p2p_listen);
+                assert_eq!(
+                    cfg.p2p_addr,
+                    Some(SocketAddr::from(([127, 0, 0, 1], 16129)))
+                );
+                assert_eq!(
+                    cfg.tor_control,
+                    Some(SocketAddr::from(([127, 0, 0, 1], 9151)))
+                );
+                assert_eq!(
+                    cfg.tor_password.as_deref().map(String::as_str),
+                    Some("secret")
+                );
+                assert_eq!(cfg.tor_cookie, Some(PathBuf::from("/tmp/tor.cookie")));
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        // Invalid boolean typo, --no-tor conflict, --no-p2p-listen conflict, and non-loopback
+        // explicit bind must all fail closed.
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen=tru".to_string(),
+            ],
+            false
+        )
+        .is_err());
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--no-tor".to_string(),
+            ],
+            false,
+        )
+        .is_err());
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--no-p2p-listen".to_string(),
+            ],
+            false,
+        )
+        .is_err());
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                empty_dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--p2p-addr=0.0.0.0:16125".to_string(),
+            ],
+            false,
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        // flux.conf torlisten / torcontrol / torpassword / torcookie parity.
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-tor-listen-conf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create tempdir");
+        fs::write(
+            dir.join("flux.conf"),
+            "torlisten=1\ntorcontrol=127.0.0.1:9051\ntorpassword=confpass\ntorcookie=/run/tor/control.authcookie\n",
+        )
+        .unwrap();
+        let from_conf = parse_args_from(
+            vec!["start".to_string(), format!("--data-dir={}", dir.display())],
+            false,
+        )
+        .expect("torlisten from flux.conf");
+        match from_conf {
+            CliAction::Run(cfg) => {
+                assert!(cfg.tor_listen && cfg.tor && cfg.p2p_listen);
+                assert_eq!(
+                    cfg.tor_control,
+                    Some(SocketAddr::from(([127, 0, 0, 1], 9051)))
+                );
+                assert_eq!(
+                    cfg.tor_password.as_deref().map(String::as_str),
+                    Some("confpass")
+                );
+                assert_eq!(
+                    cfg.tor_cookie,
+                    Some(PathBuf::from("/run/tor/control.authcookie"))
+                );
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_tor_control_loopback_and_non_loopback_service_bind_guards() {
+        let empty_dir = std::env::temp_dir().join(format!(
+            "fluxd-tor-hardening-parse-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&empty_dir);
+        fs::create_dir_all(&empty_dir).expect("create tempdir");
+        let dir_arg = format!("--data-dir={}", empty_dir.display());
+
+        // 1. Non-loopback --tor-control is refused by default, allowed with --allow-remote-tor-control.
+        let remote_err = parse_args_from(
+            vec![
+                "start".to_string(),
+                dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--tor-control=192.168.1.50:9051".to_string(),
+            ],
+            false,
+        )
+        .err()
+        .expect("remote --tor-control must fail closed");
+        assert!(remote_err.contains("--allow-remote-tor-control"));
+
+        let remote_ok = parse_args_from(
+            vec![
+                "start".to_string(),
+                dir_arg.clone(),
+                "--tor-listen".to_string(),
+                "--tor-control=192.168.1.50:9051".to_string(),
+                "--allow-remote-tor-control".to_string(),
+                "--tor-allow-null-auth".to_string(),
+                "--tor-password-file=/run/secrets/tor_pw".to_string(),
+            ],
+            false,
+        )
+        .expect("explicit --allow-remote-tor-control must succeed");
+        match remote_ok {
+            CliAction::Run(cfg) => {
+                assert!(cfg.allow_remote_tor_control);
+                assert!(cfg.tor_allow_null_auth);
+                assert_eq!(
+                    cfg.tor_password_file,
+                    Some(PathBuf::from("/run/secrets/tor_pw"))
+                );
+                assert_eq!(cfg.tor_control, Some("192.168.1.50:9051".parse().unwrap()));
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        // 2. Non-loopback --dashboard-addr / --electrum-addr / --esplora-addr refused under --tor and --proxy.
+        for (privacy_args, bind_flag, bind_addr) in [
+            (vec!["--tor"], "--dashboard-addr", "0.0.0.0:8080"),
+            (vec!["--tor"], "--electrum-addr", "0.0.0.0:50001"),
+            (vec!["--tor"], "--esplora-addr", "0.0.0.0:3000"),
+            (
+                vec!["--proxy=127.0.0.1:9050"],
+                "--dashboard-addr",
+                "192.168.1.10:8080",
+            ),
+            (
+                vec!["--proxy=127.0.0.1:9050"],
+                "--electrum-addr",
+                "192.168.1.10:50001",
+            ),
+        ] {
+            let mut argv = vec!["start".to_string(), dir_arg.clone()];
+            argv.extend(privacy_args.iter().map(|s| s.to_string()));
+            argv.push(format!("{bind_flag}={bind_addr}"));
+            let err = parse_args_from(argv.clone(), false)
+                .err()
+                .expect("non-loopback service bind in Tor/proxy mode must fail closed");
+            assert!(
+                err.contains("--allow-non-loopback-in-tor"),
+                "unexpected error for {bind_flag}={bind_addr}: {err}"
+            );
+
+            // Explicit override allows starting.
+            argv.push("--allow-non-loopback-in-tor".to_string());
+            match parse_args_from(argv, false).expect("override must succeed") {
+                CliAction::Run(cfg) => assert!(cfg.allow_non_loopback_in_tor),
+                _ => panic!("expected CliAction::Run"),
+            }
+        }
+
+        // Loopback binds remain allowed under --tor without override.
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                dir_arg.clone(),
+                "--tor".to_string(),
+                "--dashboard-addr=127.0.0.1:8080".to_string(),
+                "--electrum-addr=[::1]:50001".to_string(),
+            ],
+            false,
+        )
+        .is_ok());
+
+        // 3. flux.conf keys parity (`allowremotetorcontrol`, `torallownullauth`, `torpasswordfile`, `allownonloopbackintor`).
+        fs::write(
+            empty_dir.join("flux.conf"),
+            "tor=1\ntorcontrol=10.0.0.2:9051\nallowremotetorcontrol=1\ntorallownullauth=1\ntorpasswordfile=/etc/tor/pw\nelectrumaddr=0.0.0.0:50001\nallownonloopbackintor=1\n",
+        )
+        .unwrap();
+        match parse_args_from(vec!["start".to_string(), dir_arg], false)
+            .expect("flux.conf override keys must parse cleanly")
+        {
+            CliAction::Run(cfg) => {
+                assert!(cfg.allow_remote_tor_control);
+                assert!(cfg.tor_allow_null_auth);
+                assert!(cfg.allow_non_loopback_in_tor);
+                assert_eq!(cfg.tor_password_file, Some(PathBuf::from("/etc/tor/pw")));
+                assert_eq!(cfg.electrum_addr, Some("0.0.0.0:50001".parse().unwrap()));
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn harvest_addrv2_isolates_tor_v3_peers_from_clearnet_addr_book() {
+        let addr_book = AddrBook::default();
+        let onion_book = tor_control::OnionAddrBook::default();
+        let local_pk = [0xaau8; 32];
+        let peer_pk = [0xbbu8; 32];
+
+        let payload = p2p::build_tor_v3_addrv2_payload(
+            &[(local_pk, 16125), (peer_pk, 16125)],
+            NODE_NETWORK,
+            1_700_000_000,
+        );
+
+        // Clearnet mode (onion_book = None) ignores Tor v3 entries completely.
+        let (clearnet_n, onion_n) =
+            harvest_addrv2_payload_with_onion(&addr_book, None, None, &payload, 16125);
+        assert_eq!((clearnet_n, onion_n), (0, 0));
+        assert_eq!(addr_book.len(), 0);
+        assert_eq!(onion_book.len(), 0);
+
+        // Tor mode stores only remote Tor v3 peers into OnionAddrBook (skipping self) and
+        // never pollutes clearnet AddrBook.
+        let (clearnet_n, onion_n) = harvest_addrv2_payload_with_onion(
+            &addr_book,
+            Some(&onion_book),
+            Some(local_pk),
+            &payload,
+            16125,
+        );
+        assert_eq!(clearnet_n, 0);
+        assert_eq!(onion_n, 1);
+        assert_eq!(addr_book.len(), 0);
+        assert_eq!(onion_book.len(), 1);
+        assert_eq!(onion_book.sample_pubkeys(4, None), vec![(peer_pk, 16125)]);
+    }
+
+    #[test]
     fn addr_book_rejects_unroutable_separates_v4_v6_buckets_and_evicts_untried_at_cap() {
         assert!(!is_routable_peer_addr(
             "10.0.0.1:16125".parse().unwrap(),
@@ -15967,5 +18037,371 @@ mod tests {
         assert_eq!(guard.len(), ADDR_BOOK_MAX);
         assert!(guard.contains_key(&fresh));
         assert!(guard.contains_key(&proven));
+    }
+
+    #[test]
+    fn electrum_and_esplora_addr_cli_and_conf_parsing() {
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-electrum-conf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("flux.conf");
+        fs::write(
+            &conf_path,
+            "electrumaddr=127.0.0.1:50001\nesploraaddr=127.0.0.1:3000\n",
+        )
+        .unwrap();
+
+        let action = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "--headless".to_string(),
+            ],
+            false,
+        )
+        .expect("parse conf");
+        let CliAction::Run(cfg) = action else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.electrum_addr, Some("127.0.0.1:50001".parse().unwrap()));
+        assert_eq!(cfg.esplora_addr, Some("127.0.0.1:3000".parse().unwrap()));
+        assert!(!cfg.esplora_enabled);
+
+        // CLI overrides flux.conf.
+        let action2 = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "--electrum-addr".to_string(),
+                "127.0.0.1:50002".to_string(),
+                "--esplora-addr=127.0.0.1:3001".to_string(),
+                "--esplora".to_string(),
+                "--headless".to_string(),
+            ],
+            false,
+        )
+        .expect("parse cli override");
+        let CliAction::Run(cfg2) = action2 else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg2.electrum_addr, Some("127.0.0.1:50002".parse().unwrap()));
+        assert_eq!(cfg2.esplora_addr, Some("127.0.0.1:3001".parse().unwrap()));
+        assert!(cfg2.esplora_enabled);
+
+        // `esplora=1` in flux.conf opts in; CLI `--no-esplora` / `-esplora=0` overrides it back off.
+        fs::write(&conf_path, "esplora=1\n").unwrap();
+        let action3 = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "--headless".to_string(),
+            ],
+            false,
+        )
+        .expect("parse esplora=1 conf");
+        let CliAction::Run(cfg3) = action3 else {
+            panic!("expected Run");
+        };
+        assert!(cfg3.esplora_enabled);
+
+        let action4 = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "-esplora=0".to_string(),
+                "--headless".to_string(),
+            ],
+            false,
+        )
+        .expect("parse -esplora=0 override");
+        let CliAction::Run(cfg4) = action4 else {
+            panic!("expected Run");
+        };
+        assert!(!cfg4.esplora_enabled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blockfilterindex_conf_parsing_and_existing_db_schema_compatibility() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-bf-conf-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let conf_path = dir.join("flux.conf");
+        fs::write(&conf_path, "blockfilterindex=1\n").expect("write conf");
+
+        let args = [
+            "start",
+            "--headless",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--conf",
+            conf_path.to_str().unwrap(),
+        ];
+        match parse_args_from(args.iter().map(|s| s.to_string()), false).expect("parse conf=1") {
+            CliAction::Run(cfg) => assert!(cfg.block_filter_index),
+            _ => panic!("expected Run"),
+        }
+
+        // CLI `-blockfilterindex=0` overrides `blockfilterindex=1` in flux.conf.
+        let args_off = [
+            "start",
+            "--headless",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--conf",
+            conf_path.to_str().unwrap(),
+            "-blockfilterindex=0",
+        ];
+        match parse_args_from(args_off.iter().map(|s| s.to_string()), false)
+            .expect("parse cli override 0")
+        {
+            CliAction::Run(cfg) => assert!(!cfg.block_filter_index),
+            _ => panic!("expected Run"),
+        }
+
+        // `blockfilterindex=basic` in flux.conf is also accepted.
+        fs::write(&conf_path, "blockfilterindex=basic\n").expect("write conf basic");
+        match parse_args_from(args.iter().map(|s| s.to_string()), false).expect("parse conf=basic")
+        {
+            CliAction::Run(cfg) => assert!(cfg.block_filter_index),
+            _ => panic!("expected Run"),
+        }
+
+        // Existing DB with DB_SCHEMA_VERSION=2 and no blockfilterindex_version opens seamlessly
+        // without schema error or version bump.
+        let store = Store::Memory(WriteOverlayStore::new(MemoryStore::new()));
+        set_meta_u32(&store, DB_SCHEMA_VERSION_KEY, DB_SCHEMA_VERSION).expect("set db schema");
+        assert_eq!(
+            ensure_db_schema_version(&store, NodeMode::Full).expect("db schema"),
+            DB_SCHEMA_VERSION
+        );
+        ensure_secondary_index_versions(&store).expect("secondary index versions");
+        assert_eq!(
+            meta_u32(&store, BLOCKFILTERINDEX_VERSION_KEY).expect("bf version"),
+            Some(BLOCKFILTERINDEX_VERSION)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchtower_cli_and_flux_conf_flags_parse_and_validate() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-watchtower-conf-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let txid = "bb".repeat(32);
+        fs::write(
+            dir.join("flux.conf"),
+            format!(
+                "watchfluxnode=eu-stratus={txid}:0\n\
+                 watchfluxnode=198.51.100.42:16125\n\
+                 watchwebhook=https://discord.com/api/webhooks/123/secret\n\
+                 watchwebhookformat=discord\n\
+                 watchconfirmwarnblocks=90\n"
+            ),
+        )
+        .expect("write conf");
+
+        let action = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.to_string_lossy().to_string(),
+                "--watch-fluxnode".to_string(),
+                "us-cumulus=203.0.113.7".to_string(),
+                "--watch-confirm-warn-blocks".to_string(),
+                "45".to_string(),
+            ],
+            false,
+        )
+        .expect("parse watchtower config");
+        let CliAction::Run(cfg) = action else {
+            panic!("expected Run action");
+        };
+        assert_eq!(cfg.watchtower_targets.len(), 3);
+        assert_eq!(cfg.watchtower_confirm_warn_blocks, 45);
+        let webhook = cfg.watchtower_webhook.expect("webhook parsed");
+        assert_eq!(webhook.format, watchtower::WebhookFormat::Discord);
+
+        // Plaintext non-loopback HTTP webhook must be rejected immediately at parse time.
+        let bad = parse_args_from(
+            vec![
+                "--data-dir".to_string(),
+                dir.to_string_lossy().to_string(),
+                "--watch-webhook".to_string(),
+                "http://example.com/hook".to_string(),
+            ],
+            false,
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn v2transport_cli_and_flux_conf_flags_work_and_default_enabled() {
+        let empty_dir =
+            std::env::temp_dir().join(format!("fluxd-bip324-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&empty_dir);
+        fs::create_dir_all(&empty_dir).unwrap();
+        let datadir_arg = format!("-datadir={}", empty_dir.display());
+
+        // Enabled by default (`v2_transport = true`, `v2_only = false`).
+        let default_run = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                datadir_arg.clone(),
+            ],
+            false,
+        )
+        .expect("default start");
+        match default_run {
+            CliAction::Run(cfg) => {
+                assert!(cfg.v2_transport, "v2transport should default to true");
+                assert!(!cfg.v2_only, "v2_only should default to false");
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        // CLI disable via --no-v2transport and --v2transport=0.
+        for flag in ["--no-v2transport", "--v2transport=0", "-v2transport=0"] {
+            let run = parse_args_from(
+                vec![
+                    "start".to_string(),
+                    "--headless".to_string(),
+                    datadir_arg.clone(),
+                    flag.to_string(),
+                ],
+                false,
+            )
+            .expect("disable v2transport");
+            match run {
+                CliAction::Run(cfg) => assert!(!cfg.v2_transport, "failed for {flag}"),
+                _ => panic!("expected CliAction::Run"),
+            }
+        }
+
+        // Strict --v2-only works and conflicts with --no-v2transport.
+        let strict = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                datadir_arg.clone(),
+                "--v2-only".to_string(),
+            ],
+            false,
+        )
+        .expect("v2-only");
+        match strict {
+            CliAction::Run(cfg) => {
+                assert!(cfg.v2_transport);
+                assert!(cfg.v2_only);
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                datadir_arg,
+                "--no-v2transport".to_string(),
+                "--v2-only".to_string(),
+            ],
+            false,
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        // flux.conf parity: v2transport=0 overridden by CLI --v2transport=1.
+        let dir = std::env::temp_dir().join(format!("fluxd-bip324-conf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("flux.conf"), "v2transport=0\n").unwrap();
+
+        let from_conf = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                format!("-datadir={}", dir.display()),
+            ],
+            false,
+        )
+        .expect("conf v2transport=0");
+        match from_conf {
+            CliAction::Run(cfg) => assert!(!cfg.v2_transport),
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        let cli_override = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                format!("-datadir={}", dir.display()),
+                "--v2transport=1".to_string(),
+            ],
+            false,
+        )
+        .expect("cli override v2transport=1");
+        match cli_override {
+            CliAction::Run(cfg) => assert!(cfg.v2_transport),
+            _ => panic!("expected CliAction::Run"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_fluxd_rust_tui_auto_attach_and_loopback_probe_guard() {
+        // Bare `fluxd-rust` in an interactive TTY enables TUI auto-attach.
+        assert!(resolve_tui_auto_attach(
+            false, true, true, true, false, false
+        ));
+        // Explicit `--tui` always enables auto-attach.
+        assert!(resolve_tui_auto_attach(
+            true, false, true, false, false, false
+        ));
+        // Passing flags, `--headless`, `-d`, or non-TTY stdout disables implicit auto-attach.
+        assert!(!resolve_tui_auto_attach(
+            false, true, true, false, false, false
+        ));
+        assert!(!resolve_tui_auto_attach(
+            false, true, true, true, true, false
+        ));
+        assert!(!resolve_tui_auto_attach(
+            false, true, true, true, false, true
+        ));
+        assert!(!resolve_tui_auto_attach(
+            false, true, false, true, false, false
+        ));
+
+        // Local dashboard discovery must never probe routable non-loopback IPs.
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("127.0.0.1:18080".parse().unwrap()),
+            Some("127.0.0.1:18080".parse().unwrap())
+        );
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("[::1]:18080".parse().unwrap()),
+            Some("[::1]:18080".parse().unwrap())
+        );
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("0.0.0.0:18080".parse().unwrap()),
+            Some("127.0.0.1:18080".parse().unwrap())
+        );
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("[::]:18080".parse().unwrap()),
+            Some("[::1]:18080".parse().unwrap())
+        );
+        assert_eq!(
+            normalize_local_dashboard_probe_addr("198.51.100.10:18080".parse().unwrap()),
+            None
+        );
     }
 }

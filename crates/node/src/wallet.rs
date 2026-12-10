@@ -42,6 +42,8 @@ use fluxd_script::message::signed_message_hash;
 use fluxd_storage::KeyValueStore;
 use zeroize::Zeroize;
 
+use crate::coin_control::CoinControlStore;
+
 pub const WALLET_FILE_NAME: &str = "wallet.dat";
 
 pub const WALLET_FILE_VERSION: u32 = 16;
@@ -293,7 +295,7 @@ pub struct Wallet {
     sapling_tree: SaplingCommitmentTree,
     sapling_witnesses: BTreeMap<SaplingNoteKey, SaplingIncrementalWitness>,
     revision: u64,
-    locked_outpoints: HashSet<OutPoint>,
+    coin_control: CoinControlStore,
     pay_tx_fee_per_kb: i64,
     encrypted_secrets: Option<WalletEncryptedSecrets>,
     unlocked_key: Option<[u8; 32]>,
@@ -345,6 +347,7 @@ impl Wallet {
                         "wallet.dat is missing while a temporary wallet file exists; inspect data_dir before continuing",
                     ));
                 }
+                let coin_control = CoinControlStore::load_or_default(data_dir)?;
                 Ok(Self {
                     path,
                     network,
@@ -367,7 +370,7 @@ impl Wallet {
                     sapling_tree: SaplingCommitmentTree::empty(),
                     sapling_witnesses: BTreeMap::new(),
                     revision: 0,
-                    locked_outpoints: HashSet::new(),
+                    coin_control,
                     pay_tx_fee_per_kb: 0,
                     encrypted_secrets: None,
                     unlocked_key: None,
@@ -643,10 +646,27 @@ impl Wallet {
                     ))));
                 }
             };
+        let staged_pq_timelock = match crate::pq_timelock::stage_encrypt_pq_timelock_unlocked(
+            &data_dir,
+            self.network,
+            &key,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                drop(staged_pq);
+                secrets.zeroize();
+                let mut key = key;
+                key.zeroize();
+                return Err(WalletError::Io(std::io::Error::other(format!(
+                    "failed to encrypt pq timelock vaults: {err}"
+                ))));
+            }
+        };
         let staged_ssp =
             match crate::ssp::stage_encrypt_ssp_vault_unlocked(&data_dir, self.network, &key) {
                 Ok(staged) => staged,
                 Err(err) => {
+                    drop(staged_pq_timelock);
                     drop(staged_pq);
                     secrets.zeroize();
                     let mut key = key;
@@ -666,6 +686,7 @@ impl Wallet {
         self.lock_inner();
         if let Err(err) = self.save() {
             drop(staged_ssp);
+            drop(staged_pq_timelock);
             drop(staged_pq);
             self.encrypted_secrets = None;
             let _ = self.apply_secrets_blob(&secrets);
@@ -679,6 +700,25 @@ impl Wallet {
             Ok(c) => c,
             Err(err) => {
                 drop(staged_ssp);
+                drop(staged_pq_timelock);
+                if let Some(prev_bytes) = prev_wallet_bytes {
+                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
+                }
+                self.encrypted_secrets = None;
+                let _ = self.apply_secrets_blob(&secrets);
+                secrets.zeroize();
+                let mut key = key;
+                key.zeroize();
+                return Err(WalletError::Io(err));
+            }
+        };
+        let committed_pq_timelock = match staged_pq_timelock.map(|s| s.commit()).transpose() {
+            Ok(c) => c,
+            Err(err) => {
+                drop(staged_ssp);
+                if let Some(pq) = committed_pq {
+                    let _ = pq.rollback();
+                }
                 if let Some(prev_bytes) = prev_wallet_bytes {
                     let _ = write_private_file_atomic(&self.path, &prev_bytes);
                 }
@@ -691,6 +731,9 @@ impl Wallet {
             }
         };
         if let Err(err) = staged_ssp.map(|s| s.commit()).transpose() {
+            if let Some(tl) = committed_pq_timelock {
+                let _ = tl.rollback();
+            }
             if let Some(pq) = committed_pq {
                 let _ = pq.rollback();
             }
@@ -792,6 +835,24 @@ impl Wallet {
                 ))));
             }
         };
+        let staged_pq_timelock = match crate::pq_timelock::stage_reencrypt_pq_timelock_unlocked(
+            &data_dir,
+            self.network,
+            &old_key,
+            &new_key,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                drop(staged_pq);
+                let mut old_key = old_key;
+                old_key.zeroize();
+                let mut new_key = new_key;
+                new_key.zeroize();
+                return Err(WalletError::Io(std::io::Error::other(format!(
+                    "failed to re-encrypt pq timelock vaults: {err}"
+                ))));
+            }
+        };
         let staged_ssp = match crate::ssp::stage_reencrypt_ssp_vault_unlocked(
             &data_dir,
             self.network,
@@ -800,6 +861,7 @@ impl Wallet {
         ) {
             Ok(staged) => staged,
             Err(err) => {
+                drop(staged_pq_timelock);
                 drop(staged_pq);
                 let mut old_key = old_key;
                 old_key.zeroize();
@@ -826,6 +888,7 @@ impl Wallet {
 
         if let Err(err) = self.save() {
             drop(staged_ssp);
+            drop(staged_pq_timelock);
             drop(staged_pq);
             self.encrypted_secrets = Some(prev);
             if let Some(key) = self.unlocked_key.as_mut() {
@@ -843,6 +906,29 @@ impl Wallet {
             Ok(c) => c,
             Err(err) => {
                 drop(staged_ssp);
+                drop(staged_pq_timelock);
+                if let Some(prev_bytes) = prev_wallet_bytes {
+                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
+                }
+                self.encrypted_secrets = Some(prev);
+                if let Some(key) = self.unlocked_key.as_mut() {
+                    key.zeroize();
+                }
+                self.unlocked_key = prev_unlocked_key;
+                let mut old_key = old_key;
+                old_key.zeroize();
+                let mut new_key = new_key;
+                new_key.zeroize();
+                return Err(WalletError::Io(err));
+            }
+        };
+        let committed_pq_timelock = match staged_pq_timelock.map(|s| s.commit()).transpose() {
+            Ok(c) => c,
+            Err(err) => {
+                drop(staged_ssp);
+                if let Some(pq) = committed_pq {
+                    let _ = pq.rollback();
+                }
                 if let Some(prev_bytes) = prev_wallet_bytes {
                     let _ = write_private_file_atomic(&self.path, &prev_bytes);
                 }
@@ -859,6 +945,9 @@ impl Wallet {
             }
         };
         if let Err(err) = staged_ssp.map(|s| s.commit()).transpose() {
+            if let Some(tl) = committed_pq_timelock {
+                let _ = tl.rollback();
+            }
             if let Some(pq) = committed_pq {
                 let _ = pq.rollback();
             }
@@ -1065,20 +1154,119 @@ impl Wallet {
         Ok(())
     }
 
-    pub fn lock_outpoint(&mut self, outpoint: OutPoint) {
-        self.locked_outpoints.insert(outpoint);
+    pub fn coin_control(&self) -> &CoinControlStore {
+        &self.coin_control
     }
 
-    pub fn unlock_outpoint(&mut self, outpoint: &OutPoint) {
-        self.locked_outpoints.remove(outpoint);
+    pub fn auto_lock_collaterals(&self) -> bool {
+        self.coin_control.auto_lock_collaterals
     }
 
-    pub fn unlock_all_outpoints(&mut self) {
-        self.locked_outpoints.clear();
+    fn save_coin_control(&self) -> Result<(), WalletError> {
+        let data_dir = self.data_dir();
+        self.coin_control.save(&data_dir).map_err(WalletError::Io)
+    }
+
+    pub fn set_auto_lock_collaterals(&mut self, enabled: bool) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        self.coin_control.auto_lock_collaterals = enabled;
+        if let Err(err) = self.save_coin_control() {
+            self.coin_control = prev;
+            return Err(err);
+        }
+        self.revision = self.revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn lock_outpoint_with_reason(
+        &mut self,
+        outpoint: OutPoint,
+        reason: impl Into<String>,
+    ) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        if self.coin_control.lock_outpoint(&outpoint, reason) {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn lock_outpoints_with_reason(
+        &mut self,
+        outpoints: impl IntoIterator<Item = OutPoint>,
+        reason: impl Into<String>,
+    ) -> Result<(), WalletError> {
+        let reason = reason.into();
+        let prev = self.coin_control.clone();
+        let mut changed = false;
+        for outpoint in outpoints {
+            if self.coin_control.lock_outpoint(&outpoint, reason.clone()) {
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn relock_collateral_outpoint(&mut self, outpoint: &OutPoint) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        if self.coin_control.relock_collateral(outpoint) {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn unlock_outpoints_with_overrides(
+        &mut self,
+        outpoints: impl IntoIterator<Item = (OutPoint, bool)>,
+    ) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        let mut changed = false;
+        for (outpoint, record_collateral_override) in outpoints {
+            if self
+                .coin_control
+                .unlock_outpoint(&outpoint, record_collateral_override)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn unlock_all_manual_outpoints(&mut self) -> Result<(), WalletError> {
+        let prev = self.coin_control.clone();
+        if self.coin_control.unlock_all_manual() {
+            if let Err(err) = self.save_coin_control() {
+                self.coin_control = prev;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(())
     }
 
     pub fn locked_outpoints(&self) -> Vec<OutPoint> {
-        self.locked_outpoints.iter().cloned().collect()
+        self.coin_control.manual_locked_outpoints()
     }
 
     pub fn default_address(&self) -> Result<Option<String>, WalletError> {
@@ -2605,7 +2793,11 @@ impl Wallet {
                 sapling_tree,
                 sapling_witnesses,
                 revision: 0,
-                locked_outpoints: HashSet::new(),
+                coin_control: CoinControlStore::load_or_default(
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new(".")),
+                )?,
                 pay_tx_fee_per_kb,
                 encrypted_secrets: None,
                 unlocked_key: None,
@@ -2910,7 +3102,11 @@ impl Wallet {
             sapling_tree,
             sapling_witnesses,
             revision: 0,
-            locked_outpoints: HashSet::new(),
+            coin_control: CoinControlStore::load_or_default(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+            )?,
             pay_tx_fee_per_kb,
             encrypted_secrets,
             unlocked_key: None,

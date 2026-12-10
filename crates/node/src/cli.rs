@@ -5,7 +5,7 @@
 //! `fluxd-rust doctor`, `fluxd-rust setup`) while preserving full power-user RPC and flag control.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +16,15 @@ use base64::Engine;
 use fluxd_consensus::params::Network;
 use fluxd_shielded::default_params_dir;
 use serde_json::{json, Value};
+use zeroize::Zeroize;
+
+use crate::airgap_qr::{
+    crc32_ieee, encode_fxqr_frames, extract_fxqr_frames_from_text,
+    finalize_airgap_envelope_for_network, format_inspection_summary, inspect_envelope_with_keys,
+    reassemble_fxqr_envelope, render_fxqr_terminal_styled, sign_airgap_envelope_for_network,
+    SigningMaterial, ZeroizingPreimage, ZeroizingSecretKey, DEFAULT_FXQR_CHUNK_BYTES,
+    MAX_FXQR_CHUNK_BYTES, MAX_FXQR_PAYLOAD_BYTES, MIN_FXQR_CHUNK_BYTES,
+};
 
 use crate::rpc::{RPC_COOKIE_FILE, STANDARD_RPC_COOKIE_FILE};
 use crate::{
@@ -119,9 +128,46 @@ pub enum SimpleCommand {
         subcommand: String,
         args: Vec<String>,
     },
+    Tx {
+        opts: ClientOpts,
+        subcommand: String,
+        args: Vec<String>,
+    },
+    Cold(ColdCommand),
     BackgroundStart {
         data_dir: PathBuf,
         forward_args: Vec<String>,
+    },
+}
+
+/// Strictly offline air-gapped cold signer commands.
+/// Never touches network sockets, DNS, RPC cookies, config files, or node databases.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ColdCommand {
+    Help,
+    Inspect {
+        frame_sources: Vec<String>,
+        network: Option<Network>,
+        json: bool,
+    },
+    Sign {
+        frame_sources: Vec<String>,
+        network: Network,
+        confirm_digest: Option<String>,
+        key_stdin: bool,
+        key_file: Option<PathBuf>,
+        pq_preimage_stdin: bool,
+        pq_preimage_file: Option<PathBuf>,
+        render_qr: bool,
+        out_path: Option<PathBuf>,
+        max_chunk_bytes: usize,
+        json: bool,
+    },
+    Finalize {
+        frame_sources: Vec<String>,
+        network: Option<Network>,
+        out_path: Option<PathBuf>,
+        json: bool,
     },
 }
 
@@ -174,6 +220,10 @@ pub fn short_usage() -> String {
         String::new(),
         hdr("QUICK START"),
         format!(
+            "  {}  Launch interactive TUI (starts node or attaches if running)",
+            col("fluxd-rust")
+        ),
+        format!(
             "  {}  Start your Flux node (interactive TUI dashboard)",
             col("fluxd-rust start")
         ),
@@ -221,6 +271,14 @@ pub fn short_usage() -> String {
         format!(
             "  {}  Post Quantum Hash Vaults (new | multisig | list | balance | seed | recover)",
             col("pq [subcmd]")
+        ),
+        format!(
+            "  {}  Dry-run a raw transaction through the consensus VM (--offline | --json)",
+            col("tx simulate <hex|@file>")
+        ),
+        format!(
+            "  {}  Air-gapped offline cold signer (inspect | sign | finalize)",
+            col("cold [subcmd]")
         ),
         format!(
             "  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)",
@@ -281,6 +339,10 @@ pub fn short_usage() -> String {
         format!(
             "  {}  Route all outbound P2P through Tor SOCKS5 (fail-closed privacy mode)",
             cmd("--tor | --proxy <addr>  ")
+        ),
+        format!(
+            "  {}  Auto-create a Tor v3 hidden service and join the .onion mesh",
+            cmd("--tor-listen            ")
         ),
         format!(
             "  {}  Use a custom data directory",
@@ -801,6 +863,24 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
                 args: rest,
             }))
         }
+        "tx" => {
+            let (opts, positional) = parse_rpc_args(&args[1..])?;
+            let subcommand = positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "help".to_string());
+            let rest = if positional.len() > 1 {
+                positional[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(SimpleCommand::Tx {
+                opts,
+                subcommand,
+                args: rest,
+            }))
+        }
+        "cold" => Ok(Some(SimpleCommand::Cold(parse_cold_command(rest)?))),
         _ => Ok(None),
     }
 }
@@ -1044,6 +1124,12 @@ pub fn run_simple_command(cmd: SimpleCommand) -> Result<(), String> {
             subcommand,
             args,
         } => run_pq_cli(&opts, &subcommand, &args),
+        SimpleCommand::Tx {
+            opts,
+            subcommand,
+            args,
+        } => run_tx_cli(&opts, &subcommand, &args),
+        SimpleCommand::Cold(cold_cmd) => run_cold_cli(cold_cmd),
         SimpleCommand::BackgroundStart {
             data_dir,
             forward_args,
@@ -1094,18 +1180,22 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
     let endpoint = resolve_rpc_endpoint(opts)?;
     loop {
         let chain = rpc_call(&endpoint, "getblockchaininfo", json!([]))?;
+        let chainstates = rpc_call(&endpoint, "getchainstates", json!([])).ok();
         let net = rpc_call(&endpoint, "getnetworkinfo", json!([])).ok();
         let mempool = rpc_call(&endpoint, "getmempoolinfo", json!([])).ok();
         let fn_count = rpc_call(&endpoint, "getfluxnodecount", json!([])).ok();
 
         if opts.json {
-            let combined = json!({
+            let mut combined = json!({
                 "rpc_addr": endpoint.addr.to_string(),
                 "blockchain": chain,
                 "network": net,
                 "mempool": mempool,
                 "fluxnodes": fn_count,
             });
+            if let Some(cs) = &chainstates {
+                combined["chainstates"] = cs.clone();
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&combined).unwrap_or_else(|_| combined.to_string())
@@ -1170,6 +1260,43 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
                 };
                 println!("  Tip hash:  {}", dim(&short));
             }
+            if let Some(cs_entry) = chainstates
+                .as_ref()
+                .and_then(|v| v.get("chainstates"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .filter(|entry| {
+                    entry
+                        .get("snapshot_blockhash")
+                        .and_then(Value::as_str)
+                        .is_some()
+                })
+            {
+                let status = cs_entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let bg_height = cs_entry
+                    .get("background_validation_height")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let bg_pct = cs_entry
+                    .get("background_validation_progress")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    * 100.0;
+                let badge = match status {
+                    "verified" => green("VERIFIED"),
+                    "active_validating" => yellow(&format!(
+                        "VALIDATING {:>5.1}% (height {})",
+                        bg_pct,
+                        format_commas(bg_height)
+                    )),
+                    "mismatch" => red("MISMATCH"),
+                    other => dim(other),
+                };
+                println!("  AssumeUTXO: {badge}");
+            }
             if let Some(net) = &net {
                 let conns = net.get("connections").and_then(Value::as_u64).unwrap_or(0);
                 let subver = net.get("subversion").and_then(Value::as_str).unwrap_or("");
@@ -1183,6 +1310,9 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
                     dim(subver),
                     proto
                 );
+                if let Some(local_onion) = net.get("local_onion").and_then(Value::as_str) {
+                    println!("  Onion:     {}", cyan(local_onion));
+                }
             }
             if let Some(mp) = &mempool {
                 let size = mp.get("size").and_then(Value::as_u64).unwrap_or(0);
@@ -1263,9 +1393,10 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
     }
     println!("{}", bold(&format!("Connected Peers ({})", peers.len())));
     println!(
-        "  {:<24} {:<5} {:>10} {:>8}  {}",
+        "  {:<24} {:<5} {:<4} {:>10} {:>8}  {}",
         dim("ADDRESS"),
         dim("DIR"),
+        dim("TR"),
         dim("HEIGHT"),
         dim("PING"),
         dim("CLIENT")
@@ -1277,6 +1408,10 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let dir = if inbound { "in" } else { "out" };
+        let transport = peer
+            .get("transport_protocol_type")
+            .and_then(Value::as_str)
+            .unwrap_or("v1");
         let height = peer
             .get("synced_headers")
             .or_else(|| peer.get("startingheight"))
@@ -1290,7 +1425,7 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
         let subver = crate::p2p::sanitize_terminal_text(
             peer.get("subver").and_then(Value::as_str).unwrap_or("-"),
         );
-        println!("  {addr:<24} {dir:<5} {height:>10} {ping:>8}  {subver}");
+        println!("  {addr:<24} {dir:<5} {transport:<4} {height:>10} {ping:>8}  {subver}");
     }
     Ok(())
 }
@@ -1580,6 +1715,15 @@ fn run_doctor(
         .as_ref()
         .and_then(|map| map.get("proxy").and_then(|v| v.last()).cloned())
         .filter(|s| !s.trim().is_empty());
+    let configured_tor_listen = conf_map
+        .as_ref()
+        .and_then(|map| map.get("torlisten").and_then(|v| v.last()))
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
     let configured_tor = conf_map
         .as_ref()
         .and_then(|map| map.get("tor").and_then(|v| v.last()))
@@ -1588,7 +1732,8 @@ fn run_doctor(
                 raw.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             )
-        });
+        })
+        || configured_tor_listen;
     if let Some(proxy_raw) = configured_proxy {
         match proxy_raw.trim().parse::<SocketAddr>() {
             Ok(proxy_addr) => {
@@ -1643,6 +1788,44 @@ fn run_doctor(
                 "  {} Tor SOCKS5 proxy: not running (optional — install tor to use `--tor` privacy mode)",
                 dim("[INFO]")
             );
+        }
+    }
+
+    if configured_tor_listen {
+        let control_raw = conf_map
+            .as_ref()
+            .and_then(|map| map.get("torcontrol").and_then(|v| v.last()).cloned())
+            .filter(|s| !s.trim().is_empty());
+        let control_addr = match control_raw.as_deref() {
+            Some(raw) => match raw.trim().parse::<SocketAddr>() {
+                Ok(addr) => Some(addr),
+                Err(_) => {
+                    println!(
+                        "  {} Tor ControlPort: invalid torcontrol='{}' in flux.conf (expected host:port)",
+                        yellow("[WARN]"),
+                        raw
+                    );
+                    warnings += 1;
+                    None
+                }
+            },
+            None => Some(crate::tor_control::default_tor_control_addr()),
+        };
+        if let Some(addr) = control_addr {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+                println!(
+                    "  {} Tor ControlPort: {} reachable (required by torlisten=1)",
+                    green("[OK]"),
+                    addr
+                );
+            } else {
+                println!(
+                    "  {} Tor ControlPort: {} NOT reachable (required by torlisten=1)",
+                    yellow("[WARN]"),
+                    addr
+                );
+                warnings += 1;
+            }
         }
     }
 
@@ -2641,6 +2824,485 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             }
             return Ok(());
         }
+        "inheritance-new" => {
+            let mut locktime: Option<u32> = None;
+            let mut heir_pubkey: Option<String> = None;
+            let mut heir_commit: Option<String> = None;
+            let mut label: Option<String> = None;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--locktime" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --locktime".to_string())?;
+                        locktime = Some(
+                            v.parse::<u32>()
+                                .map_err(|_| format!("invalid --locktime '{v}'"))?,
+                        );
+                    }
+                    "--heir-pubkey" => {
+                        i += 1;
+                        heir_pubkey = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --heir-pubkey".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--heir-commit" => {
+                        i += 1;
+                        heir_commit = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --heir-commit".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--label" => {
+                        i += 1;
+                        label = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --label".to_string())?
+                                .clone(),
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq inheritance-new --locktime <height-or-unix> [--heir-pubkey <hex>] [--heir-commit <hex>] [--label <name>])"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let lt = locktime.ok_or_else(|| {
+                "usage: fluxd-rust pq inheritance-new --locktime <height-or-unix> [--heir-pubkey <hex>] [--heir-commit <hex>] [--label <name>]".to_string()
+            })?;
+            let params = vec![
+                json!(lt),
+                heir_pubkey.map(Value::String).unwrap_or(Value::Null),
+                heir_commit.map(Value::String).unwrap_or(Value::Null),
+                label.map(Value::String).unwrap_or(Value::Null),
+            ];
+            let val = rpc_call(&endpoint, "createpqinheritancevault", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            println!(
+                "{}",
+                bold(&cyan("Post-Quantum Inheritance Vault (BIP 65 OP_CLTV)"))
+            );
+            if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
+                println!("  Vault Address:  {}", green(addr));
+            }
+            if let Some(lbl) = val.get("label").and_then(|v| v.as_str()) {
+                println!(
+                    "  Label:          {}",
+                    crate::p2p::sanitize_terminal_text(lbl)
+                );
+            }
+            let lt_kind = val
+                .get("locktimeKind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("block_height");
+            println!("  Heir Locktime:  {lt} ({lt_kind})");
+            if let Some(rem) = val.get("blocksRemaining").and_then(|v| v.as_u64()) {
+                println!("  Blocks Left:    {rem}");
+            }
+            if let Some(sz) = val.get("scriptSize").and_then(|v| v.as_u64()) {
+                println!("  Redeem Size:    {sz} bytes (standard mainnet P2SH, 2 sigops)");
+            }
+            if let Some(rs) = val.get("redeemScript").and_then(|v| v.as_str()) {
+                println!("  Redeem Script:  {rs}");
+            }
+            if let Some(pre) = val.get("ownerPreimage").and_then(|v| v.as_str()) {
+                println!("  Owner Preimg:   {}", yellow(pre));
+            }
+            if let Some(kit) = val.get("heirRecoveryKit") {
+                println!(
+                    "\n  {}",
+                    bold("Heir Recovery Kit (store offline for heir):")
+                );
+                if let Some(pk) = kit.get("heir_pubkey_hex").and_then(|v| v.as_str()) {
+                    println!("    Heir Pubkey:  {pk}");
+                }
+                if let Some(wif) = kit.get("heir_privkey_wif").and_then(|v| v.as_str()) {
+                    println!("    Heir WIF:     {}", yellow(wif));
+                }
+                if let Some(pre) = kit.get("heir_preimage_hex").and_then(|v| v.as_str()) {
+                    println!("    Heir Preimg:  {}", yellow(pre));
+                }
+                if let Some(instr) = kit.get("spend_instructions").and_then(|v| v.as_str()) {
+                    println!("    Instructions: {}", dim(instr));
+                }
+            }
+            if let Some(w) = val.get("singleUseWarning").and_then(|v| v.as_str()) {
+                println!("\n  {} {w}", yellow("NOTE:"));
+            }
+            return Ok(());
+        }
+        "clawback-new" => {
+            let mut delay_blocks: Option<u32> = None;
+            let mut emergency_pubkey: Option<String> = None;
+            let mut emergency_commit: Option<String> = None;
+            let mut label: Option<String> = None;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--delay-blocks" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --delay-blocks".to_string())?;
+                        delay_blocks = Some(
+                            v.parse::<u32>()
+                                .map_err(|_| format!("invalid --delay-blocks '{v}'"))?,
+                        );
+                    }
+                    "--emergency-pubkey" => {
+                        i += 1;
+                        emergency_pubkey = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --emergency-pubkey".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--emergency-commit" => {
+                        i += 1;
+                        emergency_commit = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --emergency-commit".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--label" => {
+                        i += 1;
+                        label = Some(
+                            args.get(i)
+                                .ok_or_else(|| "missing value for --label".to_string())?
+                                .clone(),
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq clawback-new --delay-blocks <n> [--emergency-pubkey <hex>] [--emergency-commit <hex>] [--label <name>])"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let delay = delay_blocks.ok_or_else(|| {
+                "usage: fluxd-rust pq clawback-new --delay-blocks <n> [--emergency-pubkey <hex>] [--emergency-commit <hex>] [--label <name>]".to_string()
+            })?;
+            let params = vec![
+                json!(delay),
+                emergency_pubkey.map(Value::String).unwrap_or(Value::Null),
+                emergency_commit.map(Value::String).unwrap_or(Value::Null),
+                label.map(Value::String).unwrap_or(Value::Null),
+            ];
+            let val = rpc_call(&endpoint, "createpqclawbackvault", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            println!(
+                "{}",
+                bold(&cyan(
+                    "Post-Quantum Anti-Theft Clawback Vault (BIP 65 OP_CLTV)"
+                ))
+            );
+            if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
+                println!("  Vault Address:  {}", green(addr));
+            }
+            if let Some(lbl) = val.get("label").and_then(|v| v.as_str()) {
+                println!(
+                    "  Label:          {}",
+                    crate::p2p::sanitize_terminal_text(lbl)
+                );
+            }
+            let unlock = val
+                .get("unlockLocktime")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let created_h = val
+                .get("creationHeight")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            println!("  Hot Unlock:     block {unlock} (tip {created_h} + {delay} blocks)");
+            if let Some(sz) = val.get("scriptSize").and_then(|v| v.as_u64()) {
+                println!("  Redeem Size:    {sz} bytes (standard mainnet P2SH, 2 sigops)");
+            }
+            if let Some(rs) = val.get("redeemScript").and_then(|v| v.as_str()) {
+                println!("  Redeem Script:  {rs}");
+            }
+            if let Some(kit) = val.get("emergencyRecoveryKit") {
+                println!(
+                    "\n  {}",
+                    bold("Emergency Cold Clawback Kit (store offline; spends immediately):")
+                );
+                if let Some(pk) = kit.get("emergency_pubkey_hex").and_then(|v| v.as_str()) {
+                    println!("    Emerg Pubkey: {pk}");
+                }
+                if let Some(wif) = kit.get("emergency_privkey_wif").and_then(|v| v.as_str()) {
+                    println!("    Emerg WIF:    {}", yellow(wif));
+                }
+                if let Some(pre) = kit.get("emergency_preimage_hex").and_then(|v| v.as_str()) {
+                    println!("    Emerg Preimg: {}", yellow(pre));
+                }
+            }
+            if let Some(note) = val.get("securityNote").and_then(|v| v.as_str()) {
+                println!("\n  {} {note}", yellow("NOTE:"));
+            }
+            return Ok(());
+        }
+        "timelock-list" => {
+            let mut include_archived = true;
+            for arg in args {
+                match arg.as_str() {
+                    "--all" | "--archived" | "-a" => include_archived = true,
+                    "--active" => include_archived = false,
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq timelock-list [--all | --active])"
+                        ));
+                    }
+                }
+            }
+            let val = rpc_call(
+                &endpoint,
+                "listpqtimelockvaults",
+                Value::Array(vec![json!(include_archived)]),
+            )?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let tip = val
+                .get("currentHeight")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let active = val.get("activeCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let archived = val
+                .get("archivedCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let confirmed = val
+                .get("totalConfirmed")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let unconfirmed = val
+                .get("totalUnconfirmed")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            println!(
+                "{} (tip #{tip} · {active} active · {archived} archived · {} FLUX)",
+                bold(&cyan("Post-Quantum Time-Locked Vaults")),
+                green(&format!("{:.8}", confirmed + unconfirmed))
+            );
+            if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
+                if arr.is_empty() {
+                    println!("  No PQ time-locked vaults yet. Create one with:");
+                    println!("    fluxd-rust pq inheritance-new --locktime <height-or-unix>");
+                    println!("    fluxd-rust pq clawback-new --delay-blocks <n>");
+                }
+                for row in arr {
+                    let kind = row
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let addr = row.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                    let lbl = row
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(|s| format!(" ({})", crate::p2p::sanitize_terminal_text(s)))
+                        .unwrap_or_default();
+                    let status = row
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("locked");
+                    let lt = row.get("locktime").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let conf = row.get("confirmed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let unconf = row
+                        .get("unconfirmed")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let rem_desc = if let Some(b) =
+                        row.get("blocksRemaining").and_then(|v| v.as_u64())
+                    {
+                        format!("lock={lt}, {b} blk left")
+                    } else if let Some(s) = row.get("secondsRemaining").and_then(|v| v.as_u64()) {
+                        format!("lock={lt}s, {s}s left")
+                    } else {
+                        format!("lock={lt}")
+                    };
+                    let badge = match status {
+                        "spent" => dim("[SPENT]"),
+                        "unlocked_expired" | "unlocked" => red("[EXPIRED/UNLOCKED]"),
+                        _ => yellow("[LOCKED]"),
+                    };
+                    let tag = if kind == "clawback" {
+                        "CLAWBACK"
+                    } else {
+                        "INHERIT"
+                    };
+                    println!(
+                        "  [{tag}] {}{}  {:.8} FLUX  ({rem_desc}) {badge}",
+                        green(addr),
+                        lbl,
+                        conf + unconf
+                    );
+                    if let Some(warn) = row.get("warning").and_then(|v| v.as_str()) {
+                        println!(
+                            "    {} {}",
+                            red("WARNING:"),
+                            crate::p2p::sanitize_terminal_text(warn)
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+        "timelock-spend" => {
+            let parsed = parse_pq_timelock_spend_args(args)?;
+            let (privkey_wif, preimage_hex, redeem_script_hex) =
+                load_pq_timelock_spend_inputs(&parsed, std::io::stdin().lock())?;
+            if (privkey_wif.is_some() || preimage_hex.is_some())
+                && !endpoint.addr.ip().is_loopback()
+            {
+                return Err(format!(
+                    "Refusing to send a private key or PQ preimage over unencrypted HTTP to non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    endpoint.addr
+                ));
+            }
+            let mut params = vec![
+                json!(parsed.vault_addr),
+                json!(parsed.branch),
+                json!(parsed.destination),
+                parsed.fee_zat.map(|f| json!(f)).unwrap_or(Value::Null),
+                privkey_wif
+                    .as_deref()
+                    .map(|s| Value::String(s.to_string()))
+                    .unwrap_or(Value::Null),
+                preimage_hex
+                    .as_deref()
+                    .map(|s| Value::String(s.to_string()))
+                    .unwrap_or(Value::Null),
+            ];
+            if let Some(rs) = redeem_script_hex {
+                params.push(Value::String(rs));
+            }
+            drop(privkey_wif);
+            drop(preimage_hex);
+            let val = rpc_call(&endpoint, "spendpqtimelockvault", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            println!("{}", bold(&cyan("PQ Time-Locked Vault Spend Broadcast")));
+            if let Some(txid) = val.get("txid").and_then(|v| v.as_str()) {
+                println!("  TXID:           {}", green(txid));
+            }
+            if let Some(branch) = val.get("branch").and_then(|v| v.as_str()) {
+                println!("  Branch:         {branch}");
+            }
+            if let Some(dest) = val.get("destination").and_then(|v| v.as_str()) {
+                println!("  Destination:    {dest}");
+            }
+            if let Some(amt) = val.get("amount").and_then(|v| v.as_f64()) {
+                let fee = val.get("fee").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                println!("  Amount:         {amt:.8} FLUX (fee {fee:.8} FLUX)");
+            }
+            return Ok(());
+        }
+        "timelock-alarms" | "alarms" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "unknown argument '{}' (expected: fluxd-rust pq alarms)",
+                    args[0]
+                ));
+            }
+            let val = rpc_call(&endpoint, "checkpqvaultalarms", Value::Array(Vec::new()))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let tracked = val
+                .get("trackedVaults")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let count = val.get("alertCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let expired_count = val
+                .get("expiredVaultCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            println!(
+                "{} ({tracked} tracked vault(s) · {count} mempool alert(s) · {expired_count} expired vault(s))",
+                bold(&cyan("PQ Time-Locked Vault Mempool Alarms"))
+            );
+            if let Some(arr) = val.get("alerts").and_then(|v| v.as_array()) {
+                if arr.is_empty() {
+                    println!(
+                        "  {} No pending timelock vault spends detected in mempool.",
+                        green("✓")
+                    );
+                }
+                for alert in arr {
+                    let sev = alert
+                        .get("severity")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("info");
+                    let addr = alert
+                        .get("vault_address")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let branch = alert.get("branch").and_then(|v| v.as_str()).unwrap_or("");
+                    let txid = alert.get("txid").and_then(|v| v.as_str()).unwrap_or("");
+                    let msg = crate::p2p::sanitize_terminal_text(
+                        alert.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                    let sev_badge = match sev {
+                        "critical" => red("[CRITICAL]"),
+                        "high" => yellow("[HIGH]"),
+                        _ => dim("[INFO]"),
+                    };
+                    println!("  {sev_badge} {addr} branch={branch} txid={txid}");
+                    println!("    {msg}");
+                }
+            }
+            if let Some(exp_arr) = val.get("expiredVaultWarnings").and_then(|v| v.as_array()) {
+                for item in exp_arr {
+                    let addr = item
+                        .get("vault_address")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let kind = item
+                        .get("vault_kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let msg = crate::p2p::sanitize_terminal_text(
+                        item.get("warning").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                    println!("  {} {addr} ({kind})", red("[EXPIRED/UNLOCKED]"));
+                    println!("    {msg}");
+                }
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -2655,7 +3317,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
         ),
         other => {
             return Err(format!(
-                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | list [--all] | balance | seed [--new] | recover [seed | --stdin])"
+                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | list [--all] | balance | seed [--new] | recover [seed | --stdin] | inheritance-new --locktime <n> | clawback-new --delay-blocks <n> | timelock-list | timelock-spend <addr> <branch> <dest> | alarms)"
             ));
         }
     };
@@ -2716,16 +3378,1210 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
     Ok(())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PqTimelockSpendArgs {
+    vault_addr: String,
+    branch: String,
+    destination: String,
+    fee_zat: Option<i64>,
+    privkey_stdin: bool,
+    privkey_file: Option<PathBuf>,
+    preimage_stdin: bool,
+    preimage_file: Option<PathBuf>,
+    redeem_script: Option<String>,
+}
+
+fn parse_pq_timelock_spend_args(args: &[String]) -> Result<PqTimelockSpendArgs, String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut fee_zat: Option<i64> = None;
+    let mut privkey_stdin = false;
+    let mut privkey_file: Option<PathBuf> = None;
+    let mut preimage_stdin = false;
+    let mut preimage_file: Option<PathBuf> = None;
+    let mut redeem_script: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline_val) = if raw.starts_with("--") {
+            match raw.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (raw, None),
+            }
+        } else {
+            (raw, None)
+        };
+        let take_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            if let Some(v) = inline_val {
+                return Ok(v.to_string());
+            }
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+
+        match flag {
+            "--privkey-wif" | "--wif" | "--privkey" | "--key" => {
+                return Err(
+                    "refusing to accept private keys on command-line arguments (visible in shell history and ps); use --privkey-stdin or --privkey-file <path>"
+                        .to_string(),
+                );
+            }
+            "--preimage" | "--pq-preimage" => {
+                return Err(
+                    "refusing to accept PQ preimages on command-line arguments (visible in shell history and ps); use --preimage-stdin or --preimage-file <path>"
+                        .to_string(),
+                );
+            }
+            "--fee" | "--fee-zat" => {
+                let v = take_val(&mut i, "--fee")?;
+                fee_zat = Some(
+                    v.parse::<i64>()
+                        .map_err(|_| format!("invalid --fee '{v}'"))?,
+                );
+            }
+            "--privkey-stdin" => privkey_stdin = true,
+            "--privkey-file" => {
+                let v = take_val(&mut i, "--privkey-file")?;
+                privkey_file = Some(PathBuf::from(v));
+            }
+            "--preimage-stdin" => preimage_stdin = true,
+            "--preimage-file" => {
+                let v = take_val(&mut i, "--preimage-file")?;
+                preimage_file = Some(PathBuf::from(v));
+            }
+            "--redeem-script" => {
+                let v = take_val(&mut i, "--redeem-script")?;
+                redeem_script = Some(v);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!(
+                    "unknown option '{other}' (expected: fluxd-rust pq timelock-spend <vault_addr> <owner|heir|emergency|hot> <dest_addr> [--fee <zat>] [--privkey-stdin | --privkey-file <path>] [--preimage-stdin | --preimage-file <path>] [--redeem-script <hex|@file>])"
+                ));
+            }
+            pos => positional.push(pos.to_string()),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 3 {
+        return Err(
+            "usage: fluxd-rust pq timelock-spend <vault_addr> <owner|heir|emergency|hot> <dest_addr> [--fee <zat>] [--privkey-stdin | --privkey-file <path>] [--preimage-stdin | --preimage-file <path>] [--redeem-script <hex|@file>]"
+                .to_string(),
+        );
+    }
+    if privkey_stdin && privkey_file.is_some() {
+        return Err("cannot specify both --privkey-stdin and --privkey-file".to_string());
+    }
+    if preimage_stdin && preimage_file.is_some() {
+        return Err("cannot specify both --preimage-stdin and --preimage-file".to_string());
+    }
+
+    Ok(PqTimelockSpendArgs {
+        vault_addr: positional[0].clone(),
+        branch: positional[1].clone(),
+        destination: positional[2].clone(),
+        fee_zat,
+        privkey_stdin,
+        privkey_file,
+        preimage_stdin,
+        preimage_file,
+        redeem_script,
+    })
+}
+
+fn parse_single_secret_line(
+    raw: &mut String,
+    optional_prefix: &str,
+    label: &str,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    let mut found: Option<zeroize::Zeroizing<String>> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let val = trimmed
+            .strip_prefix(optional_prefix)
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if val.is_empty() {
+            raw.zeroize();
+            return Err(format!("{label} contains an empty secret value"));
+        }
+        if found.is_some() {
+            raw.zeroize();
+            return Err(format!("{label} must contain exactly one secret line"));
+        }
+        found = Some(zeroize::Zeroizing::new(val.to_string()));
+    }
+    raw.zeroize();
+    found.ok_or_else(|| format!("no secret found in {label}"))
+}
+
+fn load_pq_timelock_spend_inputs<R: Read>(
+    parsed: &PqTimelockSpendArgs,
+    stdin_reader: R,
+) -> Result<
+    (
+        Option<zeroize::Zeroizing<String>>,
+        Option<zeroize::Zeroizing<String>>,
+        Option<String>,
+    ),
+    String,
+> {
+    const MAX_SECRET_INPUT_BYTES: usize = 64 * 1024;
+    let mut privkey_wif: Option<zeroize::Zeroizing<String>> = None;
+    let mut preimage_hex: Option<zeroize::Zeroizing<String>> = None;
+
+    if let Some(path) = parsed.privkey_file.as_deref() {
+        let file = File::open(path).map_err(|err| {
+            format!(
+                "failed to open private key file '{}': {err}",
+                path.display()
+            )
+        })?;
+        let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "private key file")?;
+        let res = parse_single_secret_line(&mut raw, "wif:", "private key file");
+        raw.zeroize();
+        privkey_wif = Some(res?);
+    }
+    if let Some(path) = parsed.preimage_file.as_deref() {
+        let file = File::open(path).map_err(|err| {
+            format!(
+                "failed to open PQ preimage file '{}': {err}",
+                path.display()
+            )
+        })?;
+        let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "PQ preimage file")?;
+        let res = parse_single_secret_line(&mut raw, "preimage:", "PQ preimage file");
+        raw.zeroize();
+        preimage_hex = Some(res?);
+    }
+
+    if parsed.privkey_stdin && parsed.preimage_stdin {
+        let mut raw = read_bounded_utf8(stdin_reader, MAX_SECRET_INPUT_BYTES, "stdin")?;
+        let parse_res = (|| -> Result<(), String> {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some(wif) = trimmed.strip_prefix("wif:") {
+                    if privkey_wif.is_some() {
+                        return Err("duplicate WIF key in stdin".to_string());
+                    }
+                    privkey_wif = Some(zeroize::Zeroizing::new(wif.trim().to_string()));
+                    continue;
+                }
+                if let Some(pre) = trimmed.strip_prefix("preimage:") {
+                    if preimage_hex.is_some() {
+                        return Err("duplicate PQ preimage in stdin".to_string());
+                    }
+                    preimage_hex = Some(zeroize::Zeroizing::new(pre.trim().to_string()));
+                    continue;
+                }
+                let is_64_hex =
+                    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+                if is_64_hex {
+                    if preimage_hex.is_some() {
+                        return Err("duplicate PQ preimage in stdin".to_string());
+                    }
+                    preimage_hex = Some(zeroize::Zeroizing::new(trimmed.to_string()));
+                } else {
+                    if privkey_wif.is_some() {
+                        return Err("duplicate WIF key in stdin".to_string());
+                    }
+                    privkey_wif = Some(zeroize::Zeroizing::new(trimmed.to_string()));
+                }
+            }
+            if privkey_wif.is_none() || preimage_hex.is_none() {
+                return Err(
+                    "both WIF private key and 64-hex PQ preimage are required when using --privkey-stdin with --preimage-stdin"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        })();
+        raw.zeroize();
+        parse_res?;
+    } else if parsed.privkey_stdin {
+        let mut raw = read_bounded_utf8(stdin_reader, MAX_SECRET_INPUT_BYTES, "stdin")?;
+        let res = parse_single_secret_line(&mut raw, "wif:", "private key stdin");
+        raw.zeroize();
+        privkey_wif = Some(res?);
+    } else if parsed.preimage_stdin {
+        let mut raw = read_bounded_utf8(stdin_reader, MAX_SECRET_INPUT_BYTES, "stdin")?;
+        let res = parse_single_secret_line(&mut raw, "preimage:", "PQ preimage stdin");
+        raw.zeroize();
+        preimage_hex = Some(res?);
+    }
+
+    let redeem_script = match parsed.redeem_script.as_deref() {
+        None => None,
+        Some(spec) => {
+            let trimmed = spec.trim();
+            if let Some(path_str) = trimmed.strip_prefix('@') {
+                if path_str.is_empty() {
+                    return Err("empty file path after '@' for --redeem-script".to_string());
+                }
+                let file = File::open(path_str).map_err(|err| {
+                    format!("failed to open redeem script file '{path_str}': {err}")
+                })?;
+                let content = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, path_str)?;
+                let body = content.trim();
+                if body.starts_with('{') {
+                    let obj: Value = serde_json::from_str(body).map_err(|err| {
+                        format!("failed to parse JSON recovery kit '{path_str}': {err}")
+                    })?;
+                    let hex = obj
+                        .get("redeem_script_hex")
+                        .or_else(|| obj.get("redeemScript"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!("JSON file '{path_str}' does not contain 'redeem_script_hex'")
+                        })?;
+                    Some(hex)
+                } else if body.is_empty() {
+                    return Err(format!("redeem script file '{path_str}' is empty"));
+                } else {
+                    Some(body.to_string())
+                }
+            } else if trimmed.is_empty() {
+                return Err("empty value for --redeem-script".to_string());
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+
+    Ok((privkey_wif, preimage_hex, redeem_script))
+}
+
+fn tx_usage() -> &'static str {
+    "Usage:
+  fluxd-rust tx simulate <rawhex-or-@file> [options]
+
+Options:
+  --json                                        Output structured SimulationReport JSON
+  --offline                                     Simulate locally without a running daemon
+  --prevout <txid:vout:value_zat:script_hex>    Supply or override a prevout (repeatable)
+  --tip-height <height>                         Simulated chain tip height (offline mode)
+  --tip-time <unix_secs>                        Simulated chain tip timestamp (offline mode)
+  --testnet | --regtest | --network <net>       Select network (default: mainnet)
+  --data-dir <path> | --conf <path>             Node data directory or flux.conf
+  --rpc-addr <host:port>                        Node RPC address
+  --rpc-user <user> --rpc-pass <pass>           Node RPC credentials"
+}
+
+fn read_raw_tx_hex_arg(spec: &str) -> Result<String, String> {
+    let max_text_bytes = (crate::tx_sim::MAX_SIM_RAW_TX_BYTES * 2).saturating_add(4_096);
+    if let Some(path) = spec.strip_prefix('@') {
+        if path.is_empty() {
+            return Err("missing file path after '@'".to_string());
+        }
+        let file = File::open(path).map_err(|e| format!("failed to open '{path}': {e}"))?;
+        let mut buf = String::new();
+        let mut limited = file.take((max_text_bytes as u64).saturating_add(1));
+        limited
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read '{path}': {e}"))?;
+        if buf.len() > max_text_bytes {
+            return Err(format!(
+                "transaction file '{path}' exceeds maximum allowed size"
+            ));
+        }
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("transaction file '{path}' is empty"));
+        }
+        Ok(trimmed)
+    } else if spec == "-" {
+        let mut buf = String::new();
+        let mut limited = std::io::stdin().take((max_text_bytes as u64).saturating_add(1));
+        limited
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read transaction hex from stdin: {e}"))?;
+        if buf.len() > max_text_bytes {
+            return Err("stdin transaction payload exceeds maximum allowed size".to_string());
+        }
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("stdin was empty; expected raw transaction hex".to_string());
+        }
+        Ok(trimmed)
+    } else {
+        Ok(spec.trim().to_string())
+    }
+}
+
+pub(crate) fn run_tx_simulate_to_string(
+    base_opts: &ClientOpts,
+    args: &[String],
+    color: bool,
+) -> Result<String, String> {
+    let mut opts = base_opts.clone();
+    let mut offline = false;
+    let mut prevouts: Vec<crate::tx_sim::SimPrevoutOverride> = Vec::new();
+    let mut tip_height: Option<i32> = None;
+    let mut tip_time: Option<i64> = None;
+    let mut raw_arg: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(tx_usage().to_string()),
+            "--json" => opts.json = true,
+            "--offline" => offline = true,
+            "--prevout" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    "missing value for --prevout (expected <txid:vout:value_zat:script_pubkey_hex>)"
+                        .to_string()
+                })?;
+                prevouts.push(crate::tx_sim::parse_prevout_spec(val)?);
+            }
+            "--tip-height" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --tip-height".to_string())?;
+                tip_height = Some(
+                    val.parse::<i32>()
+                        .map_err(|_| format!("invalid --tip-height '{val}'"))?,
+                );
+            }
+            "--tip-time" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --tip-time".to_string())?;
+                tip_time = Some(
+                    val.parse::<i64>()
+                        .map_err(|_| format!("invalid --tip-time '{val}'"))?,
+                );
+            }
+            "--testnet" => {
+                opts.network = Network::Testnet;
+                opts.network_set = true;
+            }
+            "--regtest" => {
+                opts.network = Network::Regtest;
+                opts.network_set = true;
+            }
+            "--network" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --network".to_string())?;
+                opts.network = parse_network_str(val)?;
+                opts.network_set = true;
+            }
+            "--data-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --data-dir".to_string())?;
+                opts.data_dir = PathBuf::from(val);
+                opts.data_dir_set = true;
+            }
+            "--conf" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --conf".to_string())?;
+                opts.conf_path = Some(PathBuf::from(val));
+            }
+            "--rpc-addr" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --rpc-addr".to_string())?;
+                opts.rpc_addr = Some(
+                    val.parse::<SocketAddr>()
+                        .map_err(|_| format!("invalid --rpc-addr '{val}'"))?,
+                );
+            }
+            "--rpc-user" => {
+                i += 1;
+                opts.rpc_user = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --rpc-user".to_string())?
+                        .clone(),
+                );
+            }
+            "--rpc-pass" => {
+                i += 1;
+                opts.rpc_pass = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --rpc-pass".to_string())?
+                        .clone(),
+                );
+            }
+            other if other.starts_with("--") => {
+                return Err(format!(
+                    "unknown option '{other}' for `fluxd-rust tx simulate`\n\n{}",
+                    tx_usage()
+                ));
+            }
+            pos => {
+                if raw_arg.is_some() {
+                    return Err(format!(
+                        "unexpected extra argument '{pos}' for `fluxd-rust tx simulate`"
+                    ));
+                }
+                raw_arg = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let raw_spec = raw_arg.ok_or_else(|| {
+        format!(
+            "missing raw transaction hex or @file argument\n\n{}",
+            tx_usage()
+        )
+    })?;
+    let raw_hex = read_raw_tx_hex_arg(&raw_spec)?;
+
+    let report = if offline {
+        let params = fluxd_consensus::params::chain_params(opts.network);
+        let policy = crate::mempool::MempoolPolicy::standard(
+            crate::tx_sim::REFERENCE_DUST_RELAY_FEE_PER_KB,
+            opts.network != Network::Regtest,
+        );
+        crate::tx_sim::simulate_transaction_offline(
+            &raw_hex, &params, &policy, &prevouts, tip_height, tip_time,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        if tip_height.is_some() || tip_time.is_some() {
+            return Err(
+                "--tip-height and --tip-time are only supported with --offline".to_string(),
+            );
+        }
+        let endpoint = resolve_rpc_endpoint(&opts)?;
+        let rpc_params = if prevouts.is_empty() {
+            vec![Value::String(raw_hex)]
+        } else {
+            let prevs_json: Vec<Value> = prevouts
+                .iter()
+                .map(|ov| {
+                    let mut obj = json!({
+                        "txid": crate::stats::hash256_to_hex(&ov.txid),
+                        "vout": ov.vout,
+                        "value_zat": ov.value,
+                        "scriptPubKey": crate::tx_sim::hex_encode(&ov.script_pubkey),
+                        "is_coinbase": ov.is_coinbase,
+                    });
+                    if let Some(h) = ov.height {
+                        obj["height"] = json!(h);
+                    }
+                    obj
+                })
+                .collect();
+            vec![Value::String(raw_hex), Value::Array(prevs_json)]
+        };
+        let val = rpc_call(&endpoint, "simulatetransaction", Value::Array(rpc_params))?;
+        if opts.json {
+            return Ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()));
+        }
+        serde_json::from_value::<crate::tx_sim::SimulationReport>(val)
+            .map_err(|e| format!("failed to parse simulatetransaction response: {e}"))?
+    };
+
+    if opts.json {
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize simulation report: {e}"))
+    } else {
+        Ok(crate::tx_sim::format_simulation_report(&report, color))
+    }
+}
+
+fn run_tx_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
+    match subcommand.to_ascii_lowercase().as_str() {
+        "simulate" | "sim" | "dry-run" => {
+            let output = run_tx_simulate_to_string(opts, args, use_color())?;
+            println!("{output}");
+            Ok(())
+        }
+        "help" | "--help" | "-h" => {
+            println!("{}", tx_usage());
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown tx subcommand '{other}' (expected: simulate)\n\n{}",
+            tx_usage()
+        )),
+    }
+}
+
+fn cold_usage() -> String {
+    [
+        format!("{} — Strictly offline air-gapped QR signer (zero network/DB/RPC access)", bold("fluxd-rust cold")),
+        String::new(),
+        bold(&cyan("SUBCOMMANDS")),
+        format!(
+            "  {}  Reassemble FXQR frames and verify destinations, amounts, change, fees, and summary digest",
+            green("cold inspect <frames-or-@file> [--network <mainnet|testnet|regtest>] [--json]")
+        ),
+        format!(
+            "  {}  Sign offline using WIF / PQ preimage from stdin or file (never CLI argv) after explicit approval",
+            green("cold sign <frames-or-@file> --network <mainnet|testnet|regtest> [--key-stdin | --key-file <path>] [--pq-preimage-stdin | --pq-preimage-file <path>] [--confirm-digest <hex>] [--qr] [--out <file>]")
+        ),
+        format!(
+            "  {}  Reassemble signed FXQR frames, verify all scripts, and output raw tx hex",
+            green("cold finalize <signed-frames-or-@file> [--network <mainnet|testnet|regtest>] [--out <file>] [--json]")
+        ),
+        String::new(),
+        bold(&cyan("EXAMPLES")),
+        "  fluxd-rust cold inspect @unsigned.fxqr --network mainnet".to_string(),
+        "  fluxd-rust cold sign @unsigned.fxqr --network mainnet --key-stdin --confirm-digest <sha256> --qr --out signed.fxqr < wif.txt".to_string(),
+        "  fluxd-rust cold sign @vault.fxqr --network mainnet --key-stdin --pq-preimage-stdin < secrets.txt".to_string(),
+        "  fluxd-rust cold finalize @signed.fxqr --network mainnet".to_string(),
+    ]
+    .join("\n")
+}
+
+fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
+    let Some(first) = rest.first().map(String::as_str) else {
+        return Ok(ColdCommand::Help);
+    };
+    if matches!(first, "help" | "-h" | "--help") {
+        return Ok(ColdCommand::Help);
+    }
+    let tail = &rest[1..];
+    match first.to_ascii_lowercase().as_str() {
+        "inspect" => {
+            let mut frame_sources = Vec::new();
+            let mut network: Option<Network> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < tail.len() {
+                let raw = tail[i].as_str();
+                let (flag, inline_val) = if raw.starts_with("--") {
+                    match raw.split_once('=') {
+                        Some((f, v)) => (f, Some(v)),
+                        None => (raw, None),
+                    }
+                } else {
+                    (raw, None)
+                };
+                match flag {
+                    "-h" | "--help" => return Ok(ColdCommand::Help),
+                    "--json" => json = true,
+                    "--network" => {
+                        let v = if let Some(val) = inline_val {
+                            val.to_string()
+                        } else {
+                            i += 1;
+                            tail.get(i)
+                                .cloned()
+                                .ok_or_else(|| "missing value for --network".to_string())?
+                        };
+                        network = Some(parse_network_str(&v)?);
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown option '{other}' for `fluxd-rust cold inspect`"
+                        ));
+                    }
+                    _ => frame_sources.push(tail[i].clone()),
+                }
+                i += 1;
+            }
+            if frame_sources.is_empty() {
+                return Err(
+                    "Missing FXQR frame input.\n  Usage: fluxd-rust cold inspect <fxqr-frames-or-@file> [--network <mainnet|testnet|regtest>] [--json]"
+                        .to_string(),
+                );
+            }
+            Ok(ColdCommand::Inspect {
+                frame_sources,
+                network,
+                json,
+            })
+        }
+        "sign" => {
+            let mut frame_sources = Vec::new();
+            let mut network: Option<Network> = None;
+            let mut confirm_digest: Option<String> = None;
+            let mut key_stdin = false;
+            let mut key_file: Option<PathBuf> = None;
+            let mut pq_preimage_stdin = false;
+            let mut pq_preimage_file: Option<PathBuf> = None;
+            let mut render_qr = false;
+            let mut out_path: Option<PathBuf> = None;
+            let mut max_chunk_bytes = DEFAULT_FXQR_CHUNK_BYTES;
+            let mut json = false;
+
+            let mut i = 0usize;
+            while i < tail.len() {
+                let raw = tail[i].as_str();
+                let (flag, inline_val) = if raw.starts_with("--") {
+                    match raw.split_once('=') {
+                        Some((f, v)) => (f, Some(v)),
+                        None => (raw, None),
+                    }
+                } else {
+                    (raw, None)
+                };
+                let take_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+                    if let Some(v) = inline_val {
+                        return Ok(v.to_string());
+                    }
+                    *idx += 1;
+                    tail.get(*idx)
+                        .cloned()
+                        .ok_or_else(|| format!("missing value for {name}"))
+                };
+
+                match flag {
+                    "-h" | "--help" => return Ok(ColdCommand::Help),
+                    "--key" | "--privkey" | "--wif" | "--pq-preimage" => {
+                        return Err(
+                            "refusing to accept secrets on command-line arguments (visible in shell history and ps); use --key-stdin, --key-file <path>, --pq-preimage-stdin, or --pq-preimage-file <path>"
+                                .to_string(),
+                        );
+                    }
+                    "--network" => {
+                        let v = take_val(&mut i, "--network")?;
+                        network = Some(parse_network_str(&v)?);
+                    }
+                    "--confirm-digest" => {
+                        let v = take_val(&mut i, "--confirm-digest")?;
+                        confirm_digest = Some(v);
+                    }
+                    "--key-stdin" => key_stdin = true,
+                    "--key-file" => {
+                        let v = take_val(&mut i, "--key-file")?;
+                        key_file = Some(PathBuf::from(v));
+                    }
+                    "--pq-preimage-stdin" => pq_preimage_stdin = true,
+                    "--pq-preimage-file" => {
+                        let v = take_val(&mut i, "--pq-preimage-file")?;
+                        pq_preimage_file = Some(PathBuf::from(v));
+                    }
+                    "--qr" => render_qr = true,
+                    "--out" | "-o" => {
+                        let v = take_val(&mut i, "--out")?;
+                        out_path = Some(PathBuf::from(v));
+                    }
+                    "--max-chunk-bytes" => {
+                        let v = take_val(&mut i, "--max-chunk-bytes")?;
+                        let parsed = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --max-chunk-bytes '{v}'"))?;
+                        if !(MIN_FXQR_CHUNK_BYTES..=MAX_FXQR_CHUNK_BYTES).contains(&parsed) {
+                            return Err(format!(
+                                "--max-chunk-bytes must be between {MIN_FXQR_CHUNK_BYTES} and {MAX_FXQR_CHUNK_BYTES}"
+                            ));
+                        }
+                        max_chunk_bytes = parsed;
+                    }
+                    "--json" => json = true,
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown option '{other}' for `fluxd-rust cold sign`"
+                        ));
+                    }
+                    _ => frame_sources.push(tail[i].clone()),
+                }
+                i += 1;
+            }
+
+            if frame_sources.is_empty() {
+                return Err(
+                    "Missing FXQR frame input.\n  Usage: fluxd-rust cold sign <fxqr-frames-or-@file> --network <mainnet|testnet|regtest> [--key-stdin | --key-file <path>] [--pq-preimage-stdin] [--confirm-digest <hex>] [--qr] [--out <file>]"
+                        .to_string(),
+                );
+            }
+            let network = network.ok_or_else(|| {
+                "Missing required --network <mainnet|testnet|regtest> on `fluxd-rust cold sign` (never trust network or branch ID from an untrusted online envelope)."
+                    .to_string()
+            })?;
+            if !key_stdin && key_file.is_none() {
+                return Err(
+                    "Missing signing key source: pass --key-stdin or --key-file <path> (secrets are never passed on CLI argv)."
+                        .to_string(),
+                );
+            }
+            if frame_sources.iter().any(|s| s == "-") && (key_stdin || pq_preimage_stdin) {
+                return Err(
+                    "cannot read both FXQR frames ('-') and secrets from stdin simultaneously; pass frames as arguments or @file"
+                        .to_string(),
+                );
+            }
+
+            Ok(ColdCommand::Sign {
+                frame_sources,
+                network,
+                confirm_digest,
+                key_stdin,
+                key_file,
+                pq_preimage_stdin,
+                pq_preimage_file,
+                render_qr,
+                out_path,
+                max_chunk_bytes,
+                json,
+            })
+        }
+        "finalize" => {
+            let mut frame_sources = Vec::new();
+            let mut network: Option<Network> = None;
+            let mut out_path: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < tail.len() {
+                let raw = tail[i].as_str();
+                let (flag, inline_val) = if raw.starts_with("--") {
+                    match raw.split_once('=') {
+                        Some((f, v)) => (f, Some(v)),
+                        None => (raw, None),
+                    }
+                } else {
+                    (raw, None)
+                };
+                match flag {
+                    "-h" | "--help" => return Ok(ColdCommand::Help),
+                    "--json" => json = true,
+                    "--network" => {
+                        let v = if let Some(val) = inline_val {
+                            val.to_string()
+                        } else {
+                            i += 1;
+                            tail.get(i)
+                                .cloned()
+                                .ok_or_else(|| "missing value for --network".to_string())?
+                        };
+                        network = Some(parse_network_str(&v)?);
+                    }
+                    "--out" | "-o" => {
+                        let v = if let Some(val) = inline_val {
+                            val.to_string()
+                        } else {
+                            i += 1;
+                            tail.get(i)
+                                .cloned()
+                                .ok_or_else(|| "missing value for --out".to_string())?
+                        };
+                        out_path = Some(PathBuf::from(v));
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!(
+                            "unknown option '{other}' for `fluxd-rust cold finalize`"
+                        ));
+                    }
+                    _ => frame_sources.push(tail[i].clone()),
+                }
+                i += 1;
+            }
+            if frame_sources.is_empty() {
+                return Err(
+                    "Missing signed FXQR frame input.\n  Usage: fluxd-rust cold finalize <signed-fxqr-frames-or-@file> [--network <mainnet|testnet|regtest>] [--out <file>] [--json]"
+                        .to_string(),
+                );
+            }
+            Ok(ColdCommand::Finalize {
+                frame_sources,
+                network,
+                out_path,
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown cold subcommand '{other}' (expected: inspect | sign | finalize)"
+        )),
+    }
+}
+
+fn read_bounded_utf8<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read {label}: {err}"))?;
+    if buf.len() > max_bytes {
+        buf.zeroize();
+        return Err(format!("{label} exceeds maximum size ({max_bytes} bytes)"));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        let mut raw = err.into_bytes();
+        raw.zeroize();
+        format!("{label} is not valid UTF-8")
+    })
+}
+
+fn load_fxqr_frames_from_sources(sources: &[String]) -> Result<Vec<String>, String> {
+    const MAX_FRAME_TEXT_BYTES: usize = MAX_FXQR_PAYLOAD_BYTES * 4;
+    let mut all_frames = Vec::new();
+    for src in sources {
+        if src == "-" {
+            let text = read_bounded_utf8(std::io::stdin().lock(), MAX_FRAME_TEXT_BYTES, "stdin")?;
+            all_frames.extend(extract_fxqr_frames_from_text(&text)?);
+        } else if let Some(path) = src.strip_prefix('@') {
+            if path.is_empty() {
+                return Err("empty file path after '@'".to_string());
+            }
+            let file = File::open(path)
+                .map_err(|err| format!("failed to open FXQR frame file '{path}': {err}"))?;
+            let text = read_bounded_utf8(file, MAX_FRAME_TEXT_BYTES, path)?;
+            all_frames.extend(extract_fxqr_frames_from_text(&text)?);
+        } else {
+            all_frames.extend(extract_fxqr_frames_from_text(src)?);
+        }
+    }
+    if all_frames.is_empty() {
+        return Err("no FXQR frames supplied".to_string());
+    }
+    Ok(all_frames)
+}
+
+fn parse_secret_material_text(
+    raw: &mut String,
+    network: Network,
+    accept_keys: bool,
+    accept_preimages: bool,
+    out: &mut SigningMaterial,
+) -> Result<(), String> {
+    let mut parsed_any = false;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(wif) = trimmed.strip_prefix("wif:") {
+            if !accept_keys {
+                return Err("unexpected WIF key line when reading PQ preimages".to_string());
+            }
+            out.keys.push(ZeroizingSecretKey::from_wif(wif, network)?);
+            parsed_any = true;
+            continue;
+        }
+        if let Some(hex) = trimmed.strip_prefix("preimage:") {
+            if !accept_preimages {
+                return Err("unexpected PQ preimage line when reading WIF keys".to_string());
+            }
+            out.pq_preimages.push(ZeroizingPreimage::from_hex(hex)?);
+            parsed_any = true;
+            continue;
+        }
+
+        let is_64_hex = trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+        if accept_keys && accept_preimages {
+            if is_64_hex {
+                out.pq_preimages.push(ZeroizingPreimage::from_hex(trimmed)?);
+            } else {
+                out.keys
+                    .push(ZeroizingSecretKey::from_wif(trimmed, network)?);
+            }
+            parsed_any = true;
+        } else if accept_keys {
+            out.keys
+                .push(ZeroizingSecretKey::from_wif(trimmed, network)?);
+            parsed_any = true;
+        } else if accept_preimages {
+            out.pq_preimages.push(ZeroizingPreimage::from_hex(trimmed)?);
+            parsed_any = true;
+        }
+    }
+    raw.zeroize();
+    if !parsed_any {
+        return Err("no non-empty secret lines found".to_string());
+    }
+    Ok(())
+}
+
+fn confirm_cold_sign_from_reader<R: BufRead>(mut reader: R) -> Result<(), String> {
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|err| format!("failed to read confirmation input: {err}"))?;
+    if n == 0 {
+        return Err("signing aborted: no operator confirmation received".to_string());
+    }
+    if line.trim() != "SIGN" {
+        return Err("signing aborted: operator confirmation did not match 'SIGN'".to_string());
+    }
+    Ok(())
+}
+
+fn require_cold_sign_approval(
+    expected_digest: &str,
+    confirm_digest: Option<&str>,
+    stdin_consumed: bool,
+    allow_interactive_tty: bool,
+) -> Result<(), String> {
+    if let Some(provided) = confirm_digest {
+        let trimmed = provided.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid --confirm-digest '{}': expected 64-character SHA-256 hex digest (expected {expected_digest})",
+                crate::p2p::sanitize_terminal_text(trimmed)
+            ));
+        }
+        if !trimmed.eq_ignore_ascii_case(expected_digest) {
+            return Err(format!(
+                "--confirm-digest mismatch: expected {expected_digest}, got {}",
+                crate::p2p::sanitize_terminal_text(trimmed)
+            ));
+        }
+        return Ok(());
+    }
+
+    if !allow_interactive_tty {
+        return Err(format!(
+            "refusing to sign blindly without confirmation: inspect the transaction summary above and re-run with --confirm-digest {expected_digest} or confirm interactively in a terminal"
+        ));
+    }
+
+    if !stdin_consumed && std::io::stdin().is_terminal() {
+        eprint!("Type 'SIGN' to confirm: ");
+        let _ = std::io::stderr().flush();
+        let stdin = std::io::stdin();
+        return confirm_cold_sign_from_reader(stdin.lock());
+    }
+
+    #[cfg(unix)]
+    if std::io::stderr().is_terminal() {
+        let mut tty_out = OpenOptions::new().write(true).open("/dev/tty").map_err(|_| {
+            format!(
+                "refusing to sign blindly without an interactive terminal: re-run with --confirm-digest {expected_digest}"
+            )
+        })?;
+        let tty_in = File::open("/dev/tty").map_err(|_| {
+            format!(
+                "refusing to sign blindly without an interactive terminal: re-run with --confirm-digest {expected_digest}"
+            )
+        })?;
+        let _ = write!(tty_out, "Type 'SIGN' to confirm: ");
+        let _ = tty_out.flush();
+        return confirm_cold_sign_from_reader(BufReader::new(tty_in));
+    }
+
+    Err(format!(
+        "refusing to sign blindly without confirmation: inspect the transaction summary above and re-run with --confirm-digest {expected_digest} or confirm interactively in a terminal"
+    ))
+}
+
+fn run_cold_cli(cmd: ColdCommand) -> Result<(), String> {
+    run_cold_cli_inner(cmd, true)
+}
+
+fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(), String> {
+    const MAX_SECRET_INPUT_BYTES: usize = 64 * 1024;
+    match cmd {
+        ColdCommand::Help => {
+            println!("{}", cold_usage());
+            Ok(())
+        }
+        ColdCommand::Inspect {
+            frame_sources,
+            network,
+            json: as_json,
+        } => {
+            let frames = load_fxqr_frames_from_sources(&frame_sources)?;
+            let envelope = reassemble_fxqr_envelope(&frames)?;
+            let inspection = inspect_envelope_with_keys(&envelope, network, None)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&inspection)
+                        .map_err(|err| format!("failed to format inspection JSON: {err}"))?
+                );
+            } else {
+                println!("{}", format_inspection_summary(&inspection));
+            }
+            Ok(())
+        }
+        ColdCommand::Sign {
+            frame_sources,
+            network,
+            confirm_digest,
+            key_stdin,
+            key_file,
+            pq_preimage_stdin,
+            pq_preimage_file,
+            render_qr,
+            out_path,
+            max_chunk_bytes,
+            json: as_json,
+        } => {
+            let frames = load_fxqr_frames_from_sources(&frame_sources)?;
+            let mut envelope = reassemble_fxqr_envelope(&frames)?;
+            let env_network = envelope.parse_network()?;
+            if env_network != network {
+                return Err(format!(
+                    "envelope network '{}' does not match required --network '{}'",
+                    crate::airgap_qr::AirGapEnvelope::network_str(env_network),
+                    crate::airgap_qr::AirGapEnvelope::network_str(network)
+                ));
+            }
+
+            let mut material = SigningMaterial::default();
+            if let Some(path) = key_file.as_deref() {
+                let file = File::open(path).map_err(|err| {
+                    format!("failed to open key file '{}': {err}", path.display())
+                })?;
+                let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "key file")?;
+                let res = parse_secret_material_text(&mut raw, network, true, false, &mut material);
+                raw.zeroize();
+                res?;
+            }
+            if let Some(path) = pq_preimage_file.as_deref() {
+                let file = File::open(path).map_err(|err| {
+                    format!(
+                        "failed to open PQ preimage file '{}': {err}",
+                        path.display()
+                    )
+                })?;
+                let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "PQ preimage file")?;
+                let res = parse_secret_material_text(&mut raw, network, false, true, &mut material);
+                raw.zeroize();
+                res?;
+            }
+            if key_stdin || pq_preimage_stdin {
+                let mut raw =
+                    read_bounded_utf8(std::io::stdin().lock(), MAX_SECRET_INPUT_BYTES, "stdin")?;
+                let res = parse_secret_material_text(
+                    &mut raw,
+                    network,
+                    key_stdin,
+                    pq_preimage_stdin,
+                    &mut material,
+                );
+                raw.zeroize();
+                res?;
+            }
+
+            // Always inspect using the loaded local keys and print the full verification summary
+            // to stderr before requiring explicit operator approval.
+            let inspection =
+                inspect_envelope_with_keys(&envelope, Some(network), Some(&material.keys))?;
+            eprintln!("{}", format_inspection_summary(&inspection));
+
+            let stdin_consumed =
+                key_stdin || pq_preimage_stdin || frame_sources.iter().any(|s| s == "-");
+            require_cold_sign_approval(
+                &inspection.summary_digest,
+                confirm_digest.as_deref(),
+                stdin_consumed,
+                allow_interactive_tty,
+            )?;
+
+            let outcome =
+                sign_airgap_envelope_for_network(&mut envelope, Some(network), &material)?;
+            drop(material);
+
+            let compact = envelope.to_compact_bytes()?;
+            let crc32_hex = format!("{:08X}", crc32_ieee(&compact));
+            let signed_frames = encode_fxqr_frames(&envelope, max_chunk_bytes)?;
+
+            if let Some(path) = out_path.as_deref() {
+                let mut body = signed_frames.join("\n");
+                body.push('\n');
+                fs::write(path, body).map_err(|err| {
+                    format!(
+                        "failed to write signed FXQR frames to '{}': {err}",
+                        path.display()
+                    )
+                })?;
+            }
+
+            if as_json {
+                let payload = json!({
+                    "txid": outcome.txid,
+                    "summary_digest": inspection.summary_digest,
+                    "complete": outcome.complete,
+                    "signed_inputs_now": outcome.signed_inputs_now,
+                    "verified_inputs": outcome.verified_inputs,
+                    "total_inputs": outcome.total_inputs,
+                    "frame_count": signed_frames.len(),
+                    "crc32": crc32_hex,
+                    "frames": signed_frames,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|err| format!("failed to format sign JSON: {err}"))?
+                );
+            } else if render_qr {
+                let ansi = use_color();
+                let total = signed_frames.len();
+                for (idx, frame) in signed_frames.iter().enumerate() {
+                    let rendered = render_fxqr_terminal_styled(frame, idx + 1, total, ansi)?;
+                    println!("{rendered}");
+                    println!("{frame}");
+                    if idx + 1 < total {
+                        println!();
+                    }
+                }
+            } else {
+                for frame in &signed_frames {
+                    println!("{frame}");
+                }
+            }
+            Ok(())
+        }
+        ColdCommand::Finalize {
+            frame_sources,
+            network,
+            out_path,
+            json: as_json,
+        } => {
+            let frames = load_fxqr_frames_from_sources(&frame_sources)?;
+            let envelope = reassemble_fxqr_envelope(&frames)?;
+            let (txid, raw_hex) = finalize_airgap_envelope_for_network(&envelope, network)?;
+            if let Some(path) = out_path.as_deref() {
+                fs::write(path, format!("{raw_hex}\n")).map_err(|err| {
+                    format!(
+                        "failed to write finalized raw tx hex to '{}': {err}",
+                        path.display()
+                    )
+                })?;
+            }
+            if as_json {
+                let payload = json!({
+                    "txid": txid,
+                    "hex": raw_hex,
+                    "size_bytes": raw_hex.len() / 2,
+                    "complete": true,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|err| format!("failed to format finalize JSON: {err}"))?
+                );
+            } else {
+                println!("{raw_hex}");
+            }
+            Ok(())
+        }
+    }
+}
+
 fn render_completions(shell: &str) -> Result<String, String> {
-    let cmds = "start lite tui status stop peers balance ssp pq fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
+    let cmds = "start lite tui status stop peers balance ssp pq tx cold fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_fluxd_rust_completions() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
+    elif [[ "${{COMP_WORDS[1]}}" == "tx" && ${{COMP_CWORD}} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "simulate help" -- "$cur") )
     else
-        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --proxy --external-ip --watch --json --data-dir --help --help-all" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --allow-remote-tor-control --tor-allow-null-auth --tor-password-file --tor-password --tor-cookie --allow-non-loopback-in-tor --proxy --external-ip --v2transport --no-v2transport --v2-only --expected-checksum --background-verify --assumeutxo-checkpoint --watch --json --offline --prevout --tip-height --tip-time --data-dir --help --help-all" -- "$cur") )
     fi
 }}
 complete -F _fluxd_rust_completions fluxd-rust
@@ -2744,6 +4600,8 @@ _fluxd_rust() {
         'balance:Show wallet balance'
         'ssp:Manage 2-of-2 mobile multisig (SSP-compatible)'
         'pq:Manage Post Quantum Hash Vaults'
+        'tx:Dry-run raw transactions through consensus VM'
+        'cold:Air-gapped offline QR cold signer'
         'fluxnodes:Show FluxNode counts'
         'logs:View node logs'
         'setup:Generate flux.conf'
@@ -2770,6 +4628,8 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("balance", "Show wallet balance"),
                 ("ssp", "Manage 2-of-2 mobile multisig (SSP-compatible)"),
                 ("pq", "Manage Post Quantum Hash Vaults"),
+                ("tx", "Dry-run raw transactions through consensus VM"),
+                ("cold", "Air-gapped offline QR cold signer"),
                 ("fluxnodes", "Show FluxNode counts"),
                 ("logs", "View node logs"),
                 ("setup", "Generate flux.conf"),
@@ -2783,8 +4643,37 @@ compdef _fluxd_rust fluxd-rust fluxd"#
             }
             for (flag, desc) in [
                 ("tor", "Route outbound P2P through Tor SOCKS5"),
+                (
+                    "tor-listen",
+                    "Auto-create a Tor v3 hidden service and join the .onion mesh",
+                ),
+                (
+                    "tor-control",
+                    "Tor ControlPort host:port (default 127.0.0.1:9051)",
+                ),
+                (
+                    "allow-remote-tor-control",
+                    "Permit non-loopback Tor ControlPort address",
+                ),
+                (
+                    "tor-allow-null-auth",
+                    "Allow unauthenticated NULL Tor ControlPort auth",
+                ),
+                (
+                    "tor-password-file",
+                    "File containing Tor ControlPort password",
+                ),
+                ("tor-password", "Tor ControlPort password"),
+                ("tor-cookie", "Tor ControlPort SAFECOOKIE file path"),
+                (
+                    "allow-non-loopback-in-tor",
+                    "Permit non-loopback dashboard/Electrum/Esplora bind in Tor mode",
+                ),
                 ("proxy", "Route outbound P2P through a SOCKS5 proxy"),
                 ("external-ip", "Public IP to advertise to P2P peers"),
+                ("v2transport", "Enable BIP 324 encrypted P2P transport"),
+                ("no-v2transport", "Disable BIP 324 encrypted P2P transport"),
+                ("v2-only", "Require BIP 324 encrypted P2P transport"),
             ] {
                 out.push_str(&format!("complete -c fluxd-rust -l '{flag}' -d '{desc}'\n"));
             }
@@ -2873,7 +4762,19 @@ mod tests {
         let bash = render_completions("bash").expect("bash completions");
         assert!(bash.contains("ssp"));
         assert!(bash.contains("pq"));
+        assert!(bash.contains("tx"));
+        assert!(bash.contains("cold"));
+        assert!(bash.contains("--offline"));
+        assert!(bash.contains("--prevout"));
+        let zsh = render_completions("zsh").expect("zsh completions");
+        assert!(zsh.contains("'tx:"));
+        assert!(zsh.contains("'cold:"));
+        let fish = render_completions("fish").expect("fish completions");
+        assert!(fish.contains("-a 'tx'"));
+        assert!(fish.contains("-a 'cold'"));
         assert!(bash.contains("--tor"));
+        assert!(bash.contains("--tor-listen"));
+        assert!(bash.contains("--tor-control"));
         assert!(bash.contains("--proxy"));
         assert!(run_completions("zsh").is_ok());
         assert!(run_completions("fish").is_ok());
@@ -2989,6 +4890,155 @@ mod tests {
             SimpleCommand::Pq { subcommand, .. } => assert_eq!(subcommand, "multisig"),
             _ => panic!("expected SimpleCommand::Pq"),
         }
+
+        let inh_cmd = try_parse_simple_command(&[
+            "pq".to_string(),
+            "inheritance-new".to_string(),
+            "--locktime".to_string(),
+            "2500000".to_string(),
+            "--label".to_string(),
+            "estate".to_string(),
+        ])
+        .expect("parse pq inheritance-new")
+        .expect("should match pq");
+        match inh_cmd {
+            SimpleCommand::Pq {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "inheritance-new");
+                assert_eq!(args, vec!["--locktime", "2500000", "--label", "estate"]);
+            }
+            _ => panic!("expected SimpleCommand::Pq"),
+        }
+
+        let claw_cmd = try_parse_simple_command(&[
+            "pq".to_string(),
+            "clawback-new".to_string(),
+            "--delay-blocks".to_string(),
+            "144".to_string(),
+        ])
+        .expect("parse pq clawback-new")
+        .expect("should match pq");
+        match claw_cmd {
+            SimpleCommand::Pq {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "clawback-new");
+                assert_eq!(args, vec!["--delay-blocks", "144"]);
+            }
+            _ => panic!("expected SimpleCommand::Pq"),
+        }
+
+        let spend_cmd = try_parse_simple_command(&[
+            "pq".to_string(),
+            "timelock-spend".to_string(),
+            "t3VaultAddr".to_string(),
+            "heir".to_string(),
+            "t1DestAddr".to_string(),
+        ])
+        .expect("parse pq timelock-spend")
+        .expect("should match pq");
+        match spend_cmd {
+            SimpleCommand::Pq {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "timelock-spend");
+                assert_eq!(args, vec!["t3VaultAddr", "heir", "t1DestAddr"]);
+            }
+            _ => panic!("expected SimpleCommand::Pq"),
+        }
+
+        // M5: pq timelock-spend MUST refuse secrets on CLI argv (--privkey-wif, --preimage).
+        assert!(parse_pq_timelock_spend_args(&[
+            "t3VaultAddr".to_string(),
+            "heir".to_string(),
+            "t1DestAddr".to_string(),
+            "--privkey-wif".to_string(),
+            "L1SecretWif".to_string(),
+        ])
+        .is_err());
+        assert!(parse_pq_timelock_spend_args(&[
+            "t3VaultAddr".to_string(),
+            "heir".to_string(),
+            "t1DestAddr".to_string(),
+            "--preimage".to_string(),
+            "aa".repeat(32),
+        ])
+        .is_err());
+        assert!(parse_pq_timelock_spend_args(&[
+            "t3VaultAddr".to_string(),
+            "heir".to_string(),
+            "t1DestAddr".to_string(),
+            "--privkey-wif=L1SecretWif".to_string(),
+        ])
+        .is_err());
+
+        // Safe file, stdin, and --redeem-script (@file and inline hex) flows succeed cleanly.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-pq-timelock-spend-cli-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let wif_path = dir.join("heir.wif");
+        let pre_path = dir.join("heir.pre");
+        let rs_path = dir.join("kit.json");
+        let sample_pre = "ab".repeat(32);
+        fs::write(&wif_path, "L1TestWifValue\n").unwrap();
+        fs::write(&pre_path, format!("{sample_pre}\n")).unwrap();
+        fs::write(&rs_path, "{\"redeem_script_hex\":\"63a820deadbeef\"}\n").unwrap();
+
+        let parsed_files = parse_pq_timelock_spend_args(&[
+            "t3VaultAddr".to_string(),
+            "heir".to_string(),
+            "t1DestAddr".to_string(),
+            "--fee".to_string(),
+            "15000".to_string(),
+            "--privkey-file".to_string(),
+            wif_path.display().to_string(),
+            "--preimage-file".to_string(),
+            pre_path.display().to_string(),
+            "--redeem-script".to_string(),
+            format!("@{}", rs_path.display()),
+        ])
+        .expect("parse safe file args");
+        let (wif_loaded, pre_loaded, rs_loaded) =
+            load_pq_timelock_spend_inputs(&parsed_files, std::io::Cursor::new(b""))
+                .expect("load file secrets");
+        assert_eq!(
+            wif_loaded.as_deref().map(String::as_str),
+            Some("L1TestWifValue")
+        );
+        assert_eq!(
+            pre_loaded.as_deref().map(String::as_str),
+            Some(sample_pre.as_str())
+        );
+        assert_eq!(rs_loaded.as_deref(), Some("63a820deadbeef"));
+
+        // Combined --privkey-stdin + --preimage-stdin + inline --redeem-script.
+        let parsed_stdin = parse_pq_timelock_spend_args(&[
+            "t3VaultAddr".to_string(),
+            "emergency".to_string(),
+            "t1DestAddr".to_string(),
+            "--privkey-stdin".to_string(),
+            "--preimage-stdin".to_string(),
+            "--redeem-script=63a820cafe".to_string(),
+        ])
+        .expect("parse stdin args");
+        let stdin_buf = format!("L1EmergencyWif\n{sample_pre}\n");
+        let (w2, p2, r2) = load_pq_timelock_spend_inputs(
+            &parsed_stdin,
+            std::io::Cursor::new(stdin_buf.as_bytes()),
+        )
+        .expect("load stdin secrets");
+        assert_eq!(w2.as_deref().map(String::as_str), Some("L1EmergencyWif"));
+        assert_eq!(p2.as_deref().map(String::as_str), Some(sample_pre.as_str()));
+        assert_eq!(r2.as_deref(), Some("63a820cafe"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3002,5 +5052,514 @@ mod tests {
         assert!(!safe.contains('\r'));
         assert!(!safe.contains('\u{202E}'));
         assert!(!safe.contains('\u{009B}'));
+    }
+
+    #[test]
+    fn tx_simulate_cli_offline_supports_inline_hex_file_and_json() {
+        use fluxd_primitives::hash::hash160;
+        use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
+        use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
+        use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x44u8; 32]).expect("sk");
+        let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+        let h = hash160(&pk);
+        let mut spk = vec![0x76, 0xa9, 0x14];
+        spk.extend_from_slice(&h);
+        spk.extend_from_slice(&[0x88, 0xac]);
+
+        let prev_hash = [0x88u8; 32];
+        let mut tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: fluxd_primitives::outpoint::OutPoint {
+                    hash: prev_hash,
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 9_990_000,
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let digest =
+            signature_hash(&tx, Some(0), &spk, 10_000_000, SighashType(SIGHASH_ALL), 0).unwrap();
+        let mut sig = secp.sign_ecdsa(&Message::from_digest(digest), &sk);
+        sig.normalize_s();
+        let mut sig_bytes = sig.serialize_der().to_vec();
+        sig_bytes.push(SIGHASH_ALL as u8);
+        let mut script_sig = Vec::new();
+        script_sig.push(sig_bytes.len() as u8);
+        script_sig.extend_from_slice(&sig_bytes);
+        script_sig.push(pk.len() as u8);
+        script_sig.extend_from_slice(&pk);
+        tx.vin[0].script_sig = script_sig;
+
+        let raw_hex = crate::tx_sim::hex_encode(&tx.consensus_encode().unwrap());
+        let prevout_arg = format!(
+            "{}:0:10000000:{}",
+            crate::stats::hash256_to_hex(&prev_hash),
+            crate::tx_sim::hex_encode(&spk)
+        );
+
+        // 1. Parse `fluxd-rust tx simulate ...`
+        let parsed = try_parse_simple_command(&[
+            "tx".to_string(),
+            "simulate".to_string(),
+            raw_hex.clone(),
+            "--offline".to_string(),
+            "--regtest".to_string(),
+            "--prevout".to_string(),
+            prevout_arg.clone(),
+        ])
+        .expect("parse tx")
+        .expect("should match tx");
+
+        let (opts, sub, args) = match parsed {
+            SimpleCommand::Tx {
+                opts,
+                subcommand,
+                args,
+            } => (opts, subcommand, args),
+            _ => panic!("expected SimpleCommand::Tx"),
+        };
+        assert_eq!(sub, "simulate");
+
+        // Pretty terminal report
+        let pretty = run_tx_simulate_to_string(&opts, &args, false).expect("offline pretty");
+        assert!(pretty.contains("WOULD_ACCEPT"));
+        assert!(pretty.contains("PASS"));
+        assert!(pretty.contains("P2PKH"));
+        assert!(pretty.contains("10,000 zat"));
+
+        // JSON report from @file
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_file = std::env::temp_dir().join(format!(
+            "fluxd-tx-sim-cli-{}-{nanos}.hex",
+            std::process::id()
+        ));
+        fs::write(&tmp_file, format!("{raw_hex}\n")).expect("write hex file");
+
+        let json_out = run_tx_simulate_to_string(
+            &ClientOpts::default(),
+            &[
+                format!("@{}", tmp_file.display()),
+                "--offline".to_string(),
+                "--regtest".to_string(),
+                "--json".to_string(),
+                "--prevout".to_string(),
+                prevout_arg,
+            ],
+            false,
+        )
+        .expect("offline json from @file");
+        let parsed_json: Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed_json["verdict"], json!("WOULD_ACCEPT"));
+        assert_eq!(parsed_json["fee_zat"], json!(10_000));
+        assert_eq!(parsed_json["inputs"][0]["vm_status"], json!("PASS"));
+
+        let _ = fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn parse_and_run_cold_cli_offline_end_to_end() {
+        use crate::airgap_qr::{AirGapEnvelope, AirGapInputMeta, FXPS_VERSION};
+        use fluxd_primitives::address::secret_key_to_wif;
+        use fluxd_primitives::hash::hash160;
+        use fluxd_primitives::outpoint::OutPoint;
+        use fluxd_primitives::transaction::{Transaction, TxIn, TxOut, SAPLING_VERSION_GROUP_ID};
+
+        // Refuses secrets passed directly on CLI argv.
+        assert!(try_parse_simple_command(&[
+            "cold".to_string(),
+            "sign".to_string(),
+            "@in.fxqr".to_string(),
+            "--network".to_string(),
+            "mainnet".to_string(),
+            "--wif".to_string(),
+            "secret".to_string(),
+        ])
+        .is_err());
+
+        // Refuses `cold sign` without explicit --network <mainnet|testnet|regtest>.
+        assert!(try_parse_simple_command(&[
+            "cold".to_string(),
+            "sign".to_string(),
+            "@in.fxqr".to_string(),
+            "--key-stdin".to_string(),
+        ])
+        .is_err());
+
+        // Refuses reading both frames ('-') and secrets from stdin simultaneously.
+        assert!(try_parse_simple_command(&[
+            "cold".to_string(),
+            "sign".to_string(),
+            "-".to_string(),
+            "--network".to_string(),
+            "mainnet".to_string(),
+            "--key-stdin".to_string(),
+        ])
+        .is_err());
+
+        // Interactive confirmation accepts exact 'SIGN' and rejects anything else.
+        assert!(confirm_cold_sign_from_reader(std::io::Cursor::new(b"SIGN\n")).is_ok());
+        assert!(confirm_cold_sign_from_reader(std::io::Cursor::new(b"sign\n")).is_err());
+        assert!(confirm_cold_sign_from_reader(std::io::Cursor::new(b"yes\n")).is_err());
+        assert!(confirm_cold_sign_from_reader(std::io::Cursor::new(b"")).is_err());
+
+        // Parses inspect / sign / finalize commands cleanly with --network and --confirm-digest.
+        let sample_digest = "a".repeat(64);
+        let parsed = try_parse_simple_command(&[
+            "cold".to_string(),
+            "sign".to_string(),
+            "@unsigned.fxqr".to_string(),
+            "--network".to_string(),
+            "mainnet".to_string(),
+            "--confirm-digest".to_string(),
+            sample_digest.clone(),
+            "--key-stdin".to_string(),
+            "--pq-preimage-stdin".to_string(),
+            "--qr".to_string(),
+            "--out=/tmp/signed.fxqr".to_string(),
+        ])
+        .expect("parse cold sign")
+        .expect("matched cold");
+        match parsed {
+            SimpleCommand::Cold(cmd) => assert_eq!(
+                cmd,
+                ColdCommand::Sign {
+                    frame_sources: vec!["@unsigned.fxqr".to_string()],
+                    network: Network::Mainnet,
+                    confirm_digest: Some(sample_digest),
+                    key_stdin: true,
+                    key_file: None,
+                    pq_preimage_stdin: true,
+                    pq_preimage_file: None,
+                    render_qr: true,
+                    out_path: Some(PathBuf::from("/tmp/signed.fxqr")),
+                    max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+                    json: false,
+                }
+            ),
+            _ => panic!("expected SimpleCommand::Cold"),
+        }
+
+        // Full offline sign + finalize via temp files (zero network/RPC/DB access).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-cold-cli-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let sk_raw = [0x19u8; 32];
+        let wif = secret_key_to_wif(&sk_raw, Network::Regtest, true);
+        let key = ZeroizingSecretKey::from_wif(&wif, Network::Regtest).expect("wif");
+        let pkh = hash160(&key.pubkey_bytes().unwrap());
+        let mut spk = vec![0x76, 0xa9, 0x14];
+        spk.extend_from_slice(&pkh);
+        spk.extend_from_slice(&[0x88, 0xac]);
+
+        let attacker_key = ZeroizingSecretKey::from_raw_bytes([0x99u8; 32], true).unwrap();
+        let attacker_pkh = hash160(&attacker_key.pubkey_bytes().unwrap());
+        let mut attacker_spk = vec![0x76, 0xa9, 0x14];
+        attacker_spk.extend_from_slice(&attacker_pkh);
+        attacker_spk.extend_from_slice(&[0x88, 0xac]);
+
+        let prevout = OutPoint {
+            hash: [0x21; 32],
+            index: 0,
+        };
+        let tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: prevout.clone(),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 99_990_000,
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let env = AirGapEnvelope {
+            version: FXPS_VERSION,
+            network: "regtest".to_string(),
+            consensus_branch_id: None,
+            unsigned_tx_hex: crate::airgap_qr::hex_bytes(&tx.consensus_encode().unwrap()),
+            inputs: vec![AirGapInputMeta {
+                txid: crate::stats::hash256_to_hex(&prevout.hash),
+                vout: prevout.index,
+                value_zat: 100_000_000,
+                script_pubkey_hex: crate::airgap_qr::hex_bytes(&spk),
+                redeem_script_hex: None,
+                script_kind: Some("p2pkh".to_string()),
+                signatures: Vec::new(),
+            }],
+            signed: false,
+            change_output_indices: Vec::new(),
+        };
+        let unsigned_frames = encode_fxqr_frames(&env, DEFAULT_FXQR_CHUNK_BYTES).unwrap();
+        let unsigned_path = dir.join("unsigned.fxqr");
+        let key_path = dir.join("key.wif");
+        let signed_path = dir.join("signed.fxqr");
+        let final_path = dir.join("final.hex");
+        fs::write(&unsigned_path, unsigned_frames.join("\n")).unwrap();
+        fs::write(&key_path, format!("{wif}\n")).unwrap();
+
+        let expected_digest =
+            inspect_envelope_with_keys(&env, Some(Network::Regtest), Some(&[key]))
+                .expect("inspect digest")
+                .summary_digest;
+
+        // Inspect succeeds with matching --network and fails on mismatch.
+        run_cold_cli_inner(
+            ColdCommand::Inspect {
+                frame_sources: vec![format!("@{}", unsigned_path.display())],
+                network: Some(Network::Regtest),
+                json: true,
+            },
+            false,
+        )
+        .expect("cold inspect");
+        assert!(run_cold_cli_inner(
+            ColdCommand::Inspect {
+                frame_sources: vec![format!("@{}", unsigned_path.display())],
+                network: Some(Network::Mainnet),
+                json: false,
+            },
+            false,
+        )
+        .is_err());
+
+        // Refuses blind signing when neither --confirm-digest nor interactive terminal is provided!
+        assert!(run_cold_cli_inner(
+            ColdCommand::Sign {
+                frame_sources: vec![format!("@{}", unsigned_path.display())],
+                network: Network::Regtest,
+                confirm_digest: None,
+                key_stdin: false,
+                key_file: Some(key_path.clone()),
+                pq_preimage_stdin: false,
+                pq_preimage_file: None,
+                render_qr: false,
+                out_path: Some(signed_path.clone()),
+                max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+                json: false,
+            },
+            false,
+        )
+        .is_err());
+
+        // Refuses signing when --confirm-digest does not match!
+        assert!(run_cold_cli_inner(
+            ColdCommand::Sign {
+                frame_sources: vec![format!("@{}", unsigned_path.display())],
+                network: Network::Regtest,
+                confirm_digest: Some("0".repeat(64)),
+                key_stdin: false,
+                key_file: Some(key_path.clone()),
+                pq_preimage_stdin: false,
+                pq_preimage_file: None,
+                render_qr: false,
+                out_path: Some(signed_path.clone()),
+                max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+                json: false,
+            },
+            false,
+        )
+        .is_err());
+
+        // Refuses signing when --network mismatches envelope.network!
+        assert!(run_cold_cli_inner(
+            ColdCommand::Sign {
+                frame_sources: vec![format!("@{}", unsigned_path.display())],
+                network: Network::Mainnet,
+                confirm_digest: Some(expected_digest.clone()),
+                key_stdin: false,
+                key_file: Some(key_path.clone()),
+                pq_preimage_stdin: false,
+                pq_preimage_file: None,
+                render_qr: false,
+                out_path: Some(signed_path.clone()),
+                max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+                json: false,
+            },
+            false,
+        )
+        .is_err());
+
+        // Succeeds with matching --network and --confirm-digest.
+        run_cold_cli_inner(
+            ColdCommand::Sign {
+                frame_sources: vec![format!("@{}", unsigned_path.display())],
+                network: Network::Regtest,
+                confirm_digest: Some(expected_digest),
+                key_stdin: false,
+                key_file: Some(key_path.clone()),
+                pq_preimage_stdin: false,
+                pq_preimage_file: None,
+                render_qr: false,
+                out_path: Some(signed_path.clone()),
+                max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+                json: false,
+            },
+            false,
+        )
+        .expect("cold sign");
+
+        // Finalize rejects network mismatch and succeeds with matching network.
+        assert!(run_cold_cli_inner(
+            ColdCommand::Finalize {
+                frame_sources: vec![format!("@{}", signed_path.display())],
+                network: Some(Network::Mainnet),
+                out_path: Some(final_path.clone()),
+                json: false,
+            },
+            false,
+        )
+        .is_err());
+
+        run_cold_cli_inner(
+            ColdCommand::Finalize {
+                frame_sources: vec![format!("@{}", signed_path.display())],
+                network: Some(Network::Regtest),
+                out_path: Some(final_path.clone()),
+                json: false,
+            },
+            false,
+        )
+        .expect("cold finalize");
+
+        let final_hex = fs::read_to_string(&final_path).unwrap();
+        let final_bytes = crate::airgap_qr::decode_hex(final_hex.trim()).unwrap();
+        let decoded_tx = Transaction::consensus_decode(&final_bytes).unwrap();
+        assert!(!decoded_tx.vin[0].script_sig.is_empty());
+
+        // Forged change_output_indices pointing to attacker address MUST NOT be trusted as change.
+        let mut forged_change_tx = tx.clone();
+        forged_change_tx.vout[0].script_pubkey = attacker_spk;
+        let forged_env = AirGapEnvelope {
+            version: FXPS_VERSION,
+            network: "regtest".to_string(),
+            consensus_branch_id: None,
+            unsigned_tx_hex: crate::airgap_qr::hex_bytes(
+                &forged_change_tx.consensus_encode().unwrap(),
+            ),
+            inputs: env.inputs.clone(),
+            signed: false,
+            change_output_indices: vec![0],
+        };
+        let key_check = ZeroizingSecretKey::from_wif(&wif, Network::Regtest).expect("wif");
+        let forged_insp =
+            inspect_envelope_with_keys(&forged_env, Some(Network::Regtest), Some(&[key_check]))
+                .expect("inspect forged change");
+        assert_eq!(forged_insp.change_outputs.len(), 0);
+        assert_eq!(forged_insp.external_outputs.len(), 1);
+        assert!(forged_insp
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unverified change claim on output #0")));
+
+        // Legacy non-overwintered and shielded transactions MUST be rejected by cold inspect & cold sign.
+        let mut legacy_tx = tx.clone();
+        legacy_tx.f_overwintered = false;
+        legacy_tx.version = 1;
+        legacy_tx.version_group_id = 0;
+        let legacy_env = AirGapEnvelope {
+            unsigned_tx_hex: crate::airgap_qr::hex_bytes(&legacy_tx.consensus_encode().unwrap()),
+            ..env.clone()
+        };
+        let legacy_path = dir.join("legacy.fxqr");
+        fs::write(
+            &legacy_path,
+            encode_fxqr_frames(&legacy_env, DEFAULT_FXQR_CHUNK_BYTES)
+                .unwrap()
+                .join("\n"),
+        )
+        .unwrap();
+        assert!(run_cold_cli_inner(
+            ColdCommand::Inspect {
+                frame_sources: vec![format!("@{}", legacy_path.display())],
+                network: Some(Network::Regtest),
+                json: false,
+            },
+            false,
+        )
+        .is_err());
+
+        let mut shielded_tx = tx;
+        shielded_tx.value_balance = 5000;
+        let shielded_env = AirGapEnvelope {
+            unsigned_tx_hex: crate::airgap_qr::hex_bytes(&shielded_tx.consensus_encode().unwrap()),
+            ..env
+        };
+        let shielded_path = dir.join("shielded.fxqr");
+        fs::write(
+            &shielded_path,
+            encode_fxqr_frames(&shielded_env, DEFAULT_FXQR_CHUNK_BYTES)
+                .unwrap()
+                .join("\n"),
+        )
+        .unwrap();
+        assert!(run_cold_cli_inner(
+            ColdCommand::Inspect {
+                frame_sources: vec![format!("@{}", shielded_path.display())],
+                network: Some(Network::Regtest),
+                json: false,
+            },
+            false,
+        )
+        .is_err());
+        assert!(run_cold_cli_inner(
+            ColdCommand::Sign {
+                frame_sources: vec![format!("@{}", shielded_path.display())],
+                network: Network::Regtest,
+                confirm_digest: Some("0".repeat(64)),
+                key_stdin: false,
+                key_file: Some(key_path),
+                pq_preimage_stdin: false,
+                pq_preimage_file: None,
+                render_qr: false,
+                out_path: None,
+                max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+                json: false,
+            },
+            false,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

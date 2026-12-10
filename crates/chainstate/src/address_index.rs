@@ -95,7 +95,13 @@ impl<S: KeyValueStore> AddressIndex<S> {
         let Some(prefix) = address_prefix(script_pubkey) else {
             return Ok(Vec::new());
         };
-        let entries = self.store.scan_prefix(Column::AddressOutpoint, &prefix)?;
+        self.scan_by_script_hash(&prefix)
+    }
+
+    pub fn scan_by_script_hash(&self, script_hash: &Hash256) -> Result<Vec<OutPoint>, StoreError> {
+        let entries = self
+            .store
+            .scan_prefix(Column::AddressOutpoint, script_hash)?;
         let mut outpoints = Vec::with_capacity(entries.len());
         for (key, _) in entries {
             if let Some(outpoint) = outpoint_from_key(&key) {
@@ -103,6 +109,21 @@ impl<S: KeyValueStore> AddressIndex<S> {
             }
         }
         Ok(outpoints)
+    }
+
+    pub fn for_each_by_script_hash(
+        &self,
+        script_hash: &Hash256,
+        visitor: &mut dyn FnMut(OutPoint) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut adapter = |key: &[u8], _value: &[u8]| {
+            let Some(outpoint) = outpoint_from_key(key) else {
+                return Ok(());
+            };
+            visitor(outpoint)
+        };
+        self.store
+            .for_each_prefix(Column::AddressOutpoint, script_hash, &mut adapter)
     }
 }
 

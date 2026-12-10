@@ -18,12 +18,25 @@ use tokio::time::{timeout, Duration};
 
 use crate::mempool;
 use crate::p2p::{
-    build_addr_payload, build_addrv2_payload, build_blocktxn_payload, build_cmpctblock_payload,
-    build_cmpheaders_payload, build_headers_payload, build_inv_payload, parse_addr, parse_addrv2,
-    parse_feefilter, parse_getblocktxn, parse_getheaders, parse_inv, parse_reject, parse_sendcmpct,
-    Peer, PeerKind, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
+    build_addr_entries_payload, build_addrv2_entries_payload, build_blocktxn_payload,
+    build_cfcheckpt_payload, build_cfheaders_payload, build_cfilter_payload,
+    build_cmpctblock_payload, build_cmpheaders_payload, build_headers_payload, build_inv_payload,
+    build_tor_v3_addrv2_payload, parse_addr_with_services, parse_addrv2_full, parse_feefilter,
+    parse_getblocktxn, parse_getcfcheckpt, parse_getcfheaders, parse_getcfilters, parse_getheaders,
+    parse_inv, parse_reject, parse_sendcmpct, CFCheckpt, CFHeaders, CFilter, Peer, PeerKind,
+    BIP157_CFCHECKPT_INTERVAL, BIP157_FILTER_TYPE_BASIC, BIP157_MAX_CFHEADERS_RANGE,
+    BIP157_MAX_CFILTERS_RANGE, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
+    NODE_P2P_V2,
 };
 use crate::stats::MempoolMetrics;
+
+/// Optional Tor onion mesh context passed to the inbound P2P server ONLY when Tor/proxy mode is
+/// active. Clearnet runs pass `None` so `.onion` peers are never read, stored, or gossiped.
+#[derive(Clone)]
+pub struct InboundOnionContext {
+    pub onion_book: Arc<crate::tor_control::OnionAddrBook>,
+    pub local_onion: Option<crate::tor_control::LocalOnionEndpoint>,
+}
 
 const INBOUND_PING_INTERVAL_SECS: u64 = 120;
 const INBOUND_READ_TIMEOUT_SECS: u64 = 240;
@@ -42,6 +55,99 @@ const INBOUND_MAX_BYTES_SENT_PER_WINDOW: usize = 32 * 1024 * 1024;
 const INBOUND_MAX_BYTES_RECV_PER_WINDOW: usize = 16 * 1024 * 1024;
 const INBOUND_ADDR_BUCKET_MAX: f64 = 1000.0;
 const INBOUND_ADDR_RATE_PER_SEC: f64 = 0.1;
+const CFCHECKPT_CACHE_CAPACITY: usize = 64;
+
+#[derive(Default)]
+struct CfCheckptCacheInner {
+    entries: HashMap<(u8, Hash256, Hash256), (u64, Arc<Vec<Hash256>>)>,
+    clock: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+/// Bounded LRU cache of BIP 157 `cfcheckpt` filter header lists keyed by
+/// `(filter_type, stop_hash, tip_hash)` so repeated P2P requests avoid O(height) DB scans
+/// while tip advances and reorgs invalidate stale entries automatically.
+struct CfCheckptCache {
+    capacity: usize,
+    inner: Mutex<CfCheckptCacheInner>,
+}
+
+impl Default for CfCheckptCache {
+    fn default() -> Self {
+        Self::new(CFCHECKPT_CACHE_CAPACITY)
+    }
+}
+
+impl CfCheckptCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            inner: Mutex::new(CfCheckptCacheInner::default()),
+        }
+    }
+
+    fn get(
+        &self,
+        filter_type: u8,
+        stop_hash: Hash256,
+        tip_hash: Hash256,
+    ) -> Option<Arc<Vec<Hash256>>> {
+        let mut guard = self.inner.lock().ok()?;
+        let key = (filter_type, stop_hash, tip_hash);
+        if guard.entries.contains_key(&key) {
+            guard.clock = guard.clock.saturating_add(1);
+            let tick = guard.clock;
+            #[cfg(test)]
+            {
+                guard.hits = guard.hits.saturating_add(1);
+            }
+            if let Some((last_used, headers)) = guard.entries.get_mut(&key) {
+                *last_used = tick;
+                return Some(Arc::clone(headers));
+            }
+        }
+        #[cfg(test)]
+        {
+            guard.misses = guard.misses.saturating_add(1);
+        }
+        None
+    }
+
+    fn insert(
+        &self,
+        filter_type: u8,
+        stop_hash: Hash256,
+        tip_hash: Hash256,
+        headers: Arc<Vec<Hash256>>,
+    ) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let key = (filter_type, stop_hash, tip_hash);
+        if !guard.entries.contains_key(&key) && guard.entries.len() >= self.capacity {
+            if let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| *k)
+            {
+                guard.entries.remove(&oldest_key);
+            }
+        }
+        guard.clock = guard.clock.saturating_add(1);
+        let tick = guard.clock;
+        guard.entries.insert(key, (tick, headers));
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64, usize) {
+        let guard = self.inner.lock().expect("cfcheckpt cache lock");
+        (guard.hits, guard.misses, guard.entries.len())
+    }
+}
 
 struct InboundAddrRateLimiter {
     tokens: f64,
@@ -261,11 +367,13 @@ impl InboundMisbehavior {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
     listener: TcpListener,
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     addr_book: Arc<crate::AddrBook>,
+    onion_ctx: Option<InboundOnionContext>,
     peer_book: Arc<crate::peer_book::HeaderPeerBook>,
     peer_registry: Arc<crate::p2p::PeerRegistry>,
     net_totals: Arc<crate::p2p::NetTotals>,
@@ -288,6 +396,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
 
     let conn_semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
     let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let cfcheckpt_cache = Arc::new(CfCheckptCache::default());
 
     loop {
         let (stream, remote_addr) = tokio::select! {
@@ -356,6 +465,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let chainstate = Arc::clone(&chainstate);
         let params = Arc::clone(&params);
         let addr_book = Arc::clone(&addr_book);
+        let onion_ctx = onion_ctx.clone();
         let peer_book = Arc::clone(&peer_book);
         let peer_registry = Arc::clone(&peer_registry);
         let net_totals = Arc::clone(&net_totals);
@@ -366,6 +476,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let flags = flags.clone();
         let tx_announce = tx_announce.clone();
         let block_announce = block_announce.clone();
+        let cfcheckpt_cache = Arc::clone(&cfcheckpt_cache);
         let peer_shutdown = shutdown.clone();
 
         tokio::spawn(async move {
@@ -378,6 +489,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 chainstate,
                 params,
                 addr_book,
+                onion_ctx,
                 peer_book,
                 peer_registry,
                 net_totals,
@@ -388,6 +500,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 flags,
                 tx_announce,
                 block_announce,
+                cfcheckpt_cache,
                 peer_shutdown,
             )
             .await
@@ -419,6 +532,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     addr_book: Arc<crate::AddrBook>,
+    onion_ctx: Option<InboundOnionContext>,
     peer_book: Arc<crate::peer_book::HeaderPeerBook>,
     peer_registry: Arc<crate::p2p::PeerRegistry>,
     net_totals: Arc<crate::p2p::NetTotals>,
@@ -429,25 +543,41 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
     block_announce: broadcast::Sender<Hash256>,
+    cfcheckpt_cache: Arc<CfCheckptCache>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let mut peer = Peer::from_inbound(
+    let v2_enabled = peer_registry.v2_transport_enabled();
+    let v2_only = peer_registry.v2_only();
+    let handshake_timeout = Duration::from_secs(crate::DEFAULT_HANDSHAKE_TIMEOUT_SECS);
+    let mut peer = Peer::accept_inbound(
         stream,
         remote_addr,
         magic,
         PeerKind::Relay,
         peer_registry,
         net_totals,
-    );
+        v2_enabled,
+        v2_only,
+        handshake_timeout,
+    )
+    .await
+    .map_err(|err| format!("transport handshake failed: {err}"))?;
 
     let start_height = crate::start_height(chainstate.as_ref()).unwrap_or(0);
-    let handshake = timeout(
-        Duration::from_secs(crate::DEFAULT_HANDSHAKE_TIMEOUT_SECS),
-        peer.handshake(start_height),
-    )
-    .await;
+    let handshake = timeout(handshake_timeout, peer.handshake(start_height)).await;
     match handshake {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            log_debug!(
+                "Inbound peer {} connected (transport {}{} ver {} ua {})",
+                remote_addr,
+                peer.transport_protocol().as_str(),
+                peer.v2_session_id_prefix()
+                    .map(|sid| format!(" sid={sid}"))
+                    .unwrap_or_default(),
+                peer.remote_version(),
+                peer.remote_user_agent(),
+            );
+        }
         Ok(Err(err)) => return Err(format!("handshake failed: {err}")),
         Err(_) => return Err("handshake timed out".to_string()),
     }
@@ -467,6 +597,19 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     let _ = peer
         .send_feefilter(mempool_policy.min_relay_fee_per_kb)
         .await;
+    if let Some(ctx) = onion_ctx.as_ref() {
+        if peer.wants_addrv2() {
+            if let Some(local_onion) = ctx.local_onion.as_ref() {
+                let _ = peer
+                    .send_self_onion_addr(
+                        &local_onion.pubkey,
+                        local_onion.port,
+                        peer.local_services(),
+                    )
+                    .await;
+            }
+        }
+    }
 
     let mut ping_sent = false;
     let mut ping_deadline =
@@ -492,14 +635,14 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                 send_message_limited(&mut peer, &mut limiter, "ping", &nonce.to_le_bytes()).await?;
                 ping_sent = true;
             }
-            msg = peer.read_message() => {
-                let (command, payload) = msg?;
+            msg = peer.read_message_counted() => {
+                let (command, payload, wire_len) = msg?;
                 ping_sent = false;
                 ping_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(INBOUND_PING_INTERVAL_SECS);
                 read_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
-                limiter.note_recv(payload.len().saturating_add(24))?;
+                limiter.note_recv(wire_len.max(payload.len().saturating_add(24)))?;
 
                 handle_inbound_message(
                     &mut peer,
@@ -512,12 +655,14 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &chainstate,
                     &params,
                     addr_book.as_ref(),
+                    onion_ctx.as_ref(),
                     &mempool,
                     &mempool_policy,
                     &mempool_metrics,
                     &fee_estimator,
                     &flags,
                     &tx_announce,
+                    &cfcheckpt_cache,
                     &mut known,
                     &mut requested,
                     &mut peer_fee_filter_per_kb,
@@ -609,12 +754,14 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: &Arc<ChainState<S>>,
     params: &Arc<ChainParams>,
     addr_book: &crate::AddrBook,
+    onion_ctx: Option<&InboundOnionContext>,
     mempool: &Arc<Mutex<mempool::Mempool>>,
     mempool_policy: &Arc<mempool::MempoolPolicy>,
     mempool_metrics: &Arc<MempoolMetrics>,
     fee_estimator: &Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
+    cfcheckpt_cache: &Arc<CfCheckptCache>,
     known: &mut HashSet<Hash256>,
     requested: &mut HashSet<Hash256>,
     peer_fee_filter_per_kb: &mut i64,
@@ -631,31 +778,50 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 return Ok(());
             }
             *sent_getaddr = true;
-            let mut sample = addr_book.sample(MAX_INBOUND_ADDR);
-            if sample.len() > MAX_INBOUND_ADDR {
-                sample.truncate(MAX_INBOUND_ADDR);
-            }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|value| value.as_secs() as u32)
                 .unwrap_or(0);
+            if let Some(ctx) = onion_ctx {
+                if peer.wants_addrv2() {
+                    let exclude_self = ctx.local_onion.as_ref().map(|ep| ep.pubkey);
+                    let mut entries: Vec<([u8; 32], u16)> = Vec::new();
+                    if let Some(ep) = ctx.local_onion.as_ref() {
+                        entries.push((ep.pubkey, ep.port));
+                    }
+                    let remaining = MAX_INBOUND_ADDR.saturating_sub(entries.len());
+                    entries.extend(ctx.onion_book.sample_pubkeys(remaining, exclude_self));
+                    let payload = build_tor_v3_addrv2_payload(&entries, peer.local_services(), now);
+                    send_message_limited(peer, limiter, "addrv2", &payload).await?;
+                    return Ok(());
+                }
+            }
+            let mut sample = addr_book.sample_with_services(MAX_INBOUND_ADDR);
+            if sample.len() > MAX_INBOUND_ADDR {
+                sample.truncate(MAX_INBOUND_ADDR);
+            }
             if peer.wants_addrv2() {
-                let payload = build_addrv2_payload(&sample, now);
+                let payload = build_addrv2_entries_payload(&sample, now);
                 send_message_limited(peer, limiter, "addrv2", &payload).await?;
             } else {
-                let payload = build_addr_payload(&sample, now);
+                let payload = build_addr_entries_payload(&sample, now);
                 send_message_limited(peer, limiter, "addr", &payload).await?;
             }
         }
-        "addr" => match parse_addr(payload) {
+        "addr" => match parse_addr_with_services(payload) {
             Ok(addrs) => {
-                let mut routable: Vec<SocketAddr> = addrs
+                let mut routable: Vec<(SocketAddr, u64)> = addrs
                     .into_iter()
-                    .filter(|addr| crate::is_routable_peer_addr(*addr, params.default_port))
+                    .filter(|(addr, _)| crate::is_routable_peer_addr(*addr, params.default_port))
                     .collect();
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
-                let inserted = addr_book.insert_many(routable);
+                for &(addr, services) in &routable {
+                    if (services & NODE_P2P_V2) != 0 {
+                        peer.note_peer_v2_capable(addr);
+                    }
+                }
+                let inserted = addr_book.insert_many_with_services(routable);
                 if inserted > 0 {
                     log_debug!(
                         "Addr discovery: learned {} addrs from {} (inbound)",
@@ -668,21 +834,43 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 misbehavior.record(20, "malformed addr payload")?;
             }
         },
-        "addrv2" => match parse_addrv2(payload) {
-            Ok(addrs) => {
-                let mut routable: Vec<SocketAddr> = addrs
+        "addrv2" => match parse_addrv2_full(payload) {
+            Ok(parsed) => {
+                let mut routable: Vec<(SocketAddr, u64)> = parsed
+                    .clearnet_with_services
                     .into_iter()
-                    .filter(|addr| crate::is_routable_peer_addr(*addr, params.default_port))
+                    .filter(|(addr, _)| crate::is_routable_peer_addr(*addr, params.default_port))
                     .collect();
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
-                let inserted = addr_book.insert_many(routable);
+                for &(addr, services) in &routable {
+                    if (services & NODE_P2P_V2) != 0 {
+                        peer.note_peer_v2_capable(addr);
+                    }
+                }
+                let inserted = addr_book.insert_many_with_services(routable);
                 if inserted > 0 {
                     log_debug!(
                         "Addr discovery: learned {} addrv2 addrs from {} (inbound)",
                         inserted,
                         remote_addr
                     );
+                }
+                if let Some(ctx) = onion_ctx {
+                    if !parsed.tor_v3.is_empty() {
+                        let allowed_onion = addr_limiter.allow(parsed.tor_v3.len());
+                        let exclude_self = ctx.local_onion.as_ref().map(|ep| ep.pubkey);
+                        let inserted_onion = ctx
+                            .onion_book
+                            .insert_many_addrv2(&parsed.tor_v3[..allowed_onion], exclude_self);
+                        if inserted_onion > 0 {
+                            log_debug!(
+                                "Addr discovery: learned {} .onion v3 peer(s) from {} (inbound)",
+                                inserted_onion,
+                                remote_addr
+                            );
+                        }
+                    }
                 }
             }
             Err(_) => {
@@ -707,6 +895,23 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
         },
         "getblocktxn" => {
             handle_getblocktxn(peer, limiter, misbehavior, chainstate.as_ref(), payload).await?
+        }
+        "getcfilters" => {
+            handle_getcfilters(peer, limiter, misbehavior, chainstate, payload).await?
+        }
+        "getcfheaders" => {
+            handle_getcfheaders(peer, limiter, misbehavior, chainstate, payload).await?
+        }
+        "getcfcheckpt" => {
+            handle_getcfcheckpt(
+                peer,
+                limiter,
+                misbehavior,
+                chainstate,
+                cfcheckpt_cache,
+                payload,
+            )
+            .await?
         }
         "inv" => {
             handle_inv(
@@ -1356,6 +1561,365 @@ async fn handle_getblocktxn<S: KeyValueStore>(
     send_message_limited(peer, limiter, "blocktxn", &payload).await
 }
 
+enum Bip157Lookup<T> {
+    Ready(T),
+    Ignore,
+    Misbehavior(u32, &'static str),
+}
+
+async fn handle_getcfilters<S: KeyValueStore + Send + Sync + 'static>(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
+    chainstate: &Arc<ChainState<S>>,
+    payload: &[u8],
+) -> Result<(), String> {
+    if !chainstate.options().block_filter_index {
+        return Ok(());
+    }
+    let req = match parse_getcfilters(payload) {
+        Ok(req) => req,
+        Err(_) => {
+            misbehavior.record(20, "malformed getcfilters payload")?;
+            return Ok(());
+        }
+    };
+    if req.filter_type != BIP157_FILTER_TYPE_BASIC {
+        return Ok(());
+    }
+    let cs = Arc::clone(chainstate);
+    let lookup =
+        tokio::task::spawn_blocking(move || -> Result<Bip157Lookup<Vec<CFilter>>, String> {
+            let Some(best_block) = cs.best_block().map_err(|err| err.to_string())? else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let Some(stop_entry) = cs
+                .header_entry(&req.stop_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            if stop_entry.height < 0 || stop_entry.height > best_block.height {
+                return Ok(Bip157Lookup::Ignore);
+            }
+            if cs
+                .height_hash(stop_entry.height)
+                .map_err(|err| err.to_string())?
+                != Some(req.stop_hash)
+            {
+                return Ok(Bip157Lookup::Ignore);
+            }
+            let stop_height = stop_entry.height as u32;
+            if req.start_height > stop_height {
+                return Ok(Bip157Lookup::Misbehavior(
+                    20,
+                    "getcfilters start_height exceeds stop_height",
+                ));
+            }
+            let count = (stop_height - req.start_height).saturating_add(1);
+            if count > BIP157_MAX_CFILTERS_RANGE {
+                return Ok(Bip157Lookup::Misbehavior(
+                    20,
+                    "getcfilters range exceeds BIP 157 limit",
+                ));
+            }
+
+            let mut filters = Vec::with_capacity(count as usize);
+            let mut total_bytes = 0usize;
+            for height in req.start_height..=stop_height {
+                let Some(block_hash) = cs
+                    .height_hash(height as i32)
+                    .map_err(|err| err.to_string())?
+                else {
+                    return Ok(Bip157Lookup::Ignore);
+                };
+                let Some((filter_bytes, _, _)) = cs
+                    .block_filter(&block_hash)
+                    .map_err(|err| err.to_string())?
+                else {
+                    return Ok(Bip157Lookup::Ignore);
+                };
+                total_bytes = total_bytes.saturating_add(filter_bytes.len().saturating_add(64));
+                if total_bytes > INBOUND_MAX_BYTES_SENT_PER_WINDOW {
+                    return Ok(Bip157Lookup::Ignore);
+                }
+                filters.push(CFilter {
+                    filter_type: BIP157_FILTER_TYPE_BASIC,
+                    block_hash,
+                    filter: filter_bytes,
+                });
+            }
+            if cs
+                .height_hash(stop_entry.height)
+                .map_err(|err| err.to_string())?
+                != Some(req.stop_hash)
+            {
+                return Ok(Bip157Lookup::Ignore);
+            }
+            Ok(Bip157Lookup::Ready(filters))
+        })
+        .await
+        .map_err(|err| format!("getcfilters task failed: {err}"))??;
+
+    match lookup {
+        Bip157Lookup::Ready(filters) => {
+            for filter in filters {
+                let encoded = build_cfilter_payload(&filter);
+                send_message_limited(peer, limiter, "cfilter", &encoded).await?;
+            }
+        }
+        Bip157Lookup::Ignore => {}
+        Bip157Lookup::Misbehavior(points, reason) => {
+            misbehavior.record(points, reason)?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_getcfheaders<S: KeyValueStore + Send + Sync + 'static>(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
+    chainstate: &Arc<ChainState<S>>,
+    payload: &[u8],
+) -> Result<(), String> {
+    if !chainstate.options().block_filter_index {
+        return Ok(());
+    }
+    let req = match parse_getcfheaders(payload) {
+        Ok(req) => req,
+        Err(_) => {
+            misbehavior.record(20, "malformed getcfheaders payload")?;
+            return Ok(());
+        }
+    };
+    if req.filter_type != BIP157_FILTER_TYPE_BASIC {
+        return Ok(());
+    }
+    let cs = Arc::clone(chainstate);
+    let lookup = tokio::task::spawn_blocking(move || -> Result<Bip157Lookup<CFHeaders>, String> {
+        let Some(best_block) = cs.best_block().map_err(|err| err.to_string())? else {
+            return Ok(Bip157Lookup::Ignore);
+        };
+        let Some(stop_entry) = cs
+            .header_entry(&req.stop_hash)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(Bip157Lookup::Ignore);
+        };
+        if stop_entry.height < 0 || stop_entry.height > best_block.height {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        if cs
+            .height_hash(stop_entry.height)
+            .map_err(|err| err.to_string())?
+            != Some(req.stop_hash)
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        let stop_height = stop_entry.height as u32;
+        if req.start_height > stop_height {
+            return Ok(Bip157Lookup::Misbehavior(
+                20,
+                "getcfheaders start_height exceeds stop_height",
+            ));
+        }
+        let count = (stop_height - req.start_height).saturating_add(1);
+        if count > BIP157_MAX_CFHEADERS_RANGE {
+            return Ok(Bip157Lookup::Misbehavior(
+                20,
+                "getcfheaders range exceeds BIP 157 limit",
+            ));
+        }
+
+        let prev_filter_header = if req.start_height == 0 {
+            [0u8; 32]
+        } else {
+            let Some(prev_hash) = cs
+                .height_hash((req.start_height - 1) as i32)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let Some((_, prev_header)) = cs
+                .block_filter_header(&prev_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            prev_header
+        };
+
+        let mut filter_hashes = Vec::with_capacity(count as usize);
+        let mut running_header = prev_filter_header;
+        for height in req.start_height..=stop_height {
+            let Some(block_hash) = cs
+                .height_hash(height as i32)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let Some((filter_hash, stored_header)) = cs
+                .block_filter_header(&block_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let expected =
+                fluxd_chainstate::gcs_filter::compute_filter_header(&filter_hash, &running_header);
+            if expected != stored_header {
+                return Ok(Bip157Lookup::Ignore);
+            }
+            running_header = stored_header;
+            filter_hashes.push(filter_hash);
+        }
+        if cs
+            .height_hash(stop_entry.height)
+            .map_err(|err| err.to_string())?
+            != Some(req.stop_hash)
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        Ok(Bip157Lookup::Ready(CFHeaders {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: req.stop_hash,
+            prev_filter_header,
+            filter_hashes,
+        }))
+    })
+    .await
+    .map_err(|err| format!("getcfheaders task failed: {err}"))??;
+
+    match lookup {
+        Bip157Lookup::Ready(resp) => {
+            let encoded = build_cfheaders_payload(&resp);
+            send_message_limited(peer, limiter, "cfheaders", &encoded).await?;
+        }
+        Bip157Lookup::Ignore => {}
+        Bip157Lookup::Misbehavior(points, reason) => {
+            misbehavior.record(points, reason)?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_getcfcheckpt<S: KeyValueStore + Send + Sync + 'static>(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
+    chainstate: &Arc<ChainState<S>>,
+    cfcheckpt_cache: &Arc<CfCheckptCache>,
+    payload: &[u8],
+) -> Result<(), String> {
+    if !chainstate.options().block_filter_index {
+        return Ok(());
+    }
+    let req = match parse_getcfcheckpt(payload) {
+        Ok(req) => req,
+        Err(_) => {
+            misbehavior.record(20, "malformed getcfcheckpt payload")?;
+            return Ok(());
+        }
+    };
+    if req.filter_type != BIP157_FILTER_TYPE_BASIC {
+        return Ok(());
+    }
+    let cs = Arc::clone(chainstate);
+    let cache = Arc::clone(cfcheckpt_cache);
+    let lookup = tokio::task::spawn_blocking(move || -> Result<Bip157Lookup<CFCheckpt>, String> {
+        let Some(best_block) = cs.best_block().map_err(|err| err.to_string())? else {
+            return Ok(Bip157Lookup::Ignore);
+        };
+        if let Some(cached_headers) = cache.get(req.filter_type, req.stop_hash, best_block.hash) {
+            return Ok(Bip157Lookup::Ready(CFCheckpt {
+                filter_type: BIP157_FILTER_TYPE_BASIC,
+                stop_hash: req.stop_hash,
+                filter_headers: (*cached_headers).clone(),
+            }));
+        }
+        let Some(stop_entry) = cs
+            .header_entry(&req.stop_hash)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(Bip157Lookup::Ignore);
+        };
+        if stop_entry.height < 0 || stop_entry.height > best_block.height {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        if cs
+            .height_hash(stop_entry.height)
+            .map_err(|err| err.to_string())?
+            != Some(req.stop_hash)
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        if cs
+            .block_filter_header(&req.stop_hash)
+            .map_err(|err| err.to_string())?
+            .is_none()
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        let stop_height = stop_entry.height as u32;
+        let num_checkpts = (stop_height / BIP157_CFCHECKPT_INTERVAL) as usize;
+        let mut filter_headers = Vec::with_capacity(num_checkpts);
+        for idx in 1..=num_checkpts {
+            let height = (idx as u32).saturating_mul(BIP157_CFCHECKPT_INTERVAL);
+            let Some(block_hash) = cs
+                .height_hash(height as i32)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            let Some((_, header)) = cs
+                .block_filter_header(&block_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(Bip157Lookup::Ignore);
+            };
+            filter_headers.push(header);
+        }
+        if cs
+            .height_hash(stop_entry.height)
+            .map_err(|err| err.to_string())?
+            != Some(req.stop_hash)
+        {
+            return Ok(Bip157Lookup::Ignore);
+        }
+        if cs
+            .best_block()
+            .map_err(|err| err.to_string())?
+            .is_some_and(|tip| tip.hash == best_block.hash)
+        {
+            cache.insert(
+                req.filter_type,
+                req.stop_hash,
+                best_block.hash,
+                Arc::new(filter_headers.clone()),
+            );
+        }
+        Ok(Bip157Lookup::Ready(CFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: req.stop_hash,
+            filter_headers,
+        }))
+    })
+    .await
+    .map_err(|err| format!("getcfcheckpt task failed: {err}"))??;
+
+    match lookup {
+        Bip157Lookup::Ready(resp) => {
+            let encoded = build_cfcheckpt_payload(&resp);
+            send_message_limited(peer, limiter, "cfcheckpt", &encoded).await?;
+        }
+        Bip157Lookup::Ignore => {}
+        Bip157Lookup::Misbehavior(points, reason) => {
+            misbehavior.record(points, reason)?;
+        }
+    }
+    Ok(())
+}
+
 async fn request_txids(peer: &mut Peer, txids: &[Hash256]) -> Result<(), String> {
     for chunk in txids.chunks(TX_GETDATA_BATCH) {
         peer.send_getdata_txs(chunk).await?;
@@ -1537,5 +2101,727 @@ mod tests {
         // After 50s at 0.1 addr/s, 5 tokens refill.
         assert_eq!(limiter.allow_at(20, start + Duration::from_secs(50)), 5);
         assert_eq!(limiter.allow_at(20, start + Duration::from_secs(50)), 0);
+    }
+
+    #[tokio::test]
+    async fn loopback_p2p_sendaddrv2_exchanges_tor_v3_onions_without_clearnet_leak() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_consensus::params::{chain_params, Network};
+        use fluxd_storage::memory::MemoryStore;
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "fluxd-p2p-server-onion-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_path);
+        std::fs::create_dir_all(&tmp_path).expect("create tempdir");
+        let blocks = FlatFileStore::new(tmp_path.join("blocks"), 1024 * 1024).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(tmp_path.join("blocks"), "undo", 1024 * 1024)
+            .expect("undo");
+        let store = Arc::new(MemoryStore::new());
+        let chainstate = Arc::new(ChainState::new(store, blocks, undo));
+        let params = Arc::new(chain_params(Network::Regtest));
+        let addr_book = Arc::new(crate::AddrBook::default());
+        let onion_book = Arc::new(crate::tor_control::OnionAddrBook::default());
+
+        let local_pk = [0x11u8; 32];
+        let known_pk = [0x22u8; 32];
+        let incoming_pk = [0x33u8; 32];
+        let local_service_id = crate::tor_control::tor_v3_pubkey_to_service_id(&local_pk);
+        let local_onion =
+            crate::tor_control::LocalOnionEndpoint::from_service_id(local_service_id, 16125)
+                .expect("local onion");
+        assert!(onion_book.insert_pubkey(known_pk, 16125, crate::p2p::NODE_NETWORK, 1_700_000_000));
+
+        let listener = bind_inbound_p2p("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind loopback");
+        let bound_addr = listener.local_addr().expect("bound addr");
+        assert_eq!(bound_addr.ip(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+        let (tx_announce, _) = broadcast::channel(16);
+        let (block_announce, _) = broadcast::channel(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let server_onion_book = Arc::clone(&onion_book);
+        let server_addr_book = Arc::clone(&addr_book);
+        let server_task = tokio::spawn(serve_inbound_p2p(
+            listener,
+            chainstate,
+            Arc::clone(&params),
+            server_addr_book,
+            Some(InboundOnionContext {
+                onion_book: server_onion_book,
+                local_onion: Some(local_onion.clone()),
+            }),
+            Arc::new(crate::peer_book::HeaderPeerBook::default()),
+            Arc::new(crate::p2p::PeerRegistry::default()),
+            Arc::new(crate::p2p::NetTotals::default()),
+            16,
+            Arc::new(Mutex::new(mempool::Mempool::new(1024 * 1024))),
+            Arc::new(mempool::MempoolPolicy::standard(100, false)),
+            Arc::new(MempoolMetrics::default()),
+            Arc::new(Mutex::new(crate::fee_estimator::FeeEstimator::new(100))),
+            ValidationFlags::default(),
+            tx_announce,
+            block_announce,
+            shutdown_rx,
+        ));
+
+        let mut client = Peer::connect(
+            bound_addr,
+            params.message_start,
+            PeerKind::Relay,
+            Arc::new(crate::p2p::PeerRegistry::default()),
+            Arc::new(crate::p2p::NetTotals::default()),
+        )
+        .await
+        .expect("connect loopback");
+        client.handshake(0).await.expect("handshake");
+        assert!(client.wants_addrv2(), "server must negotiate sendaddrv2");
+
+        // Server should self-advertise its local Tor v3 onion over addrv2 after handshake.
+        let mut saw_self_onion = false;
+        for _ in 0..8 {
+            let (cmd, payload) = timeout(Duration::from_secs(2), client.read_message())
+                .await
+                .expect("read timeout")
+                .expect("read message");
+            if cmd == "addrv2" {
+                let parsed = parse_addrv2_full(&payload).expect("parse self addrv2");
+                assert!(
+                    parsed.clearnet.is_empty(),
+                    "Tor hidden service must never advertise clearnet IPs"
+                );
+                assert_eq!(parsed.tor_v3.len(), 1);
+                assert_eq!(parsed.tor_v3[0].pubkey, local_pk);
+                assert_eq!(parsed.tor_v3[0].port, 16125);
+                saw_self_onion = true;
+                break;
+            }
+        }
+        assert!(
+            saw_self_onion,
+            "expected self .onion addrv2 after handshake"
+        );
+
+        // Send a new Tor v3 peer to the server via addrv2, then ask for getaddr.
+        let gossip = build_tor_v3_addrv2_payload(
+            &[(incoming_pk, 16125)],
+            crate::p2p::NODE_NETWORK,
+            1_700_000_100,
+        );
+        client
+            .send_message("addrv2", &gossip)
+            .await
+            .expect("send gossip addrv2");
+        client.send_getaddr().await.expect("send getaddr");
+
+        let mut reply_pubkeys = Vec::new();
+        for _ in 0..8 {
+            let (cmd, payload) = timeout(Duration::from_secs(2), client.read_message())
+                .await
+                .expect("read timeout")
+                .expect("read message");
+            if cmd == "addrv2" {
+                let parsed = parse_addrv2_full(&payload).expect("parse getaddr addrv2");
+                assert!(parsed.clearnet.is_empty());
+                reply_pubkeys = parsed.tor_v3.into_iter().map(|e| e.pubkey).collect();
+                break;
+            }
+        }
+        assert!(reply_pubkeys.contains(&local_pk));
+        assert!(reply_pubkeys.contains(&known_pk));
+        assert!(reply_pubkeys.contains(&incoming_pk));
+        assert_eq!(
+            addr_book.len(),
+            0,
+            "clearnet AddrBook must stay completely isolated from .onion peers"
+        );
+        assert_eq!(onion_book.len(), 2);
+
+        let _ = shutdown_tx.send(true);
+        drop(client);
+        server_task.await.expect("server join").expect("server ok");
+        let _ = std::fs::remove_dir_all(&tmp_path);
+    }
+
+    #[tokio::test]
+    async fn bip157_handlers_serve_cfilters_cfheaders_cfcheckpt_and_penalize_bad_ranges() {
+        use crate::p2p::{
+            build_getcfcheckpt_payload, build_getcfheaders_payload, build_getcfilters_payload,
+            parse_cfcheckpt, parse_cfheaders, parse_cfilter, GetCFCheckpt, GetCFHeaders,
+            GetCFilters, NetTotals, PeerRegistry,
+        };
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::gcs_filter::{
+            compute_filter_header, encode_filter_header_record, BasicBlockFilter,
+        };
+        use fluxd_chainstate::index::{
+            status_with_block, status_with_header, ChainIndex, HeaderEntry,
+        };
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::{Column, WriteBatch};
+
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-bip157-p2p-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&dir, 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(&dir, "undo", 10_000_000).expect("undo");
+        let opts = ChainStateOptions {
+            block_filter_index: true,
+            ..ChainStateOptions::standard()
+        };
+        let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            1024,
+            opts,
+        ));
+        let index = ChainIndex::new(Arc::clone(&store));
+
+        // Seed a synthetic 2,005-block active chain of headers + compact filters + filter headers
+        // directly in the store so we exercise checkpoints at heights 1000 and 2000 as well as
+        // oversized range caps (> 1000 for getcfilters, > 2000 for getcfheaders).
+        let tip_height: i32 = 2_004;
+        let mut hashes = Vec::with_capacity((tip_height + 1) as usize);
+        let mut expected_filters = Vec::with_capacity((tip_height + 1) as usize);
+        let mut expected_filter_hashes = Vec::with_capacity((tip_height + 1) as usize);
+        let mut expected_filter_headers = Vec::with_capacity((tip_height + 1) as usize);
+
+        let mut prev_block_hash = [0u8; 32];
+        let mut prev_filter_header = [0u8; 32];
+        let mut batch = WriteBatch::new();
+        for h in 0..=tip_height {
+            let mut hash = [0u8; 32];
+            hash[0..4].copy_from_slice(&(h as u32).to_le_bytes());
+            hash[31] = 0xa5;
+            let script = format!("script-{h}");
+            let filter = BasicBlockFilter::build(&hash, &[script.as_bytes()]);
+            let fh = filter.filter_hash();
+            let fhdr = compute_filter_header(&fh, &prev_filter_header);
+
+            let entry = HeaderEntry {
+                prev_hash: prev_block_hash,
+                skip_hash: prev_block_hash,
+                height: h,
+                time: 1_700_000_000 + (h as u32) * 120,
+                bits: 0x200f_0f0f,
+                chainwork: [0u8; 32],
+                status: status_with_block(status_with_header(0)),
+            };
+            index.put_header(&mut batch, &hash, &entry);
+            index.set_height_hash(&mut batch, h, &hash);
+            batch.put(Column::BlockFilter, hash, filter.content.clone());
+            batch.put(
+                Column::BlockFilterHeader,
+                hash,
+                encode_filter_header_record(&fh, &fhdr),
+            );
+
+            hashes.push(hash);
+            expected_filters.push(filter.content);
+            expected_filter_hashes.push(fh);
+            expected_filter_headers.push(fhdr);
+            prev_block_hash = hash;
+            prev_filter_header = fhdr;
+        }
+        index.set_best_block(&mut batch, &prev_block_hash);
+        index.set_best_header(&mut batch, &prev_block_hash);
+        chainstate.commit_batch(batch).expect("seed chain");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let reg = Arc::new(PeerRegistry::default());
+        let totals = Arc::new(NetTotals::default());
+        let (client_res, accept_res) = tokio::join!(
+            Peer::connect(
+                addr,
+                magic,
+                PeerKind::Relay,
+                Arc::clone(&reg),
+                Arc::clone(&totals)
+            ),
+            listener.accept()
+        );
+        let mut client = client_res.expect("client connect");
+        let (server_stream, remote_addr) = accept_res.expect("accept");
+        let mut server_peer = Peer::from_inbound(
+            server_stream,
+            remote_addr,
+            magic,
+            PeerKind::Relay,
+            reg,
+            totals,
+        );
+        let mut limiter = InboundRateLimiter::new();
+        let book = Arc::new(crate::peer_book::HeaderPeerBook::default());
+        let mut misbehavior = InboundMisbehavior::new("198.51.100.9".parse().unwrap(), book);
+
+        // 1. getcfilters for heights 1..=3 sent over wire via Peer::send_getcfilters returns
+        //    3 exact `cfilter` messages.
+        let req = GetCFilters {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 1,
+            stop_hash: hashes[3],
+        };
+        client
+            .send_getcfilters(&req)
+            .await
+            .expect("send getcfilters");
+        let (in_cmd, in_payload) = server_peer.read_message().await.expect("server read");
+        assert_eq!(in_cmd, "getcfilters");
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &in_payload,
+        )
+        .await
+        .expect("handle getcfilters");
+        for h in 1..=3usize {
+            let (cmd, payload) = client.read_message().await.expect("read cfilter");
+            assert_eq!(cmd, "cfilter");
+            let parsed = parse_cfilter(&payload).expect("parse cfilter");
+            assert_eq!(parsed.filter_type, BIP157_FILTER_TYPE_BASIC);
+            assert_eq!(parsed.block_hash, hashes[h]);
+            assert_eq!(parsed.filter, expected_filters[h]);
+        }
+
+        // 2. getcfheaders for heights 5..=10 returns prev_filter_header[4] and hashes 5..=10.
+        let req = GetCFHeaders {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 5,
+            stop_hash: hashes[10],
+        };
+        client
+            .send_getcfheaders(&req)
+            .await
+            .expect("send getcfheaders");
+        let (in_cmd, in_payload) = server_peer.read_message().await.expect("server read");
+        assert_eq!(in_cmd, "getcfheaders");
+        handle_getcfheaders(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &in_payload,
+        )
+        .await
+        .expect("handle getcfheaders");
+        let (cmd, payload) = client.read_message().await.expect("read cfheaders");
+        assert_eq!(cmd, "cfheaders");
+        let parsed = parse_cfheaders(&payload).expect("parse cfheaders");
+        assert_eq!(parsed.stop_hash, hashes[10]);
+        assert_eq!(parsed.prev_filter_header, expected_filter_headers[4]);
+        assert_eq!(parsed.filter_hashes, expected_filter_hashes[5..=10]);
+
+        // 3. getcfcheckpt at height 2004 returns exact checkpoints at heights 1000 and 2000.
+        let req = GetCFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: hashes[2_004],
+        };
+        client
+            .send_getcfcheckpt(&req)
+            .await
+            .expect("send getcfcheckpt");
+        let (in_cmd, in_payload) = server_peer.read_message().await.expect("server read");
+        assert_eq!(in_cmd, "getcfcheckpt");
+        let cfcheckpt_cache = Arc::new(CfCheckptCache::default());
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cfcheckpt_cache,
+            &in_payload,
+        )
+        .await
+        .expect("handle getcfcheckpt");
+        let (cmd, payload) = client.read_message().await.expect("read cfcheckpt");
+        assert_eq!(cmd, "cfcheckpt");
+        let parsed = parse_cfcheckpt(&payload).expect("parse cfcheckpt");
+        assert_eq!(parsed.stop_hash, hashes[2_004]);
+        assert_eq!(
+            parsed.filter_headers,
+            vec![
+                expected_filter_headers[1_000],
+                expected_filter_headers[2_000]
+            ]
+        );
+
+        // 4. Oversized range (> 1000 filters) and inverted range must penalize without sending.
+        assert_eq!(misbehavior.score, 0);
+        let oversized_filters = GetCFilters {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 0,
+            stop_hash: hashes[1_000], // 1001 filters > 1000
+        };
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &build_getcfilters_payload(&oversized_filters),
+        )
+        .await
+        .expect("oversized getcfilters");
+        assert_eq!(misbehavior.score, 20);
+
+        let oversized_headers = GetCFHeaders {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 0,
+            stop_hash: hashes[2_000], // 2001 headers > 2000
+        };
+        handle_getcfheaders(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &build_getcfheaders_payload(&oversized_headers),
+        )
+        .await
+        .expect("oversized getcfheaders");
+        assert_eq!(misbehavior.score, 40);
+
+        let inverted = GetCFilters {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            start_height: 10,
+            stop_hash: hashes[5],
+        };
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &build_getcfilters_payload(&inverted),
+        )
+        .await
+        .expect("inverted getcfilters");
+        assert_eq!(misbehavior.score, 60);
+
+        // 5. Unsupported filter type is safely ignored with no score bump and no reply.
+        let unsupported = GetCFilters {
+            filter_type: 99,
+            start_height: 0,
+            stop_hash: hashes[1],
+        };
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &build_getcfilters_payload(&unsupported),
+        )
+        .await
+        .expect("unsupported filter type");
+        assert_eq!(misbehavior.score, 60);
+
+        // 6. When block_filter_index is disabled, all 3 BIP 157 requests are ignored cleanly.
+        let disabled_cs = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            FlatFileStore::new(&dir, 10_000_000).expect("blocks"),
+            FlatFileStore::new_with_prefix(&dir, "undo", 10_000_000).expect("undo"),
+            1024,
+            ChainStateOptions::standard(),
+        ));
+        handle_getcfilters(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &disabled_cs,
+            &build_getcfilters_payload(&GetCFilters {
+                filter_type: BIP157_FILTER_TYPE_BASIC,
+                start_height: 0,
+                stop_hash: hashes[1],
+            }),
+        )
+        .await
+        .expect("disabled getcfilters");
+        handle_getcfheaders(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &disabled_cs,
+            &build_getcfheaders_payload(&GetCFHeaders {
+                filter_type: BIP157_FILTER_TYPE_BASIC,
+                start_height: 0,
+                stop_hash: hashes[1],
+            }),
+        )
+        .await
+        .expect("disabled getcfheaders");
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &disabled_cs,
+            &cfcheckpt_cache,
+            &build_getcfcheckpt_payload(&GetCFCheckpt {
+                filter_type: BIP157_FILTER_TYPE_BASIC,
+                stop_hash: hashes[1],
+            }),
+        )
+        .await
+        .expect("disabled getcfcheckpt");
+        assert_eq!(misbehavior.score, 60);
+
+        // Verify nothing was sent by those invalid/ignored requests.
+        assert!(
+            timeout(Duration::from_millis(50), client.read_message())
+                .await
+                .is_err(),
+            "invalid/ignored BIP 157 requests must not emit any response frames"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn getcfcheckpt_cache_hits_on_repeat_and_invalidates_on_tip_change() {
+        use crate::p2p::{build_getcfcheckpt_payload, parse_cfcheckpt, GetCFCheckpt};
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::index::{status_with_block, ChainIndex, HeaderEntry};
+        use fluxd_chainstate::state::ChainStateOptions;
+        use fluxd_primitives::hash::sha256d;
+        use fluxd_storage::memory::MemoryStore;
+        use fluxd_storage::WriteBatch;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-cfcheckpt-cache-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(&dir, 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(&dir, "undo", 10_000_000).expect("undo");
+        let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&store),
+            blocks,
+            undo,
+            1024,
+            ChainStateOptions {
+                block_filter_index: true,
+                ..ChainStateOptions::standard()
+            },
+        ));
+        let index = ChainIndex::new(Arc::clone(&store));
+
+        // Seed 2,005 heights (0..=2004) with valid BIP 157 filter headers.
+        let mut hashes = Vec::with_capacity(2_006);
+        let mut expected_filter_headers = Vec::with_capacity(2_006);
+        let mut prev_block = [0u8; 32];
+        let mut prev_filter_header = [0u8; 32];
+        let mut batch = WriteBatch::new();
+        for h in 0..=2_004i32 {
+            let block_hash = sha256d(&h.to_le_bytes());
+            let entry = HeaderEntry {
+                prev_hash: prev_block,
+                skip_hash: [0u8; 32],
+                height: h,
+                time: 1_700_000_000 + h as u32,
+                bits: 0x207fffff,
+                chainwork: [0u8; 32],
+                status: status_with_block(0),
+            };
+            index.put_header(&mut batch, &block_hash, &entry);
+            index.set_height_hash(&mut batch, h, &block_hash);
+
+            let filter_bytes = vec![(h & 0xff) as u8, ((h >> 8) & 0xff) as u8];
+            let filter_hash = sha256d(&filter_bytes);
+            let filter_header = fluxd_chainstate::gcs_filter::compute_filter_header(
+                &filter_hash,
+                &prev_filter_header,
+            );
+            batch.put(fluxd_storage::Column::BlockFilter, block_hash, filter_bytes);
+            batch.put(
+                fluxd_storage::Column::BlockFilterHeader,
+                block_hash,
+                fluxd_chainstate::gcs_filter::encode_filter_header_record(
+                    &filter_hash,
+                    &filter_header,
+                ),
+            );
+            prev_block = block_hash;
+            prev_filter_header = filter_header;
+            hashes.push(block_hash);
+            expected_filter_headers.push(filter_header);
+        }
+        index.set_best_header(&mut batch, &hashes[2_004]);
+        index.set_best_block(&mut batch, &hashes[2_004]);
+        chainstate.commit_batch(batch).expect("commit chain");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let registry = Arc::new(crate::p2p::PeerRegistry::default());
+        let totals = Arc::new(crate::p2p::NetTotals::default());
+        let magic = [0xaa, 0xbb, 0xcc, 0xdd];
+        let (client_res, accept_res) = tokio::join!(
+            Peer::connect(
+                addr,
+                magic,
+                PeerKind::Relay,
+                Arc::clone(&registry),
+                Arc::clone(&totals)
+            ),
+            listener.accept()
+        );
+        let mut client = client_res.expect("client connect");
+        let (server_stream, remote) = accept_res.expect("accept");
+        let mut server_peer = Peer::from_inbound(
+            server_stream,
+            remote,
+            magic,
+            PeerKind::Relay,
+            registry,
+            totals,
+        );
+        let mut limiter = InboundRateLimiter::new();
+        let peer_book = Arc::new(crate::peer_book::HeaderPeerBook::default());
+        let mut misbehavior = InboundMisbehavior::new(remote.ip(), peer_book);
+        let cache = Arc::new(CfCheckptCache::new(2));
+
+        let req_payload = build_getcfcheckpt_payload(&GetCFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: hashes[2_004],
+        });
+
+        // 1. First request misses cache and populates it.
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cache,
+            &req_payload,
+        )
+        .await
+        .expect("first getcfcheckpt");
+        let (cmd1, p1) = timeout(Duration::from_secs(5), client.read_message())
+            .await
+            .expect("read 1 timeout")
+            .expect("read 1");
+        assert_eq!(cmd1, "cfcheckpt");
+        let parsed1 = parse_cfcheckpt(&p1).expect("parse 1");
+        assert_eq!(
+            parsed1.filter_headers,
+            vec![
+                expected_filter_headers[1_000],
+                expected_filter_headers[2_000]
+            ]
+        );
+        assert_eq!(cache.stats(), (0, 1, 1));
+
+        // 2. Repeated request with the same tip hits the cache.
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cache,
+            &req_payload,
+        )
+        .await
+        .expect("second getcfcheckpt");
+        let (cmd2, p2) = timeout(Duration::from_secs(5), client.read_message())
+            .await
+            .expect("read 2 timeout")
+            .expect("read 2");
+        assert_eq!(cmd2, "cfcheckpt");
+        assert_eq!(
+            parse_cfcheckpt(&p2).expect("parse 2").filter_headers,
+            parsed1.filter_headers
+        );
+        assert_eq!(cache.stats(), (1, 1, 1));
+
+        // 3. Advancing tip invalidates previous (filter_type, stop_hash, tip_hash) key.
+        let h_next = 2_005i32;
+        let next_hash = sha256d(&h_next.to_le_bytes());
+        let mut b_next = WriteBatch::new();
+        index.put_header(
+            &mut b_next,
+            &next_hash,
+            &HeaderEntry {
+                prev_hash: hashes[2_004],
+                skip_hash: [0u8; 32],
+                height: h_next,
+                time: 1_700_002_005,
+                bits: 0x207fffff,
+                chainwork: [0u8; 32],
+                status: status_with_block(0),
+            },
+        );
+        index.set_height_hash(&mut b_next, h_next, &next_hash);
+        let filter_bytes = vec![0x05, 0x08];
+        let filter_hash = sha256d(&filter_bytes);
+        let filter_header =
+            fluxd_chainstate::gcs_filter::compute_filter_header(&filter_hash, &prev_filter_header);
+        b_next.put(fluxd_storage::Column::BlockFilter, next_hash, filter_bytes);
+        b_next.put(
+            fluxd_storage::Column::BlockFilterHeader,
+            next_hash,
+            fluxd_chainstate::gcs_filter::encode_filter_header_record(&filter_hash, &filter_header),
+        );
+        index.set_best_header(&mut b_next, &next_hash);
+        index.set_best_block(&mut b_next, &next_hash);
+        chainstate.commit_batch(b_next).expect("commit next block");
+
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cache,
+            &req_payload,
+        )
+        .await
+        .expect("post-tip-change getcfcheckpt");
+        let (cmd3, p3) = timeout(Duration::from_secs(5), client.read_message())
+            .await
+            .expect("read 3 timeout")
+            .expect("read 3");
+        assert_eq!(cmd3, "cfcheckpt");
+        assert_eq!(
+            parse_cfcheckpt(&p3).expect("parse 3").filter_headers,
+            parsed1.filter_headers
+        );
+        assert_eq!(cache.stats(), (1, 2, 2));
+
+        // 4. LRU capacity bound (capacity = 2) evicts oldest entry on 3rd distinct key.
+        let req_next = build_getcfcheckpt_payload(&GetCFCheckpt {
+            filter_type: BIP157_FILTER_TYPE_BASIC,
+            stop_hash: next_hash,
+        });
+        handle_getcfcheckpt(
+            &mut server_peer,
+            &mut limiter,
+            &mut misbehavior,
+            &chainstate,
+            &cache,
+            &req_next,
+        )
+        .await
+        .expect("evicting getcfcheckpt");
+        let (_cmd4, _p4) = timeout(Duration::from_secs(5), client.read_message())
+            .await
+            .expect("read 4 timeout")
+            .expect("read 4");
+        let (hits, misses, len) = cache.stats();
+        assert_eq!(hits, 1);
+        assert_eq!(misses, 3);
+        assert_eq!(len, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

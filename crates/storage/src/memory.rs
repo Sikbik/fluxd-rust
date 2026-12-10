@@ -157,3 +157,58 @@ impl KeyValueStore for MemoryStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_filter_columns_roundtrip_and_batch_delete() {
+        let store = MemoryStore::new();
+        let block_hash = [0x42u8; 32];
+        let filter_bytes = vec![0x01, 0xaa, 0xbb, 0xcc];
+        let header_record = [0x99u8; 64];
+
+        let mut batch = WriteBatch::new();
+        batch.put(Column::BlockFilter, block_hash, filter_bytes.clone());
+        batch.put(Column::BlockFilterHeader, block_hash, header_record);
+        store.write_batch(&batch).expect("write batch");
+
+        assert_eq!(
+            store
+                .get(Column::BlockFilter, &block_hash)
+                .expect("get filter"),
+            Some(filter_bytes.clone())
+        );
+        assert_eq!(
+            store
+                .get(Column::BlockFilterHeader, &block_hash)
+                .expect("get filter header"),
+            Some(header_record.to_vec())
+        );
+
+        let snap = store.snapshot();
+        let mut del = WriteBatch::new();
+        del.delete(Column::BlockFilter, block_hash);
+        del.delete(Column::BlockFilterHeader, block_hash);
+        store.write_batch(&del).expect("delete batch");
+
+        assert_eq!(
+            snap.get(Column::BlockFilter, &block_hash)
+                .expect("snap filter"),
+            Some(filter_bytes)
+        );
+        assert_eq!(
+            store
+                .get(Column::BlockFilter, &block_hash)
+                .expect("deleted filter"),
+            None
+        );
+        assert_eq!(
+            store
+                .get(Column::BlockFilterHeader, &block_hash)
+                .expect("deleted filter header"),
+            None
+        );
+    }
+}
