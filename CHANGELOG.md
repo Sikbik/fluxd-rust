@@ -16,3 +16,7 @@ Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-
 - **Contributor and Safety Guidelines:** Document consensus parity, fail-closed Tor privacy, wallet lock-ordering, verification commands, and release-note rules in repository guidelines.
 - **Built-In Electrum and Esplora Server:** Run an embedded Electrum 1.4 TCP server and Esplora REST API directly from the node for lightweight wallet and explorer queries.
 - **Compact Block Filters (BIP 157 and BIP 158):** Enable optional `--blockfilterindex` storage, peer serving for light clients, offline index rebuilding, and the `getblockfilter` RPC.
+
+### Updated
+
+- **Project Branding and Documentation:** Replace the repository README banner with a custom emerald medallion Flux logo, add standalone logo and social preview assets, and refresh the banner steady-state RAM metric to 288 MiB.

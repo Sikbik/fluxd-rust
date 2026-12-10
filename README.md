@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="fluxd-rust — Pure-Rust Flux Blockchain Node" width="100%"/>
+<img src="docs/assets/banner.png" alt="fluxd-rust — Pure-Rust Flux Blockchain Node" width="100%"/>
 
 <br/>
 
