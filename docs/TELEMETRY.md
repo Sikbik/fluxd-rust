@@ -116,7 +116,7 @@ When using the `fjall` backend, `/stats` includes `db_*` fields:
 - Partition-level (selected hot partitions):
   - `db_tx_index_segments`, `db_utxo_segments`, `db_spent_index_segments`,
     `db_address_outpoint_segments`, `db_address_delta_segments`, `db_header_index_segments`
-  - `db_*_flushes_completed` for the same partitions
+  - `db_*_sealed_memtables` for the same partitions (`fluxd_db_*_sealed_memtables` in Prometheus)
 
 Interpreting stalls:
 

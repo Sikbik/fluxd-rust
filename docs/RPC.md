@@ -280,7 +280,7 @@ Fields:
 - `blocks` - best block height.
 - `timeoffset` - currently 0.
 - `connections`
-- `proxy` - empty string.
+- `proxy` - active SOCKS5 proxy address (`host:port`) when `--tor` or `--proxy` is enabled, otherwise empty string.
 - `difficulty`
 - `testnet` - boolean.
 - `keypoololdest` - unix timestamp of oldest pre-generated key (0 when empty).

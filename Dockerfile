@@ -8,8 +8,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /src
 
-# Copy only the Rust workspace to keep Docker build context minimal.
-COPY .cargo/ ./.cargo/
+# Copy only the Rust workspace and Cargo build config to keep build context minimal.
+COPY .cargo/config.toml ./.cargo/config.toml
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 

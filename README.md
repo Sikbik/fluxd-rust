@@ -153,7 +153,7 @@ All measurements below were captured live on **Flux Mainnet from Genesis (block 
 - Protects cold storage funds behind a 256-bit quantum-resistant preimage commitment in addition to secp256k1, with single-seed 24-word BIP-39 deterministic recovery (`fluxd-rust pq seed` / `fluxd-rust pq recover --stdin`) — usable via `fluxd-rust pq new`, `fluxd-rust pq multisig`, `fluxd-rust pq list`, `fluxd-rust pq balance`, JSON-RPC, or `6:Wallet -> PQ Vaults` in the TUI.
 
 ### 6. Opt-In Tor Privacy (`--tor`) + Selective Offline Indexing
-- **Zero-Dependency Pure-Rust Tor SOCKS5 (`--tor` / `--proxy`)**: Auto-detects local Tor (`127.0.0.1:9050` / `9150`), supports `.onion` v3 peers (`ATYP=0x03`), fails closed (never silently falls back to clearnet), blocks local DNS seed leaks, and suppresses clearnet IP gossip. Also includes **BIP 152 Compact Blocks**, **BIP 155 `addrv2`**, and an experimental `bip324` cryptography module.
+- **Zero-Dependency Pure-Rust Tor SOCKS5 (`--tor` / `--proxy`)**: Auto-detects local Tor (`127.0.0.1:9050` / `9150`), enforces per-peer RFC 1929 stream isolation, supports `.onion` v3 peers (`ATYP=0x03`), fails closed (never silently falls back to clearnet), blocks local DNS seed leaks, suppresses clearnet IP gossip, and blocks non-loopback SSP relay / shielded param clearnet fetches while in privacy mode. Also includes **BIP 152 Compact Blocks**, **BIP 155 `addrv2`**, and an experimental `bip324` cryptography module.
 - **Selective Index Rebuilders**: Turn any synced archive node into a FluxNode (`--txindex`) or full Insight block explorer (`--explorer`) offline with targeted index rebuilds — no need to wipe the chain or re-download 33 GiB.
 
 ---

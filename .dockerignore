@@ -10,8 +10,10 @@ CLAUDE.md
 **/*.tmp
 
 fluxd/
+fluxd_rust/
 data*
 logs/
 .cargo-home/
 .cargo_home/
-.cargo/credentials*
+.cargo/*
+!.cargo/config.toml

@@ -7,11 +7,19 @@
 *.dll
 *.exe
 
-# Rust local caches (keep tracked .cargo/config.toml)
+# Rust local caches (keep tracked .cargo/config.toml & .cargo/audit.toml)
 /.cargo/*
 !/.cargo/config.toml
+!/.cargo/audit.toml
 /.cargo-home/
 /.cargo_home/
+
+# Legacy pre-flatten workspace exclusions (protects existing contributor checkouts)
+/fluxd_rust/data*/
+/fluxd_rust/logs/
+/fluxd_rust/.cargo/
+/fluxd_rust/.cargo-home/
+/fluxd_rust/.cargo_home/
 
 # Chain data and logs
 /data*/

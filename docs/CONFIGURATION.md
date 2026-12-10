@@ -60,8 +60,14 @@ Currently supported keys:
 - `limitfreerelay` (thousand-bytes-per-minute; maps to `--limitfreerelay`)
 - `txconfirmtarget` (blocks; wallet fee estimator target when `paytxfee` is unset; maps to `--txconfirmtarget`)
 - `headerlead` (blocks; maps to `--header-lead`, `0` disables cap)
-- `listen` (`1|0`; enables/disables inbound P2P listener)
+- `listen` (`1|0`; enables/disables inbound P2P listener; automatically disabled when `tor=1` or `proxy=` is set unless explicitly overridden)
 - `bind` (IP or IP:PORT; binds inbound P2P listener; defaults to network P2P port)
+- `port` (TCP port for inbound P2P listener)
+- `externalip` (public IPv4/IPv6 to advertise to clearnet P2P peers; ignored under `tor`/`proxy`)
+- `tor` (`1|0`; fail-closed Tor SOCKS5 privacy mode auto-detecting `127.0.0.1:9050` / `9150`)
+- `proxy` (`host:port`; explicit SOCKS5 proxy for all outbound P2P with RFC 1929 stream isolation; disables clearnet DNS seeds, external-IP gossip, remote SSP relay calls, and clearnet shielded param downloads)
+- `lite` / `prune` (`1|0` or MB; enables lightweight pruned node mode)
+- `daemon` (`1|0`; starts plain `fluxd-rust start` in background mode when not running under systemd / `--headless`)
 - `rpcuser`, `rpcpassword`
 - `rpcbind`, `rpcport`
 - `rpcallowip` (repeatable; IP or CIDR, e.g. `127.0.0.1`, `10.0.0.0/8`)

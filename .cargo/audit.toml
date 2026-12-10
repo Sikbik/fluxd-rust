@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3 AVX-512 SIMD bug (RUSTSEC-2026-0620) affects ONLY nightly
+    # builds on x86_64 AVX-512 IFMA CPUs. fluxd-rust targets stable Rust (rust-toolchain.toml)
+    # and enforces curve25519_dalek_backend="serial" in .cargo/config.toml until upstream
+    # zcash_primitives migrates off digest 0.11.0-pre.9 (unblocking curve25519-dalek 5.1.0+).
+    "RUSTSEC-2026-0620",
+]

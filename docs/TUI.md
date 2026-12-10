@@ -28,7 +28,7 @@
 - `?`: toggle help overlay
 - `a`: toggle advanced metrics
 - `s`: toggle setup wizard (configures `flux.conf`, including Tor privacy proxy settings)
-- Shielded params: in-process TUI auto-downloads missing params (same as `--fetch-params`).
+- Shielded params: in-process TUI auto-downloads missing params (same as `--fetch-params`; disabled in Tor/proxy privacy mode so no clearnet downloads occur).
 
 ## Wallet Modes (`6:Wallet`)
 
