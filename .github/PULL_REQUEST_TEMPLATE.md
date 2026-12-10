@@ -8,6 +8,7 @@
 ## Branch & Scope
 
 - [ ] Base branch is set to `development`
+- [ ] Updated `VERSION` (if needed) and added a user-facing bullet in `CHANGELOG.md` ([guide](../docs/CHANGELOG.md))
 - [ ] Changes are scoped, atomic, and include tests where applicable
 
 ## Consensus, Security & Privacy Impact

@@ -1,0 +1,14 @@
+# Changelog
+
+## [0.1.0] - 2026-12-10 - Pure-Rust Flux Full Node
+
+Version 0.1.0 introduces the pure-Rust Flux full node with Proof-of-Work, Proof-of-Nodes, FluxNode, and Shielded consensus parity alongside a compact storage engine, interactive terminal UI, Post Quantum Hash Vaults, and fail-closed Tor privacy mode.
+
+### Added
+
+- **Full Mainnet Sync and Storage:** Sync Flux mainnet from genesis to tip with full consensus verification using an embedded pure-Rust LSM database and compact archival flatfiles.
+- **Interactive Terminal UI:** Monitor sync progress, FluxNode status, peers, database metrics, mempool activity, wallet balances, and live logs from the terminal or attached to a background daemon.
+- **Tor Privacy Mode:** Route all outbound peer connections through a local Tor SOCKS5 proxy with per-connection stream isolation, Tor v3 onion support, and strict fail-closed DNS and clearnet leak protections.
+- **Post Quantum Hash Vaults:** Create, recover, and spend standard mainnet-compatible P2SH hash-locked vaults backed by a 24-word recovery seed.
+- **2-of-2 Mobile Multisig:** Pair with compatible mobile multisig signers using either the public relay or the built-in self-hosted relay server.
+- **Drop-In CLI and Telemetry:** Control the node with a drop-in JSON-RPC command-line client, local HTTP dashboard, Prometheus metrics, and ZMQ notifications.
