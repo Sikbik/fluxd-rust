@@ -952,12 +952,35 @@ impl PqVaultStore {
     }
 
     /// Loads `pq_vault.json`, transparently migrating any PQ vaults that previously lived inside
+    /// Read-only view of PQ vaults without mutating `pq_vault.json` or `ssp_vault.json`.
+    /// Propagates parse/IO errors on either file instead of treating corruption as absence.
+    pub fn load_readonly(data_dir: &Path) -> Result<Option<Self>, String> {
+        if let Some(existing) = Self::load(data_dir)? {
+            return Ok(Some(existing));
+        }
+        let Some(ssp) = crate::ssp::SspVaultState::load(data_dir)? else {
+            return Ok(None);
+        };
+        if ssp.pq_vaults.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            version: 1,
+            master_seed_hex: ssp.master_seed_hex,
+            next_single_index: ssp.next_pq_single_index,
+            next_multisig_index: ssp.next_pq_multisig_index,
+            vaults: ssp.pq_vaults,
+        }))
+    }
+
+    /// Loads `pq_vault.json`, transparently migrating any legacy PQ vaults stored inside
     /// `ssp_vault.json` into a dedicated `pq_vault.json` with its own independent 256-bit seed.
+    /// Callers must hold `pq_vault_lock` then `ssp_vault_lock`.
     pub fn load_or_migrate(data_dir: &Path) -> Result<Option<Self>, String> {
         if let Some(existing) = Self::load(data_dir)? {
             return Ok(Some(existing));
         }
-        let Ok(Some(mut ssp)) = crate::ssp::SspVaultState::load(data_dir) else {
+        let Some(mut ssp) = crate::ssp::SspVaultState::load(data_dir)? else {
             return Ok(None);
         };
         if ssp.pq_vaults.is_empty() {
@@ -968,7 +991,7 @@ impl PqVaultStore {
         let mut store = if has_det {
             // Preserve the seed that derived already-created deterministic PQ vaults.
             let mut seed = ssp.master_seed_bytes()?;
-            let mut s = Self::from_seed(&seed)?;
+            let mut s = Self::from_seed_for_recovery(&seed)?;
             seed.zeroize();
             s.next_single_index = ssp.next_pq_single_index;
             s.next_multisig_index = ssp.next_pq_multisig_index;
@@ -982,12 +1005,13 @@ impl PqVaultStore {
         ssp.next_pq_single_index = 0;
         ssp.next_pq_multisig_index = 0;
         store.save(data_dir)?;
-        let _ = ssp.save(data_dir);
+        ssp.save(data_dir)?;
         Ok(Some(store))
     }
 
     /// Loads and unseals `pq_vault.json` using `wallet`, or generates and persists a new store
     /// sealed with `wallet` when encrypted. Never writes plaintext secrets for an encrypted wallet.
+    /// Callers must hold `pq_vault_lock` -> `ssp_vault_lock` -> `wallet`.
     pub fn load_or_create_with_wallet(
         data_dir: &Path,
         wallet: &crate::wallet::Wallet,
@@ -1005,7 +1029,9 @@ impl PqVaultStore {
     }
 
     /// Loads `pq_vault.json`, transparently migrating any legacy PQ vaults from `ssp_vault.json`
-    /// while respecting wallet encryption on both files.
+    /// while respecting wallet encryption on both files. Propagates corrupt/unreadable SSP file
+    /// errors instead of treating them as an absent migration source.
+    /// Callers must hold `pq_vault_lock` -> `ssp_vault_lock` -> `wallet`.
     pub fn load_or_migrate_with_wallet(
         data_dir: &Path,
         wallet: &crate::wallet::Wallet,
@@ -1013,7 +1039,7 @@ impl PqVaultStore {
         if let Some(existing) = Self::load(data_dir)? {
             return Ok(Some(existing));
         }
-        let Ok(Some(mut ssp)) = crate::ssp::SspVaultState::load(data_dir) else {
+        let Some(mut ssp) = crate::ssp::SspVaultState::load(data_dir)? else {
             return Ok(None);
         };
         if ssp.pq_vaults.is_empty() {
@@ -1037,7 +1063,7 @@ impl PqVaultStore {
         ssp.next_pq_single_index = 0;
         ssp.next_pq_multisig_index = 0;
         store.save_with_wallet(data_dir, wallet)?;
-        let _ = ssp.save_with_wallet(data_dir, wallet);
+        ssp.save_with_wallet(data_dir, wallet)?;
         Ok(Some(store))
     }
 
@@ -1707,5 +1733,43 @@ mod tests {
         // Freshly created stores still strictly generate 256-bit (24-word) seeds.
         let fresh = PqVaultStore::generate_new().expect("generate fresh");
         assert_eq!(fresh.mnemonic_24().expect("24 words").len(), 24);
+    }
+
+    #[test]
+    fn corrupt_ssp_vault_blocks_fresh_pq_seed_creation_on_migration() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-pq-corrupt-ssp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ssp_path = crate::ssp::SspVaultState::path_for(&dir);
+        fs::write(&ssp_path, b"{not-valid-json").unwrap();
+
+        assert!(
+            PqVaultStore::load_readonly(&dir).is_err(),
+            "corrupt ssp_vault.json must propagate error in load_readonly"
+        );
+        assert!(
+            PqVaultStore::load_or_migrate(&dir).is_err(),
+            "corrupt ssp_vault.json must block migration instead of returning None"
+        );
+        assert!(
+            !PqVaultStore::path_for(&dir).exists(),
+            "corrupt ssp_vault.json must not cause fresh pq_vault.json creation"
+        );
+
+        let wallet = crate::wallet::Wallet::load_or_create(&dir, Network::Mainnet).unwrap();
+        assert!(
+            PqVaultStore::load_or_create_with_wallet(&dir, &wallet).is_err(),
+            "corrupt ssp_vault.json must block load_or_create_with_wallet"
+        );
+        assert!(!PqVaultStore::path_for(&dir).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

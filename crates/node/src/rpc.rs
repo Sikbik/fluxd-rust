@@ -9924,7 +9924,7 @@ fn resolve_pq_signing_key(
         return Ok(wallet_key);
     }
     let data_dir = guard.data_dir();
-    if let Ok(Some(mut store)) = crate::pq_vault::PqVaultStore::load_or_migrate(&data_dir) {
+    if let Ok(Some(mut store)) = crate::pq_vault::PqVaultStore::load_readonly(&data_dir) {
         store.unseal_with_wallet(&guard)?;
         if let Some(sk) = store.derive_signing_key_for_pubkey(pubkey_bytes, network, hint) {
             return Ok(Some(sk));
@@ -10002,6 +10002,9 @@ fn rpc_createpqvault(
     let _pq_lock = crate::pq_vault::pq_vault_lock()
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
     let mut guard = wallet
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -10265,6 +10268,9 @@ fn record_pq_vault_in_store(
     let _lock = crate::pq_vault::pq_vault_lock()
         .lock()
         .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
     let mut guard = wallet
         .lock()
         .map_err(|_| "wallet lock poisoned".to_string())?;
@@ -10278,6 +10284,9 @@ fn record_pq_vault_in_store(
 
 pub(crate) fn mark_pq_vault_spent_in_store(wallet: &Mutex<Wallet>, address: &str, txid: &str) {
     let Ok(_lock) = crate::pq_vault::pq_vault_lock().lock() else {
+        return;
+    };
+    let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() else {
         return;
     };
     let Ok(guard) = wallet.lock() else {
@@ -10392,11 +10401,27 @@ impl PqVaultBalance {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PqSweepPlan {
+    pub selected_outpoints: Vec<OutPoint>,
+    pub inputs_swept: usize,
+    pub total_utxos: usize,
+    pub remaining_utxos: usize,
+    pub total_in_zat: i64,
+    pub sent_zat: i64,
+    pub fee_zat: i64,
+    pub change_zat: i64,
+    pub dust_absorbed_zat: i64,
+    pub will_archive: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PqSweepOutcome {
     pub txid: String,
     pub sent_zat: i64,
     pub inputs_swept: usize,
+    pub remaining_utxos: usize,
+    pub archived: bool,
 }
 
 pub(crate) fn pq_vault_balances<S: fluxd_storage::KeyValueStore>(
@@ -10442,32 +10467,46 @@ pub(crate) fn pq_vault_balances<S: fluxd_storage::KeyValueStore>(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
+/// Computes the exact inputs, size-scaled fee, change (after dust absorption), and archive
+/// outcome for sweeping a PQ vault record. Shared by both the TUI confirmation preview and the
+/// signing/broadcast path so operators review the exact transaction economics.
+pub(crate) fn plan_pq_vault_sweep<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
     mempool_policy: &MempoolPolicy,
-    mempool_metrics: &MempoolMetrics,
-    fee_estimator: &Mutex<FeeEstimator>,
-    mempool_flags: &ValidationFlags,
-    wallet: &Mutex<Wallet>,
     record: &crate::ssp::PqVaultRecord,
     to_addr: &str,
     amount_zat: Option<i64>,
     fee_zat: i64,
-    chain_params: &ChainParams,
-    tx_announce: &broadcast::Sender<Hash256>,
-) -> Result<PqSweepOutcome, String> {
+    network: Network,
+) -> Result<PqSweepPlan, String> {
+    plan_pq_vault_sweep_internal(
+        chainstate,
+        mempool,
+        mempool_policy,
+        record,
+        to_addr,
+        amount_zat,
+        fee_zat,
+        network,
+    )
+    .map(|(plan, _, _, _)| plan)
+}
+
+fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    record: &crate::ssp::PqVaultRecord,
+    to_addr: &str,
+    amount_zat: Option<i64>,
+    fee_zat: i64,
+    network: Network,
+) -> Result<(PqSweepPlan, Vec<WalletUtxoRow>, Vec<u8>, Vec<u8>), String> {
     if fee_zat < 0 {
         return Err("fee cannot be negative".to_string());
     }
-    {
-        let mut guard = wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?;
-        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-    }
-    let to_script = address_to_script_pubkey(to_addr, chain_params.network)
+    let to_script = address_to_script_pubkey(to_addr, network)
         .map_err(|_| "invalid destination address".to_string())?;
     let redeem_script = bytes_from_hex(&record.redeem_script_hex)
         .ok_or_else(|| "vault has invalid redeem script hex".to_string())?;
@@ -10496,11 +10535,14 @@ pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
         (b.confirmations > 0)
             .cmp(&(a.confirmations > 0))
             .then_with(|| b.value.cmp(&a.value))
+            .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
+            .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
     });
     if spendable.len() > MAX_PQ_SWEEP_INPUTS {
         spendable.truncate(MAX_PQ_SWEEP_INPUTS);
     }
-    let swept_all_utxos = spendable.len() == all_utxo_count;
+    let remaining_utxos = all_utxo_count.saturating_sub(spendable.len());
+    let will_archive = remaining_utxos == 0;
 
     let is_multisig = record.kind == "pq_2of2_multisig";
     let est_input_bytes: i64 = if is_multisig { 390 } else { 220 };
@@ -10522,6 +10564,9 @@ pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
         Some(_) => return Err("amount must be greater than zero".to_string()),
         None => max_send,
     };
+    if send_zat < 546 {
+        return Err("send amount is below dust threshold (0.00000546 FLUX)".to_string());
+    }
     if send_zat
         .checked_add(effective_fee_zat)
         .is_none_or(|t| t > total_in)
@@ -10533,12 +10578,113 @@ pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
+    let raw_change = total_in - send_zat - effective_fee_zat;
+    let (change_zat, dust_absorbed_zat, final_fee_zat) = if raw_change >= 546 {
+        (raw_change, 0, effective_fee_zat)
+    } else {
+        (0, raw_change, effective_fee_zat.saturating_add(raw_change))
+    };
+
+    let plan = PqSweepPlan {
+        selected_outpoints: spendable.iter().map(|u| u.outpoint.clone()).collect(),
+        inputs_swept: spendable.len(),
+        total_utxos: all_utxo_count,
+        remaining_utxos,
+        total_in_zat: total_in,
+        sent_zat: send_zat,
+        fee_zat: final_fee_zat,
+        change_zat,
+        dust_absorbed_zat,
+        will_archive,
+    };
+    Ok((plan, spendable, to_script, redeem_script))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    wallet: &Mutex<Wallet>,
+    record: &crate::ssp::PqVaultRecord,
+    to_addr: &str,
+    amount_zat: Option<i64>,
+    fee_zat: i64,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<PqSweepOutcome, String> {
+    sweep_pq_vault_record_with_plan(
+        chainstate,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        mempool_flags,
+        wallet,
+        record,
+        to_addr,
+        amount_zat,
+        fee_zat,
+        None,
+        chain_params,
+        tx_announce,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    wallet: &Mutex<Wallet>,
+    record: &crate::ssp::PqVaultRecord,
+    to_addr: &str,
+    amount_zat: Option<i64>,
+    fee_zat: i64,
+    expected_plan: Option<&PqSweepPlan>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<PqSweepOutcome, String> {
+    {
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+    }
+    let (plan, spendable, to_script, redeem_script) = plan_pq_vault_sweep_internal(
+        chainstate,
+        mempool,
+        mempool_policy,
+        record,
+        to_addr,
+        amount_zat,
+        fee_zat,
+        chain_params.network,
+    )?;
+    if let Some(expected) = expected_plan {
+        if &plan != expected {
+            return Err(
+                "Vault UTXOs or fee changed since review — please review the updated sweep plan before broadcasting."
+                    .to_string(),
+            );
+        }
+    }
+    let send_zat = plan.sent_zat;
+    let swept_all_utxos = plan.will_archive;
+    let is_multisig = record.kind == "pq_2of2_multisig";
+
     let mut outputs = vec![TxOut {
         value: send_zat,
         script_pubkey: to_script,
     }];
-    let change = total_in - send_zat - effective_fee_zat;
-    if change >= 546 {
+    if plan.change_zat >= 546 {
         let change_addr = {
             let mut guard = wallet
                 .lock()
@@ -10550,7 +10696,7 @@ pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
         let change_script = address_to_script_pubkey(&change_addr, chain_params.network)
             .map_err(|_| "failed to derive change script".to_string())?;
         outputs.push(TxOut {
-            value: change,
+            value: plan.change_zat,
             script_pubkey: change_script,
         });
     }
@@ -10759,6 +10905,8 @@ pub(crate) fn sweep_pq_vault_record<S: fluxd_storage::KeyValueStore>(
         txid: txid_hex,
         sent_zat: send_zat,
         inputs_swept: spendable.len(),
+        remaining_utxos: plan.remaining_utxos,
+        archived: swept_all_utxos,
     })
 }
 
@@ -10815,6 +10963,9 @@ fn rpc_createpqmultisigvault(
         let _pq_lock = crate::pq_vault::pq_vault_lock()
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -11202,6 +11353,9 @@ pub(crate) fn rotate_pq_seed_guarded<S: fluxd_storage::KeyValueStore>(
     let _pq_lock = crate::pq_vault::pq_vault_lock()
         .lock()
         .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
     let mut guard = wallet
         .lock()
         .map_err(|_| "wallet lock poisoned".to_string())?;
@@ -11280,6 +11434,9 @@ fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
         let _pq_lock = crate::pq_vault::pq_vault_lock()
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
@@ -11331,6 +11488,9 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let _pq_lock = crate::pq_vault::pq_vault_lock()
         .lock()
         .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
     let data_dir = {
         let mut guard = wallet
             .lock()
@@ -12334,7 +12494,7 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
     let balance_zat =
         ssp_spendable_balance(chainstate, mempool, &vault, chain_params.network).unwrap_or(0);
 
-    let pq_vaults = crate::pq_vault::PqVaultStore::load_or_migrate(&data_dir)
+    let pq_vaults = crate::pq_vault::PqVaultStore::load_readonly(&data_dir)
         .ok()
         .flatten()
         .map(|s| s.vaults)

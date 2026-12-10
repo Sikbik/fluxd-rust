@@ -650,6 +650,7 @@ enum CliAction {
         endpoint: String,
         data_dir: PathBuf,
         network: Network,
+        proxy: Option<SocketAddr>,
     },
     Simple(cli::SimpleCommand),
     SnapshotInspect(PathBuf),
@@ -1978,7 +1979,16 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             endpoint,
             data_dir,
             network,
+            proxy,
         } => {
+            if let Some(proxy_addr) = proxy {
+                let _ = P2P_PROXY.set(proxy_addr);
+                if !tui::is_loopback_endpoint(&endpoint) {
+                    return Err(format!(
+                        "Refusing clearnet --tui-attach to non-loopback endpoint '{endpoint}' while Tor/proxy privacy mode ({proxy_addr}) is enabled. Attach to a loopback address or tunnel over SSH."
+                    ));
+                }
+            }
             tui::run_remote_tui(endpoint, data_dir, network)?;
             Ok(())
         }
@@ -1987,6 +1997,13 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
                 if let Some(probe_addr) =
                     discover_local_dashboard_addr(&config.data_dir, config.dashboard_addr)
                 {
+                    if let Some(proxy_addr) = config.proxy.or_else(|| {
+                        config.tor.then(|| {
+                            SocketAddr::from(([127, 0, 0, 1], socks5::DEFAULT_TOR_SOCKS_PORTS[0]))
+                        })
+                    }) {
+                        let _ = P2P_PROXY.set(proxy_addr);
+                    }
                     tui::run_remote_tui(
                         format!("http://{probe_addr}"),
                         config.data_dir,
@@ -12707,6 +12724,31 @@ where
     }
     let data_dir_for_attach = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
     if let Some(endpoint) = tui_attach {
+        let mut attach_proxy = proxy;
+        let mut attach_tor = tor;
+        if !proxy_set && !tor_set {
+            let attach_conf = conf_path
+                .clone()
+                .unwrap_or_else(|| data_dir_for_attach.join("flux.conf"));
+            if let Ok(Some(conf)) = load_flux_conf(&attach_conf) {
+                if let Some(raw) = conf.get("proxy").and_then(|v| v.last()) {
+                    if let Ok(parsed) = raw.trim().parse::<SocketAddr>() {
+                        attach_proxy = Some(parsed);
+                    }
+                }
+                if attach_proxy.is_none() {
+                    if let Some(raw) = conf.get("tor").and_then(|v| v.last()) {
+                        if matches!(parse_conf_bool(raw), Some(true)) {
+                            attach_tor = true;
+                        }
+                    }
+                }
+            }
+        }
+        let resolved_attach_proxy = attach_proxy.or_else(|| {
+            attach_tor
+                .then(|| SocketAddr::from(([127, 0, 0, 1], socks5::DEFAULT_TOR_SOCKS_PORTS[0])))
+        });
         logging::init(logging::LogConfig {
             level: log_level,
             format: log_format,
@@ -12716,6 +12758,7 @@ where
             endpoint,
             data_dir: data_dir_for_attach,
             network,
+            proxy: resolved_attach_proxy,
         });
     }
 

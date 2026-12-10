@@ -311,7 +311,7 @@ fn extract_relay_url_host(url: &str) -> Option<&str> {
     }
 }
 
-fn ensure_relay_allowed_under_proxy_with_flag(
+pub(crate) fn ensure_relay_allowed_under_proxy_with_flag(
     base_url: &str,
     proxy_active: bool,
 ) -> Result<(), String> {
