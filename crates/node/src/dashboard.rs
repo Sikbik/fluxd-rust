@@ -324,12 +324,15 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 user_agent: String,
                 bytes_recv: u64,
                 bytes_sent: u64,
+                transport_protocol_type: &'static str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                v2_session_id: Option<String>,
             }
             let peers = peer_registry.snapshot();
             let view = peers
                 .into_iter()
                 .map(|peer| PeerInfoView {
-                    addr: peer.addr.to_string(),
+                    addr: peer.display_addr(),
                     kind: match peer.kind {
                         PeerKind::Block => "block",
                         PeerKind::Header => "header",
@@ -342,6 +345,8 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                     user_agent: peer.user_agent,
                     bytes_recv: peer.bytes_recv,
                     bytes_sent: peer.bytes_sent,
+                    transport_protocol_type: peer.transport_protocol.as_str(),
+                    v2_session_id: peer.v2_session_id,
                 })
                 .collect::<Vec<_>>();
             match serde_json::to_string(&view) {

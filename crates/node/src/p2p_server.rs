@@ -18,14 +18,15 @@ use tokio::time::{timeout, Duration};
 
 use crate::mempool;
 use crate::p2p::{
-    build_addr_payload, build_addrv2_payload, build_blocktxn_payload, build_cfcheckpt_payload,
-    build_cfheaders_payload, build_cfilter_payload, build_cmpctblock_payload,
-    build_cmpheaders_payload, build_headers_payload, build_inv_payload,
-    build_tor_v3_addrv2_payload, parse_addr, parse_addrv2_full, parse_feefilter, parse_getblocktxn,
-    parse_getcfcheckpt, parse_getcfheaders, parse_getcfilters, parse_getheaders, parse_inv,
-    parse_reject, parse_sendcmpct, CFCheckpt, CFHeaders, CFilter, Peer, PeerKind,
+    build_addr_entries_payload, build_addrv2_entries_payload, build_blocktxn_payload,
+    build_cfcheckpt_payload, build_cfheaders_payload, build_cfilter_payload,
+    build_cmpctblock_payload, build_cmpheaders_payload, build_headers_payload, build_inv_payload,
+    build_tor_v3_addrv2_payload, parse_addr_with_services, parse_addrv2_full, parse_feefilter,
+    parse_getblocktxn, parse_getcfcheckpt, parse_getcfheaders, parse_getcfilters, parse_getheaders,
+    parse_inv, parse_reject, parse_sendcmpct, CFCheckpt, CFHeaders, CFilter, Peer, PeerKind,
     BIP157_CFCHECKPT_INTERVAL, BIP157_FILTER_TYPE_BASIC, BIP157_MAX_CFHEADERS_RANGE,
     BIP157_MAX_CFILTERS_RANGE, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
+    NODE_P2P_V2,
 };
 use crate::stats::MempoolMetrics;
 
@@ -448,23 +449,38 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     block_announce: broadcast::Sender<Hash256>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let mut peer = Peer::from_inbound(
+    let v2_enabled = peer_registry.v2_transport_enabled();
+    let v2_only = peer_registry.v2_only();
+    let handshake_timeout = Duration::from_secs(crate::DEFAULT_HANDSHAKE_TIMEOUT_SECS);
+    let mut peer = Peer::accept_inbound(
         stream,
         remote_addr,
         magic,
         PeerKind::Relay,
         peer_registry,
         net_totals,
-    );
+        v2_enabled,
+        v2_only,
+        handshake_timeout,
+    )
+    .await
+    .map_err(|err| format!("transport handshake failed: {err}"))?;
 
     let start_height = crate::start_height(chainstate.as_ref()).unwrap_or(0);
-    let handshake = timeout(
-        Duration::from_secs(crate::DEFAULT_HANDSHAKE_TIMEOUT_SECS),
-        peer.handshake(start_height),
-    )
-    .await;
+    let handshake = timeout(handshake_timeout, peer.handshake(start_height)).await;
     match handshake {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            log_debug!(
+                "Inbound peer {} connected (transport {}{} ver {} ua {})",
+                remote_addr,
+                peer.transport_protocol().as_str(),
+                peer.v2_session_id_prefix()
+                    .map(|sid| format!(" sid={sid}"))
+                    .unwrap_or_default(),
+                peer.remote_version(),
+                peer.remote_user_agent(),
+            );
+        }
         Ok(Err(err)) => return Err(format!("handshake failed: {err}")),
         Err(_) => return Err("handshake timed out".to_string()),
     }
@@ -681,27 +697,32 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                     return Ok(());
                 }
             }
-            let mut sample = addr_book.sample(MAX_INBOUND_ADDR);
+            let mut sample = addr_book.sample_with_services(MAX_INBOUND_ADDR);
             if sample.len() > MAX_INBOUND_ADDR {
                 sample.truncate(MAX_INBOUND_ADDR);
             }
             if peer.wants_addrv2() {
-                let payload = build_addrv2_payload(&sample, now);
+                let payload = build_addrv2_entries_payload(&sample, now);
                 send_message_limited(peer, limiter, "addrv2", &payload).await?;
             } else {
-                let payload = build_addr_payload(&sample, now);
+                let payload = build_addr_entries_payload(&sample, now);
                 send_message_limited(peer, limiter, "addr", &payload).await?;
             }
         }
-        "addr" => match parse_addr(payload) {
+        "addr" => match parse_addr_with_services(payload) {
             Ok(addrs) => {
-                let mut routable: Vec<SocketAddr> = addrs
+                let mut routable: Vec<(SocketAddr, u64)> = addrs
                     .into_iter()
-                    .filter(|addr| crate::is_routable_peer_addr(*addr, params.default_port))
+                    .filter(|(addr, _)| crate::is_routable_peer_addr(*addr, params.default_port))
                     .collect();
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
-                let inserted = addr_book.insert_many(routable);
+                for &(addr, services) in &routable {
+                    if (services & NODE_P2P_V2) != 0 {
+                        peer.note_peer_v2_capable(addr);
+                    }
+                }
+                let inserted = addr_book.insert_many_with_services(routable);
                 if inserted > 0 {
                     log_debug!(
                         "Addr discovery: learned {} addrs from {} (inbound)",
@@ -716,14 +737,19 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
         },
         "addrv2" => match parse_addrv2_full(payload) {
             Ok(parsed) => {
-                let mut routable: Vec<SocketAddr> = parsed
-                    .clearnet
+                let mut routable: Vec<(SocketAddr, u64)> = parsed
+                    .clearnet_with_services
                     .into_iter()
-                    .filter(|addr| crate::is_routable_peer_addr(*addr, params.default_port))
+                    .filter(|(addr, _)| crate::is_routable_peer_addr(*addr, params.default_port))
                     .collect();
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
-                let inserted = addr_book.insert_many(routable);
+                for &(addr, services) in &routable {
+                    if (services & NODE_P2P_V2) != 0 {
+                        peer.note_peer_v2_capable(addr);
+                    }
+                }
+                let inserted = addr_book.insert_many_with_services(routable);
                 if inserted > 0 {
                     log_debug!(
                         "Addr discovery: learned {} addrv2 addrs from {} (inbound)",

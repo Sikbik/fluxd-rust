@@ -2,18 +2,26 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
 use fluxd_consensus::constants::{PROTOCOL_VERSION, SENDHEADERS_VERSION};
 use fluxd_primitives::block::{BlockHeader, CompactBlockHeader};
 use fluxd_primitives::compact_block::{BlockTransactions, BlockTransactionsRequest, CompactBlock};
 use fluxd_primitives::encoding::{Decoder, Encoder};
 use fluxd_primitives::hash::sha256d;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{timeout, timeout_at, Duration, Instant};
+use tokio::time::{timeout_at, Duration, Instant};
+
+pub use crate::bip324_transport::{
+    P2pTransport, TransportPreference, TransportVersion, NODE_P2P_V2,
+};
+use crate::bip324_transport::{
+    V2_PROBE_TIMEOUT_SECS, V2_PROXY_HANDSHAKE_TIMEOUT_SECS, V2_STRICT_HANDSHAKE_TIMEOUT_SECS,
+    V2_STRICT_PROXY_HANDSHAKE_TIMEOUT_SECS,
+};
 
 const MAX_PAYLOAD_SIZE: usize = 4 * 1024 * 1024;
+#[cfg(test)]
 const MAX_BLOCK_PAYLOAD_SIZE: usize = 2_000_000 + 4_096;
 const MAX_HANDSHAKE_PAYLOAD_SIZE: usize = 64 * 1024;
 const MAX_HEADERS_RESULTS: usize = 160;
@@ -21,9 +29,8 @@ pub const MAX_CMPHEADERS_RESULTS: usize = 2000;
 const MAX_ADDR_RESULTS: usize = 1000;
 const MAX_INV_RESULTS: usize = 50_000;
 const MIN_PEER_PROTO_VERSION: i32 = 170_002;
+#[cfg(test)]
 const READ_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
-const READ_BUF_COMPACT_THRESHOLD: usize = 64 * 1024;
-const READ_BUF_CHUNK_RESERVE: usize = 64 * 1024;
 pub const NODE_NETWORK: u64 = 1;
 /// BIP 157 compact block filter serving bit (1 << 6).
 pub const NODE_COMPACT_FILTERS: u64 = 1 << 6;
@@ -42,11 +49,13 @@ pub const MSG_TX: u32 = 1;
 pub const MSG_BLOCK: u32 = 2;
 /// Flux v9.1.0 BIP 152 compact block inv type (11; type 4 is MSG_SPORK on Flux).
 pub const MSG_CMPCT_BLOCK: u32 = 11;
-const SEND_TIMEOUT_SECS: u64 = 10;
 const SOCKS5_CONNECT_TIMEOUT_SECS: u64 = 30;
 const HANDSHAKE_READ_TIMEOUT_SECS: u64 = 30;
 const MAX_SUBVERSION_LENGTH: usize = 256;
 const MAX_RECENT_LOCAL_NONCES: usize = 256;
+const MAX_V1_FALLBACK_CACHE: usize = 4096;
+const MAX_V2_HINT_CACHE: usize = 4096;
+const V1_FALLBACK_TTL_SECS: u64 = 3600;
 pub const USER_AGENT: &str = concat!("/FluxdRust:", env!("CARGO_PKG_VERSION"), "/");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +63,13 @@ pub enum PeerKind {
     Block,
     Header,
     Relay,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerTransportSummary {
+    pub total: usize,
+    pub v1: usize,
+    pub v2: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +87,8 @@ pub struct PeerInfoSnapshot {
     pub last_recv: SystemTime,
     pub bytes_sent: u64,
     pub bytes_recv: u64,
+    pub transport_protocol: TransportVersion,
+    pub v2_session_id: Option<String>,
 }
 
 impl PeerInfoSnapshot {
@@ -96,15 +114,20 @@ struct PeerEntry {
     last_recv: SystemTime,
     bytes_sent: u64,
     bytes_recv: u64,
+    transport_protocol: TransportVersion,
+    v2_session_id: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct PeerRegistry {
     next_id: AtomicU64,
     local_services: u64,
+    v2_only: bool,
     recent_local_nonces: Mutex<VecDeque<u64>>,
     peers: Mutex<HashMap<u64, PeerEntry>>,
     disconnect_requests: Mutex<HashSet<SocketAddr>>,
+    v1_only_peers: Mutex<HashMap<SocketAddr, StdInstant>>,
+    v2_hint_peers: Mutex<HashSet<SocketAddr>>,
 }
 
 impl Default for PeerRegistry {
@@ -115,17 +138,117 @@ impl Default for PeerRegistry {
 
 impl PeerRegistry {
     pub fn new_with_services(local_services: u64) -> Self {
+        Self::new_with_transport(local_services, false)
+    }
+
+    pub fn new_with_transport(mut local_services: u64, v2_only: bool) -> Self {
+        if v2_only {
+            local_services |= NODE_P2P_V2;
+        }
         Self {
             next_id: AtomicU64::new(0),
             local_services,
+            v2_only,
             recent_local_nonces: Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOCAL_NONCES)),
             peers: Mutex::new(HashMap::new()),
             disconnect_requests: Mutex::new(HashSet::new()),
+            v1_only_peers: Mutex::new(HashMap::new()),
+            v2_hint_peers: Mutex::new(HashSet::new()),
         }
     }
 
     pub fn local_services(&self) -> u64 {
         self.local_services
+    }
+
+    pub fn v2_transport_enabled(&self) -> bool {
+        (self.local_services & NODE_P2P_V2) != 0
+    }
+
+    pub fn v2_only(&self) -> bool {
+        self.v2_only
+    }
+
+    /// Marks `addr` as legacy v1-only (e.g. after a clean opportunistic v2 fallback) without
+    /// banning or penalizing the peer.
+    pub fn mark_peer_v1_only(&self, addr: SocketAddr) {
+        let now = StdInstant::now();
+        if let Ok(mut cache) = self.v1_only_peers.lock() {
+            let ttl = Duration::from_secs(V1_FALLBACK_TTL_SECS);
+            if !cache.contains_key(&addr) && cache.len() >= MAX_V1_FALLBACK_CACHE {
+                cache.retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
+                if cache.len() >= MAX_V1_FALLBACK_CACHE {
+                    if let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, ts)| *ts)
+                        .map(|(peer, _)| *peer)
+                    {
+                        cache.remove(&oldest);
+                    }
+                }
+            }
+            cache.insert(addr, now);
+        }
+        if let Ok(mut hints) = self.v2_hint_peers.lock() {
+            hints.remove(&addr);
+        }
+    }
+
+    pub fn clear_peer_v1_only(&self, addr: SocketAddr) {
+        if let Ok(mut cache) = self.v1_only_peers.lock() {
+            cache.remove(&addr);
+        }
+    }
+
+    pub fn is_peer_v1_only(&self, addr: SocketAddr) -> bool {
+        let now = StdInstant::now();
+        let ttl = Duration::from_secs(V1_FALLBACK_TTL_SECS);
+        let Ok(mut cache) = self.v1_only_peers.lock() else {
+            return false;
+        };
+        match cache.get(&addr).copied() {
+            Some(ts) if now.saturating_duration_since(ts) < ttl => true,
+            Some(_) => {
+                cache.remove(&addr);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Records a hint that `addr` may support BIP 324 v2 (from `NODE_P2P_V2` service flags,
+    /// `peers.json`, `addr`/`addrv2` gossip, or manual `--addnode`/`--header-peer` config).
+    pub fn note_peer_v2_capable(&self, addr: SocketAddr) {
+        if self.is_peer_v1_only(addr) {
+            return;
+        }
+        if let Ok(mut hints) = self.v2_hint_peers.lock() {
+            if hints.len() >= MAX_V2_HINT_CACHE && !hints.contains(&addr) {
+                return;
+            }
+            hints.insert(addr);
+        }
+    }
+
+    /// Resolves the outbound transport preference for `addr` based on local flags, known
+    /// `NODE_P2P_V2` hints, and the v1-only fallback cache.
+    pub fn outbound_transport_preference(&self, addr: SocketAddr) -> TransportPreference {
+        if self.v2_only {
+            return TransportPreference::V2Only;
+        }
+        if !self.v2_transport_enabled() || self.is_peer_v1_only(addr) {
+            return TransportPreference::V1Only;
+        }
+        let hinted = self
+            .v2_hint_peers
+            .lock()
+            .map(|hints| hints.contains(&addr))
+            .unwrap_or(false);
+        if hinted {
+            TransportPreference::V2WithV1Fallback
+        } else {
+            TransportPreference::V1Only
+        }
     }
 
     pub fn generate_local_nonce(&self) -> u64 {
@@ -159,6 +282,8 @@ impl PeerRegistry {
         remote_host: Option<String>,
         kind: PeerKind,
         inbound: bool,
+        transport_protocol: TransportVersion,
+        v2_session_id: Option<String>,
     ) -> u64 {
         let now = SystemTime::now();
         let entry = PeerEntry {
@@ -175,6 +300,8 @@ impl PeerRegistry {
             last_recv: now,
             bytes_sent: 0,
             bytes_recv: 0,
+            transport_protocol,
+            v2_session_id,
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut peers) = self.peers.lock() {
@@ -198,7 +325,7 @@ impl PeerRegistry {
 
     #[cfg(test)]
     pub fn register(&self, addr: SocketAddr, kind: PeerKind) -> u64 {
-        self.register_internal(addr, None, kind, false)
+        self.register_internal(addr, None, kind, false, TransportVersion::V1, None)
     }
 
     pub fn register_with_host(
@@ -206,12 +333,42 @@ impl PeerRegistry {
         addr: SocketAddr,
         remote_host: Option<String>,
         kind: PeerKind,
+        transport_protocol: TransportVersion,
+        v2_session_id: Option<String>,
     ) -> u64 {
-        self.register_internal(addr, remote_host, kind, false)
+        self.register_internal(
+            addr,
+            remote_host,
+            kind,
+            false,
+            transport_protocol,
+            v2_session_id,
+        )
     }
 
-    pub fn register_inbound(&self, addr: SocketAddr, kind: PeerKind) -> u64 {
-        self.register_internal(addr, None, kind, true)
+    pub fn register_inbound(
+        &self,
+        addr: SocketAddr,
+        kind: PeerKind,
+        transport_protocol: TransportVersion,
+        v2_session_id: Option<String>,
+    ) -> u64 {
+        self.register_internal(addr, None, kind, true, transport_protocol, v2_session_id)
+    }
+
+    #[cfg(test)]
+    pub fn update_transport(
+        &self,
+        id: u64,
+        transport_protocol: TransportVersion,
+        v2_session_id: Option<String>,
+    ) {
+        if let Ok(mut peers) = self.peers.lock() {
+            if let Some(entry) = peers.get_mut(&id) {
+                entry.transport_protocol = transport_protocol;
+                entry.v2_session_id = v2_session_id;
+            }
+        }
     }
 
     pub fn update_version(
@@ -276,6 +433,24 @@ impl PeerRegistry {
         self.peers.lock().map(|peers| peers.len()).unwrap_or(0)
     }
 
+    pub fn transport_summary(&self) -> PeerTransportSummary {
+        let Ok(peers) = self.peers.lock() else {
+            return PeerTransportSummary::default();
+        };
+        let mut v2 = 0usize;
+        for entry in peers.values() {
+            if entry.transport_protocol == TransportVersion::V2 {
+                v2 += 1;
+            }
+        }
+        let total = peers.len();
+        PeerTransportSummary {
+            total,
+            v1: total.saturating_sub(v2),
+            v2,
+        }
+    }
+
     pub fn snapshot(&self) -> Vec<PeerInfoSnapshot> {
         let peers = match self.peers.lock() {
             Ok(peers) => peers,
@@ -298,6 +473,8 @@ impl PeerRegistry {
                 last_recv: entry.last_recv,
                 bytes_sent: entry.bytes_sent,
                 bytes_recv: entry.bytes_recv,
+                transport_protocol: entry.transport_protocol,
+                v2_session_id: entry.v2_session_id,
             })
             .collect()
     }
@@ -352,9 +529,7 @@ impl NetTotals {
 }
 
 pub struct Peer {
-    stream: TcpStream,
-    read_buf: Vec<u8>,
-    read_pos: usize,
+    transport: P2pTransport,
     magic: [u8; 4],
     remote_height: i32,
     remote_version: i32,
@@ -483,10 +658,33 @@ pub(crate) fn is_unsafe_terminal_char(ch: char) -> bool {
         )
 }
 
+async fn open_outbound_tcp(
+    addr: SocketAddr,
+    proxy: Option<SocketAddr>,
+) -> Result<(TcpStream, bool), String> {
+    match proxy {
+        Some(proxy_addr) => Ok((
+            crate::socks5::connect_via_socks5_addr(
+                proxy_addr,
+                addr,
+                Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
+            )
+            .await?,
+            true,
+        )),
+        None => Ok((
+            TcpStream::connect(addr)
+                .await
+                .map_err(|err| err.to_string())?,
+            false,
+        )),
+    }
+}
+
 impl Peer {
     #[allow(clippy::too_many_arguments)]
-    fn from_outbound_stream(
-        stream: TcpStream,
+    fn from_outbound_transport(
+        transport: P2pTransport,
         addr: SocketAddr,
         remote_host: Option<String>,
         via_proxy: bool,
@@ -495,13 +693,18 @@ impl Peer {
         registry: Arc<PeerRegistry>,
         net_totals: Arc<NetTotals>,
     ) -> Self {
-        let _ = stream.set_nodelay(true);
+        transport.set_nodelay(true);
+        let protocol = transport.protocol_version();
+        let session_prefix = transport.session_id_prefix();
+        if protocol == TransportVersion::V2 {
+            registry.clear_peer_v1_only(addr);
+            registry.note_peer_v2_capable(addr);
+        }
         net_totals.inc_connections();
-        let registry_id = registry.register_with_host(addr, remote_host.clone(), kind);
+        let registry_id =
+            registry.register_with_host(addr, remote_host.clone(), kind, protocol, session_prefix);
         Self {
-            stream,
-            read_buf: Vec::new(),
-            read_pos: 0,
+            transport,
             magic,
             remote_height: -1,
             remote_version: 0,
@@ -520,94 +723,22 @@ impl Peer {
         }
     }
 
-    #[cfg(test)]
-    pub async fn connect(
-        addr: SocketAddr,
-        magic: [u8; 4],
-        kind: PeerKind,
-        registry: Arc<PeerRegistry>,
-        net_totals: Arc<NetTotals>,
-    ) -> Result<Self, String> {
-        Self::connect_with_proxy(addr, None, magic, kind, registry, net_totals).await
-    }
-
-    pub async fn connect_with_proxy(
-        addr: SocketAddr,
-        proxy: Option<SocketAddr>,
-        magic: [u8; 4],
-        kind: PeerKind,
-        registry: Arc<PeerRegistry>,
-        net_totals: Arc<NetTotals>,
-    ) -> Result<Self, String> {
-        let (stream, via_proxy) = match proxy {
-            Some(proxy_addr) => (
-                crate::socks5::connect_via_socks5_addr(
-                    proxy_addr,
-                    addr,
-                    Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
-                )
-                .await?,
-                true,
-            ),
-            None => (
-                TcpStream::connect(addr)
-                    .await
-                    .map_err(|err| err.to_string())?,
-                false,
-            ),
-        };
-        Ok(Self::from_outbound_stream(
-            stream, addr, None, via_proxy, magic, kind, registry, net_totals,
-        ))
-    }
-
-    pub async fn connect_onion(
-        onion_host: &str,
-        port: u16,
-        proxy: SocketAddr,
-        magic: [u8; 4],
-        kind: PeerKind,
-        registry: Arc<PeerRegistry>,
-        net_totals: Arc<NetTotals>,
-    ) -> Result<Self, String> {
-        let (host, effective_port) = parse_onion_v3_endpoint(onion_host, port)
-            .ok_or_else(|| format!("invalid .onion v3 endpoint '{onion_host}'"))?;
-        let stream = crate::socks5::connect_via_socks5_host(
-            proxy,
-            &host,
-            effective_port,
-            Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
-        )
-        .await?;
-        let synthetic_addr = synthetic_onion_socket_addr(&host, effective_port);
-        let display_host = format!("{host}:{effective_port}");
-        Ok(Self::from_outbound_stream(
-            stream,
-            synthetic_addr,
-            Some(display_host),
-            true,
-            magic,
-            kind,
-            registry,
-            net_totals,
-        ))
-    }
-
-    pub fn from_inbound(
-        stream: TcpStream,
+    #[allow(clippy::too_many_arguments)]
+    fn from_inbound_transport(
+        transport: P2pTransport,
         addr: SocketAddr,
         magic: [u8; 4],
         kind: PeerKind,
         registry: Arc<PeerRegistry>,
         net_totals: Arc<NetTotals>,
     ) -> Self {
-        let _ = stream.set_nodelay(true);
+        transport.set_nodelay(true);
+        let protocol = transport.protocol_version();
+        let session_prefix = transport.session_id_prefix();
         net_totals.inc_connections();
-        let registry_id = registry.register_inbound(addr, kind);
+        let registry_id = registry.register_inbound(addr, kind, protocol, session_prefix);
         Self {
-            stream,
-            read_buf: Vec::new(),
-            read_pos: 0,
+            transport,
             magic,
             remote_height: -1,
             remote_version: 0,
@@ -626,35 +757,260 @@ impl Peer {
         }
     }
 
-    pub async fn send_message(&mut self, command: &str, payload: &[u8]) -> Result<(), String> {
-        let mut header = Vec::with_capacity(24 + payload.len());
-        header.extend_from_slice(&self.magic);
-        let mut command_bytes = [0u8; 12];
-        let cmd = command.as_bytes();
-        if cmd.len() > 12 {
-            return Err("command too long".to_string());
-        }
-        command_bytes[..cmd.len()].copy_from_slice(cmd);
-        header.extend_from_slice(&command_bytes);
-        header.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        let checksum = sha256d(payload);
-        header.extend_from_slice(&checksum[..4]);
-        header.extend_from_slice(payload);
-        timeout(
-            Duration::from_secs(SEND_TIMEOUT_SECS),
-            self.stream.write_all(&header),
+    #[cfg(test)]
+    pub async fn connect(
+        addr: SocketAddr,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+    ) -> Result<Self, String> {
+        Self::connect_with_proxy(addr, None, magic, kind, registry, net_totals).await
+    }
+
+    #[cfg(test)]
+    pub async fn connect_with_proxy(
+        addr: SocketAddr,
+        proxy: Option<SocketAddr>,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+    ) -> Result<Self, String> {
+        Self::connect_with_transport(
+            addr,
+            proxy,
+            magic,
+            kind,
+            registry,
+            net_totals,
+            TransportPreference::V1Only,
         )
         .await
-        .map_err(|_| "peer write timed out".to_string())?
-        .map_err(|err| err.to_string())?;
-        self.net_totals.add_sent(header.len());
-        self.registry.note_send(self.registry_id, header.len());
+    }
+
+    /// Connects to an outbound peer (directly or via SOCKS5/Tor proxy) using the requested
+    /// BIP 324 transport preference. In `V2WithV1Fallback` mode, if the v2 handshake fails
+    /// cleanly because the remote peer is legacy v1 (e.g. C++ `fluxd`), marks the peer as
+    /// v1-only in `registry` and immediately reconnects in v1 cleartext without banning or
+    /// penalizing the peer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with_transport(
+        addr: SocketAddr,
+        proxy: Option<SocketAddr>,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+        preference: TransportPreference,
+    ) -> Result<Self, String> {
+        let effective_pref = match preference {
+            TransportPreference::V2WithV1Fallback if registry.is_peer_v1_only(addr) => {
+                TransportPreference::V1Only
+            }
+            other => other,
+        };
+        let (stream, via_proxy) = open_outbound_tcp(addr, proxy).await?;
+        let transport = match effective_pref {
+            TransportPreference::V1Only => P2pTransport::from_v1(stream),
+            TransportPreference::V2Only => {
+                let timeout_secs = if via_proxy {
+                    V2_STRICT_PROXY_HANDSHAKE_TIMEOUT_SECS
+                } else {
+                    V2_STRICT_HANDSHAKE_TIMEOUT_SECS
+                };
+                P2pTransport::connect_v2(stream, magic, Duration::from_secs(timeout_secs))
+                    .await
+                    .map_err(|err| format!("BIP 324 v2 handshake failed: {err}"))?
+            }
+            TransportPreference::V2WithV1Fallback => {
+                let timeout_secs = if via_proxy {
+                    V2_PROXY_HANDSHAKE_TIMEOUT_SECS
+                } else {
+                    V2_PROBE_TIMEOUT_SECS
+                };
+                match P2pTransport::connect_v2(stream, magic, Duration::from_secs(timeout_secs))
+                    .await
+                {
+                    Ok(transport) => transport,
+                    Err(err) if err.allows_v1_fallback() => {
+                        registry.mark_peer_v1_only(addr);
+                        log_debug!(
+                            "BIP 324 v2 handshake with {addr} fell back to v1 cleartext ({err})"
+                        );
+                        let (fallback_stream, _) = open_outbound_tcp(addr, proxy).await?;
+                        P2pTransport::from_v1(fallback_stream)
+                    }
+                    Err(err) => return Err(format!("BIP 324 v2 handshake failed: {err}")),
+                }
+            }
+        };
+        Ok(Self::from_outbound_transport(
+            transport, addr, None, via_proxy, magic, kind, registry, net_totals,
+        ))
+    }
+
+    #[cfg(test)]
+    pub async fn connect_onion(
+        onion_host: &str,
+        port: u16,
+        proxy: SocketAddr,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+    ) -> Result<Self, String> {
+        Self::connect_onion_with_transport(
+            onion_host,
+            port,
+            proxy,
+            magic,
+            kind,
+            registry,
+            net_totals,
+            TransportPreference::V1Only,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_onion_with_transport(
+        onion_host: &str,
+        port: u16,
+        proxy: SocketAddr,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+        preference: TransportPreference,
+    ) -> Result<Self, String> {
+        let (host, effective_port) = parse_onion_v3_endpoint(onion_host, port)
+            .ok_or_else(|| format!("invalid .onion v3 endpoint '{onion_host}'"))?;
+        let synthetic_addr = synthetic_onion_socket_addr(&host, effective_port);
+        let display_host = format!("{host}:{effective_port}");
+        let effective_pref = match preference {
+            TransportPreference::V2WithV1Fallback if registry.is_peer_v1_only(synthetic_addr) => {
+                TransportPreference::V1Only
+            }
+            other => other,
+        };
+
+        let stream = crate::socks5::connect_via_socks5_host(
+            proxy,
+            &host,
+            effective_port,
+            Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
+        )
+        .await?;
+        let transport = match effective_pref {
+            TransportPreference::V1Only => P2pTransport::from_v1(stream),
+            TransportPreference::V2Only => P2pTransport::connect_v2(
+                stream,
+                magic,
+                Duration::from_secs(V2_STRICT_PROXY_HANDSHAKE_TIMEOUT_SECS),
+            )
+            .await
+            .map_err(|err| format!("BIP 324 v2 handshake failed: {err}"))?,
+            TransportPreference::V2WithV1Fallback => {
+                match P2pTransport::connect_v2(
+                    stream,
+                    magic,
+                    Duration::from_secs(V2_PROXY_HANDSHAKE_TIMEOUT_SECS),
+                )
+                .await
+                {
+                    Ok(transport) => transport,
+                    Err(err) if err.allows_v1_fallback() => {
+                        registry.mark_peer_v1_only(synthetic_addr);
+                        log_debug!(
+                            "BIP 324 v2 handshake with {display_host} fell back to v1 cleartext ({err})"
+                        );
+                        let fallback_stream = crate::socks5::connect_via_socks5_host(
+                            proxy,
+                            &host,
+                            effective_port,
+                            Duration::from_secs(SOCKS5_CONNECT_TIMEOUT_SECS),
+                        )
+                        .await?;
+                        P2pTransport::from_v1(fallback_stream)
+                    }
+                    Err(err) => return Err(format!("BIP 324 v2 handshake failed: {err}")),
+                }
+            }
+        };
+        Ok(Self::from_outbound_transport(
+            transport,
+            synthetic_addr,
+            Some(display_host),
+            true,
+            magic,
+            kind,
+            registry,
+            net_totals,
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn from_inbound(
+        stream: TcpStream,
+        addr: SocketAddr,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+    ) -> Self {
+        Self::from_inbound_transport(
+            P2pTransport::from_v1(stream),
+            addr,
+            magic,
+            kind,
+            registry,
+            net_totals,
+        )
+    }
+
+    /// Accepts an inbound TCP connection, automatically detecting v1 cleartext (network magic)
+    /// vs BIP 324 v2 encrypted handshake.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_inbound(
+        stream: TcpStream,
+        addr: SocketAddr,
+        magic: [u8; 4],
+        kind: PeerKind,
+        registry: Arc<PeerRegistry>,
+        net_totals: Arc<NetTotals>,
+        v2_enabled: bool,
+        v2_only: bool,
+        handshake_timeout: Duration,
+    ) -> Result<Self, String> {
+        let transport =
+            P2pTransport::accept(stream, magic, v2_enabled, v2_only, handshake_timeout).await?;
+        Ok(Self::from_inbound_transport(
+            transport, addr, magic, kind, registry, net_totals,
+        ))
+    }
+
+    pub async fn send_message(&mut self, command: &str, payload: &[u8]) -> Result<(), String> {
+        let wire_len = self
+            .transport
+            .write_message(self.magic, command, payload)
+            .await?;
+        self.net_totals.add_sent(wire_len);
+        self.registry.note_send(self.registry_id, wire_len);
         Ok(())
     }
 
-    /// Cancel-safe P2P frame reader backed by `self.read_buf` + `self.read_pos`.
+    #[cfg(test)]
+    pub async fn send_decoy(&mut self, payload: &[u8]) -> Result<(), String> {
+        let wire_len = self.transport.write_decoy(payload).await?;
+        self.net_totals.add_sent(wire_len);
+        self.registry.note_send(self.registry_id, wire_len);
+        Ok(())
+    }
+
+    /// Cancel-safe P2P frame reader backed by `P2pTransport` (v1 cleartext or BIP 324 v2).
     /// Dropping the returned future mid-frame (e.g. inside `tokio::select!` or `timeout`)
-    /// preserves any partial bytes already read from the TCP stream without `O(N)` front-drains.
+    /// preserves any partial bytes already read from the TCP stream without desyncing v2 ciphers.
     pub async fn read_message(&mut self) -> Result<(String, Vec<u8>), String> {
         self.read_message_with_cap(MAX_PAYLOAD_SIZE).await
     }
@@ -663,102 +1019,13 @@ impl Peer {
         &mut self,
         max_payload: usize,
     ) -> Result<(String, Vec<u8>), String> {
-        loop {
-            let unread = self.read_buf.len() - self.read_pos;
-            if unread >= 24 {
-                let start = self.read_pos;
-                if self.read_buf[start..start + 4] != self.magic {
-                    return Err("invalid magic".to_string());
-                }
-                let cmd_end = self.read_buf[start + 4..start + 16]
-                    .iter()
-                    .position(|byte| *byte == 0)
-                    .unwrap_or(12);
-                let cmd_bytes = &self.read_buf[start + 4..start + 4 + cmd_end];
-                let length = u32::from_le_bytes([
-                    self.read_buf[start + 16],
-                    self.read_buf[start + 17],
-                    self.read_buf[start + 18],
-                    self.read_buf[start + 19],
-                ]) as usize;
-                let effective_cap = if cmd_bytes == b"block" {
-                    max_payload.min(MAX_BLOCK_PAYLOAD_SIZE)
-                } else {
-                    max_payload
-                };
-                if length > effective_cap {
-                    return Err("payload too large".to_string());
-                }
-                let frame_len = 24usize
-                    .checked_add(length)
-                    .ok_or_else(|| "payload too large".to_string())?;
-                if unread >= frame_len {
-                    let body_start = start + 24;
-                    let body_end = start + frame_len;
-                    let checksum = [
-                        self.read_buf[start + 20],
-                        self.read_buf[start + 21],
-                        self.read_buf[start + 22],
-                        self.read_buf[start + 23],
-                    ];
-                    let calc = sha256d(&self.read_buf[body_start..body_end]);
-                    if checksum != calc[..4] {
-                        return Err("invalid payload checksum".to_string());
-                    }
-                    let command = cmd_bytes
-                        .iter()
-                        .map(|byte| *byte as char)
-                        .collect::<String>();
-                    let payload = self.read_buf[body_start..body_end].to_vec();
-                    self.read_pos = body_end;
-                    if self.read_pos == self.read_buf.len() {
-                        self.read_buf.clear();
-                        self.read_pos = 0;
-                        if self.read_buf.capacity() > READ_BUF_SHRINK_THRESHOLD {
-                            self.read_buf.shrink_to(READ_BUF_SHRINK_THRESHOLD);
-                        }
-                    } else if self.read_pos >= READ_BUF_COMPACT_THRESHOLD
-                        && self.read_pos * 2 >= self.read_buf.len()
-                    {
-                        self.read_buf.copy_within(self.read_pos.., 0);
-                        self.read_buf.truncate(self.read_buf.len() - self.read_pos);
-                        self.read_pos = 0;
-                    }
-                    self.net_totals.add_recv(frame_len);
-                    self.registry.note_recv(self.registry_id, frame_len);
-                    return Ok((command, payload));
-                }
-
-                // Grow incrementally by at most READ_BUF_CHUNK_RESERVE so a 24-byte header
-                // alone cannot force a multi-megabyte allocation before bytes actually arrive.
-                let needed = frame_len - unread;
-                let reserve_step = needed.min(READ_BUF_CHUNK_RESERVE);
-                if self.read_buf.capacity() - self.read_buf.len() < reserve_step {
-                    if self.read_pos > 0 {
-                        self.read_buf.copy_within(self.read_pos.., 0);
-                        self.read_buf.truncate(unread);
-                        self.read_pos = 0;
-                    }
-                    self.read_buf.reserve(reserve_step);
-                }
-            } else if self.read_buf.capacity() - self.read_buf.len() < 16 * 1024 {
-                if self.read_pos > 0 {
-                    self.read_buf.copy_within(self.read_pos.., 0);
-                    self.read_buf.truncate(unread);
-                    self.read_pos = 0;
-                }
-                self.read_buf.reserve(READ_BUF_CHUNK_RESERVE);
-            }
-
-            let n = self
-                .stream
-                .read_buf(&mut self.read_buf)
-                .await
-                .map_err(|err| err.to_string())?;
-            if n == 0 {
-                return Err("unexpected eof".to_string());
-            }
-        }
+        let (command, payload, wire_len) = self
+            .transport
+            .read_message_counted(self.magic, max_payload)
+            .await?;
+        self.net_totals.add_recv(wire_len);
+        self.registry.note_recv(self.registry_id, wire_len);
+        Ok((command, payload))
     }
 
     pub async fn handshake(&mut self, start_height: i32) -> Result<(), String> {
@@ -813,6 +1080,9 @@ impl Peer {
                         self.remote_user_agent.clone(),
                         self.remote_height,
                     );
+                    if (self.remote_services & NODE_P2P_V2) != 0 {
+                        self.registry.note_peer_v2_capable(self.addr);
+                    }
                     got_version = true;
                     // BIP 155: advertise `addrv2` support after receiving `version` and before `verack`.
                     let _ = self.send_message("sendaddrv2", &[]).await;
@@ -843,6 +1113,23 @@ impl Peer {
 
     pub fn take_disconnect_request(&self) -> bool {
         self.registry.take_disconnect_request(self.addr)
+    }
+
+    pub fn transport_protocol(&self) -> TransportVersion {
+        self.transport.protocol_version()
+    }
+
+    #[cfg(test)]
+    pub fn v2_session_id(&self) -> Option<[u8; 32]> {
+        self.transport.session_id()
+    }
+
+    pub fn v2_session_id_prefix(&self) -> Option<String> {
+        self.transport.session_id_prefix()
+    }
+
+    pub fn note_peer_v2_capable(&self, addr: SocketAddr) {
+        self.registry.note_peer_v2_capable(addr);
     }
 
     pub fn remote_height(&self) -> i32 {
@@ -1410,7 +1697,13 @@ pub fn parse_getheaders(payload: &[u8]) -> Result<GetHeadersRequest, String> {
     Ok(GetHeadersRequest { locator, stop })
 }
 
+#[cfg(test)]
 pub fn parse_addr(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
+    parse_addr_with_services(payload)
+        .map(|entries| entries.into_iter().map(|(addr, _)| addr).collect())
+}
+
+pub fn parse_addr_with_services(payload: &[u8]) -> Result<Vec<(SocketAddr, u64)>, String> {
     let mut decoder = Decoder::new(payload);
     let count = decoder.read_varint().map_err(|err| err.to_string())?;
     let count = usize::try_from(count).map_err(|_| "addr count too large".to_string())?;
@@ -1420,7 +1713,7 @@ pub fn parse_addr(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
     let mut addrs = Vec::with_capacity(decoder.bounded_capacity(count, 30));
     for _ in 0..count {
         let _time = decoder.read_u32_le().map_err(|err| err.to_string())?;
-        let _services = decoder.read_u64_le().map_err(|err| err.to_string())?;
+        let services = decoder.read_u64_le().map_err(|err| err.to_string())?;
         let ip_bytes = decoder.read_fixed::<16>().map_err(|err| err.to_string())?;
         let port_bytes = decoder.read_bytes(2).map_err(|err| err.to_string())?;
         let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
@@ -1436,7 +1729,7 @@ pub fn parse_addr(payload: &[u8]) -> Result<Vec<SocketAddr>, String> {
         if ip.is_unspecified() || ip.is_loopback() {
             continue;
         }
-        addrs.push(SocketAddr::new(ip, port));
+        addrs.push((SocketAddr::new(ip, port), services));
     }
     Ok(addrs)
 }
@@ -1451,12 +1744,16 @@ pub fn build_headers_payload(headers: &[Vec<u8>]) -> Vec<u8> {
     encoder.into_inner()
 }
 
-pub fn build_addr_payload(addrs: &[SocketAddr], now: u32) -> Vec<u8> {
+pub fn build_addr_entries_payload(addrs: &[(SocketAddr, u64)], now: u32) -> Vec<u8> {
     let mut encoder = Encoder::new();
     encoder.write_varint(addrs.len() as u64);
-    for addr in addrs {
+    for &(addr, services) in addrs {
         encoder.write_u32_le(now);
-        encoder.write_u64_le(NODE_NETWORK);
+        encoder.write_u64_le(if services == 0 {
+            NODE_NETWORK
+        } else {
+            services
+        });
         let ip_bytes = match addr.ip() {
             IpAddr::V4(ip4) => {
                 let mut out = [0u8; 16];
@@ -1496,12 +1793,14 @@ pub struct TorV3AddrV2 {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ParsedAddrV2 {
     pub clearnet: Vec<SocketAddr>,
+    pub clearnet_with_services: Vec<(SocketAddr, u64)>,
     pub tor_v3: Vec<TorV3AddrV2>,
 }
 
 /// Parses a BIP 155 `addrv2` message payload, returning both clearnet IPv4/IPv6 `SocketAddr`s
-/// and validated 32-byte Tor v3 (`network_id == 0x04`) entries while skipping unsupported overlay
-/// networks (TorV2/I2P/CJDNS) after length validation per spec.
+/// (with their advertised service flags) and validated 32-byte Tor v3 (`network_id == 0x04`)
+/// entries while skipping unsupported overlay networks (TorV2/I2P/CJDNS) after length validation
+/// per spec.
 pub fn parse_addrv2_full(payload: &[u8]) -> Result<ParsedAddrV2, String> {
     let mut decoder = Decoder::new(payload);
     let count = decoder.read_varint().map_err(|err| err.to_string())?;
@@ -1509,7 +1808,9 @@ pub fn parse_addrv2_full(payload: &[u8]) -> Result<ParsedAddrV2, String> {
     if count > MAX_ADDR_RESULTS {
         return Err("addrv2 count too large".to_string());
     }
-    let mut clearnet = Vec::with_capacity(decoder.bounded_capacity(count, 10));
+    let cap = decoder.bounded_capacity(count, 10);
+    let mut clearnet = Vec::with_capacity(cap);
+    let mut clearnet_with_services = Vec::with_capacity(cap);
     let mut tor_v3 = Vec::new();
     for _ in 0..count {
         let time = decoder.read_u32_le().map_err(|err| err.to_string())?;
@@ -1554,7 +1855,9 @@ pub fn parse_addrv2_full(payload: &[u8]) -> Result<ParsedAddrV2, String> {
                     .map_err(|_| "invalid ipv4 length".to_string())?;
                 let ip = IpAddr::V4(Ipv4Addr::from(octets));
                 if !ip.is_unspecified() && !ip.is_loopback() {
-                    clearnet.push(SocketAddr::new(ip, port));
+                    let sock = SocketAddr::new(ip, port);
+                    clearnet.push(sock);
+                    clearnet_with_services.push((sock, services));
                 }
             }
             BIP155_NET_IPV6 => {
@@ -1568,7 +1871,9 @@ pub fn parse_addrv2_full(payload: &[u8]) -> Result<ParsedAddrV2, String> {
                 }
                 let ip = IpAddr::V6(ip6);
                 if !ip.is_unspecified() && !ip.is_loopback() {
-                    clearnet.push(SocketAddr::new(ip, port));
+                    let sock = SocketAddr::new(ip, port);
+                    clearnet.push(sock);
+                    clearnet_with_services.push((sock, services));
                 }
             }
             BIP155_NET_TORV3 => {
@@ -1588,7 +1893,11 @@ pub fn parse_addrv2_full(payload: &[u8]) -> Result<ParsedAddrV2, String> {
             _ => continue,
         }
     }
-    Ok(ParsedAddrV2 { clearnet, tor_v3 })
+    Ok(ParsedAddrV2 {
+        clearnet,
+        clearnet_with_services,
+        tor_v3,
+    })
 }
 
 /// Parses a BIP 155 `addrv2` message payload, returning routable IPv4/IPv6 `SocketAddr`s
@@ -1633,12 +1942,23 @@ pub fn build_single_tor_v3_addrv2_payload(
 }
 
 /// Encodes IPv4/IPv6 peer addresses into a BIP 155 `addrv2` payload.
+#[cfg(test)]
 pub fn build_addrv2_payload(addrs: &[SocketAddr], now: u32) -> Vec<u8> {
+    let entries: Vec<(SocketAddr, u64)> = addrs.iter().map(|&addr| (addr, NODE_NETWORK)).collect();
+    build_addrv2_entries_payload(&entries, now)
+}
+
+/// Encodes `(SocketAddr, services)` entries into a BIP 155 `addrv2` payload.
+pub fn build_addrv2_entries_payload(addrs: &[(SocketAddr, u64)], now: u32) -> Vec<u8> {
     let mut encoder = Encoder::with_capacity(9 + addrs.len().saturating_mul(26));
     encoder.write_varint(addrs.len() as u64);
-    for addr in addrs {
+    for &(addr, services) in addrs {
         encoder.write_u32_le(now);
-        encoder.write_varint(NODE_NETWORK);
+        encoder.write_varint(if services == 0 {
+            NODE_NETWORK
+        } else {
+            services
+        });
         match addr.ip() {
             IpAddr::V4(ip4) => {
                 encoder.write_u8(BIP155_NET_IPV4);
@@ -1895,7 +2215,9 @@ fn read_net_addr(decoder: &mut Decoder) -> Result<Option<IpAddr>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
     fn build_frame(magic: [u8; 4], command: &str, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(24 + payload.len());
@@ -2153,8 +2475,9 @@ mod tests {
             assert!(body.iter().all(|&b| b == idx));
         }
         writer_task.await.expect("writer join");
-        assert_eq!(peer.read_pos, 0);
-        assert!(peer.read_buf.is_empty());
+        let (read_pos, read_len, _) = peer.transport.read_buf_stats();
+        assert_eq!(read_pos, 0);
+        assert_eq!(read_len, 0);
     }
 
     #[test]
@@ -2820,7 +3143,8 @@ mod tests {
             .await
             .expect_err("oversized block must fail");
         assert!(err.contains("payload too large"));
-        assert!(peer.read_buf.capacity() <= READ_BUF_SHRINK_THRESHOLD);
+        let (_, _, cap) = peer.transport.read_buf_stats();
+        assert!(cap <= READ_BUF_SHRINK_THRESHOLD);
         server.await.expect("server");
 
         // 2. Partial 2 MiB frame header only reserves a bounded chunk rather than eagerly
@@ -2850,10 +3174,10 @@ mod tests {
             .await
             .expect_err("truncated frame must fail with eof");
         assert!(err.contains("eof"));
+        let (_, _, cap) = peer.transport.read_buf_stats();
         assert!(
-            peer.read_buf.capacity() <= 256 * 1024,
-            "read_buf eagerly allocated {} bytes for a 24-byte header",
-            peer.read_buf.capacity()
+            cap <= 256 * 1024,
+            "read_buf eagerly allocated {cap} bytes for a 24-byte header",
         );
         server.await.expect("server");
     }
@@ -2973,5 +3297,277 @@ mod tests {
                 let _ = server.await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn v2_peer_handshake_p2p_messages_and_registry_summary() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2));
+        let server_totals = Arc::new(NetTotals::default());
+        let server_reg_clone = Arc::clone(&server_registry);
+        let server_totals_clone = Arc::clone(&server_totals);
+
+        let server_task = tokio::spawn(async move {
+            let (sock, remote_addr) = listener.accept().await.expect("accept");
+            let mut peer = Peer::accept_inbound(
+                sock,
+                remote_addr,
+                magic,
+                PeerKind::Relay,
+                server_reg_clone,
+                server_totals_clone,
+                true,
+                false,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("accept v2 inbound");
+            assert_eq!(peer.transport_protocol(), TransportVersion::V2);
+            peer.handshake(250_000).await.expect("server handshake");
+            assert_ne!(peer.remote_services() & NODE_P2P_V2, 0);
+
+            // Receive ping, headers, tx over encrypted v2 and respond.
+            loop {
+                let (cmd, payload) = peer.read_message().await.expect("server read");
+                match cmd.as_str() {
+                    "ping" => peer.send_message("pong", &payload).await.expect("pong"),
+                    "headers" => {
+                        assert_eq!(payload, b"hdr-bytes");
+                        peer.send_decoy(b"server-decoy").await.expect("decoy");
+                        peer.send_message("tx", b"tx-bytes").await.expect("tx");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            peer
+        });
+
+        let client_registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2));
+        let client_totals = Arc::new(NetTotals::default());
+        let mut client = Peer::connect_with_transport(
+            addr,
+            None,
+            magic,
+            PeerKind::Relay,
+            Arc::clone(&client_registry),
+            Arc::clone(&client_totals),
+            TransportPreference::V2WithV1Fallback,
+        )
+        .await
+        .expect("connect v2");
+        assert_eq!(client.transport_protocol(), TransportVersion::V2);
+        client.handshake(250_000).await.expect("client handshake");
+
+        client.send_ping(0x1122_3344_5566_7788).await.expect("ping");
+        loop {
+            let (cmd, payload) = client.read_message().await.expect("read pong");
+            if cmd == "pong" {
+                assert_eq!(parse_pong_nonce(&payload), Some(0x1122_3344_5566_7788));
+                break;
+            }
+        }
+        client
+            .send_message("headers", b"hdr-bytes")
+            .await
+            .expect("headers");
+        loop {
+            let (cmd, payload) = client.read_message().await.expect("read tx");
+            if cmd == "tx" {
+                assert_eq!(payload, b"tx-bytes");
+                break;
+            }
+        }
+
+        let server_peer = server_task.await.expect("join server");
+        assert_eq!(client.v2_session_id(), server_peer.v2_session_id());
+        assert_eq!(
+            client.v2_session_id_prefix(),
+            server_peer.v2_session_id_prefix()
+        );
+        assert_eq!(
+            client_registry.transport_summary(),
+            PeerTransportSummary {
+                total: 1,
+                v1: 0,
+                v2: 1,
+            }
+        );
+        assert_eq!(
+            server_registry.transport_summary(),
+            PeerTransportSummary {
+                total: 1,
+                v1: 0,
+                v2: 1,
+            }
+        );
+        let snap = client_registry.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].transport_protocol, TransportVersion::V2);
+        assert_eq!(snap[0].v2_session_id, client.v2_session_id_prefix());
+    }
+
+    #[tokio::test]
+    async fn v2_initiator_automatically_falls_back_to_v1_on_legacy_server_without_penalty() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        // Legacy v1-only mock server:
+        // Connection 1 (v2 probe): reads first 4 bytes != magic and closes cleanly (simulating
+        // C++ fluxd rejecting invalid message start).
+        // Connection 2 (v1 fallback reconnect): completes normal v1 version/verack handshake.
+        // Connection 3 (cached v1-only reconnect): immediately arrives as v1 without probing v2!
+        let server_task = tokio::spawn(async move {
+            // Conn 1: v2 probe -> reject non-magic by closing socket.
+            let (mut sock1, _) = listener.accept().await.expect("accept 1");
+            let mut prefix = [0u8; 4];
+            sock1.read_exact(&mut prefix).await.expect("read probe");
+            assert_ne!(prefix, magic, "first attempt should be a v2 probe");
+            drop(sock1);
+
+            // Conn 2: immediate v1 fallback reconnect -> must start with network magic!
+            for nonce in [1001u64, 1002u64] {
+                let (mut sock, remote_addr) = listener.accept().await.expect("accept v1");
+                let mut prefix = [0u8; 4];
+                sock.read_exact(&mut prefix).await.expect("read v1 magic");
+                assert_eq!(
+                    prefix, magic,
+                    "fallback/cached connect must be v1 cleartext"
+                );
+                let transport = P2pTransport::from_v1_buffered(sock, &prefix);
+                let mut remote = Peer::from_inbound_transport(
+                    transport,
+                    remote_addr,
+                    magic,
+                    PeerKind::Relay,
+                    Arc::new(PeerRegistry::default()),
+                    Arc::new(NetTotals::default()),
+                );
+                let (cmd, _) = remote.read_message().await.expect("read version");
+                assert_eq!(cmd, "version");
+                let ver = build_version_payload_with_nonce(300_000, true, NODE_NETWORK, nonce);
+                remote
+                    .send_message("version", &ver)
+                    .await
+                    .expect("send version");
+                remote.send_message("verack", &[]).await.expect("verack");
+                loop {
+                    let (cmd, _) = remote.read_message().await.expect("drain");
+                    if cmd == "verack" {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2));
+        let net_totals = Arc::new(NetTotals::default());
+        registry.note_peer_v2_capable(addr);
+        assert_eq!(
+            registry.outbound_transport_preference(addr),
+            TransportPreference::V2WithV1Fallback
+        );
+
+        let mut peer1 = Peer::connect_with_transport(
+            addr,
+            None,
+            magic,
+            PeerKind::Relay,
+            Arc::clone(&registry),
+            Arc::clone(&net_totals),
+            TransportPreference::V2WithV1Fallback,
+        )
+        .await
+        .expect("must gracefully fall back to v1");
+        assert_eq!(peer1.transport_protocol(), TransportVersion::V1);
+        assert_eq!(peer1.v2_session_id(), None);
+        assert!(registry.is_peer_v1_only(addr));
+        assert_eq!(
+            registry.outbound_transport_preference(addr),
+            TransportPreference::V1Only
+        );
+        peer1
+            .handshake(300_000)
+            .await
+            .expect("v1 fallback handshake");
+        drop(peer1);
+
+        // Subsequent connection skips v2 probe entirely because peer is cached as v1-only.
+        let mut peer2 = Peer::connect_with_transport(
+            addr,
+            None,
+            magic,
+            PeerKind::Relay,
+            Arc::clone(&registry),
+            Arc::clone(&net_totals),
+            TransportPreference::V2WithV1Fallback,
+        )
+        .await
+        .expect("cached v1 connect");
+        assert_eq!(peer2.transport_protocol(), TransportVersion::V1);
+        peer2.handshake(300_000).await.expect("second v1 handshake");
+        drop(peer2);
+
+        server_task.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn v2_works_over_socks5_proxied_stream() {
+        let magic = [0x24, 0xe9, 0x27, 0x64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let target: SocketAddr = "45.33.32.156:16125".parse().unwrap();
+
+        let proxy_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut greeting = [0u8; 4];
+            sock.read_exact(&mut greeting).await.expect("greeting");
+            assert_eq!(greeting, [0x05, 0x02, 0x00, 0x02]);
+            sock.write_all(&[0x05, 0x00]).await.expect("greeting reply");
+            let mut req = [0u8; 10];
+            sock.read_exact(&mut req).await.expect("connect req");
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x23, 0x5a])
+                .await
+                .expect("connect ok");
+
+            let mut remote = Peer::accept_inbound(
+                sock,
+                proxy_addr,
+                magic,
+                PeerKind::Relay,
+                Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2)),
+                Arc::new(NetTotals::default()),
+                true,
+                false,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("v2 accept over socks5");
+            assert_eq!(remote.transport_protocol(), TransportVersion::V2);
+            remote.handshake(100).await.expect("remote handshake");
+            remote.v2_session_id()
+        });
+
+        let registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2));
+        let net_totals = Arc::new(NetTotals::default());
+        let mut peer = Peer::connect_with_transport(
+            target,
+            Some(proxy_addr),
+            magic,
+            PeerKind::Relay,
+            Arc::clone(&registry),
+            Arc::clone(&net_totals),
+            TransportPreference::V2Only,
+        )
+        .await
+        .expect("v2 connect over socks5");
+        assert_eq!(peer.transport_protocol(), TransportVersion::V2);
+        peer.handshake(100).await.expect("client handshake");
+        let remote_sid = proxy_task.await.expect("proxy task");
+        assert_eq!(peer.v2_session_id(), remote_sid);
     }
 }

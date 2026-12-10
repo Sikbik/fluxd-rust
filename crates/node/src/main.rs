@@ -41,6 +41,7 @@ macro_rules! log_trace {
 
 mod active_fluxnode;
 pub mod bip324;
+pub mod bip324_transport;
 mod cli;
 mod dashboard;
 mod db_info;
@@ -114,9 +115,9 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinSet;
 
 use crate::p2p::{
-    parse_addr, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers, parse_inv,
-    parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, MSG_BLOCK, NODE_COMPACT_FILTERS,
-    NODE_NETWORK, NODE_NETWORK_LIMITED,
+    parse_addr_with_services, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers,
+    parse_inv, parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, TransportPreference,
+    MSG_BLOCK, NODE_COMPACT_FILTERS, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_P2P_V2,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -377,6 +378,8 @@ struct Config {
     log_timestamps: bool,
     p2p_listen: bool,
     p2p_addr: Option<SocketAddr>,
+    v2_transport: bool,
+    v2_only: bool,
     tor: bool,
     tor_listen: bool,
     tor_control: Option<SocketAddr>,
@@ -909,6 +912,10 @@ impl AddrBook {
     }
 
     fn insert_many(&self, addrs: Vec<SocketAddr>) -> usize {
+        self.insert_many_with_services(addrs.into_iter().map(|addr| (addr, 0)).collect())
+    }
+
+    fn insert_many_with_services(&self, addrs: Vec<(SocketAddr, u64)>) -> usize {
         const MAX_ADDRS_PER_NETGROUP: usize = 64;
         if addrs.is_empty() {
             return 0;
@@ -922,12 +929,16 @@ impl AddrBook {
                     .entry(addr_bucket_key(existing))
                     .or_insert(0) += 1;
             }
-            for addr in addrs.into_iter().take(MAX_GOSSIP_ADDRS_PER_BATCH) {
+            for (addr, services) in addrs.into_iter().take(MAX_GOSSIP_ADDRS_PER_BATCH) {
                 if addr.port() == 0 || !p2p::is_globally_routable_ip(addr.ip()) {
                     continue;
                 }
-                if book.contains_key(&addr) {
-                    // Do not let untrusted gossip refresh `last_seen` on existing entries.
+                if let Some(existing) = book.get_mut(&addr) {
+                    // Do not let untrusted gossip refresh `last_seen` on existing entries,
+                    // but record advertised service hints if previously unknown.
+                    if existing.last_services == 0 && services != 0 {
+                        existing.last_services = services;
+                    }
                     continue;
                 }
                 let group = addr_bucket_key(&addr);
@@ -949,6 +960,9 @@ impl AddrBook {
                 *netgroup_counts.entry(group).or_insert(0) += 1;
                 let entry = book.entry(addr).or_default();
                 entry.last_seen = now;
+                if services != 0 {
+                    entry.last_services = services;
+                }
                 inserted += 1;
             }
         }
@@ -1010,6 +1024,24 @@ impl AddrBook {
 
     fn sample(&self, limit: usize) -> Vec<SocketAddr> {
         self.sample_for_height(limit, i32::MIN)
+    }
+
+    fn sample_with_services(&self, limit: usize) -> Vec<(SocketAddr, u64)> {
+        let addrs = self.sample_for_height(limit, i32::MIN);
+        let Ok(book) = self.entries.lock() else {
+            return addrs.into_iter().map(|a| (a, NODE_NETWORK)).collect();
+        };
+        addrs
+            .into_iter()
+            .map(|addr| {
+                let services = book
+                    .get(&addr)
+                    .map(|e| e.last_services)
+                    .filter(|&s| s != 0)
+                    .unwrap_or(NODE_NETWORK);
+                (addr, services)
+            })
+            .collect()
     }
 
     fn sample_for_height(&self, limit: usize, min_height: i32) -> Vec<SocketAddr> {
@@ -1260,6 +1292,9 @@ fn addr_score(entry: &AddrBookEntry, now: u64, min_height: i32) -> i64 {
     // Prefer full-history NODE_NETWORK peers and v9.1.0+ (cmpheaders / compact block) peers.
     if (entry.last_services & NODE_NETWORK) != 0 {
         score += 350;
+    }
+    if (entry.last_services & NODE_P2P_V2) != 0 {
+        score += 50;
     }
     if entry.last_version >= fluxd_consensus::constants::PROTOCOL_VERSION {
         score += 400;
@@ -2162,7 +2197,20 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     if block_filter_enabled {
         local_services |= NODE_COMPACT_FILTERS;
     }
-    let peer_registry = Arc::new(PeerRegistry::new_with_services(local_services));
+    if config.v2_transport {
+        local_services |= NODE_P2P_V2;
+    }
+    let peer_registry = Arc::new(PeerRegistry::new_with_transport(
+        local_services,
+        config.v2_only,
+    ));
+    if config.v2_only {
+        log_info!("BIP 324 v2 encrypted P2P transport: strict (--v2-only)");
+    } else if config.v2_transport {
+        log_info!("BIP 324 v2 encrypted P2P transport: enabled (opportunistic with v1 fallback)");
+    } else {
+        log_info!("BIP 324 v2 encrypted P2P transport: disabled (--no-v2transport)");
+    }
 
     let mut tui_thread = TuiThreadGuard::new(shutdown_tx.clone());
     let mut tui_init_tx: Option<crossbeam_channel::Sender<tui::TuiInit>> = None;
@@ -2475,6 +2523,11 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
 
     match load_peers_file(&peers_path) {
         Ok(entries) => {
+            for (addr, entry) in &entries {
+                if (entry.last_services & NODE_P2P_V2) != 0 {
+                    peer_registry.note_peer_v2_capable(*addr);
+                }
+            }
             let loaded = addr_book.load_entries(entries);
             if loaded > 0 {
                 log_info!("Loaded {loaded} peers from {}", peers_path.display());
@@ -2586,6 +2639,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
         }
         if onion_count > 0 {
             log_info!("Loaded {onion_count} .onion v3 addnode(s) for Tor/SOCKS5 routing");
+        }
+        for &addr in &resolved {
+            peer_registry.note_peer_v2_capable(addr);
         }
         let inserted = addr_book.insert_many(resolved);
         log_info!(
@@ -3569,6 +3625,9 @@ async fn run_with_config(start_time: Instant, config: Config) -> Result<(), Stri
     let seed_addrs = if !config.header_peer_addrs.is_empty() {
         match parse_peer_addrs(&config.header_peer_addrs, params.default_port) {
             Ok(addrs) => {
+                for &addr in &addrs {
+                    peer_registry.note_peer_v2_capable(addr);
+                }
                 log_info!("Using {} header peer(s) from --header-peer", addrs.len());
                 addrs
             }
@@ -5507,8 +5566,12 @@ async fn connect_to_peers(
                     limited_fallback.push(peer);
                 } else if connected_addrs.insert(addr) {
                     log_debug!(
-                        "Connected to {} (height {} rtt {}ms ver {} ua {})",
+                        "Connected to {} (transport {}{} height {} rtt {}ms ver {} ua {})",
                         peer.display_addr(),
+                        peer.transport_protocol().as_str(),
+                        peer.v2_session_id_prefix()
+                            .map(|sid| format!(" sid={sid}"))
+                            .unwrap_or_default(),
                         remote_height,
                         peer.handshake_rtt_ms(),
                         remote_version,
@@ -5689,23 +5752,31 @@ async fn connect_and_handshake(
     peer_ctx: PeerContext,
 ) -> Result<(SocketAddr, Peer), String> {
     let proxy = configured_p2p_proxy();
-    let connect_timeout = Duration::from_secs(if proxy.is_some() {
-        20
-    } else {
-        DEFAULT_CONNECT_TIMEOUT_SECS
+    let transport_pref = peer_ctx.registry.outbound_transport_preference(addr);
+    let connect_timeout = Duration::from_secs(match (proxy.is_some(), transport_pref) {
+        (true, TransportPreference::V2WithV1Fallback) => 30,
+        (true, _) => 20,
+        (false, TransportPreference::V2WithV1Fallback) => {
+            DEFAULT_CONNECT_TIMEOUT_SECS + bip324_transport::V2_PROBE_TIMEOUT_SECS + 2
+        }
+        (false, TransportPreference::V2Only) => {
+            DEFAULT_CONNECT_TIMEOUT_SECS + bip324_transport::V2_STRICT_HANDSHAKE_TIMEOUT_SECS
+        }
+        (false, TransportPreference::V1Only) => DEFAULT_CONNECT_TIMEOUT_SECS,
     });
     let handshake_timeout = Duration::from_secs(if proxy.is_some() {
         25
     } else {
         DEFAULT_HANDSHAKE_TIMEOUT_SECS
     });
-    let connect = Peer::connect_with_proxy(
+    let connect = Peer::connect_with_transport(
         addr,
         proxy,
         magic,
         peer_ctx.kind,
         Arc::clone(&peer_ctx.registry),
         Arc::clone(&peer_ctx.net_totals),
+        transport_pref,
     );
     let peer = match tokio::time::timeout(connect_timeout, connect).await {
         Ok(Ok(peer)) => peer,
@@ -5754,7 +5825,14 @@ async fn connect_and_handshake_onion(
     start_height: i32,
     peer_ctx: PeerContext,
 ) -> Result<(SocketAddr, Peer), String> {
-    let connect = Peer::connect_onion(
+    let transport_pref = if peer_ctx.registry.v2_only() {
+        TransportPreference::V2Only
+    } else if peer_ctx.registry.v2_transport_enabled() {
+        TransportPreference::V2WithV1Fallback
+    } else {
+        TransportPreference::V1Only
+    };
+    let connect = Peer::connect_onion_with_transport(
         &onion_host,
         port,
         proxy,
@@ -5762,6 +5840,7 @@ async fn connect_and_handshake_onion(
         peer_ctx.kind,
         Arc::clone(&peer_ctx.registry),
         Arc::clone(&peer_ctx.net_totals),
+        transport_pref,
     );
     let mut peer = match tokio::time::timeout(Duration::from_secs(45), connect).await {
         Ok(Ok(peer)) => peer,
@@ -5895,14 +5974,14 @@ pub(crate) fn harvest_addr_payload(
     payload: &[u8],
     default_port: u16,
 ) -> usize {
-    let Ok(addrs) = parse_addr(payload) else {
+    let Ok(addrs) = parse_addr_with_services(payload) else {
         return 0;
     };
-    let filtered: Vec<SocketAddr> = addrs
+    let filtered: Vec<(SocketAddr, u64)> = addrs
         .into_iter()
-        .filter(|addr| is_routable_peer_addr(*addr, default_port))
+        .filter(|(addr, _)| is_routable_peer_addr(*addr, default_port))
         .collect();
-    addr_book.insert_many(filtered)
+    addr_book.insert_many_with_services(filtered)
 }
 
 pub(crate) fn harvest_addrv2_payload_with_onion(
@@ -5915,12 +5994,12 @@ pub(crate) fn harvest_addrv2_payload_with_onion(
     let Ok(parsed) = p2p::parse_addrv2_full(payload) else {
         return (0, 0);
     };
-    let filtered: Vec<SocketAddr> = parsed
-        .clearnet
+    let filtered: Vec<(SocketAddr, u64)> = parsed
+        .clearnet_with_services
         .into_iter()
-        .filter(|addr| is_routable_peer_addr(*addr, default_port))
+        .filter(|(addr, _)| is_routable_peer_addr(*addr, default_port))
         .collect();
-    let clearnet_added = addr_book.insert_many(filtered);
+    let clearnet_added = addr_book.insert_many_with_services(filtered);
     let onion_added = match onion_book {
         Some(book) if !parsed.tor_v3.is_empty() => {
             book.insert_many_addrv2(&parsed.tor_v3, exclude_local_onion)
@@ -6111,7 +6190,7 @@ async fn collect_getaddr_responses(
 ) -> Result<(), String> {
     peer.send_getaddr().await?;
     let deadline = Instant::now() + Duration::from_secs(ADDR_DISCOVERY_TIMEOUT_SECS);
-    let mut new_addrs = Vec::new();
+    let mut new_addrs: Vec<(SocketAddr, u64)> = Vec::new();
     let mut new_onions = Vec::new();
     let tor_active = configured_p2p_proxy().is_some();
     loop {
@@ -6123,11 +6202,11 @@ async fn collect_getaddr_responses(
         let message = tokio::time::timeout(remaining, peer.read_message()).await;
         match message {
             Ok(Ok((command, payload))) => match command.as_str() {
-                "addr" => match parse_addr(&payload) {
+                "addr" => match parse_addr_with_services(&payload) {
                     Ok(addrs) => new_addrs.extend(
                         addrs
                             .into_iter()
-                            .filter(|addr| is_routable_peer_addr(*addr, default_port)),
+                            .filter(|(addr, _)| is_routable_peer_addr(*addr, default_port)),
                     ),
                     Err(err) => return Err(err),
                 },
@@ -6135,9 +6214,9 @@ async fn collect_getaddr_responses(
                     Ok(parsed) => {
                         new_addrs.extend(
                             parsed
-                                .clearnet
+                                .clearnet_with_services
                                 .into_iter()
-                                .filter(|addr| is_routable_peer_addr(*addr, default_port)),
+                                .filter(|(addr, _)| is_routable_peer_addr(*addr, default_port)),
                         );
                         if tor_active {
                             new_onions.extend(parsed.tor_v3);
@@ -6159,7 +6238,12 @@ async fn collect_getaddr_responses(
             break;
         }
     }
-    let added = addr_book.insert_many(new_addrs);
+    for &(discovered_addr, services) in &new_addrs {
+        if (services & NODE_P2P_V2) != 0 {
+            peer.note_peer_v2_capable(discovered_addr);
+        }
+    }
+    let added = addr_book.insert_many_with_services(new_addrs);
     if added > 0 {
         log_debug!(
             "Addr discovery: learned {} addrs from {} (book {})",
@@ -12147,6 +12231,27 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             "tor-control" | "torcontrol" => push_kv("--tor-control"),
             "tor-password" | "torpassword" => push_kv("--tor-password"),
             "tor-cookie" | "torcookie" => push_kv("--tor-cookie"),
+            "v2transport" | "v2-transport" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--v2transport".to_string());
+                } else {
+                    out.push("--no-v2transport".to_string());
+                }
+            }
+            "nov2transport" | "no-v2transport" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--no-v2transport".to_string());
+                } else {
+                    out.push("--v2transport".to_string());
+                }
+            }
+            "v2only" | "v2-only" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--v2-only".to_string());
+                } else {
+                    out.push("--no-v2-only".to_string());
+                }
+            }
             "proxy" => push_kv("--proxy"),
             "externalip" | "external-ip" => push_kv("--external-ip"),
             "port" => push_kv("--port"),
@@ -12334,6 +12439,10 @@ where
     let mut log_timestamps_set = false;
     let mut p2p_listen = true;
     let mut p2p_listen_set = false;
+    let mut v2_transport = true;
+    let mut v2_transport_set = false;
+    let mut v2_only = false;
+    let mut v2_only_set = false;
     let mut p2p_addr: Option<SocketAddr> = None;
     let mut p2p_addr_set = false;
     let mut p2p_bind_explicit = false;
@@ -12935,6 +13044,22 @@ where
             "--no-p2p-listen" | "--no-listen" => {
                 p2p_listen = false;
                 p2p_listen_set = true;
+            }
+            "--v2transport" => {
+                v2_transport = true;
+                v2_transport_set = true;
+            }
+            "--no-v2transport" => {
+                v2_transport = false;
+                v2_transport_set = true;
+            }
+            "--v2-only" => {
+                v2_only = true;
+                v2_only_set = true;
+            }
+            "--no-v2-only" => {
+                v2_only = false;
+                v2_only_set = true;
             }
             "--rpc-addr" => {
                 let value = args
@@ -13750,6 +13875,38 @@ where
             }
         }
 
+        if !v2_transport_set {
+            if let Some(values) = conf.get("v2transport") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(value) => v2_transport = value,
+                        None => {
+                            return Err(format!(
+                                "invalid v2transport value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !v2_only_set {
+            if let Some(values) = conf.get("v2only") {
+                if let Some(raw) = values.last() {
+                    match parse_conf_bool(raw) {
+                        Some(value) => v2_only = value,
+                        None => {
+                            return Err(format!(
+                                "invalid v2only value '{raw}' in {}",
+                                conf_file.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         if !p2p_addr_set {
             if let Some(values) = conf.get("bind") {
                 if let Some(raw) = values.last() {
@@ -14338,6 +14495,8 @@ where
             "torpassword",
             "txconfirmtarget",
             "txindex",
+            "v2only",
+            "v2transport",
             "zelnode",
             "zelnodeindex",
             "zelnodeoutpoint",
@@ -14410,6 +14569,11 @@ where
         p2p_listen = true;
     } else if (tor || proxy.is_some()) && !p2p_listen_set {
         p2p_listen = false;
+    }
+    if v2_only && !v2_transport {
+        return Err(
+            "cannot combine --no-v2transport / v2transport=0 with --v2-only / v2only=1".to_string(),
+        );
     }
 
     logging::init(logging::LogConfig {
@@ -14681,6 +14845,8 @@ where
         log_timestamps,
         p2p_listen,
         p2p_addr,
+        v2_transport,
+        v2_only,
         tor,
         tor_listen,
         tor_control,
@@ -15126,6 +15292,8 @@ fn usage() -> String {
         "  --tor-cookie  Explicit Tor ControlPort SAFECOOKIE file path",
         "  --proxy  Explicit SOCKS5 proxy HOST:PORT for outbound P2P (fail-closed)",
         "  --external-ip  Public IPv4/IPv6 to advertise to clearnet P2P peers",
+        "  --v2transport / --no-v2transport  Enable/disable BIP 324 encrypted P2P transport (default: enabled)",
+        "  --v2-only  Require BIP 324 v2 encrypted transport for all peers (no v1 cleartext fallback)",
         "  --addnode  Add a manual peer (HOST[:PORT], repeatable)",
         "  --rpc-addr  Bind JSON-RPC server (default: 127.0.0.1:16124 mainnet, 26124 testnet)",
         "  --rpc-user  JSON-RPC basic auth username (required unless cookie exists)",
@@ -17169,7 +17337,118 @@ mod tests {
             meta_u32(&store, BLOCKFILTERINDEX_VERSION_KEY).expect("bf version"),
             Some(BLOCKFILTERINDEX_VERSION)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn v2transport_cli_and_flux_conf_flags_work_and_default_enabled() {
+        let empty_dir =
+            std::env::temp_dir().join(format!("fluxd-bip324-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&empty_dir);
+        fs::create_dir_all(&empty_dir).unwrap();
+        let datadir_arg = format!("-datadir={}", empty_dir.display());
+
+        // Enabled by default (`v2_transport = true`, `v2_only = false`).
+        let default_run = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                datadir_arg.clone(),
+            ],
+            false,
+        )
+        .expect("default start");
+        match default_run {
+            CliAction::Run(cfg) => {
+                assert!(cfg.v2_transport, "v2transport should default to true");
+                assert!(!cfg.v2_only, "v2_only should default to false");
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        // CLI disable via --no-v2transport and --v2transport=0.
+        for flag in ["--no-v2transport", "--v2transport=0", "-v2transport=0"] {
+            let run = parse_args_from(
+                vec![
+                    "start".to_string(),
+                    "--headless".to_string(),
+                    datadir_arg.clone(),
+                    flag.to_string(),
+                ],
+                false,
+            )
+            .expect("disable v2transport");
+            match run {
+                CliAction::Run(cfg) => assert!(!cfg.v2_transport, "failed for {flag}"),
+                _ => panic!("expected CliAction::Run"),
+            }
+        }
+
+        // Strict --v2-only works and conflicts with --no-v2transport.
+        let strict = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                datadir_arg.clone(),
+                "--v2-only".to_string(),
+            ],
+            false,
+        )
+        .expect("v2-only");
+        match strict {
+            CliAction::Run(cfg) => {
+                assert!(cfg.v2_transport);
+                assert!(cfg.v2_only);
+            }
+            _ => panic!("expected CliAction::Run"),
+        }
+        assert!(parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                datadir_arg,
+                "--no-v2transport".to_string(),
+                "--v2-only".to_string(),
+            ],
+            false,
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        // flux.conf parity: v2transport=0 overridden by CLI --v2transport=1.
+        let dir = std::env::temp_dir().join(format!("fluxd-bip324-conf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("flux.conf"), "v2transport=0\n").unwrap();
+
+        let from_conf = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                format!("-datadir={}", dir.display()),
+            ],
+            false,
+        )
+        .expect("conf v2transport=0");
+        match from_conf {
+            CliAction::Run(cfg) => assert!(!cfg.v2_transport),
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        let cli_override = parse_args_from(
+            vec![
+                "start".to_string(),
+                "--headless".to_string(),
+                format!("-datadir={}", dir.display()),
+                "--v2transport=1".to_string(),
+            ],
+            false,
+        )
+        .expect("cli override v2transport=1");
+        match cli_override {
+            CliAction::Run(cfg) => assert!(cfg.v2_transport),
+            _ => panic!("expected CliAction::Run"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

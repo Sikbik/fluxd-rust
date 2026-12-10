@@ -1270,9 +1270,10 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
     }
     println!("{}", bold(&format!("Connected Peers ({})", peers.len())));
     println!(
-        "  {:<24} {:<5} {:>10} {:>8}  {}",
+        "  {:<24} {:<5} {:<4} {:>10} {:>8}  {}",
         dim("ADDRESS"),
         dim("DIR"),
+        dim("TR"),
         dim("HEIGHT"),
         dim("PING"),
         dim("CLIENT")
@@ -1284,6 +1285,10 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let dir = if inbound { "in" } else { "out" };
+        let transport = peer
+            .get("transport_protocol_type")
+            .and_then(Value::as_str)
+            .unwrap_or("v1");
         let height = peer
             .get("synced_headers")
             .or_else(|| peer.get("startingheight"))
@@ -1297,7 +1302,7 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
         let subver = crate::p2p::sanitize_terminal_text(
             peer.get("subver").and_then(Value::as_str).unwrap_or("-"),
         );
-        println!("  {addr:<24} {dir:<5} {height:>10} {ping:>8}  {subver}");
+        println!("  {addr:<24} {dir:<5} {transport:<4} {height:>10} {ping:>8}  {subver}");
     }
     Ok(())
 }
@@ -2780,7 +2785,7 @@ fn render_completions(shell: &str) -> Result<String, String> {
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
     else
-        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --tor-password --tor-cookie --proxy --external-ip --watch --json --data-dir --help --help-all" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--testnet --regtest --lite --explorer --low-ram --fast --headless --daemon --tor --tor-listen --tor-control --tor-password --tor-cookie --proxy --external-ip --v2transport --no-v2transport --v2-only --watch --json --data-dir --help --help-all" -- "$cur") )
     fi
 }}
 complete -F _fluxd_rust_completions fluxd-rust
@@ -2850,6 +2855,9 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("tor-cookie", "Tor ControlPort SAFECOOKIE file path"),
                 ("proxy", "Route outbound P2P through a SOCKS5 proxy"),
                 ("external-ip", "Public IP to advertise to P2P peers"),
+                ("v2transport", "Enable BIP 324 encrypted P2P transport"),
+                ("no-v2transport", "Disable BIP 324 encrypted P2P transport"),
+                ("v2-only", "Require BIP 324 encrypted P2P transport"),
             ] {
                 out.push_str(&format!("complete -c fluxd-rust -l '{flag}' -d '{desc}'\n"));
             }
