@@ -163,24 +163,16 @@ impl HeaderPeerBook {
         let Ok(mut banned) = self.banned.lock() else {
             return false;
         };
-        let mut expired = Vec::new();
-        let mut active = false;
-        for (&addr, &until) in banned.iter() {
-            if addr.ip() == ip {
-                if until > now {
-                    active = true;
-                } else {
-                    expired.push(addr);
-                }
-            }
+        let wildcard = SocketAddr::new(ip, 0);
+        let Some(until) = banned.get(&wildcard).copied() else {
+            return false;
+        };
+        if until > now {
+            return true;
         }
-        if !expired.is_empty() {
-            for addr in expired {
-                banned.remove(&addr);
-            }
-            self.revision.fetch_add(1, Ordering::Relaxed);
-        }
-        active
+        banned.remove(&wildcard);
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        false
     }
 
     pub fn ban_ip_for(&self, ip: IpAddr, secs: u64) {
@@ -198,7 +190,11 @@ impl HeaderPeerBook {
         let Ok(mut banned) = self.banned.lock() else {
             return false;
         };
-        let removed = banned.remove(&addr).is_some();
+        let mut removed = banned.remove(&addr).is_some();
+        let wildcard = SocketAddr::new(addr.ip(), 0);
+        if wildcard != addr {
+            removed |= banned.remove(&wildcard).is_some();
+        }
         if removed {
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
@@ -366,5 +362,28 @@ mod tests {
         let ranked = book.preferred(2);
         assert_eq!(ranked, vec![fast, slow]);
         assert!(book.throughput_bps(fast).unwrap() > 1_000_000.0);
+    }
+
+    #[test]
+    fn ip_ban_checks_wildcard_only_and_unban_clears_both_port_and_wildcard() {
+        let book = HeaderPeerBook::default();
+        let outbound: SocketAddr = "203.0.113.10:16125".parse().unwrap();
+        let ip = outbound.ip();
+
+        // Outbound port-specific ban must NOT trigger wildcard inbound IP ban.
+        book.ban_for(outbound, 60);
+        assert!(book.is_banned(outbound));
+        assert!(!book.is_ip_banned(ip));
+
+        // Explicit IP-level ban triggers both is_ip_banned and is_banned.
+        book.ban_ip_for(ip, 60);
+        assert!(book.is_ip_banned(ip));
+        assert!(book.is_banned(outbound));
+
+        // `unban(ip:16125)` (as called by `setban <ip> remove`) clears both port and wildcard bans.
+        assert!(book.unban(outbound));
+        assert!(!book.is_banned(outbound));
+        assert!(!book.is_ip_banned(ip));
+        assert!(!book.unban(outbound));
     }
 }

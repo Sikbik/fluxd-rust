@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,7 @@ pub const MSG_CMPCT_BLOCK: u32 = 11;
 const SEND_TIMEOUT_SECS: u64 = 10;
 const HANDSHAKE_READ_TIMEOUT_SECS: u64 = 30;
 const MAX_SUBVERSION_LENGTH: usize = 256;
+const MAX_RECENT_LOCAL_NONCES: usize = 256;
 const USER_AGENT: &str = concat!("/fluxd-rust:", env!("CARGO_PKG_VERSION"), "/");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,7 +77,7 @@ struct PeerEntry {
 pub struct PeerRegistry {
     next_id: AtomicU64,
     local_services: u64,
-    local_nonce: u64,
+    recent_local_nonces: Mutex<VecDeque<u64>>,
     peers: Mutex<HashMap<u64, PeerEntry>>,
     disconnect_requests: Mutex<HashSet<SocketAddr>>,
 }
@@ -89,14 +90,10 @@ impl Default for PeerRegistry {
 
 impl PeerRegistry {
     pub fn new_with_services(local_services: u64) -> Self {
-        let mut local_nonce: u64 = rand::random();
-        if local_nonce == 0 {
-            local_nonce = 1;
-        }
         Self {
             next_id: AtomicU64::new(0),
             local_services,
-            local_nonce,
+            recent_local_nonces: Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOCAL_NONCES)),
             peers: Mutex::new(HashMap::new()),
             disconnect_requests: Mutex::new(HashSet::new()),
         }
@@ -106,8 +103,30 @@ impl PeerRegistry {
         self.local_services
     }
 
-    pub fn local_nonce(&self) -> u64 {
-        self.local_nonce
+    pub fn generate_local_nonce(&self) -> u64 {
+        let nonce = loop {
+            let candidate: u64 = rand::random();
+            if candidate != 0 {
+                break candidate;
+            }
+        };
+        if let Ok(mut nonces) = self.recent_local_nonces.lock() {
+            if nonces.len() >= MAX_RECENT_LOCAL_NONCES {
+                nonces.pop_front();
+            }
+            nonces.push_back(nonce);
+        }
+        nonce
+    }
+
+    pub fn is_local_nonce(&self, nonce: u64) -> bool {
+        if nonce == 0 {
+            return false;
+        }
+        self.recent_local_nonces
+            .lock()
+            .map(|nonces| nonces.contains(&nonce))
+            .unwrap_or(false)
     }
     fn register_internal(&self, addr: SocketAddr, kind: PeerKind, inbound: bool) -> u64 {
         let now = SystemTime::now();
@@ -488,7 +507,7 @@ impl Peer {
     pub async fn handshake(&mut self, start_height: i32) -> Result<(), String> {
         let handshake_start = Instant::now();
         let relay = matches!(self.kind, PeerKind::Relay);
-        let local_nonce = self.registry.local_nonce();
+        let local_nonce = self.registry.generate_local_nonce();
         let payload = build_version_payload_with_nonce(
             start_height,
             relay,
@@ -511,7 +530,9 @@ impl Peer {
                     }
                     let info = parse_version(&payload)
                         .map_err(|err| format!("invalid version payload: {err}"))?;
-                    if info.nonce != 0 && info.nonce == local_nonce {
+                    if info.nonce != 0
+                        && (info.nonce == local_nonce || self.registry.is_local_nonce(info.nonce))
+                    {
                         return Err("self-connection detected (matching version nonce)".to_string());
                     }
                     if info.version < MIN_PEER_PROTO_VERSION {
@@ -1479,15 +1500,31 @@ mod tests {
 
         let registry = Arc::new(PeerRegistry::default());
         let net_totals = Arc::new(NetTotals::default());
-        let nonce = registry.local_nonce();
 
-        let connect_fut = Peer::connect(addr, magic, PeerKind::Relay, registry, net_totals);
+        // Per-connection nonces are distinct and tracked in the bounded recent ring.
+        let nonce_a = registry.generate_local_nonce();
+        let nonce_b = registry.generate_local_nonce();
+        assert_ne!(nonce_a, 0);
+        assert_ne!(nonce_b, 0);
+        assert_ne!(nonce_a, nonce_b);
+        assert!(registry.is_local_nonce(nonce_a));
+        assert!(registry.is_local_nonce(nonce_b));
+        assert!(!registry.is_local_nonce(0));
+
+        // 1. Remote echoing a previously generated local nonce on this registry is rejected.
+        let connect_fut = Peer::connect(
+            addr,
+            magic,
+            PeerKind::Relay,
+            Arc::clone(&registry),
+            Arc::clone(&net_totals),
+        );
         let (peer_res, accept_res) = tokio::join!(connect_fut, listener.accept());
         let mut peer = peer_res.expect("peer connect");
         let (mut remote, _) = accept_res.expect("accept");
 
         let remote_task = tokio::spawn(async move {
-            let version_payload = build_version_payload_with_nonce(10, true, NODE_NETWORK, nonce);
+            let version_payload = build_version_payload_with_nonce(10, true, NODE_NETWORK, nonce_a);
             let frame = build_frame(magic, "version", &version_payload);
             let _ = remote.write_all(&frame).await;
         });
@@ -1498,5 +1535,46 @@ mod tests {
             .expect_err("self-connection nonce must be rejected");
         assert!(err.contains("self-connection"));
         let _ = remote_task.await;
+
+        // 2. Real self-connection (two Peer::handshake instances sharing one PeerRegistry)
+        // generates fresh distinct nonces per side and still detects self-connection.
+        let (out_res, in_res) = tokio::join!(
+            Peer::connect(
+                addr,
+                magic,
+                PeerKind::Relay,
+                Arc::clone(&registry),
+                Arc::clone(&net_totals),
+            ),
+            listener.accept()
+        );
+        let mut outbound = out_res.expect("outbound connect");
+        let (in_stream, in_addr) = in_res.expect("inbound accept");
+        let mut inbound = Peer::from_inbound(
+            in_stream,
+            in_addr,
+            magic,
+            PeerKind::Relay,
+            Arc::clone(&registry),
+            Arc::clone(&net_totals),
+        );
+        let (out_hs, in_hs) = tokio::join!(outbound.handshake(10), inbound.handshake(10));
+        assert!(
+            out_hs
+                .as_ref()
+                .is_err_and(|e| e.contains("self-connection"))
+                || in_hs.as_ref().is_err_and(|e| e.contains("self-connection")),
+            "expected self-connection detection: out={out_hs:?}, in={in_hs:?}"
+        );
+
+        // 3. Recent local nonces ring is capped at 256 entries.
+        let fresh_registry = PeerRegistry::default();
+        let first = fresh_registry.generate_local_nonce();
+        let mut last = first;
+        for _ in 0..MAX_RECENT_LOCAL_NONCES {
+            last = fresh_registry.generate_local_nonce();
+        }
+        assert!(!fresh_registry.is_local_nonce(first));
+        assert!(fresh_registry.is_local_nonce(last));
     }
 }

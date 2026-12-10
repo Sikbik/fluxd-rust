@@ -466,6 +466,15 @@ impl Mempool {
                 ));
             }
         }
+        if self.max_bytes > 0
+            && !self.can_fit_with_eviction(&entry, entry.modified_fee(), &HashSet::new())
+        {
+            return Err(MempoolError::new(
+                MempoolErrorKind::MempoolFull,
+                "mempool full",
+            ));
+        }
+
         for outpoint in &entry.spent_outpoints {
             self.spent.insert(outpoint.clone(), entry.txid);
         }
@@ -570,6 +579,126 @@ impl Mempool {
         !conflicts.is_empty() && conflicts.iter().all(|cid| self.is_replaceable(cid))
     }
 
+    fn restore_entry_directly(&mut self, entry: MempoolEntry) {
+        let txid = entry.txid;
+        for outpoint in &entry.spent_outpoints {
+            self.spent.insert(outpoint.clone(), txid);
+        }
+        for joinsplit in &entry.tx.join_splits {
+            for nullifier in &joinsplit.nullifiers {
+                self.sprout_nullifiers.insert(*nullifier, txid);
+            }
+        }
+        for spend in &entry.tx.shielded_spends {
+            self.sapling_nullifiers.insert(spend.nullifier, txid);
+        }
+        for &parent in &entry.parents {
+            let children = self.children.entry(parent).or_default();
+            if !children.contains(&txid) {
+                children.push(txid);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.raw.len());
+        self.entries.insert(txid, entry);
+    }
+
+    fn can_fit_with_eviction(
+        &self,
+        entry: &MempoolEntry,
+        entry_modified_fee: i64,
+        excluded: &HashSet<Hash256>,
+    ) -> bool {
+        if self.max_bytes == 0 {
+            return true;
+        }
+        if entry.size() > self.max_bytes {
+            return false;
+        }
+        let excluded_bytes: usize = excluded
+            .iter()
+            .filter_map(|txid| self.entries.get(txid))
+            .map(|e| e.size())
+            .sum();
+        let mut sim_bytes = self
+            .total_bytes
+            .saturating_sub(excluded_bytes)
+            .saturating_add(entry.size());
+        if sim_bytes <= self.max_bytes {
+            return true;
+        }
+
+        let mut candidates: Vec<EvictCandidate> = self
+            .entries
+            .values()
+            .filter(|e| !excluded.contains(&e.txid))
+            .map(|e| EvictCandidate {
+                txid: e.txid,
+                fee: e.modified_fee(),
+                size: e.size().max(1),
+                time: e.time,
+            })
+            .collect();
+        candidates.push(EvictCandidate {
+            txid: entry.txid,
+            fee: entry_modified_fee,
+            size: entry.size().max(1),
+            time: entry.time,
+        });
+
+        candidates.sort_by(|a, b| {
+            let fee_a = i128::from(a.fee);
+            let fee_b = i128::from(b.fee);
+            let size_a = a.size as i128;
+            let size_b = b.size as i128;
+            let left = fee_a.saturating_mul(size_b);
+            let right = fee_b.saturating_mul(size_a);
+            match left.cmp(&right) {
+                std::cmp::Ordering::Equal => match a.time.cmp(&b.time) {
+                    std::cmp::Ordering::Equal => a.txid.cmp(&b.txid),
+                    other => other,
+                },
+                other => other,
+            }
+        });
+
+        let mut sim_removed: HashSet<Hash256> = HashSet::new();
+        for candidate in candidates {
+            if sim_bytes <= self.max_bytes {
+                break;
+            }
+            if candidate.txid == entry.txid {
+                return false;
+            }
+            if sim_removed.contains(&candidate.txid) {
+                continue;
+            }
+            let mut stack = vec![candidate.txid];
+            while let Some(cur) = stack.pop() {
+                if cur == entry.txid {
+                    return false;
+                }
+                if excluded.contains(&cur) || !sim_removed.insert(cur) {
+                    continue;
+                }
+                if let Some(existing) = self.entries.get(&cur) {
+                    sim_bytes = sim_bytes.saturating_sub(existing.size());
+                }
+                if let Some(children) = self.children.get(&cur) {
+                    for &child in children {
+                        if !excluded.contains(&child) && !sim_removed.contains(&child) {
+                            stack.push(child);
+                        }
+                    }
+                }
+                if entry.parents.contains(&cur) {
+                    return false;
+                }
+            }
+        }
+
+        sim_bytes <= self.max_bytes
+    }
+
     /// Inserts `entry`, performing BIP 125 opt-in Replace-By-Fee if all conflicting
     /// mempool transactions signal replaceability and the fee/feerate/eviction rules pass.
     pub fn insert_with_rbf(
@@ -581,6 +710,13 @@ impl Mempool {
             return Err(MempoolError::new(
                 MempoolErrorKind::AlreadyInMempool,
                 "transaction already in mempool",
+            ));
+        }
+
+        if self.max_bytes > 0 && entry.size() > self.max_bytes {
+            return Err(MempoolError::new(
+                MempoolErrorKind::MempoolFull,
+                "transaction too large for mempool",
             ));
         }
 
@@ -681,9 +817,26 @@ impl Mempool {
             }
         }
 
+        // Check capacity before mutating anything so a failed RBF cannot evict
+        // unrelated mempool transactions or disturb existing entries.
+        let entry_modified_fee = entry.modified_fee().saturating_add(
+            self.prioritisations
+                .get(&entry.txid)
+                .map_or(0, |p| p.fee_delta),
+        );
+        if self.max_bytes > 0
+            && !self.can_fit_with_eviction(&entry, entry_modified_fee, &eviction_set)
+        {
+            return Err(MempoolError::new(
+                MempoolErrorKind::MempoolFull,
+                "mempool full",
+            ));
+        }
+
         // Commit replacement: remove all conflicting entries + descendants, then insert `entry`.
-        // Keep the removed entries so we can restore them atomically if `self.insert(entry)` fails
-        // (e.g. MempoolFull).
+        // Keep the removed entries so we can restore them directly without re-applying
+        // prioritisation deltas or re-emitting ZMQ notifications if `self.insert(entry)` fails.
+        let orig_revision = self.revision;
         let mut removed_entries: Vec<MempoolEntry> = Vec::with_capacity(eviction_set.len());
         let mut replaced_txids: Vec<Hash256> = Vec::with_capacity(eviction_set.len());
         let mut replaced_count = 0usize;
@@ -702,10 +855,12 @@ impl Mempool {
             Ok(outcome) => outcome,
             Err(err) => {
                 // `remove_with_descendants` collects in post-order (children first, parents last),
-                // so reversing restores parents before children cleanly.
+                // so reversing restores parents before children directly into internal maps
+                // without re-applying `fee_delta`/`priority_delta` or re-emitting ZMQ events.
                 for prev in removed_entries.into_iter().rev() {
-                    let _ = self.insert(prev);
+                    self.restore_entry_directly(prev);
                 }
+                self.revision = orig_revision;
                 return Err(err);
             }
         };
@@ -2279,5 +2434,75 @@ mod rbf_tests {
             pool.contains(&[20; 32]),
             "original transaction must be restored after failed RBF insert"
         );
+    }
+
+    #[test]
+    fn failed_rbf_preserves_unrelated_txs_and_does_not_double_apply_fee_delta() {
+        let mut pool = Mempool::new(500);
+
+        // Unrelated low-feerate tx (100B, 2 sat/B) and high-feerate tx (200B, 50 sat/B).
+        let unrelated_low = dummy_entry(30, 0xd1, 0, 0xffff_ffff, 200, 100, vec![]);
+        let unrelated_high = dummy_entry(31, 0xd2, 0, 0xffff_ffff, 10_000, 200, vec![]);
+        // Opt-in RBF tx (200B, base fee 1_000) with a +500 fee_delta / +1.5 priority_delta.
+        let orig = dummy_entry(32, 0xd3, 0, 0xffff_fffd, 1_000, 200, vec![]);
+        pool.insert(unrelated_low).expect("insert unrelated low");
+        pool.insert(unrelated_high).expect("insert unrelated high");
+        pool.insert(orig).expect("insert orig");
+        pool.prioritise_transaction([32; 32], 1.5, 500);
+        assert_eq!(pool.bytes(), 500);
+
+        let rev_before = pool.revision();
+
+        // Replacement fits max_bytes (450 <= 500) and satisfies BIP 125 rules against `orig`
+        // (fee 4_000 >= 1_500 + 1_000, feerate 8.89 > 7.5 sat/B), but cannot survive eviction
+        // against `unrelated_high` (200B + 450B = 650B > 500B, and 8.89 < 50 sat/B).
+        let doomed_rep = dummy_entry(33, 0xd3, 0, 0xffff_fffd, 4_000, 450, vec![]);
+        let err = pool
+            .insert_with_rbf(doomed_rep, 1_000)
+            .expect_err("replacement that cannot fit must fail with MempoolFull");
+        assert_eq!(err.kind, MempoolErrorKind::MempoolFull);
+
+        // Unrelated low-feerate tx must NOT have been evicted by the failed RBF attempt.
+        assert!(pool.contains(&[30; 32]));
+        assert!(pool.contains(&[31; 32]));
+        assert!(pool.contains(&[32; 32]));
+        assert!(!pool.contains(&[33; 32]));
+        assert_eq!(pool.bytes(), 500);
+        assert_eq!(pool.revision(), rev_before);
+
+        // Prioritisation deltas on `orig` must NOT be double-applied.
+        let orig_after = pool.get(&[32; 32]).expect("orig intact");
+        assert_eq!(orig_after.fee_delta, 500);
+        assert_eq!(orig_after.priority_delta, 1.5);
+
+        // Directly exercise `restore_entry_directly` rollback on a prioritised parent + child
+        // to ensure internal maps are restored verbatim without re-applying deltas.
+        let mut pool2 = Mempool::new(1024);
+        let parent = dummy_entry(40, 0xe1, 0, 0xffff_fffd, 2_000, 200, vec![]);
+        let child = dummy_entry(41, 40, 0, 0xffff_ffff, 1_000, 150, vec![[40; 32]]);
+        pool2.insert(parent).expect("insert parent");
+        pool2.insert(child).expect("insert child");
+        pool2.prioritise_transaction([40; 32], 2.0, 750);
+        pool2.prioritise_transaction([41; 32], 0.5, 250);
+
+        let removed = pool2.remove_with_descendants(&[40; 32]);
+        assert_eq!(removed.len(), 2);
+        assert_eq!(pool2.bytes(), 0);
+        for prev in removed.into_iter().rev() {
+            pool2.restore_entry_directly(prev);
+        }
+        assert_eq!(pool2.bytes(), 350);
+        assert_eq!(pool2.get(&[40; 32]).unwrap().fee_delta, 750);
+        assert_eq!(pool2.get(&[40; 32]).unwrap().priority_delta, 2.0);
+        assert_eq!(pool2.get(&[41; 32]).unwrap().fee_delta, 250);
+        assert_eq!(pool2.get(&[41; 32]).unwrap().priority_delta, 0.5);
+        assert!(pool2.is_spent(&OutPoint {
+            hash: [0xe1; 32],
+            index: 0,
+        }));
+        assert!(pool2
+            .children
+            .get(&[40; 32])
+            .is_some_and(|c| c.contains(&[41; 32])));
     }
 }

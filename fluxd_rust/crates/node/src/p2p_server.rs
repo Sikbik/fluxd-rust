@@ -27,9 +27,11 @@ use crate::stats::MempoolMetrics;
 
 const INBOUND_PING_INTERVAL_SECS: u64 = 120;
 const INBOUND_READ_TIMEOUT_SECS: u64 = 240;
-const MAX_INBOUND_PER_IP: usize = 4;
+const MAX_INBOUND_PER_IP: usize = 16;
 const INBOUND_MISBEHAVIOR_BAN_THRESHOLD: u32 = 100;
 const INBOUND_MISBEHAVIOR_BAN_SECS: u64 = 900;
+const INBOUND_MISBEHAVIOR_DECAY_INTERVAL_SECS: u64 = 300;
+const INBOUND_MISBEHAVIOR_DECAY_POINTS: u32 = 10;
 const MAX_INBOUND_GETDATA: usize = 256;
 const MAX_INBOUND_ADDR: usize = 1000;
 const TX_GETDATA_BATCH: usize = 128;
@@ -102,11 +104,14 @@ async fn send_inv_tx_limited(
 
 struct InboundIpPermit {
     ip: IpAddr,
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    counts: Option<Arc<Mutex<HashMap<IpAddr, usize>>>>,
 }
 
 impl InboundIpPermit {
     fn try_acquire(ip: IpAddr, counts: Arc<Mutex<HashMap<IpAddr, usize>>>) -> Option<Self> {
+        if ip.is_loopback() {
+            return Some(Self { ip, counts: None });
+        }
         let mut guard = counts.lock().ok()?;
         let count = guard.entry(ip).or_insert(0);
         if *count >= MAX_INBOUND_PER_IP {
@@ -114,18 +119,23 @@ impl InboundIpPermit {
         }
         *count += 1;
         drop(guard);
-        Some(Self { ip, counts })
+        Some(Self {
+            ip,
+            counts: Some(counts),
+        })
     }
 }
 
 impl Drop for InboundIpPermit {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.counts.lock() {
-            if let Some(count) = guard.get_mut(&self.ip) {
-                if *count <= 1 {
-                    guard.remove(&self.ip);
-                } else {
-                    *count -= 1;
+        if let Some(counts) = &self.counts {
+            if let Ok(mut guard) = counts.lock() {
+                if let Some(count) = guard.get_mut(&self.ip) {
+                    if *count <= 1 {
+                        guard.remove(&self.ip);
+                    } else {
+                        *count -= 1;
+                    }
                 }
             }
         }
@@ -134,6 +144,7 @@ impl Drop for InboundIpPermit {
 
 struct InboundMisbehavior {
     score: u32,
+    last_decay: Instant,
     remote_ip: IpAddr,
     peer_book: Arc<crate::peer_book::HeaderPeerBook>,
 }
@@ -142,12 +153,38 @@ impl InboundMisbehavior {
     fn new(remote_ip: IpAddr, peer_book: Arc<crate::peer_book::HeaderPeerBook>) -> Self {
         Self {
             score: 0,
+            last_decay: Instant::now(),
             remote_ip,
             peer_book,
         }
     }
 
+    fn decay_at(&mut self, now: Instant) {
+        let elapsed_secs = now.saturating_duration_since(self.last_decay).as_secs();
+        let intervals = elapsed_secs / INBOUND_MISBEHAVIOR_DECAY_INTERVAL_SECS;
+        if intervals > 0 {
+            let decay = intervals
+                .saturating_mul(u64::from(INBOUND_MISBEHAVIOR_DECAY_POINTS))
+                .min(u64::from(u32::MAX)) as u32;
+            self.score = self.score.saturating_sub(decay);
+            if self.score == 0 {
+                self.last_decay = now;
+            } else {
+                self.last_decay +=
+                    Duration::from_secs(intervals * INBOUND_MISBEHAVIOR_DECAY_INTERVAL_SECS);
+            }
+        }
+    }
+
     fn record(&mut self, points: u32, reason: &str) -> Result<(), String> {
+        self.record_at(points, reason, Instant::now())
+    }
+
+    fn record_at(&mut self, points: u32, reason: &str, now: Instant) -> Result<(), String> {
+        self.decay_at(now);
+        if self.score == 0 {
+            self.last_decay = now;
+        }
         self.score = self.score.saturating_add(points);
         if self.score >= INBOUND_MISBEHAVIOR_BAN_THRESHOLD {
             self.peer_book
@@ -829,11 +866,10 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                 );
             } else if matches!(
                 err.kind,
-                mempool::MempoolErrorKind::InvalidTransaction
-                    | mempool::MempoolErrorKind::InvalidScript
+                mempool::MempoolErrorKind::InvalidScript
                     | mempool::MempoolErrorKind::InvalidShielded
             ) {
-                misbehavior.record(10, "invalid transaction")?;
+                misbehavior.record(10, "invalid transaction script/shielded proof")?;
             }
             mempool_metrics.note_relay_reject();
             return Ok(());
@@ -854,6 +890,22 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
             .lock()
             .map_err(|_| "mempool lock poisoned".to_string())?;
         if guard.contains(&txid) {
+            return Ok(());
+        }
+        if !entry.parents.iter().all(|parent| guard.contains(parent)) {
+            let missing_inputs: Vec<fluxd_primitives::outpoint::OutPoint> = entry
+                .spent_outpoints
+                .iter()
+                .filter(|outpoint| {
+                    entry.parents.contains(&outpoint.hash) && !guard.contains(&outpoint.hash)
+                })
+                .cloned()
+                .collect();
+            if !missing_inputs.is_empty() {
+                guard.store_orphan(txid, raw, missing_inputs, true);
+            }
+            let _ = requested.remove(&txid);
+            let _ = touch_known(known, txid);
             return Ok(());
         }
         match guard.insert(entry) {
@@ -1290,4 +1342,76 @@ fn touch_known(known: &mut HashSet<Hash256>, txid: Hash256) -> bool {
 fn fee_rate_per_kb(fee: i64, size: usize) -> i64 {
     let size = i64::try_from(size.max(1)).unwrap_or(i64::MAX);
     fee.saturating_mul(1000).saturating_div(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbound_ip_permit_allows_16_per_ip_and_exempts_loopback() {
+        let counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let remote: IpAddr = "198.51.100.7".parse().unwrap();
+
+        let mut permits = Vec::new();
+        for _ in 0..MAX_INBOUND_PER_IP {
+            permits.push(
+                InboundIpPermit::try_acquire(remote, Arc::clone(&counts))
+                    .expect("permit within limit"),
+            );
+        }
+        assert_eq!(MAX_INBOUND_PER_IP, 16);
+        assert!(InboundIpPermit::try_acquire(remote, Arc::clone(&counts)).is_none());
+
+        permits.pop();
+        assert!(InboundIpPermit::try_acquire(remote, Arc::clone(&counts)).is_some());
+
+        // Loopback IPv4 and IPv6 are exempt beyond MAX_INBOUND_PER_IP.
+        let v4_loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let v6_loopback: IpAddr = "::1".parse().unwrap();
+        let mut loop_permits = Vec::new();
+        for _ in 0..(MAX_INBOUND_PER_IP + 8) {
+            loop_permits.push(
+                InboundIpPermit::try_acquire(v4_loopback, Arc::clone(&counts))
+                    .expect("v4 loopback exempt"),
+            );
+            loop_permits.push(
+                InboundIpPermit::try_acquire(v6_loopback, Arc::clone(&counts))
+                    .expect("v6 loopback exempt"),
+            );
+        }
+        assert!(!counts.lock().unwrap().contains_key(&v4_loopback));
+        assert!(!counts.lock().unwrap().contains_key(&v6_loopback));
+    }
+
+    #[test]
+    fn inbound_misbehavior_decays_over_time_and_bans_at_threshold() {
+        let book = Arc::new(crate::peer_book::HeaderPeerBook::default());
+        let ip: IpAddr = "203.0.113.42".parse().unwrap();
+        let mut misbehavior = InboundMisbehavior::new(ip, Arc::clone(&book));
+        let start = Instant::now();
+        misbehavior.last_decay = start;
+
+        // Accumulate 90 points without banning.
+        misbehavior.record_at(50, "test", start).unwrap();
+        misbehavior
+            .record_at(40, "test", start + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(misbehavior.score, 90);
+        assert!(!book.is_ip_banned(ip));
+
+        // After 10 minutes (2 intervals), score decays by 20 (90 -> 70), so +20 reaches 90 (no ban).
+        misbehavior
+            .record_at(20, "test", start + Duration::from_secs(600))
+            .unwrap();
+        assert_eq!(misbehavior.score, 90);
+        assert!(!book.is_ip_banned(ip));
+
+        // Another +20 right away reaches 110 >= 100 and bans the IP.
+        let err = misbehavior
+            .record_at(20, "burst", start + Duration::from_secs(605))
+            .expect_err("must ban at threshold");
+        assert!(err.contains("banned"));
+        assert!(book.is_ip_banned(ip));
+    }
 }
