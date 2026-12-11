@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1] - 2026-12-11 - Legacy Wallet HD Seed Upgrade
+
+Version 0.2.1 adds non-destructive legacy wallet upgrades to a unified 24-word BIP-39 HD seed across the terminal UI, CLI, JSON-RPC, and wallet encryption flow.
+
+### Added
+
+- **Non-Destructive Legacy Wallet HD Upgrade:** Added `upgradewallettohd`, `fluxd-rust wallet upgrade-hd`, and a guided upgrade prompt inside the terminal UI `24-Word Seed (B)` modal so wallets created before 0.2.0 can generate a unified 24-word BIP-39 recovery seed while keeping all existing addresses, Sapling keys, balances, and history intact, writing an automatic owner-only pre-upgrade backup in `backups/`, marking pre-existing keys as standalone, replacing the unused look-ahead keypool with HD-derived keys, and aligning unused Post Quantum and 2-of-2 multisig sidecars to the new seed.
+
+### Fixed
+
+- **Automatic HD Seed Initialization on Legacy Wallet Encryption:** Encrypting an unencrypted pre-0.2.0 wallet with `encryptwallet` now automatically initializes a fresh 24-word BIP-39 HD seed and aligns unused vault sidecars instead of leaving the encrypted wallet without an HD seed, and updated the seed backup modal unlock and encrypt shortcut hints to match the `E` keybinding.
+
 ## [0.2.0] - 2026-12-10 - Unified HD Seed Wallet and Integrity Protection
 
 Version 0.2.0 introduces a unified 24-word BIP-39 hierarchical deterministic seed wallet with terminal UI, CLI, and JSON-RPC backup and restore flows, alongside authenticated wallet and sidecar integrity protection and cryptographic hardening.

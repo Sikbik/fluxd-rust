@@ -733,13 +733,13 @@ pub fn stage_encrypt_pq_vault_unlocked(
     data_dir: &Path,
     network: Network,
     key: &[u8; 32],
-    rotated_hd_seed: Option<(&str, &[u8; 32], &str)>,
+    rotated_hd_seed: Option<(Option<&str>, &[u8; 32], &str)>,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut store) = PqVaultStore::load(data_dir)? else {
         return Ok(None);
     };
     if let Some((old_fp, new_pq_seed, new_fp)) = rotated_hd_seed {
-        if store.vaults.is_empty() && store.hd_fingerprint_hex.as_deref() == Some(old_fp) {
+        if store.vaults.is_empty() && store.hd_fingerprint_hex.as_deref() == old_fp {
             store.master_seed_hex.zeroize();
             store.master_seed_hex = crate::ssp::hex_encode(new_pq_seed);
             store.hd_fingerprint_hex = Some(new_fp.to_string());
@@ -902,11 +902,14 @@ pub fn reset_empty_pq_vault_for_hd_restore(
     data_dir: &Path,
     wallet: &crate::wallet::Wallet,
 ) -> Result<(), String> {
-    let Some(existing) = PqVaultStore::load(data_dir)? else {
+    let Some(mut existing) = PqVaultStore::load(data_dir)? else {
         return Ok(());
     };
     if !existing.vaults.is_empty() {
         return Ok(());
+    }
+    if wallet.is_encrypted() {
+        existing.unseal_with_wallet(wallet)?;
     }
     let Some(hd_seed) = wallet
         .derive_hd_pq_master_seed()
