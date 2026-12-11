@@ -395,6 +395,7 @@ struct RpcContext<S> {
     wallet: Arc<Mutex<Wallet>>,
     watchtower: Arc<crate::watchtower::WatchtowerEngine>,
     assumeutxo_mismatch: Arc<AtomicBool>,
+    assumeutxo_bg_health: Arc<crate::assumeutxo_bg::AssumeUtxoBgHealth>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -905,6 +906,7 @@ impl RpcAuthRateLimiter {
                 return Some(until.saturating_duration_since(now));
             }
             entry.locked_until = None;
+            entry.consecutive_failures = 0;
         }
         None
     }
@@ -934,6 +936,13 @@ impl RpcAuthRateLimiter {
             locked_until: None,
             last_seen: now,
         });
+        if state.locked_until.is_some_and(|u| u <= now)
+            || now.saturating_duration_since(state.last_seen)
+                >= Duration::from_secs(RPC_AUTH_LOCKOUT_MAX_SECS)
+        {
+            state.locked_until = None;
+            state.consecutive_failures = 0;
+        }
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         state.last_seen = now;
         if state.consecutive_failures >= RPC_AUTH_FAIL_LOCKOUT_THRESHOLD {
@@ -1055,6 +1064,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
     wallet: Arc<Mutex<Wallet>>,
     watchtower: Arc<crate::watchtower::WatchtowerEngine>,
     assumeutxo_mismatch: Arc<AtomicBool>,
+    assumeutxo_bg_health: Arc<crate::assumeutxo_bg::AssumeUtxoBgHealth>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
@@ -1140,6 +1150,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
         let wallet = Arc::clone(&wallet);
         let watchtower = Arc::clone(&watchtower);
         let assumeutxo_mismatch = Arc::clone(&assumeutxo_mismatch);
+        let assumeutxo_bg_health = Arc::clone(&assumeutxo_bg_health);
         let shutdown_tx = shutdown_tx.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -1174,6 +1185,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
                 wallet,
                 watchtower,
                 assumeutxo_mismatch,
+                assumeutxo_bg_health,
                 shutdown_tx,
             )
             .await
@@ -1217,6 +1229,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     wallet: Arc<Mutex<Wallet>>,
     watchtower: Arc<crate::watchtower::WatchtowerEngine>,
     assumeutxo_mismatch: Arc<AtomicBool>,
+    assumeutxo_bg_health: Arc<crate::assumeutxo_bg::AssumeUtxoBgHealth>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
     let request = match read_http_request_guarded(
@@ -1295,6 +1308,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         wallet,
         watchtower,
         assumeutxo_mismatch,
+        assumeutxo_bg_health,
         shutdown_tx,
     });
 
@@ -1961,7 +1975,11 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "getblock" => rpc_getblock(chainstate, params, chain_params),
         "getblockfilter" => rpc_getblockfilter(chainstate, params),
         "getblockchaininfo" => rpc_getblockchaininfo(chainstate, params, chain_params, data_dir),
-        "getchainstates" => rpc_getchainstates(chainstate, params),
+        "getchainstates" => rpc_getchainstates_with_health(
+            chainstate,
+            params,
+            Some(ctx.assumeutxo_bg_health.as_ref()),
+        ),
         "getdifficulty" => rpc_getdifficulty(chainstate, params, chain_params),
         "getchaintips" => rpc_getchaintips(chainstate, params),
         "reconsiderblock" => rpc_reconsiderblock(chainstate, write_lock, params),
@@ -11811,10 +11829,18 @@ pub(crate) fn mark_pq_vault_pending_spend_in_store(
         }
     }
     if changed {
-        if guard.is_encrypted() && !store.has_unsealed_secrets() {
-            let _ = store.save(&data_dir);
+        let save_res = if guard.is_encrypted() && !store.has_unsealed_secrets() {
+            store.save(&data_dir)
         } else {
-            let _ = store.save_with_wallet(&data_dir, &guard);
+            store.save_with_wallet(&data_dir, &guard)
+        };
+        if let Err(err) = save_res {
+            log_warn!(
+                "Failed to persist pending sweep txid {} for PQ vault {}: {}",
+                txid,
+                address,
+                err
+            );
         }
     }
 }
@@ -21412,9 +21438,18 @@ fn rpc_gettxoutsetinfo<S: fluxd_storage::KeyValueStore>(
     }))
 }
 
+#[cfg(test)]
 fn rpc_getchainstates<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    rpc_getchainstates_with_health(chainstate, params, None)
+}
+
+fn rpc_getchainstates_with_health<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: Vec<Value>,
+    bg_health: Option<&crate::assumeutxo_bg::AssumeUtxoBgHealth>,
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
     let best_header = chainstate.best_header().map_err(map_internal)?;
@@ -21433,7 +21468,7 @@ fn rpc_getchainstates<S: fluxd_storage::KeyValueStore>(
         .assumeutxo_state()
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err.to_string()))?;
 
-    let entry = if let Some(state) = assumeutxo_state {
+    let mut entry = if let Some(state) = assumeutxo_state {
         let mut obj = json!({
             "blocks": blocks,
             "bestblockhash": bestblockhash,
@@ -21489,6 +21524,10 @@ fn rpc_getchainstates<S: fluxd_storage::KeyValueStore>(
             "status": if has_tip { "validated" } else { "empty" },
         })
     };
+
+    if let Some(alert) = bg_health.and_then(|health| health.last_alert()) {
+        entry["background_alert"] = Value::String(alert);
+    }
 
     Ok(json!({
         "headers": headers,
@@ -41720,16 +41759,6 @@ async fn read_http_request_guarded(
     auth_limiter: Option<&RpcAuthRateLimiter>,
     mut preauth_permit: Option<crate::electrum::PerIpConnPermit>,
 ) -> Result<HttpRequest, RpcHttpReadError> {
-    if let (Some(limiter), Some(ip)) = (auth_limiter, peer_ip) {
-        if let Some(remaining) = limiter.check_locked_at(ip, Instant::now()) {
-            return Err(RpcHttpReadError::HttpError {
-                status: "429 Too Many Requests",
-                body: "too many failed authentication attempts; retry later",
-                retry_after_secs: Some(remaining.as_secs().max(1)),
-            });
-        }
-    }
-
     let header_deadline = TokioInstant::now() + header_timeout;
     let mut buffer = Vec::new();
     let mut temp = [0u8; 4096];
@@ -41805,10 +41834,20 @@ async fn read_http_request_guarded(
 
     // Verify RPC credentials BEFORE reading up to MAX_REQUEST_BYTES of request body
     // so unauthenticated clients cannot force multi-megabyte allocations or body reads.
+    // Valid credentials always succeed and clear failure state even if another client sharing
+    // the same source IP (loopback, reverse proxy, NAT) tripped the failed-auth lockout.
     if let Some(auth) = auth {
         if !auth.check(headers.get("authorization").map(|v| v.as_str())) {
             if let (Some(limiter), Some(ip)) = (auth_limiter, peer_ip) {
-                let delay = limiter.record_failure_at(ip, Instant::now());
+                let now = Instant::now();
+                if let Some(remaining) = limiter.check_locked_at(ip, now) {
+                    return Err(RpcHttpReadError::HttpError {
+                        status: "429 Too Many Requests",
+                        body: "too many failed authentication attempts; retry later",
+                        retry_after_secs: Some(remaining.as_secs().max(1)),
+                    });
+                }
+                let delay = limiter.record_failure_at(ip, now);
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
@@ -42570,6 +42609,7 @@ mod hardening_tests {
                 crate::watchtower::WatchtowerConfig::default(),
             )),
             assumeutxo_mismatch: Arc::new(AtomicBool::new(false)),
+            assumeutxo_bg_health: Arc::new(crate::assumeutxo_bg::AssumeUtxoBgHealth::default()),
             shutdown_tx,
         };
 
@@ -43279,6 +43319,7 @@ mod hardening_tests {
             wallet,
             watchtower: Arc::clone(&watchtower),
             assumeutxo_mismatch: Arc::new(AtomicBool::new(false)),
+            assumeutxo_bg_health: Arc::new(crate::assumeutxo_bg::AssumeUtxoBgHealth::default()),
             shutdown_tx,
         };
 
@@ -43680,6 +43721,7 @@ mod hardening_tests {
                 crate::watchtower::WatchtowerConfig::default(),
             )),
             assumeutxo_mismatch: Arc::clone(&assumeutxo_mismatch),
+            assumeutxo_bg_health: Arc::new(crate::assumeutxo_bg::AssumeUtxoBgHealth::default()),
             shutdown_tx,
         };
 
@@ -47633,5 +47675,136 @@ mod hardening_tests {
         assert_eq!(rpc_txid, free_tx.txid().unwrap());
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn rpc_auth_lockout_allows_valid_credentials_and_resets_after_expiry_m2() {
+        let auth = RpcAuth {
+            user: "alice".to_string(),
+            pass: "secret-token".to_string(),
+        };
+        let limiter = RpcAuthRateLimiter::default();
+        let shared_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let now = Instant::now();
+
+        // Trigger active lockout via 5 failed attempts on 127.0.0.1.
+        for _ in 0..RPC_AUTH_FAIL_LOCKOUT_THRESHOLD {
+            let _ = limiter.record_failure_at(shared_ip, now);
+        }
+        assert!(limiter.check_locked_at(shared_ip, now).is_some());
+
+        // Start a local loopback TCP pair to test read_http_request_guarded end-to-end.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+
+        // 1. Another request with WRONG credentials during lockout must receive 429 Too Many Requests.
+        let bad_client = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(bound_addr).await.unwrap();
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Basic YWRtaW46d3Jvbmc=\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                bound_addr.port()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let bad_res = read_http_request_guarded(
+            &mut server_stream,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Some(&auth),
+            Some(bound_addr),
+            Some(shared_ip),
+            Some(&limiter),
+            None,
+        )
+        .await;
+        bad_client.await.unwrap();
+        assert!(matches!(
+            bad_res,
+            Err(RpcHttpReadError::HttpError {
+                status: "429 Too Many Requests",
+                retry_after_secs: Some(_),
+                ..
+            })
+        ));
+
+        // 2. A request with VALID credentials from the same shared IP MUST SUCCEED and clear the lockout.
+        let valid_header = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("alice:secret-token")
+        );
+        let good_client = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(bound_addr).await.unwrap();
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                bound_addr.port(),
+                valid_header
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let ok_req = match read_http_request_guarded(
+            &mut server_stream,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Some(&auth),
+            Some(bound_addr),
+            Some(shared_ip),
+            Some(&limiter),
+            None,
+        )
+        .await
+        {
+            Ok(req) => req,
+            Err(_) => {
+                panic!("valid credentials must pass even during a bad-auth lockout on the same IP")
+            }
+        };
+        good_client.await.unwrap();
+        assert_eq!(ok_req.body, b"{}");
+        assert!(
+            limiter.check_locked_at(shared_ip, Instant::now()).is_none(),
+            "valid login must clear lockout state"
+        );
+
+        // 3. After lockout expiry, consecutive failures reset so one bad attempt does NOT re-lock immediately.
+        let t0 = Instant::now();
+        for _ in 0..RPC_AUTH_FAIL_LOCKOUT_THRESHOLD {
+            let _ = limiter.record_failure_at(shared_ip, t0);
+        }
+        assert!(limiter.check_locked_at(shared_ip, t0).is_some());
+        let after_expiry = t0 + Duration::from_secs(RPC_AUTH_LOCKOUT_BASE_SECS + 1);
+        assert!(limiter.check_locked_at(shared_ip, after_expiry).is_none());
+        let _ = limiter.record_failure_at(shared_ip, after_expiry);
+        assert!(
+            limiter.check_locked_at(shared_ip, after_expiry).is_none(),
+            "single failure after lockout expiry must not immediately re-lock"
+        );
+
+        // 4. AssumeUTXO background stall alert surfaces in getchainstates RPC output.
+        let dir = std::env::temp_dir().join(format!("fluxd-rpc-bg-alert-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(fluxd_storage::memory::MemoryStore::new());
+        let blocks =
+            fluxd_chainstate::flatfiles::FlatFileStore::new(dir.join("blocks"), 10_000_000)
+                .unwrap();
+        let undo = fluxd_chainstate::flatfiles::FlatFileStore::new_with_prefix(
+            dir.join("blocks"),
+            "undo",
+            10_000_000,
+        )
+        .unwrap();
+        let cs = ChainState::new(store, blocks, undo);
+        let bg_health = crate::assumeutxo_bg::AssumeUtxoBgHealth::default();
+        bg_health.record_stall_warning("background validation stalled at height 42".to_string());
+        let res = rpc_getchainstates_with_health(&cs, vec![], Some(&bg_health)).unwrap();
+        assert_eq!(
+            res["chainstates"][0]["background_alert"],
+            json!("background validation stalled at height 42")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

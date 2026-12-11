@@ -146,14 +146,10 @@ fn is_secret_bearing_rpc_method(method: &str) -> bool {
 
 fn is_data_dir_lock_held(dir: &Path) -> bool {
     let lock_path = dir.join(DATA_DIR_LOCK_FILE_NAME);
-    let Ok(file) = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-    else {
+    let Ok(file) = fs::OpenOptions::new().read(true).open(&lock_path) else {
         return false;
     };
-    match file.try_lock() {
+    match file.try_lock_shared() {
         Ok(()) => {
             let _ = file.unlock();
             false

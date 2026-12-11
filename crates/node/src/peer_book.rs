@@ -449,9 +449,6 @@ impl HeaderPeerBook {
             }
         }
         drop(banned);
-        if self.is_netgroup_banned(peer_netgroup(canonical), now) {
-            return true;
-        }
         if changed {
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
@@ -472,8 +469,16 @@ impl HeaderPeerBook {
             banned.remove(&wildcard);
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
-        drop(banned);
-        self.is_netgroup_banned(peer_netgroup(canonical), now)
+        false
+    }
+
+    /// Returns true while the `/16` (IPv4) or `/64` (IPv6) netgroup containing `ip` is under
+    /// inbound admission throttling due to sustained multi-IP misbehavior. Unlike `is_banned`
+    /// and `is_ip_banned`, netgroup throttling NEVER bans innocent bystander IPs or blocks
+    /// outbound peer selection.
+    pub fn is_netgroup_throttled(&self, ip: IpAddr) -> bool {
+        let canonical = canonical_ip(ip);
+        self.is_netgroup_banned(peer_netgroup(canonical), SystemTime::now())
     }
 
     fn is_netgroup_banned(&self, group: PeerNetgroup, now: SystemTime) -> bool {
@@ -1105,14 +1110,29 @@ mod tests {
             book.record_misbehavior_at(ipv6_c, 80, 100, 900, t0),
             MisbehaviorOutcome::Ok { .. }
         ));
-        // 4th IP in same /64 pushes cumulative netgroup score to 320 (>= 300) -> netgroup ban!
+        // 4th IP in same /64 pushes cumulative netgroup score to 320 (>= 300) -> bans the
+        // offending IP and throttles inbound admission for the /64 WITHOUT IP-banning innocent
+        // bystanders or excluding them from outbound candidate selection.
         assert!(matches!(
             book.record_misbehavior_at(ipv6_d, 80, 100, 900, t0),
             MisbehaviorOutcome::BannedNetgroup { .. }
         ));
-        assert!(book.is_ip_banned(ipv6_a));
         assert!(book.is_ip_banned(ipv6_d));
-        assert!(book.is_ip_banned("2001:db8:abcd:0001::99".parse().expect("v6 e")));
+        let ipv6_bystander: IpAddr = "2001:db8:abcd:0001::99".parse().expect("v6 e");
+        assert!(
+            !book.is_ip_banned(ipv6_a),
+            "non-threshold IP must not be IP-banned by netgroup throttling"
+        );
+        assert!(
+            !book.is_ip_banned(ipv6_bystander),
+            "bystander in same /64 must never be IP-banned"
+        );
+        assert!(
+            !book.is_banned(SocketAddr::new(ipv6_bystander, 16125)),
+            "bystander in same /64 must never be blocked from outbound selection"
+        );
+        assert!(book.is_netgroup_throttled(ipv6_bystander));
+        assert!(!book.is_netgroup_throttled(ipv6_other_netgroup));
         assert!(!book.is_ip_banned(ipv6_other_netgroup));
 
         // Loopback (including ::ffff:127.0.0.1 and ::1) is NEVER IP-banned or netgroup-banned,

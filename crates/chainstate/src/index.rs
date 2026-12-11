@@ -76,6 +76,10 @@ impl<S: KeyValueStore> ChainIndex<S> {
         batch.put(Column::HeaderIndex, hash, encode_header_entry(entry));
     }
 
+    pub fn delete_header(&self, batch: &mut WriteBatch, hash: &Hash256) {
+        batch.delete(Column::HeaderIndex, *hash);
+    }
+
     pub fn set_best_header(&self, batch: &mut WriteBatch, hash: &Hash256) {
         batch.put(Column::Meta, META_BEST_HEADER_KEY, *hash);
     }

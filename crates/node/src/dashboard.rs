@@ -386,8 +386,14 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     let path = parsed.path.as_str();
     let query = parsed.query.clone();
 
+    // Always allow local loopback /healthz probes (e.g. Docker HEALTHCHECK and local TUI attach)
+    // without being starved by remote dashboard/Esplora traffic exhausting the shared global budget.
+    let exempt_loopback_healthz =
+        client_ip.is_loopback() && method.eq_ignore_ascii_case("GET") && path == "/healthz";
     let route_cost = dashboard_route_cost(method, path, esplora_enabled);
-    if !ip_cost_tracker.try_consume_at(client_ip, route_cost, Instant::now()) {
+    if !exempt_loopback_healthz
+        && !ip_cost_tracker.try_consume_at(client_ip, route_cost, Instant::now())
+    {
         let response = build_response(
             "429 Too Many Requests",
             "text/plain; charset=utf-8",

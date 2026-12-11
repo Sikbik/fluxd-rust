@@ -1696,7 +1696,9 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut difficulty_window: Option<DifficultyWindow> = None;
         let mut mtp_window: Option<MtpWindow> = None;
         let mut results = Vec::with_capacity(headers.len());
-        let mut inserted_keys: Vec<Hash256> = Vec::new();
+        let mut previous_pending: Vec<(Hash256, Option<HeaderEntry>)> =
+            Vec::with_capacity(headers.len());
+        let mut replaced_blockless_compact = false;
         let res = (|| -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
             for compact in headers {
                 let hash = compact.block_hash();
@@ -1711,6 +1713,9 @@ impl<S: KeyValueStore> ChainState<S> {
                             "compact header conflicts with existing parent",
                         ));
                     }
+                    if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
+                        active_tip = Some((hash, existing.height));
+                    }
                     results.push((hash, existing.clone()));
                     continue;
                 }
@@ -1720,15 +1725,25 @@ impl<S: KeyValueStore> ChainState<S> {
                             "header previously marked invalid",
                         ));
                     }
-                    if existing.prev_hash != compact.header.prev_block {
-                        return Err(ChainStateError::InvalidHeader(
-                            "compact header conflicts with existing parent",
-                        ));
+                    let can_replace_blockless = existing.is_compact_header()
+                        && !existing.has_block()
+                        && (existing.prev_hash != compact.header.prev_block
+                            || replaced_blockless_compact);
+                    if !can_replace_blockless {
+                        if existing.prev_hash != compact.header.prev_block {
+                            return Err(ChainStateError::InvalidHeader(
+                                "compact header conflicts with existing parent",
+                            ));
+                        }
+                        let prev = pending.insert(hash, existing.clone());
+                        previous_pending.push((hash, prev));
+                        if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
+                            active_tip = Some((hash, existing.height));
+                        }
+                        results.push((hash, existing));
+                        continue;
                     }
-                    pending.insert(hash, existing.clone());
-                    inserted_keys.push(hash);
-                    results.push((hash, existing));
-                    continue;
+                    replaced_blockless_compact = true;
                 }
 
                 let next_height = if compact.header.prev_block == [0u8; 32]
@@ -1771,7 +1786,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         &mut difficulty_window,
                         &mut mtp_window,
                     )?;
-                    inserted_keys.push(full_hash);
+                    previous_pending.push((full_hash, None));
                     if active_tip.is_none_or(|(_, tip_h)| entry.height > tip_h) {
                         active_tip = Some((full_hash, entry.height));
                     }
@@ -1788,8 +1803,8 @@ impl<S: KeyValueStore> ChainState<S> {
                     &mut difficulty_window,
                     &mut mtp_window,
                 )?;
-                pending.insert(hash, entry.clone());
-                inserted_keys.push(hash);
+                let prev = pending.insert(hash, entry.clone());
+                previous_pending.push((hash, prev));
                 if active_tip.is_none_or(|(_, tip_h)| entry.height > tip_h) {
                     active_tip = Some((hash, entry.height));
                 }
@@ -1799,8 +1814,15 @@ impl<S: KeyValueStore> ChainState<S> {
         })();
 
         if res.is_err() {
-            for key in inserted_keys {
-                pending.remove(&key);
+            for (key, prev) in previous_pending.into_iter().rev() {
+                match prev {
+                    Some(entry) => {
+                        pending.insert(key, entry);
+                    }
+                    None => {
+                        pending.remove(&key);
+                    }
+                }
             }
         }
         res
@@ -1851,6 +1873,7 @@ impl<S: KeyValueStore> ChainState<S> {
             Vec::with_capacity(headers.len());
         let mut last_new_pow_idx: Option<usize> = None;
         let mut last_checkpoint_idx: Option<usize> = None;
+        let mut replaced_blockless_compact = false;
 
         for (idx, compact) in headers.iter().enumerate() {
             let hash = compact.block_hash();
@@ -1872,6 +1895,9 @@ impl<S: KeyValueStore> ChainState<S> {
                 {
                     last_checkpoint_idx = Some(idx);
                 }
+                if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
+                    active_tip = Some((hash, existing.height));
+                }
                 results.push((hash, existing.clone()));
                 continue;
             }
@@ -1881,21 +1907,31 @@ impl<S: KeyValueStore> ChainState<S> {
                         "header previously marked invalid",
                     ));
                 }
-                if existing.prev_hash != compact.header.prev_block {
-                    return Err(ChainStateError::InvalidHeader(
-                        "compact header conflicts with existing parent",
-                    ));
+                let can_replace_blockless = existing.is_compact_header()
+                    && !existing.has_block()
+                    && (existing.prev_hash != compact.header.prev_block
+                        || replaced_blockless_compact);
+                if !can_replace_blockless {
+                    if existing.prev_hash != compact.header.prev_block {
+                        return Err(ChainStateError::InvalidHeader(
+                            "compact header conflicts with existing parent",
+                        ));
+                    }
+                    if params
+                        .checkpoints
+                        .iter()
+                        .any(|cp| cp.height == existing.height && cp.hash == hash)
+                    {
+                        last_checkpoint_idx = Some(idx);
+                    }
+                    if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
+                        active_tip = Some((hash, existing.height));
+                    }
+                    pending.insert(hash, existing.clone());
+                    results.push((hash, existing));
+                    continue;
                 }
-                if params
-                    .checkpoints
-                    .iter()
-                    .any(|cp| cp.height == existing.height && cp.hash == hash)
-                {
-                    last_checkpoint_idx = Some(idx);
-                }
-                pending.insert(hash, existing.clone());
-                results.push((hash, existing));
-                continue;
+                replaced_blockless_compact = true;
             }
 
             let next_height = if compact.header.prev_block == [0u8; 32]
@@ -2015,7 +2051,9 @@ impl<S: KeyValueStore> ChainState<S> {
             }
             let work = entry.chainwork_value();
             let should_update_best = match best {
-                Some((_, best_work)) => work > best_work,
+                Some((_, best_work)) => {
+                    work > best_work || (replaced_blockless_compact && work >= best_work)
+                }
                 None => true,
             };
             if should_update_best {
@@ -2441,10 +2479,14 @@ impl<S: KeyValueStore> ChainState<S> {
         let prev_entry = if is_genesis {
             None
         } else {
-            Some(
-                header_entry_with_pending(self, Some(pending), &prev_hash)?
-                    .ok_or(ChainStateError::MissingHeader)?,
-            )
+            let prev = header_entry_with_pending(self, Some(pending), &prev_hash)?
+                .ok_or(ChainStateError::MissingHeader)?;
+            if prev.is_failed() {
+                return Err(ChainStateError::InvalidHeader(
+                    "parent header marked invalid",
+                ));
+            }
+            Some(prev)
         };
         let (height, prev_chainwork) = match prev_entry.as_ref() {
             Some(entry) => (entry.height + 1, entry.chainwork_value()),
@@ -2699,10 +2741,14 @@ impl<S: KeyValueStore> ChainState<S> {
         let prev_entry = if is_genesis {
             None
         } else {
-            Some(
-                header_entry_with_pending(self, Some(pending), &prev_hash)?
-                    .ok_or(ChainStateError::MissingHeader)?,
-            )
+            let prev = header_entry_with_pending(self, Some(pending), &prev_hash)?
+                .ok_or(ChainStateError::MissingHeader)?;
+            if prev.is_failed() {
+                return Err(ChainStateError::InvalidHeader(
+                    "parent header marked invalid",
+                ));
+            }
+            Some(prev)
         };
         let (height, prev_chainwork) = match prev_entry.as_ref() {
             Some(entry) => (entry.height + 1, entry.chainwork_value()),
@@ -5782,6 +5828,41 @@ impl<S: KeyValueStore> ChainState<S> {
         self.index.set_best_header(&mut batch, hash);
         self.store.write_batch(&batch)?;
         Ok(())
+    }
+
+    /// Rewinds `best_header` to `stop_at` and deletes unbacked blockless compact header hints
+    /// (`is_compact_header() && !has_block()`) along the chain from `from_tip` back to `stop_at`
+    /// in a single atomic batch via `commit_batch` so the in-memory header cache is also evicted.
+    pub fn purge_blockless_compact_chain_and_rewind(
+        &self,
+        from_tip: &Hash256,
+        stop_at: &Hash256,
+    ) -> Result<usize, ChainStateError> {
+        if self.index.get_header(stop_at)?.is_none() {
+            return Err(ChainStateError::MissingHeader);
+        }
+        let mut batch = WriteBatch::new();
+        let mut visited: HashSet<Hash256> = HashSet::new();
+        let mut cursor = *from_tip;
+        let mut purged = 0usize;
+        while cursor != *stop_at && cursor != [0u8; 32] && visited.insert(cursor) {
+            let Some(entry) = self.index.get_header(&cursor)? else {
+                break;
+            };
+            let prev = entry.prev_hash;
+            if entry.is_compact_header() && !entry.has_block() {
+                self.index.delete_header(&mut batch, &cursor);
+                batch.delete(Column::BlockHeader, cursor.to_vec());
+                purged = purged.saturating_add(1);
+            }
+            if entry.height <= 0 {
+                break;
+            }
+            cursor = prev;
+        }
+        self.index.set_best_header(&mut batch, stop_at);
+        self.commit_batch(batch)?;
+        Ok(purged)
     }
 
     pub fn commit_batch(&self, batch: WriteBatch) -> Result<(), ChainStateError> {

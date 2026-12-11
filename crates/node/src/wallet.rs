@@ -2303,16 +2303,41 @@ impl Wallet {
         let prev_key_len = self.keys.len();
         let mut change_added = None;
 
+        let mut dropped_orphaned = Vec::new();
         let popped = if compressed {
-            self.keypool.pop_front()
+            loop {
+                let Some(entry) = self.keypool.pop_front() else {
+                    break None;
+                };
+                let is_orphaned = self.orphaned_transparent_keys.contains(&entry.key.key_hash)
+                    || (self.can_generate_keys() && entry.key.secret.is_none());
+                if is_orphaned {
+                    dropped_orphaned.push(entry);
+                    continue;
+                }
+                break Some(entry);
+            }
         } else {
             None
         };
         let mut reserved = match popped.as_ref() {
             Some(entry) => entry.key.clone(),
             None => {
-                self.require_unlocked()?;
-                self.generate_unique_key(compressed)?
+                if let Err(err) = self.require_unlocked() {
+                    for entry in dropped_orphaned.into_iter().rev() {
+                        self.keypool.push_front(entry);
+                    }
+                    return Err(err);
+                }
+                match self.generate_unique_key(compressed) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        for entry in dropped_orphaned.into_iter().rev() {
+                            self.keypool.push_front(entry);
+                        }
+                        return Err(err);
+                    }
+                }
             }
         };
 
@@ -2611,7 +2636,7 @@ impl Wallet {
         // Apply decrypted secrets to staging copies first so any validation error leaves
         // live wallet state completely untouched.
         let mut staged_keys = self.keys.clone();
-        let mut staged_keypool = self.keypool.clone();
+        let staged_keypool = self.keypool.clone();
         let mut staged_sapling_keys = self.sapling_keys.clone();
         let mut new_covered_transparent: HashSet<([u8; 20], bool)> = transparent
             .iter()
@@ -2621,6 +2646,7 @@ impl Wallet {
         let mut new_orphaned_transparent = BTreeSet::new();
         let mut new_orphaned_sapling = BTreeSet::new();
         let mut orphaned_key_addrs: Vec<String> = Vec::new();
+        let mut orphaned_pool_addrs: Vec<String> = Vec::new();
         let mut orphaned_pool_count: usize = 0;
 
         for key in &mut staged_keys {
@@ -2643,11 +2669,15 @@ impl Wallet {
             new_covered_transparent.insert((key.key_hash, key.compressed));
         }
 
-        for entry in &mut staged_keypool {
+        let mut retained_keypool = VecDeque::with_capacity(staged_keypool.len());
+        for mut entry in staged_keypool {
             let Some((secret, compressed)) = transparent.get(&entry.key.key_hash) else {
                 entry.key.secret = None;
                 new_orphaned_transparent.insert(entry.key.key_hash);
                 orphaned_pool_count = orphaned_pool_count.saturating_add(1);
+                if let Ok(addr) = entry.key.address(self.network) {
+                    orphaned_pool_addrs.push(addr);
+                }
                 continue;
             };
             if entry.key.compressed != *compressed {
@@ -2659,7 +2689,9 @@ impl Wallet {
             entry.key.ensure_pubkey_bytes()?;
             entry.key.validate_pubkey_bytes()?;
             new_covered_transparent.insert((entry.key.key_hash, entry.key.compressed));
+            retained_keypool.push_back(entry);
         }
+        let staged_keypool = retained_keypool;
 
         for entry in &mut staged_sapling_keys {
             let Some(extsk) = sapling.get(&entry.extfvk) else {
@@ -2674,11 +2706,12 @@ impl Wallet {
         let orphaned_total = new_orphaned_transparent.len() + new_orphaned_sapling.len();
         if orphaned_total > 0 {
             log_error!(
-                "Wallet unlock detected {orphaned_total} orphaned public key entry(s) missing secrets from encrypted blob (keys={}, keypool={}, sapling={}); intact keys remain unlocked and usable. Do not send funds to orphaned addresses: {:?}",
+                "Wallet unlock detected {orphaned_total} orphaned public key entry(s) missing secrets from encrypted blob (keys={}, dropped_keypool={}, sapling={}); intact keys remain unlocked and usable. Do not send funds to orphaned addresses: keys={:?}, dropped_keypool={:?}",
                 orphaned_key_addrs.len(),
                 orphaned_pool_count,
                 new_orphaned_sapling.len(),
-                orphaned_key_addrs
+                orphaned_key_addrs,
+                orphaned_pool_addrs
             );
         }
 
@@ -5447,6 +5480,60 @@ mod tests {
         assert!(wallet.keys.iter().all(|k| k.secret.is_none()));
         assert!(wallet.keypool.iter().all(|e| e.key.secret.is_none()));
         assert!(wallet.sapling_keys.iter().all(|s| s.extsk.is_none()));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn unlock_drops_orphaned_keypool_entries_so_getnewaddress_never_returns_unspendable_key_m3() {
+        let data_dir = temp_data_dir("fluxd-wallet-m3-orphan-keypool");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        wallet.refill_keypool(4).expect("refill keypool");
+        wallet.encryptwallet("orphan-pool-pass").expect("encrypt");
+        assert!(wallet.keypool.len() >= 2);
+
+        // Inject a synthetic orphaned public-only keypool entry at the front of the keypool
+        // (simulating a damaged wallet whose encrypted blob lacks the secret for that keypool entry).
+        let mut orphan_key = wallet
+            .generate_unique_key(true)
+            .expect("generate orphan template");
+        let orphan_addr = orphan_key.address(Network::Regtest).expect("orphan addr");
+        let orphan_hash = orphan_key.key_hash;
+        orphan_key.secret = None;
+        wallet.keypool.push_front(KeyPoolEntry {
+            key: orphan_key,
+            created_at: 1,
+        });
+
+        // Unlocking in damaged-wallet recovery mode must drop the orphaned keypool entry so
+        // neither getnewaddress nor change generation can hand out an unspendable address.
+        wallet
+            .walletpassphrase("orphan-pool-pass", 60)
+            .expect("unlock damaged wallet");
+        assert!(
+            !wallet
+                .keypool
+                .iter()
+                .any(|entry| entry.key.key_hash == orphan_hash),
+            "orphaned keypool entry must be removed during unlock"
+        );
+        let issued = wallet
+            .generate_new_address(true)
+            .expect("getnewaddress must succeed using intact keys");
+        assert_ne!(
+            issued, orphan_addr,
+            "getnewaddress must never return an orphaned keypool address"
+        );
+        assert!(
+            wallet
+                .keys
+                .iter()
+                .find(|k| k.address(Network::Regtest).ok().as_deref() == Some(issued.as_str()))
+                .and_then(|k| k.secret)
+                .is_some(),
+            "issued address must have a live private key"
+        );
 
         let _ = fs::remove_dir_all(&data_dir);
     }
