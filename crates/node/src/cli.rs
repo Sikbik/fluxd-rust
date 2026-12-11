@@ -2989,6 +2989,12 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 raw.zeroize();
                 trimmed
             } else if read_stdin {
+                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    return Err(
+                        "Refusing to read a recovery seed phrase from an interactive terminal (input would echo). Pipe via stdin, use --seed-file <path>, or use the TUI Restore modal."
+                            .to_string(),
+                    );
+                }
                 let mut raw = String::new();
                 std::io::stdin()
                     .read_to_string(&mut raw)
@@ -3480,6 +3486,12 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 if !seed_tokens.is_empty() {
                     return Err(
                         "cannot combine --stdin with a positional seed argument".to_string()
+                    );
+                }
+                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    return Err(
+                        "Refusing to read a PQ recovery seed from an interactive terminal (input would echo). Pipe via stdin or use --seed-file <path>."
+                            .to_string(),
                     );
                 }
                 let mut raw = String::new();

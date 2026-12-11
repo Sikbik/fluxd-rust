@@ -50,10 +50,7 @@ pub fn stage_encrypt_ssp_vault_unlocked(
         return Ok(None);
     };
     if let Some((old_fp, new_ssp_seed, new_fp)) = rotated_hd_seed {
-        if !state.is_paired_identity()
-            && state.pq_vaults.is_empty()
-            && state.hd_fingerprint_hex.as_deref() == Some(old_fp)
-        {
+        if !state.has_any_pairing_data() && state.hd_fingerprint_hex.as_deref() == Some(old_fp) {
             let relay_url = state.relay_url.clone();
             let mut rotated = SspVaultState::from_seed(new_ssp_seed, Some(&relay_url))?;
             rotated.hd_fingerprint_hex = Some(new_fp.to_string());
@@ -125,13 +122,13 @@ pub fn has_populated_state(data_dir: &Path) -> bool {
         return false;
     }
     match SspVaultState::load(data_dir) {
-        Ok(Some(state)) => state.is_paired_identity() || !state.pq_vaults.is_empty(),
+        Ok(Some(state)) => state.has_any_pairing_data(),
         Ok(None) => false,
         Err(_) => true,
     }
 }
 
-/// If `ssp_vault.json` exists on disk but is completely unpaired and holds no migrated PQ vaults,
+/// If `ssp_vault.json` exists on disk with no received pairing keys or migrated PQ vaults,
 /// realigns its seed to the wallet's restored HD seed (preserving `relay_url`). Funded/paired
 /// SSP states are never overwritten.
 pub fn reset_empty_ssp_vault_for_hd_restore(
@@ -141,7 +138,7 @@ pub fn reset_empty_ssp_vault_for_hd_restore(
     let Some(existing) = SspVaultState::load(data_dir)? else {
         return Ok(());
     };
-    if existing.is_paired_identity() || !existing.pq_vaults.is_empty() {
+    if existing.has_any_pairing_data() {
         return Ok(());
     }
     let Some(hd_seed) = wallet.derive_hd_ssp_seed().map_err(|e| e.to_string())? else {
@@ -1471,6 +1468,15 @@ impl SspVaultState {
         crate::wallet::write_private_file_atomic(&path, json.as_bytes())
             .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
         Ok(())
+    }
+
+    /// Returns `true` if any remote co-signer xpub/identity or migrated PQ vault is stored (N6).
+    pub fn has_any_pairing_data(&self) -> bool {
+        self.key_btc_xpub.is_some()
+            || self.key_flux_xpub.is_some()
+            || self.wk_identity.is_some()
+            || self.wk_witness_script_hex.is_some()
+            || !self.pq_vaults.is_empty()
     }
 
     pub fn is_paired_identity(&self) -> bool {

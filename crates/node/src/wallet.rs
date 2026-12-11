@@ -782,6 +782,23 @@ impl Wallet {
         Ok(self.hd_seed.as_ref().map(HdMasterSeed::derive_ssp_seed))
     }
 
+    /// Derives a probe range `[start_index, start_index + count)` of compressed P2PKH key hashes
+    /// from the active HD seed without mutating `self.keys` or writing to disk (NEW-2).
+    pub fn derive_hd_probe_hashes(
+        &self,
+        is_change: bool,
+        start_index: u32,
+        count: u32,
+    ) -> Result<Vec<(u32, [u8; 20])>, WalletError> {
+        self.require_unlocked_ref()?;
+        let Some(hd_seed) = self.hd_seed.as_ref() else {
+            return Ok(Vec::new());
+        };
+        hd_seed
+            .derive_transparent_key_hashes(is_change, start_index, count)
+            .map_err(|_| WalletError::InvalidData("HD transparent key derivation failed"))
+    }
+
     /// Promotes or derives a batch of BIP-44 receive (`is_change == false`) or change
     /// (`is_change == true`) keys in `[start_index, start_index + count)` into `self.keys`
     /// during iterative gap-limit discovery (M5). Returns `(index, key_hash)` pairs for the
@@ -1462,6 +1479,33 @@ impl Wallet {
                 }
                 staged_hd_meta = Some(fresh_meta);
                 staged_hd_seed = Some(fresh_seed);
+            } else if !staged_sapling_keys.is_empty() {
+                // N3: On the preserve-seed path, if an external Sapling key was imported before
+                // any HD z-address was created, ensure HD Sapling account 0 sits at index 0 so
+                // locked `z_getnewaddress` derives from the preserved HD seed rather than the
+                // imported key.
+                let hd_extsk = old_seed
+                    .derive_sapling_extsk(0)
+                    .map_err(|_| WalletError::InvalidData("HD Sapling ZIP-32 derivation failed"))?;
+                let hd_extfvk = sapling_extfvk_from_extsk(&hd_extsk)?;
+                if let Some(pos) = staged_sapling_keys
+                    .iter()
+                    .position(|entry| entry.extfvk == hd_extfvk)
+                {
+                    if pos > 0 {
+                        let entry = staged_sapling_keys.remove(pos);
+                        staged_sapling_keys.insert(0, entry);
+                    }
+                } else {
+                    staged_sapling_keys.insert(
+                        0,
+                        SaplingKeyEntry {
+                            extfvk: hd_extfvk,
+                            extsk: Some(*hd_extsk),
+                            next_diversifier_index: [0u8; 11],
+                        },
+                    );
+                }
             }
         } else if !staged_sapling_keys.is_empty() {
             let seed = crate::crypto_rng::random_array::<32>()
@@ -1648,7 +1692,48 @@ impl Wallet {
         self.orphaned_sapling_keys.clear();
         self.refresh_covered_keys_from_memory();
         self.lock_inner();
+
+        // N5: Warn if any unencrypted pre-restore wallet backups remain in `<data_dir>/backups/`.
+        let unencrypted_pre_restore = self.find_unencrypted_pre_restore_backups();
+        if !unencrypted_pre_restore.is_empty() {
+            log_warn!(
+                "Wallet encrypted, but {} unencrypted pre-restore backup(s) remain in {}: {:?}. Remove or move them offline if no longer needed.",
+                unencrypted_pre_restore.len(),
+                data_dir.join("backups").display(),
+                unencrypted_pre_restore
+            );
+        }
         Ok(())
+    }
+
+    /// Lists filenames of any unencrypted `wallet-pre-restore-*.dat` backups in `<data_dir>/backups/`.
+    pub fn find_unencrypted_pre_restore_backups(&self) -> Vec<String> {
+        let backups_dir = self.data_dir().join("backups");
+        let Ok(entries) = fs::read_dir(&backups_dir) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("wallet-pre-restore-") || !name.ends_with(".dat") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            // Wallet header: 4B version + 1B network + 8B pay_tx_fee + 1B encrypted_flag.
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes.len() >= 14 && bytes[13] == 0 {
+                    found.push(name);
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     pub fn walletpassphrase(
@@ -2127,6 +2212,21 @@ impl Wallet {
                     "wallet.dat HD metadata does not match encrypted master seed",
                 ));
             }
+        }
+        if !meta.issued_transparent_hashes.is_empty()
+            && self
+                .keypool
+                .iter()
+                .any(|entry| meta.issued_transparent_hashes.contains(&entry.key.key_hash))
+        {
+            let alert =
+                "wallet.dat keypool contains an already-issued key; possible tampering or address-reuse downgrade"
+                    .to_string();
+            log_error!("{alert}");
+            self.integrity_alert = Some(alert);
+            return Err(WalletError::InvalidData(
+                "wallet.dat keypool contains an already-issued key",
+            ));
         }
         Ok(())
     }
@@ -4021,6 +4121,15 @@ impl Wallet {
         for retired in &self.retired_hd_seeds {
             write_hd_seed(&mut out, retired);
         }
+        // N4: Record already-issued transparent key hashes inside the AEAD secrets blob so
+        // an attacker cannot move an issued key back into `keypool` to force address reuse.
+        let mut issued_hashes: Vec<[u8; 20]> = self.keys.iter().map(|k| k.key_hash).collect();
+        issued_hashes.sort_unstable();
+        issued_hashes.dedup();
+        write_varint(&mut out, issued_hashes.len() as u64);
+        for hash in issued_hashes {
+            out.extend_from_slice(&hash);
+        }
         Ok(out)
     }
 
@@ -4061,6 +4170,7 @@ impl Wallet {
         let mut decoded_require_header_mac = false;
         let mut decoded_hd_seed: Option<HdMasterSeed> = None;
         let mut decoded_retired_hd_seeds: Vec<HdMasterSeed> = Vec::new();
+        let mut decoded_issued_hashes: HashSet<[u8; 20]> = HashSet::new();
         if version >= WALLET_SECRETS_VERSION {
             let flags = decoder.read_u8()?;
             decoded_sidecars_sealed = (flags & 0x01) != 0;
@@ -4108,11 +4218,38 @@ impl Wallet {
             for _ in 0..retired_count {
                 decoded_retired_hd_seeds.push(read_hd_seed(&mut decoder)?);
             }
+            if !decoder.is_empty() {
+                let issued_count = usize::try_from(decoder.read_varint()?).map_err(|_| {
+                    WalletError::InvalidData("wallet secrets issued key count too large")
+                })?;
+                decoded_issued_hashes.reserve(issued_count.min(8192));
+                for _ in 0..issued_count {
+                    decoded_issued_hashes.insert(decoder.read_fixed::<20>()?);
+                }
+            }
         }
 
         if !decoder.is_empty() {
             return Err(WalletError::InvalidData(
                 "wallet secrets blob has trailing bytes",
+            ));
+        }
+
+        // N4: Refuse unlock if an attacker moved an already-issued key back into `keypool`.
+        if self.is_encrypted()
+            && !decoded_issued_hashes.is_empty()
+            && self
+                .keypool
+                .iter()
+                .any(|entry| decoded_issued_hashes.contains(&entry.key.key_hash))
+        {
+            let alert =
+                "wallet.dat keypool contains an already-issued key; possible tampering or address-reuse downgrade"
+                    .to_string();
+            log_error!("{alert}");
+            self.integrity_alert = Some(alert);
+            return Err(WalletError::InvalidData(
+                "wallet.dat keypool contains an already-issued key",
             ));
         }
 
@@ -6393,11 +6530,12 @@ struct SecretsBlobMeta {
     sidecars_sealed: bool,
     require_header_mac: bool,
     hd_seed_identity: Option<(u8, [u8; 4])>,
+    issued_transparent_hashes: HashSet<[u8; 20]>,
 }
 
-/// Parses the AEAD-authenticated secrets blob metadata (`flags` and active HD seed identity)
-/// without mutating wallet state, so `walletpassphrasechange_with_rekey` enforces the same M1
-/// downgrade and HD-identity guards as `walletpassphrase`.
+/// Parses the AEAD-authenticated secrets blob metadata (`flags`, active HD seed identity, and
+/// issued transparent key set) without mutating wallet state, so `walletpassphrasechange_with_rekey`
+/// enforces the same M1/N4 downgrade and tamper guards as `walletpassphrase`.
 fn inspect_secrets_blob_metadata(blob: &[u8]) -> Result<SecretsBlobMeta, WalletError> {
     let mut decoder = Decoder::new(blob);
     let version = decoder.read_u32_le()?;
@@ -6421,6 +6559,7 @@ fn inspect_secrets_blob_metadata(blob: &[u8]) -> Result<SecretsBlobMeta, WalletE
     let mut sidecars_sealed = false;
     let mut require_header_mac = false;
     let mut hd_seed_identity = None;
+    let mut issued_transparent_hashes = HashSet::new();
     if version >= WALLET_SECRETS_VERSION {
         let flags = decoder.read_u8()?;
         sidecars_sealed = (flags & 0x01) != 0;
@@ -6453,6 +6592,15 @@ fn inspect_secrets_blob_metadata(blob: &[u8]) -> Result<SecretsBlobMeta, WalletE
             let _fp = decoder.read_fixed::<4>()?;
             let _has_passphrase = decoder.read_bool()?;
         }
+        if !decoder.is_empty() {
+            let issued_count = usize::try_from(decoder.read_varint()?).map_err(|_| {
+                WalletError::InvalidData("wallet secrets issued key count too large")
+            })?;
+            issued_transparent_hashes.reserve(issued_count.min(8192));
+            for _ in 0..issued_count {
+                issued_transparent_hashes.insert(decoder.read_fixed::<20>()?);
+            }
+        }
     }
     if !decoder.is_empty() {
         return Err(WalletError::InvalidData(
@@ -6463,6 +6611,7 @@ fn inspect_secrets_blob_metadata(blob: &[u8]) -> Result<SecretsBlobMeta, WalletE
         sidecars_sealed,
         require_header_mac,
         hd_seed_identity,
+        issued_transparent_hashes,
     })
 }
 
@@ -8021,5 +8170,108 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&restored_from_bak_dir);
+    }
+
+    #[test]
+    fn preserve_seed_encrypt_inserts_hd_sapling_key_and_keypool_reuse_tampering_rejected() {
+        // N3: Import an external Sapling key, confirm HD backup, encrypt (preserve-seed path),
+        // then call generate_new_sapling_address_bytes while LOCKED -> must derive from HD account 0.
+        let dir = temp_data_dir("fluxd-wallet-n3-n4-n5-n6");
+        fs::create_dir_all(&dir).unwrap();
+        let mut w = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        let expected_hd_extsk = w.hd_seed.as_ref().unwrap().derive_sapling_extsk(0).unwrap();
+        let external_extsk = ExtendedSpendingKey::master(&[0x77u8; 32]).to_bytes();
+        w.import_sapling_extsk(external_extsk).unwrap();
+        w.confirm_hd_seed_backup().unwrap();
+        w.encryptwallet("strong-n3-passphrase-1").unwrap();
+        // Wallet is now LOCKED after encryptwallet.
+        let locked_z = w.generate_new_sapling_address_bytes().unwrap();
+        w.walletpassphrase("strong-n3-passphrase-1", 600).unwrap();
+        assert_eq!(
+            w.sapling_extsk_for_address(&locked_z).unwrap(),
+            Some(*expected_hd_extsk),
+            "locked z_getnewaddress after preserve-seed encryptwallet must derive from HD Sapling account 0"
+        );
+
+        // N4: Moving an already-issued key back into `keypool` keeps keys ∪ keypool MAC identical
+        // but must be caught and rejected on unlock and passphrase change via AEAD issued-key set.
+        let _issued = w.generate_new_address(true).unwrap();
+        w.refill_keypool(5).unwrap();
+        w.walletlock().unwrap();
+        let path = w.path.clone();
+        drop(w);
+
+        let mut tampered = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        let issued_key = tampered.keys.pop().expect("issued key");
+        tampered.keypool.push_front(KeyPoolEntry {
+            key: issued_key,
+            created_at: 1,
+        });
+        let ct = tampered
+            .encrypted_secrets
+            .as_ref()
+            .unwrap()
+            .ciphertext
+            .clone();
+        let bytes = tampered
+            .encode_wallet_file_bytes(None, None, &ct, None)
+            .unwrap();
+        drop(tampered);
+        fs::write(&path, &*bytes).unwrap();
+
+        let mut victim = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        assert!(
+            victim
+                .walletpassphrase("strong-n3-passphrase-1", 600)
+                .is_err(),
+            "N4: moving an issued key back into keypool must fail unlock"
+        );
+        assert!(victim.integrity_alert().is_some());
+
+        let mut victim2 = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        assert!(
+            victim2
+                .walletpassphrasechange("strong-n3-passphrase-1", "strong-n3-passphrase-2")
+                .is_err(),
+            "N4: moving an issued key back into keypool must fail passphrase change"
+        );
+        assert!(victim2.integrity_alert().is_some());
+
+        // N5: Unencrypted pre-restore backup detection works cleanly.
+        let dir2 = temp_data_dir("fluxd-wallet-n5-backups");
+        fs::create_dir_all(&dir2).unwrap();
+        let mut w2 = Wallet::load_or_create(&dir2, Network::Regtest).unwrap();
+        let _ = w2.generate_new_address(true).unwrap();
+        const ABANDON_ART: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let _ = w2
+            .restore_from_hd_mnemonic(ABANDON_ART, "", 0, 20, true)
+            .unwrap();
+        assert_eq!(w2.find_unencrypted_pre_restore_backups().len(), 1);
+        w2.encryptwallet("strong-n5-passphrase-1").unwrap();
+        assert_eq!(w2.find_unencrypted_pre_restore_backups().len(), 1);
+
+        // N6: Flux-only SSP pairing is treated as populated and never reset on encryptwallet.
+        let dir3 = temp_data_dir("fluxd-wallet-n6-ssp-flux");
+        fs::create_dir_all(&dir3).unwrap();
+        let mut w3 = Wallet::load_or_create(&dir3, Network::Regtest).unwrap();
+        let mut ssp =
+            crate::ssp::SspVaultState::load_or_create_with_wallet(&dir3, None, &w3).unwrap();
+        let orig_ssp_seed = ssp.master_seed_hex.clone();
+        ssp.key_flux_xpub = Some(ssp.wallet_flux_xpub.clone());
+        ssp.save_with_wallet(&dir3, &w3).unwrap();
+        assert!(crate::ssp::has_populated_state(&dir3));
+        w3.encryptwallet("strong-n6-passphrase-1").unwrap();
+        w3.walletpassphrase("strong-n6-passphrase-1", 600).unwrap();
+        let post_ssp = crate::ssp::SspVaultState::load_unsealed_with_wallet(&dir3, &w3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            post_ssp.master_seed_hex, orig_ssp_seed,
+            "N6: Flux-only paired SSP state must not be overwritten on encryptwallet"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir3);
     }
 }

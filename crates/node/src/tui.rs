@@ -5442,7 +5442,7 @@ fn submit_wallet_encrypt(state: &mut TuiState, wallet_ops: Option<&InProcessWall
         return;
     }
     // Strict global lock order: pq_vault_lock -> ssp_vault_lock -> wallet.
-    let res = (|| -> Result<(), String> {
+    let res = (|| -> Result<Vec<String>, String> {
         let _pq_lock = crate::pq_vault::pq_vault_lock()
             .lock()
             .map_err(|_| "pq vault lock poisoned".to_string())?;
@@ -5455,13 +5455,14 @@ fn submit_wallet_encrypt(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             .map_err(|_| "wallet lock poisoned".to_string())?;
         guard.encryptwallet(&pass).map_err(|e| e.to_string())?;
         state.wallet_hd_meta = guard.hd_meta().cloned();
-        Ok(())
+        state.wallet_retired_seeds = Some(guard.retired_hd_seed_count());
+        Ok(guard.find_unencrypted_pre_restore_backups())
     })();
     drop(pass);
     drop(confirm);
     state.hd_encrypt_form.clear();
     match res {
-        Ok(()) => {
+        Ok(unencrypted_pre_restore) => {
             state.wallet_encrypted = Some(true);
             state.wallet_unlocked_until = Some(0);
             state.clear_hd_seed_reveal();
@@ -5469,10 +5470,22 @@ fn submit_wallet_encrypt(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             state.reseal_ssp_vault_on_lock();
             state.wallet_modal = None;
             state.wallet_force_refresh = true;
-            state.toast(
-                ToastTone::Success,
-                "Wallet encrypted! Unlock (E) and press B to back up your new 24-word seed.",
-            );
+            if !unencrypted_pre_restore.is_empty() {
+                state.wallet_status = Some(format!(
+                    "Note: {} unencrypted pre-restore backup(s) remain in backups/ ({}); remove them if no longer needed.",
+                    unencrypted_pre_restore.len(),
+                    unencrypted_pre_restore.join(", ")
+                ));
+                state.toast(
+                    ToastTone::Warning,
+                    "Wallet encrypted (unencrypted pre-restore backup(s) remain in backups/)",
+                );
+            } else {
+                state.toast(
+                    ToastTone::Success,
+                    "Wallet encrypted! Unlock (u) and press B to back up your recovery seed.",
+                );
+            }
         }
         Err(err) => {
             state.wallet_status = Some(format!("Encrypt failed: {err}"));
@@ -19831,7 +19844,9 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 
     let pq_unverified = state.wallet_encrypted == Some(true)
         && state.wallet_unlocked_until.unwrap_or(0) <= unix_seconds();
-    let pq_title = if pq_unverified && state.pq_vault.is_some() {
+    let pq_has_any_sidecar =
+        state.pq_vault.is_some() || !state.pq_timelock_snapshot.rows.is_empty();
+    let pq_title = if pq_unverified && pq_has_any_sidecar {
         format!("{WALLET_MODE_PQ} (unverified while locked)")
     } else {
         WALLET_MODE_PQ.to_string()

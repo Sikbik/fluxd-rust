@@ -1714,6 +1714,15 @@ impl PqTimelockVaultStore {
         Ok(())
     }
 
+    pub fn verify_integrity_mac_with_wallet(&self, wallet: &Wallet) -> Result<(), String> {
+        let payload = self.canonical_mac_payload()?;
+        let expected = wallet
+            .compute_sidecar_mac(PQ_TIMELOCK_MAC_DOMAIN, &payload)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "wallet is locked".to_string())?;
+        self.verify_integrity_mac_bytes(expected, true)
+    }
+
     pub fn unseal_with_wallet(&mut self, wallet: &Wallet) -> Result<(), String> {
         if wallet.is_encrypted() {
             if wallet.sidecars_sealed() && self.has_unsealed_secrets() {

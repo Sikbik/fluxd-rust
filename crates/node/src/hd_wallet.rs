@@ -492,6 +492,41 @@ impl HdMasterSeed {
         Ok((child.secret_bytes(), used_index))
     }
 
+    /// Derives a contiguous range `[start_index, start_index + count)` of compressed P2PKH
+    /// `HASH160(pubkey)` entries along `m/44'/19167'/0'/{0|1}/i` deriving the account chain key
+    /// once for fast UTXO-only gap-limit probing during seed recovery.
+    pub fn derive_transparent_key_hashes(
+        &self,
+        change: bool,
+        start_index: u32,
+        count: u32,
+    ) -> Result<Vec<(u32, [u8; 20])>, String> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let end_index = start_index
+            .checked_add(count)
+            .ok_or_else(|| "HD transparent derivation index overflow".to_string())?;
+        if end_index > HARDENED_BIT {
+            return Err(
+                "HD transparent derivation index must be non-hardened (< 0x80000000)".to_string(),
+            );
+        }
+        let master = HdExtPrivKey::from_seed(&self.seed)?;
+        let acct = master
+            .derive_child(44 | HARDENED_BIT)?
+            .derive_child(FLUX_SLIP44_COIN_TYPE | HARDENED_BIT)?
+            .derive_child(HARDENED_BIT)?;
+        let chain = acct.derive_child(u32::from(change))?;
+        let mut out = Vec::with_capacity(count as usize);
+        for idx in start_index..end_index {
+            let (child, used_index) = chain.derive_child_skipping_invalid(idx)?;
+            let pubkey = child.compressed_pubkey()?;
+            out.push((used_index, fluxd_primitives::hash::hash160(&pubkey)));
+        }
+        Ok(out)
+    }
+
     /// Derives the standard Flux ZIP-32 Sapling extended spending key at `m/32'/19167'/{account}'`.
     pub fn derive_sapling_extsk(&self, account: u32) -> Result<Zeroizing<[u8; 169]>, String> {
         let master = ExtendedSpendingKey::master(&self.seed);
