@@ -52,6 +52,8 @@ mod db_info;
 pub mod electrum;
 pub mod explorer_ui;
 mod fee_estimator;
+pub mod fluxnode_manager;
+pub mod fusion;
 pub mod hd_wallet;
 mod mempool;
 mod p2p;
@@ -460,6 +462,7 @@ struct Config {
     watchtower_confirm_warn_blocks: u32,
     ssp_relay_url: String,
     ssp_relay_server: Option<SocketAddr>,
+    fusion_api_url: String,
 }
 
 static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::OnceLock::new();
@@ -469,6 +472,7 @@ static WATCHTOWER: std::sync::OnceLock<Arc<watchtower::WatchtowerEngine>> =
     std::sync::OnceLock::new();
 static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+static FUSION_API_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static P2P_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 static P2P_PROXY_IS_TOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LOCAL_ONION: Mutex<Option<&'static tor_control::LocalOnionEndpoint>> = Mutex::new(None);
@@ -722,6 +726,13 @@ pub(crate) fn configured_ssp_relay_url() -> String {
         .get()
         .cloned()
         .unwrap_or_else(|| ssp::DEFAULT_SSP_RELAY_URL.to_string())
+}
+
+pub(crate) fn configured_fusion_api_url() -> String {
+    FUSION_API_URL
+        .get()
+        .cloned()
+        .unwrap_or_else(|| fusion::DEFAULT_FUSION_API_URL.to_string())
 }
 
 pub(crate) fn built_in_ssp_relay_addr() -> Option<SocketAddr> {
@@ -3267,6 +3278,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     } else {
         let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
     }
+    let _ = FUSION_API_URL.set(config.fusion_api_url.clone());
 
     let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
     let (rpc_auth, _rpc_cookie_guard) = rpc::load_or_create_auth(
@@ -13471,7 +13483,7 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(raw.len());
     let stop_after_positional = raw
         .first()
-        .is_some_and(|cmd| matches!(cmd.as_str(), "rpc" | "ssp" | "pq"));
+        .is_some_and(|cmd| matches!(cmd.as_str(), "rpc" | "ssp" | "pq" | "nodes" | "fusion"));
     let mut passthrough = false;
     let mut expect_flag_value = false;
     for (idx, arg) in raw.iter().enumerate() {
@@ -13731,6 +13743,7 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             }
             "ssprelay" | "ssp-relay" => push_kv("--ssp-relay"),
             "ssprelayserver" | "ssp-relay-server" => push_kv("--ssp-relay-server"),
+            "fusionapi" | "fusion-api" => push_kv("--fusion-api"),
             "electrumaddr" | "electrum-addr" => push_kv("--electrum-addr"),
             "esploraaddr" | "esplora-addr" => push_kv("--esplora-addr"),
             "esplora" => {
@@ -13968,6 +13981,8 @@ where
     let mut ssp_relay_url_set = false;
     let mut ssp_relay_server: Option<SocketAddr> = None;
     let mut ssp_relay_server_set = false;
+    let mut fusion_api_url = fusion::DEFAULT_FUSION_API_URL.to_string();
+    let mut fusion_api_url_set = false;
     let mut watchtower_targets: Vec<watchtower::WatchTarget> = Vec::new();
     let mut watchtower_target_keys: HashSet<String> = HashSet::new();
     let mut watchtower_webhook_url: Option<String> = None;
@@ -14710,6 +14725,16 @@ where
                 ssp_relay_server = Some(parsed);
                 ssp_relay_server_set = true;
             }
+            "--fusion-api" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --fusion-api\n{}", usage()))?;
+                let trimmed = value.trim().trim_end_matches('/');
+                fusion::validate_fusion_api_url(trimmed)
+                    .map_err(|err| format!("invalid --fusion-api '{value}': {err}\n{}", usage()))?;
+                fusion_api_url = trimmed.to_string();
+                fusion_api_url_set = true;
+            }
             "--watch-fluxnode" => {
                 let value = args
                     .next()
@@ -15350,6 +15375,20 @@ where
                         )
                     })?;
                     ssp_relay_server = Some(parsed);
+                }
+            }
+        }
+        if !fusion_api_url_set {
+            if let Some(raw) = conf.get("fusionapi").and_then(|v| v.last()) {
+                let trimmed = raw.trim().trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    fusion::validate_fusion_api_url(trimmed).map_err(|err| {
+                        format!(
+                            "invalid fusionapi '{trimmed}' in {}: {err}",
+                            conf_file.display()
+                        )
+                    })?;
+                    fusion_api_url = trimmed.to_string();
                 }
             }
         }
@@ -16246,6 +16285,7 @@ where
             "zmqpubfluxnodestatus",
             "ssprelay",
             "ssprelayserver",
+            "fusionapi",
             "electrumaddr",
             "esploraaddr",
             "esplora",
@@ -16710,6 +16750,7 @@ where
         watchtower_confirm_warn_blocks,
         ssp_relay_url,
         ssp_relay_server,
+        fusion_api_url,
     }))
 }
 

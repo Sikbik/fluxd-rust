@@ -560,6 +560,32 @@ impl HdMasterSeed {
         out.copy_from_slice(&full[..32]);
         out
     }
+
+    /// Derives a deterministic, domain-separated FluxNode identity private key (`fluxnodeprivkey`)
+    /// bound to a specific collateral outpoint (`txid`, `vout`) from the unified 64-byte HD seed.
+    /// Restoring the 24-word recovery phrase reproduces the exact same node identity keys without
+    /// storing plaintext keys in an external `fluxnode.conf`.
+    pub fn derive_fluxnode_identity_key(
+        &self,
+        txid: &fluxd_consensus::Hash256,
+        vout: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, String> {
+        let mut msg = Zeroizing::new([0u8; 64 + 32 + 4 + 4]);
+        msg[..64].copy_from_slice(&self.seed);
+        msg[64..96].copy_from_slice(txid);
+        msg[96..100].copy_from_slice(&vout.to_le_bytes());
+        for counter in 0u32..32 {
+            msg[100..104].copy_from_slice(&counter.to_le_bytes());
+            let digest = hmac_sha512(b"fluxd-rust:hd-v1:fluxnode-key", &*msg);
+            let mut key = Zeroizing::new([0u8; 32]);
+            key.copy_from_slice(&digest[..32]);
+            if let Ok(mut sk) = SecretKey::from_slice(&*key) {
+                sk.non_secure_erase();
+                return Ok(key);
+            }
+        }
+        Err("failed to derive valid FluxNode identity secret key".to_string())
+    }
 }
 
 #[cfg(test)]
