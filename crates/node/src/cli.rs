@@ -131,6 +131,11 @@ pub enum SimpleCommand {
         subcommand: String,
         args: Vec<String>,
     },
+    Wallet {
+        opts: ClientOpts,
+        subcommand: String,
+        args: Vec<String>,
+    },
     Tx {
         opts: ClientOpts,
         subcommand: String,
@@ -454,6 +459,8 @@ fn is_secret_bearing_rpc_method(method: &str) -> bool {
             | "signmessage"
             | "signmessagewithprivkey"
             | "getpqseed"
+            | "getwalletseed"
+            | "restorewalletseed"
             | "recoverpqvaults"
             | "spendpqtimelockvault"
             | "importmulti"
@@ -991,6 +998,23 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
                 args: rest,
             }))
         }
+        "wallet" => {
+            let (opts, positional) = parse_rpc_args(&args[1..])?;
+            let subcommand = positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "info".to_string());
+            let rest = if positional.len() > 1 {
+                positional[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(SimpleCommand::Wallet {
+                opts,
+                subcommand,
+                args: rest,
+            }))
+        }
         "tx" => {
             let (opts, positional) = parse_rpc_args(&args[1..])?;
             let subcommand = positional
@@ -1264,6 +1288,11 @@ pub fn run_simple_command(cmd: SimpleCommand) -> Result<(), String> {
             subcommand,
             args,
         } => run_pq_cli(&opts, &subcommand, &args),
+        SimpleCommand::Wallet {
+            opts,
+            subcommand,
+            args,
+        } => run_wallet_cli(&opts, &subcommand, &args),
         SimpleCommand::Tx {
             opts,
             subcommand,
@@ -2638,23 +2667,572 @@ fn print_ssp_status_summary(val: &Value) {
     }
 }
 
+#[cfg(unix)]
+fn warn_if_secret_file_too_open(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            eprintln!(
+                "WARNING: '{}' has group/world permissions ({mode:03o}); restrict it with `chmod 600`.",
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_secret_file_too_open(_path: &Path) {}
+
+fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let sub = subcommand.to_ascii_lowercase();
+    match sub.as_str() {
+        "info" | "status" => {
+            let hd = rpc_call(&endpoint, "gethdinfo", Value::Array(Vec::new()))?;
+            let info = rpc_call(&endpoint, "getwalletinfo", Value::Array(Vec::new()))?;
+            if opts.json {
+                let merged = json!({ "hd": hd, "wallet": info });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&merged).unwrap_or_else(|_| merged.to_string())
+                );
+                return Ok(());
+            }
+            println!("{}", bold(&cyan("Flux HD Wallet Summary")));
+            let hd_enabled = hd.get("hd_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let fp = hd
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            let encrypted = hd.get("encrypted").and_then(|v| v.as_bool()).unwrap_or(false);
+            let locked = hd.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+            let backed_up = hd
+                .get("seed_backed_up")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let imported = hd
+                .get("imported_keys")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let retired_seeds = hd
+                .get("retired_seed_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let pq_status = hd
+                .get("pq_vault_seed_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let ssp_status = hd
+                .get("ssp_vault_seed_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let bal = info.get("balance").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let enc_label = if !encrypted {
+                yellow("Unencrypted (run: fluxd-rust wallet encrypt)")
+            } else if locked {
+                green("Encrypted · Locked")
+            } else {
+                cyan("Encrypted · Unlocked")
+            };
+            let backup_label = if backed_up {
+                green("Backed Up")
+            } else {
+                yellow("Not Backed Up (run: fluxd-rust wallet seed)")
+            };
+            println!("  Balance:        {} FLUX", green(&format!("{bal:.8}")));
+            println!("  Encryption:     {enc_label}");
+            println!(
+                "  HD Seed:        {}",
+                if hd_enabled {
+                    format!("BIP-39 HD · fingerprint {fp} · {backup_label}")
+                } else {
+                    "Legacy non-HD wallet".to_string()
+                }
+            );
+            if hd_enabled {
+                let pq_desc = match pq_status {
+                    "covered" => green("Covered by HD seed"),
+                    "derived_on_first_use" => dim("Derives from HD seed on first use"),
+                    "separate_seed" => yellow("Separate PQ sub-seed (back up pq_vault.json / pq seed)"),
+                    _ => dim(pq_status),
+                };
+                let ssp_desc = match ssp_status {
+                    "covered" => green("Covered by HD seed"),
+                    "derived_on_first_use" => dim("Derives from HD seed on first use"),
+                    "separate_seed" => yellow("Separate SSP seed (back up ssp_vault.json)"),
+                    _ => dim(ssp_status),
+                };
+                println!("  PQ Vaults:      {pq_desc}");
+                println!("  SSP 2-of-2:     {ssp_desc}");
+            }
+            if retired_seeds > 0 {
+                println!(
+                    "  Retired Seeds:  {} pre-encryption seed(s) stored (run: fluxd-rust wallet seed --include-retired)",
+                    yellow(&retired_seeds.to_string())
+                );
+            }
+            if imported > 0 {
+                println!(
+                    "  Imported Keys:  {imported} standalone key(s) (back up wallet.dat as well)"
+                );
+            }
+            if let Some(alert) = hd.get("integrity_alert").and_then(|v| v.as_str()) {
+                println!("  INTEGRITY ALERT: {}", yellow(alert));
+            }
+            Ok(())
+        }
+        "seed" => {
+            let mut allow_unencrypted = false;
+            let mut confirm_backup = false;
+            let mut include_retired = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--allow-unencrypted" => allow_unencrypted = true,
+                    "--confirm" => confirm_backup = true,
+                    "--include-retired" => include_retired = true,
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust wallet seed [--allow-unencrypted] [--confirm] [--include-retired])"
+                        ));
+                    }
+                }
+            }
+            if !endpoint.addr.ip().is_loopback() {
+                return Err(format!(
+                    "Refusing to fetch the wallet recovery phrase over unencrypted HTTP from non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    endpoint.addr
+                ));
+            }
+            let params = if include_retired {
+                vec![json!(allow_unencrypted), json!(true)]
+            } else if allow_unencrypted {
+                vec![json!(true)]
+            } else {
+                Vec::new()
+            };
+            let val = rpc_call(&endpoint, "getwalletseed", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let fp = val
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("--------");
+            let word_count = val
+                .get("word_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(24);
+            println!(
+                "{}",
+                bold(&cyan(&format!(
+                    "Unified {word_count}-Word Wallet Seed (BIP-39 · fingerprint {fp})"
+                )))
+            );
+            if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
+                let list: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
+                if !list.is_empty() {
+                    println!(
+                        "\n  {}",
+                        bold("Write these words down offline in exact order (never share):")
+                    );
+                    let rows = list.len().div_ceil(4);
+                    for row in 0..rows {
+                        let mut cols = Vec::with_capacity(4);
+                        for col in 0..4 {
+                            let idx = col * rows + row;
+                            if idx < list.len() {
+                                cols.push(format!("{:>2}. {:<12}", idx + 1, yellow(list[idx])));
+                            }
+                        }
+                        println!("    {}", cols.join("  "));
+                    }
+                    println!();
+                }
+            }
+            let pq_covered = val
+                .get("pq_vault_covered")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ssp_covered = val
+                .get("ssp_vault_covered")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut covers = vec![
+                "Transparent (m/44'/19167'/0')",
+                "Sapling (m/32'/19167'/0')",
+            ];
+            let mut separate = Vec::new();
+            if pq_covered {
+                covers.push("PQ Hash Vaults");
+            } else {
+                separate.push("PQ Hash Vaults (uses separate sub-seed)");
+            }
+            if ssp_covered {
+                covers.push("local SSP co-signer half");
+            } else {
+                separate.push("SSP 2-of-2 (uses separate seed)");
+            }
+            println!("  Covers:         {}.", covers.join(", "));
+            if !separate.is_empty() {
+                println!(
+                    "  Not Covered:    {}",
+                    yellow(&separate.join("; "))
+                );
+            }
+            if let Some(retired) = val.get("retired_seeds").and_then(|v| v.as_array()) {
+                if !retired.is_empty() {
+                    println!(
+                        "\n  {}",
+                        bold(&yellow("Retired Pre-Encryption Seed(s):"))
+                    );
+                    for entry in retired {
+                        let rfp = entry
+                            .get("fingerprint")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("--------");
+                        let rphrase = entry
+                            .get("mnemonic")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        println!("    [{rfp}] {rphrase}");
+                    }
+                }
+            } else {
+                let retired_count = val
+                    .get("retired_seed_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if retired_count > 0 {
+                    println!(
+                        "  Retired Seeds:  {} pre-encryption seed(s) present (pass --include-retired to export)",
+                        yellow(&retired_count.to_string())
+                    );
+                }
+            }
+            if confirm_backup {
+                let _ = rpc_call(&endpoint, "confirmwalletseedbackup", Value::Array(Vec::new()))?;
+                println!("  Backup Status:  {}", green("Marked as backed up"));
+            }
+            Ok(())
+        }
+        "restore" => {
+            let mut read_stdin = false;
+            let mut seed_file: Option<PathBuf> = None;
+            let mut passphrase_file: Option<PathBuf> = None;
+            let mut birthday_height: u32 = 0;
+            let mut gap_limit: u32 = crate::hd_wallet::DEFAULT_HD_GAP_LIMIT;
+            let mut force = false;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--stdin" => read_stdin = true,
+                    "--seed-file" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing path for --seed-file".to_string())?;
+                        seed_file = Some(PathBuf::from(v));
+                    }
+                    "--passphrase-file" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing path for --passphrase-file".to_string())?;
+                        passphrase_file = Some(PathBuf::from(v));
+                    }
+                    "--birthday" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing height for --birthday".to_string())?;
+                        birthday_height = v
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --birthday '{v}'"))?;
+                    }
+                    "--gap-limit" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --gap-limit".to_string())?;
+                        gap_limit = v
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --gap-limit '{v}'"))?;
+                    }
+                    "--force" => force = true,
+                    other => {
+                        return Err(format!(
+                            "unexpected argument '{other}' (never pass a seed phrase on argv; use --stdin or --seed-file <path>)"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            if !endpoint.addr.ip().is_loopback() {
+                return Err(format!(
+                    "Refusing to send a recovery seed over unencrypted HTTP to non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    endpoint.addr
+                ));
+            }
+            let mut mnemonic = if let Some(path) = seed_file {
+                if read_stdin {
+                    return Err("cannot combine --seed-file with --stdin".to_string());
+                }
+                warn_if_secret_file_too_open(&path);
+                let mut raw = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read --seed-file '{}': {e}", path.display()))?;
+                let trimmed = raw.trim().to_string();
+                raw.zeroize();
+                trimmed
+            } else if read_stdin {
+                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    return Err(
+                        "Refusing to read a recovery seed phrase from an interactive terminal (input would echo). Pipe via stdin, use --seed-file <path>, or use the TUI Restore modal."
+                            .to_string(),
+                    );
+                }
+                let mut raw = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut raw)
+                    .map_err(|e| format!("failed to read recovery seed from stdin: {e}"))?;
+                let trimmed = raw.trim().to_string();
+                raw.zeroize();
+                trimmed
+            } else {
+                return Err(
+                    "provide recovery phrase via --stdin or --seed-file <path> (never on argv)"
+                        .to_string(),
+                );
+            };
+            if mnemonic.is_empty() {
+                return Err("recovery seed phrase was empty".to_string());
+            }
+            let mut passphrase = if let Some(path) = passphrase_file {
+                warn_if_secret_file_too_open(&path);
+                let mut raw = fs::read_to_string(&path).map_err(|e| {
+                    format!("failed to read --passphrase-file '{}': {e}", path.display())
+                })?;
+                let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+                raw.zeroize();
+                trimmed
+            } else {
+                String::new()
+            };
+            let params = vec![
+                json!(mnemonic),
+                json!(passphrase),
+                json!(birthday_height),
+                json!(gap_limit),
+                json!(force),
+            ];
+            mnemonic.zeroize();
+            passphrase.zeroize();
+            let val = rpc_call(&endpoint, "restorewalletseed", Value::Array(params))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let fp = val
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("--------");
+            let recv = val
+                .get("receive_keys_derived")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let chg = val
+                .get("change_keys_derived")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let start_h = val
+                .get("rescan_start_height")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let stop_h = val
+                .get("rescan_stop_height")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            println!("{}", bold(&cyan("HD Wallet Restored")));
+            println!("  Fingerprint:    {}", green(fp));
+            println!("  Derived Keys:   {recv} receive + {chg} change + Sapling account 0");
+            println!("  Rescan Range:   height {start_h}..{stop_h}");
+            if let Some(bak) = val.get("backup_path").and_then(|v| v.as_str()) {
+                println!("  Prior Backup:   {}", dim(bak));
+            }
+            if let Some(warnings) = val.get("warnings").and_then(|v| v.as_array()) {
+                for w in warnings.iter().filter_map(|v| v.as_str()) {
+                    println!("  WARNING:        {}", yellow(w));
+                }
+            }
+            Ok(())
+        }
+        "encrypt" => {
+            let mut read_stdin = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--stdin" => read_stdin = true,
+                    other => {
+                        return Err(format!(
+                            "unexpected argument '{other}' (expected: fluxd-rust wallet encrypt --stdin)"
+                        ));
+                    }
+                }
+            }
+            if !endpoint.addr.ip().is_loopback() {
+                return Err(format!(
+                    "Refusing to send a wallet passphrase over unencrypted HTTP to non-loopback RPC endpoint {}.",
+                    endpoint.addr
+                ));
+            }
+            if !read_stdin {
+                return Err(
+                    "pass the wallet passphrase via --stdin (or use the TUI [Encrypt Wallet] modal)"
+                        .to_string(),
+                );
+            }
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                return Err(
+                    "Refusing to read a wallet passphrase from an interactive terminal (input would echo). Pipe from a file or password manager, or use the TUI [Encrypt Wallet] modal."
+                        .to_string(),
+                );
+            }
+            let mut raw = String::new();
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("failed to read passphrase from stdin: {e}"))?;
+            let mut pass = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+            raw.zeroize();
+            let params = vec![json!(pass)];
+            pass.zeroize();
+            let _ = rpc_call(&endpoint, "encryptwallet", Value::Array(params))?;
+            println!(
+                "{}",
+                green("Wallet encrypted. Unlock and run `fluxd-rust wallet seed` to verify and back up your recovery phrase.")
+            );
+            Ok(())
+        }
+        "backup" => {
+            let Some(dest) = args.first() else {
+                return Err("expected: fluxd-rust wallet backup <destination-path>".to_string());
+            };
+            let _ = rpc_call(&endpoint, "backupwallet", Value::Array(vec![json!(dest)]))?;
+            println!("{}", green(&format!("Wallet backup written to {dest}")));
+            Ok(())
+        }
+        "rekey" => {
+            let mut read_stdin = false;
+            let mut rotate_dek = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--stdin" => read_stdin = true,
+                    "--rotate-dek" => rotate_dek = true,
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust wallet rekey --stdin [--rotate-dek])"
+                        ));
+                    }
+                }
+            }
+            if !endpoint.addr.ip().is_loopback() {
+                return Err(format!(
+                    "Refusing to send wallet passphrases over unencrypted HTTP to non-loopback RPC endpoint {}.",
+                    endpoint.addr
+                ));
+            }
+            if !read_stdin {
+                return Err(
+                    "pass old and new passphrases as two newline-separated lines on --stdin"
+                        .to_string(),
+                );
+            }
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                return Err(
+                    "Refusing to read wallet passphrases from an interactive terminal (input would echo). Pipe from a file or password manager."
+                        .to_string(),
+                );
+            }
+            let mut raw = String::new();
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("failed to read passphrases from stdin: {e}"))?;
+            let mut lines = raw.lines();
+            let mut old_pass = lines.next().unwrap_or_default().to_string();
+            let mut new_pass = lines.next().unwrap_or_default().to_string();
+            raw.zeroize();
+            if old_pass.is_empty() || new_pass.is_empty() {
+                old_pass.zeroize();
+                new_pass.zeroize();
+                return Err(
+                    "expected two lines on stdin: old passphrase on line 1, new passphrase on line 2"
+                        .to_string(),
+                );
+            }
+            let params = vec![json!(old_pass), json!(new_pass), json!(rotate_dek)];
+            old_pass.zeroize();
+            new_pass.zeroize();
+            let _ = rpc_call(&endpoint, "walletpassphrasechange", Value::Array(params))?;
+            if rotate_dek {
+                println!(
+                    "{}",
+                    green("Wallet passphrase changed with full DEK rotation across wallet.dat and sidecars.")
+                );
+            } else {
+                println!("{}", green("Wallet passphrase changed."));
+            }
+            Ok(())
+        }
+        "help" | "--help" | "-h" => {
+            println!("{}", bold(&cyan("Flux HD Wallet CLI")));
+            println!("  fluxd-rust wallet info");
+            println!("  fluxd-rust wallet seed [--allow-unencrypted] [--confirm] [--include-retired]");
+            println!(
+                "  fluxd-rust wallet restore --stdin | --seed-file <path> [--passphrase-file <path>] [--birthday <h>] [--gap-limit <n>] [--force]"
+            );
+            println!("  fluxd-rust wallet encrypt --stdin");
+            println!("  fluxd-rust wallet backup <dest>");
+            println!("  fluxd-rust wallet rekey --stdin [--rotate-dek]");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown wallet subcommand '{other}' (expected: info, seed, restore, encrypt, backup, rekey)"
+        )),
+    }
+}
+
 fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
     let endpoint = resolve_rpc_endpoint(opts)?;
     let sub = subcommand.to_ascii_lowercase();
     match sub.as_str() {
         "seed" | "backup" => {
             let mut generate_new = false;
+            let mut allow_unencrypted = false;
             for arg in args {
                 match arg.as_str() {
                     "--new" | "--rotate" | "new" => generate_new = true,
+                    "--allow-unencrypted" => allow_unencrypted = true,
                     other => {
                         return Err(format!(
-                            "unknown option '{other}' (expected: fluxd-rust pq seed [--new])"
+                            "unknown option '{other}' (expected: fluxd-rust pq seed [--new] [--allow-unencrypted])"
                         ));
                     }
                 }
             }
-            let params = if generate_new {
+            if !endpoint.addr.ip().is_loopback() {
+                return Err(format!(
+                    "Refusing to fetch a Post-Quantum master seed over unencrypted HTTP from non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    endpoint.addr
+                ));
+            }
+            let params = if allow_unencrypted {
+                vec![json!(generate_new), json!(false), json!(true)]
+            } else if generate_new {
                 vec![json!(true)]
             } else {
                 Vec::new()
@@ -2672,9 +3250,9 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                "New Post-Quantum Master Seed Generated (BIP-39 24-Word)"
+                "New Post-Quantum Vault Sub-Seed Generated (BIP-39 24-Word)"
             } else {
-                "Post-Quantum Master Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
+                "Post-Quantum Vault Sub-Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
             };
             println!("{}", bold(&cyan(title)));
             if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
@@ -2840,6 +3418,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
         "recover" | "restore" => {
             let mut seed_tokens: Vec<String> = Vec::new();
             let mut read_stdin = false;
+            let mut seed_file: Option<PathBuf> = None;
             let mut gap_limit: u32 = 20;
             let mut force_count: u32 = 0;
             let mut i = 0;
@@ -2847,6 +3426,13 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 match args[i].as_str() {
                     "--stdin" => {
                         read_stdin = true;
+                    }
+                    "--seed-file" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing path for --seed-file".to_string())?;
+                        seed_file = Some(PathBuf::from(v));
                     }
                     "--gap-limit" => {
                         i += 1;
@@ -2868,7 +3454,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     }
                     other if other.starts_with("--") => {
                         return Err(format!(
-                            "unknown option '{other}' (expected: pq recover [\"24-word phrase\" | seed_hex | --stdin] [--gap-limit N] [--count N])"
+                            "unknown option '{other}' (expected: pq recover [--seed-file <path> | --stdin | \"24-word phrase\"] [--gap-limit N] [--count N])"
                         ));
                     }
                     pos => {
@@ -2877,10 +3463,35 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 }
                 i += 1;
             }
-            let seed_input = if read_stdin {
+            let seed_input = if let Some(path) = seed_file {
+                if read_stdin || !seed_tokens.is_empty() {
+                    return Err(
+                        "cannot combine --seed-file with --stdin or positional seed arguments"
+                            .to_string(),
+                    );
+                }
+                warn_if_secret_file_too_open(&path);
+                let mut raw = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read --seed-file '{}': {e}", path.display()))?;
+                let trimmed = raw.trim().to_string();
+                raw.zeroize();
+                if trimmed.is_empty() {
+                    return Err(
+                        "seed file was empty; expected 24-word BIP-39 phrase or hex seed"
+                            .to_string(),
+                    );
+                }
+                Some(trimmed)
+            } else if read_stdin {
                 if !seed_tokens.is_empty() {
                     return Err(
                         "cannot combine --stdin with a positional seed argument".to_string()
+                    );
+                }
+                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    return Err(
+                        "Refusing to read a PQ recovery seed from an interactive terminal (input would echo). Pipe via stdin or use --seed-file <path>."
+                            .to_string(),
                     );
                 }
                 let mut raw = String::new();
@@ -2888,6 +3499,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     .read_to_string(&mut raw)
                     .map_err(|e| format!("failed to read PQ seed from stdin: {e}"))?;
                 let trimmed = raw.trim().to_string();
+                raw.zeroize();
                 if trimmed.is_empty() {
                     return Err(
                         "stdin was empty; expected 24-word BIP-39 phrase or hex seed".to_string(),
@@ -2897,6 +3509,9 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             } else if seed_tokens.is_empty() {
                 None
             } else {
+                eprintln!(
+                    "WARNING: Passing a recovery seed via command-line arguments exposes it in shell history and process listings. Use --stdin or --seed-file <path> instead."
+                );
                 Some(seed_tokens.join(" "))
             };
             if seed_input.is_some() && !endpoint.addr.ip().is_loopback() {
@@ -4905,6 +5520,10 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("balance", "Show wallet balance"),
                 ("ssp", "Manage 2-of-2 mobile multisig (SSP-compatible)"),
                 ("pq", "Manage Post Quantum Hash Vaults"),
+                (
+                    "wallet",
+                    "Manage HD seed wallet (info, seed, restore, encrypt, backup, rekey)",
+                ),
                 ("tx", "Dry-run raw transactions through consensus VM"),
                 ("cold", "Air-gapped offline QR cold signer"),
                 ("fluxnodes", "Show FluxNode counts"),
@@ -6022,5 +6641,29 @@ mod tests {
         assert!(!safe_json.contains('\u{202E}'));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallet_and_pq_cli_parse_subcommands_and_secret_methods() {
+        let cmd = try_parse_simple_command(&[
+            "wallet".to_string(),
+            "restore".to_string(),
+            "--stdin".to_string(),
+            "--gap-limit".to_string(),
+            "50".to_string(),
+        ])
+        .expect("parse wallet restore")
+        .expect("SimpleCommand::Wallet");
+        match cmd {
+            SimpleCommand::Wallet {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "restore");
+                assert_eq!(args, vec!["--stdin", "--gap-limit", "50"]);
+            }
+            _ => panic!("expected SimpleCommand::Wallet"),
+        }
+        assert!(is_secret_bearing_rpc_method("getwalletseed"));
+        assert!(is_secret_bearing_rpc_method("restorewalletseed"));
     }
 }

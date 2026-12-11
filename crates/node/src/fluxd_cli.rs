@@ -138,6 +138,8 @@ fn is_secret_bearing_rpc_method(method: &str) -> bool {
             | "signmessage"
             | "signmessagewithprivkey"
             | "getpqseed"
+            | "getwalletseed"
+            | "restorewalletseed"
             | "recoverpqvaults"
             | "spendpqtimelockvault"
             | "importmulti"
@@ -560,6 +562,7 @@ fn is_string_only_rpc_param(method: &str, index: usize) -> bool {
         | "z_exportkey"
         | "recoverpqvaults" => index == 0,
         "walletpassphrasechange"
+        | "restorewalletseed"
         | "importprivkey"
         | "signmessage"
         | "setlabel"
@@ -2141,6 +2144,7 @@ fn run(args: &[String]) -> Result<Option<String>, CliError> {
 }
 
 fn main() {
+    fluxd::crypto_rng::disable_core_dumps();
     let args: Vec<String> = env::args().skip(1).collect();
     match run(&args) {
         Ok(Some(output)) => println!("{output}"),

@@ -35,7 +35,9 @@ use fluxd_primitives::transaction::{
 use fluxd_primitives::wif_to_secret_key;
 use fluxd_script::message::{signed_message_hash, verify_signed_message};
 use fluxd_storage::KeyValueStore;
-use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+#[cfg(test)]
+use secp256k1::Secp256k1;
+use secp256k1::{Message, PublicKey, SecretKey};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
 use zeroize::{Zeroize, Zeroizing};
@@ -175,8 +177,8 @@ impl ActiveFluxnodeIdentity {
         let secret_bytes = Zeroizing::new(secret_bytes_raw);
         let secret = SecretKey::from_slice(&*secret_bytes)
             .map_err(|_| "Invalid fluxnodeprivkey scalar.".to_string())?;
-        let secp = Secp256k1::new();
-        let pubkey = PublicKey::from_secret_key(&secp, &secret);
+        let secp = crate::crypto_rng::randomized_secp();
+        let pubkey = PublicKey::from_secret_key(secp, &secret);
         let public_key_bytes = if compressed {
             pubkey.serialize().to_vec()
         } else {
@@ -217,10 +219,9 @@ impl ActiveFluxnodeIdentity {
     /// Signs a 32-byte PON block header hash with low-S normalized DER ECDSA,
     /// matching C++ `CKey::Sign(blockHash, block.vchBlockSig)`.
     pub fn sign_pon_block_hash(&self, block_hash: &Hash256) -> Result<Vec<u8>, String> {
-        let secp = Secp256k1::signing_only();
         let secret = self.secret_key()?;
         let msg = Message::from_digest(*block_hash);
-        let mut sig = secp.sign_ecdsa(&msg, &secret);
+        let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, &secret)?;
         sig.normalize_s();
         Ok(sig.serialize_der().to_vec())
     }
@@ -228,11 +229,10 @@ impl ActiveFluxnodeIdentity {
     /// Signs a FluxNode operator message using compact recoverable ECDSA,
     /// matching C++ `CObfuScationSigner::SignMessage` / `verify_signed_message`.
     pub fn sign_fluxnode_message(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        let secp = Secp256k1::new();
         let secret = self.secret_key()?;
         let digest = signed_message_hash(message);
         let msg = Message::from_digest(digest);
-        let rec_sig = secp.sign_ecdsa_recoverable(&msg, &secret);
+        let rec_sig = crate::crypto_rng::sign_ecdsa_recoverable_hedged(&msg, &secret)?;
         let (rec_id, compact) = rec_sig.serialize_compact();
         let header = 27u8
             .checked_add(rec_id.to_i32() as u8)

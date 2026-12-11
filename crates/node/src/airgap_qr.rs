@@ -135,9 +135,9 @@ impl ZeroizingSecretKey {
 
     /// Public key bytes honoring the WIF compression flag (33 bytes compressed, 65 uncompressed).
     pub fn pubkey_bytes(&self) -> Result<Vec<u8>, String> {
-        let secp = Secp256k1::signing_only();
+        let secp = crate::crypto_rng::randomized_secp();
         let sk = self.secret_key()?;
-        let pk = PublicKey::from_secret_key(&secp, &sk);
+        let pk = PublicKey::from_secret_key(secp, &sk);
         if self.compressed {
             Ok(pk.serialize().to_vec())
         } else {
@@ -147,9 +147,9 @@ impl ZeroizingSecretKey {
 
     /// Compressed 33-byte secp256k1 public key.
     pub fn compressed_pubkey(&self) -> Result<[u8; 33], String> {
-        let secp = Secp256k1::signing_only();
+        let secp = crate::crypto_rng::randomized_secp();
         let sk = self.secret_key()?;
-        Ok(PublicKey::from_secret_key(&secp, &sk).serialize())
+        Ok(PublicKey::from_secret_key(secp, &sk).serialize())
     }
 }
 
@@ -1848,7 +1848,7 @@ pub fn sign_airgap_envelope_with_height(
             )
             .map_err(|err| format!("input #{idx} P2PKH sighash failed: {err}"))?;
 
-            let sig_bytes = sign_low_s_der_all(&secp, &sighash, &sk);
+            let sig_bytes = sign_low_s_der_all(&sighash, &sk)?;
             let mut script_sig = Vec::with_capacity(sig_bytes.len() + pubkey_bytes.len() + 4);
             push_minimal_data(&mut script_sig, &sig_bytes)?;
             push_minimal_data(&mut script_sig, pubkey_bytes)?;
@@ -1961,7 +1961,7 @@ pub fn sign_airgap_envelope_with_height(
                 for &pk in &pubkeys {
                     if let Some((_, key_idx)) = compressed_keys.iter().find(|(kpk, _)| *kpk == pk) {
                         let sk = material.keys[*key_idx].secret_key()?;
-                        let sig_bytes = sign_low_s_der_all(&secp, &sighash, &sk);
+                        let sig_bytes = sign_low_s_der_all(&sighash, &sk)?;
                         verify_partial_ecdsa_sig(&secp, &sighash, &pk, &sig_bytes)
                             .map_err(|err| format!("input #{idx} self-check failed: {err}"))?;
                         upsert_partial_sig(
@@ -2306,17 +2306,13 @@ fn is_p2sh(script: &[u8]) -> bool {
     script.len() == 23 && script[0] == OP_HASH160 && script[1] == 0x14 && script[22] == OP_EQUAL
 }
 
-fn sign_low_s_der_all(
-    secp: &Secp256k1<secp256k1::All>,
-    sighash: &Hash256,
-    secret_key: &SecretKey,
-) -> Vec<u8> {
+fn sign_low_s_der_all(sighash: &Hash256, secret_key: &SecretKey) -> Result<Vec<u8>, String> {
     let msg = Message::from_digest(*sighash);
-    let mut sig = secp.sign_ecdsa(&msg, secret_key);
+    let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
     sig.normalize_s();
     let mut sig_bytes = sig.serialize_der().to_vec();
     sig_bytes.push(SIGHASH_ALL as u8);
-    sig_bytes
+    Ok(sig_bytes)
 }
 
 fn verify_partial_ecdsa_sig<C: secp256k1::Verification>(
@@ -3244,7 +3240,6 @@ mod tests {
     fn airgap_foreign_presigned_input_cannot_spoof_verified_change() {
         let network = Network::Mainnet;
         let branch_id = local_consensus_branch_id(network);
-        let secp = Secp256k1::new();
 
         let attacker_key = ZeroizingSecretKey::from_raw_bytes([0x41u8; 32], true).unwrap();
         let victim_key = ZeroizingSecretKey::from_raw_bytes([0x42u8; 32], true).unwrap();
@@ -3276,11 +3271,9 @@ mod tests {
             branch_id,
         )
         .expect("attacker sighash");
-        let attacker_sig = sign_low_s_der_all(
-            &secp,
-            &attacker_sighash,
-            &attacker_key.secret_key().unwrap(),
-        );
+        let attacker_sig =
+            sign_low_s_der_all(&attacker_sighash, &attacker_key.secret_key().unwrap())
+                .expect("attacker sig");
         let mut attacker_script_sig = Vec::new();
         push_minimal_data(&mut attacker_script_sig, &attacker_sig).unwrap();
         push_minimal_data(&mut attacker_script_sig, &attacker_pub).unwrap();

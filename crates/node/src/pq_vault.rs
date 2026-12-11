@@ -32,8 +32,9 @@ use fluxd_primitives::hash::{hash160, sha256};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_script::interpreter::{verify_script, STANDARD_SCRIPT_VERIFY_FLAGS};
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
-use rand::RngCore;
-use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+#[cfg(test)]
+use secp256k1::Secp256k1;
+use secp256k1::{Message, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -199,8 +200,8 @@ pub fn derive_pq_single_vault(
         0,
     );
     let sk = derive_pq_seckey(master_seed, b"fluxd-rust:pq-vault-v1:1of1:seckey:", index)?;
-    let secp = Secp256k1::new();
-    let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let pk = PublicKey::from_secret_key(secp, &sk).serialize();
     let spec = generate_pq_vault_with_preimage(&pk, preimage, network)?;
     Ok((spec, sk))
 }
@@ -230,9 +231,9 @@ pub fn derive_pq_multisig_vault(
     );
     let sk_a = derive_pq_seckey(master_seed, b"fluxd-rust:pq-vault-v1:2of2:seckey:0:", index)?;
     let sk_b = derive_pq_seckey(master_seed, b"fluxd-rust:pq-vault-v1:2of2:seckey:1:", index)?;
-    let secp = Secp256k1::new();
-    let pk_a = PublicKey::from_secret_key(&secp, &sk_a).serialize();
-    let pk_b = PublicKey::from_secret_key(&secp, &sk_b).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let pk_a = PublicKey::from_secret_key(secp, &sk_a).serialize();
+    let pk_b = PublicKey::from_secret_key(secp, &sk_b).serialize();
     let spec = generate_pq_multisig_vault_with_preimages(&pk_a, pre_a, &pk_b, pre_b, network)?;
     let sorted_sks = if pk_a < pk_b {
         [sk_a, sk_b]
@@ -244,9 +245,8 @@ pub fn derive_pq_multisig_vault(
 
 /// Generates a fresh single-use Post Quantum Hash Vault bound to `pubkey` with a CSPRNG 256-bit preimage.
 pub fn generate_pq_vault(pubkey: &[u8; 33], network: Network) -> Result<PqVaultSpec, String> {
-    let mut preimage = [0u8; PQ_VAULT_PREIMAGE_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut preimage);
-    generate_pq_vault_with_preimage(pubkey, preimage, network)
+    let preimage = crate::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()?;
+    generate_pq_vault_with_preimage(pubkey, *preimage, network)
 }
 
 /// Deterministic constructor from an explicit 32-byte preimage (also used by tests).
@@ -306,8 +306,8 @@ pub fn sign_pq_vault_input(
         return Err("PQ vault preimage does not match commit hash in redeem script".to_string());
     }
 
-    let secp = Secp256k1::new();
-    let derived_pubkey = PublicKey::from_secret_key(&secp, secret_key).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let derived_pubkey = PublicKey::from_secret_key(secp, secret_key).serialize();
     if derived_pubkey != expected_pubkey {
         return Err("signing key does not match pubkey in PQ vault redeem script".to_string());
     }
@@ -323,7 +323,7 @@ pub fn sign_pq_vault_input(
     .map_err(|err| format!("failed to compute PQ vault sighash: {err}"))?;
 
     let msg = Message::from_digest(sighash);
-    let mut sig = secp.sign_ecdsa(&msg, secret_key);
+    let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
     sig.normalize_s();
     let mut sig_bytes = sig.serialize_der().to_vec();
     sig_bytes.push(SIGHASH_ALL as u8);
@@ -467,11 +467,9 @@ pub fn generate_pq_multisig_vault(
     pk_b: &[u8; 33],
     network: Network,
 ) -> Result<PqMultisigVaultSpec, String> {
-    let mut preimage_a = [0u8; PQ_VAULT_PREIMAGE_LEN];
-    let mut preimage_b = [0u8; PQ_VAULT_PREIMAGE_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut preimage_a);
-    rand::rngs::OsRng.fill_bytes(&mut preimage_b);
-    generate_pq_multisig_vault_with_preimages(pk_a, preimage_a, pk_b, preimage_b, network)
+    let preimage_a = crate::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()?;
+    let preimage_b = crate::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()?;
+    generate_pq_multisig_vault_with_preimages(pk_a, *preimage_a, pk_b, *preimage_b, network)
 }
 
 /// Deterministic constructor from explicit 32-byte preimages (supports collaborative setup & tests).
@@ -527,8 +525,8 @@ pub fn sign_pq_multisig_partial(
     }
     let parsed = parse_pq_multisig_redeem_script(redeem_script)
         .ok_or_else(|| "redeem script is not a canonical 2-of-2 PQ multisig vault".to_string())?;
-    let secp = Secp256k1::new();
-    let signer_pk = PublicKey::from_secret_key(&secp, secret_key).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let signer_pk = PublicKey::from_secret_key(secp, secret_key).serialize();
     if signer_pk != parsed.pubkeys[0] && signer_pk != parsed.pubkeys[1] {
         return Err("signing key is not one of the two keys in this 2-of-2 PQ vault".to_string());
     }
@@ -544,7 +542,7 @@ pub fn sign_pq_multisig_partial(
     .map_err(|err| format!("failed to compute 2-of-2 PQ multisig sighash: {err}"))?;
 
     let msg = Message::from_digest(sighash);
-    let mut sig = secp.sign_ecdsa(&msg, secret_key);
+    let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
     sig.normalize_s();
     let mut sig_bytes = sig.serialize_der().to_vec();
     sig_bytes.push(SIGHASH_ALL as u8);
@@ -645,16 +643,32 @@ fn bip39_wordlist() -> &'static [&'static str] {
     })
 }
 
-/// Encodes 256-bit (32-byte) entropy into its canonical 24-word BIP-39 English mnemonic.
-pub fn entropy_to_bip39_24(entropy: &[u8; 32]) -> Vec<&'static str> {
-    let wordlist = bip39_wordlist();
-    let checksum = sha256(entropy)[0];
-    let mut bits = [0u8; 33];
-    bits[..32].copy_from_slice(entropy);
-    bits[32] = checksum;
+pub fn bip39_english_raw() -> &'static str {
+    BIP39_ENGLISH_RAW
+}
 
-    let mut words = Vec::with_capacity(24);
-    for word_idx in 0..24usize {
+/// Encodes 16/20/24/28/32-byte (128..=256-bit) entropy into its canonical 12..=24-word BIP-39 English mnemonic.
+pub fn entropy_to_bip39(entropy: &[u8]) -> Result<Vec<&'static str>, String> {
+    let (word_count, checksum_bits) = match entropy.len() {
+        16 => (12usize, 4usize),
+        20 => (15usize, 5usize),
+        24 => (18usize, 6usize),
+        28 => (21usize, 7usize),
+        32 => (24usize, 8usize),
+        other => {
+            return Err(format!(
+                "unsupported BIP-39 entropy length {other} (expected 16, 20, 24, 28, or 32 bytes)"
+            ));
+        }
+    };
+    let wordlist = bip39_wordlist();
+    let checksum = sha256(entropy)[0] & (0xffu8 << (8 - checksum_bits));
+    let mut bits = zeroize::Zeroizing::new(vec![0u8; entropy.len() + 1]);
+    bits[..entropy.len()].copy_from_slice(entropy);
+    bits[entropy.len()] = checksum;
+
+    let mut words = Vec::with_capacity(word_count);
+    for word_idx in 0..word_count {
         let bit_offset = word_idx * 11;
         let mut index: usize = 0;
         for b in 0..11usize {
@@ -664,8 +678,12 @@ pub fn entropy_to_bip39_24(entropy: &[u8; 32]) -> Vec<&'static str> {
         }
         words.push(wordlist[index]);
     }
-    bits.zeroize();
-    words
+    Ok(words)
+}
+
+/// Encodes 256-bit (32-byte) entropy into its canonical 24-word BIP-39 English mnemonic.
+pub fn entropy_to_bip39_24(entropy: &[u8; 32]) -> Vec<&'static str> {
+    entropy_to_bip39(entropy).expect("32-byte BIP-39 entropy is always valid")
 }
 
 /// Process-wide serialization lock for `pq_vault.json` read-modify-write operations
@@ -715,10 +733,20 @@ pub fn stage_encrypt_pq_vault_unlocked(
     data_dir: &Path,
     network: Network,
     key: &[u8; 32],
+    rotated_hd_seed: Option<(&str, &[u8; 32], &str)>,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut store) = PqVaultStore::load(data_dir)? else {
         return Ok(None);
     };
+    if let Some((old_fp, new_pq_seed, new_fp)) = rotated_hd_seed {
+        if store.vaults.is_empty() && store.hd_fingerprint_hex.as_deref() == Some(old_fp) {
+            store.master_seed_hex.zeroize();
+            store.master_seed_hex = crate::ssp::hex_encode(new_pq_seed);
+            store.hd_fingerprint_hex = Some(new_fp.to_string());
+            store.next_single_index = 0;
+            store.next_multisig_index = 0;
+        }
+    }
     store.seal_secrets_with_key(network, key)?;
     let json = serde_json::to_string_pretty(&store)
         .map_err(|e| format!("failed to serialize pq vault: {e}"))?;
@@ -760,10 +788,17 @@ pub fn stage_reencrypt_pq_vault_unlocked(
     network: Network,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
+    require_sealed: bool,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut store) = PqVaultStore::load(data_dir)? else {
         return Ok(None);
     };
+    if require_sealed && (store.has_unsealed_secrets() || store.integrity_mac_hex.is_none()) {
+        return Err(
+            "pq_vault.json is unsealed or missing integrity MAC while wallet sidecars are sealed; refusing to re-encrypt possible downgrade"
+                .to_string(),
+        );
+    }
     store.unseal_secrets_with_key(network, old_key)?;
     store.seal_secrets_with_key(network, new_key)?;
     let json = serde_json::to_string_pretty(&store)
@@ -779,13 +814,37 @@ pub fn stage_reencrypt_pq_vault_backups_unlocked(
     network: Network,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
+    require_sealed: bool,
 ) -> Result<Vec<crate::wallet::StagedPrivateFile>, String> {
     let mut staged = Vec::new();
     for path in pq_vault_backup_paths(data_dir)? {
-        let Some(mut store) = PqVaultStore::load_from_path(&path)? else {
-            continue;
+        // L7: Log and skip unverifiable/corrupt/downgraded backup files rather than aborting
+        // live DEK rotation or laundering tampered backups under the new DEK.
+        let mut store = match PqVaultStore::load_from_path(&path) {
+            Ok(Some(store)) => store,
+            Ok(None) => continue,
+            Err(err) => {
+                log_error!(
+                    "SECURITY ALERT: skipping unreadable PQ vault backup {} during key rotation: {err}",
+                    path.display()
+                );
+                continue;
+            }
         };
-        store.unseal_secrets_with_key(network, old_key)?;
+        if require_sealed && (store.has_unsealed_secrets() || store.integrity_mac_hex.is_none()) {
+            log_error!(
+                "SECURITY ALERT: skipping unsealed or unauthenticated PQ vault backup {} during key rotation",
+                path.display()
+            );
+            continue;
+        }
+        if let Err(err) = store.unseal_secrets_with_key(network, old_key) {
+            log_error!(
+                "SECURITY ALERT: skipping unverifiable PQ vault backup {} during key rotation: {err}",
+                path.display()
+            );
+            continue;
+        }
         store.seal_secrets_with_key(network, new_key)?;
         let json = serde_json::to_string_pretty(&store).map_err(|e| {
             format!(
@@ -800,11 +859,71 @@ pub fn stage_reencrypt_pq_vault_backups_unlocked(
     Ok(staged)
 }
 
+pub fn verify_sealed_pq_vault_with_key(
+    data_dir: &Path,
+    network: Network,
+    key: &[u8; 32],
+) -> Result<(), String> {
+    let Some(store) = PqVaultStore::load(data_dir)? else {
+        return Ok(());
+    };
+    if store.has_unsealed_secrets() {
+        return Err(
+            "pq_vault.json contains unsealed plaintext secrets while wallet sidecars are sealed; possible downgrade or tampering"
+                .to_string(),
+        );
+    }
+    let payload = store.canonical_mac_payload()?;
+    let expected = crate::wallet::Wallet::compute_sidecar_mac_with_key(
+        network,
+        key,
+        PQ_VAULT_MAC_DOMAIN,
+        &payload,
+    );
+    store.verify_integrity_mac_bytes(expected, true)
+}
+
+pub fn has_populated_vaults(data_dir: &Path) -> bool {
+    let path = PqVaultStore::path_for(data_dir);
+    if !path.exists() {
+        return false;
+    }
+    match PqVaultStore::load(data_dir) {
+        Ok(Some(store)) => !store.vaults.is_empty(),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// If `pq_vault.json` exists on disk with zero allocated vaults, realigns its master seed to the
+/// wallet's restored HD seed so future PQ vaults remain covered by the restored recovery phrase.
+/// Stores with existing vaults are never overwritten.
+pub fn reset_empty_pq_vault_for_hd_restore(
+    data_dir: &Path,
+    wallet: &crate::wallet::Wallet,
+) -> Result<(), String> {
+    let Some(existing) = PqVaultStore::load(data_dir)? else {
+        return Ok(());
+    };
+    if !existing.vaults.is_empty() {
+        return Ok(());
+    }
+    let Some(hd_seed) = wallet
+        .derive_hd_pq_master_seed()
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    let mut fresh = PqVaultStore::from_seed(hd_seed.as_ref())?;
+    fresh.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
+    fresh.save_with_wallet(data_dir, wallet)
+}
+
 pub fn reseal_pq_vault_backups_with_wallet(
     data_dir: &Path,
     wallet: &crate::wallet::Wallet,
 ) -> Result<(), String> {
-    if !wallet.is_encrypted() {
+    if !wallet.is_encrypted() || wallet.sidecars_sealed() {
         return Ok(());
     }
     for path in pq_vault_backup_paths(data_dir)? {
@@ -830,52 +949,71 @@ pub fn reseal_pq_vault_backups_with_wallet(
     Ok(())
 }
 
-/// Decodes a 24-word (256-bit) or legacy 12-word (128-bit) BIP-39 English mnemonic and verifies its SHA-256 checksum.
+/// Decodes a 12-, 15-, 18-, 21-, or 24-word BIP-39 English mnemonic and verifies its SHA-256 checksum.
+/// Never echoes input words in error messages.
 pub fn bip39_to_entropy(phrase: &str) -> Result<Vec<u8>, String> {
     let wordlist = bip39_wordlist();
-    let raw_words: Vec<String> = phrase
+    let mut raw_words: Vec<String> = phrase
         .split_whitespace()
         .map(|w| w.trim().to_ascii_lowercase())
         .filter(|w| !w.is_empty())
         .collect();
     let (entropy_bytes, checksum_bits) = match raw_words.len() {
         24 => (32usize, 8usize),
+        21 => (28usize, 7usize),
+        18 => (24usize, 6usize),
+        15 => (20usize, 5usize),
         12 => (16usize, 4usize),
         other => {
+            for w in &mut raw_words {
+                w.zeroize();
+            }
             return Err(format!(
-                "expected 24 BIP-39 words (or legacy 12 words), got {other} word(s)"
+                "expected 12, 15, 18, 21, or 24 BIP-39 words, got {other} word(s)"
             ));
         }
     };
 
     let total_bits = raw_words.len() * 11;
     let total_bytes = total_bits.div_ceil(8);
-    let mut buf = vec![0u8; total_bytes];
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; total_bytes]);
     let mut bit_pos = 0usize;
 
+    let mut parse_err: Option<String> = None;
     for (pos, word) in raw_words.iter().enumerate() {
-        let idx = wordlist.binary_search(&word.as_str()).map_err(|_| {
-            format!(
-                "word #{} ('{word}') is not in the BIP-39 English wordlist",
-                pos + 1
-            )
-        })?;
-        for b in (0..11usize).rev() {
-            if ((idx >> b) & 1) != 0 {
-                buf[bit_pos / 8] |= 1u8 << (7 - (bit_pos % 8));
+        match wordlist.binary_search(&word.as_str()) {
+            Ok(idx) => {
+                for b in (0..11usize).rev() {
+                    if ((idx >> b) & 1) != 0 {
+                        buf[bit_pos / 8] |= 1u8 << (7 - (bit_pos % 8));
+                    }
+                    bit_pos += 1;
+                }
             }
-            bit_pos += 1;
+            Err(_) => {
+                parse_err = Some(format!(
+                    "word #{} is not in the BIP-39 English wordlist",
+                    pos + 1
+                ));
+                break;
+            }
         }
     }
+    for w in &mut raw_words {
+        w.zeroize();
+    }
+    if let Some(err) = parse_err {
+        return Err(err);
+    }
 
-    let entropy = buf[..entropy_bytes].to_vec();
+    let mut entropy = buf[..entropy_bytes].to_vec();
     let expected_hash = sha256(&entropy)[0];
-    let checksum_mask = if checksum_bits == 8 { 0xffu8 } else { 0xf0u8 };
+    let checksum_mask = 0xffu8 << (8 - checksum_bits);
     let actual_checksum = buf[entropy_bytes] & checksum_mask;
     let expected_checksum = expected_hash & checksum_mask;
-    buf.zeroize();
 
     if actual_checksum != expected_checksum {
+        entropy.zeroize();
         return Err(
             "invalid BIP-39 seed phrase checksum (check word order and spelling)".to_string(),
         );
@@ -909,17 +1047,41 @@ pub fn parse_pq_seed_input(input: &str) -> Result<Vec<u8>, String> {
 // Dedicated Post-Quantum Vault Store (`pq_vault.json`, independent of SSP)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+const PQ_VAULT_MAC_DOMAIN: &[u8] = b"fluxd-pq-vault-mac-v1";
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PqVaultStore {
     #[serde(default = "default_pq_store_version")]
     pub version: u32,
     pub master_seed_hex: String,
+    /// Active HD wallet 4-byte master fingerprint hex when this PQ vault store was derived from
+    /// the wallet's unified BIP-39 HD seed (`None` for independent/rotated/recovered seeds) (H4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hd_fingerprint_hex: Option<String>,
     #[serde(default)]
     pub next_single_index: u32,
     #[serde(default)]
     pub next_multisig_index: u32,
     #[serde(default)]
     pub vaults: Vec<crate::ssp::PqVaultRecord>,
+    /// DEK-derived HMAC-SHA256 tag authenticating the sealed store against tampering and
+    /// plaintext downgrade attacks (M1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_mac_hex: Option<String>,
+}
+
+impl std::fmt::Debug for PqVaultStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqVaultStore")
+            .field("version", &self.version)
+            .field("master_seed_hex", &"<redacted>")
+            .field("hd_fingerprint_hex", &self.hd_fingerprint_hex)
+            .field("next_single_index", &self.next_single_index)
+            .field("next_multisig_index", &self.next_multisig_index)
+            .field("vaults_count", &self.vaults.len())
+            .field("has_integrity_mac", &self.integrity_mac_hex.is_some())
+            .finish()
+    }
 }
 
 impl Drop for PqVaultStore {
@@ -943,11 +1105,8 @@ impl PqVaultStore {
     }
 
     pub fn generate_new() -> Result<Self, String> {
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
-        let store = Self::from_seed(&seed)?;
-        seed.zeroize();
-        Ok(store)
+        let seed = crate::crypto_rng::random_array::<32>()?;
+        Self::from_seed(seed.as_ref())
     }
 
     pub fn from_seed(seed: &[u8]) -> Result<Self, String> {
@@ -966,10 +1125,65 @@ impl PqVaultStore {
         Ok(Self {
             version: 1,
             master_seed_hex: crate::ssp::hex_encode(seed),
+            hd_fingerprint_hex: None,
             next_single_index: 0,
             next_multisig_index: 0,
             vaults: Vec::new(),
+            integrity_mac_hex: None,
         })
+    }
+
+    fn canonical_mac_payload(&self) -> Result<Vec<u8>, String> {
+        #[derive(Serialize)]
+        struct MacView<'a> {
+            version: u32,
+            master_seed_hex: &'a str,
+            hd_fingerprint_hex: &'a Option<String>,
+            next_single_index: u32,
+            next_multisig_index: u32,
+            vaults: Vec<crate::ssp::PqVaultMacView<'a>>,
+        }
+        serde_json::to_vec(&MacView {
+            version: self.version,
+            master_seed_hex: &self.master_seed_hex,
+            hd_fingerprint_hex: &self.hd_fingerprint_hex,
+            next_single_index: self.next_single_index,
+            next_multisig_index: self.next_multisig_index,
+            vaults: self
+                .vaults
+                .iter()
+                .map(crate::ssp::PqVaultRecord::mac_view)
+                .collect(),
+        })
+        .map_err(|e| format!("failed to serialize pq vault MAC payload: {e}"))
+    }
+
+    fn verify_integrity_mac_bytes(
+        &self,
+        expected_mac: [u8; 32],
+        require_mac: bool,
+    ) -> Result<(), String> {
+        let Some(mac_hex) = self.integrity_mac_hex.as_deref() else {
+            if require_mac {
+                return Err(
+                    "pq_vault.json is missing its integrity MAC while wallet is sealed; possible tampering or downgrade"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        };
+        let raw = crate::ssp::hex_decode(mac_hex)
+            .map_err(|_| "pq_vault.json has malformed integrity_mac_hex".to_string())?;
+        let actual: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| "pq_vault.json integrity_mac_hex has invalid length".to_string())?;
+        if !crate::hd_wallet::ct_eq_32(&actual, &expected_mac) {
+            return Err(
+                "pq_vault.json failed integrity MAC verification; possible tampering or corruption"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Writes a timestamped `0o600` backup of this store before any destructive rotation/switch.
@@ -990,28 +1204,7 @@ impl PqVaultStore {
                 .map_err(|e| format!("failed to read {} for backup: {e}", live_path.display()))?
         } else if wallet.is_encrypted() {
             let mut sealed = self.clone();
-            if !sealed.master_seed_hex.starts_with("enc:v1:") {
-                if let Some(ct) = wallet
-                    .seal_external_secret(PQ_VAULT_SEAL_AAD, sealed.master_seed_hex.as_bytes())
-                    .map_err(|e| e.to_string())?
-                {
-                    sealed.master_seed_hex.zeroize();
-                    sealed.master_seed_hex = ct;
-                }
-            }
-            for vault in &mut sealed.vaults {
-                for preimage in &mut vault.preimages_hex {
-                    if !preimage.starts_with("enc:v1:") {
-                        if let Some(ct) = wallet
-                            .seal_external_secret(PQ_VAULT_SEAL_AAD, preimage.as_bytes())
-                            .map_err(|e| e.to_string())?
-                        {
-                            preimage.zeroize();
-                            *preimage = ct;
-                        }
-                    }
-                }
-            }
+            sealed.seal_with_wallet(wallet)?;
             serde_json::to_vec_pretty(&sealed)
                 .map_err(|e| format!("failed to serialize sealed pq vault backup: {e}"))?
         } else {
@@ -1049,23 +1242,22 @@ impl PqVaultStore {
 
     /// Returns the canonical 24-word BIP-39 mnemonic for this store's 256-bit seed.
     pub fn mnemonic_24(&self) -> Result<Vec<&'static str>, String> {
-        let mut raw = self.master_seed_bytes()?;
-        let arr: [u8; 32] = raw
-            .clone()
-            .try_into()
-            .map_err(|_| "PQ master seed is not 32 bytes (256 bits)".to_string())?;
-        raw.zeroize();
+        let raw = zeroize::Zeroizing::new(self.master_seed_bytes()?);
+        if raw.len() != 32 {
+            return Err("PQ master seed is not 32 bytes (256 bits)".to_string());
+        }
+        let mut arr = zeroize::Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&raw);
         Ok(entropy_to_bip39_24(&arr))
     }
 
     /// Rotates to a brand-new CSPRNG 256-bit PQ seed. Preserves any legacy random PQ vaults
     /// (whose keys live in `wallet.dat`) and resets deterministic derivation indices to 0.
     pub fn rotate_new_seed(&mut self) -> Result<(), String> {
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
+        let seed = crate::crypto_rng::random_array::<32>()?;
         self.master_seed_hex.zeroize();
-        self.master_seed_hex = crate::ssp::hex_encode(&seed);
-        seed.zeroize();
+        self.master_seed_hex = crate::ssp::hex_encode(seed.as_ref());
+        self.hd_fingerprint_hex = None;
         self.next_single_index = 0;
         self.next_multisig_index = 0;
         self.vaults.retain(|v| v.derivation_index.is_none());
@@ -1076,8 +1268,10 @@ impl PqVaultStore {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let raw = zeroize::Zeroizing::new(
+            fs::read_to_string(path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?,
+        );
         let state: Self =
             serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         Ok(Some(state))
@@ -1103,9 +1297,11 @@ impl PqVaultStore {
         Ok(Some(Self {
             version: 1,
             master_seed_hex: std::mem::take(&mut ssp.master_seed_hex),
+            hd_fingerprint_hex: ssp.hd_fingerprint_hex.clone(),
             next_single_index: ssp.next_pq_single_index,
             next_multisig_index: ssp.next_pq_multisig_index,
             vaults: std::mem::take(&mut ssp.pq_vaults),
+            integrity_mac_hex: None,
         }))
     }
 
@@ -1158,27 +1354,36 @@ impl PqVaultStore {
         data_dir: &Path,
         wallet: &crate::wallet::Wallet,
     ) -> Result<Self, String> {
-        if let Some(mut existing) = Self::load_or_migrate_with_wallet(data_dir, wallet)? {
-            existing.unseal_with_wallet(wallet)?;
+        if let Some(existing) = Self::load_or_migrate_with_wallet(data_dir, wallet)? {
             return Ok(existing);
         }
         if wallet.is_encrypted() {
             wallet.require_unlocked_ref().map_err(|e| e.to_string())?;
         }
-        let fresh = Self::generate_new()?;
+        let fresh = if let Some(hd_pq_seed) = wallet
+            .derive_hd_pq_master_seed()
+            .map_err(|e| e.to_string())?
+        {
+            let mut store = Self::from_seed(hd_pq_seed.as_ref())?;
+            store.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
+            store
+        } else {
+            Self::generate_new()?
+        };
         fresh.save_with_wallet(data_dir, wallet)?;
         Ok(fresh)
     }
 
-    /// Loads `pq_vault.json`, transparently migrating any legacy PQ vaults from `ssp_vault.json`
-    /// while respecting wallet encryption on both files. Propagates corrupt/unreadable SSP file
-    /// errors instead of treating them as an absent migration source.
+    /// Loads and unseals `pq_vault.json`, transparently migrating any legacy PQ vaults from
+    /// `ssp_vault.json` while respecting wallet encryption on both files. Propagates
+    /// corrupt/unreadable SSP file errors instead of treating them as an absent migration source.
     /// Callers must hold `pq_vault_lock` -> `ssp_vault_lock` -> `wallet`.
     pub fn load_or_migrate_with_wallet(
         data_dir: &Path,
         wallet: &crate::wallet::Wallet,
     ) -> Result<Option<Self>, String> {
-        if let Some(existing) = Self::load(data_dir)? {
+        if let Some(mut existing) = Self::load(data_dir)? {
+            existing.unseal_with_wallet(wallet)?;
             return Ok(Some(existing));
         }
         let Some(mut ssp) = crate::ssp::SspVaultState::load(data_dir)? else {
@@ -1187,7 +1392,7 @@ impl PqVaultStore {
         if ssp.pq_vaults.is_empty() {
             return Ok(None);
         }
-        if ssp.is_sealed() {
+        if ssp.is_sealed() || wallet.is_encrypted() {
             ssp.unseal_with_wallet(wallet)?;
         }
         let has_det = ssp.pq_vaults.iter().any(|v| v.derivation_index.is_some());
@@ -1195,8 +1400,16 @@ impl PqVaultStore {
             let mut seed = ssp.master_seed_bytes()?;
             let mut s = Self::from_seed_for_recovery(&seed)?;
             seed.zeroize();
+            s.hd_fingerprint_hex = ssp.hd_fingerprint_hex.clone();
             s.next_single_index = ssp.next_pq_single_index;
             s.next_multisig_index = ssp.next_pq_multisig_index;
+            s
+        } else if let Some(hd_pq_seed) = wallet
+            .derive_hd_pq_master_seed()
+            .map_err(|e| e.to_string())?
+        {
+            let mut s = Self::from_seed(hd_pq_seed.as_ref())?;
+            s.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
             s
         } else {
             Self::generate_new()?
@@ -1236,6 +1449,7 @@ impl PqVaultStore {
 
     pub fn seal_with_wallet(&mut self, wallet: &crate::wallet::Wallet) -> Result<(), String> {
         if !wallet.is_encrypted() {
+            self.integrity_mac_hex = None;
             return Ok(());
         }
         if !self.master_seed_hex.starts_with("enc:v1:") {
@@ -1259,6 +1473,13 @@ impl PqVaultStore {
                     }
                 }
             }
+        }
+        let payload = self.canonical_mac_payload()?;
+        if let Some(mac) = wallet
+            .compute_sidecar_mac(PQ_VAULT_MAC_DOMAIN, &payload)
+            .map_err(|e| e.to_string())?
+        {
+            self.integrity_mac_hex = Some(crate::ssp::hex_encode(&mac));
         }
         Ok(())
     }
@@ -1294,6 +1515,14 @@ impl PqVaultStore {
                 }
             }
         }
+        let payload = self.canonical_mac_payload()?;
+        let mac = crate::wallet::Wallet::compute_sidecar_mac_with_key(
+            network,
+            key,
+            PQ_VAULT_MAC_DOMAIN,
+            &payload,
+        );
+        self.integrity_mac_hex = Some(crate::ssp::hex_encode(&mac));
         Ok(())
     }
 
@@ -1302,6 +1531,16 @@ impl PqVaultStore {
         network: Network,
         key: &[u8; 32],
     ) -> Result<(), String> {
+        if self.integrity_mac_hex.is_some() {
+            let payload = self.canonical_mac_payload()?;
+            let expected = crate::wallet::Wallet::compute_sidecar_mac_with_key(
+                network,
+                key,
+                PQ_VAULT_MAC_DOMAIN,
+                &payload,
+            );
+            self.verify_integrity_mac_bytes(expected, false)?;
+        }
         if self.master_seed_hex.starts_with("enc:v1:") {
             let pt = crate::wallet::Wallet::unseal_secret_with_key(
                 network,
@@ -1332,11 +1571,41 @@ impl PqVaultStore {
                 }
             }
         }
+        self.integrity_mac_hex = None;
         Ok(())
     }
 
+    pub fn verify_integrity_mac_with_wallet(
+        &self,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<(), String> {
+        let payload = self.canonical_mac_payload()?;
+        let expected = wallet
+            .compute_sidecar_mac(PQ_VAULT_MAC_DOMAIN, &payload)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "wallet is locked".to_string())?;
+        self.verify_integrity_mac_bytes(expected, true)
+    }
+
     pub fn unseal_with_wallet(&mut self, wallet: &crate::wallet::Wallet) -> Result<(), String> {
+        if wallet.is_encrypted() {
+            if wallet.sidecars_sealed() && self.has_unsealed_secrets() {
+                return Err(
+                    "pq_vault.json contains unsealed plaintext secrets while wallet is sealed; possible downgrade or tampering"
+                        .to_string(),
+                );
+            }
+            if self.integrity_mac_hex.is_some() || wallet.sidecars_sealed() {
+                let payload = self.canonical_mac_payload()?;
+                let expected = wallet
+                    .compute_sidecar_mac(PQ_VAULT_MAC_DOMAIN, &payload)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "wallet is locked".to_string())?;
+                self.verify_integrity_mac_bytes(expected, wallet.sidecars_sealed())?;
+            }
+        }
         if !self.is_sealed() {
+            self.integrity_mac_hex = None;
             return Ok(());
         }
         if self.master_seed_hex.starts_with("enc:v1:") {
@@ -1361,6 +1630,7 @@ impl PqVaultStore {
                 }
             }
         }
+        self.integrity_mac_hex = None;
         Ok(())
     }
 
@@ -1373,28 +1643,7 @@ impl PqVaultStore {
             return self.save(data_dir);
         }
         let mut sealed = self.clone();
-        if !sealed.master_seed_hex.starts_with("enc:v1:") {
-            if let Some(ct) = wallet
-                .seal_external_secret(PQ_VAULT_SEAL_AAD, sealed.master_seed_hex.as_bytes())
-                .map_err(|e| e.to_string())?
-            {
-                sealed.master_seed_hex.zeroize();
-                sealed.master_seed_hex = ct;
-            }
-        }
-        for vault in &mut sealed.vaults {
-            for pre in &mut vault.preimages_hex {
-                if !pre.starts_with("enc:v1:") {
-                    if let Some(ct) = wallet
-                        .seal_external_secret(PQ_VAULT_SEAL_AAD, pre.as_bytes())
-                        .map_err(|e| e.to_string())?
-                    {
-                        pre.zeroize();
-                        *pre = ct;
-                    }
-                }
-            }
-        }
+        sealed.seal_with_wallet(wallet)?;
         sealed.save(data_dir)
     }
 
@@ -1486,21 +1735,21 @@ impl PqVaultStore {
         hint: Option<&crate::ssp::PqVaultRecord>,
     ) -> Option<SecretKey> {
         let mut seed = self.master_seed_bytes().ok()?;
-        let secp = Secp256k1::new();
+        let secp = crate::crypto_rng::randomized_secp();
         let try_record = |seed: &[u8], rec: &crate::ssp::PqVaultRecord| -> Option<SecretKey> {
             let idx = rec.derivation_index?;
             if rec.kind == "pq_2of2_multisig" {
                 let (_, [sk0, sk1]) = derive_pq_multisig_vault(seed, idx, network).ok()?;
-                if PublicKey::from_secret_key(&secp, &sk0).serialize() == *pubkey_bytes {
+                if PublicKey::from_secret_key(secp, &sk0).serialize() == *pubkey_bytes {
                     return Some(sk0);
                 }
-                if PublicKey::from_secret_key(&secp, &sk1).serialize() == *pubkey_bytes {
+                if PublicKey::from_secret_key(secp, &sk1).serialize() == *pubkey_bytes {
                     return Some(sk1);
                 }
                 None
             } else {
                 let (_, sk) = derive_pq_single_vault(seed, idx, network).ok()?;
-                if PublicKey::from_secret_key(&secp, &sk).serialize() == *pubkey_bytes {
+                if PublicKey::from_secret_key(secp, &sk).serialize() == *pubkey_bytes {
                     Some(sk)
                 } else {
                     None
@@ -2023,6 +2272,54 @@ mod tests {
         assert!(on_disk_pq.master_seed_hex.starts_with("enc:v1:"));
         assert!(on_disk_pq.vaults[0].preimages_hex[0].starts_with("enc:v1:"));
         assert_ne!(on_disk_pq.vaults[0].preimages_hex[0], preimage_plain);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pq_vault_derives_from_hd_seed_by_default_and_blocks_m1_tamper_and_downgrade() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-pq-m1-hd-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut wallet = crate::wallet::Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        wallet
+            .encryptwallet("strong-pq-m1-passphrase-1")
+            .expect("encryptwallet");
+        wallet
+            .walletpassphrase("strong-pq-m1-passphrase-1", 60)
+            .expect("unlock");
+
+        // Fresh PQ store defaults to the domain-separated HD sub-seed.
+        let expected_hd_pq = wallet.derive_hd_pq_master_seed().unwrap().unwrap();
+        let store = PqVaultStore::load_or_create_with_wallet(&dir, &wallet).expect("create pq");
+        assert_eq!(
+            store.master_seed_hex,
+            crate::ssp::hex_encode(&*expected_hd_pq)
+        );
+
+        // On-disk copy must have integrity_mac_hex set.
+        let mut on_disk = PqVaultStore::load(&dir).unwrap().unwrap();
+        assert!(on_disk.integrity_mac_hex.is_some());
+
+        // M1 tamper: mutating public metadata without updating MAC must fail unseal.
+        on_disk.next_single_index = 999;
+        assert!(on_disk.unseal_with_wallet(&wallet).is_err());
+
+        // M1 MAC strip: removing integrity_mac_hex on a sealed wallet must fail unseal.
+        let mut stripped = PqVaultStore::load(&dir).unwrap().unwrap();
+        stripped.integrity_mac_hex = None;
+        assert!(stripped.unseal_with_wallet(&wallet).is_err());
+
+        // M1 plaintext downgrade: replacing file with an attacker plaintext seed must fail.
+        let attacker = PqVaultStore::generate_new().unwrap();
+        attacker.save(&dir).unwrap();
+        assert!(PqVaultStore::load_or_create_with_wallet(&dir, &wallet).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

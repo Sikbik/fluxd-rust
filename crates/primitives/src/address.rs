@@ -1,6 +1,7 @@
 //! Base58 address decoding and script construction.
 
 use fluxd_consensus::Network;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::hash::sha256d;
 
@@ -58,7 +59,9 @@ pub fn secret_key_to_wif(secret: &[u8; 32], network: Network, compressed: bool) 
         Network::Mainnet => 0x80,
         Network::Testnet | Network::Regtest => 0xEF,
     };
-    let mut payload = Vec::with_capacity(1 + secret.len() + usize::from(compressed));
+    let mut payload = Zeroizing::new(Vec::with_capacity(
+        1 + secret.len() + usize::from(compressed),
+    ));
     payload.push(prefix);
     payload.extend_from_slice(secret);
     if compressed {
@@ -68,7 +71,7 @@ pub fn secret_key_to_wif(secret: &[u8; 32], network: Network, compressed: bool) 
 }
 
 pub fn wif_to_secret_key(wif: &str, network: Network) -> Result<([u8; 32], bool), AddressError> {
-    let payload = base58check_decode(wif)?;
+    let payload = Zeroizing::new(base58check_decode(wif)?);
     if payload.is_empty() {
         return Err(AddressError::InvalidLength);
     }
@@ -145,7 +148,7 @@ fn is_p2sh(script: &[u8]) -> bool {
 }
 
 fn base58check_decode(input: &str) -> Result<Vec<u8>, AddressError> {
-    let bytes = base58_decode(input)?;
+    let bytes = Zeroizing::new(base58_decode(input)?);
     if bytes.len() < 4 {
         return Err(AddressError::InvalidLength);
     }
@@ -158,7 +161,7 @@ fn base58check_decode(input: &str) -> Result<Vec<u8>, AddressError> {
 }
 
 fn base58check_encode(payload: &[u8]) -> String {
-    let mut data = Vec::with_capacity(payload.len() + 4);
+    let mut data = Zeroizing::new(Vec::with_capacity(payload.len() + 4));
     data.extend_from_slice(payload);
     let checksum = sha256d(payload);
     data.extend_from_slice(&checksum[..4]);
@@ -169,7 +172,7 @@ fn base58_decode(input: &str) -> Result<Vec<u8>, AddressError> {
     if input.is_empty() {
         return Err(AddressError::InvalidLength);
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Zeroizing::new(Vec::new());
     for ch in input.bytes() {
         let value = base58_value(ch).ok_or(AddressError::InvalidCharacter)? as u32;
         let mut carry = value;
@@ -195,7 +198,7 @@ fn base58_encode(data: &[u8]) -> String {
     if data.is_empty() {
         return String::new();
     }
-    let mut digits = vec![0u8];
+    let mut digits = Zeroizing::new(vec![0u8]);
     for byte in data {
         let mut carry = *byte as u32;
         for digit in digits.iter_mut().rev() {
@@ -213,9 +216,10 @@ fn base58_encode(data: &[u8]) -> String {
     for _ in 0..leading_zeros {
         out.push('1');
     }
-    for digit in digits {
+    for &digit in digits.iter() {
         out.push(ALPHABET[digit as usize] as char);
     }
+    digits.zeroize();
     out
 }
 

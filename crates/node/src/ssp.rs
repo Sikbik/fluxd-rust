@@ -24,7 +24,6 @@ use fluxd_primitives::hash::{hash160, sha256, sha256d};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_script::interpreter::{verify_script, STANDARD_SCRIPT_VERIFY_FLAGS};
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
-use rand::RngCore;
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 use secp256k1::{Message, PublicKey, Scalar, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
@@ -45,10 +44,19 @@ pub fn stage_encrypt_ssp_vault_unlocked(
     data_dir: &Path,
     network: Network,
     key: &[u8; 32],
+    rotated_hd_seed: Option<(&str, &[u8; 32], &str)>,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut state) = SspVaultState::load(data_dir)? else {
         return Ok(None);
     };
+    if let Some((old_fp, new_ssp_seed, new_fp)) = rotated_hd_seed {
+        if !state.has_any_pairing_data() && state.hd_fingerprint_hex.as_deref() == Some(old_fp) {
+            let relay_url = state.relay_url.clone();
+            let mut rotated = SspVaultState::from_seed(new_ssp_seed, Some(&relay_url))?;
+            rotated.hd_fingerprint_hex = Some(new_fp.to_string());
+            state = rotated;
+        }
+    }
     state.seal_secrets_with_key(network, key)?;
     let json = serde_json::to_string_pretty(&state)
         .map_err(|e| format!("failed to serialize ssp vault: {e}"))?;
@@ -63,10 +71,17 @@ pub fn stage_reencrypt_ssp_vault_unlocked(
     network: Network,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
+    require_sealed: bool,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut state) = SspVaultState::load(data_dir)? else {
         return Ok(None);
     };
+    if require_sealed && (state.has_unsealed_secrets() || state.integrity_mac_hex.is_none()) {
+        return Err(
+            "ssp_vault.json is unsealed or missing integrity MAC while wallet sidecars are sealed; refusing to re-encrypt possible downgrade"
+                .to_string(),
+        );
+    }
     state.unseal_secrets_with_key(network, old_key)?;
     state.seal_secrets_with_key(network, new_key)?;
     let json = serde_json::to_string_pretty(&state)
@@ -75,6 +90,63 @@ pub fn stage_reencrypt_ssp_vault_unlocked(
     let staged = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
         .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
     Ok(Some(staged))
+}
+
+pub fn verify_sealed_ssp_vault_with_key(
+    data_dir: &Path,
+    network: Network,
+    key: &[u8; 32],
+) -> Result<(), String> {
+    let Some(state) = SspVaultState::load(data_dir)? else {
+        return Ok(());
+    };
+    if state.has_unsealed_secrets() {
+        return Err(
+            "ssp_vault.json contains unsealed plaintext secrets while wallet sidecars are sealed; possible downgrade or tampering"
+                .to_string(),
+        );
+    }
+    let payload = state.canonical_mac_payload()?;
+    let expected = crate::wallet::Wallet::compute_sidecar_mac_with_key(
+        network,
+        key,
+        SSP_VAULT_MAC_DOMAIN,
+        &payload,
+    );
+    state.verify_integrity_mac_bytes(expected, true)
+}
+
+pub fn has_populated_state(data_dir: &Path) -> bool {
+    let path = SspVaultState::path_for(data_dir);
+    if !path.exists() {
+        return false;
+    }
+    match SspVaultState::load(data_dir) {
+        Ok(Some(state)) => state.has_any_pairing_data(),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// If `ssp_vault.json` exists on disk with no received pairing keys or migrated PQ vaults,
+/// realigns its seed to the wallet's restored HD seed (preserving `relay_url`). Funded/paired
+/// SSP states are never overwritten.
+pub fn reset_empty_ssp_vault_for_hd_restore(
+    data_dir: &Path,
+    wallet: &crate::wallet::Wallet,
+) -> Result<(), String> {
+    let Some(existing) = SspVaultState::load(data_dir)? else {
+        return Ok(());
+    };
+    if existing.has_any_pairing_data() {
+        return Ok(());
+    }
+    let Some(hd_seed) = wallet.derive_hd_ssp_seed().map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let mut fresh = SspVaultState::from_seed(hd_seed.as_ref(), Some(&existing.relay_url))?;
+    fresh.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
+    fresh.save_with_wallet(data_dir, wallet)
 }
 
 const BIP32_MAINNET_XPUB: [u8; 4] = [0x04, 0x88, 0xb2, 0x1e];
@@ -246,9 +318,9 @@ impl ExtendedPrivKey {
     }
 
     pub fn public_key_bytes(&self) -> Result<[u8; 33], String> {
-        let secp = Secp256k1::new();
+        let secp = crate::crypto_rng::randomized_secp();
         let sk = self.secret_key()?;
-        Ok(PublicKey::from_secret_key(&secp, &sk).serialize())
+        Ok(PublicKey::from_secret_key(secp, &sk).serialize())
     }
 
     pub fn to_xpub(&self) -> Result<ExtendedPubKey, String> {
@@ -262,9 +334,9 @@ impl ExtendedPrivKey {
     }
 
     pub fn derive_child(&self, index: u32) -> Result<Self, String> {
-        let secp = Secp256k1::new();
+        let secp = crate::crypto_rng::randomized_secp();
         let parent_sk = self.secret_key()?;
-        let parent_pk = PublicKey::from_secret_key(&secp, &parent_sk).serialize();
+        let parent_pk = PublicKey::from_secret_key(secp, &parent_sk).serialize();
         let fp = hash160(&parent_pk);
 
         let mut data = [0u8; 37];
@@ -528,10 +600,9 @@ pub fn btc_message_hash(message: &str) -> Hash256 {
 /// Signs `message` with standard Bitcoin signed-message compact recoverable ECDSA (base64).
 /// Matches `ssp-wallet/src/lib/relayAuth.ts::signMessage` (`chain = 'btc'`, compressed).
 pub fn sign_btc_message(message: &str, secret: &SecretKey) -> String {
-    let secp = Secp256k1::new();
     let digest = btc_message_hash(message);
     let msg = Message::from_digest(digest);
-    let sig = secp.sign_ecdsa_recoverable(&msg, secret);
+    let sig = crate::crypto_rng::sign_ecdsa_recoverable_hedged_or_rfc6979(&msg, secret);
     let (rec_id, compact) = sig.serialize_compact();
     let header = 27u8 + 4u8 + (rec_id.to_i32() as u8); // compressed key flag (+4)
     let mut out = [0u8; 65];
@@ -627,8 +698,8 @@ pub fn sign_ssp_flux_partial_input(
     }
     let pubkeys = parse_2of2_redeem_script(redeem_script)
         .ok_or_else(|| "redeem script is not a canonical 2-of-2 multisig".to_string())?;
-    let secp = Secp256k1::new();
-    let signer_pk = PublicKey::from_secret_key(&secp, secret_key).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let signer_pk = PublicKey::from_secret_key(secp, secret_key).serialize();
     let slot = if signer_pk == pubkeys[0] {
         0usize
     } else if signer_pk == pubkeys[1] {
@@ -647,7 +718,7 @@ pub fn sign_ssp_flux_partial_input(
     )
     .map_err(|e| format!("failed to compute SSP sighash: {e}"))?;
     let msg = Message::from_digest(sighash);
-    let mut sig = secp.sign_ecdsa(&msg, secret_key);
+    let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
     sig.normalize_s();
     let mut sig_bytes = sig.serialize_der().to_vec();
     sig_bytes.push(SIGHASH_ALL as u8);
@@ -725,7 +796,7 @@ pub fn assemble_ssp_flux_2of2_input(
 // Persistent SSP + Quantum Vault State (`<data_dir>/ssp_vault.json`, 0o600)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PqVaultRecord {
     pub kind: String, // "pq_1of1" or "pq_2of2_multisig"
     pub address: String,
@@ -744,6 +815,53 @@ pub struct PqVaultRecord {
     /// Deterministic HMAC-SHA256 derivation index from `master_seed_hex` (`None` = legacy random vault).
     #[serde(default)]
     pub derivation_index: Option<u32>,
+}
+
+impl std::fmt::Debug for PqVaultRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqVaultRecord")
+            .field("kind", &self.kind)
+            .field("address", &self.address)
+            .field("commits_count", &self.commits_hex.len())
+            .field("pubkeys_count", &self.pubkeys_hex.len())
+            .field("preimages_hex", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("archived", &self.archived)
+            .field("spent_txid", &self.spent_txid)
+            .field("pending_spend_txid", &self.pending_spend_txid)
+            .field("derivation_index", &self.derivation_index)
+            .finish()
+    }
+}
+
+/// Canonical MAC projection for `PqVaultRecord` excluding mutable spend bookkeeping fields
+/// (`archived`, `spent_txid`, `pending_spend_txid`) that may be updated while the wallet is
+/// locked (H2), while authenticating every cryptographic key, script, commitment, and secret.
+#[derive(Serialize)]
+pub(crate) struct PqVaultMacView<'a> {
+    pub kind: &'a str,
+    pub address: &'a str,
+    pub redeem_script_hex: &'a str,
+    pub commits_hex: &'a [String],
+    pub pubkeys_hex: &'a [String],
+    pub preimages_hex: &'a [String],
+    pub created_at: u64,
+    pub derivation_index: Option<u32>,
+}
+
+impl PqVaultRecord {
+    pub(crate) fn mac_view(&self) -> PqVaultMacView<'_> {
+        PqVaultMacView {
+            kind: &self.kind,
+            address: &self.address,
+            redeem_script_hex: &self.redeem_script_hex,
+            commits_hex: &self.commits_hex,
+            pubkeys_hex: &self.pubkeys_hex,
+            preimages_hex: &self.preimages_hex,
+            created_at: self.created_at,
+            derivation_index: self.derivation_index,
+        }
+    }
 }
 
 impl Drop for PqVaultRecord {
@@ -862,10 +980,16 @@ impl SspPendingTxProposal {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+const SSP_VAULT_MAC_DOMAIN: &[u8] = b"fluxd-ssp-vault-mac-v1";
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SspVaultState {
-    /// Hex-encoded 32-byte master seed for BIP 48 SSP derivation.
+    /// Hex-encoded 32-byte domain-separated sub-seed (or legacy 64-byte seed) for BIP 48 SSP derivation.
     pub master_seed_hex: String,
+    /// Active HD wallet 4-byte master fingerprint hex when this SSP state was derived from the
+    /// wallet's unified BIP-39 HD seed (`None` for independent/legacy SSP seeds) (H4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hd_fingerprint_hex: Option<String>,
     /// Relay URL (defaults to `https://relay.sspwallet.io`, or custom/self-hosted relay).
     pub relay_url: String,
     /// Wallet's BTC BIP 48 identity xpub (`m/48'/0'/0'/2'`).
@@ -908,6 +1032,29 @@ pub struct SspVaultState {
     /// Legacy migration field (PQ vaults are auto-migrated into `pq_vault.json`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pq_vaults: Vec<PqVaultRecord>,
+    /// DEK-derived HMAC-SHA256 tag authenticating the sealed SSP pairing state and TOFU flags
+    /// against tampering or plaintext downgrade attacks (M1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_mac_hex: Option<String>,
+}
+
+impl std::fmt::Debug for SspVaultState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SspVaultState")
+            .field("master_seed_hex", &"<redacted>")
+            .field("hd_fingerprint_hex", &self.hd_fingerprint_hex)
+            .field("relay_url", &self.relay_url)
+            .field("wallet_identity", &self.wallet_identity)
+            .field("wk_identity", &self.wk_identity)
+            .field("wk_identity_confirmed", &self.wk_identity_confirmed)
+            .field("flux_address_confirmed", &self.flux_address_confirmed)
+            .field("has_pending_proposal", &self.pending_tx_proposal.is_some())
+            .field("next_receive_index", &self.next_receive_index)
+            .field("next_change_index", &self.next_change_index)
+            .field("pq_vaults_count", &self.pq_vaults.len())
+            .field("has_integrity_mac", &self.integrity_mac_hex.is_some())
+            .finish()
+    }
 }
 
 impl Drop for SspVaultState {
@@ -927,11 +1074,13 @@ fn is_zero_u32(v: &u32) -> bool {
 
 impl SspVaultState {
     pub fn generate_new(relay_url: Option<&str>) -> Result<Self, String> {
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
-        let state = Self::from_seed(&seed, relay_url);
-        seed.zeroize();
-        state
+        for _ in 0..32 {
+            let seed = crate::crypto_rng::random_array::<32>()?;
+            if let Ok(state) = Self::from_seed(seed.as_ref(), relay_url) {
+                return Ok(state);
+            }
+        }
+        Err("failed to generate valid BIP32 master seed from OS CSPRNG".to_string())
     }
 
     pub fn from_seed(seed: &[u8], relay_url: Option<&str>) -> Result<Self, String> {
@@ -945,6 +1094,7 @@ impl SspVaultState {
 
         Ok(Self {
             master_seed_hex: hex_encode(seed),
+            hd_fingerprint_hex: None,
             relay_url: relay_url
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -966,7 +1116,77 @@ impl SspVaultState {
             next_pq_single_index: 0,
             next_pq_multisig_index: 0,
             pq_vaults: Vec::new(),
+            integrity_mac_hex: None,
         })
+    }
+
+    fn canonical_mac_payload(&self) -> Result<Vec<u8>, String> {
+        #[derive(Serialize)]
+        struct MacView<'a> {
+            master_seed_hex: &'a str,
+            hd_fingerprint_hex: &'a Option<String>,
+            relay_url: &'a str,
+            wallet_btc_xpub: &'a str,
+            wallet_flux_xpub: &'a str,
+            wallet_identity: &'a str,
+            key_btc_xpub: &'a Option<String>,
+            key_flux_xpub: &'a Option<String>,
+            wk_identity: &'a Option<String>,
+            wk_witness_script_hex: &'a Option<String>,
+            wk_identity_confirmed: bool,
+            flux_address_confirmed: bool,
+            pending_tx_proposal: &'a Option<SspPendingTxProposal>,
+            next_receive_index: u32,
+            next_change_index: u32,
+            pq_vaults: Vec<PqVaultMacView<'a>>,
+        }
+        serde_json::to_vec(&MacView {
+            master_seed_hex: &self.master_seed_hex,
+            hd_fingerprint_hex: &self.hd_fingerprint_hex,
+            relay_url: &self.relay_url,
+            wallet_btc_xpub: &self.wallet_btc_xpub,
+            wallet_flux_xpub: &self.wallet_flux_xpub,
+            wallet_identity: &self.wallet_identity,
+            key_btc_xpub: &self.key_btc_xpub,
+            key_flux_xpub: &self.key_flux_xpub,
+            wk_identity: &self.wk_identity,
+            wk_witness_script_hex: &self.wk_witness_script_hex,
+            wk_identity_confirmed: self.wk_identity_confirmed,
+            flux_address_confirmed: self.flux_address_confirmed,
+            pending_tx_proposal: &self.pending_tx_proposal,
+            next_receive_index: self.next_receive_index,
+            next_change_index: self.next_change_index,
+            pq_vaults: self.pq_vaults.iter().map(PqVaultRecord::mac_view).collect(),
+        })
+        .map_err(|e| format!("failed to serialize ssp vault MAC payload: {e}"))
+    }
+
+    fn verify_integrity_mac_bytes(
+        &self,
+        expected_mac: [u8; 32],
+        require_mac: bool,
+    ) -> Result<(), String> {
+        let Some(mac_hex) = self.integrity_mac_hex.as_deref() else {
+            if require_mac {
+                return Err(
+                    "ssp_vault.json is missing its integrity MAC while wallet is sealed; possible tampering or downgrade"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        };
+        let raw = hex_decode(mac_hex)
+            .map_err(|_| "ssp_vault.json has malformed integrity_mac_hex".to_string())?;
+        let actual: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| "ssp_vault.json integrity_mac_hex has invalid length".to_string())?;
+        if !crate::hd_wallet::ct_eq_32(&actual, &expected_mac) {
+            return Err(
+                "ssp_vault.json failed integrity MAC verification; possible tampering or corruption"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     pub fn master_seed_bytes(&self) -> Result<Vec<u8>, String> {
@@ -982,27 +1202,34 @@ impl SspVaultState {
     }
 
     pub fn load(data_dir: &Path) -> Result<Option<Self>, String> {
-        let path = Self::path_for(data_dir);
+        Self::load_from_path(&Self::path_for(data_dir))
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
+        #[derive(Deserialize)]
+        struct ConfirmationFlags {
+            #[serde(default)]
+            wk_identity_confirmed: Option<bool>,
+            #[serde(default)]
+            flux_address_confirmed: Option<bool>,
+        }
+
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let raw_val: serde_json::Value =
+        let raw = zeroize::Zeroizing::new(
+            fs::read_to_string(path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?,
+        );
+        let flags: ConfirmationFlags =
             serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
-        let has_confirmed_field = raw_val
-            .as_object()
-            .is_some_and(|obj| obj.contains_key("wk_identity_confirmed"));
-        let has_flux_confirmed_field = raw_val
-            .as_object()
-            .is_some_and(|obj| obj.contains_key("flux_address_confirmed"));
-        let mut state: Self = serde_json::from_value(raw_val)
-            .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        let mut state: Self =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         // Preserve already-completed Flux pairings saved prior to explicit TOFU confirmation.
-        if !has_confirmed_field && state.key_flux_xpub.is_some() {
+        if flags.wk_identity_confirmed.is_none() && state.key_flux_xpub.is_some() {
             state.wk_identity_confirmed = true;
         }
-        if !has_flux_confirmed_field && state.key_flux_xpub.is_some() {
+        if flags.flux_address_confirmed.is_none() && state.key_flux_xpub.is_some() {
             state.flux_address_confirmed = true;
         }
         Ok(Some(state))
@@ -1055,6 +1282,14 @@ impl SspVaultState {
                 }
             }
         }
+        let payload = self.canonical_mac_payload()?;
+        let mac = crate::wallet::Wallet::compute_sidecar_mac_with_key(
+            network,
+            key,
+            SSP_VAULT_MAC_DOMAIN,
+            &payload,
+        );
+        self.integrity_mac_hex = Some(hex_encode(&mac));
         Ok(())
     }
 
@@ -1063,6 +1298,16 @@ impl SspVaultState {
         network: Network,
         key: &[u8; 32],
     ) -> Result<(), String> {
+        if self.integrity_mac_hex.is_some() {
+            let payload = self.canonical_mac_payload()?;
+            let expected = crate::wallet::Wallet::compute_sidecar_mac_with_key(
+                network,
+                key,
+                SSP_VAULT_MAC_DOMAIN,
+                &payload,
+            );
+            self.verify_integrity_mac_bytes(expected, false)?;
+        }
         if self.master_seed_hex.starts_with("enc:v1:") {
             let pt = crate::wallet::Wallet::unseal_secret_with_key(
                 network,
@@ -1093,11 +1338,29 @@ impl SspVaultState {
                 }
             }
         }
+        self.integrity_mac_hex = None;
         Ok(())
     }
 
     pub fn unseal_with_wallet(&mut self, wallet: &crate::wallet::Wallet) -> Result<(), String> {
+        if wallet.is_encrypted() {
+            if wallet.sidecars_sealed() && self.has_unsealed_secrets() {
+                return Err(
+                    "ssp_vault.json contains unsealed plaintext secrets while wallet is sealed; possible downgrade or tampering"
+                        .to_string(),
+                );
+            }
+            if self.integrity_mac_hex.is_some() || wallet.sidecars_sealed() {
+                let payload = self.canonical_mac_payload()?;
+                let expected = wallet
+                    .compute_sidecar_mac(SSP_VAULT_MAC_DOMAIN, &payload)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "wallet is locked".to_string())?;
+                self.verify_integrity_mac_bytes(expected, wallet.sidecars_sealed())?;
+            }
+        }
         if !self.is_sealed() {
+            self.integrity_mac_hex = None;
             return Ok(());
         }
         if self.master_seed_hex.starts_with("enc:v1:") {
@@ -1122,6 +1385,7 @@ impl SspVaultState {
                 }
             }
         }
+        self.integrity_mac_hex = None;
         Ok(())
     }
 
@@ -1132,7 +1396,7 @@ impl SspVaultState {
         let Some(mut state) = Self::load(data_dir)? else {
             return Ok(None);
         };
-        if state.is_sealed() {
+        if state.is_sealed() || wallet.is_encrypted() {
             state.unseal_with_wallet(wallet)?;
         }
         Ok(Some(state))
@@ -1149,7 +1413,14 @@ impl SspVaultState {
         if wallet.is_encrypted() {
             wallet.require_unlocked_ref().map_err(|e| e.to_string())?;
         }
-        let fresh = Self::generate_new(relay_url)?;
+        let fresh =
+            if let Some(hd_ssp_seed) = wallet.derive_hd_ssp_seed().map_err(|e| e.to_string())? {
+                let mut state = Self::from_seed(hd_ssp_seed.as_ref(), relay_url)?;
+                state.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
+                state
+            } else {
+                Self::generate_new(relay_url)?
+            };
         fresh.save_with_wallet(data_dir, wallet)?;
         Ok(fresh)
     }
@@ -1185,6 +1456,13 @@ impl SspVaultState {
                 }
             }
         }
+        let payload = sealed.canonical_mac_payload()?;
+        if let Some(mac) = wallet
+            .compute_sidecar_mac(SSP_VAULT_MAC_DOMAIN, &payload)
+            .map_err(|e| e.to_string())?
+        {
+            sealed.integrity_mac_hex = Some(hex_encode(&mac));
+        }
         sealed.save(data_dir)
     }
 
@@ -1197,6 +1475,15 @@ impl SspVaultState {
         crate::wallet::write_private_file_atomic(&path, json.as_bytes())
             .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
         Ok(())
+    }
+
+    /// Returns `true` if any remote co-signer xpub/identity or migrated PQ vault is stored (N6).
+    pub fn has_any_pairing_data(&self) -> bool {
+        self.key_btc_xpub.is_some()
+            || self.key_flux_xpub.is_some()
+            || self.wk_identity.is_some()
+            || self.wk_witness_script_hex.is_some()
+            || !self.pq_vaults.is_empty()
     }
 
     pub fn is_paired_identity(&self) -> bool {
@@ -1758,5 +2045,65 @@ mod tests {
         assert!(proposal
             .verify_signed_raw_tx(&extra_out.consensus_encode().unwrap())
             .is_err());
+    }
+
+    #[test]
+    fn ssp_vault_derives_from_hd_seed_by_default_and_blocks_m1_tofu_tamper_and_downgrade() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-ssp-m1-hd-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut wallet = crate::wallet::Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        wallet
+            .encryptwallet("strong-ssp-m1-passphrase-1")
+            .expect("encryptwallet");
+        wallet
+            .walletpassphrase("strong-ssp-m1-passphrase-1", 60)
+            .expect("unlock");
+
+        let expected_seed = wallet.derive_hd_ssp_seed().unwrap().unwrap();
+        assert_eq!(expected_seed.len(), 32);
+        let mut state =
+            SspVaultState::load_or_create_with_wallet(&dir, None, &wallet).expect("create ssp");
+        assert_eq!(state.master_seed_hex, hex_encode(&*expected_seed));
+        assert_eq!(state.hd_fingerprint_hex, wallet.hd_fingerprint_hex());
+        // M6: Debug formatting must never leak master_seed_hex.
+        assert!(!format!("{state:?}").contains(&state.master_seed_hex));
+
+        // L8: pending_tx_proposal tampering on disk must fail MAC verification.
+        state.pending_tx_proposal = Some(SspPendingTxProposal {
+            inputs: vec![("aa".repeat(32), 0)],
+            outputs: vec![(100_000, "76a914".to_string())],
+            version: 4,
+            f_overwintered: true,
+            version_group_id: 0x892f2085,
+            lock_time: 0,
+            expiry_height: 0,
+            created_at: 100,
+        });
+        state
+            .save_with_wallet(&dir, &wallet)
+            .expect("save with proposal");
+        let mut tampered_prop = SspVaultState::load(&dir).unwrap().unwrap();
+        tampered_prop.pending_tx_proposal.as_mut().unwrap().outputs[0].0 = 999_999_999;
+        assert!(tampered_prop.unseal_with_wallet(&wallet).is_err());
+
+        // M1 TOFU flag tampering on disk must fail integrity MAC check.
+        let mut on_disk = SspVaultState::load(&dir).unwrap().unwrap();
+        assert!(on_disk.integrity_mac_hex.is_some());
+        on_disk.wk_identity_confirmed = true;
+        assert!(on_disk.unseal_with_wallet(&wallet).is_err());
+
+        // M1 plaintext downgrade on disk must fail unseal.
+        let attacker = SspVaultState::generate_new(None).unwrap();
+        attacker.save(&dir).unwrap();
+        assert!(SspVaultState::load_unsealed_with_wallet(&dir, &wallet).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
