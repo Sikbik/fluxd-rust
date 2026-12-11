@@ -3188,10 +3188,76 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
             }
             Ok(())
         }
+        "upgrade-hd" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "unexpected argument '{}' (expected: fluxd-rust wallet upgrade-hd)",
+                    args[0]
+                ));
+            }
+            let res = rpc_call(&endpoint, "upgradewallettohd", Value::Array(vec![]))?;
+            let fp = res
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let legacy_t = res
+                .get("legacy_transparent_keys_preserved")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let legacy_z = res
+                .get("legacy_sapling_keys_preserved")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let pq_cov = res
+                .get("pq_vault_covered")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ssp_cov = res
+                .get("ssp_vault_covered")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!(
+                "{}",
+                green(&format!(
+                    "Legacy wallet upgraded to unified 24-word BIP-39 HD seed (fingerprint {fp})."
+                ))
+            );
+            println!(
+                "  Preserved keys: {legacy_t} transparent, {legacy_z} Sapling"
+            );
+            println!(
+                "  Sidecar coverage: PQ vaults={}, SSP 2-of-2={}",
+                if pq_cov { "covered" } else { "separate" },
+                if ssp_cov { "covered" } else { "separate" }
+            );
+            if let Some(backup) = res.get("backup_path").and_then(|v| v.as_str()) {
+                println!(
+                    "  Pre-upgrade backup: {}",
+                    crate::p2p::sanitize_terminal_text(backup)
+                );
+            }
+            if let Some(warnings) = res.get("warnings").and_then(|v| v.as_array()) {
+                for w in warnings {
+                    if let Some(msg) = w.as_str() {
+                        println!(
+                            "  {} {}",
+                            yellow("Warning:"),
+                            crate::p2p::sanitize_terminal_text(msg)
+                        );
+                    }
+                }
+            }
+            println!(
+                "{}",
+                cyan("Run `fluxd-rust wallet seed` (or press B in the TUI) to reveal and back up your 24-word recovery phrase.")
+            );
+            Ok(())
+        }
         "help" | "--help" | "-h" => {
             println!("{}", bold(&cyan("Flux HD Wallet CLI")));
             println!("  fluxd-rust wallet info");
             println!("  fluxd-rust wallet seed [--allow-unencrypted] [--confirm] [--include-retired]");
+            println!("  fluxd-rust wallet upgrade-hd");
             println!(
                 "  fluxd-rust wallet restore --stdin | --seed-file <path> [--passphrase-file <path>] [--birthday <h>] [--gap-limit <n>] [--force]"
             );
@@ -3201,7 +3267,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
             Ok(())
         }
         other => Err(format!(
-            "unknown wallet subcommand '{other}' (expected: info, seed, restore, encrypt, backup, rekey)"
+            "unknown wallet subcommand '{other}' (expected: info, seed, upgrade-hd, restore, encrypt, backup, rekey)"
         )),
     }
 }

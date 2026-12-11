@@ -165,6 +165,7 @@ const RPC_METHODS: &[&str] = &[
     "getwalletseed",
     "confirmwalletseedbackup",
     "restorewalletseed",
+    "upgradewallettohd",
     "encryptwallet",
     "walletpassphrase",
     "walletpassphrasechange",
@@ -1942,6 +1943,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "getwalletseed" => rpc_getwalletseed(wallet, params),
         "confirmwalletseedbackup" => rpc_confirmwalletseedbackup(wallet, params),
         "restorewalletseed" => rpc_restorewalletseed(chainstate, wallet, params),
+        "upgradewallettohd" => rpc_upgradewallettohd(wallet, params),
         "encryptwallet" => rpc_encryptwallet(wallet, params),
         "walletpassphrase" => rpc_walletpassphrase(&ctx.wallet, params),
         "walletpassphrasechange" => rpc_walletpassphrasechange(wallet, params),
@@ -3426,6 +3428,58 @@ fn rpc_confirmwalletseedbackup(
     Ok(json!({
         "confirmed": true,
         "fingerprint": fingerprint,
+    }))
+}
+
+fn rpc_upgradewallettohd(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, RpcError> {
+    ensure_no_params(&params)?;
+    // Strict global lock order: pq_vault_lock -> ssp_vault_lock -> wallet.
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    let summary = guard
+        .upgrade_legacy_to_hd_seed()
+        .map_err(map_wallet_error)?;
+    let data_dir = guard.data_dir();
+    let coverage = inspect_sidecar_seed_coverage(&data_dir, Some(summary.fingerprint.as_str()));
+    let mut warnings: Vec<String> = Vec::new();
+    if summary.legacy_transparent_keys_preserved > 0 || summary.legacy_sapling_keys_preserved > 0 {
+        warnings.push(format!(
+            "Preserved {} pre-existing transparent key(s) and {} Sapling key(s) as standalone keys. They are NOT derived from the new 24-word seed; keep an encrypted wallet.dat backup or sweep those balances to a new HD address.",
+            summary.legacy_transparent_keys_preserved,
+            summary.legacy_sapling_keys_preserved
+        ));
+    }
+    if !coverage.pq_covered {
+        warnings.push(
+            "Existing PQ Hash Vaults remain on their separate pre-existing sub-seed (back up separately or sweep into new HD-derived vaults)."
+                .to_string(),
+        );
+    }
+    if !coverage.ssp_covered {
+        warnings.push(
+            "Existing paired SSP 2-of-2 vault remains on its separate pre-existing seed (back up ssp_vault.json separately or unpair and re-pair after sweeping)."
+                .to_string(),
+        );
+    }
+    Ok(json!({
+        "upgraded": true,
+        "fingerprint": summary.fingerprint,
+        "legacy_transparent_keys_preserved": summary.legacy_transparent_keys_preserved,
+        "legacy_sapling_keys_preserved": summary.legacy_sapling_keys_preserved,
+        "keypool_keys_derived": summary.keypool_keys_derived,
+        "backup_path": summary.backup_path,
+        "pq_vault_covered": coverage.pq_covered,
+        "pq_vault_seed_status": coverage.pq_status,
+        "ssp_vault_covered": coverage.ssp_covered,
+        "ssp_vault_seed_status": coverage.ssp_status,
+        "warnings": warnings,
     }))
 }
 
@@ -43919,6 +43973,7 @@ mod hardening_tests {
             "getwalletseed",
             "restorewalletseed",
             "confirmwalletseedbackup",
+            "upgradewallettohd",
             "dumpprivkey",
             "dumpwallet",
             "sendtoaddress",
@@ -49796,5 +49851,61 @@ mod hardening_tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&unenc_dir);
+    }
+
+    #[test]
+    fn rpc_upgradewallettohd_upgrades_encrypted_legacy_wallet_and_reports_coverage() {
+        let data_dir = super::tests::temp_data_dir("fluxd-rpc-upgradewallettohd");
+        fs::create_dir_all(&data_dir).unwrap();
+        let wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&data_dir, Network::Regtest).unwrap(),
+        ));
+        let legacy_addr = wallet
+            .lock()
+            .unwrap()
+            .generate_new_address(true)
+            .expect("legacy addr");
+        rpc_encryptwallet(&wallet, vec![json!("strong-upgrade-rpc-1")]).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            rpc_walletpassphrase(&wallet, vec![json!("strong-upgrade-rpc-1"), json!(600)])
+                .expect("unlock");
+        });
+        // Simulate a pre-0.2.0 encrypted wallet with no HD seed.
+        {
+            let mut g = wallet.lock().unwrap();
+            g.clear_hd_seed_for_legacy_test();
+        }
+        let before = rpc_gethdinfo(&wallet, vec![]).expect("gethdinfo before");
+        assert_eq!(before["hd_enabled"], json!(false));
+        assert_eq!(before["pq_vault_covered"], json!(false));
+        assert_eq!(before["ssp_vault_covered"], json!(false));
+
+        let upgraded = rpc_upgradewallettohd(&wallet, vec![]).expect("upgradewallettohd");
+        assert_eq!(upgraded["upgraded"], json!(true));
+        assert_eq!(upgraded["pq_vault_covered"], json!(true));
+        assert_eq!(upgraded["ssp_vault_covered"], json!(true));
+        assert_eq!(upgraded["legacy_transparent_keys_preserved"], json!(1));
+        assert!(upgraded["backup_path"].as_str().is_some());
+
+        let after = rpc_gethdinfo(&wallet, vec![]).expect("gethdinfo after");
+        assert_eq!(after["hd_enabled"], json!(true));
+        assert_eq!(after["pq_vault_covered"], json!(true));
+        assert_eq!(after["ssp_vault_covered"], json!(true));
+        assert_eq!(after["fingerprint"], upgraded["fingerprint"]);
+
+        let seed = rpc_getwalletseed(&wallet, vec![]).expect("getwalletseed after upgrade");
+        assert_eq!(
+            seed["mnemonic"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .count(),
+            24
+        );
+        let params = fluxd_consensus::params::chain_params(Network::Regtest);
+        assert!(rpc_dumpprivkey(&wallet, vec![json!(legacy_addr)], &params).is_ok());
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }
