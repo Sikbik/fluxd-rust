@@ -2964,7 +2964,7 @@ fn copy_feedback(state: &mut TuiState, payload: &str, what: &str) {
 }
 
 fn explorer_feedback(state: &mut TuiState, url: &str) {
-    if state.proxy_endpoint().is_some() || crate::configured_p2p_proxy().is_some() {
+    if state.privacy_mode_active() || crate::configured_p2p_proxy().is_some() {
         if clipboard_copy(url).is_ok() {
             state.toast(
                 ToastTone::Warning,
@@ -3682,7 +3682,7 @@ fn submit_ssp_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
     };
     if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
         &vault.relay_url,
-        state.proxy_endpoint().is_some(),
+        state.privacy_mode_active(),
     ) {
         state.wallet_status = Some(err);
         return;
@@ -4291,7 +4291,7 @@ fn spawn_ssp_sync_poll_inner(state: &mut TuiState, silent: bool, send_flux_reque
     };
     if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
         &vault.relay_url,
-        state.proxy_endpoint().is_some(),
+        state.privacy_mode_active(),
     ) {
         if !silent {
             state.wallet_status = Some(err);
@@ -4328,7 +4328,7 @@ fn spawn_ssp_action_poll(state: &mut TuiState) {
     };
     if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
         &vault.relay_url,
-        state.proxy_endpoint().is_some(),
+        state.privacy_mode_active(),
     ) {
         state.wallet_status = Some(err);
         return;
@@ -4355,7 +4355,7 @@ fn spawn_ssp_send_post(state: &mut TuiState, prepared: crate::rpc::SspPreparedSe
     };
     if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
         &vault.relay_url,
-        state.proxy_endpoint().is_some(),
+        state.privacy_mode_active(),
     ) {
         state.wallet_status = Some(err);
         return;
@@ -4371,6 +4371,7 @@ fn spawn_ssp_send_post(state: &mut TuiState, prepared: crate::rpc::SspPreparedSe
                 amount_zat: prepared.amount_zat,
                 fee_zat: prepared.fee_zat,
                 offline_qr: prepared.offline_sign_qr,
+                proposal: prepared.proposal,
             },
             Err(err) => SspAsyncEvent::ActionPostFailed(err),
         };
@@ -4432,10 +4433,11 @@ fn drain_ssp_async_events(
                             latest.wk_witness_script_hex =
                                 updated_vault.wk_witness_script_hex.clone();
                         }
-                        if latest.key_flux_xpub.is_none() {
+                        if latest.key_flux_xpub.is_none() && updated_vault.key_flux_xpub.is_some() {
                             latest.key_flux_xpub = updated_vault.key_flux_xpub.clone();
+                            latest.flux_address_confirmed = false;
                         }
-                        if latest.is_paired_flux() && latest.next_receive_index == 0 {
+                        if latest.key_flux_xpub.is_some() && latest.next_receive_index == 0 {
                             latest.next_receive_index = updated_vault.next_receive_index.max(1);
                         }
                         latest.save_with_wallet(&state.data_dir, &guard)?;
@@ -4455,7 +4457,15 @@ fn drain_ssp_async_events(
                             } else {
                                 0
                             };
-                            let msg = if outcome.paired_flux_now {
+                            let msg = if outcome.awaiting_flux_confirmation {
+                                format!(
+                                    "⚠ Verify Flux 2-of-2 address #0 ({}) on your SSP Key phone: press Shift+V to confirm or Shift+X to reject.",
+                                    outcome
+                                        .paired_flux_address_0
+                                        .as_deref()
+                                        .unwrap_or("-")
+                                )
+                            } else if outcome.paired_flux_now && persisted.is_paired_flux() {
                                 "✓ Paired! 2-of-2 Flux addresses are ready.".to_string()
                             } else if outcome.awaiting_wk_confirmation {
                                 format!(
@@ -4498,6 +4508,7 @@ fn drain_ssp_async_events(
                 amount_zat,
                 fee_zat,
                 offline_qr,
+                proposal,
             } => {
                 state.ssp_pending_tx = Some(SspPendingApproval {
                     to_address: to_address.clone(),
@@ -4505,7 +4516,23 @@ fn drain_ssp_async_events(
                     fee_zat,
                     started_at: Instant::now(),
                     offline_qr,
+                    proposal: Some(proposal.clone()),
                 });
+                if let Some(rt) = runtime {
+                    if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
+                        if let Ok(guard) = rt.wallet.lock() {
+                            if let Ok(Some(mut latest)) =
+                                crate::ssp::SspVaultState::load_unsealed_with_wallet(
+                                    &state.data_dir,
+                                    &guard,
+                                )
+                            {
+                                latest.pending_tx_proposal = Some(proposal);
+                                let _ = latest.save_with_wallet(&state.data_dir, &guard);
+                            }
+                        }
+                    }
+                }
                 state.ssp_last_auto_poll = Some(Instant::now());
                 state.wallet_status = Some(format!(
                     "◐ Phone notified! Approve in your SSP Key app to send {} FLUX → {}",
@@ -4534,7 +4561,21 @@ fn drain_ssp_async_events(
                     state.wallet_force_refresh = true;
                 }
                 crate::ssp_relay::SspTxActionOutcome::ApprovedRawTx(raw_tx) => {
-                    state.ssp_pending_tx = None;
+                    let pending = state.ssp_pending_tx.take();
+                    let Some(proposal) = pending.as_ref().and_then(|p| p.proposal.as_ref()) else {
+                        state.wallet_status = Some(
+                            "✗ Refusing to broadcast relay signed tx: no local pending transaction proposal matches."
+                                .to_string(),
+                        );
+                        continue;
+                    };
+                    if let Err(err) = proposal.verify_signed_raw_tx(&raw_tx) {
+                        state.wallet_status = Some(format!(
+                            "✗ Refusing to broadcast relay signed tx: {}",
+                            crate::p2p::sanitize_terminal_text(&err)
+                        ));
+                        continue;
+                    }
                     if let (Some(rt), Some(flags)) = (runtime, mempool_flags) {
                         match crate::rpc::broadcast_ssp_signed_tx(
                             rt.chainstate.as_ref(),
@@ -4565,7 +4606,8 @@ fn drain_ssp_async_events(
                 }
                 crate::ssp_relay::SspTxActionOutcome::Rejected(reason) => {
                     state.ssp_pending_tx = None;
-                    state.wallet_status = Some(format!("✗ {reason}"));
+                    state.wallet_status =
+                        Some(format!("✗ {}", crate::p2p::sanitize_terminal_text(&reason)));
                 }
             },
             SspAsyncEvent::ActionPollError(err) => {
@@ -4581,20 +4623,34 @@ fn tui_ssp_confirm_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProce
         state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
         return;
     }
-    let Some(displayed_wk) = state
-        .ssp_vault
-        .as_ref()
-        .filter(|v| v.is_paired_identity() && !v.wk_identity_confirmed)
-        .and_then(|v| v.wk_identity.clone())
-    else {
-        state.wallet_status =
-            Some("No pending wkIdentity fingerprint awaiting confirmation.".to_string());
+    enum PendingConfirm {
+        WkIdentity(String),
+        FluxAddress0(String),
+    }
+    let pending = state.ssp_vault.as_ref().and_then(|v| {
+        if v.is_paired_identity() && !v.wk_identity_confirmed {
+            v.wk_identity.clone().map(PendingConfirm::WkIdentity)
+        } else if v.is_awaiting_flux_confirmation() {
+            v.pending_flux_address_0(state.network)
+                .ok()
+                .flatten()
+                .map(|a| PendingConfirm::FluxAddress0(a.address))
+        } else {
+            None
+        }
+    });
+    let Some(pending) = pending else {
+        state.wallet_status = Some(
+            "No pending wkIdentity fingerprint or Flux address #0 awaiting confirmation."
+                .to_string(),
+        );
         return;
     };
     let Some(ops) = wallet_ops else {
         state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
         return;
     };
+    let is_flux_confirm = matches!(pending, PendingConfirm::FluxAddress0(_));
     let res = (|| -> Result<crate::ssp::SspVaultState, String> {
         let _ssp_lock = crate::ssp::ssp_vault_lock()
             .lock()
@@ -4608,28 +4664,60 @@ fn tui_ssp_confirm_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProce
         let mut latest =
             crate::ssp::SspVaultState::load_unsealed_with_wallet(&state.data_dir, &guard)?
                 .ok_or_else(|| "2-of-2 vault not initialized yet".to_string())?;
-        // Bind confirmation strictly to the exact wkIdentity displayed to the operator.
-        latest.confirm_wk_identity(Some(&displayed_wk))?;
+        match &pending {
+            PendingConfirm::WkIdentity(displayed_wk) => {
+                // Bind confirmation strictly to the exact wkIdentity displayed to the operator.
+                latest.confirm_wk_identity(Some(displayed_wk))?;
+            }
+            PendingConfirm::FluxAddress0(displayed_addr0) => {
+                // Bind confirmation strictly to the exact Flux 2-of-2 address #0 displayed.
+                latest.confirm_flux_address(Some(displayed_addr0), state.network)?;
+            }
+        }
         latest.save_with_wallet(&state.data_dir, &guard)?;
+        if let Ok(addrs) = latest.derive_flux_receive_addresses(state.network) {
+            for a in &addrs {
+                let _ = guard.import_redeem_script(a.redeem_script.clone());
+            }
+        }
         Ok(latest)
     })();
     match res {
         Ok(confirmed) => {
-            let wk = confirmed.wk_identity.clone().unwrap_or_default();
-            state.ssp_vault = Some(confirmed);
-            state.ssp_qr_step = 1;
-            state.wallet_status = Some(format!(
-                "✓ Fingerprint {wk} confirmed! Sending one-tap Flux sync request..."
-            ));
-            state.toast(
-                ToastTone::Success,
-                "wkIdentity fingerprint confirmed — requesting Flux key",
-            );
-            // Send the one-tap Flux chain sync request ONCE right after confirmation.
-            spawn_ssp_sync_poll_inner(state, false, true);
+            if is_flux_confirm {
+                let addr0 = confirmed
+                    .pending_flux_address_0(state.network)
+                    .ok()
+                    .flatten()
+                    .map(|a| a.address)
+                    .unwrap_or_default();
+                state.ssp_vault = Some(confirmed);
+                state.ssp_qr_step = 2;
+                state.wallet_status = Some(format!(
+                    "✓ Flux 2-of-2 address #0 ({addr0}) confirmed! 2-of-2 Flux addresses are ready."
+                ));
+                state.toast(
+                    ToastTone::Success,
+                    "Flux 2-of-2 address #0 confirmed — wallet ready",
+                );
+                state.wallet_force_refresh = true;
+            } else {
+                let wk = confirmed.wk_identity.clone().unwrap_or_default();
+                state.ssp_vault = Some(confirmed);
+                state.ssp_qr_step = 1;
+                state.wallet_status = Some(format!(
+                    "✓ Fingerprint {wk} confirmed! Sending one-tap Flux sync request..."
+                ));
+                state.toast(
+                    ToastTone::Success,
+                    "wkIdentity fingerprint confirmed — requesting Flux key",
+                );
+                // Send the one-tap Flux chain sync request ONCE right after confirmation.
+                spawn_ssp_sync_poll_inner(state, false, true);
+            }
         }
         Err(err) => {
-            state.wallet_status = Some(format!("Fingerprint confirmation failed: {err}"));
+            state.wallet_status = Some(format!("Confirmation failed: {err}"));
         }
     }
 }
@@ -4639,12 +4727,17 @@ fn tui_ssp_reject_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProces
         state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
         return;
     }
-    let awaiting = state
+    let awaiting_wk = state
         .ssp_vault
         .as_ref()
         .is_some_and(|v| v.is_paired_identity() && !v.wk_identity_confirmed);
-    if !awaiting {
-        state.wallet_status = Some("No unconfirmed wkIdentity fingerprint to reject.".to_string());
+    let awaiting_flux = state
+        .ssp_vault
+        .as_ref()
+        .is_some_and(|v| v.is_awaiting_flux_confirmation());
+    if !awaiting_wk && !awaiting_flux {
+        state.wallet_status =
+            Some("No unconfirmed wkIdentity fingerprint or Flux pairing to reject.".to_string());
         return;
     }
     let Some(ops) = wallet_ops else {
@@ -4664,19 +4757,33 @@ fn tui_ssp_reject_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProces
         let mut latest =
             crate::ssp::SspVaultState::load_unsealed_with_wallet(&state.data_dir, &guard)?
                 .ok_or_else(|| "2-of-2 vault not initialized yet".to_string())?;
-        latest.reject_unconfirmed_tofu_pairing()?;
+        if awaiting_flux {
+            latest.reject_unconfirmed_flux_pairing()?;
+        } else {
+            latest.reject_unconfirmed_tofu_pairing()?;
+        }
         latest.save_with_wallet(&state.data_dir, &guard)?;
         Ok(latest)
     })();
     match res {
         Ok(reset) => {
             state.ssp_vault = Some(reset);
-            state.ssp_qr_step = 0;
-            state.wallet_status = Some(
+            state.ssp_qr_step = if awaiting_flux { 1 } else { 0 };
+            state.wallet_status = Some(if awaiting_flux {
+                "Unconfirmed Flux pairing rejected and cleared. Rescan Step 2 Flux QR or press N to resync."
+                    .to_string()
+            } else {
                 "Unconfirmed pairing rejected and cleared. Rescan Step 1 QR or switch to a self-hosted relay."
-                    .to_string(),
+                    .to_string()
+            });
+            state.toast(
+                ToastTone::Warning,
+                if awaiting_flux {
+                    "Unconfirmed Flux pairing rejected"
+                } else {
+                    "Unconfirmed wkIdentity rejected"
+                },
             );
-            state.toast(ToastTone::Warning, "Unconfirmed wkIdentity rejected");
         }
         Err(err) => {
             state.wallet_status = Some(format!("Reject failed: {err}"));
@@ -5520,6 +5627,7 @@ struct SspPendingApproval {
     fee_zat: i64,
     started_at: Instant,
     offline_qr: String,
+    proposal: Option<crate::ssp::SspPendingTxProposal>,
 }
 
 enum SspAsyncEvent {
@@ -5537,6 +5645,7 @@ enum SspAsyncEvent {
         amount_zat: i64,
         fee_zat: i64,
         offline_qr: String,
+        proposal: crate::ssp::SspPendingTxProposal,
     },
     ActionPostFailed(String),
     ActionPolled(crate::ssp_relay::SspTxActionOutcome),
@@ -6106,16 +6215,18 @@ impl SetupWizard {
         self.custom_proxy = last("proxy").filter(|value| !value.trim().is_empty());
     }
 
-    fn datadir_pointer_path(&self) -> PathBuf {
-        self.active_data_dir
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join(crate::DATADIR_POINTER_FILE_NAME)
+    fn datadir_pointer_path(&self) -> Option<PathBuf> {
+        crate::user_datadir_pointer_path()
     }
 
     fn write_datadir_pointer(&self) -> Result<(), String> {
-        let pointer_path = self.datadir_pointer_path();
+        let Some(pointer_path) = self.datadir_pointer_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = pointer_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+        }
         let contents = format!("{}\n", self.data_dir.display());
         fs::write(&pointer_path, contents)
             .map_err(|err| format!("failed to write {}: {err}", pointer_path.display()))?;
@@ -7461,8 +7572,7 @@ impl TuiState {
         self.rail_override = Some(!self.rail_visible());
     }
 
-    /// Endpoint of the SOCKS5 / Tor proxy carrying outbound P2P traffic, if privacy mode is on.
-    /// In-process this is the configured proxy; in attach mode it comes from the daemon's stats.
+    /// Endpoint of the SOCKS5 / Tor proxy carrying outbound P2P traffic, if known locally.
     fn proxy_endpoint(&self) -> Option<String> {
         crate::configured_p2p_proxy()
             .map(|addr| addr.to_string())
@@ -7471,6 +7581,16 @@ impl TuiState {
                     .as_ref()
                     .and_then(|snapshot| snapshot.proxy.clone())
             })
+    }
+
+    /// True whenever outbound P2P runs through a Tor/SOCKS5 proxy, either in-process or as
+    /// reported via the non-sensitive `tor_active` indicator on `/stats` in attach mode.
+    fn privacy_mode_active(&self) -> bool {
+        self.proxy_endpoint().is_some()
+            || self
+                .last_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.tor_active)
     }
 
     fn clear_pq_recover_seed_input(&mut self) {
@@ -10500,20 +10620,20 @@ fn handle_base_key(
         KeyCode::Char('V')
             if on_wallet
                 && state.wallet_mode == WalletMode::SspMultisig
-                && state
-                    .ssp_vault
-                    .as_ref()
-                    .is_some_and(|v| v.is_paired_identity() && !v.wk_identity_confirmed) =>
+                && state.ssp_vault.as_ref().is_some_and(|v| {
+                    (v.is_paired_identity() && !v.wk_identity_confirmed)
+                        || v.is_awaiting_flux_confirmation()
+                }) =>
         {
             tui_ssp_confirm_fingerprint(state, wallet_ops);
         }
         KeyCode::Char('X')
             if on_wallet
                 && state.wallet_mode == WalletMode::SspMultisig
-                && state
-                    .ssp_vault
-                    .as_ref()
-                    .is_some_and(|v| v.is_paired_identity() && !v.wk_identity_confirmed) =>
+                && state.ssp_vault.as_ref().is_some_and(|v| {
+                    (v.is_paired_identity() && !v.wk_identity_confirmed)
+                        || v.is_awaiting_flux_confirmation()
+                }) =>
         {
             tui_ssp_reject_fingerprint(state, wallet_ops);
         }
@@ -11175,8 +11295,8 @@ fn header_status_badges(state: &TuiState, density: BadgeDensity) -> Vec<(String,
     ));
 
     // Privacy badge: shown whenever outbound P2P runs through a SOCKS5 / Tor proxy, both
-    // in-process (configured proxy) and in attach mode (daemon-reported `stats.proxy`).
-    if state.proxy_endpoint().is_some() {
+    // in-process (configured proxy) and in attach mode (daemon-reported `stats.tor_active`).
+    if state.privacy_mode_active() {
         badges.push(("TOR".to_string(), PillTone::Violet));
     }
 
@@ -12103,6 +12223,10 @@ fn draw_rail(
             Some(endpoint) => vec![
                 Span::styled("● Tor ", style_violet()),
                 Span::styled(endpoint, style_muted()),
+            ],
+            None if state.privacy_mode_active() => vec![
+                Span::styled("● Tor ", style_violet()),
+                Span::styled("proxy active", style_muted()),
             ],
             None => vec![Span::styled("clearnet", style_muted())],
         },
@@ -13939,7 +14063,7 @@ fn draw_monitor_kpi_strip(
     let tile2 = cols[2];
     let action2 = UiButtonAction::Screen(Screen::Peers);
     let hov2 = state.is_hovered(tile2, action2);
-    let mesh_tag = if state.proxy_endpoint().is_some() {
+    let mesh_tag = if state.privacy_mode_active() {
         "TOR"
     } else if summary.v2 > 0 {
         "BIP324 v2"
@@ -13953,7 +14077,7 @@ fn draw_monitor_kpi_strip(
         ),
         Span::styled(
             mesh_tag,
-            if state.proxy_endpoint().is_some() {
+            if state.privacy_mode_active() {
                 style_violet()
             } else {
                 fg_bold(theme.cyan)
@@ -14629,6 +14753,10 @@ fn draw_fluxnode_benchmark(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             Some(endpoint) => vec![
                 Span::styled("● Tor ", style_violet()),
                 Span::styled(shorten(&endpoint, value_w.saturating_sub(6)), style_muted()),
+            ],
+            None if state.privacy_mode_active() => vec![
+                Span::styled("● Tor ", style_violet()),
+                Span::styled("proxy active", style_muted()),
             ],
             None => vec![Span::styled("clearnet", style_muted())],
         },
@@ -18142,15 +18270,20 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let relay_kind = ssp_relay_kind_label(&relay);
     let public_relay = is_public_ssp_relay(&relay);
     let paired = vault.as_ref().is_some_and(|vault| vault.is_paired_flux());
-    let awaiting_confirm = vault
+    let awaiting_wk_confirm = vault
         .as_ref()
         .is_some_and(|vault| vault.is_paired_identity() && !vault.wk_identity_confirmed);
+    let awaiting_flux_confirm = vault
+        .as_ref()
+        .is_some_and(|vault| vault.is_awaiting_flux_confirmation());
+    let awaiting_confirm = awaiting_wk_confirm || awaiting_flux_confirm;
     let pending = state.ssp_pending_tx.clone();
     let (badge, badge_style) = match vault.as_ref() {
         None => ("○ NOT INITIALIZED", style_muted()),
         Some(_) if pending.is_some() => ("◐ AWAITING PHONE APPROVAL", style_warn()),
         Some(vault) if vault.is_paired_flux() => ("● PAIRED · 2-of-2 READY", style_ok()),
-        Some(_) if awaiting_confirm => ("⚠ VERIFY FINGERPRINT (V/X)", style_warn()),
+        Some(_) if awaiting_wk_confirm => ("⚠ VERIFY FINGERPRINT (V/X)", style_warn()),
+        Some(_) if awaiting_flux_confirm => ("⚠ VERIFY FLUX ADDR #0 (V/X)", style_warn()),
         Some(vault) if vault.is_paired_identity() => {
             ("◐ IDENTITY PAIRED · FLUX KEY PENDING", style_warn())
         }
@@ -18443,6 +18576,34 @@ fn draw_ssp_identity(
         }
         None => Span::styled("pending phone scan", style_warn()),
     };
+    let step2_span = if vault.is_paired_flux() {
+        step(true, "Flux 2-of-2 key synced", "")
+    } else if vault.is_awaiting_flux_confirmation() {
+        let pending_addr = vault
+            .pending_flux_address_0(state.network)
+            .ok()
+            .flatten()
+            .map(|a| a.address)
+            .unwrap_or_else(|| "-".to_string());
+        if state.privacy_mode {
+            Span::styled(
+                shorten("VERIFY Flux #0: •••• (Privacy Mode on)", value_w),
+                style_warn(),
+            )
+        } else if !state.ssp_pairing_qr_revealed {
+            Span::styled(
+                shorten("VERIFY Flux #0: hidden (press v to verify)", value_w),
+                style_warn(),
+            )
+        } else {
+            Span::styled(
+                format!("VERIFY Flux #0: {pending_addr} (Shift+V/X)"),
+                style_warn(),
+            )
+        }
+    } else {
+        step(false, "", "scan the Step 2 QR or press N to sync")
+    };
     let lines = vec![
         kv_line(
             "Path",
@@ -18467,15 +18628,7 @@ fn draw_ssp_identity(
                 },
             )],
         ),
-        kv_line(
-            "Step 2",
-            label_w,
-            vec![step(
-                vault.is_paired_flux(),
-                "Flux 2-of-2 key synced",
-                "scan the Step 2 QR or press N to sync",
-            )],
-        ),
+        kv_line("Step 2", label_w, vec![step2_span]),
         kv_line(
             "Self-host",
             label_w,
@@ -22566,8 +22719,8 @@ mod tests {
             "Flux pairing must stay blocked until operator confirms TOFU wkIdentity fingerprint"
         );
 
-        // Operator confirms the wkIdentity fingerprint (key `v`), which persists confirmation and
-        // automatically triggers the Flux sync poll to complete pairing.
+        // Operator confirms the wkIdentity fingerprint (Shift+V), which persists confirmation and
+        // automatically triggers the Flux sync poll to fetch the Flux cosigner xpub in TOFU mode.
         let ops = env.ops();
         tui_ssp_confirm_fingerprint(&mut state, Some(&ops));
         assert!(state.ssp_vault.as_ref().unwrap().wk_identity_confirmed);
@@ -22576,6 +22729,17 @@ mod tests {
             let _ = drain_ssp_async_events(&mut state, Some(&tui_init), None, &params);
             std::thread::sleep(Duration::from_millis(25));
         }
+        assert!(
+            state
+                .ssp_vault
+                .as_ref()
+                .unwrap()
+                .is_awaiting_flux_confirmation(),
+            "Pass-2 Flux sync must require explicit Flux address #0 confirmation"
+        );
+        assert!(!state.ssp_vault.as_ref().unwrap().is_paired_flux());
+        // Operator confirms Flux 2-of-2 address #0 (Shift+V), completing pairing!
+        tui_ssp_confirm_fingerprint(&mut state, Some(&ops));
         assert!(state.ssp_vault.as_ref().unwrap().is_paired_flux());
         assert_eq!(state.ssp_qr_step, 2);
 
@@ -22586,6 +22750,7 @@ mod tests {
             fee_zat: 10_000,
             started_at: Instant::now(),
             offline_qr: "flux:0-0:deadbeef".to_string(),
+            proposal: None,
         });
         let approved_txid = "b".repeat(64);
         let approved = crate::ssp_relay::SspActionRecord {
@@ -22876,12 +23041,13 @@ mod tests {
             assert_eq!(text_width(footer), usize::from(width));
         }
 
-        // Attach mode learns about the proxy from the daemon's stats (`StatsSnapshot.proxy`).
+        // Attach mode learns privacy mode from the daemon's non-sensitive `StatsSnapshot.tor_active`
+        // flag while `/stats` JSON omits the underlying `proxy` endpoint string.
         let mut snapshot = sample_snapshot(0);
-        snapshot.proxy = Some("127.0.0.1:9050".to_string());
+        snapshot.tor_active = true;
         h.state.is_remote = true;
         h.state.update_snapshot(snapshot);
-        assert_eq!(h.state.proxy_endpoint().as_deref(), Some("127.0.0.1:9050"));
+        assert!(h.state.privacy_mode_active());
         for width in [80u16, 120, 160] {
             let text = h.render(width, 32);
             let header = text.lines().next().expect("header row");
@@ -22889,19 +23055,26 @@ mod tests {
             assert!(header.contains("SYNCED"));
         }
 
-        // The stats JSON round-trips the field, and older daemons without it still parse.
+        // The stats JSON omits `proxy`, round-trips `tor_active`, and older daemons without it still parse.
         let json = sample_snapshot(0).to_json();
+        assert!(!json.contains("\"proxy\""));
         let parsed: StatsSnapshot = serde_json::from_str(&json).expect("parse stats json");
         assert_eq!(parsed.proxy, None);
+        assert!(!parsed.tor_active);
         let mut with_proxy = sample_snapshot(0);
         with_proxy.proxy = Some("127.0.0.1:9150".to_string());
+        let with_proxy_json = with_proxy.to_json();
+        assert!(!with_proxy_json.contains("127.0.0.1:9150"));
+        assert!(!with_proxy_json.contains("\"proxy\""));
         let parsed: StatsSnapshot =
-            serde_json::from_str(&with_proxy.to_json()).expect("parse stats json");
-        assert_eq!(parsed.proxy.as_deref(), Some("127.0.0.1:9150"));
-        let legacy = json.replace(",\"proxy\":null", "");
-        assert!(!legacy.contains("proxy"));
+            serde_json::from_str(&with_proxy_json).expect("parse stats json");
+        assert_eq!(parsed.proxy, None);
+        assert!(parsed.tor_active);
+        let legacy = json.replace(",\"tor_active\":false", "");
+        assert!(!legacy.contains("tor_active"));
         let parsed: StatsSnapshot = serde_json::from_str(&legacy).expect("parse legacy json");
         assert_eq!(parsed.proxy, None);
+        assert!(!parsed.tor_active);
     }
 
     #[test]

@@ -412,6 +412,7 @@ struct Config {
     rpc_pass: Option<String>,
     rpc_cookie_file: Option<PathBuf>,
     rpc_info_file: Option<PathBuf>,
+    export_dir: Option<PathBuf>,
     rpc_allow_ips: Vec<String>,
     getdata_batch: usize,
     block_peers: usize,
@@ -2217,7 +2218,7 @@ fn generate_dashboard_attach_token() -> zeroize::Zeroizing<String> {
     hex
 }
 
-fn is_data_dir_locked(data_dir: &Path) -> bool {
+pub(crate) fn is_data_dir_locked(data_dir: &Path) -> bool {
     let lock_path = data_dir.join(DATA_DIR_LOCK_FILE_NAME);
     let Ok(meta) = fs::symlink_metadata(&lock_path) else {
         return false;
@@ -3257,7 +3258,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     }
 
     let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
-    let rpc_auth = rpc::load_or_create_auth(
+    let (rpc_auth, _rpc_cookie_guard) = rpc::load_or_create_auth(
         config.rpc_user.clone(),
         config.rpc_pass.clone(),
         data_dir,
@@ -3477,6 +3478,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         let tx_confirm_target = config.tx_confirm_target;
         let params = params.as_ref().clone();
         let data_dir = data_dir.clone();
+        let export_dir = config.export_dir.clone();
         let params_dir = config.params_dir.clone();
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
@@ -3511,6 +3513,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                     miner_address,
                     params,
                     data_dir,
+                    export_dir,
                     params_dir,
                     net_totals,
                     peer_registry,
@@ -13251,7 +13254,99 @@ fn project_root_from_exe() -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn path_owned_by_current_uid(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = current_effective_uid();
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        return meta.uid() == uid;
+    }
+    // If the target directory does not exist yet, verify the nearest existing ancestor is owned
+    // by the current UID and is not a symlink.
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        if let Ok(meta) = fs::symlink_metadata(ancestor) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            return meta.uid() == uid;
+        }
+        cur = ancestor.parent();
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn path_owned_by_current_uid(_path: &Path) -> bool {
+    true
+}
+
+pub(crate) fn user_datadir_pointer_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let xdg_path = PathBuf::from(&xdg);
+        if !xdg.is_empty() && xdg_path.is_absolute() {
+            return Some(xdg_path.join("fluxd-rust").join(DATADIR_POINTER_FILE_NAME));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if !home.is_empty() {
+            return Some(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("fluxd-rust")
+                    .join(DATADIR_POINTER_FILE_NAME),
+            );
+        }
+    }
+    None
+}
+
+fn default_datadir_pointer_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let xdg_path = PathBuf::from(&xdg);
+        if !xdg.is_empty() && xdg_path.is_absolute() {
+            candidates.push(xdg_path.join("fluxd-rust").join(DATADIR_POINTER_FILE_NAME));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if !home.is_empty() {
+            let home_path = PathBuf::from(home);
+            candidates.push(
+                home_path
+                    .join(".config")
+                    .join("fluxd-rust")
+                    .join(DATADIR_POINTER_FILE_NAME),
+            );
+            candidates.push(
+                home_path
+                    .join(".fluxd-rust")
+                    .join(DATADIR_POINTER_FILE_NAME),
+            );
+        }
+    }
+    candidates
+}
+
 fn read_datadir_pointer(pointer: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(pointer).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    if !path_owned_by_current_uid(pointer) {
+        return None;
+    }
     let contents = fs::read_to_string(pointer).ok()?;
     for raw in contents.lines() {
         let line = raw.trim();
@@ -13259,24 +13354,24 @@ fn read_datadir_pointer(pointer: &Path) -> Option<PathBuf> {
             continue;
         }
         let candidate = PathBuf::from(line);
-        if candidate.is_absolute() {
-            return Some(candidate);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            let base = pointer.parent()?;
+            base.join(candidate)
+        };
+        if !path_owned_by_current_uid(&resolved) {
+            return None;
         }
-        let base = pointer.parent()?;
-        return Some(base.join(candidate));
+        return Some(resolved);
     }
     None
 }
 
 pub(crate) fn resolve_default_data_dir() -> PathBuf {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join(DATADIR_POINTER_FILE_NAME));
-    }
-    if let Some(root) = project_root_from_exe() {
-        candidates.push(root.join(DATADIR_POINTER_FILE_NAME));
-    }
-    for candidate in candidates {
+    // Only trust data-dir pointers under the user's XDG config / $HOME directory (never CWD
+    // or executable directories) and verify UID ownership on Unix.
+    for candidate in default_datadir_pointer_candidates() {
         if let Some(dir) = read_datadir_pointer(&candidate) {
             return dir;
         }
@@ -13561,6 +13656,7 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             "rpcuser" | "rpc-user" => push_kv("--rpc-user"),
             "rpcpassword" | "rpc-pass" => push_kv("--rpc-pass"),
             "rpcallowip" | "rpc-allow-ip" => push_kv("--rpc-allow-ip"),
+            "exportdir" | "export-dir" => push_kv("--export-dir"),
             "maxconnections" | "max-connections" => push_kv("--max-connections"),
             "listen" => {
                 if parse_cli_bool(arg, opt_val)? {
@@ -13732,6 +13828,8 @@ where
     let mut rpc_cookie_file_set = false;
     let mut rpc_info_file: Option<PathBuf> = None;
     let mut rpc_info_file_set = false;
+    let mut export_dir: Option<PathBuf> = None;
+    let mut export_dir_set = false;
     let mut rpc_allow_ips: Vec<String> = Vec::new();
     let mut zmq_config = zmq::ZmqConfig::default();
     let mut network = Network::Mainnet;
@@ -14470,6 +14568,16 @@ where
                     rpc_info_file_set = true;
                 }
             }
+            "--export-dir" | "--exportdir" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for --export-dir\n{}", usage()))?;
+                if value.trim().is_empty() {
+                    return Err(format!("--export-dir must not be empty\n{}", usage()));
+                }
+                export_dir = Some(PathBuf::from(value.trim()));
+                export_dir_set = true;
+            }
             "--rpc-allow-ip" | "--rpcallowip" => {
                 let value = args
                     .next()
@@ -15136,6 +15244,16 @@ where
                     let trimmed = value.trim();
                     if !trimmed.is_empty() {
                         rpc_info_file = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+        if !export_dir_set {
+            if let Some(values) = conf.get("exportdir") {
+                if let Some(value) = values.last() {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        export_dir = Some(PathBuf::from(trimmed));
                     }
                 }
             }
@@ -16011,6 +16129,7 @@ where
             "dbcache",
             "experimentalfeatures",
             "explorer",
+            "exportdir",
             "externalip",
             "fluxbenchclipath",
             "fluxbenchdpath",
@@ -16319,6 +16438,18 @@ where
             usage()
         ));
     }
+    if rpc_user.as_deref().is_some_and(|u| u.trim().is_empty()) {
+        return Err(format!(
+            "rpcuser must not be empty (via CLI or flux.conf)\n{}",
+            usage()
+        ));
+    }
+    if rpc_pass.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(format!(
+            "rpcpassword must not be empty (via CLI or flux.conf)\n{}",
+            usage()
+        ));
+    }
 
     if let Some(address) = miner_address.as_deref() {
         address_to_script_pubkey(address, network).map_err(|err| {
@@ -16474,6 +16605,7 @@ where
         rpc_pass,
         rpc_cookie_file,
         rpc_info_file,
+        export_dir,
         rpc_allow_ips,
         getdata_batch,
         block_peers,
@@ -20604,6 +20736,131 @@ mod tests {
                 cs.unconnected_block_bytes(&h3).unwrap().is_none(),
                 "ConsensusInvalid block bytes must be removed"
             );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datadir_pointer_ignores_cwd_and_rpc_auth_rejects_empty_credentials_m21_d_l3_m22() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-m21-dl3-m22-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create dir");
+
+        // M21: pointer candidate list must never contain CWD ./fluxd.datadir.
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd_pointer = cwd.join(DATADIR_POINTER_FILE_NAME);
+            let candidates = default_datadir_pointer_candidates();
+            assert!(
+                !candidates.iter().any(|p| p == &cwd_pointer),
+                "default datadir pointer candidates must never include CWD pointer"
+            );
+        }
+
+        // M21: regular pointer file owned by current UID pointing to owned target resolves;
+        // symlink pointer files are rejected.
+        let target_dir = dir.join("custom-data");
+        fs::create_dir_all(&target_dir).expect("create target dir");
+        let pointer_file = dir.join(DATADIR_POINTER_FILE_NAME);
+        fs::write(&pointer_file, format!("{}\n", target_dir.display())).expect("write pointer");
+        assert_eq!(
+            read_datadir_pointer(&pointer_file),
+            Some(target_dir.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_pointer = dir.join("link.datadir");
+            symlink(&pointer_file, &link_pointer).expect("symlink pointer");
+            assert_eq!(
+                read_datadir_pointer(&link_pointer),
+                None,
+                "symlink datadir pointer must be rejected"
+            );
+            let link_target = dir.join("symlink-target");
+            symlink(&target_dir, &link_target).expect("symlink target");
+            fs::write(&pointer_file, format!("{}\n", link_target.display()))
+                .expect("write symlink target pointer");
+            assert_eq!(
+                read_datadir_pointer(&pointer_file),
+                None,
+                "pointer resolving to symlink target must be rejected"
+            );
+        }
+
+        // D-L3: empty rpcuser= or rpcpassword= in flux.conf or CLI must be rejected at startup.
+        let conf = dir.join("flux.conf");
+        fs::write(&conf, "rpcuser=\nrpcpassword=secret\n").expect("write empty user conf");
+        let err = match parse_args_from(
+            vec!["--datadir".to_string(), dir.display().to_string()],
+            false,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("empty rpcuser= must fail"),
+        };
+        assert!(err.contains("rpcuser must not be empty"), "err={err}");
+
+        fs::write(&conf, "rpcuser=alice\nrpcpassword=   \n").expect("write empty pass conf");
+        let err = match parse_args_from(
+            vec!["--datadir".to_string(), dir.display().to_string()],
+            false,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("empty rpcpassword= must fail"),
+        };
+        assert!(err.contains("rpcpassword must not be empty"), "err={err}");
+
+        // CLI empty credentials also rejected.
+        fs::write(&conf, "mainnet=1\n").expect("write clean conf");
+        let err = match parse_args_from(
+            vec![
+                "--datadir".to_string(),
+                dir.display().to_string(),
+                "--rpc-user".to_string(),
+                "alice".to_string(),
+                "--rpc-pass".to_string(),
+                "".to_string(),
+            ],
+            false,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("empty --rpc-pass must fail"),
+        };
+        assert!(err.contains("rpcpassword must not be empty"), "err={err}");
+
+        // M22: exportdir= in flux.conf and --export-dir on CLI parse cleanly.
+        let export_path = dir.join("exports");
+        fs::write(&conf, format!("exportdir={}\n", export_path.display()))
+            .expect("write exportdir conf");
+        let action = parse_args_from(
+            vec!["--datadir".to_string(), dir.display().to_string()],
+            false,
+        )
+        .expect("parse exportdir conf");
+        match action {
+            CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(export_path.clone())),
+            _ => panic!("expected CliAction::Run"),
+        }
+
+        let cli_export = dir.join("cli-exports");
+        let action = parse_args_from(
+            vec![
+                "--datadir".to_string(),
+                dir.display().to_string(),
+                "--export-dir".to_string(),
+                cli_export.display().to_string(),
+            ],
+            false,
+        )
+        .expect("parse --export-dir");
+        match action {
+            CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(cli_export)),
+            _ => panic!("expected CliAction::Run"),
         }
 
         let _ = fs::remove_dir_all(&dir);

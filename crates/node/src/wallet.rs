@@ -2495,20 +2495,25 @@ impl Wallet {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if parent.exists() {
-            let file_name = destination
-                .file_name()
-                .ok_or(WalletError::InvalidData("invalid backup destination"))?;
-            let dst_canonical = fs::canonicalize(parent)?.join(file_name);
-            if dst_canonical == src_canonical {
-                return Err(WalletError::InvalidData(
-                    "backup destination must differ from wallet.dat",
-                ));
-            }
+        let parent_meta = fs::symlink_metadata(parent)
+            .map_err(|_| WalletError::InvalidData("backup destination directory does not exist"))?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return Err(WalletError::InvalidData(
+                "backup destination directory must be a real directory (not a symlink)",
+            ));
+        }
+        let file_name = destination
+            .file_name()
+            .ok_or(WalletError::InvalidData("invalid backup destination"))?;
+        let dst_canonical = fs::canonicalize(parent)?.join(file_name);
+        if dst_canonical == src_canonical {
+            return Err(WalletError::InvalidData(
+                "backup destination must differ from wallet.dat",
+            ));
         }
 
-        let bytes = fs::read(&src_canonical)?;
-        write_private_file_new(destination, &bytes)?;
+        let bytes = Zeroizing::new(fs::read(&src_canonical)?);
+        write_private_file_new_in_existing_dir(destination, &bytes)?;
         Ok(())
     }
 
@@ -3754,7 +3759,23 @@ fn extract_p2pkh_hash(script_pubkey: &[u8]) -> Option<[u8; 20]> {
 pub(crate) fn encode_wallet_dump_string(value: &str) -> String {
     let mut out = String::new();
     for byte in value.as_bytes() {
-        if *byte <= 32 || *byte >= 128 || *byte == b'%' {
+        let is_shell_meta = matches!(
+            *byte,
+            b'$' | b'`'
+                | b';'
+                | b'|'
+                | b'&'
+                | b'('
+                | b')'
+                | b'<'
+                | b'>'
+                | b'"'
+                | b'\''
+                | b'\\'
+                | b'\n'
+                | b'\r'
+        );
+        if *byte <= 32 || *byte >= 127 || *byte == b'%' || is_shell_meta {
             out.push('%');
             out.push(hex_nibble_to_char(byte >> 4));
             out.push(hex_nibble_to_char(byte & 0x0f));
@@ -4515,9 +4536,24 @@ impl CommittedPrivateFile {
 
 /// Creates a brand-new owner-only (`0o600`) file with `create_new(true)` and `sync_all()`,
 /// refusing to overwrite existing files or follow symlinks.
-pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub fn write_private_file_new_in_existing_dir(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+        let meta = fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write private file into symlink or non-directory",
+            ));
+        }
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target file already exists",
+        ));
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -4533,6 +4569,13 @@ pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::
     }
     sync_parent_dir(path);
     Ok(())
+}
+
+pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    write_private_file_new_in_existing_dir(path, bytes)
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {

@@ -95,8 +95,15 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_RPC_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_RPC_PREAUTH_CONNS_PER_IP: usize = 16;
+const RPC_PREAUTH_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const RPC_AUTH_FAIL_LOCKOUT_THRESHOLD: u32 = 5;
+const RPC_AUTH_LOCKOUT_BASE_SECS: u64 = 15;
+const RPC_AUTH_LOCKOUT_MAX_SECS: u64 = 300;
+const RPC_AUTH_FAIL_DELAY_MS: u64 = 250;
+const MAX_TRACKED_AUTH_IPS: usize = 1024;
 const BENCH_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BENCH_CLI_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_ZCBENCHMARK_SAMPLES: usize = 100;
@@ -350,6 +357,13 @@ pub struct RpcAuth {
     pass: String,
 }
 
+impl Drop for RpcAuth {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.pass.zeroize();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RpcAllowList {
     rules: Vec<IpNet>,
@@ -370,6 +384,7 @@ struct RpcContext<S> {
     miner_address: Option<String>,
     chain_params: ChainParams,
     data_dir: PathBuf,
+    export_dir: Option<PathBuf>,
     params_dir: PathBuf,
     net_totals: Arc<NetTotals>,
     peer_registry: Arc<PeerRegistry>,
@@ -690,7 +705,9 @@ impl RpcAllowList {
     pub fn allows(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4() {
+                // Only unwrap RFC 4291 IPv4-mapped IPv6 (`::ffff:a.b.c.d`); never treat deprecated
+                // IPv4-compatible addresses (`::127.0.0.1`) as IPv4 loopback.
+                if let Some(v4) = v6.to_ipv4_mapped() {
                     if self.rules.iter().any(|rule| rule.contains(IpAddr::V4(v4))) {
                         return true;
                     }
@@ -783,16 +800,17 @@ impl IpNet {
     }
 }
 
-fn read_cookie_file(path: &Path) -> Result<Option<(String, String)>, String> {
-    if !path.exists() {
-        return Ok(None);
+/// RAII drop guard that removes ephemeral daemon RPC cookie files on clean shutdown.
+pub struct RpcCookieGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for RpcCookieGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
     }
-    let contents = fs::read_to_string(path).map_err(|err| err.to_string())?;
-    Ok(contents
-        .trim()
-        .split_once(':')
-        .filter(|(u, p)| !u.is_empty() && !p.is_empty())
-        .map(|(u, p)| (u.to_string(), p.to_string())))
 }
 
 pub fn load_or_create_auth(
@@ -800,14 +818,27 @@ pub fn load_or_create_auth(
     pass: Option<String>,
     data_dir: &Path,
     cookie_file_override: Option<&Path>,
-) -> Result<RpcAuth, String> {
+) -> Result<(RpcAuth, Option<RpcCookieGuard>), String> {
     if user.is_some() || pass.is_some() {
         let user =
             user.ok_or_else(|| "missing --rpc-user (required with --rpc-pass)".to_string())?;
         let pass =
             pass.ok_or_else(|| "missing --rpc-pass (required with --rpc-user)".to_string())?;
-        return Ok(RpcAuth { user, pass });
+        if user.trim().is_empty() {
+            return Err("rpcuser must not be empty".to_string());
+        }
+        if pass.trim().is_empty() {
+            return Err("rpcpassword must not be empty".to_string());
+        }
+        return Ok((RpcAuth { user, pass }, None));
     }
+
+    // Always mint a fresh high-entropy cookie on EVERY daemon startup; never reuse stale cookies
+    // left on disk from prior runs.
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *bytes);
+    let user = "__cookie__".to_string();
+    let pass = hex_bytes(&*bytes);
 
     if let Some(raw_override) = cookie_file_override {
         let cookie_path = if raw_override.is_absolute() {
@@ -825,34 +856,18 @@ pub fn load_or_create_auth(
                 })?;
             }
         }
-        if let Some((user, pass)) = read_cookie_file(&cookie_path)? {
-            return Ok(RpcAuth { user, pass });
-        }
-        let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
-        let user = "__cookie__".to_string();
-        let pass = hex_bytes(&bytes);
         write_cookie(&cookie_path, &user, &pass)?;
         log_info!("RPC auth cookie: {}", cookie_path.display());
-        return Ok(RpcAuth { user, pass });
+        return Ok((
+            RpcAuth { user, pass },
+            Some(RpcCookieGuard {
+                paths: vec![cookie_path],
+            }),
+        ));
     }
 
     let cookie_path = data_dir.join(RPC_COOKIE_FILE);
     let standard_cookie_path = data_dir.join(STANDARD_RPC_COOKIE_FILE);
-    if let Some((user, pass)) = read_cookie_file(&cookie_path)? {
-        // Keep standard `.cookie` in sync for FluxOS / flux-cli compatibility.
-        let _ = write_cookie(&standard_cookie_path, &user, &pass);
-        return Ok(RpcAuth { user, pass });
-    }
-    if let Some((user, pass)) = read_cookie_file(&standard_cookie_path)? {
-        let _ = write_cookie(&cookie_path, &user, &pass);
-        return Ok(RpcAuth { user, pass });
-    }
-
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let user = "__cookie__".to_string();
-    let pass = hex_bytes(&bytes);
     write_cookie(&cookie_path, &user, &pass)?;
     write_cookie(&standard_cookie_path, &user, &pass)?;
     log_info!(
@@ -860,7 +875,84 @@ pub fn load_or_create_auth(
         cookie_path.display(),
         standard_cookie_path.display()
     );
-    Ok(RpcAuth { user, pass })
+    Ok((
+        RpcAuth { user, pass },
+        Some(RpcCookieGuard {
+            paths: vec![cookie_path, standard_cookie_path],
+        }),
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct AuthFailureState {
+    consecutive_failures: u32,
+    locked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+#[derive(Default)]
+struct RpcAuthRateLimiter {
+    entries: Mutex<HashMap<IpAddr, AuthFailureState>>,
+}
+
+impl RpcAuthRateLimiter {
+    fn check_locked_at(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
+        let key = crate::electrum::rate_limit_ip_key(ip);
+        let mut guard = self.entries.lock().ok()?;
+        let entry = guard.get_mut(&key)?;
+        if let Some(until) = entry.locked_until {
+            if until > now {
+                return Some(until.saturating_duration_since(now));
+            }
+            entry.locked_until = None;
+        }
+        None
+    }
+
+    fn record_failure_at(&self, ip: IpAddr, now: Instant) -> Duration {
+        let key = crate::electrum::rate_limit_ip_key(ip);
+        let Ok(mut guard) = self.entries.lock() else {
+            return Duration::from_millis(RPC_AUTH_FAIL_DELAY_MS);
+        };
+        if !guard.contains_key(&key) && guard.len() >= MAX_TRACKED_AUTH_IPS {
+            guard.retain(|_, st| {
+                st.locked_until.is_some_and(|u| u > now)
+                    || now.saturating_duration_since(st.last_seen) < Duration::from_secs(300)
+            });
+            if guard.len() >= MAX_TRACKED_AUTH_IPS {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, st)| st.last_seen)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        let state = guard.entry(key).or_insert(AuthFailureState {
+            consecutive_failures: 0,
+            locked_until: None,
+            last_seen: now,
+        });
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        state.last_seen = now;
+        if state.consecutive_failures >= RPC_AUTH_FAIL_LOCKOUT_THRESHOLD {
+            let shift = (state.consecutive_failures - RPC_AUTH_FAIL_LOCKOUT_THRESHOLD).min(5);
+            let lockout_secs = RPC_AUTH_LOCKOUT_BASE_SECS
+                .saturating_mul(1u64 << shift)
+                .min(RPC_AUTH_LOCKOUT_MAX_SECS);
+            state.locked_until = Some(now + Duration::from_secs(lockout_secs));
+        }
+        let delay_mult = u64::from(state.consecutive_failures.min(4));
+        Duration::from_millis(RPC_AUTH_FAIL_DELAY_MS.saturating_mul(delay_mult))
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        let key = crate::electrum::rate_limit_ip_key(ip);
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(&key);
+        }
+    }
 }
 
 /// RAII guard that publishes `fluxd.json` (`{address, pid, rpcport}`) on startup
@@ -952,6 +1044,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
     miner_address: Option<String>,
     params: ChainParams,
     data_dir: PathBuf,
+    export_dir: Option<PathBuf>,
     params_dir: PathBuf,
     net_totals: Arc<NetTotals>,
     peer_registry: Arc<PeerRegistry>,
@@ -967,11 +1060,16 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| format!("rpc bind failed: {err}"))?;
-    log_info!("RPC listening on http://{addr}");
+    let bound_addr = listener.local_addr().unwrap_or(addr);
+    log_info!("RPC listening on http://{bound_addr}");
 
     let auth = Arc::new(auth);
     let allowlist = Arc::new(allowlist);
     let conn_limit = Arc::new(Semaphore::new(MAX_RPC_CONCURRENT_CONNECTIONS));
+    let preauth_ip_tracker = Arc::new(crate::electrum::PerIpConnTracker::new(
+        MAX_RPC_PREAUTH_CONNS_PER_IP,
+    ));
+    let auth_limiter = Arc::new(RpcAuthRateLimiter::default());
     let mut shutdown_rx = shutdown_tx.subscribe();
     loop {
         let (mut stream, peer_addr) = tokio::select! {
@@ -999,7 +1097,18 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
             });
             continue;
         }
+        let Some(preauth_permit) = crate::electrum::PerIpConnPermit::try_acquire(
+            Arc::clone(&preauth_ip_tracker),
+            peer_addr.ip(),
+        ) else {
+            let response = build_too_many_requests(None, "too many pending rpc connections");
+            tokio::spawn(async move {
+                let _ = write_http_response(&mut stream, &response).await;
+            });
+            continue;
+        };
         let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            drop(preauth_permit);
             let response = build_service_unavailable();
             tokio::spawn(async move {
                 let _ = write_http_response(&mut stream, &response).await;
@@ -1007,6 +1116,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
             continue;
         };
         let auth = Arc::clone(&auth);
+        let auth_limiter = Arc::clone(&auth_limiter);
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
         let write_lock = Arc::clone(&write_lock);
@@ -1019,6 +1129,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
         let miner_address = miner_address.clone();
         let params = params.clone();
         let data_dir = data_dir.clone();
+        let export_dir = export_dir.clone();
         let params_dir = params_dir.clone();
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
@@ -1034,7 +1145,11 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
             let _permit = permit;
             if let Err(err) = handle_connection(
                 stream,
+                peer_addr.ip(),
+                bound_addr,
+                preauth_permit,
                 auth,
+                auth_limiter,
                 chainstate,
                 store,
                 write_lock,
@@ -1048,6 +1163,7 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
                 miner_address,
                 params,
                 data_dir,
+                export_dir,
                 params_dir,
                 net_totals,
                 peer_registry,
@@ -1072,7 +1188,11 @@ pub async fn serve_rpc<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'static>(
     mut stream: tokio::net::TcpStream,
+    peer_ip: IpAddr,
+    bound_addr: SocketAddr,
+    preauth_permit: crate::electrum::PerIpConnPermit,
     auth: Arc<RpcAuth>,
+    auth_limiter: Arc<RpcAuthRateLimiter>,
     chainstate: Arc<ChainState<S>>,
     store: Arc<Store>,
     write_lock: Arc<Mutex<()>>,
@@ -1086,6 +1206,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     miner_address: Option<String>,
     chain_params: ChainParams,
     data_dir: PathBuf,
+    export_dir: Option<PathBuf>,
     params_dir: PathBuf,
     net_totals: Arc<NetTotals>,
     peer_registry: Arc<PeerRegistry>,
@@ -1098,20 +1219,38 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
     assumeutxo_mismatch: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<(), String> {
-    let request = match read_http_request_with_timeout_and_auth(
+    let request = match read_http_request_guarded(
         &mut stream,
+        RPC_PREAUTH_HEADER_TIMEOUT,
         RPC_READ_TIMEOUT,
         Some(auth.as_ref()),
+        Some(bound_addr),
+        Some(peer_ip),
+        Some(auth_limiter.as_ref()),
+        Some(preauth_permit),
     )
     .await
     {
         Ok(req) => req,
-        Err(err) if err == "unauthorized" => {
+        Err(RpcHttpReadError::Unauthorized) => {
             let response = build_unauthorized();
             write_http_response(&mut stream, &response).await?;
             return Ok(());
         }
-        Err(err) => return Err(err),
+        Err(RpcHttpReadError::HttpError {
+            status,
+            body,
+            retry_after_secs,
+        }) => {
+            let response = if let Some(secs) = retry_after_secs {
+                build_too_many_requests(Some(secs), body)
+            } else {
+                build_response(status, "text/plain", body)
+            };
+            write_http_response(&mut stream, &response).await?;
+            return Ok(());
+        }
+        Err(RpcHttpReadError::Io(err)) => return Err(err),
     };
     let is_daemon = request.path.starts_with("/daemon/");
     if !is_daemon && request.method != "POST" {
@@ -1145,6 +1284,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         miner_address,
         chain_params,
         data_dir,
+        export_dir,
         params_dir,
         net_totals,
         peer_registry,
@@ -1745,6 +1885,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
     let miner_address = ctx.miner_address.as_deref();
     let chain_params = &ctx.chain_params;
     let data_dir = ctx.data_dir.as_path();
+    let export_dir = ctx.export_dir.as_deref();
     let params_dir = ctx.params_dir.as_path();
     let net_totals = ctx.net_totals.as_ref();
     let peer_registry = ctx.peer_registry.as_ref();
@@ -1786,9 +1927,9 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         "importprivkey" => rpc_importprivkey(chainstate, wallet, params),
         "dumpprivkey" => rpc_dumpprivkey(wallet, params, chain_params),
         "signmessage" => rpc_signmessage(wallet, params, chain_params),
-        "backupwallet" => rpc_backupwallet(wallet, params),
-        "dumpwallet" => rpc_dumpwallet(wallet, params, data_dir),
-        "z_exportwallet" | "zexportwallet" => rpc_zexportwallet(wallet, params, data_dir),
+        "backupwallet" => rpc_backupwallet(wallet, params, export_dir),
+        "dumpwallet" => rpc_dumpwallet(wallet, params, export_dir),
+        "z_exportwallet" | "zexportwallet" => rpc_zexportwallet(wallet, params, export_dir),
         "addmultisigaddress" => rpc_addmultisigaddress(wallet, params, chain_params),
         "getbalance" => rpc_getbalance(chainstate, mempool, wallet, params),
         "getunconfirmedbalance" => rpc_getunconfirmedbalance(chainstate, mempool, wallet, params),
@@ -4104,7 +4245,131 @@ fn sibling_backup_path(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value, RpcError> {
+fn validate_export_basename(raw: &str, field_name: &str) -> Result<String, RpcError> {
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "{field_name} must be a non-empty filename without leading or trailing whitespace"
+            ),
+        ));
+    }
+    if raw.len() > 128 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("{field_name} exceeds maximum length of 128 characters"),
+        ));
+    }
+    if raw == "." || raw == ".." || raw.starts_with('.') || raw.contains("..") {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "{field_name} must be a plain filename without hidden prefix or parent traversal"
+            ),
+        ));
+    }
+    if raw.contains('/') || raw.contains('\\') || raw.contains('\0') {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("{field_name} must be a filename only (path separators are forbidden; configure --export-dir / exportdir= in flux.conf)"),
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("{field_name} may contain only ASCII letters, digits, '.', '_', and '-'"),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_confined_export_dir(dir: &Path, label: &str) -> Result<PathBuf, RpcError> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| {
+        RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("{label} directory '{}' does not exist", dir.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "{label} directory '{}' must be a real directory (not a symlink)",
+                dir.display()
+            ),
+        ));
+    }
+    std::fs::canonicalize(dir).map_err(|err| {
+        RpcError::new(
+            RPC_INTERNAL_ERROR,
+            format!(
+                "failed to resolve {label} directory '{}': {err}",
+                dir.display()
+            ),
+        )
+    })
+}
+
+fn ensure_default_backups_dir(data_dir: &Path) -> Result<PathBuf, RpcError> {
+    let backups_dir = data_dir.join("backups");
+    match std::fs::symlink_metadata(&backups_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!(
+                        "default backup directory '{}' must be a real directory (not a symlink)",
+                        backups_dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&backups_dir).map_err(|e| {
+                RpcError::new(
+                    RPC_INTERNAL_ERROR,
+                    format!(
+                        "failed to create backup directory '{}': {e}",
+                        backups_dir.display()
+                    ),
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&backups_dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(err) => {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                format!(
+                    "failed to inspect backup directory '{}': {err}",
+                    backups_dir.display()
+                ),
+            ));
+        }
+    }
+    std::fs::canonicalize(&backups_dir).map_err(|err| {
+        RpcError::new(
+            RPC_INTERNAL_ERROR,
+            format!(
+                "failed to resolve backup directory '{}': {err}",
+                backups_dir.display()
+            ),
+        )
+    })
+}
+
+fn rpc_backupwallet(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    export_dir: Option<&Path>,
+) -> Result<Value, RpcError> {
     if params.len() != 1 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -4114,20 +4379,7 @@ fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value,
     let destination = params[0]
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "destination must be a string"))?;
-    let trimmed = destination.trim();
-    if trimmed.is_empty() {
-        return Err(RpcError::new(RPC_INVALID_PARAMETER, "destination is empty"));
-    }
-    let raw_path = Path::new(trimmed);
-    if raw_path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(RpcError::new(
-            RPC_INVALID_PARAMETER,
-            "destination must not contain parent directory traversal",
-        ));
-    }
+    let basename = validate_export_basename(destination, "destination")?;
 
     // Acquire locks in strict global order: pq_vault_lock -> ssp_vault_lock -> wallet.
     let _pq_lock = crate::pq_vault::pq_vault_lock()
@@ -4141,11 +4393,29 @@ fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value,
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
 
     let data_dir = guard.data_dir();
-    let resolved = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else {
-        data_dir.join(raw_path)
+    let target_dir = match export_dir {
+        Some(dir) => validate_confined_export_dir(dir, "export")?,
+        None => ensure_default_backups_dir(&data_dir)?,
     };
+    let resolved = target_dir.join(&basename);
+    if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+        if meta.file_type().is_symlink() {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!(
+                    "backup destination {} must not be a symlink",
+                    resolved.display()
+                ),
+            ));
+        }
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "refusing to overwrite existing backup {}",
+                resolved.display()
+            ),
+        ));
+    }
 
     // Prepare atomic 0600 sibling backups for coin control, vault state files, and PQ vault
     // rotation backups present beside wallet.dat, preserving their on-disk representation verbatim.
@@ -4267,32 +4537,29 @@ fn rpc_backupwallet(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<Value,
     Ok(Value::Null)
 }
 
-fn resolve_wallet_dump_path(data_dir: &Path, filename: &str) -> PathBuf {
-    let path = Path::new(filename);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        data_dir.join(path)
-    }
+fn resolve_wallet_dump_path(
+    export_dir: Option<&Path>,
+    filename: &str,
+) -> Result<PathBuf, RpcError> {
+    let Some(dir) = export_dir else {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "exportdir is not configured; restart fluxd with --export-dir <path> or set exportdir=<path> in flux.conf",
+        ));
+    };
+    let basename = validate_export_basename(filename, "filename")?;
+    let safe_dir = validate_confined_export_dir(dir, "export")?;
+    Ok(safe_dir.join(basename))
 }
 
 fn write_wallet_dump_file(path: &Path, contents: &str) -> Result<(), RpcError> {
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(RpcError::new(
-            RPC_INVALID_PARAMETER,
-            "dump path must not contain parent directory traversal",
-        ));
-    }
     if std::fs::symlink_metadata(path).is_ok() {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
             format!("Cannot overwrite existing file {}", path.display()),
         ));
     }
-    crate::wallet::write_private_file_new(path, contents.as_bytes())
+    crate::wallet::write_private_file_new_in_existing_dir(path, contents.as_bytes())
         .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "Cannot open wallet dump file"))?;
     Ok(())
 }
@@ -4300,7 +4567,7 @@ fn write_wallet_dump_file(path: &Path, contents: &str) -> Result<(), RpcError> {
 fn rpc_dumpwallet(
     wallet: &Mutex<Wallet>,
     params: Vec<Value>,
-    data_dir: &Path,
+    export_dir: Option<&Path>,
 ) -> Result<Value, RpcError> {
     if params.len() != 1 {
         return Err(RpcError::new(
@@ -4311,17 +4578,16 @@ fn rpc_dumpwallet(
     let filename = params[0]
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "filename must be a string"))?;
-    if filename.trim().is_empty() {
-        return Err(RpcError::new(RPC_INVALID_PARAMETER, "filename is empty"));
-    }
 
-    let path = resolve_wallet_dump_path(data_dir, filename);
+    let path = resolve_wallet_dump_path(export_dir, filename)?;
 
-    let contents = wallet
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?
-        .export_wallet_dump(false)
-        .map_err(map_wallet_error)?;
+    let contents = zeroize::Zeroizing::new(
+        wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?
+            .export_wallet_dump(false)
+            .map_err(map_wallet_error)?,
+    );
 
     write_wallet_dump_file(&path, &contents)?;
     Ok(Value::String(path.to_string_lossy().to_string()))
@@ -4330,7 +4596,7 @@ fn rpc_dumpwallet(
 fn rpc_zexportwallet(
     wallet: &Mutex<Wallet>,
     params: Vec<Value>,
-    data_dir: &Path,
+    export_dir: Option<&Path>,
 ) -> Result<Value, RpcError> {
     if params.len() != 1 {
         return Err(RpcError::new(
@@ -4341,17 +4607,16 @@ fn rpc_zexportwallet(
     let filename = params[0]
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "filename must be a string"))?;
-    if filename.trim().is_empty() {
-        return Err(RpcError::new(RPC_INVALID_PARAMETER, "filename is empty"));
-    }
 
-    let path = resolve_wallet_dump_path(data_dir, filename);
+    let path = resolve_wallet_dump_path(export_dir, filename)?;
 
-    let contents = wallet
-        .lock()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?
-        .export_wallet_dump(true)
-        .map_err(map_wallet_error)?;
+    let contents = zeroize::Zeroizing::new(
+        wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?
+            .export_wallet_dump(true)
+            .map_err(map_wallet_error)?,
+    );
 
     write_wallet_dump_file(&path, &contents)?;
     Ok(Value::String(path.to_string_lossy().to_string()))
@@ -9228,6 +9493,7 @@ fn zsendmany_execute<S: fluxd_storage::KeyValueStore>(
         chain_params,
         tx_announce,
         true,
+        false,
         raw,
     )?;
 
@@ -11458,6 +11724,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
             chain_params,
             tx_announce,
             !allow_high_fees,
+            false,
             raw,
         )?;
         if sibling_count == 0 {
@@ -12389,6 +12656,7 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
         chain_params,
         tx_announce,
         true,
+        false,
         raw,
     )
     .map_err(|e| e.message)?;
@@ -12850,6 +13118,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
             chain_params,
             tx_announce,
             !allow_high_fees,
+            false,
             raw,
         )?;
         if sibling_count == 0 {
@@ -13975,10 +14244,10 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
     chain_params: &ChainParams,
 ) -> Result<Value, RpcError> {
-    if params.is_empty() || params.len() > 5 {
+    if params.is_empty() || params.len() > 6 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "createpqclawbackvault expects 1 to 5 parameters: delay_blocks [emergency_pubkey_hex] [emergency_commit_hex] [label] [allow_unsynced]",
+            "createpqclawbackvault expects 1 to 6 parameters: delay_blocks [emergency_pubkey_hex] [emergency_commit_hex] [label] [allow_unsynced] [allow_hot_emergency_key]",
         ));
     }
     let delay_blocks = params[0]
@@ -13999,16 +14268,54 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     let ext_emerg_pubkey = parse_optional_pubkey_33(params.get(1), "emergency_pubkey_hex")?;
     let ext_emerg_commit = parse_optional_hash_32(params.get(2), "emergency_commit_hex")?;
     let label = parse_optional_vault_label(params.get(3))?;
-    let allow_unsynced = match params.get(4) {
-        None | Some(Value::Null) => false,
-        Some(v) => v.as_bool().ok_or_else(|| {
-            RpcError::new(RPC_INVALID_PARAMETER, "allow_unsynced must be a boolean")
-        })?,
-    };
+    let mut allow_unsynced = false;
+    let mut allow_hot_emergency_key = false;
+    match params.get(4) {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => allow_unsynced = *b,
+        Some(Value::Object(obj)) => {
+            if let Some(v) = obj.get("allow_unsynced") {
+                allow_unsynced = v.as_bool().ok_or_else(|| {
+                    RpcError::new(RPC_INVALID_PARAMETER, "allow_unsynced must be a boolean")
+                })?;
+            }
+            if let Some(v) = obj.get("allow_hot_emergency_key") {
+                allow_hot_emergency_key = v.as_bool().ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INVALID_PARAMETER,
+                        "allow_hot_emergency_key must be a boolean",
+                    )
+                })?;
+            }
+        }
+        Some(_) => {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "allow_unsynced must be a boolean or options object",
+            ));
+        }
+    }
+    match params.get(5) {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            allow_hot_emergency_key = v.as_bool().ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "allow_hot_emergency_key must be a boolean",
+                )
+            })?;
+        }
+    }
     if ext_emerg_pubkey.is_none() && ext_emerg_commit.is_some() {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
             "emergency_pubkey_hex is required when emergency_commit_hex is specified",
+        ));
+    }
+    if ext_emerg_pubkey.is_none() && !allow_hot_emergency_key {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "createpqclawbackvault requires an external offline emergency_pubkey_hex so the emergency clawback key never exists on the hot node; pass emergency_pubkey_hex or explicitly set allow_hot_emergency_key=true (6th parameter or options object) only if you accept generating the emergency key on this hot node",
         ));
     }
 
@@ -15215,6 +15522,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         chain_params,
         tx_announce,
         !allow_high_fees,
+        false,
         raw,
     )?;
 
@@ -15726,12 +16034,29 @@ fn format_ssppair_response(
     derived: &[crate::ssp::SspFluxAddress],
     synced_records: usize,
     requested_flux_one_tap: bool,
+    network: Network,
 ) -> Value {
-    let requires_confirm = vault.is_paired_identity() && !vault.wk_identity_confirmed;
-    let confirmation_prompt = if requires_confirm {
+    let requires_wk_confirm = vault.is_paired_identity() && !vault.wk_identity_confirmed;
+    let requires_flux_confirm = vault.is_awaiting_flux_confirmation();
+    let pending_flux_addr0 = if requires_flux_confirm {
+        vault
+            .pending_flux_address_0(network)
+            .ok()
+            .flatten()
+            .map(|a| a.address)
+    } else {
+        None
+    };
+    let confirmation_prompt = if requires_wk_confirm {
         vault.wk_identity.as_deref().map(|wk| {
             format!(
                 "Verify wkIdentity {wk} matches your SSP Key phone, then call ssppair [\"confirm\", \"{wk}\"]"
+            )
+        })
+    } else if requires_flux_confirm {
+        pending_flux_addr0.as_deref().map(|addr0| {
+            format!(
+                "Verify Flux 2-of-2 address #0 ({addr0}) matches your SSP Key phone, then call ssppair [\"confirmflux\", \"{addr0}\"]"
             )
         })
     } else {
@@ -15740,7 +16065,10 @@ fn format_ssppair_response(
     json!({
         "pairedIdentity": vault.is_paired_identity(),
         "wkIdentityConfirmed": vault.wk_identity_confirmed,
-        "requiresFingerprintConfirmation": requires_confirm,
+        "requiresFingerprintConfirmation": requires_wk_confirm,
+        "fluxAddressConfirmed": vault.flux_address_confirmed,
+        "requiresFluxAddressConfirmation": requires_flux_confirm,
+        "pendingFluxAddress0": pending_flux_addr0,
         "confirmationPrompt": confirmation_prompt,
         "pairedFlux": vault.is_paired_flux(),
         "syncedRecords": synced_records,
@@ -15756,6 +16084,29 @@ fn format_ssppair_response(
     })
 }
 
+fn save_ssp_pending_proposal(
+    wallet: &Mutex<Wallet>,
+    data_dir: &Path,
+    proposal: Option<crate::ssp::SspPendingTxProposal>,
+) -> Result<(), RpcError> {
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    guard.require_unlocked_mut().map_err(map_wallet_error)?;
+    if let Some(mut fresh) = crate::ssp::SspVaultState::load_unsealed_with_wallet(data_dir, &guard)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+    {
+        fresh.pending_tx_proposal = proposal;
+        fresh
+            .save_with_wallet(data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    }
+    Ok(())
+}
+
 fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -15766,7 +16117,7 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
     if params.is_empty() || params.len() > 3 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "ssppair expects [\"poll\"], [\"confirm\", \"<wkIdentity>\"], [\"reject\"], or [key_btc_xpub, key_flux_xpub?, force?]",
+            "ssppair expects [\"poll\"], [\"confirm\", \"<wkIdentity>\"], [\"confirmflux\", \"<fluxAddress0>\"], [\"reject\"], or [key_btc_xpub, key_flux_xpub?, force?]",
         ));
     }
     let first = params[0]
@@ -15838,6 +16189,7 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
                 && fresh.wk_identity_confirmed
             {
                 fresh.key_flux_xpub = vault.key_flux_xpub.clone();
+                fresh.flux_address_confirmed = false;
                 fresh.next_receive_index = fresh
                     .next_receive_index
                     .max(vault.next_receive_index)
@@ -15861,17 +16213,18 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
             &derived,
             outcome.fetched_records,
             outcome.requested_flux_one_tap,
+            chain_params.network,
         ));
     }
 
-    if first.eq_ignore_ascii_case("confirm") {
+    if first.eq_ignore_ascii_case("confirmflux") {
         if params.len() > 2 {
             return Err(RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "ssppair confirm expects [\"confirm\", \"<wkIdentity>\"]",
+                "ssppair confirmflux expects [\"confirmflux\", \"<fluxAddress0>\"]",
             ));
         }
-        let Some(expected_wk) = params
+        let Some(expected_addr) = params
             .get(1)
             .and_then(|v| v.as_str())
             .map(str::trim)
@@ -15879,7 +16232,61 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
         else {
             return Err(RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "ssppair confirm requires the verified wkIdentity string as parameter 1: ssppair [\"confirm\", \"<wkIdentity>\"]",
+                "ssppair confirmflux requires the verified Flux 2-of-2 address #0 as parameter 1: ssppair [\"confirmflux\", \"<fluxAddress0>\"]",
+            ));
+        };
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard.require_unlocked_mut().map_err(map_wallet_error)?;
+        let mut fresh = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_WALLET_ERROR,
+                    "SSP vault not initialized yet; call `sspinit` first",
+                )
+            })?;
+        fresh
+            .confirm_flux_address(Some(expected_addr), chain_params.network)
+            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+        fresh
+            .save_with_wallet(&data_dir, &guard)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        let derived = fresh
+            .derive_flux_receive_addresses(chain_params.network)
+            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        for addr in &derived {
+            let _ = guard.import_redeem_script(addr.redeem_script.clone());
+        }
+        return Ok(format_ssppair_response(
+            &fresh,
+            &derived,
+            0,
+            false,
+            chain_params.network,
+        ));
+    }
+
+    if first.eq_ignore_ascii_case("confirm") {
+        if params.len() > 2 {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "ssppair confirm expects [\"confirm\", \"<wkIdentity_or_fluxAddress0>\"]",
+            ));
+        }
+        let Some(expected_val) = params
+            .get(1)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "ssppair confirm requires the verified wkIdentity (or Flux address #0) string as parameter 1: ssppair [\"confirm\", \"<wkIdentity>\"]",
             ));
         };
         let (confirmed_vault, derived, should_request_flux) = {
@@ -15898,9 +16305,17 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
                         "SSP vault not initialized yet; call `sspinit` first",
                     )
                 })?;
-            fresh
-                .confirm_wk_identity(Some(expected_wk))
-                .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+            let confirming_flux = fresh.is_awaiting_flux_confirmation()
+                && fresh.wk_identity.as_deref() != Some(expected_val);
+            if confirming_flux {
+                fresh
+                    .confirm_flux_address(Some(expected_val), chain_params.network)
+                    .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+            } else {
+                fresh
+                    .confirm_wk_identity(Some(expected_val))
+                    .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+            }
             fresh
                 .save_with_wallet(&data_dir, &guard)
                 .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
@@ -15910,7 +16325,7 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
             for addr in &derived {
                 let _ = guard.import_redeem_script(addr.redeem_script.clone());
             }
-            let should_request_flux = !fresh.is_paired_flux();
+            let should_request_flux = !confirming_flux && fresh.key_flux_xpub.is_none();
             (fresh, derived, should_request_flux)
         };
         // Perform relay HTTP notification AFTER releasing ssp_vault_lock and wallet mutex.
@@ -15929,6 +16344,7 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
             &derived,
             0,
             requested_flux_one_tap,
+            chain_params.network,
         ));
     }
 
@@ -15954,16 +16370,28 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
                     "SSP vault not initialized yet; call `sspinit` first",
                 )
             })?;
-        fresh
-            .reject_unconfirmed_tofu_pairing()
-            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+        if fresh.is_awaiting_flux_confirmation() {
+            fresh
+                .reject_unconfirmed_flux_pairing()
+                .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+        } else {
+            fresh
+                .reject_unconfirmed_tofu_pairing()
+                .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err))?;
+        }
         fresh
             .save_with_wallet(&data_dir, &guard)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         let derived = fresh
             .derive_flux_receive_addresses(chain_params.network)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        return Ok(format_ssppair_response(&fresh, &derived, 0, false));
+        return Ok(format_ssppair_response(
+            &fresh,
+            &derived,
+            0,
+            false,
+            chain_params.network,
+        ));
     }
 
     // Manual pairing: [key_btc_xpub, key_flux_xpub?, force?]
@@ -16081,7 +16509,13 @@ fn rpc_ssppair<S: fluxd_storage::KeyValueStore>(
     for addr in &derived {
         let _ = guard.import_redeem_script(addr.redeem_script.clone());
     }
-    Ok(format_ssppair_response(&fresh, &derived, 0, false))
+    Ok(format_ssppair_response(
+        &fresh,
+        &derived,
+        0,
+        false,
+        chain_params.network,
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -16095,6 +16529,7 @@ pub(crate) struct SspPreparedSend {
     pub partial_hex: String,
     pub offline_sign_qr: String,
     pub action: crate::ssp_relay::SspActionRecord,
+    pub proposal: crate::ssp::SspPendingTxProposal,
 }
 
 /// Computes confirmed spendable balance (zatoshis) across all derived SSP 2-of-2 Flux addresses.
@@ -16340,6 +16775,7 @@ pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
         utxos: Some(action_utxos),
     };
 
+    let proposal = crate::ssp::SspPendingTxProposal::from_transaction(&tx, unix_now_secs());
     Ok(SspPreparedSend {
         from_address: ssp_addr.address,
         address_index: ssp_addr.address_index,
@@ -16350,6 +16786,7 @@ pub(crate) fn prepare_ssp_auto_send<S: fluxd_storage::KeyValueStore>(
         partial_hex,
         offline_sign_qr,
         action,
+        proposal,
     })
 }
 
@@ -16376,6 +16813,7 @@ pub(crate) fn broadcast_ssp_signed_tx<S: fluxd_storage::KeyValueStore>(
         chain_params,
         tx_announce,
         true,
+        false,
         raw_tx,
     )
     .map_err(|e| e.message)?;
@@ -16427,6 +16865,16 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
         .map(|mut s| std::mem::take(&mut s.vaults))
         .unwrap_or_default();
 
+    let pending_flux_addr0 = if vault.is_awaiting_flux_confirmation() {
+        vault
+            .pending_flux_address_0(chain_params.network)
+            .ok()
+            .flatten()
+            .map(|a| a.address)
+    } else {
+        None
+    };
+
     Ok(json!({
         "initialized": true,
         "relayUrl": vault.relay_url,
@@ -16436,6 +16884,9 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
         "pairedIdentity": vault.is_paired_identity(),
         "wkIdentityConfirmed": vault.wk_identity_confirmed,
         "requiresFingerprintConfirmation": vault.is_paired_identity() && !vault.wk_identity_confirmed,
+        "fluxAddressConfirmed": vault.flux_address_confirmed,
+        "requiresFluxAddressConfirmation": vault.is_awaiting_flux_confirmation(),
+        "pendingFluxAddress0": pending_flux_addr0,
         "pairedFlux": vault.is_paired_flux(),
         "balance": balance_zat as f64 / COIN as f64,
         "identityPairingQr": vault.identity_pairing_qr(),
@@ -16469,7 +16920,7 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
 ) -> Result<Value, RpcError> {
-    let (vault, coin_control) = {
+    let (data_dir, vault, coin_control) = {
         let _ssp_lock = crate::ssp::ssp_vault_lock()
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
@@ -16487,7 +16938,7 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
                 )
             })?;
         let coin_control = guard.coin_control().clone();
-        (vault, coin_control)
+        (data_dir, vault, coin_control)
     };
     if !vault.is_paired_flux() {
         return Err(RpcError::new(
@@ -16570,6 +17021,7 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
             client
                 .post_action(&vault, &prepared.action)
                 .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+            save_ssp_pending_proposal(wallet, &data_dir, Some(prepared.proposal.clone()))?;
             posted_to_relay = true;
         }
 
@@ -16829,6 +17281,8 @@ fn rpc_sspsend<S: fluxd_storage::KeyValueStore>(
         client
             .post_action(&vault, &action)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+        let proposal = crate::ssp::SspPendingTxProposal::from_transaction(&tx, unix_now_secs());
+        save_ssp_pending_proposal(wallet, &data_dir, Some(proposal))?;
         posted_to_relay = true;
     }
 
@@ -16865,7 +17319,7 @@ fn rpc_ssppollaction<S: fluxd_storage::KeyValueStore>(
             "ssppollaction takes no parameters",
         ));
     }
-    let vault = {
+    let (data_dir, vault) = {
         let _ssp_lock = crate::ssp::ssp_vault_lock()
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
@@ -16874,9 +17328,10 @@ fn rpc_ssppollaction<S: fluxd_storage::KeyValueStore>(
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         guard.require_unlocked_mut().map_err(map_wallet_error)?;
         let data_dir = guard.data_dir();
-        crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+        let vault = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
             .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?
-            .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "SSP vault not initialized"))?
+            .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "SSP vault not initialized"))?;
+        (data_dir, vault)
     };
     let client = crate::ssp_relay::SspRelayClient::new(&vault.relay_url);
     let Some(rec) = client
@@ -16889,15 +17344,27 @@ fn rpc_ssppollaction<S: fluxd_storage::KeyValueStore>(
     match crate::ssp_relay::classify_tx_action_response(&rec) {
         crate::ssp_relay::SspTxActionOutcome::Pending => Ok(json!({
             "status": "pending",
-            "action": rec.action,
-            "chain": rec.chain,
+            "action": crate::p2p::sanitize_terminal_text(&rec.action),
+            "chain": crate::p2p::sanitize_terminal_text(&rec.chain),
         })),
-        crate::ssp_relay::SspTxActionOutcome::ApprovedTxid(txid) => Ok(json!({
-            "status": "approved",
-            "txid": txid,
-            "broadcast": "phone",
-        })),
+        crate::ssp_relay::SspTxActionOutcome::ApprovedTxid(txid) => {
+            let _ = save_ssp_pending_proposal(wallet, &data_dir, None);
+            Ok(json!({
+                "status": "approved",
+                "txid": txid,
+                "broadcast": "phone",
+            }))
+        }
         crate::ssp_relay::SspTxActionOutcome::ApprovedRawTx(raw_tx) => {
+            let Some(proposal) = vault.pending_tx_proposal.as_ref() else {
+                return Err(RpcError::new(
+                    RPC_TRANSACTION_ERROR,
+                    "refusing to broadcast relay-returned signed transaction: no local pending SSP transaction proposal matches this response",
+                ));
+            };
+            proposal
+                .verify_signed_raw_tx(&raw_tx)
+                .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
             let txid = broadcast_ssp_signed_tx(
                 chainstate,
                 mempool,
@@ -16910,16 +17377,20 @@ fn rpc_ssppollaction<S: fluxd_storage::KeyValueStore>(
                 raw_tx,
             )
             .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+            let _ = save_ssp_pending_proposal(wallet, &data_dir, None);
             Ok(json!({
                 "status": "approved",
                 "txid": txid,
                 "broadcast": "local",
             }))
         }
-        crate::ssp_relay::SspTxActionOutcome::Rejected(reason) => Ok(json!({
-            "status": "rejected",
-            "reason": reason,
-        })),
+        crate::ssp_relay::SspTxActionOutcome::Rejected(reason) => {
+            let _ = save_ssp_pending_proposal(wallet, &data_dir, None);
+            Ok(json!({
+                "status": "rejected",
+                "reason": crate::p2p::sanitize_terminal_text(&reason),
+            }))
+        }
     }
 }
 
@@ -18170,6 +18641,7 @@ struct AirGapRedeemHints {
     by_outpoint: HashMap<OutPoint, Vec<u8>>,
     by_script_hash: HashMap<[u8; 20], Vec<u8>>,
     prevtx_overrides: HashMap<OutPoint, PrevoutInfo>,
+    prevtx_raw_overrides: HashMap<Hash256, String>,
 }
 
 fn parse_airgap_redeem_hints(
@@ -18306,7 +18778,7 @@ fn parse_airgap_redeem_hints(
                             }
                         };
                         hints.prevtx_overrides.insert(
-                            outpoint,
+                            outpoint.clone(),
                             PrevoutInfo {
                                 value,
                                 has_explicit_amount: true,
@@ -18314,6 +18786,38 @@ fn parse_airgap_redeem_hints(
                                 redeem_script,
                             },
                         );
+                    }
+                    if let Some(prev_tx_val) = obj
+                        .get("prevTxHex")
+                        .or_else(|| obj.get("prev_tx_hex"))
+                        .filter(|v| !v.is_null())
+                    {
+                        let prev_hex = prev_tx_val.as_str().ok_or_else(|| {
+                            RpcError::new(RPC_INVALID_PARAMETER, "prevTxHex must be a hex string")
+                        })?;
+                        let prev_raw = bytes_from_hex(prev_hex).ok_or_else(|| {
+                            RpcError::new(RPC_INVALID_PARAMETER, "prevTxHex must be valid hex")
+                        })?;
+                        let prev_tx = Transaction::consensus_decode(&prev_raw).map_err(|_| {
+                            RpcError::new(
+                                RPC_INVALID_PARAMETER,
+                                "prevTxHex failed transaction consensus decode",
+                            )
+                        })?;
+                        let actual_txid = prev_tx.txid().map_err(map_internal)?;
+                        if actual_txid != txid {
+                            return Err(RpcError::new(
+                                RPC_INVALID_PARAMETER,
+                                format!(
+                                    "prevTxHex txid {} does not match declared txid {}",
+                                    hash256_to_hex(&actual_txid),
+                                    hash256_to_hex(&txid)
+                                ),
+                            ));
+                        }
+                        hints
+                            .prevtx_raw_overrides
+                            .insert(txid, hex_bytes(&prev_raw));
                     }
                 } else {
                     return Err(RpcError::new(
@@ -18332,6 +18836,62 @@ fn parse_airgap_redeem_hints(
     }
 
     Ok(hints)
+}
+
+fn resolve_prev_tx_raw_hex<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    outpoint: &OutPoint,
+    raw_overrides: &HashMap<Hash256, String>,
+) -> Result<Option<String>, RpcError> {
+    if let Some(raw_hex) = raw_overrides.get(&outpoint.hash) {
+        return Ok(Some(raw_hex.clone()));
+    }
+    {
+        let guard = mempool
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "mempool lock poisoned"))?;
+        if let Some(entry) = guard.get(&outpoint.hash) {
+            return Ok(Some(hex_bytes(&entry.raw)));
+        }
+    }
+    if let Some(location) = chainstate
+        .tx_location(&outpoint.hash)
+        .map_err(map_internal)?
+    {
+        let bytes = chainstate
+            .read_block(location.block)
+            .map_err(map_read_block_error)?;
+        let block = Block::consensus_decode(&bytes).map_err(map_internal)?;
+        if let Some(tx) = block.transactions.get(location.index as usize) {
+            if tx.txid().map_err(map_internal)? == outpoint.hash {
+                let encoded = tx.consensus_encode().map_err(map_internal)?;
+                return Ok(Some(hex_bytes(&encoded)));
+            }
+        }
+    }
+    if let Some(utxo) = chainstate.utxo_entry(outpoint).map_err(map_internal)? {
+        if let Ok(height) = i32::try_from(utxo.height) {
+            if let Some(block_hash) = chainstate.height_hash(height).map_err(map_internal)? {
+                if let Some(location) = chainstate
+                    .block_location(&block_hash)
+                    .map_err(map_internal)?
+                {
+                    if let Ok(bytes) = chainstate.read_block(location) {
+                        if let Ok(block) = Block::consensus_decode(&bytes) {
+                            for tx in &block.transactions {
+                                if tx.txid().ok() == Some(outpoint.hash) {
+                                    let encoded = tx.consensus_encode().map_err(map_internal)?;
+                                    return Ok(Some(hex_bytes(&encoded)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn rpc_exportunsignedtx<S: fluxd_storage::KeyValueStore>(
@@ -18442,15 +19002,23 @@ fn rpc_exportunsignedtx<S: fluxd_storage::KeyValueStore>(
         }
     };
 
-    let branch_id = Some(crate::airgap_qr::local_consensus_branch_id(
-        chain_params.network,
-    ));
+    let next_height = chainstate
+        .best_block()
+        .map_err(map_internal)?
+        .map(|b| b.height.saturating_add(1))
+        .filter(|&h| h >= 0)
+        .unwrap_or_else(|| crate::airgap_qr::default_consensus_target_height(chain_params.network));
+    let (resolved_branch_id, _, effective_target_height) =
+        crate::airgap_qr::local_consensus_epoch_at_height(chain_params.network, Some(next_height));
+    let branch_id = Some(resolved_branch_id);
 
     let wallet_guard = wallet
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
 
     let mut inputs = Vec::with_capacity(tx.vin.len());
+    let mut prev_txs: Vec<String> = Vec::with_capacity(tx.vin.len());
+    let mut seen_prev_txids: HashSet<Hash256> = HashSet::with_capacity(tx.vin.len());
     for (idx, vin) in tx.vin.iter().enumerate() {
         let outpoint = &vin.prevout;
         let prevout = resolve_prevout_info(chainstate, mempool, outpoint, &hints.prevtx_overrides)?
@@ -18464,6 +19032,25 @@ fn rpc_exportunsignedtx<S: fluxd_storage::KeyValueStore>(
                     ),
                 )
             })?;
+
+        let prev_tx_hex = resolve_prev_tx_raw_hex(
+            chainstate,
+            mempool,
+            outpoint,
+            &hints.prevtx_raw_overrides,
+        )?
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_TRANSACTION_ERROR,
+                format!(
+                    "missing full previous transaction for input #{idx} ({}); offline cold signing requires embedded prev_txs (keep unpruned blocks, enable --txindex, or pass prevTxHex in redeem_scripts_json)",
+                    hash256_to_hex(&outpoint.hash)
+                ),
+            )
+        })?;
+        if seen_prev_txids.insert(outpoint.hash) {
+            prev_txs.push(prev_tx_hex);
+        }
 
         let is_p2sh = prevout.script_pubkey.len() == 23
             && prevout.script_pubkey[0] == 0xa9
@@ -18542,8 +19129,10 @@ fn rpc_exportunsignedtx<S: fluxd_storage::KeyValueStore>(
         version: crate::airgap_qr::FXPS_VERSION,
         network: crate::airgap_qr::AirGapEnvelope::network_str(chain_params.network).to_string(),
         consensus_branch_id: branch_id,
+        target_height: Some(effective_target_height),
         unsigned_tx_hex: canonical_raw_hex,
         inputs,
+        prev_txs,
         signed: false,
         change_output_indices,
     };
@@ -20188,6 +20777,7 @@ pub(crate) fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
     reject_absurd_fee: bool,
+    limit_free: bool,
     raw: Vec<u8>,
 ) -> Result<Hash256, RpcError> {
     const REJECT_INVALID: u8 = 0x10;
@@ -20256,7 +20846,7 @@ pub(crate) fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
         mempool_policy,
         tx,
         raw,
-        false,
+        limit_free,
     )
     .map_err(|err| match err.kind {
         MempoolErrorKind::MissingInput => RpcError::new(RPC_TRANSACTION_ERROR, "Missing inputs"),
@@ -20404,6 +20994,7 @@ fn rpc_sendrawtransaction<S: fluxd_storage::KeyValueStore>(
             chain_params,
             tx_announce,
             reject_absurd_fee,
+            false,
             raw,
         )?;
         Ok(Value::String(hash256_to_hex(&txid)))
@@ -34553,9 +35144,10 @@ mod tests {
 
         let _ = rpc_getnewaddress(&wallet, Vec::new()).expect("rpc");
 
-        let backup_path = temp_data_dir("fluxd-wallet-backup").join("wallet.bak");
-        let backup_string = backup_path.to_string_lossy().to_string();
-        rpc_backupwallet(&wallet, vec![json!(backup_string)]).expect("rpc");
+        let backup_dir = temp_data_dir("fluxd-wallet-backup");
+        std::fs::create_dir_all(&backup_dir).expect("create backup dir");
+        let backup_path = backup_dir.join("wallet.bak");
+        rpc_backupwallet(&wallet, vec![json!("wallet.bak")], Some(&backup_dir)).expect("rpc");
 
         let original =
             std::fs::read(data_dir.join(crate::wallet::WALLET_FILE_NAME)).expect("read wallet.dat");
@@ -34572,10 +35164,15 @@ mod tests {
 
         let dump_dir = temp_data_dir("fluxd-rpc-test-dumpwallet");
         std::fs::create_dir_all(&dump_dir).expect("create dump dir");
-        let dump_path = dump_dir.join("dumpwallet.txt");
+        let dump_path = std::fs::canonicalize(&dump_dir)
+            .expect("canon dump dir")
+            .join("dumpwallet.txt");
         let dump_string = dump_path.to_string_lossy().to_string();
 
-        let value = rpc_dumpwallet(&wallet, vec![json!(dump_string.clone())], &data_dir)
+        // Unconfigured export_dir must be refused.
+        assert!(rpc_dumpwallet(&wallet, vec![json!("dumpwallet.txt")], None).is_err());
+
+        let value = rpc_dumpwallet(&wallet, vec![json!("dumpwallet.txt")], Some(&dump_dir))
             .expect("rpc")
             .as_str()
             .expect("path string")
@@ -34600,8 +35197,8 @@ mod tests {
         rpc_importwallet(&chainstate, &wallet_b, vec![json!(dump_string)]).expect("rpc");
         assert_eq!(wallet_b.lock().expect("wallet lock").key_count(), 2);
 
-        let err = rpc_dumpwallet(&wallet, vec![json!(dump_path.to_string_lossy())], &data_dir)
-            .unwrap_err();
+        let err =
+            rpc_dumpwallet(&wallet, vec![json!("dumpwallet.txt")], Some(&dump_dir)).unwrap_err();
         assert_eq!(err.code, RPC_INVALID_PARAMETER);
         assert!(err.message.contains("Cannot overwrite existing file"));
     }
@@ -34629,10 +35226,12 @@ mod tests {
 
         let dump_dir = temp_data_dir("fluxd-rpc-test-dumpwallet-labels");
         std::fs::create_dir_all(&dump_dir).expect("create dump dir");
-        let dump_path = dump_dir.join("dumpwallet.txt");
+        let dump_path = std::fs::canonicalize(&dump_dir)
+            .expect("canon dump dir")
+            .join("dumpwallet.txt");
         let dump_string = dump_path.to_string_lossy().to_string();
 
-        let value = rpc_dumpwallet(&wallet, vec![json!(dump_string.clone())], &data_dir)
+        let value = rpc_dumpwallet(&wallet, vec![json!("dumpwallet.txt")], Some(&dump_dir))
             .expect("rpc")
             .as_str()
             .expect("path string")
@@ -34680,10 +35279,12 @@ mod tests {
 
         let dump_dir = temp_data_dir("fluxd-rpc-test-zexportwallet");
         std::fs::create_dir_all(&dump_dir).expect("create dump dir");
-        let dump_path = dump_dir.join("z_exportwallet.txt");
+        let dump_path = std::fs::canonicalize(&dump_dir)
+            .expect("canon dump dir")
+            .join("z_exportwallet.txt");
         let dump_string = dump_path.to_string_lossy().to_string();
 
-        let value = rpc_zexportwallet(&wallet, vec![json!(dump_string.clone())], &data_dir)
+        let value = rpc_zexportwallet(&wallet, vec![json!("z_exportwallet.txt")], Some(&dump_dir))
             .expect("rpc")
             .as_str()
             .expect("path string")
@@ -34694,7 +35295,8 @@ mod tests {
         assert!(contents.contains("secret-extended-key-regtest1"));
         assert!(contents.contains(&zaddr));
 
-        let err = rpc_zexportwallet(&wallet, vec![json!(dump_string)], &data_dir).unwrap_err();
+        let err = rpc_zexportwallet(&wallet, vec![json!("z_exportwallet.txt")], Some(&dump_dir))
+            .unwrap_err();
         assert_eq!(err.code, RPC_INVALID_PARAMETER);
         assert!(err.message.contains("Cannot overwrite existing file"));
     }
@@ -40925,7 +41527,7 @@ fn require_spent_index<S: fluxd_storage::KeyValueStore>(
 }
 
 fn write_cookie(path: &Path, user: &str, pass: &str) -> Result<(), String> {
-    let contents = format!("{user}:{pass}");
+    let contents = zeroize::Zeroizing::new(format!("{user}:{pass}"));
     crate::wallet::write_private_file_atomic(path, contents.as_bytes())
         .map_err(|err| err.to_string())
 }
@@ -40975,6 +41577,101 @@ async fn write_http_response(
         .map_err(|err| err.to_string())
 }
 
+enum RpcHttpReadError {
+    Unauthorized,
+    HttpError {
+        status: &'static str,
+        body: &'static str,
+        retry_after_secs: Option<u64>,
+    },
+    Io(String),
+}
+
+fn validate_rpc_http_security(
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    bound_addr: SocketAddr,
+) -> Result<(), (&'static str, &'static str)> {
+    // 1. Validate Host header against local/bound allowlist to block DNS rebinding.
+    let host = headers.get("host").map(String::as_str);
+    crate::dashboard::validate_dashboard_host_header(host, bound_addr)?;
+
+    // 2. Reject cross-site Sec-Fetch-Site and cross-site / null Origin headers.
+    if let Some(site) = headers.get("sec-fetch-site") {
+        if site.trim().eq_ignore_ascii_case("cross-site") {
+            return Err(("403 Forbidden", "cross-site RPC request rejected"));
+        }
+    }
+    if let Some(raw_origin) = headers.get("origin") {
+        let trimmed = raw_origin.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+            return Err(("403 Forbidden", "cross-site Origin rejected"));
+        }
+        let authority = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .filter(|a| !a.is_empty())
+            .ok_or(("403 Forbidden", "invalid Origin header"))?;
+        if crate::dashboard::validate_dashboard_host_header(Some(authority), bound_addr).is_err() {
+            return Err(("403 Forbidden", "cross-site Origin rejected"));
+        }
+        if let Some(host_val) = host {
+            if !authority.eq_ignore_ascii_case(host_val.trim()) {
+                return Err(("403 Forbidden", "cross-origin RPC request rejected"));
+            }
+        }
+    }
+
+    // 3. Reject browser-form Content-Type values on JSON-RPC POST requests and require
+    //    `application/json` when any browser Origin / Sec-Fetch-* header is present.
+    let is_daemon_get = path.starts_with("/daemon/") && method.eq_ignore_ascii_case("GET");
+    if !is_daemon_get {
+        let has_browser_headers = headers
+            .keys()
+            .any(|k| k == "origin" || k.starts_with("sec-fetch-"));
+        match headers.get("content-type") {
+            Some(ct) => {
+                let media_type = ct
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(
+                    media_type.as_str(),
+                    "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+                ) {
+                    return Err((
+                        "415 Unsupported Media Type",
+                        "browser form Content-Type is not allowed for JSON-RPC; use application/json",
+                    ));
+                }
+                if !matches!(
+                    media_type.as_str(),
+                    "application/json" | "application/json-rpc" | "application/jsonrequest"
+                ) {
+                    return Err((
+                        "415 Unsupported Media Type",
+                        "Content-Type must be application/json",
+                    ));
+                }
+            }
+            None => {
+                if has_browser_headers {
+                    return Err((
+                        "415 Unsupported Media Type",
+                        "Content-Type: application/json is required for browser requests",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Result<HttpRequest, String> {
     read_http_request_with_timeout_and_auth(stream, RPC_READ_TIMEOUT, None).await
@@ -40988,30 +41685,70 @@ async fn read_http_request_with_timeout(
     read_http_request_with_timeout_and_auth(stream, read_timeout, None).await
 }
 
+#[cfg(test)]
 async fn read_http_request_with_timeout_and_auth(
     stream: &mut tokio::net::TcpStream,
     read_timeout: Duration,
     auth: Option<&RpcAuth>,
 ) -> Result<HttpRequest, String> {
-    let deadline = TokioInstant::now() + read_timeout;
+    read_http_request_guarded(
+        stream,
+        read_timeout,
+        read_timeout,
+        auth,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(|err| match err {
+        RpcHttpReadError::Unauthorized => "unauthorized".to_string(),
+        RpcHttpReadError::HttpError { body, .. } => body.to_string(),
+        RpcHttpReadError::Io(msg) => msg,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_http_request_guarded(
+    stream: &mut tokio::net::TcpStream,
+    header_timeout: Duration,
+    body_timeout: Duration,
+    auth: Option<&RpcAuth>,
+    bound_addr: Option<SocketAddr>,
+    peer_ip: Option<IpAddr>,
+    auth_limiter: Option<&RpcAuthRateLimiter>,
+    mut preauth_permit: Option<crate::electrum::PerIpConnPermit>,
+) -> Result<HttpRequest, RpcHttpReadError> {
+    if let (Some(limiter), Some(ip)) = (auth_limiter, peer_ip) {
+        if let Some(remaining) = limiter.check_locked_at(ip, Instant::now()) {
+            return Err(RpcHttpReadError::HttpError {
+                status: "429 Too Many Requests",
+                body: "too many failed authentication attempts; retry later",
+                retry_after_secs: Some(remaining.as_secs().max(1)),
+            });
+        }
+    }
+
+    let header_deadline = TokioInstant::now() + header_timeout;
     let mut buffer = Vec::new();
     let mut temp = [0u8; 4096];
     let mut header_end = None;
     loop {
         if let Some(pos) = find_header_end(&buffer) {
             if pos > MAX_HTTP_HEADER_BYTES {
-                return Err("http headers too large".to_string());
+                return Err(RpcHttpReadError::Io("http headers too large".to_string()));
             }
             header_end = Some(pos);
             break;
         }
         if buffer.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err("http headers too large".to_string());
+            return Err(RpcHttpReadError::Io("http headers too large".to_string()));
         }
-        let read = timeout_at(deadline, stream.read(&mut temp))
+        let read = timeout_at(header_deadline, stream.read(&mut temp))
             .await
-            .map_err(|_| "rpc read timed out".to_string())?
-            .map_err(|err| err.to_string())?;
+            .map_err(|_| RpcHttpReadError::Io("rpc read timed out".to_string()))?
+            .map_err(|err| RpcHttpReadError::Io(err.to_string()))?;
         if read == 0 {
             break;
         }
@@ -41019,18 +41756,19 @@ async fn read_http_request_with_timeout_and_auth(
             .saturating_add(4096)
             .saturating_sub(buffer.len());
         if read > allowed {
-            return Err("http headers too large".to_string());
+            return Err(RpcHttpReadError::Io("http headers too large".to_string()));
         }
         buffer.extend_from_slice(&temp[..read]);
     }
 
-    let header_end = header_end.ok_or_else(|| "invalid http request".to_string())?;
+    let header_end =
+        header_end.ok_or_else(|| RpcHttpReadError::Io("invalid http request".to_string()))?;
     let header_bytes = &buffer[..header_end];
     let mut headers = HashMap::new();
     let mut lines = header_bytes.split(|byte| *byte == b'\n');
     let request_line = lines
         .next()
-        .ok_or_else(|| "invalid http request".to_string())?;
+        .ok_or_else(|| RpcHttpReadError::Io("invalid http request".to_string()))?;
     let request_line = String::from_utf8_lossy(request_line);
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -41046,10 +41784,22 @@ async fn read_http_request_with_timeout_and_auth(
             continue;
         }
         if headers.len() >= MAX_HTTP_HEADERS {
-            return Err("too many http headers".to_string());
+            return Err(RpcHttpReadError::Io("too many http headers".to_string()));
         }
         if let Some((key, value)) = line.split_once(':') {
             headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    // Reject cross-site requests, DNS-rebinding Host headers, and browser-form Content-Types
+    // BEFORE checking credentials or reading up to MAX_REQUEST_BYTES of request body.
+    if let Some(bound) = bound_addr {
+        if let Err((status, body)) = validate_rpc_http_security(&method, &path, &headers, bound) {
+            return Err(RpcHttpReadError::HttpError {
+                status,
+                body,
+                retry_after_secs: None,
+            });
         }
     }
 
@@ -41057,29 +41807,43 @@ async fn read_http_request_with_timeout_and_auth(
     // so unauthenticated clients cannot force multi-megabyte allocations or body reads.
     if let Some(auth) = auth {
         if !auth.check(headers.get("authorization").map(|v| v.as_str())) {
-            return Err("unauthorized".to_string());
+            if let (Some(limiter), Some(ip)) = (auth_limiter, peer_ip) {
+                let delay = limiter.record_failure_at(ip, Instant::now());
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            return Err(RpcHttpReadError::Unauthorized);
         }
+        if let (Some(limiter), Some(ip)) = (auth_limiter, peer_ip) {
+            limiter.record_success(ip);
+        }
+        // Authentication succeeded: release the per-IP pre-auth connection slot before reading body.
+        let _ = preauth_permit.take();
     }
 
+    let body_deadline = TokioInstant::now() + body_timeout;
     let mut body = buffer[header_end..].to_vec();
     let content_length = match headers.get("content-length") {
         Some(raw) => raw
             .parse::<usize>()
-            .map_err(|_| "invalid content-length".to_string())?,
+            .map_err(|_| RpcHttpReadError::Io("invalid content-length".to_string()))?,
         None => body.len(),
     };
     if content_length > MAX_REQUEST_BYTES {
-        return Err("request too large".to_string());
+        return Err(RpcHttpReadError::Io("request too large".to_string()));
     }
     while body.len() < content_length {
         let remaining = content_length - body.len();
         let to_read = remaining.min(temp.len());
-        let read = timeout_at(deadline, stream.read(&mut temp[..to_read]))
+        let read = timeout_at(body_deadline, stream.read(&mut temp[..to_read]))
             .await
-            .map_err(|_| "rpc read timed out".to_string())?
-            .map_err(|err| err.to_string())?;
+            .map_err(|_| RpcHttpReadError::Io("rpc read timed out".to_string()))?
+            .map_err(|err| RpcHttpReadError::Io(err.to_string()))?;
         if read == 0 {
-            return Err("unexpected eof reading request body".to_string());
+            return Err(RpcHttpReadError::Io(
+                "unexpected eof reading request body".to_string(),
+            ));
         }
         body.extend_from_slice(&temp[..read]);
     }
@@ -41158,6 +41922,19 @@ fn build_unauthorized() -> Vec<u8> {
 
 fn build_forbidden() -> Vec<u8> {
     build_response("403 Forbidden", "text/plain", "forbidden")
+}
+
+fn build_too_many_requests(retry_after_secs: Option<u64>, body: &str) -> Vec<u8> {
+    let mut response = String::new();
+    response.push_str("HTTP/1.1 429 Too Many Requests\r\n");
+    if let Some(secs) = retry_after_secs {
+        response.push_str(&format!("Retry-After: {secs}\r\n"));
+    }
+    response.push_str("Content-Type: text/plain\r\n");
+    response.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    response.push_str("Connection: close\r\n\r\n");
+    response.push_str(body);
+    response.into_bytes()
 }
 
 fn build_service_unavailable() -> Vec<u8> {
@@ -41779,6 +42556,7 @@ mod hardening_tests {
             miner_address: None,
             chain_params: params,
             data_dir: data_dir.clone(),
+            export_dir: None,
             params_dir: data_dir.clone(),
             net_totals: Arc::new(NetTotals::default()),
             peer_registry: Arc::new(PeerRegistry::default()),
@@ -41932,22 +42710,47 @@ mod hardening_tests {
         let dir = super::tests::temp_data_dir("fluxd-rpc-auth-compat");
         fs::create_dir_all(&dir).expect("mkdir");
 
-        // Default mode writes both rpc.cookie and .cookie with identical credentials.
-        let auth = load_or_create_auth(None, None, &dir, None).expect("default auth");
-        let primary = fs::read_to_string(dir.join(RPC_COOKIE_FILE)).expect("rpc.cookie");
-        let standard = fs::read_to_string(dir.join(STANDARD_RPC_COOKIE_FILE)).expect(".cookie");
-        assert_eq!(primary, standard);
-        assert_eq!(primary, format!("{}:{}", auth.user, auth.pass));
+        // Default mode writes both rpc.cookie and .cookie with identical fresh credentials and
+        // removes them on guard drop.
+        {
+            let (auth, guard) = load_or_create_auth(None, None, &dir, None).expect("default auth");
+            assert!(guard.is_some());
+            let primary = fs::read_to_string(dir.join(RPC_COOKIE_FILE)).expect("rpc.cookie");
+            let standard = fs::read_to_string(dir.join(STANDARD_RPC_COOKIE_FILE)).expect(".cookie");
+            assert_eq!(primary, standard);
+            assert_eq!(primary, format!("{}:{}", auth.user, auth.pass));
 
-        // Override path (relative) resolves inside data_dir.
-        let custom_auth =
-            load_or_create_auth(None, None, &dir, Some(Path::new("run/custom.cookie")))
-                .expect("override auth");
-        let custom_contents = fs::read_to_string(dir.join("run/custom.cookie")).expect("custom");
-        assert_eq!(
-            custom_contents,
-            format!("{}:{}", custom_auth.user, custom_auth.pass)
+            // Subsequent startup MUST rotate and never reuse the prior cookie.
+            let (auth2, guard2) =
+                load_or_create_auth(None, None, &dir, None).expect("second startup auth");
+            assert_ne!(
+                auth.pass, auth2.pass,
+                "startup must mint a fresh random cookie"
+            );
+            let primary2 = fs::read_to_string(dir.join(RPC_COOKIE_FILE)).expect("rpc.cookie 2");
+            assert_eq!(primary2, format!("{}:{}", auth2.user, auth2.pass));
+            drop(guard2);
+            drop(guard);
+        }
+        assert!(
+            !dir.join(RPC_COOKIE_FILE).exists() && !dir.join(STANDARD_RPC_COOKIE_FILE).exists(),
+            "cookie files must be removed on clean shutdown guard drop"
         );
+
+        // Override path (relative) resolves inside data_dir and cleans up on drop.
+        {
+            let (custom_auth, custom_guard) =
+                load_or_create_auth(None, None, &dir, Some(Path::new("run/custom.cookie")))
+                    .expect("override auth");
+            assert!(custom_guard.is_some());
+            let custom_contents =
+                fs::read_to_string(dir.join("run/custom.cookie")).expect("custom");
+            assert_eq!(
+                custom_contents,
+                format!("{}:{}", custom_auth.user, custom_auth.pass)
+            );
+        }
+        assert!(!dir.join("run/custom.cookie").exists());
 
         // fluxd.json guard writes {address, pid, rpcport} and removes on Drop.
         let info_path = dir.join("run/fluxd.json");
@@ -42070,19 +42873,12 @@ mod hardening_tests {
             24
         );
 
-        // 4. backupwallet blocks traversal and overwrite.
-        assert!(rpc_backupwallet(&wallet, vec![json!("../escape.dat")]).is_err());
-        let first_bak = data_dir.join("safe.bak");
-        rpc_backupwallet(
-            &wallet,
-            vec![json!(first_bak.to_string_lossy().to_string())],
-        )
-        .expect("first backup");
-        assert!(rpc_backupwallet(
-            &wallet,
-            vec![json!(first_bak.to_string_lossy().to_string())]
-        )
-        .is_err());
+        // 4. backupwallet blocks traversal, path separators, and overwrite, confining to backups dir.
+        assert!(rpc_backupwallet(&wallet, vec![json!("../escape.dat")], None).is_err());
+        assert!(rpc_backupwallet(&wallet, vec![json!("sub/escape.dat")], None).is_err());
+        rpc_backupwallet(&wallet, vec![json!("safe.bak")], None).expect("first backup");
+        assert!(data_dir.join("backups").join("safe.bak").exists());
+        assert!(rpc_backupwallet(&wallet, vec![json!("safe.bak")], None).is_err());
 
         let _ = fs::remove_dir_all(&data_dir);
     }
@@ -42472,6 +43268,7 @@ mod hardening_tests {
             miner_address: None,
             chain_params: params,
             data_dir: data_dir.clone(),
+            export_dir: None,
             params_dir: data_dir.clone(),
             net_totals: Arc::new(NetTotals::default()),
             peer_registry: Arc::new(PeerRegistry::default()),
@@ -42869,6 +43666,7 @@ mod hardening_tests {
             miner_address: None,
             chain_params: params,
             data_dir: data_dir.clone(),
+            export_dir: None,
             params_dir: data_dir.clone(),
             net_totals: Arc::new(NetTotals::default()),
             peer_registry: Arc::new(PeerRegistry::default()),
@@ -43546,11 +44344,18 @@ mod hardening_tests {
         let inh_mature_addr = inh_mature["address"].as_str().unwrap().to_string();
         let inh_mature_spk = bytes_from_hex(inh_mature["scriptPubKey"].as_str().unwrap()).unwrap();
 
-        // 3. Create a clawback vault (delay_blocks = 100 -> unlock_locktime = 100).
+        // 3. Create a clawback vault (delay_blocks = 100 -> unlock_locktime = 100, explicit hot opt-in).
         let claw = rpc_createpqclawbackvault(
             &chainstate,
             &wallet,
-            vec![json!(100), Value::Null, Value::Null, json!("treasury-claw")],
+            vec![
+                json!(100),
+                Value::Null,
+                Value::Null,
+                json!("treasury-claw"),
+                Value::Null,
+                json!(true),
+            ],
             &params,
         )
         .expect("createpqclawbackvault");
@@ -43899,7 +44704,14 @@ mod hardening_tests {
         let claw = rpc_createpqclawbackvault(
             &chainstate,
             &wallet_a,
-            vec![json!(2u64), Value::Null, Value::Null, json!("claw-fresh")],
+            vec![
+                json!(2u64),
+                Value::Null,
+                Value::Null,
+                json!("claw-fresh"),
+                Value::Null,
+                json!(true),
+            ],
             &params,
         )
         .expect("create clawback vault");
@@ -44235,8 +45047,9 @@ mod hardening_tests {
 
         // 1. Plaintext backup writes wallet.bak AND all sibling vault backups atomically with 0600!
         let backup_dir = super::tests::temp_data_dir("fluxd-wallet-sibling-backup");
+        fs::create_dir_all(&backup_dir).unwrap();
         let backup_1 = backup_dir.join("wallet1.bak");
-        let res1 = rpc_backupwallet(&wallet, vec![json!(backup_1.to_string_lossy().to_string())])
+        let res1 = rpc_backupwallet(&wallet, vec![json!("wallet1.bak")], Some(&backup_dir))
             .expect("backupwallet 1");
         assert_eq!(res1, Value::Null);
 
@@ -44257,9 +45070,7 @@ mod hardening_tests {
         }
 
         // Refuses overwrite if backup or sibling already exists.
-        assert!(
-            rpc_backupwallet(&wallet, vec![json!(backup_1.to_string_lossy().to_string())]).is_err()
-        );
+        assert!(rpc_backupwallet(&wallet, vec![json!("wallet1.bak")], Some(&backup_dir)).is_err());
 
         // 2. Encrypt wallet -> seals vault secrets at rest; second backup preserves encrypted state!
         wallet
@@ -44271,7 +45082,7 @@ mod hardening_tests {
         assert!(sealed_tl.contains("enc:v1:"));
 
         let backup_2 = backup_dir.join("wallet2.bak");
-        rpc_backupwallet(&wallet, vec![json!(backup_2.to_string_lossy().to_string())])
+        rpc_backupwallet(&wallet, vec![json!("wallet2.bak")], Some(&backup_dir))
             .expect("backupwallet encrypted");
         let backed_tl = fs::read_to_string(sibling_backup_path(
             &backup_2,
@@ -45073,13 +45884,24 @@ mod hardening_tests {
         let mainnet_params = fluxd_consensus::params::chain_params(Network::Mainnet);
 
         // Unbootstrapped Mainnet node (best_block=0, best_header=0) must refuse clawback creation
-        // unless allow_unsynced=true is explicitly passed.
-        let err =
-            rpc_createpqclawbackvault(&chainstate, &wallet, vec![json!(144)], &mainnet_params)
-                .expect_err("unsynced mainnet node must refuse clawback creation");
+        // unless allow_unsynced=true is explicitly passed (tested with hot-key opt-in so sync guard triggers).
+        let err = rpc_createpqclawbackvault(
+            &chainstate,
+            &wallet,
+            vec![
+                json!(144),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                json!(true),
+            ],
+            &mainnet_params,
+        )
+        .expect_err("unsynced mainnet node must refuse clawback creation");
         assert_eq!(err.code, RPC_CLIENT_IN_INITIAL_DOWNLOAD);
 
-        // Explicit allow_unsynced=true override succeeds and reports bestHeaderHeight.
+        // Explicit allow_unsynced=true + allow_hot_emergency_key=true override succeeds and reports bestHeaderHeight.
         let ok = rpc_createpqclawbackvault(
             &chainstate,
             &wallet,
@@ -45088,6 +45910,7 @@ mod hardening_tests {
                 Value::Null,
                 Value::Null,
                 Value::Null,
+                json!(true),
                 json!(true),
             ],
             &mainnet_params,
@@ -45651,7 +46474,14 @@ mod hardening_tests {
         let claw = rpc_createpqclawbackvault(
             &chainstate,
             &wallet,
-            vec![json!(1u64), Value::Null, Value::Null, json!("m12-claw")],
+            vec![
+                json!(1u64),
+                Value::Null,
+                Value::Null,
+                json!("m12-claw"),
+                Value::Null,
+                json!(true),
+            ],
             &params,
         )
         .expect("create clawback");
@@ -46443,11 +47273,8 @@ mod hardening_tests {
         let bak_dir = super::tests::temp_data_dir("fluxd-cl9-backup");
         fs::create_dir_all(&bak_dir).unwrap();
         let bak_target = bak_dir.join("wallet-full.bak");
-        rpc_backupwallet(
-            &wallet,
-            vec![json!(bak_target.to_string_lossy().to_string())],
-        )
-        .expect("backupwallet with coin_control and pq backups");
+        rpc_backupwallet(&wallet, vec![json!("wallet-full.bak")], Some(&bak_dir))
+            .expect("backupwallet with coin_control and pq backups");
         let cc_bak = sibling_backup_path(&bak_target, crate::coin_control::COIN_CONTROL_FILE_NAME);
         assert!(cc_bak.exists(), "coin_control.json sibling backup missing");
         assert_eq!(
@@ -46502,6 +47329,309 @@ mod hardening_tests {
         assert!(size_err_2.message.contains("exceeds maximum allowed size"));
 
         let _ = fs::remove_dir_all(&bak_dir);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn security_audit_pr4_rpc_m17_m20_m22_cl19_dl1_to_dl4_and_ssp_guards() {
+        let (chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let mut mempool_policy = MempoolPolicy::standard(1_000, true);
+        mempool_policy.limit_free_relay_kb_per_minute = 0;
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let mempool_flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(8);
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
+
+        // 1. M20: load_or_create_auth ALWAYS rotates .cookie on every startup (never reusing a
+        //    pre-existing file) and removes cookie files on drop.
+        let cookie_dir = super::tests::temp_data_dir("fluxd-m20-cookie");
+        fs::create_dir_all(&cookie_dir).unwrap();
+        let dot_cookie = cookie_dir.join(STANDARD_RPC_COOKIE_FILE);
+        fs::write(&dot_cookie, "__cookie__:stale-preexisting-cookie\n").unwrap();
+        let (auth1, guard1) =
+            load_or_create_auth(None, None, &cookie_dir, None).expect("first auth");
+        let fresh1 = fs::read_to_string(&dot_cookie).expect("read rotated cookie");
+        assert_ne!(
+            fresh1.trim(),
+            "__cookie__:stale-preexisting-cookie",
+            "startup must never reuse a pre-existing .cookie"
+        );
+        drop(auth1);
+        drop(guard1);
+        assert!(
+            !dot_cookie.exists(),
+            "RpcCookieGuard drop must remove .cookie on clean shutdown"
+        );
+        let _ = fs::remove_dir_all(&cookie_dir);
+
+        // 2. M22: dumpwallet / z_exportwallet require export_dir, backupwallet confines to
+        //    <data_dir>/backups or export_dir, all reject traversal/symlinks, and dumpwallet
+        //    percent-encodes shell metacharacters in labels.
+        assert!(rpc_dumpwallet(&wallet, vec![json!("out.dump")], None).is_err());
+        assert!(rpc_zexportwallet(&wallet, vec![json!("out.dump")], None).is_err());
+        assert!(rpc_backupwallet(&wallet, vec![json!("../escape.bak")], None).is_err());
+        assert!(rpc_backupwallet(&wallet, vec![json!("/tmp/abs.bak")], None).is_err());
+        assert!(rpc_backupwallet(&wallet, vec![json!("wallet.bak")], None).is_ok());
+        assert!(
+            data_dir.join("backups").join("wallet.bak").is_file(),
+            "backupwallet without export_dir must confine backup inside <data_dir>/backups"
+        );
+        // Refuses overwriting an existing backup file.
+        assert!(rpc_backupwallet(&wallet, vec![json!("wallet.bak")], None).is_err());
+
+        let export_dir = super::tests::temp_data_dir("fluxd-m22-export");
+        fs::create_dir_all(&export_dir).unwrap();
+        for bad_name in [
+            "../escape.dump",
+            "/tmp/abs.dump",
+            "sub/dir.dump",
+            "sub\\dir.dump",
+            ".",
+            "..",
+            "",
+        ] {
+            assert!(
+                rpc_dumpwallet(&wallet, vec![json!(bad_name)], Some(&export_dir)).is_err(),
+                "must reject unsafe export filename: {bad_name:?}"
+            );
+            assert!(
+                rpc_backupwallet(&wallet, vec![json!(bad_name)], Some(&export_dir)).is_err(),
+                "must reject unsafe backup filename: {bad_name:?}"
+            );
+        }
+        // Label containing shell metacharacters must be percent-encoded in dumpwallet output.
+        let addr_str = wallet.lock().unwrap().generate_new_address(true).unwrap();
+        let addr_spk = address_to_script_pubkey(&addr_str, params.network).unwrap();
+        wallet
+            .lock()
+            .unwrap()
+            .set_label_for_script_pubkey(addr_spk, "$(whoami);`id`|cat&'\"<>\\".to_string())
+            .unwrap();
+        let dumped = rpc_dumpwallet(&wallet, vec![json!("safe.dump")], Some(&export_dir))
+            .expect("dumpwallet into export_dir");
+        let dump_path = PathBuf::from(dumped.as_str().expect("dumpwallet returns filename string"));
+        let dump_body = fs::read_to_string(&dump_path).unwrap();
+        assert!(
+            !dump_body.contains("$(whoami)")
+                && !dump_body.contains("`id`")
+                && dump_body.contains("%24%28whoami%29"),
+            "dumped wallet label must percent-encode shell metacharacters"
+        );
+        let _ = fs::remove_dir_all(&export_dir);
+
+        // 3. C-L19: createpqclawbackvault refuses hot emergency key generation by default,
+        //    requiring either an external emergency_pubkey or explicit allow_hot_emergency_key=true.
+        let hot_refused = rpc_createpqclawbackvault(
+            &chainstate,
+            &wallet,
+            vec![
+                json!(10),
+                Value::Null,
+                Value::Null,
+                json!("cb"),
+                json!(true),
+            ],
+            &params,
+        )
+        .expect_err("must require external emergency_pubkey or explicit allow_hot_emergency_key");
+        assert!(hot_refused.message.contains("allow_hot_emergency_key"));
+        let hot_opt_in = rpc_createpqclawbackvault(
+            &chainstate,
+            &wallet,
+            vec![
+                json!(10),
+                Value::Null,
+                Value::Null,
+                json!("cb"),
+                json!(true),
+                json!(true),
+            ],
+            &params,
+        )
+        .expect("explicit allow_hot_emergency_key=true succeeds");
+        assert_eq!(hot_opt_in["externalEmergency"], json!(false));
+
+        // 4. D-L1: JSON-RPC HTTP security rejects cross-site Origin / Sec-Fetch-Site, bad Host,
+        //    and browser-form Content-Type values while allowing valid JSON-RPC calls.
+        let bound: SocketAddr = "127.0.0.1:16124".parse().unwrap();
+        let mut ok_headers = HashMap::new();
+        ok_headers.insert("host".to_string(), "127.0.0.1:16124".to_string());
+        ok_headers.insert("content-type".to_string(), "application/json".to_string());
+        assert!(validate_rpc_http_security("POST", "/", &ok_headers, bound).is_ok());
+
+        // Bare curl (no Content-Type, no Origin/Sec-Fetch-*) still allowed.
+        let mut bare_curl = HashMap::new();
+        bare_curl.insert("host".to_string(), "127.0.0.1:16124".to_string());
+        assert!(validate_rpc_http_security("POST", "/", &bare_curl, bound).is_ok());
+
+        // Cross-site Origin rejected.
+        let mut bad_origin = ok_headers.clone();
+        bad_origin.insert("origin".to_string(), "https://evil.example".to_string());
+        assert!(validate_rpc_http_security("POST", "/", &bad_origin, bound).is_err());
+
+        // Sec-Fetch-Site: cross-site rejected.
+        let mut bad_fetch = ok_headers.clone();
+        bad_fetch.insert("sec-fetch-site".to_string(), "cross-site".to_string());
+        assert!(validate_rpc_http_security("POST", "/", &bad_fetch, bound).is_err());
+
+        // DNS rebinding Host rejected.
+        let mut bad_host = ok_headers.clone();
+        bad_host.insert("host".to_string(), "rebind.evil.example:16124".to_string());
+        assert!(validate_rpc_http_security("POST", "/", &bad_host, bound).is_err());
+
+        // Browser form Content-Types rejected.
+        for bad_ct in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=abc",
+        ] {
+            let mut h = ok_headers.clone();
+            h.insert("content-type".to_string(), bad_ct.to_string());
+            assert!(
+                validate_rpc_http_security("POST", "/", &h, bound).is_err(),
+                "must reject browser form Content-Type: {bad_ct}"
+            );
+        }
+        // Absent Content-Type with browser Sec-Fetch-* header rejected.
+        let mut browser_no_ct = bare_curl.clone();
+        browser_no_ct.insert("sec-fetch-mode".to_string(), "cors".to_string());
+        assert!(validate_rpc_http_security("POST", "/", &browser_no_ct, bound).is_err());
+
+        // 5. D-L2: Deprecated IPv4-compatible `::127.0.0.1` is NOT treated as loopback,
+        //    while RFC 4291 IPv4-mapped `::ffff:127.0.0.1` IS.
+        let allow = RpcAllowList::from_allow_ips(&[]).expect("default allowlist");
+        let compat_v6: IpAddr = "::127.0.0.1".parse().unwrap();
+        let mapped_v6: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(
+            !allow.allows(compat_v6),
+            "deprecated IPv4-compatible ::127.0.0.1 must NOT bypass RPC allowlist"
+        );
+        assert!(allow.allows(mapped_v6));
+
+        // 6. D-L3: Per-IP auth rate limiter delays and locks out after repeated failures.
+        let limiter = RpcAuthRateLimiter::default();
+        let attacker: IpAddr = "203.0.113.99".parse().unwrap();
+        let now = Instant::now();
+        assert!(limiter.check_locked_at(attacker, now).is_none());
+        for _ in 0..RPC_AUTH_FAIL_LOCKOUT_THRESHOLD {
+            let delay = limiter.record_failure_at(attacker, now);
+            assert!(delay.as_millis() > 0);
+        }
+        assert!(
+            limiter.check_locked_at(attacker, now).is_some(),
+            "repeated failed RPC auth attempts must trigger temporary IP lockout"
+        );
+        limiter.record_success(attacker);
+        assert!(limiter.check_locked_at(attacker, now).is_none());
+
+        // 7. M17: submit_raw_transaction with limit_free=true enforces relay fee floor
+        //    (rejecting zero-fee non-priority tx from Electrum/Esplora).
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x59u8; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
+        let spk = p2pkh_script_pubkey(&hash160(&pk));
+        let prev_op = OutPoint {
+            hash: [0x61; 32],
+            index: 0,
+        };
+        let mut ub = fluxd_storage::WriteBatch::new();
+        ub.put(
+            fluxd_storage::Column::Utxo,
+            fluxd_chainstate::utxo::OutPointKey::new(&prev_op).as_bytes(),
+            fluxd_chainstate::utxo::UtxoEntry {
+                value: 100_000,
+                script_pubkey: spk.clone(),
+                height: 0,
+                is_coinbase: false,
+            }
+            .encode(),
+        );
+        chainstate.commit_batch(ub).unwrap();
+        let mut free_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: prev_op,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 100_000, // 0 fee!
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let sh = signature_hash(
+            &free_tx,
+            Some(0),
+            &spk,
+            100_000,
+            SighashType(SIGHASH_ALL),
+            0,
+        )
+        .unwrap();
+        let mut sig = secp.sign_ecdsa(&Message::from_digest(sh), &sk);
+        sig.normalize_s();
+        let mut sig_bytes = sig.serialize_der().to_vec();
+        sig_bytes.push(SIGHASH_ALL as u8);
+        let mut ss = Vec::new();
+        ss.push(sig_bytes.len() as u8);
+        ss.extend_from_slice(&sig_bytes);
+        ss.push(pk.len() as u8);
+        ss.extend_from_slice(&pk);
+        free_tx.vin[0].script_sig = ss;
+        let free_raw = free_tx.consensus_encode().unwrap();
+        let free_err = submit_raw_transaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &params,
+            &tx_announce,
+            true,
+            true, // limit_free=true (Electrum/Esplora path)
+            free_raw.clone(),
+        )
+        .expect_err("limit_free=true must reject zero-fee tx when free-relay budget is 0");
+        assert!(
+            free_err.message.to_ascii_lowercase().contains("fee")
+                || free_err.message.to_ascii_lowercase().contains("priority")
+                || free_err.message.to_ascii_lowercase().contains("free"),
+            "unexpected error: {}",
+            free_err.message
+        );
+        // Authenticated JSON-RPC path (limit_free=false) still accepts the exact same tx.
+        let rpc_txid = submit_raw_transaction(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &params,
+            &tx_announce,
+            true,
+            false, // limit_free=false (authenticated JSON-RPC path)
+            free_raw,
+        )
+        .expect("limit_free=false (authenticated RPC) accepts local zero-fee tx");
+        assert_eq!(rpc_txid, free_tx.txid().unwrap());
+
         let _ = fs::remove_dir_all(&data_dir);
     }
 }
