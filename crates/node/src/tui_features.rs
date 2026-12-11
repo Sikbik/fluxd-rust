@@ -12,9 +12,9 @@ use fluxd_storage::KeyValueStore;
 
 use crate::mempool::{Mempool, MempoolPolicy};
 use crate::pq_timelock::{
-    expired_vault_warning, is_timelock_expired, scan_mempool_for_vault_alerts, LocktimeKind,
-    PqTimelockVaultKind, PqTimelockVaultRecord, PqTimelockVaultStore, PqVaultSpendAlert,
-    TimelockSpendBranch,
+    expired_vault_warning, is_timelock_expired, scan_mempool_snapshot_for_vault_alerts,
+    snapshot_mempool_for_vault_alerts, LocktimeKind, PqTimelockVaultKind, PqTimelockVaultRecord,
+    PqTimelockVaultStore, PqVaultSpendAlert, TimelockSpendBranch,
 };
 use crate::tx_sim::{
     decode_sim_transaction, simulate_decoded_transaction_with_options, SimMempoolSnapshot,
@@ -120,8 +120,12 @@ pub(crate) fn load_timelock_snapshot(
 
     let mut alerts = Vec::new();
     if let Some(mp_mutex) = mempool {
-        if let Ok(mp) = mp_mutex.lock() {
-            alerts = scan_mempool_for_vault_alerts(&store.vaults, &mp, |_| None);
+        let snapshot = mp_mutex
+            .lock()
+            .ok()
+            .map(|mp| snapshot_mempool_for_vault_alerts(&mp));
+        if let Some(snapshot) = snapshot {
+            alerts = scan_mempool_snapshot_for_vault_alerts(&store.vaults, &snapshot, |_| None);
         }
     }
 
@@ -317,6 +321,163 @@ pub(crate) fn safe_local_explorer_url(bind_addr: &str) -> Option<String> {
     Some(format!("http://{sock}/"))
 }
 
+/// Canonical redacted balance string shown in Privacy Mode (`Shift+P`).
+pub(crate) const MASKED_FLUX: &str = "•••• FLUX";
+/// Canonical redacted unitless amount / secret value shown in Privacy Mode.
+pub(crate) const MASKED_SHORT: &str = "••••";
+/// Canonical redacted hash / txid / identifier shown in Privacy Mode.
+pub(crate) const MASKED_ID: &str = "••••…••••";
+
+/// Masks a transparent or Sapling Flux address while keeping only the standard public network
+/// address prefix (`t1`, `t3`, `zs1`, etc.) and zero characters of the payload.
+pub(crate) fn mask_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for prefix in [
+        "zregtestsapling1",
+        "ztestsapling1",
+        "zs1",
+        "t1",
+        "t3",
+        "tm",
+        "t2",
+    ] {
+        if trimmed.starts_with(prefix) {
+            return format!("{prefix}{MASKED_ID}");
+        }
+    }
+    MASKED_ID.to_string()
+}
+
+/// Returns the current user's `$HOME` (or `%USERPROFILE%` on Windows) without a trailing slash.
+pub(crate) fn current_home_dir() -> Option<String> {
+    let raw = std::env::var("HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })?;
+    let trimmed = raw.trim_end_matches(['/', '\\']).to_string();
+    if trimmed.is_empty() || trimmed == "/" {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Replaces a leading `home` prefix in `path_str` with `~` on a true path boundary.
+pub(crate) fn abbreviate_home_str_with(path_str: &str, home: Option<&str>) -> String {
+    let Some(raw_home) = home else {
+        return path_str.to_string();
+    };
+    let home = raw_home.trim_end_matches(['/', '\\']);
+    if home.is_empty() || home == "/" {
+        return path_str.to_string();
+    }
+    if path_str == home {
+        return "~".to_string();
+    }
+    if let Some(rest) = path_str.strip_prefix(home) {
+        if rest.starts_with('/') || rest.starts_with('\\') {
+            return format!("~{rest}");
+        }
+    }
+    path_str.to_string()
+}
+
+/// Replaces a leading `$HOME` prefix in `path` with `~` for safe terminal and log output.
+pub(crate) fn abbreviate_home_path(path: &Path) -> String {
+    let rendered = path.display().to_string();
+    let home = current_home_dir();
+    abbreviate_home_str_with(&rendered, home.as_deref())
+}
+
+/// Replaces every path-bounded occurrence of `home` inside arbitrary log or status prose with `~`.
+pub(crate) fn redact_home_in_text_with(text: &str, home: Option<&str>) -> String {
+    let Some(raw_home) = home else {
+        return text.to_string();
+    };
+    let home = raw_home.trim_end_matches(['/', '\\']);
+    if home.is_empty() || home == "/" || !text.contains(home) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(home) {
+        let before = &rest[..pos];
+        let after = &rest[pos + home.len()..];
+        let before_ok = before.is_empty()
+            || before.chars().next_back().is_some_and(|ch| {
+                !(ch.is_ascii_alphanumeric() || ch == '/' || ch == '\\' || ch == '_' || ch == '-')
+            });
+        let after_ok = after.is_empty()
+            || after.starts_with('/')
+            || after.starts_with('\\')
+            || after
+                .chars()
+                .next()
+                .is_some_and(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'));
+        out.push_str(before);
+        if before_ok && after_ok {
+            out.push('~');
+        } else {
+            out.push_str(home);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replaces every path-bounded occurrence of `$HOME` inside `text` with `~`.
+pub(crate) fn redact_home_in_text(text: &str) -> String {
+    let home = current_home_dir();
+    redact_home_in_text_with(text, home.as_deref())
+}
+
+/// Deterministic synthetic QR mosaic bit at `(x, y)` inside a `size x size` placeholder square.
+/// Includes classic 7x7 finder corners and a fixed non-secret pattern so real QR payloads are
+/// never encoded or drawn while masked.
+pub(crate) fn synthetic_qr_module(x: usize, y: usize, size: usize) -> bool {
+    if size < 15 || x >= size || y >= size {
+        return false;
+    }
+    let in_finder = |fx: usize, fy: usize| -> Option<bool> {
+        if x >= fx && x < fx + 7 && y >= fy && y < fy + 7 {
+            let lx = x - fx;
+            let ly = y - fy;
+            let border = lx == 0 || lx == 6 || ly == 0 || ly == 6;
+            let core = (2..=4).contains(&lx) && (2..=4).contains(&ly);
+            return Some(border || core);
+        }
+        // 1-module quiet ring around each finder pattern.
+        let near_x = x + 1 >= fx && x <= fx + 7;
+        let near_y = y + 1 >= fy && y <= fy + 7;
+        if near_x && near_y {
+            return Some(false);
+        }
+        None
+    };
+    if let Some(bit) = in_finder(0, 0) {
+        return bit;
+    }
+    if let Some(bit) = in_finder(size - 7, 0) {
+        return bit;
+    }
+    if let Some(bit) = in_finder(0, size - 7) {
+        return bit;
+    }
+    // Timing lines along row 6 and column 6.
+    if x == 6 || y == 6 {
+        return (x + y).is_multiple_of(2);
+    }
+    // Fixed deterministic decorative pattern (completely independent of any real QR payload).
+    let mix = (x.wrapping_mul(37) ^ y.wrapping_mul(53) ^ (x.wrapping_mul(y).wrapping_mul(17)))
+        .wrapping_add(x.wrapping_add(y) * 11);
+    (mix & 0b11) == 0 || ((mix >> 3) & 0b11) == 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +595,52 @@ mod tests {
         assert_eq!(summary.inputs.len(), 1);
         assert!(mempool.try_lock().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privacy_masking_and_home_redaction_helpers() {
+        assert_eq!(mask_address("t1abcXYZ1234567890"), "t1••••…••••");
+        assert_eq!(mask_address("t3VaultExample99999"), "t3••••…••••");
+        assert_eq!(mask_address("zs1saplingsecretaddress"), "zs1••••…••••");
+        assert_eq!(mask_address("unknownprefix123"), MASKED_ID);
+
+        assert_eq!(
+            abbreviate_home_str_with("/home/operator/.fluxd-rust", Some("/home/operator")),
+            "~/.fluxd-rust"
+        );
+        assert_eq!(
+            abbreviate_home_str_with("/home/operator", Some("/home/operator/")),
+            "~"
+        );
+        // Must not mangle sibling usernames sharing a prefix.
+        assert_eq!(
+            abbreviate_home_str_with("/home/operator2/.fluxd-rust", Some("/home/operator")),
+            "/home/operator2/.fluxd-rust"
+        );
+        assert_eq!(
+            abbreviate_home_str_with("/var/lib/fluxd", Some("/home/operator")),
+            "/var/lib/fluxd"
+        );
+
+        let log_line = "Startup: begin (data_dir=/home/operator/.fluxd-rust, conf=/home/operator/.fluxd-rust/flux.conf)";
+        assert_eq!(
+            redact_home_in_text_with(log_line, Some("/home/operator")),
+            "Startup: begin (data_dir=~/.fluxd-rust, conf=~/.fluxd-rust/flux.conf)"
+        );
+        assert_eq!(
+            redact_home_in_text_with(
+                "path=/backup/home/operator/x and /home/operator2/y",
+                Some("/home/operator")
+            ),
+            "path=/backup/home/operator/x and /home/operator2/y"
+        );
+
+        // Synthetic placeholder QR has classic finder corners and is deterministic.
+        assert!(synthetic_qr_module(0, 0, 21));
+        assert!(synthetic_qr_module(3, 3, 21));
+        assert!(!synthetic_qr_module(1, 1, 21));
+        assert!(synthetic_qr_module(20, 0, 21));
+        assert!(synthetic_qr_module(0, 20, 21));
+        assert!(!synthetic_qr_module(7, 0, 21));
     }
 }

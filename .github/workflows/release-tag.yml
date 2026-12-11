@@ -1,9 +1,10 @@
 name: Release tag
 
-# Creates the git tag `v<VERSION>` and publishes the GitHub Release from
-# `CHANGELOG.md` whenever `main` receives a push (or on manual dispatch on
-# `main`), then builds and attaches multi-platform release archives via
-# `release.yml`.
+# Creates a draft GitHub Release from `CHANGELOG.md` whenever `main` receives a
+# push (or on manual dispatch on `main`), builds and uploads multi-platform
+# release archives and SHA256SUMS.txt via `release.yml`, and marks the release
+# published (creating tag `v<VERSION>` and setting Latest) ONLY after every
+# platform binary build and upload succeeds.
 
 on:
   push:
@@ -19,7 +20,7 @@ concurrency:
 
 jobs:
   tag-release:
-    name: Tag and publish release
+    name: Create draft release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -27,6 +28,8 @@ jobs:
     outputs:
       tag: ${{ steps.publish.outputs.tag }}
       created: ${{ steps.publish.outputs.created }}
+      draft: ${{ steps.publish.outputs.draft }}
+      release_id: ${{ steps.publish.outputs.release_id }}
     steps:
       - name: Require main branch
         run: |
@@ -39,11 +42,11 @@ jobs:
           persist-credentials: false
       - name: Validate VERSION and CHANGELOG.md
         run: python3 -B tools/changelog/changelog.py check
-      - name: Tag commit and publish GitHub Release
+      - name: Create or reuse draft GitHub Release
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B tools/changelog/publish_release.py
+        run: python3 -B tools/changelog/publish_release.py --draft
 
   attach-binaries:
     name: Build and attach release binaries
@@ -52,7 +55,33 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       release_tag: ${{ needs.tag-release.outputs.tag }}
+      draft: ${{ needs.tag-release.outputs.draft == 'true' }}
     permissions:
       contents: write
       id-token: write
       attestations: write
+
+  publish-release:
+    name: Publish verified GitHub Release
+    needs: [tag-release, attach-binaries]
+    if: needs.tag-release.outputs.draft == 'true' && needs.tag-release.outputs.release_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Require main branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Release tags may only be published from refs/heads/main (got ${GITHUB_REF:-unset})."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish GitHub Release after all binaries succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.tag-release.outputs.release_id }}
+          RELEASE_TAG: ${{ needs.tag-release.outputs.tag }}
+        run: python3 -B tools/changelog/publish_release.py --finalize

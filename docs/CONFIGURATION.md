@@ -360,12 +360,18 @@ RPC methods:
 ## Snapshots and AssumeUTXO
 
 - `snapshot export <file>` - export a consistent `FLUXSNAP` v1 state snapshot and print `file_sha256`.
-- `snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>]`
+- `snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>] [--allow-unverified-snapshot]`
   - Imports a snapshot into an empty database while verifying the full-file SHA-256 checksum in a single pass.
-  - `--background-verify` activates AssumeUTXO mode: records the deterministic UTXO and FluxNode state commitment so the daemon serves tip sync, RPCs, and mempool immediately while validating blocks `0..=snapshot_height` from genesis in an isolated background store.
-  - Refuses unauthenticated imports under `--background-verify` unless `--expected-checksum` or a matching `--assumeutxo-checkpoint` is provided.
+  - Requires `--expected-checksum <sha256>` or a matching `--assumeutxo-checkpoint` by default so unauthenticated snapshot files are refused before touching the database.
+  - `--allow-unverified-snapshot` explicitly opts out of checksum authentication for trusted local or regtest tooling only (refused when combined with `--background-verify`).
+  - `--background-verify` activates AssumeUTXO mode: records the deterministic V3 UTXO, shielded, and FluxNode state commitment atomically alongside tip publication so the daemon serves tip sync, RPCs, and mempool immediately while validating blocks `0..=snapshot_height` from genesis in an isolated background store.
 - `--assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]`
   - Repeatable operator-pinned AssumeUTXO checkpoint (also configurable via `assumeutxocheckpoint=` in `flux.conf`).
 - RPCs:
   - `getchainstates` - inspect active chainstate status, `snapshot_blockhash`, `background_validation_height`, `background_validation_progress`, and verification status (`active_validating`, `verified`, or `mismatch`).
   - `loadtxoutset <path> <expected_sha256> [background_verify=true]` - activate an authenticated snapshot over JSON-RPC into an empty database.
+
+## Build and cryptographic backend notes
+
+- `.cargo/config.toml` sets `rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]` so `curve25519-dalek` always uses the constant-time serial 64-bit backend and disables the AVX-512 SIMD backend (mitigating `RUSTSEC-2026-0620`).
+- Cargo replaces (rather than merges) `.cargo/config.toml` `rustflags` whenever the `RUSTFLAGS` environment variable is set. If you build from source or package binaries with custom `RUSTFLAGS`, include `--cfg curve25519_dalek_backend="serial"` explicitly.

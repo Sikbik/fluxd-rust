@@ -48,8 +48,8 @@ use crate::filemeta::{
 };
 use crate::flatfiles::{FileLocation, FlatFileError, FlatFileStore};
 use crate::index::{
-    decode_header_entry, status_with_block, status_with_failed, status_with_header, ChainIndex,
-    ChainTip, HeaderEntry,
+    decode_header_entry, status_with_block, status_with_compact_header, status_with_failed,
+    status_with_header, status_without_compact_header, ChainIndex, ChainTip, HeaderEntry,
 };
 use crate::metrics::{ConnectMetrics, ConnectMetricsDelta};
 use crate::shielded::{
@@ -63,7 +63,7 @@ use crate::undo::{BlockUndo, FluxnodeDelegateUndo, FluxnodeUndo, SpentOutput};
 use crate::utxo::{outpoint_key_bytes, OutPointKey, UtxoEntry, UtxoSet};
 use crate::validation::{validate_block_with_txids, ValidationError, ValidationFlags};
 use fluxd_pon::validation as pon_validation;
-use fluxd_pow::difficulty::{block_proof, HeaderInfo};
+use fluxd_pow::difficulty::{block_proof, compact_to_u256, HeaderInfo};
 use fluxd_pow::validation as pow_validation;
 use fluxd_script::interpreter::{
     is_p2sh, is_unspendable, p2sh_sigop_count, script_sigop_count, verify_script_with_precomputed,
@@ -268,40 +268,115 @@ impl std::fmt::Display for ChainStateError {
 
 impl std::error::Error for ChainStateError {}
 
+/// Explicit 3-way classification of block validation and connection failures.
+///
+/// Only [`BlockFailureClass::ConsensusInvalid`] may permanently poison a block hash as
+/// `STATUS_FAILED`. Non-hash-committed field rejections and local storage/I/O/parameter
+/// failures must never blacklist a valid block hash.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockFailureClass {
+    /// Deterministic consensus violation committed to the block header hash.
+    ConsensusInvalid,
+    /// Rejection caused by malleable or non-hash-committed fields (PoN/emergency signatures,
+    /// excluded FluxNode tx signatures, CVE-2012-2459 merkle/tx malleability, or size/count
+    /// bounds reachable via tampered non-committed fields).
+    NonCommitted,
+    /// Local storage, flatfile, I/O, missing-header/index, missing/invalid shielded params,
+    /// or context-dependent tip mismatch unrelated to block validity.
+    LocalError,
+}
+
+impl BlockFailureClass {
+    /// Returns `true` ONLY for [`BlockFailureClass::ConsensusInvalid`], which is the sole
+    /// failure class permitted to permanently mark a header hash `STATUS_FAILED`.
+    #[inline]
+    pub const fn is_poisoning(self) -> bool {
+        matches!(self, BlockFailureClass::ConsensusInvalid)
+    }
+
+    /// Returns `true` when the failure originates from local node state/I/O/configuration
+    /// rather than peer-supplied block data.
+    #[inline]
+    pub const fn is_local(self) -> bool {
+        matches!(self, BlockFailureClass::LocalError)
+    }
+}
+
 impl ChainStateError {
-    /// Returns true for block-rejection errors that are NOT committed to the block header hash
-    /// (PON/emergency signature failures per C++ commit 4e9368147, CVE-2012-2459 merkle/tx
-    /// malleability errors, size/count rejections reachable via malleable non-hash-committed
-    /// fields, and excluded FluxNode signatures). Callers must never permanently mark the block
-    /// hash as STATUS_FAILED.
-    pub fn is_non_poisoning_block_error(&self) -> bool {
+    /// Classifies this error into the explicit 3-way [`BlockFailureClass`]:
+    /// - [`BlockFailureClass::LocalError`]: local storage, flatfile, I/O, corrupt/missing index,
+    ///   missing/invalid local shielded parameters, or tip-context mismatch.
+    /// - [`BlockFailureClass::NonCommitted`]: non-hash-committed signature or malleability
+    ///   rejections (PoN/emergency signatures, excluded FluxNode tx signatures, merkle/duplicate
+    ///   tx malleability, and size/count rejections reachable via non-committed fields).
+    /// - [`BlockFailureClass::ConsensusInvalid`]: deterministic consensus violations committed to
+    ///   the block header hash.
+    pub fn failure_class(&self) -> BlockFailureClass {
         match self {
-            ChainStateError::Validation(ValidationError::Pon(err)) => err.is_signature_failure(),
+            ChainStateError::Store(_)
+            | ChainStateError::FlatFile(_)
+            | ChainStateError::CorruptIndex(_)
+            | ChainStateError::MissingHeader => BlockFailureClass::LocalError,
+            ChainStateError::Validation(ValidationError::Shielded(
+                fluxd_shielded::ShieldedError::Io(_)
+                | fluxd_shielded::ShieldedError::MissingParams(_)
+                | fluxd_shielded::ShieldedError::InvalidParams(_)
+                | fluxd_shielded::ShieldedError::Download(_),
+            )) => BlockFailureClass::LocalError,
+            ChainStateError::InvalidHeader(
+                "block does not extend best block tip"
+                | "block height does not match header index"
+                | "missing best block for non-genesis height"
+                | "missing best block for disconnect"
+                | "block does not match best block tip"
+                | "invalid block file location",
+            ) => BlockFailureClass::LocalError,
+            ChainStateError::Validation(ValidationError::Pon(err))
+                if err.is_signature_failure() =>
+            {
+                BlockFailureClass::NonCommitted
+            }
             ChainStateError::Validation(
                 ValidationError::MerkleMismatch | ValidationError::DuplicateTransaction,
-            ) => true,
+            ) => BlockFailureClass::NonCommitted,
             // Malleable non-hash-committed fields (PON block_sig, FluxNode tx signatures, or
             // tampered transaction lists checked before merkle verification) can trigger size/count
             // limits without altering the block header hash.
-            ChainStateError::Validation(ValidationError::InvalidBlock(msg)) => matches!(
-                *msg,
-                "block size too large" | "block transaction count too large"
-            ),
-            ChainStateError::Validation(ValidationError::InvalidTransaction(msg)) => {
-                *msg == "transaction too large"
-            }
+            ChainStateError::Validation(ValidationError::InvalidBlock(
+                "block size too large" | "block transaction count too large",
+            )) => BlockFailureClass::NonCommitted,
+            ChainStateError::Validation(ValidationError::InvalidTransaction(
+                "transaction too large",
+            )) => BlockFailureClass::NonCommitted,
             // FluxNode transaction signatures are excluded from txid (SER_GETHASH), matching
             // C++ `main.cpp:1792-1796` (`state.SetFluxnodeTxSignatureFailure()`), so a peer
             // sending a bad or stripped signature must not permanently blacklist the block hash.
-            ChainStateError::Validation(ValidationError::Fluxnode(msg)) => matches!(
-                *msg,
+            ChainStateError::Validation(ValidationError::Fluxnode(
                 "fluxnode start signature invalid"
-                    | "fluxnode confirm signature invalid"
-                    | "fluxnode benchmark signature invalid"
-                    | "fluxnode confirm missing signatures"
-            ),
-            _ => false,
+                | "fluxnode confirm signature invalid"
+                | "fluxnode benchmark signature invalid"
+                | "fluxnode confirm missing signatures",
+            )) => BlockFailureClass::NonCommitted,
+            ChainStateError::Validation(_)
+            | ChainStateError::MissingInput
+            | ChainStateError::ValueOutOfRange
+            | ChainStateError::InvalidHeader(_) => BlockFailureClass::ConsensusInvalid,
         }
+    }
+
+    /// Returns `true` ONLY when this error is [`BlockFailureClass::ConsensusInvalid`] and
+    /// permitted to permanently mark the block header hash as `STATUS_FAILED`.
+    #[inline]
+    pub fn is_poisoning_block_error(&self) -> bool {
+        self.failure_class().is_poisoning()
+    }
+
+    /// Returns `true` for any failure that must NOT permanently mark the block hash as
+    /// `STATUS_FAILED` (both [`BlockFailureClass::NonCommitted`] and
+    /// [`BlockFailureClass::LocalError`]). Always equal to `!self.is_poisoning_block_error()`.
+    #[inline]
+    pub fn is_non_poisoning_block_error(&self) -> bool {
+        !self.failure_class().is_poisoning()
     }
 }
 
@@ -352,7 +427,7 @@ fn invert_lowest_one(value: i32) -> i32 {
     value & value.saturating_sub(1)
 }
 
-fn get_skip_height(height: i32) -> i32 {
+pub(crate) fn get_skip_height(height: i32) -> i32 {
     if height < 2 {
         0
     } else if (height & 1) != 0 {
@@ -663,6 +738,10 @@ impl HeaderCache {
 
     fn insert(&mut self, hash: Hash256, entry: HeaderEntry) {
         self.inner.insert(hash, entry);
+    }
+
+    fn remove(&mut self, hash: &Hash256) {
+        self.inner.remove(hash);
     }
 
     fn trim_to(&mut self, max_entries: usize) -> usize {
@@ -1404,16 +1483,35 @@ impl<S: KeyValueStore> ChainState<S> {
 
         while current_height > target_height {
             let skip_height = get_skip_height(current_height);
-            let next_hash = if entry.skip_hash != [0u8; 32] && skip_height >= target_height {
-                entry.skip_hash
-            } else {
-                entry.prev_hash
+            let try_skip = entry.skip_hash != [0u8; 32]
+                && entry.skip_hash != current_hash
+                && skip_height >= target_height
+                && skip_height < current_height;
+            if try_skip {
+                if let Some(skip_entry) = self.header_entry(&entry.skip_hash)? {
+                    if skip_entry.height == skip_height && skip_entry.height < current_height {
+                        current_hash = entry.skip_hash;
+                        entry = skip_entry;
+                        current_height = entry.height;
+                        continue;
+                    }
+                }
+            }
+            if entry.prev_hash == [0u8; 32] || entry.prev_hash == current_hash {
+                return Err(ChainStateError::CorruptIndex(
+                    "malformed header ancestor pointer",
+                ));
+            }
+            let Some(prev_entry) = self.header_entry(&entry.prev_hash)? else {
+                return Ok(None);
             };
-            current_hash = next_hash;
-            entry = match self.header_entry(&current_hash)? {
-                Some(entry) => entry,
-                None => return Ok(None),
-            };
+            if prev_entry.height != current_height - 1 {
+                return Err(ChainStateError::CorruptIndex(
+                    "non-descending header ancestor height",
+                ));
+            }
+            current_hash = entry.prev_hash;
+            entry = prev_entry;
             current_height = entry.height;
         }
 
@@ -1505,20 +1603,39 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         let skip_height = get_skip_height(height);
         let mut cur_hash = prev_hash;
+        let mut cur_height = height;
         while let Some(map) = pending {
             let Some(ent) = map.get(&cur_hash) else {
                 break;
             };
+            if ent.height >= cur_height {
+                return Err(ChainStateError::CorruptIndex(
+                    "non-descending pending header skip pointer",
+                ));
+            }
+            cur_height = ent.height;
             if ent.height == skip_height {
                 return Ok(cur_hash);
             }
             if ent.height < skip_height {
                 break;
             }
-            if ent.skip_hash != [0u8; 32] && get_skip_height(ent.height) >= skip_height {
+            let next_skip_h = get_skip_height(ent.height);
+            if ent.skip_hash != [0u8; 32]
+                && ent.skip_hash != cur_hash
+                && next_skip_h >= skip_height
+                && next_skip_h < ent.height
+                && map
+                    .get(&ent.skip_hash)
+                    .is_none_or(|target| target.height == next_skip_h)
+            {
                 cur_hash = ent.skip_hash;
-            } else {
+            } else if ent.prev_hash != [0u8; 32] && ent.prev_hash != cur_hash {
                 cur_hash = ent.prev_hash;
+            } else {
+                return Err(ChainStateError::CorruptIndex(
+                    "malformed pending header skip pointer",
+                ));
             }
         }
         Ok(self
@@ -1548,99 +1665,197 @@ impl<S: KeyValueStore> ChainState<S> {
     /// Validates a contiguous sequence of checkpointed `CompactBlockHeader`s against
     /// `pending` + persistent headers without Equihash PoW verification.
     ///
-    /// Rejects PoW compact headers at or above `latest_checkpoint_height(params)`, while
-    /// validating straddling PON compact headers (which carry the complete `BlockHeader`
-    /// verbatim) through full consensus header validation (`validate_header_with_pending`).
+    /// Rejects PoW compact headers above `latest_checkpoint_height(params)`, forks off
+    /// the active header chain, invalid/unexpected difficulty bits, bad timestamps, and
+    /// chainwork overflows, while validating straddling PON compact headers (which carry
+    /// the complete `BlockHeader` verbatim) through full consensus header validation.
     pub fn validate_compact_headers_batch(
         &self,
         headers: &[CompactBlockHeader],
         params: &ConsensusParams,
         pending: &mut HashMap<Hash256, HeaderEntry>,
     ) -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
+        if headers.is_empty() {
+            return Ok(Vec::new());
+        }
+        for pair in headers.windows(2) {
+            if pair[1].header.prev_block != pair[0].block_hash() {
+                return Err(ChainStateError::InvalidHeader(
+                    "non-contiguous compact headers",
+                ));
+            }
+        }
         let latest_cp = Self::latest_checkpoint_height(params);
+        let mut active_tip = self.index.best_header()?.map(|tip| (tip.hash, tip.height));
+        for (h, entry) in pending.iter() {
+            if active_tip.is_none_or(|(_, tip_h)| entry.height > tip_h) {
+                active_tip = Some((*h, entry.height));
+            }
+        }
         let mut reorg_guard = None;
         let mut difficulty_window: Option<DifficultyWindow> = None;
         let mut mtp_window: Option<MtpWindow> = None;
         let mut results = Vec::with_capacity(headers.len());
-        for compact in headers {
-            let hash = compact.block_hash();
-            if let Some(existing) = pending.get(&hash) {
-                results.push((hash, existing.clone()));
-                continue;
-            }
-            if let Some(existing) = self.header_entry(&hash)? {
-                if existing.is_failed() {
-                    return Err(ChainStateError::InvalidHeader(
-                        "header previously marked invalid",
-                    ));
+        let mut previous_pending: Vec<(Hash256, Option<HeaderEntry>)> =
+            Vec::with_capacity(headers.len());
+        let mut replaced_blockless_compact = false;
+        let res = (|| -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
+            for compact in headers {
+                let hash = compact.block_hash();
+                if let Some(existing) = pending.get(&hash) {
+                    if existing.is_failed() {
+                        return Err(ChainStateError::InvalidHeader(
+                            "header previously marked invalid",
+                        ));
+                    }
+                    if existing.prev_hash != compact.header.prev_block {
+                        return Err(ChainStateError::InvalidHeader(
+                            "compact header conflicts with existing parent",
+                        ));
+                    }
+                    if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
+                        active_tip = Some((hash, existing.height));
+                    }
+                    results.push((hash, existing.clone()));
+                    continue;
                 }
-                pending.insert(hash, existing.clone());
-                results.push((hash, existing));
-                continue;
-            }
+                if let Some(existing) = self.header_entry(&hash)? {
+                    if existing.is_failed() {
+                        return Err(ChainStateError::InvalidHeader(
+                            "header previously marked invalid",
+                        ));
+                    }
+                    let can_replace_blockless = existing.is_compact_header()
+                        && !existing.has_block()
+                        && (existing.prev_hash != compact.header.prev_block
+                            || replaced_blockless_compact);
+                    if !can_replace_blockless {
+                        if existing.prev_hash != compact.header.prev_block {
+                            return Err(ChainStateError::InvalidHeader(
+                                "compact header conflicts with existing parent",
+                            ));
+                        }
+                        let prev = pending.insert(hash, existing.clone());
+                        previous_pending.push((hash, prev));
+                        if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
+                            active_tip = Some((hash, existing.height));
+                        }
+                        results.push((hash, existing));
+                        continue;
+                    }
+                    replaced_blockless_compact = true;
+                }
 
-            let next_height =
-                if compact.header.prev_block == [0u8; 32] && hash == params.hash_genesis_block {
+                let next_height = if compact.header.prev_block == [0u8; 32]
+                    && hash == params.hash_genesis_block
+                {
                     0
                 } else {
                     let prev_entry =
                         header_entry_with_pending(self, Some(pending), &compact.header.prev_block)?
                             .ok_or(ChainStateError::MissingHeader)?;
+                    if prev_entry.is_failed() {
+                        return Err(ChainStateError::InvalidHeader(
+                            "parent header marked invalid",
+                        ));
+                    }
                     prev_entry.height + 1
                 };
 
-            if next_height >= latest_cp {
-                if !compact.header.is_pon() {
-                    return Err(ChainStateError::InvalidHeader(
-                        "cmpheaders sent for non-checkpointed block",
-                    ));
-                }
-                let guard = match reorg_guard {
-                    Some(g) => g,
-                    None => {
-                        let g = self.reorg_guard_snapshot(params)?;
-                        reorg_guard = Some(g);
-                        g
+                if next_height > latest_cp || (next_height == latest_cp && compact.header.is_pon())
+                {
+                    if !compact.header.is_pon() {
+                        return Err(ChainStateError::InvalidHeader(
+                            "cmpheaders sent for non-checkpointed block",
+                        ));
                     }
-                };
-                let (full_hash, entry) = self.validate_header_with_pending(
-                    &compact.header,
+                    let guard = match reorg_guard {
+                        Some(g) => g,
+                        None => {
+                            let g = self.reorg_guard_snapshot(params)?;
+                            reorg_guard = Some(g);
+                            g
+                        }
+                    };
+                    let (full_hash, entry) = self.validate_header_with_pending(
+                        &compact.header,
+                        params,
+                        pending,
+                        true,
+                        guard,
+                        &mut difficulty_window,
+                        &mut mtp_window,
+                    )?;
+                    previous_pending.push((full_hash, None));
+                    if active_tip.is_none_or(|(_, tip_h)| entry.height > tip_h) {
+                        active_tip = Some((full_hash, entry.height));
+                    }
+                    results.push((full_hash, entry));
+                    continue;
+                }
+
+                let entry = self.build_compact_header_entry(
+                    compact,
                     params,
-                    pending,
-                    true,
-                    guard,
+                    latest_cp,
+                    Some(pending),
+                    active_tip,
                     &mut difficulty_window,
                     &mut mtp_window,
                 )?;
-                results.push((full_hash, entry));
-                continue;
+                let prev = pending.insert(hash, entry.clone());
+                previous_pending.push((hash, prev));
+                if active_tip.is_none_or(|(_, tip_h)| entry.height > tip_h) {
+                    active_tip = Some((hash, entry.height));
+                }
+                results.push((hash, entry));
             }
+            Ok(results)
+        })();
 
-            let entry =
-                self.build_compact_header_entry(compact, params, latest_cp, Some(pending))?;
-            pending.insert(hash, entry.clone());
-            results.push((hash, entry));
+        if res.is_err() {
+            for (key, prev) in previous_pending.into_iter().rev() {
+                match prev {
+                    Some(entry) => {
+                        pending.insert(key, entry);
+                    }
+                    None => {
+                        pending.remove(&key);
+                    }
+                }
+            }
         }
-        Ok(results)
+        res
     }
 
-    /// Inserts a contiguous batch of checkpointed `CompactBlockHeader`s into `batch`.
+    /// Inserts a contiguous batch of checkpoint-anchored `CompactBlockHeader`s into `batch`.
     ///
-    /// Rejects any PoW compact header at or above `latest_checkpoint_height(params)` so
-    /// uncheckpointed PoW headers always require full Equihash validation.
+    /// Rejects any PoW compact header above `latest_checkpoint_height(params)` and refuses
+    /// to persist or advance `best_header` for unanchored pre-checkpoint PoW compact headers
+    /// that do not reach and match a hardcoded checkpoint hash in `params.checkpoints`.
     ///
     /// Note: C++ `fluxd` v9.1.0 (`main.cpp:7609-7631`) initiates a 2,000-header `cmpheaders`
     /// batch whenever `start_height < latest_checkpoint` without clamping at `latest_checkpoint`,
     /// causing a batch starting at e.g. 2,028,001 to straddle the 2,029,000 PON checkpoint.
     /// Because PON `CCompactBlockHeader` carries the complete `BlockHeader` verbatim (no
     /// omitted Equihash solution), PON headers at or above `latest_checkpoint` are routed
-    /// through full consensus header validation (`insert_header_with_pending_and_hash`).
+    /// through full consensus header validation.
     pub fn insert_compact_headers_batch(
         &self,
         headers: &[CompactBlockHeader],
         params: &ConsensusParams,
         batch: &mut WriteBatch,
     ) -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
+        if headers.is_empty() {
+            return Ok(Vec::new());
+        }
+        for pair in headers.windows(2) {
+            if pair[1].header.prev_block != pair[0].block_hash() {
+                return Err(ChainStateError::InvalidHeader(
+                    "non-contiguous compact headers",
+                ));
+            }
+        }
         let latest_cp = Self::latest_checkpoint_height(params);
         let mut pending: HashMap<Hash256, HeaderEntry> = HashMap::with_capacity(headers.len());
         let mut best = self.index.best_header()?.map(|tip| {
@@ -1649,13 +1864,40 @@ impl<S: KeyValueStore> ChainState<S> {
                 primitive_types::U256::from_big_endian(&tip.chainwork),
             )
         });
+        let mut active_tip = self.index.best_header()?.map(|tip| (tip.hash, tip.height));
         let mut reorg_guard = None;
         let mut difficulty_window: Option<DifficultyWindow> = None;
         let mut mtp_window: Option<MtpWindow> = None;
         let mut results = Vec::with_capacity(headers.len());
-        for compact in headers {
+        let mut staged_writes: Vec<(Hash256, HeaderEntry, Option<Vec<u8>>)> =
+            Vec::with_capacity(headers.len());
+        let mut last_new_pow_idx: Option<usize> = None;
+        let mut last_checkpoint_idx: Option<usize> = None;
+        let mut replaced_blockless_compact = false;
+
+        for (idx, compact) in headers.iter().enumerate() {
             let hash = compact.block_hash();
             if let Some(existing) = pending.get(&hash) {
+                if existing.is_failed() {
+                    return Err(ChainStateError::InvalidHeader(
+                        "header previously marked invalid",
+                    ));
+                }
+                if existing.prev_hash != compact.header.prev_block {
+                    return Err(ChainStateError::InvalidHeader(
+                        "compact header conflicts with existing parent",
+                    ));
+                }
+                if params
+                    .checkpoints
+                    .iter()
+                    .any(|cp| cp.height == existing.height && cp.hash == hash)
+                {
+                    last_checkpoint_idx = Some(idx);
+                }
+                if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
+                    active_tip = Some((hash, existing.height));
+                }
                 results.push((hash, existing.clone()));
                 continue;
             }
@@ -1665,12 +1907,33 @@ impl<S: KeyValueStore> ChainState<S> {
                         "header previously marked invalid",
                     ));
                 }
-                pending.insert(hash, existing.clone());
-                results.push((hash, existing));
-                continue;
+                let can_replace_blockless = existing.is_compact_header()
+                    && !existing.has_block()
+                    && (existing.prev_hash != compact.header.prev_block
+                        || replaced_blockless_compact);
+                if !can_replace_blockless {
+                    if existing.prev_hash != compact.header.prev_block {
+                        return Err(ChainStateError::InvalidHeader(
+                            "compact header conflicts with existing parent",
+                        ));
+                    }
+                    if params
+                        .checkpoints
+                        .iter()
+                        .any(|cp| cp.height == existing.height && cp.hash == hash)
+                    {
+                        last_checkpoint_idx = Some(idx);
+                    }
+                    if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
+                        active_tip = Some((hash, existing.height));
+                    }
+                    pending.insert(hash, existing.clone());
+                    results.push((hash, existing));
+                    continue;
+                }
+                replaced_blockless_compact = true;
             }
 
-            // Check if this header sits at or above `latest_cp`.
             let next_height = if compact.header.prev_block == [0u8; 32]
                 && hash == params.hash_genesis_block
             {
@@ -1679,10 +1942,15 @@ impl<S: KeyValueStore> ChainState<S> {
                 let prev_entry =
                     header_entry_with_pending(self, Some(&pending), &compact.header.prev_block)?
                         .ok_or(ChainStateError::MissingHeader)?;
+                if prev_entry.is_failed() {
+                    return Err(ChainStateError::InvalidHeader(
+                        "parent header marked invalid",
+                    ));
+                }
                 prev_entry.height + 1
             };
 
-            if next_height >= latest_cp {
+            if next_height > latest_cp || (next_height == latest_cp && compact.header.is_pon()) {
                 if !compact.header.is_pon() {
                     return Err(ChainStateError::InvalidHeader(
                         "cmpheaders sent for non-checkpointed block",
@@ -1708,69 +1976,140 @@ impl<S: KeyValueStore> ChainState<S> {
                     mtp_window =
                         MtpWindow::bootstrap(self, compact.header.prev_block, Some(&pending));
                 }
-                let (full_hash, entry) = self.insert_header_with_pending_and_hash(
+                let (full_hash, mut entry) = self.validate_header_with_pending(
                     &compact.header,
                     params,
-                    batch,
                     &mut pending,
-                    &mut best,
                     true,
                     guard,
                     &mut difficulty_window,
                     &mut mtp_window,
                 )?;
+                entry.skip_hash =
+                    self.resolve_skip_hash(entry.prev_hash, entry.height, Some(&pending))?;
+                pending.insert(full_hash, entry.clone());
+                if params
+                    .checkpoints
+                    .iter()
+                    .any(|cp| cp.height == entry.height && cp.hash == full_hash)
+                {
+                    last_checkpoint_idx = Some(idx);
+                }
+                if active_tip.is_none_or(|(_, tip_h)| entry.height > tip_h) {
+                    active_tip = Some((full_hash, entry.height));
+                }
+                let raw_header = self
+                    .options
+                    .store_block_headers
+                    .then(|| compact.header.consensus_encode());
+                staged_writes.push((full_hash, entry.clone(), raw_header));
                 results.push((full_hash, entry));
                 continue;
             }
 
-            let entry =
-                self.build_compact_header_entry(compact, params, latest_cp, Some(&pending))?;
+            let entry = self.build_compact_header_entry(
+                compact,
+                params,
+                latest_cp,
+                Some(&pending),
+                active_tip,
+                &mut difficulty_window,
+                &mut mtp_window,
+            )?;
+            if !compact.header.is_pon() && entry.height > 0 {
+                last_new_pow_idx = Some(idx);
+            }
+            if params
+                .checkpoints
+                .iter()
+                .any(|cp| cp.height == entry.height && cp.hash == hash)
+            {
+                last_checkpoint_idx = Some(idx);
+            }
+            let raw_header = (self.options.store_block_headers && compact.header.is_pon())
+                .then(|| compact.header.consensus_encode());
+            pending.insert(hash, entry.clone());
+            if active_tip.is_none_or(|(_, tip_h)| entry.height > tip_h) {
+                active_tip = Some((hash, entry.height));
+            }
+            staged_writes.push((hash, entry.clone(), raw_header));
+            results.push((hash, entry));
+        }
+
+        if let Some(pow_idx) = last_new_pow_idx {
+            if !last_checkpoint_idx.is_some_and(|cp_idx| cp_idx >= pow_idx) {
+                return Err(ChainStateError::InvalidHeader(
+                    "compact headers not anchored by checkpoint",
+                ));
+            }
+        }
+
+        for (hash, entry, raw_header) in staged_writes {
             self.index.put_header(batch, &hash, &entry);
-            if self.options.store_block_headers && compact.header.is_pon() {
-                batch.put(
-                    Column::BlockHeader,
-                    hash.to_vec(),
-                    compact.header.consensus_encode(),
-                );
+            if let Some(encoded) = raw_header {
+                batch.put(Column::BlockHeader, hash.to_vec(), encoded);
             }
             let work = entry.chainwork_value();
             let should_update_best = match best {
-                Some((_, best_work)) => work > best_work,
+                Some((_, best_work)) => {
+                    work > best_work || (replaced_blockless_compact && work >= best_work)
+                }
                 None => true,
             };
             if should_update_best {
                 best = Some((hash, work));
                 self.index.set_best_header(batch, &hash);
             }
-            pending.insert(hash, entry.clone());
-            results.push((hash, entry));
         }
+
         Ok(results)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_compact_header_entry(
         &self,
         compact: &CompactBlockHeader,
         params: &ConsensusParams,
         latest_checkpoint: i32,
         pending: Option<&HashMap<Hash256, HeaderEntry>>,
+        active_tip: Option<(Hash256, i32)>,
+        difficulty_window: &mut Option<DifficultyWindow>,
+        mtp_window: &mut Option<MtpWindow>,
     ) -> Result<HeaderEntry, ChainStateError> {
         let header = &compact.header;
         let hash = compact.block_hash();
         let prev_hash = header.prev_block;
         let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
-        let (height, prev_chainwork) = if is_genesis {
-            (0, primitive_types::U256::zero())
+        let prev_entry = if is_genesis {
+            None
         } else {
-            let prev_entry = header_entry_with_pending(self, pending, &prev_hash)?
+            let entry = header_entry_with_pending(self, pending, &prev_hash)?
                 .ok_or(ChainStateError::MissingHeader)?;
-            (prev_entry.height + 1, prev_entry.chainwork_value())
+            if entry.is_failed() {
+                return Err(ChainStateError::InvalidHeader(
+                    "parent header marked invalid",
+                ));
+            }
+            Some(entry)
+        };
+        let (height, prev_chainwork) = match prev_entry.as_ref() {
+            Some(entry) => (entry.height + 1, entry.chainwork_value()),
+            None => (0, primitive_types::U256::zero()),
         };
 
-        if height >= latest_checkpoint {
+        if height > latest_checkpoint {
             return Err(ChainStateError::InvalidHeader(
                 "cmpheaders sent for non-checkpointed block",
             ));
+        }
+        if !is_genesis && !header.is_pon() {
+            if let Some((tip_hash, _)) = active_tip {
+                if prev_hash != tip_hash {
+                    return Err(ChainStateError::InvalidHeader(
+                        "compact header forks from active header chain",
+                    ));
+                }
+            }
         }
         if let Some(cp) = params.checkpoints.iter().find(|cp| cp.height == height) {
             if hash != cp.hash {
@@ -1790,13 +2129,125 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+        if header.version < MIN_BLOCK_VERSION {
+            return Err(ChainStateError::InvalidHeader("block version too low"));
+        }
+        if pon_active && header.version < MIN_PON_BLOCK_VERSION {
+            return Err(ChainStateError::InvalidHeader("pon block version too low"));
+        }
         if pon_active != header.is_pon() {
             return Err(ChainStateError::InvalidHeader(
                 "compact header version disagrees with pon activation",
             ));
         }
+
+        if let Some(prev_entry) = prev_entry.as_ref() {
+            let now = current_time_secs();
+            let lwma_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Lwma);
+            let max_future = if !lwma_active {
+                2 * 60 * 60
+            } else if header.is_pon() {
+                300
+            } else {
+                360
+            };
+            if header.time as i64 > now + max_future {
+                return Err(ChainStateError::InvalidHeader(
+                    "block timestamp too far in the future",
+                ));
+            }
+            if header.is_pon() {
+                if header.time as i64 <= prev_entry.time as i64 {
+                    return Err(ChainStateError::InvalidHeader(
+                        "pon block timestamp too early",
+                    ));
+                }
+            } else {
+                let mtp_opt = match mtp_window.as_mut() {
+                    Some(window) if window.tip_hash == prev_hash => Some(window.median_time_past()),
+                    _ => {
+                        *mtp_window = MtpWindow::bootstrap(self, prev_hash, pending);
+                        match mtp_window.as_ref() {
+                            Some(window) if window.tip_hash == prev_hash => {
+                                Some(window.median_time_past())
+                            }
+                            _ => {
+                                match collect_headers(self, &prev_hash, MTP_WINDOW_SIZE, pending) {
+                                    Ok(mtp_headers) => Some(median_time_past(&mtp_headers)),
+                                    Err(ChainStateError::MissingHeader) => None,
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some(mtp) = mtp_opt {
+                    if header.time as i64 <= mtp {
+                        return Err(ChainStateError::InvalidHeader("block timestamp too early"));
+                    }
+                }
+            }
+        }
+
         if header.is_pon() {
+            if !is_genesis {
+                match self.expected_bits(&prev_hash, height, header.time as i64, params, pending) {
+                    Ok(expected_bits) => {
+                        if header.bits != expected_bits {
+                            return Err(ChainStateError::InvalidHeader(
+                                "unexpected difficulty bits",
+                            ));
+                        }
+                    }
+                    Err(ChainStateError::MissingHeader) => {}
+                    Err(err) => return Err(err),
+                }
+            }
             pon_validation::validate_pon_header(header, height, params)?;
+        } else {
+            let target = compact_to_u256(header.bits)
+                .map_err(|_| ChainStateError::InvalidHeader("invalid difficulty target"))?;
+            if target.is_zero() {
+                return Err(ChainStateError::InvalidHeader("pow target is zero"));
+            }
+            let pow_limit = primitive_types::U256::from_little_endian(&params.pow_limit);
+            if target > pow_limit {
+                return Err(ChainStateError::InvalidHeader("pow target above limit"));
+            }
+            if !is_genesis {
+                let expected_res = match difficulty_window.as_mut() {
+                    Some(window) if window.tip_hash == prev_hash => {
+                        window.expected_bits(header.time as i64, params)
+                    }
+                    _ => {
+                        *difficulty_window =
+                            DifficultyWindow::bootstrap(self, prev_hash, params, pending);
+                        match difficulty_window.as_mut() {
+                            Some(window) if window.tip_hash == prev_hash => {
+                                window.expected_bits(header.time as i64, params)
+                            }
+                            _ => self.expected_bits(
+                                &prev_hash,
+                                height,
+                                header.time as i64,
+                                params,
+                                pending,
+                            ),
+                        }
+                    }
+                };
+                match expected_res {
+                    Ok(expected_bits) => {
+                        if header.bits != expected_bits {
+                            return Err(ChainStateError::InvalidHeader(
+                                "unexpected difficulty bits",
+                            ));
+                        }
+                    }
+                    Err(ChainStateError::MissingHeader) => {}
+                    Err(err) => return Err(err),
+                }
+            }
         }
 
         let work = if header.is_pon() {
@@ -1805,8 +2256,32 @@ impl<S: KeyValueStore> ChainState<S> {
             block_proof(header.bits)
                 .map_err(|_| ChainStateError::InvalidHeader("invalid difficulty target"))?
         };
-        let chainwork = (prev_chainwork + work).to_big_endian();
+        let chainwork = checked_add_chainwork(prev_chainwork, work)?.to_big_endian();
         let skip_hash = self.resolve_skip_hash(prev_hash, height, pending)?;
+        if !pon_active {
+            if let Some(window) = difficulty_window.as_mut() {
+                if window.tip_hash == prev_hash {
+                    window.advance(hash, height, header.time, header.bits);
+                } else {
+                    *difficulty_window = None;
+                }
+            }
+            if let Some(window) = mtp_window.as_mut() {
+                if window.tip_hash == prev_hash {
+                    window.advance(hash, height, header.time, header.bits);
+                } else {
+                    *mtp_window = None;
+                }
+            }
+        } else {
+            *difficulty_window = None;
+            *mtp_window = None;
+        }
+        let status = if header.is_pon() {
+            status_with_header(0)
+        } else {
+            status_with_compact_header(status_with_header(0))
+        };
         Ok(HeaderEntry {
             prev_hash,
             skip_hash,
@@ -1814,7 +2289,7 @@ impl<S: KeyValueStore> ChainState<S> {
             chainwork,
             time: header.time,
             bits: header.bits,
-            status: status_with_header(0),
+            status,
         })
     }
 
@@ -1937,7 +2412,9 @@ impl<S: KeyValueStore> ChainState<S> {
     ) -> Result<(Hash256, HeaderEntry), ChainStateError> {
         let hash = header.hash();
         if let Some(existing) = pending.get(&hash) {
-            return Ok((hash, existing.clone()));
+            if !existing.is_compact_header() || existing.has_block() {
+                return Ok((hash, existing.clone()));
+            }
         }
         if let Some(existing) = self.header_entry(&hash)? {
             if existing.is_failed() {
@@ -1945,54 +2422,56 @@ impl<S: KeyValueStore> ChainState<S> {
                     "header previously marked invalid",
                 ));
             }
-            if self.options.store_block_headers
-                && self.store.get(Column::BlockHeader, &hash)?.is_none()
-            {
-                batch.put(
-                    Column::BlockHeader,
-                    hash.to_vec(),
-                    header.consensus_encode(),
-                );
-            }
-            if header.is_pon() {
-                let prev_hash = header.prev_block;
-                let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
-                if !is_genesis {
-                    if let Some(prev_entry) =
-                        header_entry_with_pending(self, Some(pending), &prev_hash)?
-                    {
-                        let prev_chainwork = prev_entry.chainwork_value();
-                        let work = primitive_types::U256::from(1u64 << 40);
-                        let expected_work = prev_chainwork + work;
-                        if existing.chainwork_value() != expected_work {
-                            let mut updated = existing.clone();
-                            updated.chainwork = expected_work.to_big_endian();
-                            self.index.put_header(batch, &hash, &updated);
-                            pending.insert(hash, updated.clone());
-                            let should_update_best = match best {
-                                Some((_, best_work)) => expected_work > *best_work,
-                                None => true,
-                            };
-                            if should_update_best {
-                                *best = Some((hash, expected_work));
-                                self.index.set_best_header(batch, &hash);
+            if !existing.is_compact_header() || existing.has_block() {
+                if self.options.store_block_headers
+                    && self.store.get(Column::BlockHeader, &hash)?.is_none()
+                {
+                    batch.put(
+                        Column::BlockHeader,
+                        hash.to_vec(),
+                        header.consensus_encode(),
+                    );
+                }
+                if header.is_pon() {
+                    let prev_hash = header.prev_block;
+                    let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
+                    if !is_genesis {
+                        if let Some(prev_entry) =
+                            header_entry_with_pending(self, Some(pending), &prev_hash)?
+                        {
+                            let prev_chainwork = prev_entry.chainwork_value();
+                            let work = primitive_types::U256::from(1u64 << 40);
+                            let expected_work = checked_add_chainwork(prev_chainwork, work)?;
+                            if existing.chainwork_value() != expected_work {
+                                let mut updated = existing.clone();
+                                updated.chainwork = expected_work.to_big_endian();
+                                self.index.put_header(batch, &hash, &updated);
+                                pending.insert(hash, updated.clone());
+                                let should_update_best = match best {
+                                    Some((_, best_work)) => expected_work > *best_work,
+                                    None => true,
+                                };
+                                if should_update_best {
+                                    *best = Some((hash, expected_work));
+                                    self.index.set_best_header(batch, &hash);
+                                }
+                                return Ok((hash, updated));
                             }
-                            return Ok((hash, updated));
                         }
                     }
                 }
+                let existing_work = existing.chainwork_value();
+                let should_update_best = match best {
+                    Some((_, best_work)) => existing_work > *best_work,
+                    None => true,
+                };
+                if should_update_best {
+                    *best = Some((hash, existing_work));
+                    self.index.set_best_header(batch, &hash);
+                }
+                pending.insert(hash, existing.clone());
+                return Ok((hash, existing));
             }
-            let existing_work = existing.chainwork_value();
-            let should_update_best = match best {
-                Some((_, best_work)) => existing_work > *best_work,
-                None => true,
-            };
-            if should_update_best {
-                *best = Some((hash, existing_work));
-                self.index.set_best_header(batch, &hash);
-            }
-            pending.insert(hash, existing.clone());
-            return Ok((hash, existing));
         }
 
         let prev_hash = header.prev_block;
@@ -2000,10 +2479,14 @@ impl<S: KeyValueStore> ChainState<S> {
         let prev_entry = if is_genesis {
             None
         } else {
-            Some(
-                header_entry_with_pending(self, Some(pending), &prev_hash)?
-                    .ok_or(ChainStateError::MissingHeader)?,
-            )
+            let prev = header_entry_with_pending(self, Some(pending), &prev_hash)?
+                .ok_or(ChainStateError::MissingHeader)?;
+            if prev.is_failed() {
+                return Err(ChainStateError::InvalidHeader(
+                    "parent header marked invalid",
+                ));
+            }
+            Some(prev)
         };
         let (height, prev_chainwork) = match prev_entry.as_ref() {
             Some(entry) => (entry.height + 1, entry.chainwork_value()),
@@ -2144,12 +2627,12 @@ impl<S: KeyValueStore> ChainState<S> {
 
         let chainwork = if header.is_pon() {
             let work = primitive_types::U256::from(1u64 << 40);
-            let work = prev_chainwork + work;
+            let work = checked_add_chainwork(prev_chainwork, work)?;
             work.to_big_endian()
         } else {
             let work = block_proof(header.bits)
                 .map_err(|_| ChainStateError::InvalidHeader("invalid difficulty target"))?;
-            let work = prev_chainwork + work;
+            let work = checked_add_chainwork(prev_chainwork, work)?;
             work.to_big_endian()
         };
 
@@ -2176,7 +2659,7 @@ impl<S: KeyValueStore> ChainState<S> {
 
         let new_work = primitive_types::U256::from_big_endian(&entry.chainwork);
         let should_update_best = match best {
-            Some((_, best_work)) => new_work > *best_work,
+            Some((best_hash, best_work)) => new_work > *best_work || *best_hash == hash,
             None => true,
         };
         if should_update_best {
@@ -2220,7 +2703,9 @@ impl<S: KeyValueStore> ChainState<S> {
     ) -> Result<(Hash256, HeaderEntry), ChainStateError> {
         let hash = header.hash();
         if let Some(existing) = pending.get(&hash) {
-            return Ok((hash, existing.clone()));
+            if !existing.is_compact_header() || existing.has_block() {
+                return Ok((hash, existing.clone()));
+            }
         }
         if let Some(existing) = self.header_entry(&hash)? {
             if existing.is_failed() {
@@ -2228,25 +2713,27 @@ impl<S: KeyValueStore> ChainState<S> {
                     "header previously marked invalid",
                 ));
             }
-            if header.is_pon() {
-                let prev_hash = header.prev_block;
-                let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
-                if !is_genesis {
-                    if let Some(prev_entry) =
-                        header_entry_with_pending(self, Some(pending), &prev_hash)?
-                    {
-                        let prev_chainwork = prev_entry.chainwork_value();
-                        let work = primitive_types::U256::from(1u64 << 40);
-                        let expected_work = prev_chainwork + work;
-                        if existing.chainwork_value() != expected_work {
-                            let mut updated = existing.clone();
-                            updated.chainwork = expected_work.to_big_endian();
-                            return Ok((hash, updated));
+            if !existing.is_compact_header() || existing.has_block() {
+                if header.is_pon() {
+                    let prev_hash = header.prev_block;
+                    let is_genesis = prev_hash == [0u8; 32] && hash == params.hash_genesis_block;
+                    if !is_genesis {
+                        if let Some(prev_entry) =
+                            header_entry_with_pending(self, Some(pending), &prev_hash)?
+                        {
+                            let prev_chainwork = prev_entry.chainwork_value();
+                            let work = primitive_types::U256::from(1u64 << 40);
+                            let expected_work = checked_add_chainwork(prev_chainwork, work)?;
+                            if existing.chainwork_value() != expected_work {
+                                let mut updated = existing.clone();
+                                updated.chainwork = expected_work.to_big_endian();
+                                return Ok((hash, updated));
+                            }
                         }
                     }
                 }
+                return Ok((hash, existing));
             }
-            return Ok((hash, existing));
         }
 
         let prev_hash = header.prev_block;
@@ -2254,10 +2741,14 @@ impl<S: KeyValueStore> ChainState<S> {
         let prev_entry = if is_genesis {
             None
         } else {
-            Some(
-                header_entry_with_pending(self, Some(pending), &prev_hash)?
-                    .ok_or(ChainStateError::MissingHeader)?,
-            )
+            let prev = header_entry_with_pending(self, Some(pending), &prev_hash)?
+                .ok_or(ChainStateError::MissingHeader)?;
+            if prev.is_failed() {
+                return Err(ChainStateError::InvalidHeader(
+                    "parent header marked invalid",
+                ));
+            }
+            Some(prev)
         };
         let (height, prev_chainwork) = match prev_entry.as_ref() {
             Some(entry) => (entry.height + 1, entry.chainwork_value()),
@@ -2373,12 +2864,12 @@ impl<S: KeyValueStore> ChainState<S> {
 
         let chainwork = if header.is_pon() {
             let work = primitive_types::U256::from(1u64 << 40);
-            let work = prev_chainwork + work;
+            let work = checked_add_chainwork(prev_chainwork, work)?;
             work.to_big_endian()
         } else {
             let work = block_proof(header.bits)
                 .map_err(|_| ChainStateError::InvalidHeader("invalid difficulty target"))?;
-            let work = prev_chainwork + work;
+            let work = checked_add_chainwork(prev_chainwork, work)?;
             work.to_big_endian()
         };
 
@@ -3212,10 +3703,10 @@ impl<S: KeyValueStore> ChainState<S> {
 
     fn fluxnode_payee_script(
         &self,
-        utxo: &UtxoEntry,
+        outpoint: &OutPoint,
         meta: FluxnodePaymentMeta,
         params: &ChainParams,
-    ) -> Result<Vec<u8>, ChainStateError> {
+    ) -> Result<Option<Vec<u8>>, ChainStateError> {
         let p2sh_script = |hash: &[u8; 20]| {
             let mut script = Vec::with_capacity(23);
             script.extend_from_slice(&[0xa9, 0x14]);
@@ -3238,7 +3729,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         "missing fluxnode redeem script",
                     ))?;
             let script_hash = hash160(&redeem_script);
-            return Ok(p2sh_script(&script_hash));
+            return Ok(Some(p2sh_script(&script_hash)));
         }
 
         let collateral_key = meta.collateral_pubkey.ok_or(ChainStateError::CorruptIndex(
@@ -3255,10 +3746,13 @@ impl<S: KeyValueStore> ChainState<S> {
                 .is_some_and(|expected| expected.as_ref() == pubkey_bytes.as_ref())
         });
         if is_p2sh_signing_key {
-            return Ok(utxo.script_pubkey.clone());
+            let Some(utxo) = self.utxo_entry(outpoint)? else {
+                return Ok(None);
+            };
+            return Ok(Some(utxo.script_pubkey));
         }
 
-        Ok(p2pkh_script(&hash160(pubkey_bytes.as_ref())))
+        Ok(Some(p2pkh_script(&hash160(pubkey_bytes.as_ref()))))
     }
 
     fn next_fluxnode_payee(
@@ -3273,12 +3767,13 @@ impl<S: KeyValueStore> ChainState<S> {
         self.ensure_fluxnode_payments_cache_loaded()?;
 
         let tier_index = (tier - 1) as usize;
-        let pay_height_u32 =
-            u32::try_from(pay_height).map_err(|_| ChainStateError::ValueOutOfRange)?;
         let mut skip = 0usize;
 
-        // Read-only traversal: `FluxnodePaymentsCache` is mutated ONLY in `commit_batch`
-        // so rejected blocks, competing forks, and dry-run proposals can never evict entries.
+        // Read-only traversal matching C++ `FluxnodeCache::GetNextPayment`
+        // (`src/fluxnode/fluxnode.cpp:713-775`): select the first entry in
+        // deterministic order that is still confirmed, without skipping on
+        // expiry, UTXO lookup, or collateral value-tier mismatch.
+        // (`FluxnodePaymentsCache` is mutated ONLY in `commit_batch`.)
         loop {
             let (key, meta) = {
                 let cache = self.fluxnode_payments.lock().map_err(|_| {
@@ -3291,6 +3786,14 @@ impl<S: KeyValueStore> ChainState<S> {
                     skip += 1;
                     continue;
                 };
+                let is_confirmed = cache
+                    .records_by_outpoint
+                    .get(&key.outpoint)
+                    .is_some_and(|record| record.status == FluxnodeStatus::Confirmed);
+                if !is_confirmed {
+                    skip += 1;
+                    continue;
+                }
                 (key, meta)
             };
             skip += 1;
@@ -3298,22 +3801,11 @@ impl<S: KeyValueStore> ChainState<S> {
             if meta.tier != tier {
                 continue;
             }
-            if fluxnode_confirm_expired_for_pay_height(
-                pay_height_u32,
-                meta.last_confirmed_height,
-                &params.consensus,
-            ) {
-                continue;
-            }
 
             let outpoint = key.outpoint.to_outpoint();
-            let Some(utxo) = self.utxo_entry(&outpoint)? else {
-                continue;
+            let Some(script_pubkey) = self.fluxnode_payee_script(&outpoint, meta, params)? else {
+                return Ok(None);
             };
-            if !fluxnode_collateral_matches_tier(pay_height, utxo.value, tier, &params.fluxnode) {
-                continue;
-            }
-            let script_pubkey = self.fluxnode_payee_script(&utxo, meta, params)?;
             return Ok(Some((outpoint, script_pubkey)));
         }
     }
@@ -4730,6 +5222,8 @@ impl<S: KeyValueStore> ChainState<S> {
             self.anchors_sprout
                 .insert(&mut batch, &sprout_root, sprout_bytes.clone());
             batch.put(Column::Meta, SPROUT_TREE_KEY, sprout_bytes);
+        } else if height == 0 {
+            batch.put(Column::Meta, SPROUT_TREE_KEY, undo.prev_sprout_tree.clone());
         }
         if sapling_changed {
             let tree = sapling_tree
@@ -4740,6 +5234,12 @@ impl<S: KeyValueStore> ChainState<S> {
             self.anchors_sapling
                 .insert(&mut batch, &sapling_root, Vec::new());
             batch.put(Column::Meta, SAPLING_TREE_KEY, sapling_bytes);
+        } else if height == 0 {
+            batch.put(
+                Column::Meta,
+                SAPLING_TREE_KEY,
+                undo.prev_sapling_tree.clone(),
+            );
         }
         anchor_time += anchor_finalize_start.elapsed();
 
@@ -4783,9 +5283,9 @@ impl<S: KeyValueStore> ChainState<S> {
             .checked_add(sapling_pool_delta)
             .ok_or(ChainStateError::ValueOutOfRange)?;
         if value_pools.sprout < 0 || value_pools.sapling < 0 {
-            return Err(ChainStateError::CorruptIndex(
+            return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
                 "negative shielded value pool",
-            ));
+            )));
         }
         batch.put(Column::Meta, VALUE_POOLS_KEY, value_pools.encode());
 
@@ -4935,7 +5435,7 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         let mut entry = header_entry;
-        entry.status = status_with_block(entry.status);
+        entry.status = status_without_compact_header(status_with_block(entry.status));
         let index_start = Instant::now();
         header_index_ops = header_index_ops.saturating_add(1);
         self.index.put_header(&mut batch, &block_hash, &entry);
@@ -5260,13 +5760,24 @@ impl<S: KeyValueStore> ChainState<S> {
             sapling_root_hash(&prev_sapling_tree)
         };
 
-        self.anchors_sprout.remove(&mut batch, &current_sprout_root);
-        self.anchors_sapling
-            .remove(&mut batch, &current_sapling_root);
-        self.anchors_sprout
-            .insert(&mut batch, &prev_sprout_root, undo.prev_sprout_tree.clone());
-        self.anchors_sapling
-            .insert(&mut batch, &prev_sapling_root, Vec::new());
+        if prev_sprout_root != current_sprout_root {
+            self.anchors_sprout.remove(&mut batch, &current_sprout_root);
+            if prev_sprout_root != sprout_empty_root_hash() {
+                self.anchors_sprout.insert(
+                    &mut batch,
+                    &prev_sprout_root,
+                    undo.prev_sprout_tree.clone(),
+                );
+            }
+        }
+        if prev_sapling_root != current_sapling_root {
+            self.anchors_sapling
+                .remove(&mut batch, &current_sapling_root);
+            if prev_sapling_root != sapling_empty_root_hash() {
+                self.anchors_sapling
+                    .insert(&mut batch, &prev_sapling_root, Vec::new());
+            }
+        }
         batch.put(Column::Meta, SPROUT_TREE_KEY, undo.prev_sprout_tree);
         batch.put(Column::Meta, SAPLING_TREE_KEY, undo.prev_sapling_tree);
 
@@ -5319,12 +5830,48 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(())
     }
 
+    /// Rewinds `best_header` to `stop_at` and deletes unbacked blockless compact header hints
+    /// (`is_compact_header() && !has_block()`) along the chain from `from_tip` back to `stop_at`
+    /// in a single atomic batch via `commit_batch` so the in-memory header cache is also evicted.
+    pub fn purge_blockless_compact_chain_and_rewind(
+        &self,
+        from_tip: &Hash256,
+        stop_at: &Hash256,
+    ) -> Result<usize, ChainStateError> {
+        if self.index.get_header(stop_at)?.is_none() {
+            return Err(ChainStateError::MissingHeader);
+        }
+        let mut batch = WriteBatch::new();
+        let mut visited: HashSet<Hash256> = HashSet::new();
+        let mut cursor = *from_tip;
+        let mut purged = 0usize;
+        while cursor != *stop_at && cursor != [0u8; 32] && visited.insert(cursor) {
+            let Some(entry) = self.index.get_header(&cursor)? else {
+                break;
+            };
+            let prev = entry.prev_hash;
+            if entry.is_compact_header() && !entry.has_block() {
+                self.index.delete_header(&mut batch, &cursor);
+                batch.delete(Column::BlockHeader, cursor.to_vec());
+                purged = purged.saturating_add(1);
+            }
+            if entry.height <= 0 {
+                break;
+            }
+            cursor = prev;
+        }
+        self.index.set_best_header(&mut batch, stop_at);
+        self.commit_batch(batch)?;
+        Ok(purged)
+    }
+
     pub fn commit_batch(&self, batch: WriteBatch) -> Result<(), ChainStateError> {
         let mut sprout_bytes: Option<Vec<u8>> = None;
         let mut sapling_bytes: Option<Vec<u8>> = None;
         let mut utxo_stats_update: Option<Option<UtxoStats>> = None;
         let mut value_pools_update: Option<Option<ValuePools>> = None;
         let mut header_cache_updates: Vec<(Hash256, HeaderEntry)> = Vec::new();
+        let mut header_cache_deletes: Vec<Hash256> = Vec::new();
         let mut saw_unconnected_put = false;
         let mut saw_unconnected_delete = false;
         for op in batch.iter() {
@@ -5369,6 +5916,13 @@ impl<S: KeyValueStore> ChainState<S> {
                             value_pools_update = Some(None);
                         }
                     }
+                    Column::HeaderIndex => {
+                        if key.as_slice().len() == 32 {
+                            let mut hash = [0u8; 32];
+                            hash.copy_from_slice(key.as_slice());
+                            header_cache_deletes.push(hash);
+                        }
+                    }
                     Column::UnconnectedBlock => {
                         saw_unconnected_delete = true;
                     }
@@ -5401,8 +5955,11 @@ impl<S: KeyValueStore> ChainState<S> {
         if sprout_bytes.is_some() || sapling_bytes.is_some() {
             self.update_shielded_cache(sprout_bytes, sapling_bytes)?;
         }
-        if !header_cache_updates.is_empty() {
+        if !header_cache_updates.is_empty() || !header_cache_deletes.is_empty() {
             if let Ok(mut cache) = self.header_cache.lock() {
+                for hash in header_cache_deletes {
+                    cache.remove(&hash);
+                }
                 for (hash, entry) in header_cache_updates {
                     cache.insert(hash, entry);
                 }
@@ -5580,10 +6137,16 @@ impl<S: KeyValueStore> ChainState<S> {
         }
     }
 
-    /// Persists active block and undo flatfiles and syncs the underlying KV store journal.
-    pub fn sync(&self) -> Result<(), ChainStateError> {
+    /// Flushes and fsyncs active block and undo flatfiles without syncing the KV store.
+    pub(crate) fn sync_flatfiles(&self) -> Result<(), ChainStateError> {
         self.blocks.sync()?;
         self.undo.sync()?;
+        Ok(())
+    }
+
+    /// Persists active block and undo flatfiles and syncs the underlying KV store journal.
+    pub fn sync(&self) -> Result<(), ChainStateError> {
+        self.sync_flatfiles()?;
         self.store.sync()?;
         Ok(())
     }
@@ -5780,13 +6343,15 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(());
         }
 
-        // Persist DB metadata and sync BEFORE unlinking any flatfile on disk so a mid-prune
-        // crash never leaves live DB pointers referencing deleted files.
+        // Flush and fsync active block/undo flatfiles BEFORE writing and syncing DB metadata so
+        // flushing an active IBD write-back overlay can never advance durable DB metadata ahead
+        // of on-disk flatfile bytes, and sync DB metadata BEFORE unlinking any pruned flatfiles.
         batch.put(
             Column::Meta,
             pruned_key,
             next_file_id.to_le_bytes().to_vec(),
         );
+        self.sync_flatfiles()?;
         self.store.write_batch(&batch)?;
         self.store.sync()?;
 
@@ -7950,6 +8515,7 @@ fn fluxnode_confirm_expiration_count(height: i32, consensus: &ConsensusParams) -
     u32::try_from(count).unwrap_or_default()
 }
 
+#[cfg(test)]
 fn fluxnode_confirm_expire_height(last_confirmed_height: u32, consensus: &ConsensusParams) -> u32 {
     let mut expiration = fluxnode_confirm_expiration_count(
         i32::try_from(last_confirmed_height).unwrap_or(i32::MAX),
@@ -7972,6 +8538,15 @@ fn fluxnode_confirm_expire_height(last_confirmed_height: u32, consensus: &Consen
     expire_height
 }
 
+fn checked_add_chainwork(
+    prev: primitive_types::U256,
+    work: primitive_types::U256,
+) -> Result<primitive_types::U256, ChainStateError> {
+    prev.checked_add(work)
+        .ok_or(ChainStateError::InvalidHeader("chainwork overflow"))
+}
+
+#[cfg(test)]
 fn fluxnode_confirm_expired_for_pay_height(
     pay_height: u32,
     last_confirmed_height: u32,
@@ -11866,18 +12441,164 @@ mod tests {
         );
         chainstate.commit_batch(batch).expect("seed");
 
-        // Query at a future height where the node appears expired -> None, must NOT evict cache!
-        assert!(chainstate
+        // C++ GetNextPayment parity: still selects the confirmed node at height 500
+        // without mutating/evicting the cache on read.
+        let (payee_future, _) = chainstate
             .next_fluxnode_payee(1, 500, &params)
             .expect("query future")
-            .is_none());
+            .expect("confirmed node must still be selected");
+        assert_eq!(payee_future, collateral);
 
-        // Query again at a valid height -> MUST STILL return the node!
+        // Repeated query at height 20 returns the exact same node.
         let (payee, _) = chainstate
             .next_fluxnode_payee(1, 20, &params)
             .expect("query valid")
             .expect("cache must not have evicted node on read");
         assert_eq!(payee, collateral);
+    }
+
+    #[test]
+    fn next_fluxnode_payee_matches_cpp_get_next_payment_parity() {
+        let store = Arc::new(MemoryStore::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("flatfiles");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("flatfiles");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let params = chain_params(Network::Regtest);
+
+        let secp = Secp256k1::signing_only();
+        let pk_a =
+            secp256k1::PublicKey::from_secret_key(&secp, &make_test_secret_key(11)).serialize();
+        let pk_b =
+            secp256k1::PublicKey::from_secret_key(&secp, &make_test_secret_key(12)).serialize();
+        let key_a = fluxd_fluxnode::storage::dedupe_key(&pk_a);
+        let key_b = fluxd_fluxnode::storage::dedupe_key(&pk_b);
+        let collateral_a = OutPoint {
+            hash: [0x11; 32],
+            index: 0,
+        };
+        let collateral_b = OutPoint {
+            hash: [0x22; 32],
+            index: 0,
+        };
+
+        // Node A is strictly ahead of Node B in deterministic payout order, has NO UTXO
+        // (same-block INITIAL confirm + collateral spend edge case), and has an old
+        // last_confirmed_height. Node B has a valid UTXO and recent confirmation.
+        let record_a = FluxnodeRecord {
+            collateral: collateral_a.clone(),
+            status: FluxnodeStatus::Confirmed,
+            tier: 1,
+            start_height: 5,
+            confirmed_height: 10,
+            last_confirmed_height: 10,
+            last_paid_height: 0,
+            collateral_value: 1_000 * COIN,
+            operator_pubkey: key_a,
+            collateral_pubkey: Some(key_a),
+            p2sh_script: None,
+            delegates: None,
+            ip: "127.0.0.1".to_string(),
+            ip_raw: None,
+        };
+        let record_b = FluxnodeRecord {
+            collateral: collateral_b.clone(),
+            status: FluxnodeStatus::Confirmed,
+            tier: 1,
+            start_height: 15,
+            confirmed_height: 20,
+            last_confirmed_height: 200,
+            last_paid_height: 0,
+            collateral_value: 1_000 * COIN,
+            operator_pubkey: key_b,
+            collateral_pubkey: Some(key_b),
+            p2sh_script: None,
+            delegates: None,
+            ip: "127.0.0.2".to_string(),
+            ip_raw: None,
+        };
+
+        let mut batch = WriteBatch::new();
+        batch.put(Column::FluxnodeKey, key_a.0, pk_a.as_slice());
+        batch.put(Column::FluxnodeKey, key_b.0, pk_b.as_slice());
+        batch.put(
+            Column::Fluxnode,
+            outpoint_key_bytes(&collateral_a).as_bytes(),
+            record_a.encode(),
+        );
+        batch.put(
+            Column::Fluxnode,
+            outpoint_key_bytes(&collateral_b).as_bytes(),
+            record_b.encode(),
+        );
+        chainstate.utxos.put(
+            &mut batch,
+            &collateral_b,
+            &UtxoEntry {
+                value: 1_000 * COIN,
+                script_pubkey: p2pkh_script_for_pubkey(&pk_b),
+                height: 0,
+                is_coinbase: false,
+            },
+        );
+        chainstate.commit_batch(batch).expect("seed");
+
+        // 1. Missing collateral UTXO + expired height on front confirmed Node A MUST NOT
+        //    skip to Node B (matches C++ `FluxnodeCache::GetNextPayment`).
+        let (payee, script) = chainstate
+            .next_fluxnode_payee(1, 500, &params)
+            .expect("query payee")
+            .expect("must select front confirmed Node A");
+        assert_eq!(payee, collateral_a);
+        assert_eq!(script, p2pkh_script_for_pubkey(&pk_a));
+
+        // 2. Mismatched collateral UTXO value on front confirmed Node A MUST ALSO NOT
+        //    skip to Node B.
+        let mut wrong_val_batch = WriteBatch::new();
+        chainstate.utxos.put(
+            &mut wrong_val_batch,
+            &collateral_a,
+            &UtxoEntry {
+                value: 999 * COIN,
+                script_pubkey: p2pkh_script_for_pubkey(&pk_a),
+                height: 0,
+                is_coinbase: false,
+            },
+        );
+        chainstate
+            .commit_batch(wrong_val_batch)
+            .expect("seed wrong value");
+        let (payee, script) = chainstate
+            .next_fluxnode_payee(1, 20, &params)
+            .expect("query payee")
+            .expect("must still select front confirmed Node A");
+        assert_eq!(payee, collateral_a);
+        assert_eq!(script, p2pkh_script_for_pubkey(&pk_a));
+
+        // 3. Legacy P2SH signing key on front confirmed node with missing UTXO returns
+        //    None (mirrors C++ `GetNextPayment` returning false) rather than skipping to Node B.
+        let mainnet_params = chain_params(Network::Mainnet);
+        let p2sh_pk_bytes = hex_to_bytes_cached(mainnet_params.fluxnode.p2sh_public_keys[0].key)
+            .expect("mainnet p2sh signing key");
+        let p2sh_key_id = fluxd_fluxnode::storage::dedupe_key(p2sh_pk_bytes.as_ref());
+        let mut record_a_p2sh = record_a;
+        record_a_p2sh.collateral_pubkey = Some(p2sh_key_id);
+        let mut p2sh_batch = WriteBatch::new();
+        p2sh_batch.put(Column::FluxnodeKey, p2sh_key_id.0, p2sh_pk_bytes.as_ref());
+        p2sh_batch.put(
+            Column::Fluxnode,
+            outpoint_key_bytes(&collateral_a).as_bytes(),
+            record_a_p2sh.encode(),
+        );
+        chainstate.utxos.delete(&mut p2sh_batch, &collateral_a);
+        chainstate
+            .commit_batch(p2sh_batch)
+            .expect("seed legacy p2sh");
+        assert!(chainstate
+            .next_fluxnode_payee(1, 20, &mainnet_params)
+            .expect("query legacy p2sh missing utxo")
+            .is_none());
     }
 
     #[test]
@@ -12417,6 +13138,12 @@ mod tests {
             ..h0.clone()
         };
         let hash2 = h2.hash();
+        let h3 = BlockHeader {
+            prev_block: hash2,
+            time: 1_700_000_360,
+            nonce: [3u8; 32],
+            ..h0.clone()
+        };
 
         params.consensus.hash_genesis_block = hash0;
         params.consensus.checkpoints = vec![
@@ -12430,24 +13157,52 @@ mod tests {
             },
         ];
 
+        // Unanchored pre-checkpoint compact batch [h0, h1] MUST NOT persist or advance best_header.
+        let mut unanchored_batch = WriteBatch::new();
+        let unanchored = vec![
+            CompactBlockHeader::from_header(h0.clone()),
+            CompactBlockHeader::from_header(h1.clone()),
+        ];
+        let unanchored_res = chainstate.insert_compact_headers_batch(
+            &unanchored,
+            &params.consensus,
+            &mut unanchored_batch,
+        );
+        assert!(matches!(
+            unanchored_res,
+            Err(ChainStateError::InvalidHeader(
+                "compact headers not anchored by checkpoint"
+            ))
+        ));
+        chainstate
+            .commit_batch(unanchored_batch)
+            .expect("commit empty");
+        assert!(chainstate.best_header().expect("best").is_none());
+
+        // Checkpoint-anchored compact batch [h0, h1, h2] matching checkpoint at height 2 MUST succeed.
         let mut batch = WriteBatch::new();
         let compact = vec![
             CompactBlockHeader::from_header(h0),
             CompactBlockHeader::from_header(h1),
+            CompactBlockHeader::from_header(h2),
         ];
         let entries = chainstate
             .insert_compact_headers_batch(&compact, &params.consensus, &mut batch)
-            .expect("insert compact below checkpoint");
+            .expect("insert checkpoint-anchored compact batch");
         chainstate.commit_batch(batch).expect("commit");
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1].0, hash1);
-        assert_eq!(entries[1].1.height, 1);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].0, hash2);
+        assert_eq!(entries[2].1.height, 2);
+        assert_eq!(
+            chainstate.best_header().expect("best").map(|t| t.hash),
+            Some(hash2)
+        );
 
-        // Height 2 == latest_checkpoint (2) must be rejected as a PoW compact header
+        // Height 3 > latest_checkpoint (2) must be rejected as a PoW compact header
         // in both validation and insertion paths.
         let mut pow_pending = HashMap::new();
         let val_res = chainstate.validate_compact_headers_batch(
-            &[CompactBlockHeader::from_header(h2.clone())],
+            &[CompactBlockHeader::from_header(h3.clone())],
             &params.consensus,
             &mut pow_pending,
         );
@@ -12459,7 +13214,7 @@ mod tests {
         ));
         let mut batch2 = WriteBatch::new();
         let res = chainstate.insert_compact_headers_batch(
-            &[CompactBlockHeader::from_header(h2)],
+            &[CompactBlockHeader::from_header(h3)],
             &params.consensus,
             &mut batch2,
         );
@@ -12562,6 +13317,338 @@ mod tests {
         assert_eq!(pon_entries[2].0, ph2);
         assert_eq!(pon_entries[2].1.height, 2);
         let _ = std::fs::remove_dir_all(&pon_dir);
+    }
+
+    #[test]
+    fn compact_headers_reject_forged_bits_overflow_and_forks_and_allow_full_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.path(), 10_000_000).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+
+        let h0 = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: [0u8; 32],
+            merkle_root: [0x10; 32],
+            final_sapling_root: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            nonce: [0u8; 32],
+            solution: vec![0xaa; 32],
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let hash0 = h0.hash();
+        let h1 = BlockHeader {
+            prev_block: hash0,
+            time: 1_700_000_120,
+            nonce: [1u8; 32],
+            ..h0.clone()
+        };
+        let hash1 = h1.hash();
+        let h2 = BlockHeader {
+            prev_block: hash1,
+            time: 1_700_000_240,
+            nonce: [2u8; 32],
+            ..h0.clone()
+        };
+        let hash2 = h2.hash();
+
+        params.consensus.hash_genesis_block = hash0;
+        params.consensus.checkpoints = vec![
+            fluxd_consensus::params::Checkpoint {
+                height: 0,
+                hash: hash0,
+            },
+            fluxd_consensus::params::Checkpoint {
+                height: 2,
+                hash: hash2,
+            },
+            fluxd_consensus::params::Checkpoint {
+                height: 10,
+                hash: [0xee; 32],
+            },
+        ];
+
+        // Seed genesis header.
+        let mut seed_batch = WriteBatch::new();
+        chainstate
+            .insert_compact_headers_batch(
+                &[CompactBlockHeader::from_header(h0.clone())],
+                &params.consensus,
+                &mut seed_batch,
+            )
+            .expect("seed genesis");
+        chainstate.commit_batch(seed_batch).expect("commit genesis");
+
+        // 1. Single forged compact header with `bits = 0x0300_0001` MUST be rejected
+        //    and MUST NOT advance best_header.
+        let forged_low_bits = CompactBlockHeader {
+            header: BlockHeader {
+                prev_block: hash0,
+                time: 1_700_000_120,
+                bits: 0x0300_0001,
+                nonce: [0x99; 32],
+                ..h0.clone()
+            },
+            hash_block: [0x41; 32],
+        };
+        let mut pending = HashMap::new();
+        assert!(matches!(
+            chainstate.validate_compact_headers_batch(
+                std::slice::from_ref(&forged_low_bits),
+                &params.consensus,
+                &mut pending,
+            ),
+            Err(ChainStateError::InvalidHeader("unexpected difficulty bits"))
+        ));
+        assert!(pending.is_empty());
+        let mut bad_batch = WriteBatch::new();
+        assert!(chainstate
+            .insert_compact_headers_batch(&[forged_low_bits], &params.consensus, &mut bad_batch)
+            .is_err());
+        assert_eq!(
+            chainstate.best_header().expect("best").map(|t| t.hash),
+            Some(hash0)
+        );
+
+        // 2. Invalid/zero/negative/overflow/above-pow-limit compact bits MUST be rejected.
+        for bad_bits in [0x0000_0000u32, 0x1f80_ffff, 0x2501_0000, 0x207f_ffff] {
+            let bad_hdr = CompactBlockHeader {
+                header: BlockHeader {
+                    prev_block: hash0,
+                    time: 1_700_000_120,
+                    bits: bad_bits,
+                    nonce: [0x77; 32],
+                    ..h0.clone()
+                },
+                hash_block: [0x42; 32],
+            };
+            assert!(
+                chainstate
+                    .validate_compact_headers_batch(&[bad_hdr], &params.consensus, &mut pending)
+                    .is_err(),
+                "bits {bad_bits:#x} must be rejected"
+            );
+        }
+
+        // 3. Two chained max-work compact headers (`bits = 0x0101_0000`) MUST return Err (no panic).
+        let max_work_1 = CompactBlockHeader {
+            header: BlockHeader {
+                prev_block: hash0,
+                time: 1_700_000_120,
+                bits: 0x0101_0000,
+                nonce: [0x11; 32],
+                ..h0.clone()
+            },
+            hash_block: [0x51; 32],
+        };
+        let max_work_2 = CompactBlockHeader {
+            header: BlockHeader {
+                prev_block: [0x51; 32],
+                time: 1_700_000_240,
+                bits: 0x0101_0000,
+                nonce: [0x22; 32],
+                ..h0.clone()
+            },
+            hash_block: [0x52; 32],
+        };
+        assert!(chainstate
+            .validate_compact_headers_batch(
+                &[max_work_1.clone(), max_work_2.clone()],
+                &params.consensus,
+                &mut pending,
+            )
+            .is_err());
+        let mut overflow_batch = WriteBatch::new();
+        assert!(chainstate
+            .insert_compact_headers_batch(
+                &[max_work_1, max_work_2],
+                &params.consensus,
+                &mut overflow_batch,
+            )
+            .is_err());
+
+        // 4. Direct chainwork overflow on checked_add_chainwork returns Err("chainwork overflow")
+        //    without panicking in both compact and full header validation paths.
+        let near_max_hash = [0x91; 32];
+        let near_max_entry = HeaderEntry {
+            prev_hash: [0x90; 32],
+            skip_hash: [0u8; 32],
+            height: 5,
+            time: 1_700_000_500,
+            bits: 0x200f_0f0f,
+            chainwork: (primitive_types::U256::MAX - primitive_types::U256::from(1u64))
+                .to_big_endian(),
+            status: status_with_header(0),
+        };
+        let mut near_max_pending = HashMap::new();
+        near_max_pending.insert(near_max_hash, near_max_entry);
+        let overflow_child = BlockHeader {
+            prev_block: near_max_hash,
+            time: 1_700_000_620,
+            bits: 0x200f_0f0f,
+            nonce: [0x92; 32],
+            ..h0.clone()
+        };
+        let compact_overflow_res = chainstate.validate_compact_headers_batch(
+            &[CompactBlockHeader::from_header(overflow_child.clone())],
+            &params.consensus,
+            &mut near_max_pending,
+        );
+        assert!(matches!(
+            compact_overflow_res,
+            Err(ChainStateError::InvalidHeader("chainwork overflow"))
+        ));
+        let mut full_overflow_cache = HeaderValidationCache::default();
+        // Also verify full header path returns Err("chainwork overflow") without panicking.
+        let near_max_genesis = HeaderEntry {
+            prev_hash: [0u8; 32],
+            skip_hash: [0u8; 32],
+            height: 0,
+            time: 1_700_000_000,
+            bits: 0x200f_0f0f,
+            chainwork: (primitive_types::U256::MAX - primitive_types::U256::from(1u64))
+                .to_big_endian(),
+            status: status_with_header(0),
+        };
+        let mut full_pending = HashMap::new();
+        full_pending.insert(near_max_hash, near_max_genesis);
+        let full_overflow_res = chainstate.validate_headers_batch_with_cache(
+            &[overflow_child],
+            &params.consensus,
+            &mut full_pending,
+            false,
+            &mut full_overflow_cache,
+        );
+        assert!(matches!(
+            full_overflow_res,
+            Err(ChainStateError::InvalidHeader("chainwork overflow"))
+        ));
+
+        // 5. Timestamp checks: <= MTP and far future MUST be rejected in compact path.
+        let early_hdr = CompactBlockHeader::from_header(BlockHeader {
+            prev_block: hash0,
+            time: h0.time,
+            nonce: [0x31; 32],
+            ..h0.clone()
+        });
+        assert!(matches!(
+            chainstate.validate_compact_headers_batch(
+                &[early_hdr],
+                &params.consensus,
+                &mut pending,
+            ),
+            Err(ChainStateError::InvalidHeader("block timestamp too early"))
+        ));
+        let future_hdr = CompactBlockHeader::from_header(BlockHeader {
+            prev_block: hash0,
+            time: u32::MAX,
+            nonce: [0x32; 32],
+            ..h0.clone()
+        });
+        assert!(matches!(
+            chainstate.validate_compact_headers_batch(
+                &[future_hdr],
+                &params.consensus,
+                &mut pending,
+            ),
+            Err(ChainStateError::InvalidHeader(
+                "block timestamp too far in the future"
+            ))
+        ));
+
+        // 6. Commit checkpoint-anchored compact batch [h1, h2] -> succeeds and sets compact flag.
+        let mut anchored_batch = WriteBatch::new();
+        chainstate
+            .insert_compact_headers_batch(
+                &[
+                    CompactBlockHeader::from_header(h1.clone()),
+                    CompactBlockHeader::from_header(h2.clone()),
+                ],
+                &params.consensus,
+                &mut anchored_batch,
+            )
+            .expect("anchored compact batch must succeed");
+        chainstate
+            .commit_batch(anchored_batch)
+            .expect("commit anchored");
+        assert_eq!(
+            chainstate.best_header().expect("best").map(|t| t.hash),
+            Some(hash2)
+        );
+        assert!(chainstate
+            .header_entry(&hash1)
+            .expect("entry1")
+            .expect("present")
+            .is_compact_header());
+
+        // 7. Fork off committed active chain via pre-checkpoint cmpheaders MUST be rejected.
+        let fork_h1 = CompactBlockHeader::from_header(BlockHeader {
+            prev_block: hash0,
+            time: 1_700_000_121,
+            nonce: [0xaa; 32],
+            ..h0.clone()
+        });
+        assert!(matches!(
+            chainstate.validate_compact_headers_batch(&[fork_h1], &params.consensus, &mut pending),
+            Err(ChainStateError::InvalidHeader(
+                "compact header forks from active header chain"
+            ))
+        ));
+
+        // 8. Full headers (`insert_headers_batch_with_pow`) MUST overwrite compact-derived entries
+        //    (even if a compact entry had poisoned metadata), clearing `STATUS_COMPACT_HEADER`
+        //    and storing full BlockHeader bytes.
+        let poisoned_entry = HeaderEntry {
+            prev_hash: [0xff; 32],
+            skip_hash: [0u8; 32],
+            height: 99,
+            time: 123,
+            bits: 0x1d00_ffff,
+            chainwork: [0u8; 32],
+            status: status_with_compact_header(status_with_header(0)),
+        };
+        let mut poison_batch = WriteBatch::new();
+        chainstate
+            .index
+            .put_header(&mut poison_batch, &hash1, &poisoned_entry);
+        chainstate
+            .commit_batch(poison_batch)
+            .expect("seed poisoned compact");
+        assert_eq!(
+            chainstate.header_entry(&hash1).unwrap().unwrap().prev_hash,
+            [0xff; 32]
+        );
+
+        let mut full_batch = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[h0.clone(), h1.clone(), h2.clone()],
+                &params.consensus,
+                &mut full_batch,
+                false,
+            )
+            .expect("full headers overwrite compact entries");
+        chainstate
+            .commit_batch(full_batch)
+            .expect("commit full headers");
+
+        let repaired_h1 = chainstate
+            .header_entry(&hash1)
+            .expect("entry1")
+            .expect("present");
+        assert!(!repaired_h1.is_compact_header());
+        assert_eq!(repaired_h1.prev_hash, hash0);
+        assert_eq!(repaired_h1.height, 1);
+        assert_eq!(repaired_h1.time, h1.time);
+        assert_eq!(repaired_h1.bits, h1.bits);
+        assert!(store
+            .get(Column::BlockHeader, &hash1)
+            .expect("get raw header")
+            .is_some());
     }
 
     #[test]
@@ -13487,5 +14574,805 @@ mod tests {
                 "rebuilt filter mismatch at height {height}"
             );
         }
+    }
+
+    #[test]
+    fn prune_flushes_flatfiles_before_overlay_db_sync() {
+        use fluxd_storage::overlay::WriteOverlayStore;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SyncOrderingStore {
+            inner: MemoryStore,
+            blocks_dir: std::path::PathBuf,
+            undo_dir: std::path::PathBuf,
+            sync_calls: AtomicUsize,
+        }
+
+        impl SyncOrderingStore {
+            fn meta_u32(&self, key: &[u8]) -> Option<u32> {
+                let bytes = self.inner.get(Column::Meta, key).ok().flatten()?;
+                Some(u32::from_le_bytes(bytes.try_into().ok()?))
+            }
+
+            fn meta_u64(&self, key: &[u8]) -> Option<u64> {
+                let bytes = self.inner.get(Column::Meta, key).ok().flatten()?;
+                Some(u64::from_le_bytes(bytes.try_into().ok()?))
+            }
+        }
+
+        impl KeyValueStore for SyncOrderingStore {
+            fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.get(column, key)
+            }
+
+            fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+                self.inner.put(column, key, value)
+            }
+
+            fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
+                self.inner.delete(column, key)
+            }
+
+            fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
+                self.inner.write_batch(batch)
+            }
+
+            fn scan_prefix(
+                &self,
+                column: Column,
+                prefix: &[u8],
+            ) -> Result<fluxd_storage::ScanResult, StoreError> {
+                self.inner.scan_prefix(column, prefix)
+            }
+
+            fn for_each_prefix<'a>(
+                &self,
+                column: Column,
+                prefix: &[u8],
+                visitor: &mut fluxd_storage::PrefixVisitor<'a>,
+            ) -> Result<(), StoreError> {
+                self.inner.for_each_prefix(column, prefix, visitor)
+            }
+
+            fn snapshot(&self) -> Box<dyn fluxd_storage::ReadSnapshot> {
+                self.inner.snapshot()
+            }
+
+            fn sync(&self) -> Result<(), StoreError> {
+                self.sync_calls.fetch_add(1, Ordering::SeqCst);
+                if let (Some(blk_file), Some(blk_len)) = (
+                    self.meta_u32(META_BLOCK_FILES_LAST_FILE_KEY),
+                    self.meta_u64(META_BLOCK_FILES_LAST_LEN_KEY),
+                ) {
+                    let path = self.blocks_dir.join(format!("data{blk_file:05}.dat"));
+                    let actual_len = std::fs::metadata(&path)
+                        .expect("block flatfile must exist before DB sync")
+                        .len();
+                    assert!(
+                        actual_len >= blk_len,
+                        "block flatfile {} shorter ({actual_len}) than committed DB metadata ({blk_len}) during store.sync()",
+                        path.display()
+                    );
+                }
+                if let (Some(undo_file), Some(undo_len)) = (
+                    self.meta_u32(META_UNDO_FILES_LAST_FILE_KEY),
+                    self.meta_u64(META_UNDO_FILES_LAST_LEN_KEY),
+                ) {
+                    let path = self.undo_dir.join(format!("undo{undo_file:05}.dat"));
+                    let actual_len = std::fs::metadata(&path)
+                        .expect("undo flatfile must exist before DB sync")
+                        .len();
+                    assert!(
+                        actual_len >= undo_len,
+                        "undo flatfile {} shorter ({actual_len}) than committed DB metadata ({undo_len}) during store.sync()",
+                        path.display()
+                    );
+                }
+                self.inner.sync()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = dir.path().join("blocks");
+        let undo_dir = dir.path().join("undo");
+
+        let tracking = Arc::new(SyncOrderingStore {
+            inner: MemoryStore::new(),
+            blocks_dir: blocks_dir.clone(),
+            undo_dir: undo_dir.clone(),
+            sync_calls: AtomicUsize::new(0),
+        });
+        let overlay = Arc::new(WriteOverlayStore::new(Arc::clone(&tracking)));
+        overlay.enable_buffering();
+
+        // Small max_file_size forces rotation to file 1 after 1-2 blocks while buffered writes
+        // remain unflushed in file 1's 256 KiB BufWriter (IBD mode: flatfile_sync_on_append=false).
+        let blocks = FlatFileStore::new(&blocks_dir, 450).expect("blocks");
+        let undo = FlatFileStore::new_with_prefix(&undo_dir, "undo", 1024 * 1024).expect("undo");
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&overlay),
+            blocks,
+            undo,
+            4096,
+            ChainStateOptions::standard(),
+        );
+        chainstate.set_flatfile_sync_on_append(false);
+
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_script: false,
+            check_shielded: false,
+            ..Default::default()
+        };
+
+        let mut prev_hash = [0u8; 32];
+        let mut prev_time = params.consensus.genesis_time;
+        for height in 0..=4 {
+            let cb = Transaction {
+                f_overwintered: false,
+                version: 1,
+                version_group_id: 0,
+                vin: vec![TxIn {
+                    prevout: OutPoint::null(),
+                    script_sig: vec![0x51 + height as u8, 0x00],
+                    sequence: u32::MAX,
+                }],
+                vout: vec![TxOut {
+                    value: block_subsidy(height, &params.consensus),
+                    script_pubkey: vec![0x51; 80],
+                }],
+                lock_time: 0,
+                expiry_height: 0,
+                value_balance: 0,
+                shielded_spends: Vec::new(),
+                shielded_outputs: Vec::new(),
+                join_splits: Vec::new(),
+                join_split_pub_key: [0u8; 32],
+                join_split_sig: [0u8; 64],
+                binding_sig: [0u8; 64],
+                fluxnode: None,
+            };
+            let txid = cb.txid().expect("txid");
+            let time = if height == 0 {
+                prev_time
+            } else {
+                prev_time + 150
+            };
+            let bits = if height == 0 {
+                0x207f_ffff
+            } else {
+                chainstate
+                    .next_work_required_bits(&prev_hash, height, time as i64, &params.consensus)
+                    .expect("bits")
+            };
+            let header = BlockHeader {
+                version: 4,
+                prev_block: prev_hash,
+                merkle_root: txid,
+                final_sapling_root: [0u8; 32],
+                time,
+                bits,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            };
+            let block = Block {
+                header,
+                transactions: vec![cb],
+            };
+            let hash = block.header.hash();
+            if height == 0 {
+                params.consensus.hash_genesis_block = hash;
+            }
+            let raw = block.consensus_encode().expect("encode");
+            let mut hb = WriteBatch::new();
+            chainstate
+                .insert_headers_batch_with_pow(
+                    std::slice::from_ref(&block.header),
+                    &params.consensus,
+                    &mut hb,
+                    false,
+                )
+                .expect("insert header");
+            chainstate.commit_batch(hb).expect("commit header");
+            let batch = chainstate
+                .connect_block(
+                    &block,
+                    height,
+                    &params,
+                    &flags,
+                    false,
+                    None,
+                    None,
+                    Some(&raw),
+                    None,
+                )
+                .expect("connect block");
+            chainstate.commit_batch(batch).expect("commit block");
+            prev_hash = hash;
+            prev_time = time;
+        }
+
+        // Confirm that block flatfiles rotated past file 0 AND the active tail file currently has
+        // buffered bytes in BufWriter not yet flushed to disk (the exact crash window for M2).
+        let last_file = chainstate
+            .meta_u32_le(META_BLOCK_FILES_LAST_FILE_KEY)
+            .expect("last file")
+            .expect("last file present");
+        let last_len = chainstate
+            .meta_u64_le(META_BLOCK_FILES_LAST_LEN_KEY)
+            .expect("last len")
+            .expect("last len present");
+        assert!(last_file >= 1, "expected flatfile rotation past file 0");
+        let active_blk_path = blocks_dir.join(format!("data{last_file:05}.dat"));
+        let disk_len_before = std::fs::metadata(&active_blk_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            disk_len_before < last_len,
+            "expected buffered BufWriter bytes before pruning (disk={disk_len_before}, meta={last_len})"
+        );
+        assert!(overlay.has_dirty(), "expected dirty overlay before pruning");
+
+        // Trigger pruning; SyncOrderingStore::sync() asserts flatfiles are durable BEFORE DB sync.
+        chainstate
+            .prune_flatfiles_kind(FlatFileKind::Blocks, 3)
+            .expect("prune blocks");
+        assert!(
+            tracking.sync_calls.load(Ordering::SeqCst) >= 1,
+            "expected pruning to sync underlying store"
+        );
+        drop(chainstate);
+
+        // Simulate abrupt power loss right after pruning (without calling ChainState::sync() again)
+        // by reopening against the flushed underlying `tracking` store and running startup recovery.
+        let reopened = ChainState::new_with_utxo_cache_capacity_and_options(
+            Arc::clone(&tracking),
+            FlatFileStore::new(&blocks_dir, 450).expect("reopen blocks"),
+            FlatFileStore::new_with_prefix(&undo_dir, "undo", 1024 * 1024).expect("reopen undo"),
+            4096,
+            ChainStateOptions::standard(),
+        );
+        reopened
+            .recover_flatfiles_on_startup()
+            .expect("startup recovery must succeed after crash immediately following prune");
+    }
+
+    #[test]
+    fn block_failure_class_covers_every_error_variant() {
+        use fluxd_pon::validation::PonError;
+        use fluxd_pow::validation::PowError;
+        use fluxd_primitives::transaction::TransactionEncodeError;
+        use fluxd_shielded::ShieldedError;
+
+        let local_cases: Vec<(&str, ChainStateError)> = vec![
+            (
+                "Store",
+                ChainStateError::Store(StoreError::Backend("disk full".to_string())),
+            ),
+            (
+                "FlatFile",
+                ChainStateError::FlatFile(FlatFileError::Io(std::io::Error::other("enospc"))),
+            ),
+            (
+                "CorruptIndex",
+                ChainStateError::CorruptIndex("corrupt index"),
+            ),
+            ("MissingHeader", ChainStateError::MissingHeader),
+            (
+                "Shielded::MissingParams",
+                ChainStateError::Validation(ValidationError::Shielded(
+                    ShieldedError::MissingParams("missing sapling".to_string()),
+                )),
+            ),
+            (
+                "Shielded::InvalidParams",
+                ChainStateError::Validation(ValidationError::Shielded(
+                    ShieldedError::InvalidParams("bad checksum".to_string()),
+                )),
+            ),
+            (
+                "Shielded::Io",
+                ChainStateError::Validation(ValidationError::Shielded(ShieldedError::Io(
+                    std::io::Error::other("read failed"),
+                ))),
+            ),
+            (
+                "Shielded::Download",
+                ChainStateError::Validation(ValidationError::Shielded(ShieldedError::Download(
+                    "timeout".to_string(),
+                ))),
+            ),
+            (
+                "InvalidHeader::tip_mismatch",
+                ChainStateError::InvalidHeader("block does not extend best block tip"),
+            ),
+            (
+                "InvalidHeader::height_mismatch",
+                ChainStateError::InvalidHeader("block height does not match header index"),
+            ),
+            (
+                "InvalidHeader::missing_best_block",
+                ChainStateError::InvalidHeader("missing best block for non-genesis height"),
+            ),
+            (
+                "InvalidHeader::missing_best_block_disconnect",
+                ChainStateError::InvalidHeader("missing best block for disconnect"),
+            ),
+            (
+                "InvalidHeader::does_not_match_tip",
+                ChainStateError::InvalidHeader("block does not match best block tip"),
+            ),
+            (
+                "InvalidHeader::invalid_block_file_location",
+                ChainStateError::InvalidHeader("invalid block file location"),
+            ),
+        ];
+
+        for (label, err) in local_cases {
+            assert_eq!(
+                err.failure_class(),
+                BlockFailureClass::LocalError,
+                "{label} must classify as LocalError"
+            );
+            assert!(
+                !err.is_poisoning_block_error(),
+                "{label} must NOT poison block hash"
+            );
+            assert!(
+                err.is_non_poisoning_block_error(),
+                "{label} must be non-poisoning"
+            );
+            assert!(err.failure_class().is_local());
+        }
+
+        let non_committed_cases: Vec<(&str, ChainStateError)> = vec![
+            (
+                "MerkleMismatch",
+                ChainStateError::Validation(ValidationError::MerkleMismatch),
+            ),
+            (
+                "DuplicateTransaction",
+                ChainStateError::Validation(ValidationError::DuplicateTransaction),
+            ),
+            (
+                "Pon::SignatureFailure",
+                ChainStateError::Validation(ValidationError::Pon(PonError::SignatureFailure(
+                    "bad block_sig",
+                ))),
+            ),
+            (
+                "InvalidBlock::size_too_large",
+                ChainStateError::Validation(ValidationError::InvalidBlock("block size too large")),
+            ),
+            (
+                "InvalidBlock::tx_count_too_large",
+                ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "block transaction count too large",
+                )),
+            ),
+            (
+                "InvalidTransaction::tx_too_large",
+                ChainStateError::Validation(ValidationError::InvalidTransaction(
+                    "transaction too large",
+                )),
+            ),
+            (
+                "Fluxnode::start_sig",
+                ChainStateError::Validation(ValidationError::Fluxnode(
+                    "fluxnode start signature invalid",
+                )),
+            ),
+            (
+                "Fluxnode::confirm_sig",
+                ChainStateError::Validation(ValidationError::Fluxnode(
+                    "fluxnode confirm signature invalid",
+                )),
+            ),
+            (
+                "Fluxnode::benchmark_sig",
+                ChainStateError::Validation(ValidationError::Fluxnode(
+                    "fluxnode benchmark signature invalid",
+                )),
+            ),
+            (
+                "Fluxnode::missing_sigs",
+                ChainStateError::Validation(ValidationError::Fluxnode(
+                    "fluxnode confirm missing signatures",
+                )),
+            ),
+        ];
+
+        for (label, err) in non_committed_cases {
+            assert_eq!(
+                err.failure_class(),
+                BlockFailureClass::NonCommitted,
+                "{label} must classify as NonCommitted"
+            );
+            assert!(
+                !err.is_poisoning_block_error(),
+                "{label} must NOT poison block hash"
+            );
+            assert!(
+                err.is_non_poisoning_block_error(),
+                "{label} must be non-poisoning"
+            );
+            assert!(!err.failure_class().is_local());
+        }
+
+        let consensus_cases: Vec<(&str, ChainStateError)> = vec![
+            (
+                "Validation::InvalidBlock",
+                ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "negative shielded value pool",
+                )),
+            ),
+            (
+                "Validation::InvalidTransaction",
+                ChainStateError::Validation(ValidationError::InvalidTransaction("bad coinbase")),
+            ),
+            (
+                "Validation::DuplicateInput",
+                ChainStateError::Validation(ValidationError::DuplicateInput),
+            ),
+            (
+                "Shielded::InvalidTransaction",
+                ChainStateError::Validation(ValidationError::Shielded(
+                    ShieldedError::InvalidTransaction("bad sapling proof"),
+                )),
+            ),
+            (
+                "Shielded::UnsupportedProof",
+                ChainStateError::Validation(ValidationError::Shielded(
+                    ShieldedError::UnsupportedProof("unsupported"),
+                )),
+            ),
+            (
+                "Shielded::Sighash",
+                ChainStateError::Validation(ValidationError::Shielded(ShieldedError::Sighash(
+                    "sighash error".to_string(),
+                ))),
+            ),
+            (
+                "Pon::InvalidHeader",
+                ChainStateError::Validation(ValidationError::Pon(PonError::InvalidHeader(
+                    "wrong slot",
+                ))),
+            ),
+            (
+                "Pow::HashMismatch",
+                ChainStateError::Validation(ValidationError::Pow(PowError::HashMismatch)),
+            ),
+            (
+                "Fluxnode::collateral",
+                ChainStateError::Validation(ValidationError::Fluxnode("invalid collateral value")),
+            ),
+            ("MissingInput", ChainStateError::MissingInput),
+            ("ValueOutOfRange", ChainStateError::ValueOutOfRange),
+            (
+                "Encoding",
+                ChainStateError::Validation(ValidationError::Encoding(
+                    TransactionEncodeError::InvalidTransactionFormat("bad tx"),
+                )),
+            ),
+            (
+                "InvalidHeader::consensus",
+                ChainStateError::InvalidHeader("block timestamp too far in the future"),
+            ),
+        ];
+
+        for (label, err) in consensus_cases {
+            assert_eq!(
+                err.failure_class(),
+                BlockFailureClass::ConsensusInvalid,
+                "{label} must classify as ConsensusInvalid"
+            );
+            assert!(
+                err.is_poisoning_block_error(),
+                "{label} must poison block hash"
+            );
+            assert!(
+                !err.is_non_poisoning_block_error(),
+                "{label} must NOT be non-poisoning"
+            );
+            assert!(!err.failure_class().is_local());
+        }
+    }
+
+    #[test]
+    fn header_ancestor_hash_guards_against_malformed_skip_and_prev_cycles() {
+        use crate::index::encode_header_entry;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryStore::new());
+        let cs = ChainState::new(
+            Arc::clone(&store),
+            FlatFileStore::new(dir.path().join("blocks"), 1024 * 1024).expect("blocks"),
+            FlatFileStore::new(dir.path().join("undo"), 1024 * 1024).expect("undo"),
+        );
+
+        let hashes: Vec<Hash256> = (0u8..=4).map(|i| [i + 1; 32]).collect();
+        let make_entry = |h: i32, prev: Hash256, skip: Hash256| HeaderEntry {
+            prev_hash: prev,
+            skip_hash: skip,
+            height: h,
+            time: 1_700_000_000 + (h as u32) * 150,
+            bits: 0x207f_ffff,
+            chainwork: [0u8; 32],
+            status: status_with_header(0),
+        };
+
+        // 1. Malformed skip pointers (self-loop on h=4, ascending skip on h=3 -> h=4, wrong-height
+        //    skip on h=2 -> h=3) must cleanly fall back to prev_hash and return exact ancestors.
+        let mut batch = WriteBatch::new();
+        batch.put(
+            Column::HeaderIndex,
+            hashes[0],
+            encode_header_entry(&make_entry(0, [0u8; 32], [0u8; 32])),
+        );
+        batch.put(
+            Column::HeaderIndex,
+            hashes[1],
+            encode_header_entry(&make_entry(1, hashes[0], hashes[0])),
+        );
+        batch.put(
+            Column::HeaderIndex,
+            hashes[2],
+            encode_header_entry(&make_entry(2, hashes[1], hashes[3])), // ascending skip!
+        );
+        batch.put(
+            Column::HeaderIndex,
+            hashes[3],
+            encode_header_entry(&make_entry(3, hashes[2], hashes[4])), // ascending skip!
+        );
+        batch.put(
+            Column::HeaderIndex,
+            hashes[4],
+            encode_header_entry(&make_entry(4, hashes[3], hashes[4])), // self-loop skip!
+        );
+        cs.commit_batch(batch).expect("commit malformed skips");
+
+        for target in 0..=4 {
+            assert_eq!(
+                cs.header_ancestor_hash(&hashes[4], target)
+                    .expect("ancestor walk must not loop"),
+                Some(hashes[target as usize]),
+                "failed to reach ancestor height {target} via prev_hash fallback"
+            );
+        }
+
+        // 2. Corrupt prev_hash cycle (h=2 -> h=2 self-loop) must return CorruptIndex instead of looping.
+        let mut bad_prev = WriteBatch::new();
+        bad_prev.put(
+            Column::HeaderIndex,
+            hashes[2],
+            encode_header_entry(&make_entry(2, hashes[2], hashes[2])),
+        );
+        cs.commit_batch(bad_prev).expect("commit corrupt prev_hash");
+        let err = cs
+            .header_ancestor_hash(&hashes[4], 0)
+            .expect_err("corrupt prev_hash cycle must return error");
+        assert!(
+            matches!(err, ChainStateError::CorruptIndex(_)),
+            "expected CorruptIndex on prev_hash cycle, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn connect_block_negative_shielded_value_pool_is_consensus_validation_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cs = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dir.path().join("blocks"), 1024 * 1024).expect("blocks"),
+            FlatFileStore::new(dir.path().join("undo"), 1024 * 1024).expect("undo"),
+        );
+
+        let mut params = chain_params(Network::Regtest);
+        params.consensus.checkpoints.clear();
+        for upgrade in &mut params.consensus.upgrades {
+            upgrade.activation_height = 100_000;
+        }
+        params.consensus.upgrades[UpgradeIndex::Acadia.as_usize()].activation_height = 1;
+        params.consensus.upgrades[UpgradeIndex::Kamiooka.as_usize()].activation_height = 1;
+
+        let flags = ValidationFlags {
+            check_pow: false,
+            check_pon: false,
+            check_script: false,
+            check_shielded: false,
+            ..Default::default()
+        };
+
+        // Connect genesis (sapling value pool starts at 0).
+        let cb0 = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x00, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(0, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let txid0 = cb0.txid().expect("txid0");
+        let genesis = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: [0u8; 32],
+                merkle_root: txid0,
+                final_sapling_root: [0u8; 32],
+                time: params.consensus.genesis_time,
+                bits: 0x207f_ffff,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb0],
+        };
+        let hash0 = genesis.header.hash();
+        params.consensus.hash_genesis_block = hash0;
+        let raw0 = genesis.consensus_encode().expect("raw0");
+        let mut hb0 = WriteBatch::new();
+        cs.insert_headers_batch_with_pow(
+            std::slice::from_ref(&genesis.header),
+            &params.consensus,
+            &mut hb0,
+            false,
+        )
+        .expect("hdr0");
+        cs.commit_batch(hb0).expect("commit hdr0");
+        let b0 = cs
+            .connect_block(
+                &genesis,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&raw0),
+                None,
+            )
+            .expect("connect genesis");
+        cs.commit_batch(b0).expect("commit genesis");
+
+        // Seed Sapling anchor so the spend passes anchor lookup and hits the value-pool check.
+        let mut anchor_batch = WriteBatch::new();
+        anchor_batch.put(Column::AnchorSapling, [0u8; 32], []);
+        cs.commit_batch(anchor_batch).expect("seed sapling anchor");
+
+        // Block 1 contains a Sapling v4 tx with positive value_balance (unshielding 1_000 zat
+        // from an empty Sapling pool -> drives sapling pool to -1_000).
+        let cb1 = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: 0x892f_2085,
+            vin: vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![0x51, 0x00],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: block_subsidy(1, &params.consensus),
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let spend_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: 0x892f_2085,
+            vin: Vec::new(),
+            vout: vec![TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 1_000,
+            shielded_spends: vec![fluxd_primitives::transaction::SpendDescription {
+                cv: [0u8; 32],
+                anchor: [0u8; 32],
+                nullifier: [0x11; 32],
+                rk: [0u8; 32],
+                zkproof: [0u8; 192],
+                spend_auth_sig: [0u8; 64],
+            }],
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let txs = vec![cb1, spend_tx];
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&txs[0].txid().expect("txid0"));
+        combined[32..].copy_from_slice(&txs[1].txid().expect("txid1"));
+        let merkle = fluxd_primitives::hash::sha256d(&combined);
+        let time1 = genesis.header.time + 150;
+        let bits1 = cs
+            .next_work_required_bits(&hash0, 1, time1 as i64, &params.consensus)
+            .expect("bits1");
+        let block1 = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: hash0,
+                merkle_root: merkle,
+                final_sapling_root: crate::shielded::sapling_empty_root_hash(),
+                time: time1,
+                bits: bits1,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: txs,
+        };
+        let raw1 = block1.consensus_encode().expect("raw1");
+        let mut hb1 = WriteBatch::new();
+        cs.insert_headers_batch_with_pow(
+            std::slice::from_ref(&block1.header),
+            &params.consensus,
+            &mut hb1,
+            false,
+        )
+        .expect("hdr1");
+        cs.commit_batch(hb1).expect("commit hdr1");
+
+        let err = cs
+            .connect_block(
+                &block1,
+                1,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&raw1),
+                None,
+            )
+            .expect_err("negative shielded value pool must fail");
+        assert!(
+            matches!(
+                err,
+                ChainStateError::Validation(ValidationError::InvalidBlock(
+                    "negative shielded value pool"
+                ))
+            ),
+            "expected Validation::InvalidBlock(\"negative shielded value pool\"), got {err:?}"
+        );
+        assert_eq!(err.failure_class(), BlockFailureClass::ConsensusInvalid);
     }
 }

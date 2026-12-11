@@ -127,11 +127,16 @@ pub struct StatsSnapshot {
     pub ibd_overlay_flushes: u64,
     pub ibd_overlay_coalesced_ops: u64,
     pub ibd_overlay_absorbed_ops: u64,
-    /// Active outbound P2P SOCKS5/Tor proxy endpoint (`None` on clearnet). Lets the TUI render
-    /// its `TOR` privacy badge in both in-process and `--tui-attach` modes; `serde(default)`
-    /// keeps attach mode compatible with daemons that predate this field.
+    /// Active outbound P2P SOCKS5/Tor proxy endpoint (`None` on clearnet). Kept in-process only
+    /// (omitted from unauthenticated `/stats` HTTP JSON so local proxy topology is not leaked);
+    /// `serde(default)` retains deserialization compatibility with older daemons.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Non-sensitive boolean indicating whether outbound Tor/SOCKS5 privacy routing is active.
+    /// Exposed on `/stats` JSON so `--tui-attach` can render the privacy badge without leaking the
+    /// underlying proxy IP or port.
+    #[serde(default)]
+    pub tor_active: bool,
     /// Active Tor v3 hidden service endpoint (`<56-char>.onion:<port>`) when `--tor-listen` is
     /// enabled; kept in-process only so unauthenticated `/stats` HTTP responses cannot leak or
     /// spoof hidden service addresses.
@@ -412,14 +417,13 @@ impl StatsSnapshot {
         json.push_str(&self.ibd_overlay_coalesced_ops.to_string());
         json.push_str(",\"ibd_overlay_absorbed_ops\":");
         json.push_str(&self.ibd_overlay_absorbed_ops.to_string());
-        json.push_str(",\"proxy\":");
-        match &self.proxy {
-            Some(value) => json.push_str(&json_string(value)),
-            None => json.push_str("null"),
-        }
-        // Intentionally omit `local_onion` from unauthenticated `/stats` HTTP JSON so an exposed
-        // dashboard endpoint cannot link a clearnet host IP to the node's `.onion` hidden service.
-        // `local_onion` remains available in-process (TUI) and via authenticated `getnetworkinfo` RPC.
+        // Intentionally omit `proxy` and `local_onion` from unauthenticated `/stats` HTTP JSON so
+        // an exposed dashboard endpoint cannot reveal internal SOCKS5/Tor proxy addresses or link
+        // a clearnet host IP to the node's `.onion` hidden service. Expose only the non-sensitive
+        // `tor_active` indicator so remote TUI attach still shows privacy mode state.
+        let tor_active = self.tor_active || self.proxy.is_some();
+        json.push_str(",\"tor_active\":");
+        json.push_str(if tor_active { "true" } else { "false" });
         json.push_str(",\"assumeutxo_progress\":");
         match self.assumeutxo_progress {
             Some(value) if value.is_finite() => json.push_str(&value.to_string()),
@@ -1133,6 +1137,7 @@ pub fn snapshot_stats<S: KeyValueStore>(
         ibd_overlay_coalesced_ops: overlay.total_coalesced_ops,
         ibd_overlay_absorbed_ops: overlay.total_absorbed_ops,
         proxy: crate::configured_p2p_proxy().map(|addr| addr.to_string()),
+        tor_active: crate::configured_p2p_proxy().is_some(),
         local_onion: crate::configured_local_onion(),
         assumeutxo_progress,
         assumeutxo_verified,
@@ -1216,7 +1221,8 @@ mod tests {
         // In-process snapshot still holds `local_onion` for local TUI inspection.
         assert_eq!(snap.local_onion.as_deref(), Some(onion.as_str()));
 
-        // Unauthenticated `/stats` JSON output must omit `local_onion` to prevent clearnet/onion correlation.
+        // Unauthenticated `/stats` JSON output must omit `local_onion` and `proxy` to prevent
+        // clearnet/onion correlation and internal proxy endpoint disclosure.
         let json = snap.to_json();
         assert!(
             !json.contains("local_onion"),
@@ -1226,8 +1232,17 @@ mod tests {
             !json.contains(&onion),
             "/stats JSON must not leak .onion hostname: {json}"
         );
+        assert!(
+            !json.contains("\"proxy\""),
+            "/stats JSON must omit proxy key: {json}"
+        );
+        assert!(
+            !json.contains("127.0.0.1:9050"),
+            "/stats JSON must not leak proxy endpoint: {json}"
+        );
         let decoded: StatsSnapshot = serde_json::from_str(&json).expect("decode snapshot json");
-        assert_eq!(decoded.proxy.as_deref(), Some("127.0.0.1:9050"));
+        assert_eq!(decoded.proxy, None);
+        assert!(decoded.tor_active);
         assert_eq!(decoded.local_onion, None);
     }
 

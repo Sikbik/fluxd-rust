@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: ""
+      draft:
+        description: "Keep the target GitHub Release in draft state while uploading assets"
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -83,6 +88,7 @@ jobs:
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ inputs.release_tag }}
+          draft: ${{ inputs.draft }}
           generate_release_notes: false
           files: |
             dist/*.tar.gz

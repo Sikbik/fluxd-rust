@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +29,229 @@ struct BanListEntry {
 const BANLIST_VERSION: u32 = 1;
 pub const MAX_PEER_STATS: usize = 2048;
 pub const MAX_BANNED_ENTRIES: usize = 4096;
+pub const MAX_MISBEHAVIOR_ENTRIES: usize = 4096;
+pub const MISBEHAVIOR_DECAY_INTERVAL_SECS: u64 = 300;
+pub const MISBEHAVIOR_DECAY_POINTS: u32 = 10;
+pub const NETGROUP_MISBEHAVIOR_BAN_MULTIPLIER: u32 = 3;
+pub const LOOPBACK_MISBEHAVIOR_DECAY_INTERVAL_SECS: u64 = 60;
+pub const LOOPBACK_MISBEHAVIOR_DECAY_POINTS: u32 = 50;
+pub const LOOPBACK_MISBEHAVIOR_THROTTLE_THRESHOLD: u32 = 400;
+pub const LOOPBACK_THROTTLE_SECS: u64 = 15;
+
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so bans,
+/// misbehavior budgets, and loopback guards cannot be bypassed via dual-stack sockets.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Netgroup bucket key (`/16` for IPv4, `/64` for IPv6, dedicated `Loopback` bucket).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PeerNetgroup {
+    Loopback,
+    Ipv4Slash16(u16),
+    Ipv6Slash64(u64),
+}
+
+pub fn peer_netgroup(ip: IpAddr) -> PeerNetgroup {
+    let ip = canonical_ip(ip);
+    if ip.is_loopback() {
+        return PeerNetgroup::Loopback;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            PeerNetgroup::Ipv4Slash16(u16::from_be_bytes([o[0], o[1]]))
+        }
+        IpAddr::V6(v6) => {
+            let o = v6.octets();
+            PeerNetgroup::Ipv6Slash64(u64::from_be_bytes([
+                o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7],
+            ]))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MisbehaviorOutcome {
+    Ok { score: u32 },
+    DisconnectLoopback { score: u32, global_throttled: bool },
+    BannedIp { score: u32 },
+    BannedNetgroup { ip_score: u32, netgroup_score: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MisbehaviorRecord {
+    score: u32,
+    last_decay: Instant,
+}
+
+impl MisbehaviorRecord {
+    fn decay_at(&mut self, now: Instant, interval_secs: u64, decay_points: u32) {
+        let elapsed_secs = now.saturating_duration_since(self.last_decay).as_secs();
+        let intervals = elapsed_secs / interval_secs.max(1);
+        if intervals > 0 {
+            let decay = intervals
+                .saturating_mul(u64::from(decay_points))
+                .min(u64::from(u32::MAX)) as u32;
+            self.score = self.score.saturating_sub(decay);
+            if self.score == 0 {
+                self.last_decay = now;
+            } else {
+                self.last_decay += Duration::from_secs(intervals.saturating_mul(interval_secs));
+            }
+        }
+    }
+}
+
+struct MisbehaviorTable<K> {
+    entries: HashMap<K, MisbehaviorRecord>,
+}
+
+impl<K> Default for MisbehaviorTable<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy> MisbehaviorTable<K> {
+    fn add_points_at(
+        &mut self,
+        key: K,
+        points: u32,
+        now: Instant,
+        interval_secs: u64,
+        decay_points: u32,
+    ) -> u32 {
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_MISBEHAVIOR_ENTRIES {
+            // Prune entries that have fully decayed to 0 first.
+            let mut expired = Vec::new();
+            for (&k, rec) in self.entries.iter_mut() {
+                rec.decay_at(now, interval_secs, decay_points);
+                if rec.score == 0 {
+                    expired.push(k);
+                }
+            }
+            for k in expired {
+                self.entries.remove(&k);
+            }
+            // If still at capacity, evict the lowest-score / stalest entry.
+            if self.entries.len() >= MAX_MISBEHAVIOR_ENTRIES {
+                if let Some(victim) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, rec)| (rec.score, rec.last_decay))
+                    .map(|(&k, _)| k)
+                {
+                    self.entries.remove(&victim);
+                }
+            }
+        }
+        let rec = self.entries.entry(key).or_insert(MisbehaviorRecord {
+            score: 0,
+            last_decay: now,
+        });
+        rec.decay_at(now, interval_secs, decay_points);
+        if rec.score == 0 {
+            rec.last_decay = now;
+        }
+        rec.score = rec.score.saturating_add(points);
+        rec.score
+    }
+
+    #[cfg(test)]
+    fn current_score_at(
+        &mut self,
+        key: &K,
+        now: Instant,
+        interval_secs: u64,
+        decay_points: u32,
+    ) -> u32 {
+        let Some(rec) = self.entries.get_mut(key) else {
+            return 0;
+        };
+        rec.decay_at(now, interval_secs, decay_points);
+        let score = rec.score;
+        if score == 0 {
+            self.entries.remove(key);
+        }
+        score
+    }
+
+    fn remove(&mut self, key: &K) {
+        self.entries.remove(key);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[derive(Default)]
+struct LoopbackMisbehaviorBudget {
+    score: u32,
+    last_decay: Option<Instant>,
+    throttled_until: Option<Instant>,
+}
+
+impl LoopbackMisbehaviorBudget {
+    fn decay_at(&mut self, now: Instant) {
+        let Some(last) = self.last_decay else {
+            return;
+        };
+        let elapsed_secs = now.saturating_duration_since(last).as_secs();
+        let intervals = elapsed_secs / LOOPBACK_MISBEHAVIOR_DECAY_INTERVAL_SECS;
+        if intervals > 0 {
+            let decay = intervals
+                .saturating_mul(u64::from(LOOPBACK_MISBEHAVIOR_DECAY_POINTS))
+                .min(u64::from(u32::MAX)) as u32;
+            self.score = self.score.saturating_sub(decay);
+            if self.score == 0 {
+                self.last_decay = Some(now);
+            } else {
+                self.last_decay = Some(
+                    last + Duration::from_secs(
+                        intervals.saturating_mul(LOOPBACK_MISBEHAVIOR_DECAY_INTERVAL_SECS),
+                    ),
+                );
+            }
+        }
+        if self.throttled_until.is_some_and(|until| now >= until) {
+            self.throttled_until = None;
+        }
+    }
+
+    fn record_at(&mut self, points: u32, now: Instant) -> bool {
+        self.decay_at(now);
+        if self.score == 0 || self.last_decay.is_none() {
+            self.last_decay = Some(now);
+        }
+        self.score = self.score.saturating_add(points);
+        if self.score >= LOOPBACK_MISBEHAVIOR_THROTTLE_THRESHOLD {
+            self.throttled_until = Some(now + Duration::from_secs(LOOPBACK_THROTTLE_SECS));
+            return true;
+        }
+        self.is_throttled_at(now)
+    }
+
+    fn is_throttled_at(&mut self, now: Instant) -> bool {
+        self.decay_at(now);
+        self.throttled_until.is_some_and(|until| now < until)
+    }
+
+    fn reset(&mut self) {
+        self.score = 0;
+        self.last_decay = None;
+        self.throttled_until = None;
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PeerPerf {
@@ -144,6 +367,10 @@ impl PeerStatsTable {
 pub struct HeaderPeerBook {
     peer_stats: Mutex<PeerStatsTable>,
     banned: Mutex<HashMap<SocketAddr, SystemTime>>,
+    netgroup_banned: Mutex<HashMap<PeerNetgroup, SystemTime>>,
+    ip_misbehavior: Mutex<MisbehaviorTable<IpAddr>>,
+    netgroup_misbehavior: Mutex<MisbehaviorTable<PeerNetgroup>>,
+    loopback_misbehavior: Mutex<LoopbackMisbehaviorBudget>,
     revision: AtomicU64,
 }
 
@@ -191,24 +418,28 @@ impl HeaderPeerBook {
 
     pub fn record_bad_chain(&self, addr: SocketAddr, ban_secs: u64) {
         self.record_failure(addr);
-        self.ban_for(addr, ban_secs);
+        if !canonical_ip(addr.ip()).is_loopback() {
+            self.ban_for(addr, ban_secs);
+        }
     }
 
     pub fn is_banned(&self, addr: SocketAddr) -> bool {
         let now = SystemTime::now();
+        let canonical = canonical_ip(addr.ip());
+        let canonical_addr = SocketAddr::new(canonical, addr.port());
         let Ok(mut banned) = self.banned.lock() else {
             return false;
         };
         let mut changed = false;
-        if let Some(until) = banned.get(&addr).copied() {
+        if let Some(until) = banned.get(&canonical_addr).copied() {
             if until > now {
                 return true;
             }
-            banned.remove(&addr);
+            banned.remove(&canonical_addr);
             changed = true;
         }
-        let wildcard = SocketAddr::new(addr.ip(), 0);
-        if wildcard != addr {
+        let wildcard = SocketAddr::new(canonical, 0);
+        if wildcard != canonical_addr {
             if let Some(until) = banned.get(&wildcard).copied() {
                 if until > now {
                     return true;
@@ -217,6 +448,7 @@ impl HeaderPeerBook {
                 changed = true;
             }
         }
+        drop(banned);
         if changed {
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
@@ -224,27 +456,194 @@ impl HeaderPeerBook {
     }
 
     pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
+        let canonical = canonical_ip(ip);
         let now = SystemTime::now();
         let Ok(mut banned) = self.banned.lock() else {
             return false;
         };
-        let wildcard = SocketAddr::new(ip, 0);
-        let Some(until) = banned.get(&wildcard).copied() else {
+        let wildcard = SocketAddr::new(canonical, 0);
+        if let Some(until) = banned.get(&wildcard).copied() {
+            if until > now {
+                return true;
+            }
+            banned.remove(&wildcard);
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+
+    /// Returns true while the `/16` (IPv4) or `/64` (IPv6) netgroup containing `ip` is under
+    /// inbound admission throttling due to sustained multi-IP misbehavior. Unlike `is_banned`
+    /// and `is_ip_banned`, netgroup throttling NEVER bans innocent bystander IPs or blocks
+    /// outbound peer selection.
+    pub fn is_netgroup_throttled(&self, ip: IpAddr) -> bool {
+        let canonical = canonical_ip(ip);
+        self.is_netgroup_banned(peer_netgroup(canonical), SystemTime::now())
+    }
+
+    fn is_netgroup_banned(&self, group: PeerNetgroup, now: SystemTime) -> bool {
+        if group == PeerNetgroup::Loopback {
+            return false;
+        }
+        let Ok(mut banned) = self.netgroup_banned.lock() else {
+            return false;
+        };
+        let Some(until) = banned.get(&group).copied() else {
             return false;
         };
         if until > now {
             return true;
         }
-        banned.remove(&wildcard);
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        banned.remove(&group);
         false
     }
 
+    pub fn ban_netgroup_for(&self, group: PeerNetgroup, secs: u64) {
+        if group == PeerNetgroup::Loopback {
+            return;
+        }
+        if let Ok(mut banned) = self.netgroup_banned.lock() {
+            let now = SystemTime::now();
+            if !banned.contains_key(&group) && banned.len() >= MAX_BANNED_ENTRIES {
+                banned.retain(|_, until| *until > now);
+                while banned.len() >= MAX_BANNED_ENTRIES {
+                    let Some(evict) = banned
+                        .iter()
+                        .min_by_key(|(_, until)| *until)
+                        .map(|(k, _)| *k)
+                    else {
+                        break;
+                    };
+                    banned.remove(&evict);
+                }
+            }
+            banned.insert(group, now + Duration::from_secs(secs));
+        }
+    }
+
+    /// Records persistent decaying misbehavior for `ip` and its `/16` IPv4 or `/64` IPv6 netgroup.
+    ///
+    /// Loopback addresses (including `::ffff:127.0.0.1`) are NEVER IP-banned or netgroup-banned;
+    /// instead they accumulate into a global decaying loopback throttle budget so Tor hidden-service
+    /// abuse cannot exhaust node resources without blocking loopback indefinitely.
+    pub fn record_misbehavior_at(
+        &self,
+        ip: IpAddr,
+        points: u32,
+        ban_threshold: u32,
+        ban_secs: u64,
+        now: Instant,
+    ) -> MisbehaviorOutcome {
+        let canonical = canonical_ip(ip);
+        if canonical.is_loopback() {
+            let global_throttled = self.record_loopback_misbehavior_at(points, now);
+            return MisbehaviorOutcome::DisconnectLoopback {
+                score: points,
+                global_throttled,
+            };
+        }
+
+        let ip_score = self
+            .ip_misbehavior
+            .lock()
+            .map(|mut table| {
+                table.add_points_at(
+                    canonical,
+                    points,
+                    now,
+                    MISBEHAVIOR_DECAY_INTERVAL_SECS,
+                    MISBEHAVIOR_DECAY_POINTS,
+                )
+            })
+            .unwrap_or(points);
+
+        let group = peer_netgroup(canonical);
+        let netgroup_score = self
+            .netgroup_misbehavior
+            .lock()
+            .map(|mut table| {
+                table.add_points_at(
+                    group,
+                    points,
+                    now,
+                    MISBEHAVIOR_DECAY_INTERVAL_SECS,
+                    MISBEHAVIOR_DECAY_POINTS,
+                )
+            })
+            .unwrap_or(points);
+
+        let netgroup_threshold = ban_threshold.saturating_mul(NETGROUP_MISBEHAVIOR_BAN_MULTIPLIER);
+        if netgroup_score >= netgroup_threshold {
+            self.ban_ip_for(canonical, ban_secs);
+            self.ban_netgroup_for(group, ban_secs);
+            if let Ok(mut table) = self.ip_misbehavior.lock() {
+                table.remove(&canonical);
+            }
+            if let Ok(mut table) = self.netgroup_misbehavior.lock() {
+                table.remove(&group);
+            }
+            return MisbehaviorOutcome::BannedNetgroup {
+                ip_score,
+                netgroup_score,
+            };
+        }
+
+        if ip_score >= ban_threshold {
+            self.ban_ip_for(canonical, ban_secs);
+            if let Ok(mut table) = self.ip_misbehavior.lock() {
+                table.remove(&canonical);
+            }
+            return MisbehaviorOutcome::BannedIp { score: ip_score };
+        }
+
+        MisbehaviorOutcome::Ok { score: ip_score }
+    }
+
+    pub fn record_loopback_misbehavior_at(&self, points: u32, now: Instant) -> bool {
+        self.loopback_misbehavior
+            .lock()
+            .map(|mut budget| budget.record_at(points, now))
+            .unwrap_or(false)
+    }
+
+    pub fn is_loopback_throttled_at(&self, now: Instant) -> bool {
+        self.loopback_misbehavior
+            .lock()
+            .map(|mut budget| budget.is_throttled_at(now))
+            .unwrap_or(false)
+    }
+
+    pub fn is_loopback_throttled(&self) -> bool {
+        self.is_loopback_throttled_at(Instant::now())
+    }
+
+    #[cfg(test)]
+    pub fn ip_misbehavior_score_at(&self, ip: IpAddr, now: Instant) -> u32 {
+        let canonical = canonical_ip(ip);
+        if canonical.is_loopback() {
+            return 0;
+        }
+        self.ip_misbehavior
+            .lock()
+            .map(|mut table| {
+                table.current_score_at(
+                    &canonical,
+                    now,
+                    MISBEHAVIOR_DECAY_INTERVAL_SECS,
+                    MISBEHAVIOR_DECAY_POINTS,
+                )
+            })
+            .unwrap_or(0)
+    }
+
     pub fn ban_ip_for(&self, ip: IpAddr, secs: u64) {
-        self.ban_for(SocketAddr::new(ip, 0), secs);
+        let canonical = canonical_ip(ip);
+        self.ban_for(SocketAddr::new(canonical, 0), secs);
     }
 
     pub fn ban_for(&self, addr: SocketAddr, secs: u64) {
+        let canonical = canonical_ip(addr.ip());
+        let addr = SocketAddr::new(canonical, addr.port());
         if let Ok(mut banned) = self.banned.lock() {
             let now = SystemTime::now();
             if !banned.contains_key(&addr) && banned.len() >= MAX_BANNED_ENTRIES {
@@ -266,13 +665,30 @@ impl HeaderPeerBook {
     }
 
     pub fn unban(&self, addr: SocketAddr) -> bool {
-        let Ok(mut banned) = self.banned.lock() else {
-            return false;
-        };
-        let mut removed = banned.remove(&addr).is_some();
-        let wildcard = SocketAddr::new(addr.ip(), 0);
-        if wildcard != addr {
-            removed |= banned.remove(&wildcard).is_some();
+        let canonical = canonical_ip(addr.ip());
+        let mut removed = false;
+        if let Ok(mut banned) = self.banned.lock() {
+            removed |= banned.remove(&addr).is_some();
+            let canonical_addr = SocketAddr::new(canonical, addr.port());
+            if canonical_addr != addr {
+                removed |= banned.remove(&canonical_addr).is_some();
+            }
+            let wildcard = SocketAddr::new(canonical, 0);
+            if wildcard != addr && wildcard != canonical_addr {
+                removed |= banned.remove(&wildcard).is_some();
+            }
+        }
+        let group = peer_netgroup(canonical);
+        if group != PeerNetgroup::Loopback {
+            if let Ok(mut ng_banned) = self.netgroup_banned.lock() {
+                removed |= ng_banned.remove(&group).is_some();
+            }
+            if let Ok(mut table) = self.ip_misbehavior.lock() {
+                table.remove(&canonical);
+            }
+            if let Ok(mut table) = self.netgroup_misbehavior.lock() {
+                table.remove(&group);
+            }
         }
         if removed {
             self.revision.fetch_add(1, Ordering::Relaxed);
@@ -281,12 +697,25 @@ impl HeaderPeerBook {
     }
 
     pub fn clear_banned(&self) -> usize {
-        let Ok(mut banned) = self.banned.lock() else {
-            return 0;
-        };
-        let removed = banned.len();
-        if removed > 0 {
+        let mut removed = 0usize;
+        if let Ok(mut banned) = self.banned.lock() {
+            removed = removed.saturating_add(banned.len());
             banned.clear();
+        }
+        if let Ok(mut ng_banned) = self.netgroup_banned.lock() {
+            removed = removed.saturating_add(ng_banned.len());
+            ng_banned.clear();
+        }
+        if let Ok(mut table) = self.ip_misbehavior.lock() {
+            table.clear();
+        }
+        if let Ok(mut table) = self.netgroup_misbehavior.lock() {
+            table.clear();
+        }
+        if let Ok(mut budget) = self.loopback_misbehavior.lock() {
+            budget.reset();
+        }
+        if removed > 0 {
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
         removed
@@ -633,5 +1062,110 @@ mod tests {
         assert!(!map.contains_key(&expired_addr));
         assert!(map.contains_key(&fresh));
         assert!(map.contains_key(&addr_for(1)));
+    }
+
+    #[test]
+    fn persistent_ip_and_netgroup_misbehavior_bans_across_reconnects_and_protects_loopback() {
+        let book = HeaderPeerBook::default();
+        let t0 = Instant::now();
+        let ip_v4: IpAddr = "203.0.113.10".parse().expect("ip");
+        let ip_mapped: IpAddr = "::ffff:203.0.113.10".parse().expect("mapped ip");
+
+        // Reconnect evasion test: 60 points on conn 1, then 85 points after decay (IPv4-mapped) -> IP ban.
+        assert_eq!(
+            book.record_misbehavior_at(ip_v4, 60, 100, 900, t0),
+            MisbehaviorOutcome::Ok { score: 60 }
+        );
+        assert!(!book.is_ip_banned(ip_v4));
+        assert_eq!(book.ip_misbehavior_score_at(ip_v4, t0), 60);
+
+        // Score decays after 10 minutes (10 points per 5-minute interval = 20 points decayed -> 40 left).
+        let t_decay = t0 + Duration::from_secs(600);
+        assert_eq!(book.ip_misbehavior_score_at(ip_v4, t_decay), 40);
+
+        // Adding 65 more points at t_decay crosses 100 and bans canonical IPv4 & IPv4-mapped form.
+        assert_eq!(
+            book.record_misbehavior_at(ip_mapped, 65, 100, 900, t_decay),
+            MisbehaviorOutcome::BannedIp { score: 105 }
+        );
+        assert!(book.is_ip_banned(ip_v4));
+        assert!(book.is_ip_banned(ip_mapped));
+
+        // Netgroup cumulative ban across distinct IPs in the same /64 IPv6 prefix.
+        let ipv6_a: IpAddr = "2001:db8:abcd:0001::1".parse().expect("v6 a");
+        let ipv6_b: IpAddr = "2001:db8:abcd:0001::2".parse().expect("v6 b");
+        let ipv6_c: IpAddr = "2001:db8:abcd:0001::3".parse().expect("v6 c");
+        let ipv6_d: IpAddr = "2001:db8:abcd:0001::4".parse().expect("v6 d");
+        let ipv6_other_netgroup: IpAddr = "2001:db8:abcd:0002::1".parse().expect("v6 other");
+
+        assert!(matches!(
+            book.record_misbehavior_at(ipv6_a, 80, 100, 900, t0),
+            MisbehaviorOutcome::Ok { .. }
+        ));
+        assert!(matches!(
+            book.record_misbehavior_at(ipv6_b, 80, 100, 900, t0),
+            MisbehaviorOutcome::Ok { .. }
+        ));
+        assert!(matches!(
+            book.record_misbehavior_at(ipv6_c, 80, 100, 900, t0),
+            MisbehaviorOutcome::Ok { .. }
+        ));
+        // 4th IP in same /64 pushes cumulative netgroup score to 320 (>= 300) -> bans the
+        // offending IP and throttles inbound admission for the /64 WITHOUT IP-banning innocent
+        // bystanders or excluding them from outbound candidate selection.
+        assert!(matches!(
+            book.record_misbehavior_at(ipv6_d, 80, 100, 900, t0),
+            MisbehaviorOutcome::BannedNetgroup { .. }
+        ));
+        assert!(book.is_ip_banned(ipv6_d));
+        let ipv6_bystander: IpAddr = "2001:db8:abcd:0001::99".parse().expect("v6 e");
+        assert!(
+            !book.is_ip_banned(ipv6_a),
+            "non-threshold IP must not be IP-banned by netgroup throttling"
+        );
+        assert!(
+            !book.is_ip_banned(ipv6_bystander),
+            "bystander in same /64 must never be IP-banned"
+        );
+        assert!(
+            !book.is_banned(SocketAddr::new(ipv6_bystander, 16125)),
+            "bystander in same /64 must never be blocked from outbound selection"
+        );
+        assert!(book.is_netgroup_throttled(ipv6_bystander));
+        assert!(!book.is_netgroup_throttled(ipv6_other_netgroup));
+        assert!(!book.is_ip_banned(ipv6_other_netgroup));
+
+        // Loopback (including ::ffff:127.0.0.1 and ::1) is NEVER IP-banned or netgroup-banned,
+        // but sustained abuse trips the global loopback throttle budget.
+        let lo4: IpAddr = "127.0.0.1".parse().expect("lo4");
+        let lo6: IpAddr = "::1".parse().expect("lo6");
+        let lo_mapped: IpAddr = "::ffff:127.0.0.1".parse().expect("lo mapped");
+        for _ in 0..3 {
+            assert_eq!(
+                book.record_misbehavior_at(lo4, 100, 100, 900, t0),
+                MisbehaviorOutcome::DisconnectLoopback {
+                    score: 100,
+                    global_throttled: false,
+                }
+            );
+        }
+        assert!(!book.is_loopback_throttled_at(t0));
+        // Crossing LOOPBACK_MISBEHAVIOR_THROTTLE_THRESHOLD (400) via ::ffff:127.0.0.1 throttles loopback.
+        assert_eq!(
+            book.record_misbehavior_at(lo_mapped, 150, 100, 900, t0),
+            MisbehaviorOutcome::DisconnectLoopback {
+                score: 150,
+                global_throttled: true,
+            }
+        );
+        assert!(book.is_loopback_throttled_at(t0));
+        assert!(!book.is_ip_banned(lo4));
+        assert!(!book.is_ip_banned(lo6));
+        assert!(!book.is_ip_banned(lo_mapped));
+        assert!(!book.is_banned(SocketAddr::new(lo4, 16125)));
+
+        // Throttle expires cleanly after LOOPBACK_THROTTLE_SECS.
+        let t_after_throttle = t0 + Duration::from_secs(LOOPBACK_THROTTLE_SECS + 1);
+        assert!(!book.is_loopback_throttled_at(t_after_throttle));
     }
 }

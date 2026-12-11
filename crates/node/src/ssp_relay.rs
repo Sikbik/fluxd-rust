@@ -10,8 +10,8 @@
 //!   bounded request sizes (256 KiB), RA-4 signature verification, and live-sync takeover protection.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::Read;
-use std::net::{IpAddr, SocketAddr};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream as StdTcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,17 +26,21 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
 use crate::ssp::{
-    btc_p2pkh_address, btc_p2wsh_address, derive_ssp_wk_identity, hex_decode, hex_encode,
-    sign_btc_message, ssp_flux_chain_id, verify_btc_message, ExtendedPubKey, SspVaultState,
+    btc_p2pkh_address, btc_p2wsh_address, derive_ssp_flux_address, derive_ssp_wk_identity,
+    hex_decode, hex_encode, sign_btc_message, ssp_flux_chain_id, verify_btc_message,
+    ExtendedPubKey, SspVaultState,
 };
 
 pub const RELAY_RECORD_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_RELAY_HTTP_BYTES: usize = 256 * 1024;
+const MAX_RELAY_REQUEST_HEADERS_BYTES: usize = 16 * 1024;
 const MAX_RELAY_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_RELAY_RESPONSE_HEADERS_BYTES: usize = 16 * 1024;
 const MAX_RELAY_STATUS_LINE_BYTES: usize = 4 * 1024;
 const RELAY_CLIENT_TIMEOUT_SECS: u64 = 12;
 const MAX_RELAY_CONCURRENT_CONNS: usize = 64;
+const MAX_RELAY_CONNS_PER_IP: usize = 8;
+const MAX_RELAY_CONNS_LOOPBACK: usize = 32;
 const MAX_RELAY_SYNC_ENTRIES: usize = 1024;
 const MAX_RELAY_ACTION_ENTRIES: usize = 1024;
 const MAX_RELAY_SYNC_RECORDS_PER_WALLET: usize = 16;
@@ -44,6 +48,18 @@ const MAX_RELAY_NONCES: usize = 8192;
 const LOOPBACK_RESERVED_NONCES: usize = 1024;
 const MAX_SYNC_ENTRIES_PER_IP: usize = 32;
 const MAX_ACTION_ENTRIES_PER_IP: usize = 32;
+const MAX_RELAY_STORED_BYTES_PER_IP: usize = 2 * 1024 * 1024;
+const MAX_RELAY_STORED_BYTES_LOOPBACK: usize = 8 * 1024 * 1024;
+const MAX_RELAY_STORED_BYTES_GLOBAL: usize = 32 * 1024 * 1024;
+const MAX_RELAY_CHAIN_LEN: usize = 32;
+const MAX_RELAY_IDENTITY_LEN: usize = 128;
+const MAX_RELAY_XPUB_LEN: usize = 256;
+const MAX_RELAY_SCRIPT_HEX_LEN: usize = 2048;
+const MAX_RELAY_SIG_LEN: usize = 256;
+const MAX_RELAY_ACTION_NAME_LEN: usize = 64;
+const MAX_RELAY_PATH_LEN: usize = 128;
+const MAX_RELAY_ACTION_PAYLOAD_LEN: usize = 196 * 1024;
+const MAX_RELAY_ACTION_UTXOS: usize = 512;
 // TUI polls every 2s across a 10-minute nonce retention window (~300 nonces + action polls),
 // so size per-IP nonce quota with >3x headroom for normal operation while bounding abuse.
 const MAX_NONCES_PER_IP: usize = 1024;
@@ -283,7 +299,8 @@ fn verify_auth_fields(
 }
 
 /// Ensures remote SSP relay URLs use HTTPS (plaintext HTTP is only permitted for loopback),
-/// and rejects URLs containing userinfo (`@`), whitespace, control characters, or malformed hosts.
+/// rejects URLs containing userinfo (`@`), whitespace, control characters, malformed hosts, or
+/// bracketed IPv6 hosts over HTTPS (which `minreq 3.0.0` misparses as a DNS lookup for `[`).
 pub fn validate_relay_url_security(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -312,10 +329,15 @@ pub fn validate_relay_url_security(url: &str) -> Result<(), String> {
     if authority.contains('\\') {
         return Err("SSP relay URL authority must not contain backslashes".to_string());
     }
-    let Some(host) = extract_relay_url_host(trimmed) else {
+    let Some((host, _port)) = parse_relay_url_host_port(trimmed) else {
         return Err(format!("invalid SSP relay URL host in '{trimmed}'"));
     };
     if is_https {
+        if authority.starts_with('[') || host.contains(':') {
+            return Err(format!(
+                "refusing bracketed/IPv6 HTTPS SSP relay URL '{trimmed}'; use a DNS hostname or IPv4 address for https:// or http://[::1]:port for local loopback"
+            ));
+        }
         return Ok(());
     }
     let is_loopback =
@@ -328,7 +350,7 @@ pub fn validate_relay_url_security(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_relay_url_host(url: &str) -> Option<&str> {
+fn parse_relay_url_host_port(url: &str) -> Option<(&str, Option<u16>)> {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed
@@ -345,33 +367,85 @@ fn extract_relay_url_host(url: &str) -> Option<&str> {
     if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return None;
     }
-    if authority == "::1" {
-        return Some("::1");
-    }
     if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped.find(']')?;
         let rest = &stripped[end + 1..];
-        if !rest.is_empty() {
-            let port = rest.strip_prefix(':')?;
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        let port = if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-        }
+            Some(port_str.parse::<u16>().ok()?)
+        } else {
+            None
+        };
         let host = &stripped[..end];
-        if host.is_empty() {
+        if host.is_empty() || host.parse::<Ipv6Addr>().is_err() {
             None
         } else {
-            Some(host)
+            Some((host, port))
         }
-    } else if let Some((host, port)) = authority.split_once(':') {
-        if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+    } else if let Some((host, port_str)) = authority.split_once(':') {
+        // Reject unbracketed IPv6 literals (multiple colons) and invalid ports.
+        if host.is_empty()
+            || port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || host.contains('[')
+            || host.contains(']')
+        {
             None
         } else {
-            Some(host)
+            Some((host, Some(port_str.parse::<u16>().ok()?)))
         }
+    } else if authority.contains('[') || authority.contains(']') {
+        None
     } else {
-        Some(authority)
+        Some((authority, None))
     }
+}
+
+/// Parses literal loopback `http://127.0.0.1[:port][/...]` and `http://[::1][:port][/...]`
+/// URLs into `(SocketAddr, host_header, request_target)` so loopback requests bypass `minreq`
+/// and never perform OS DNS resolution (avoiding `minreq 3.0.0`'s `[::1]` parser bug).
+fn parse_literal_loopback_http_target(url: &str) -> Option<(SocketAddr, String, String)> {
+    let trimmed = url.trim();
+    let after_scheme = trimmed.strip_prefix("http://")?;
+    let (host, port_opt) = parse_relay_url_host_port(trimmed)?;
+    let port = port_opt.unwrap_or(80);
+    let (sock_addr, host_header) = if host == "127.0.0.1" {
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            if port_opt.is_some() {
+                format!("127.0.0.1:{port}")
+            } else {
+                "127.0.0.1".to_string()
+            },
+        )
+    } else if host == "::1" {
+        (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+            if port_opt.is_some() {
+                format!("[::1]:{port}")
+            } else {
+                "[::1]".to_string()
+            },
+        )
+    } else {
+        return None;
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let rest = &after_scheme[authority_end..];
+    let without_fragment = rest.split('#').next().unwrap_or("");
+    let target = if without_fragment.is_empty() {
+        "/".to_string()
+    } else if without_fragment.starts_with('?') {
+        format!("/{without_fragment}")
+    } else {
+        without_fragment.to_string()
+    };
+    Some((sock_addr, host_header, target))
 }
 
 pub(crate) fn ensure_relay_allowed_under_proxy_with_flag(
@@ -381,20 +455,23 @@ pub(crate) fn ensure_relay_allowed_under_proxy_with_flag(
     if !proxy_active {
         return Ok(());
     }
-    let is_loopback = extract_relay_url_host(base_url).is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host == "127.0.0.1"
-            || host == "::1"
-            || host == "[::1]"
-    });
-    if is_loopback {
+    let trimmed = base_url.trim();
+    if parse_literal_loopback_http_target(trimmed).is_some() {
         return Ok(());
     }
-    Err("Remote SSP relay is disabled while --tor/--proxy privacy mode is active to prevent clearnet IP/identity correlation; use a local --ssp-relay-server 127.0.0.1:3080 instead.".to_string())
+    if trimmed.starts_with("https://") {
+        if let Some((host, _)) = parse_relay_url_host_port(trimmed) {
+            if host == "127.0.0.1" {
+                return Ok(());
+            }
+        }
+    }
+    Err("Remote SSP relay is disabled while --tor/--proxy privacy mode is active to prevent clearnet IP/identity correlation and OS DNS leaks; use a local --ssp-relay-server 127.0.0.1:3080 (or http://[::1]:3080) instead.".to_string())
 }
 
-/// Prevents clearnet SSP relay connections when `--tor` / `--proxy` privacy mode is active.
-/// Only loopback relay endpoints (`127.0.0.1`, `::1`, `[::1]`, `localhost`) are permitted.
+/// Prevents clearnet SSP relay connections and OS DNS leaks when `--tor` / `--proxy` privacy
+/// mode is active. Only literal IP loopback relay endpoints (`http://127.0.0.1[:port]`,
+/// `http://[::1][:port]`, or `https://127.0.0.1[:port]`) are permitted.
 pub fn ensure_relay_allowed_under_proxy(base_url: &str) -> Result<(), String> {
     ensure_relay_allowed_under_proxy_with_flag(base_url, crate::configured_p2p_proxy().is_some())
 }
@@ -424,6 +501,223 @@ fn read_response_body_bounded<R: Read>(
             Err(err) => return Err(format!("failed reading SSP relay response body: {err}")),
         }
     }
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("failed reading SSP relay {label}: {e}"))?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(format!(
+                    "SSP relay {label} exceeded maximum size of {max_bytes} bytes"
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let n = available.len();
+        if buf.len().saturating_add(n) > max_bytes {
+            return Err(format!(
+                "SSP relay {label} exceeded maximum size of {max_bytes} bytes"
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    String::from_utf8(buf).map_err(|_| format!("SSP relay {label} is not valid UTF-8"))
+}
+
+fn read_chunked_body_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = read_line_bounded(reader, 1024, "chunk header")?;
+        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "SSP relay returned malformed chunked encoding".to_string())?;
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(format!(
+                "SSP relay response exceeded maximum size of {max_bytes} bytes"
+            ));
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(|e| format!("failed reading SSP relay chunked body: {e}"))?;
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|e| format!("failed reading SSP relay chunk trailer: {e}"))?;
+        if &crlf != b"\r\n" {
+            return Err("SSP relay returned malformed chunk terminator".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn send_loopback_http_request(
+    sock_addr: SocketAddr,
+    host_header: &str,
+    target: &str,
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    let timeout = Duration::from_secs(RELAY_CLIENT_TIMEOUT_SECS);
+    let mut stream = StdTcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("SSP relay {method} {url} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut req_buf = Vec::with_capacity(512 + body.map_or(0, |b| b.len()));
+    let _ = write!(
+        req_buf,
+        "{method} {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
+    );
+    for (k, v) in headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            return Err("invalid newline in SSP relay request header".to_string());
+        }
+        let _ = write!(req_buf, "{k}: {v}\r\n");
+    }
+    if let Some(payload) = body {
+        let _ = write!(req_buf, "Content-Length: {}\r\n\r\n", payload.len());
+        req_buf.extend_from_slice(payload);
+    } else {
+        req_buf.extend_from_slice(b"\r\n");
+    }
+    stream
+        .write_all(&req_buf)
+        .map_err(|e| format!("SSP relay {method} {url} write failed: {e}"))?;
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let status_line = read_line_bounded(&mut reader, MAX_RELAY_STATUS_LINE_BYTES, "status line")?;
+    let mut status_parts = status_line.split_whitespace();
+    let http_ver = status_parts.next().unwrap_or("");
+    if !http_ver.starts_with("HTTP/1.") {
+        return Err(format!(
+            "SSP relay {method} {url} returned invalid HTTP status line"
+        ));
+    }
+    let status_code = status_parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("SSP relay {method} {url} returned invalid status code"))?;
+
+    let mut total_header_bytes = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let line = read_line_bounded(
+            &mut reader,
+            MAX_RELAY_RESPONSE_HEADERS_BYTES,
+            "response header",
+        )?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
+            break;
+        }
+        total_header_bytes = total_header_bytes.saturating_add(line.len());
+        if total_header_bytes > MAX_RELAY_RESPONSE_HEADERS_BYTES {
+            return Err(format!(
+                "SSP relay response headers exceeded maximum size of {MAX_RELAY_RESPONSE_HEADERS_BYTES} bytes"
+            ));
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| "SSP relay returned invalid Content-Length header".to_string())?;
+                if parsed > MAX_RELAY_RESPONSE_BYTES {
+                    return Err(format!(
+                        "SSP relay response Content-Length ({parsed}) exceeded maximum size of {MAX_RELAY_RESPONSE_BYTES} bytes"
+                    ));
+                }
+                content_length = Some(parsed);
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    if (300..=399).contains(&status_code) || status_code == 204 {
+        return Ok((status_code, Vec::new()));
+    }
+    let resp_body = if chunked {
+        read_chunked_body_bounded(&mut reader, MAX_RELAY_RESPONSE_BYTES)?
+    } else if let Some(cl) = content_length {
+        let mut exact = vec![0u8; cl];
+        reader
+            .read_exact(&mut exact)
+            .map_err(|e| format!("failed reading SSP relay response body: {e}"))?;
+        exact
+    } else {
+        read_response_body_bounded(&mut reader, MAX_RELAY_RESPONSE_BYTES)?
+    };
+    Ok((status_code, resp_body))
+}
+
+fn send_relay_http_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    if let Some((sock_addr, host_header, target)) = parse_literal_loopback_http_target(url) {
+        return send_loopback_http_request(
+            sock_addr,
+            &host_header,
+            &target,
+            method,
+            url,
+            headers,
+            body,
+        );
+    }
+    // Defensive guard against minreq 3.0.0's `[::1]` URL parser differential: never pass a
+    // bracketed or colon-containing IPv6 authority into minreq where it would DNS-query `[`.
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('[') || authority.contains(']') || authority.matches(':').count() > 1 {
+        return Err(format!(
+            "refusing to route IPv6/bracketed authority '{authority}' through minreq HTTP client"
+        ));
+    }
+    let mut req = match method {
+        "GET" => minreq::get(url),
+        "POST" => minreq::post(url),
+        other => return Err(format!("unsupported SSP relay HTTP method '{other}'")),
+    };
+    for (k, v) in headers {
+        req = req.with_header(*k, v.as_str());
+    }
+    if let Some(payload) = body {
+        req = req.with_body(payload.to_vec());
+    }
+    send_relay_request_bounded(req, method, url)
 }
 
 fn send_relay_request_bounded(
@@ -490,12 +784,7 @@ impl SspRelayClient {
         let url = format!("{}{}", self.base_url, path);
         let (sk, pk) = vault.identity_signing_key()?;
         let headers = build_read_auth_headers(&path, &vault.wallet_identity, &sk, &pk, None);
-
-        let mut req = minreq::get(&url);
-        for (k, v) in headers {
-            req = req.with_header(k, v);
-        }
-        let (status_code, body) = send_relay_request_bounded(req, "GET", &url)?;
+        let (status_code, body) = send_relay_http_request("GET", &url, &headers, None)?;
 
         if status_code == 404 {
             return Ok(Vec::new());
@@ -562,10 +851,10 @@ impl SspRelayClient {
             pubkey,
             witness_script_hex,
         )?;
-        let req = minreq::post(&url)
-            .with_header("content-type", "application/json")
-            .with_body(signed.to_string());
-        let (status_code, body) = send_relay_request_bounded(req, "POST", &url)?;
+        let payload_str = signed.to_string();
+        let headers = [("content-type", "application/json".to_string())];
+        let (status_code, body) =
+            send_relay_http_request("POST", &url, &headers, Some(payload_str.as_bytes()))?;
         if !(200..300).contains(&status_code) {
             return Err(format!(
                 "SSP relay POST /v1/sync returned HTTP {status_code}: {}",
@@ -593,10 +882,10 @@ impl SspRelayClient {
         let signed = build_signed_post_body("action", wk_id, raw, &sk, &pk, ws_hex)?;
 
         let url = format!("{}/v1/action", self.base_url);
-        let req = minreq::post(&url)
-            .with_header("content-type", "application/json")
-            .with_body(signed.to_string());
-        let (status_code, body) = send_relay_request_bounded(req, "POST", &url)?;
+        let payload_str = signed.to_string();
+        let headers = [("content-type", "application/json".to_string())];
+        let (status_code, body) =
+            send_relay_http_request("POST", &url, &headers, Some(payload_str.as_bytes()))?;
         if !(200..300).contains(&status_code) {
             return Err(format!(
                 "SSP relay POST /v1/action returned HTTP {status_code}: {}",
@@ -654,11 +943,7 @@ impl SspRelayClient {
             &pk,
             vault.wk_witness_script_hex.as_deref(),
         );
-        let mut req = minreq::get(&url);
-        for (k, v) in headers {
-            req = req.with_header(k, v);
-        }
-        let (status_code, body) = send_relay_request_bounded(req, "GET", &url)?;
+        let (status_code, body) = send_relay_http_request("GET", &url, &headers, None)?;
 
         if status_code == 404 {
             return Ok(None);
@@ -703,10 +988,11 @@ pub fn classify_tx_action_response(rec: &SspActionRecord) -> SspTxActionOutcome 
     let payload = rec.payload.trim();
     match action.as_str() {
         "txrejected" => {
-            let reason = if payload.is_empty() {
+            let cleaned = format_relay_error_body(payload.as_bytes());
+            let reason = if cleaned.is_empty() {
                 "Rejected on SSP Key phone".to_string()
             } else {
-                format!("Rejected on SSP Key phone: {payload}")
+                format!("Rejected on SSP Key phone: {cleaned}")
             };
             SspTxActionOutcome::Rejected(reason)
         }
@@ -763,6 +1049,13 @@ pub struct SspSyncPollOutcome {
     /// True when BTC identity is paired via relay TOFU and awaits explicit operator verification
     /// of `wkIdentity` before Flux cosigner pairing or receive address derivation can proceed.
     pub awaiting_wk_confirmation: bool,
+    /// Newly paired Flux 2-of-2 address #0 (`t3...`) when Pass-2 Flux sync completes in this poll.
+    /// Operators must confirm this address matches SSP Key out-of-band before receiving or
+    /// spending funds so a compromised relay cannot substitute another chain's signed xpub.
+    pub paired_flux_address_0: Option<String>,
+    /// True when Flux cosigner xpub was learned via Pass-2 relay sync and awaits explicit
+    /// operator confirmation of Flux 2-of-2 address #0.
+    pub awaiting_flux_confirmation: bool,
 }
 
 /// Polls `GET /v1/sync/<walletIdentity>`, applies any newly paired BTC/Flux xpubs,
@@ -781,7 +1074,7 @@ pub fn poll_and_apply_ssp_sync(
     };
 
     let had_btc = vault.is_paired_identity();
-    let had_flux = vault.is_paired_flux();
+    let had_flux_key = vault.key_flux_xpub.is_some();
     let flux_chain = ssp_flux_chain_id(network);
 
     // Pass 1: apply BTC identity pairing first so Flux records can be cryptographically bound
@@ -938,22 +1231,86 @@ pub fn poll_and_apply_ssp_sync(
                 log_warn!("SSP relay Flux sync record rejected: invalid keyXpubSignature");
                 continue;
             }
-            if vault.pair_flux_key_xpub(&rec.key_xpub, network).is_ok() {
+            let Ok(w_flux) = ExtendedPubKey::from_base58(&vault.wallet_flux_xpub) else {
+                continue;
+            };
+            let Ok(expected_addr0) =
+                derive_ssp_flux_address(&w_flux, &rec_flux_xpub, 0, 0, network)
+            else {
+                log_warn!(
+                    "SSP relay Flux sync record rejected: failed to derive Flux 2-of-2 address #0"
+                );
+                continue;
+            };
+            if let Some(wx) = rec
+                .wallet_xpub
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if wx != vault.wallet_flux_xpub {
+                    log_warn!(
+                        "SSP relay Flux sync record rejected: walletXpub mismatch with local Flux vault xpub"
+                    );
+                    continue;
+                }
+            }
+            if let Some(gen_addr) = rec
+                .generated_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if gen_addr != expected_addr0.address {
+                    log_warn!(
+                        "SSP relay Flux sync record rejected: generatedAddress mismatch with locally derived Flux 2-of-2 address #0"
+                    );
+                    continue;
+                }
+            }
+            if let Some(rs_hex) = rec
+                .redeem_script
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let expected_rs_hex = hex_encode(&expected_addr0.redeem_script);
+                if !rs_hex.eq_ignore_ascii_case(&expected_rs_hex) {
+                    log_warn!(
+                        "SSP relay Flux sync record rejected: redeemScript mismatch with locally derived Flux 2-of-2 script"
+                    );
+                    continue;
+                }
+            }
+            if let Ok(addr0) = vault.pair_flux_key_xpub_tofu(&rec.key_xpub, network) {
+                log_info!(
+                    "SSP Flux cosigner paired via relay (TOFU): verify Flux 2-of-2 address #0 ({}) matches SSP Key before receiving or spending funds",
+                    addr0.address
+                );
+                out.paired_flux_address_0 = Some(addr0.address);
                 out.changed = true;
             }
         }
     }
 
     out.paired_btc_now = !had_btc && vault.is_paired_identity();
-    out.paired_flux_now = !had_flux && vault.is_paired_flux();
+    out.paired_flux_now = !had_flux_key && vault.key_flux_xpub.is_some();
     out.awaiting_wk_confirmation = vault.is_paired_identity() && !vault.wk_identity_confirmed;
+    out.awaiting_flux_confirmation = vault.is_awaiting_flux_confirmation();
     if out.paired_btc_now {
         out.paired_wk_identity = vault.wk_identity.clone();
+    }
+    if out.paired_flux_address_0.is_none() && out.awaiting_flux_confirmation {
+        out.paired_flux_address_0 = vault
+            .pending_flux_address_0(network)
+            .ok()
+            .flatten()
+            .map(|a| a.address);
     }
 
     if auto_request_flux
         && vault.wk_identity_confirmed
-        && !vault.is_paired_flux()
+        && vault.key_flux_xpub.is_none()
         && client.request_flux_chain_sync(vault, network).is_ok()
     {
         out.requested_flux_one_tap = true;
@@ -1037,17 +1394,195 @@ fn nonce_error_response(err: NonceError) -> (u16, &'static str, Value) {
     }
 }
 
+fn byte_cap_for_ip(ip: IpAddr) -> usize {
+    if ip.is_loopback() {
+        MAX_RELAY_STORED_BYTES_LOOPBACK
+    } else {
+        MAX_RELAY_STORED_BYTES_PER_IP
+    }
+}
+
+fn conn_cap_for_ip(ip: IpAddr) -> usize {
+    if ip.is_loopback() {
+        MAX_RELAY_CONNS_LOOPBACK
+    } else {
+        MAX_RELAY_CONNS_PER_IP
+    }
+}
+
+fn validate_sync_record_bounds(rec: &SspSyncRecord) -> Result<(), &'static str> {
+    if rec.chain.trim().is_empty() || rec.chain.len() > MAX_RELAY_CHAIN_LEN {
+        return Err("sync chain field invalid or too long");
+    }
+    if rec.wallet_identity.trim().is_empty() || rec.wallet_identity.len() > MAX_RELAY_IDENTITY_LEN {
+        return Err("sync walletIdentity field invalid or too long");
+    }
+    if rec.key_xpub.trim().is_empty() || rec.key_xpub.len() > MAX_RELAY_XPUB_LEN {
+        return Err("sync keyXpub field invalid or too long");
+    }
+    if rec.wk_identity.trim().is_empty() || rec.wk_identity.len() > MAX_RELAY_IDENTITY_LEN {
+        return Err("sync wkIdentity field invalid or too long");
+    }
+    if rec
+        .generated_address
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_RELAY_IDENTITY_LEN)
+    {
+        return Err("sync generatedAddress field too long");
+    }
+    if rec
+        .wallet_xpub
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_RELAY_XPUB_LEN)
+    {
+        return Err("sync walletXpub field too long");
+    }
+    if rec
+        .redeem_script
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_RELAY_SCRIPT_HEX_LEN)
+    {
+        return Err("sync redeemScript field too long");
+    }
+    if rec
+        .witness_script
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_RELAY_SCRIPT_HEX_LEN)
+    {
+        return Err("sync witnessScript field too long");
+    }
+    if rec
+        .key_xpub_signature
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_RELAY_SIG_LEN)
+    {
+        return Err("sync keyXpubSignature field too long");
+    }
+    Ok(())
+}
+
+fn validate_action_record_bounds(rec: &SspActionRecord) -> Result<(), &'static str> {
+    if rec.chain.trim().is_empty() || rec.chain.len() > MAX_RELAY_CHAIN_LEN {
+        return Err("action chain field invalid or too long");
+    }
+    if rec.path.len() > MAX_RELAY_PATH_LEN {
+        return Err("action path field too long");
+    }
+    if rec.wk_identity.trim().is_empty() || rec.wk_identity.len() > MAX_RELAY_IDENTITY_LEN {
+        return Err("action wkIdentity field invalid or too long");
+    }
+    if rec.action.trim().is_empty() || rec.action.len() > MAX_RELAY_ACTION_NAME_LEN {
+        return Err("action type field invalid or too long");
+    }
+    if rec.payload.len() > MAX_RELAY_ACTION_PAYLOAD_LEN {
+        return Err("action payload exceeds maximum allowed size");
+    }
+    if let Some(utxos) = rec.utxos.as_ref() {
+        if utxos.len() > MAX_RELAY_ACTION_UTXOS {
+            return Err("action utxos list exceeds maximum length");
+        }
+        for u in utxos {
+            if u.txid.len() > 64
+                || u.script_pub_key.len() > MAX_RELAY_SCRIPT_HEX_LEN
+                || u.satoshis.len() > 32
+            {
+                return Err("action utxo field exceeds maximum length");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn approx_sync_record_bytes(rec: &SspSyncRecord) -> usize {
+    128usize
+        .saturating_add(rec.chain.len())
+        .saturating_add(rec.wallet_identity.len())
+        .saturating_add(rec.key_xpub.len())
+        .saturating_add(rec.wk_identity.len())
+        .saturating_add(rec.generated_address.as_ref().map_or(0, String::len))
+        .saturating_add(rec.wallet_xpub.as_ref().map_or(0, String::len))
+        .saturating_add(rec.redeem_script.as_ref().map_or(0, String::len))
+        .saturating_add(rec.witness_script.as_ref().map_or(0, String::len))
+        .saturating_add(rec.key_xpub_signature.as_ref().map_or(0, String::len))
+}
+
+fn approx_action_record_bytes(rec: &SspActionRecord) -> usize {
+    let utxo_bytes: usize = rec.utxos.as_ref().map_or(0, |list| {
+        list.iter()
+            .map(|u| {
+                64usize
+                    .saturating_add(u.txid.len())
+                    .saturating_add(u.script_pub_key.len())
+                    .saturating_add(u.satoshis.len())
+            })
+            .fold(0usize, usize::saturating_add)
+    });
+    128usize
+        .saturating_add(rec.chain.len())
+        .saturating_add(rec.path.len())
+        .saturating_add(rec.wk_identity.len())
+        .saturating_add(rec.action.len())
+        .saturating_add(rec.payload.len())
+        .saturating_add(utxo_bytes)
+}
+
+struct RelayPerIpConnTracker {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct RelayIpConnGuard {
+    tracker: Arc<RelayPerIpConnTracker>,
+    ip: IpAddr,
+}
+
+impl RelayPerIpConnTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            counts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<RelayIpConnGuard> {
+        let cap = conn_cap_for_ip(ip);
+        let mut guard = self.counts.lock().ok()?;
+        let entry = guard.entry(ip).or_insert(0);
+        if *entry >= cap {
+            return None;
+        }
+        *entry += 1;
+        Some(RelayIpConnGuard {
+            tracker: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for RelayIpConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tracker.counts.lock() {
+            if let Some(count) = guard.get_mut(&self.ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
 struct StoredSync {
     records: Vec<SspSyncRecord>,
     wk_identity: String,
     authenticated: bool,
     owner_ip: IpAddr,
+    stored_bytes: usize,
     expires_at: Instant,
 }
 
 struct StoredAction {
     record: SspActionRecord,
     owner_ip: IpAddr,
+    stored_bytes: usize,
     expires_at: Instant,
 }
 
@@ -1058,13 +1593,78 @@ struct RelayStore {
     seen_nonces: HashMap<String, (u64, IpAddr)>,
     seen_nonces_by_expiry: BTreeSet<(u64, u64, String)>,
     nonces_per_ip: HashMap<IpAddr, usize>,
+    bytes_per_ip: HashMap<IpAddr, usize>,
+    total_stored_bytes: usize,
     nonce_seq: u64,
 }
 
 impl RelayStore {
+    fn sub_stored_bytes(&mut self, owner_ip: IpAddr, bytes: usize) {
+        self.total_stored_bytes = self.total_stored_bytes.saturating_sub(bytes);
+        if let Some(ip_bytes) = self.bytes_per_ip.get_mut(&owner_ip) {
+            *ip_bytes = ip_bytes.saturating_sub(bytes);
+            if *ip_bytes == 0 {
+                self.bytes_per_ip.remove(&owner_ip);
+            }
+        }
+    }
+
+    fn try_adjust_stored_bytes(
+        &mut self,
+        owner_ip: IpAddr,
+        old_bytes: usize,
+        new_bytes: usize,
+    ) -> Result<(), (u16, &'static str, Value)> {
+        let cur_ip = self.bytes_per_ip.get(&owner_ip).copied().unwrap_or(0);
+        let next_ip = cur_ip.saturating_sub(old_bytes).saturating_add(new_bytes);
+        if next_ip > byte_cap_for_ip(owner_ip) {
+            return Err((
+                429,
+                "Too Many Requests",
+                json!({ "status": "error", "message": "per-IP relay byte quota reached" }),
+            ));
+        }
+        let next_total = self
+            .total_stored_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if next_total > MAX_RELAY_STORED_BYTES_GLOBAL {
+            return Err((
+                503,
+                "Service Unavailable",
+                json!({ "status": "error", "message": "relay global byte capacity reached" }),
+            ));
+        }
+        self.total_stored_bytes = next_total;
+        if next_ip == 0 {
+            self.bytes_per_ip.remove(&owner_ip);
+        } else {
+            self.bytes_per_ip.insert(owner_ip, next_ip);
+        }
+        Ok(())
+    }
+
     fn sweep_expired_at(&mut self, now_instant: Instant, now_ms: u64) {
-        self.syncs.retain(|_, v| v.expires_at > now_instant);
-        self.actions.retain(|_, v| v.expires_at > now_instant);
+        let mut expired_bytes: Vec<(IpAddr, usize)> = Vec::new();
+        self.syncs.retain(|_, v| {
+            if v.expires_at > now_instant {
+                true
+            } else {
+                expired_bytes.push((v.owner_ip, v.stored_bytes));
+                false
+            }
+        });
+        self.actions.retain(|_, v| {
+            if v.expires_at > now_instant {
+                true
+            } else {
+                expired_bytes.push((v.owner_ip, v.stored_bytes));
+                false
+            }
+        });
+        for (ip, bytes) in expired_bytes {
+            self.sub_stored_bytes(ip, bytes);
+        }
         while let Some((exp, _, _)) = self.seen_nonces_by_expiry.first() {
             if *exp >= now_ms {
                 break;
@@ -1128,7 +1728,10 @@ impl RelayStore {
         if self.seen_nonces.len() >= global_cap {
             return Err(NonceError::GlobalCapacity);
         }
-        let max_expires_at_ms = now_ms.saturating_add(RELAY_TIMESTAMP_SKEW_MS);
+        // Expire nonces at `signed_timestamp_ms + skew` (bounded at `now_ms + 2 * skew`) so a
+        // request stamped up to `+skew` in the future remains blocked from replay for its entire
+        // timestamp validity window (`ts + skew`), preventing premature nonce eviction.
+        let max_expires_at_ms = now_ms.saturating_add(RELAY_TIMESTAMP_SKEW_MS.saturating_mul(2));
         let expires_at_ms = signed_timestamp_ms
             .saturating_add(RELAY_TIMESTAMP_SKEW_MS)
             .min(max_expires_at_ms);
@@ -1156,6 +1759,7 @@ pub async fn spawn_ssp_relay_server(
         .map_err(|e| format!("failed to read SSP relay local addr: {e}"))?;
     let store = Arc::new(Mutex::new(RelayStore::default()));
     let conn_limit = Arc::new(Semaphore::new(MAX_RELAY_CONCURRENT_CONNS));
+    let ip_conn_tracker = RelayPerIpConnTracker::new();
 
     tokio::spawn(async move {
         loop {
@@ -1168,14 +1772,20 @@ pub async fn spawn_ssp_relay_server(
                 accept = listener.accept() => {
                     match accept {
                         Ok((stream, peer)) => {
+                            let peer_ip = normalize_peer_ip(peer.ip());
+                            let Some(ip_guard) = ip_conn_tracker.try_acquire(peer_ip) else {
+                                drop(stream);
+                                continue;
+                            };
                             let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                drop(ip_guard);
                                 drop(stream);
                                 continue;
                             };
                             let store = Arc::clone(&store);
-                            let peer_ip = normalize_peer_ip(peer.ip());
                             tokio::spawn(async move {
                                 let _permit = permit;
+                                let _ip_guard = ip_guard;
                                 let _ = handle_relay_connection(stream, peer_ip, store).await;
                             });
                         }
@@ -1201,6 +1811,7 @@ async fn handle_relay_connection(
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
+    let mut header_scan_offset = 0usize;
     let mut content_len = 0usize;
 
     loop {
@@ -1223,7 +1834,21 @@ async fn handle_relay_connection(
             return Ok(());
         }
         if header_end.is_none() {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if let Some(rel_pos) = buf[header_scan_offset..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                let pos = header_scan_offset + rel_pos;
+                if pos > MAX_RELAY_REQUEST_HEADERS_BYTES {
+                    let _ = send_json_response(
+                        &mut stream,
+                        431,
+                        "Request Header Fields Too Large",
+                        json!({"status": "error", "message": "request headers too large"}),
+                    )
+                    .await;
+                    return Ok(());
+                }
                 header_end = Some(pos + 4);
                 let head = String::from_utf8_lossy(&buf[..pos]);
                 for line in head.lines().skip(1) {
@@ -1243,6 +1868,18 @@ async fn handle_relay_connection(
                             content_len = parsed;
                         }
                     }
+                }
+            } else {
+                header_scan_offset = buf.len().saturating_sub(3);
+                if buf.len() > MAX_RELAY_REQUEST_HEADERS_BYTES {
+                    let _ = send_json_response(
+                        &mut stream,
+                        431,
+                        "Request Header Fields Too Large",
+                        json!({"status": "error", "message": "request headers too large"}),
+                    )
+                    .await;
+                    return Ok(());
                 }
             }
         }
@@ -1627,6 +2264,13 @@ fn route_relay_request(
                 json!({ "status": "error", "message": "invalid sync payload" }),
             );
         };
+        if let Err(msg) = validate_sync_record_bounds(&record) {
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": msg }),
+            );
+        }
         let (nonce, signed_ts, multisig_pubkeys) =
             match check_post_auth_required(&record.wk_identity, "sync", body_bytes, raw_obj) {
                 Ok(v) => v,
@@ -1668,7 +2312,10 @@ fn route_relay_request(
         if let Err(err) = guard.record_nonce(peer_ip, &record.wk_identity, &nonce, signed_ts) {
             return nonce_error_response(err);
         }
-        if let Some(existing) = guard.syncs.get(&record.wallet_identity) {
+        let new_rec_bytes = approx_sync_record_bytes(&record);
+        let (owner_ip, old_entry_bytes, next_entry_bytes) = if let Some(existing) =
+            guard.syncs.get(&record.wallet_identity)
+        {
             if existing.wk_identity != record.wk_identity {
                 return (
                     409,
@@ -1679,6 +2326,29 @@ fn route_relay_request(
                     }),
                 );
             }
+            let kept_count = existing
+                .records
+                .iter()
+                .filter(|r| r.chain != record.chain)
+                .count();
+            if kept_count >= MAX_RELAY_SYNC_RECORDS_PER_WALLET {
+                return (
+                    400,
+                    "Bad Request",
+                    json!({ "status": "error", "message": "too many sync chains for wallet" }),
+                );
+            }
+            let kept_bytes: usize = existing
+                .records
+                .iter()
+                .filter(|r| r.chain != record.chain)
+                .map(approx_sync_record_bytes)
+                .fold(0usize, usize::saturating_add);
+            (
+                existing.owner_ip,
+                existing.stored_bytes,
+                kept_bytes.saturating_add(new_rec_bytes),
+            )
         } else {
             if guard.sync_count_for_ip(peer_ip) >= sync_cap_for_ip(peer_ip) {
                 return (
@@ -1694,6 +2364,12 @@ fn route_relay_request(
                     json!({ "status": "error", "message": "relay sync capacity reached" }),
                 );
             }
+            (peer_ip, 0, new_rec_bytes)
+        };
+        if let Err(resp) =
+            guard.try_adjust_stored_bytes(owner_ip, old_entry_bytes, next_entry_bytes)
+        {
+            return resp;
         }
         let entry = guard
             .syncs
@@ -1702,18 +2378,13 @@ fn route_relay_request(
                 records: Vec::new(),
                 wk_identity: record.wk_identity.clone(),
                 authenticated: true,
-                owner_ip: peer_ip,
+                owner_ip,
+                stored_bytes: 0,
                 expires_at: Instant::now() + RELAY_RECORD_TTL,
             });
         entry.records.retain(|r| r.chain != record.chain);
-        if entry.records.len() >= MAX_RELAY_SYNC_RECORDS_PER_WALLET {
-            return (
-                400,
-                "Bad Request",
-                json!({ "status": "error", "message": "too many sync chains for wallet" }),
-            );
-        }
         entry.records.push(record);
+        entry.stored_bytes = next_entry_bytes;
         entry.authenticated = true;
         entry.expires_at = Instant::now() + RELAY_RECORD_TTL;
         return (200, "OK", json!({ "status": "success" }));
@@ -1741,6 +2412,13 @@ fn route_relay_request(
                 json!({ "status": "error", "message": "invalid action payload" }),
             );
         };
+        if let Err(msg) = validate_action_record_bounds(&record) {
+            return (
+                400,
+                "Bad Request",
+                json!({ "status": "error", "message": msg }),
+            );
+        }
         let (nonce, signed_ts, _) =
             match check_post_auth_required(&record.wk_identity, "action", body_bytes, raw_obj) {
                 Ok(v) => v,
@@ -1759,8 +2437,9 @@ fn route_relay_request(
         if let Err(err) = guard.record_nonce(peer_ip, &record.wk_identity, &nonce, signed_ts) {
             return nonce_error_response(err);
         }
-        let owner_ip = if let Some(existing) = guard.actions.get(&record.wk_identity) {
-            existing.owner_ip
+        let new_bytes = approx_action_record_bytes(&record);
+        let (owner_ip, old_bytes) = if let Some(existing) = guard.actions.get(&record.wk_identity) {
+            (existing.owner_ip, existing.stored_bytes)
         } else {
             if guard.action_count_for_ip(peer_ip) >= action_cap_for_ip(peer_ip) {
                 return (
@@ -1776,13 +2455,17 @@ fn route_relay_request(
                     json!({ "status": "error", "message": "relay action capacity reached" }),
                 );
             }
-            peer_ip
+            (peer_ip, 0)
         };
+        if let Err(resp) = guard.try_adjust_stored_bytes(owner_ip, old_bytes, new_bytes) {
+            return resp;
+        }
         guard.actions.insert(
             record.wk_identity.clone(),
             StoredAction {
                 record,
                 owner_ip,
+                stored_bytes: new_bytes,
                 expires_at: Instant::now() + RELAY_RECORD_TTL,
             },
         );
@@ -2223,9 +2906,51 @@ mod tests {
         assert!(!outcome.changed);
         assert!(!victim_wallet.is_paired_flux());
 
-        // 5. Legitimate Flux sync signed by the paired phone's BTC identity key succeeds.
+        // 5. Legitimate Flux sync signed by the paired phone's BTC identity key pairs in TOFU
+        //    awaiting explicit Flux address #0 confirmation (M16).
+        let expected_flux_addr0 = derive_ssp_flux_address(
+            &ExtendedPubKey::from_base58(&victim_wallet.wallet_flux_xpub).unwrap(),
+            &ExtendedPubKey::from_base58(&legit_phone.wallet_flux_xpub).unwrap(),
+            0,
+            0,
+            Network::Mainnet,
+        )
+        .unwrap();
+
+        // 5a. Mismatched generatedAddress or redeemScript MUST be rejected!
+        let bad_gen_addr_flux = SspSyncRecord {
+            key_xpub: legit_phone.wallet_flux_xpub.clone(),
+            generated_address: Some("t3WrongAddress00000000000000000000000".to_string()),
+            key_xpub_signature: Some(sign_btc_message(&legit_phone.wallet_flux_xpub, &phone_sk)),
+            ..unsigned_flux.clone()
+        };
+        client
+            .post_sync(&bad_gen_addr_flux, &phone_sk, &phone_pk, ws_hex.as_deref())
+            .expect("post mismatched generatedAddress flux");
+        let outcome =
+            poll_and_apply_ssp_sync(&mut victim_wallet, Network::Mainnet, false).expect("poll");
+        assert!(!outcome.changed);
+        assert!(victim_wallet.key_flux_xpub.is_none());
+
+        let bad_redeem_flux = SspSyncRecord {
+            key_xpub: legit_phone.wallet_flux_xpub.clone(),
+            generated_address: Some(expected_flux_addr0.address.clone()),
+            redeem_script: Some("deadbeef".to_string()),
+            key_xpub_signature: Some(sign_btc_message(&legit_phone.wallet_flux_xpub, &phone_sk)),
+            ..unsigned_flux.clone()
+        };
+        client
+            .post_sync(&bad_redeem_flux, &phone_sk, &phone_pk, ws_hex.as_deref())
+            .expect("post mismatched redeemScript flux");
+        let outcome =
+            poll_and_apply_ssp_sync(&mut victim_wallet, Network::Mainnet, false).expect("poll");
+        assert!(!outcome.changed);
+        assert!(victim_wallet.key_flux_xpub.is_none());
+
         let valid_flux = SspSyncRecord {
             key_xpub: legit_phone.wallet_flux_xpub.clone(),
+            generated_address: Some(expected_flux_addr0.address.clone()),
+            redeem_script: Some(hex_encode(&expected_flux_addr0.redeem_script)),
             key_xpub_signature: Some(sign_btc_message(&legit_phone.wallet_flux_xpub, &phone_sk)),
             ..unsigned_flux
         };
@@ -2236,9 +2961,37 @@ mod tests {
             poll_and_apply_ssp_sync(&mut victim_wallet, Network::Mainnet, false).expect("poll");
         assert!(outcome.changed);
         assert!(outcome.paired_flux_now);
+        assert!(outcome.awaiting_flux_confirmation);
+        assert_eq!(
+            outcome.paired_flux_address_0.as_deref(),
+            Some(expected_flux_addr0.address.as_str())
+        );
+        assert!(
+            !victim_wallet.is_paired_flux(),
+            "Flux pairing must await explicit Flux address #0 confirmation"
+        );
+        assert!(victim_wallet
+            .derive_flux_receive_addresses(Network::Mainnet)
+            .unwrap()
+            .is_empty());
         assert_eq!(
             victim_wallet.key_flux_xpub.as_deref(),
             Some(legit_phone.wallet_flux_xpub.as_str())
+        );
+        // Confirming with the wrong address fails; confirming with the matching address #0 activates.
+        assert!(victim_wallet
+            .confirm_flux_address(Some("t3Mismatch"), Network::Mainnet)
+            .is_err());
+        victim_wallet
+            .confirm_flux_address(Some(&expected_flux_addr0.address), Network::Mainnet)
+            .expect("confirm flux address #0");
+        assert!(victim_wallet.is_paired_flux());
+        assert_eq!(
+            victim_wallet
+                .derive_flux_receive_addresses(Network::Mainnet)
+                .unwrap()[0]
+                .address,
+            expected_flux_addr0.address
         );
 
         let _ = shutdown_tx.send(true);
@@ -2253,8 +3006,9 @@ mod tests {
         let victim_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
         let attacker_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20));
 
-        // 1. Future-dated signed timestamp is clamped to `now_ms + RELAY_TIMESTAMP_SKEW_MS`,
-        // preventing an attacker from creating nonces that outlive honest nonces.
+        // 1. Future-dated signed timestamp expires at `signed_timestamp_ms + RELAY_TIMESTAMP_SKEW_MS`
+        // (C-L6), NOT prematurely at `now_ms + RELAY_TIMESTAMP_SKEW_MS`, so a request stamped +9m
+        // in the future cannot be replayed at `now_ms + 10m + 1ms` while still inside its skew window.
         let future_signed_ts = base_now_ms + 9 * 60 * 1000;
         store
             .record_nonce_at(
@@ -2265,37 +3019,49 @@ mod tests {
                 base_now_ms,
             )
             .expect("initial accept");
-        let clamped_expiry = base_now_ms + RELAY_TIMESTAMP_SKEW_MS;
+        let expected_expiry = future_signed_ts + RELAY_TIMESTAMP_SKEW_MS;
         assert_eq!(
             store
                 .seen_nonces
                 .get("id1:future-nonce")
                 .map(|(exp, _)| *exp),
-            Some(clamped_expiry),
-            "future timestamp expiry must be clamped to now_ms + RELAY_TIMESTAMP_SKEW_MS"
+            Some(expected_expiry),
+            "future timestamp expiry must cover signed_timestamp_ms + RELAY_TIMESTAMP_SKEW_MS"
         );
 
-        // Replay is blocked up through the exact clamped boundary.
+        // Replay at `base_now_ms + RELAY_TIMESTAMP_SKEW_MS + 1` (still valid under ts + skew!)
+        // MUST still be rejected as Replay.
         assert_eq!(
             store.record_nonce_at(
                 attacker_ip,
                 "id1",
                 "future-nonce",
                 future_signed_ts,
-                clamped_expiry,
+                base_now_ms + RELAY_TIMESTAMP_SKEW_MS + 1,
             ),
             Err(NonceError::Replay)
         );
-        // Immediately past `now_ms + RELAY_TIMESTAMP_SKEW_MS`, the clamped nonce expires and is purged.
+        // Replay is blocked up through the exact `ts + skew` boundary.
+        assert_eq!(
+            store.record_nonce_at(
+                attacker_ip,
+                "id1",
+                "future-nonce",
+                future_signed_ts,
+                expected_expiry,
+            ),
+            Err(NonceError::Replay)
+        );
+        // Immediately past `ts + RELAY_TIMESTAMP_SKEW_MS`, the nonce expires and is purged.
         store
             .record_nonce_at(
                 attacker_ip,
                 "id1",
                 "future-nonce",
-                base_now_ms + RELAY_TIMESTAMP_SKEW_MS + 1,
-                clamped_expiry + 1,
+                expected_expiry + 1,
+                expected_expiry + 1,
             )
-            .expect("clamped nonce swept after skew window");
+            .expect("nonce swept after full ts + skew window");
 
         // 2. Per-IP nonce cap rejects floods from one remote IP without evicting existing nonces.
         let mut ip_store = RelayStore::default();
@@ -2376,8 +3142,8 @@ mod tests {
             "replaying live victim nonce must still fail with Replay at capacity"
         );
 
-        // Once the window expires, expired entries are pruned and new requests succeed again.
-        let after_expiry = t0 + RELAY_TIMESTAMP_SKEW_MS + 1;
+        // Once the full window (`t0 + 9m + skew`) expires, expired entries are pruned and new requests succeed again.
+        let after_expiry = t0 + 9 * 60 * 1000 + RELAY_TIMESTAMP_SKEW_MS + 1;
         load_store
             .record_nonce_at(
                 extra_ip,
@@ -2615,7 +3381,6 @@ mod tests {
             "http://127.0.0.1:3080",
             "http://localhost:3080/v1",
             "http://[::1]:3080",
-            "http://::1",
         ] {
             assert!(
                 validate_relay_url_security(allowed).is_ok(),
@@ -2624,6 +3389,8 @@ mod tests {
         }
 
         for rejected in [
+            "https://[::1]:3080",
+            "http://::1",
             "http://127.0.0.1:80@remote.example/v1",
             "http://[::1]@remote.example/v1",
             "http://localhost@remote.example/v1",
@@ -2900,33 +3667,36 @@ mod tests {
 
     #[test]
     fn relay_proxy_privacy_guard_allows_only_loopback_when_proxy_active() {
-        // Loopback endpoints are always allowed under --tor/--proxy privacy mode.
+        // Only literal IP loopback endpoints that never invoke OS DNS or minreq's `[::1]`
+        // parser bug are allowed under --tor/--proxy privacy mode (B-L1).
         for allowed in [
             "http://127.0.0.1:3080",
             "https://127.0.0.1:3080",
-            "http://localhost:3080",
-            "https://LOCALHOST:3080/v1/sync",
             "http://[::1]:3080",
-            "https://[::1]:3080",
-            "http://::1",
         ] {
             assert!(
                 ensure_relay_allowed_under_proxy_with_flag(allowed, true).is_ok(),
-                "expected loopback URL to be allowed under proxy: {allowed}"
+                "expected literal loopback URL to be allowed under proxy: {allowed}"
             );
         }
 
-        // Remote relays (including userinfo/suffix spoofing) must be blocked before opening a socket.
+        // Remote relays, hostnames (`localhost`), unbracketed `::1`, and `https://[::1]`
+        // (which would trigger minreq 3.0.0's `[` DNS query) must be blocked before any socket.
         for blocked in [
             "https://relay.sspwallet.io",
             "https://relay.sspwallet.io/v1/sync",
             "https://127.0.0.1@relay.sspwallet.io",
+            "http://localhost:3080",
+            "https://LOCALHOST:3080/v1/sync",
+            "https://[::1]:3080",
+            "http://::1",
             "http://localhost.evil.example:3080",
             "https://[::1]evil.example",
             "",
         ] {
-            let err = ensure_relay_allowed_under_proxy_with_flag(blocked, true)
-                .expect_err(&format!("expected remote URL to be rejected: {blocked}"));
+            let err = ensure_relay_allowed_under_proxy_with_flag(blocked, true).expect_err(
+                &format!("expected URL to be rejected under proxy: {blocked}"),
+            );
             assert!(
                 err.contains("--tor/--proxy privacy mode")
                     && err.contains("--ssp-relay-server 127.0.0.1:3080"),
@@ -2940,5 +3710,95 @@ mod tests {
         );
         // Exercise public wrapper with loopback URL.
         assert!(ensure_relay_allowed_under_proxy("http://127.0.0.1:3080").is_ok());
+        // Direct parser never routes bracketed IPv6 into minreq.
+        assert!(send_relay_http_request("GET", "https://[::1]:3080/v1/health", &[], None).is_err());
+    }
+
+    #[test]
+    fn relay_m15_field_caps_byte_quotas_per_ip_conn_cap_and_txrejected_sanitization() {
+        // 1. C-L16: txrejected payload is sanitized and truncated (no ANSI/OSC/BiDi injection).
+        let dirty_rejected = SspActionRecord {
+            chain: "flux".to_string(),
+            path: "0-0".to_string(),
+            wk_identity: "bc1qtest".to_string(),
+            action: "txrejected".to_string(),
+            payload: format!("\x1b]52;c;ZWFzdA==\x07\u{202E}{}", "R".repeat(400)),
+            utxos: None,
+        };
+        match classify_tx_action_response(&dirty_rejected) {
+            SspTxActionOutcome::Rejected(msg) => {
+                assert!(!msg.contains('\x1b'));
+                assert!(!msg.contains('\x07'));
+                assert!(!msg.contains('\u{202E}'));
+                assert!(msg.ends_with("..."));
+                assert!(
+                    msg.len()
+                        <= "Rejected on SSP Key phone: ".len() + MAX_RELAY_ERROR_BODY_CHARS + 3
+                );
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        // 2. M15: oversized record fields are rejected cleanly.
+        let oversized_action = SspActionRecord {
+            chain: "flux".to_string(),
+            path: "0-0".to_string(),
+            wk_identity: "bc1qtest".to_string(),
+            action: "tx".to_string(),
+            payload: "a".repeat(MAX_RELAY_ACTION_PAYLOAD_LEN + 1),
+            utxos: None,
+        };
+        assert!(validate_action_record_bounds(&oversized_action).is_err());
+
+        // 3. M15: per-IP stored byte quota (2 MiB) rejects excess storage while keeping other IPs unaffected.
+        let mut store = RelayStore::default();
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 43));
+        store
+            .try_adjust_stored_bytes(ip_a, 0, MAX_RELAY_STORED_BYTES_PER_IP)
+            .expect("up to per-IP cap succeeds");
+        let (code, _, _) = store
+            .try_adjust_stored_bytes(ip_a, 0, 1)
+            .expect_err("exceeding per-IP byte quota must return 429");
+        assert_eq!(code, 429);
+        store
+            .try_adjust_stored_bytes(ip_b, 0, 1024)
+            .expect("other IP unaffected");
+
+        // 4. M15: per-IP concurrent connection cap (8) on remote IPv6 /64 prefix.
+        let tracker = RelayPerIpConnTracker::new();
+        let v6_a = normalize_peer_ip("2001:db8:cafe:1::1".parse().unwrap());
+        let v6_b = normalize_peer_ip("2001:db8:cafe:1::9999".parse().unwrap());
+        assert_eq!(v6_a, v6_b);
+        let mut guards = Vec::new();
+        for _ in 0..MAX_RELAY_CONNS_PER_IP {
+            guards.push(tracker.try_acquire(v6_a).expect("within per-IP conn cap"));
+        }
+        assert!(
+            tracker.try_acquire(v6_b).is_none(),
+            "9th connection from same IPv6 /64 must be rejected"
+        );
+        drop(guards.pop());
+        assert!(
+            tracker.try_acquire(v6_b).is_some(),
+            "dropping a guard frees a connection slot"
+        );
+
+        // 5. B-L1: direct loopback HTTP/1.1 client works on IPv6 [::1] without hitting minreq.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        if let Ok(bound_v6) = rt.block_on(spawn_ssp_relay_server(
+            "[::1]:0".parse().unwrap(),
+            shutdown_rx,
+        )) {
+            let v6_url = format!("http://[::1]:{}", bound_v6.port());
+            let wallet = SspVaultState::from_seed(&[0x66; 32], Some(&v6_url)).unwrap();
+            let client = SspRelayClient::new(&v6_url);
+            let recs = client
+                .poll_sync(&wallet)
+                .expect("direct IPv6 loopback poll_sync must succeed without DNS");
+            assert!(recs.is_empty());
+            let _ = shutdown_tx.send(true);
+        }
     }
 }

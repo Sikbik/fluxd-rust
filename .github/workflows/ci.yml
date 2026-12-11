@@ -69,7 +69,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: taiki-e/install-action@5895f91de4427fbdb0c92d07de0f1ab559c6bf47 # cargo-audit
       - name: Audit Cargo.lock against RustSec
-        run: cargo audit
+        run: cargo audit --deny unsound --deny unmaintained
 
   changelog:
     name: Changelog

@@ -1,3 +1,5 @@
+# For reproducible production images, pin both base images to immutable `@sha256:...` digests
+# (for example `rust:1-bookworm@sha256:<digest>` and `debian:bookworm-slim@sha256:<digest>`).
 FROM rust:1-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -9,6 +11,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 
 # Copy only the Rust workspace and Cargo build config to keep build context minimal.
+# Note: `.cargo/config.toml` sets `--cfg curve25519_dalek_backend="serial"` to disable the
+# AVX-512 SIMD path (RUSTSEC-2026-0620). Do NOT set a custom `RUSTFLAGS` env var without
+# preserving `--cfg curve25519_dalek_backend="serial"`, because Cargo replaces rather than
+# merges `.cargo/config.toml` rustflags when `RUSTFLAGS` is set.
 COPY .cargo/config.toml ./.cargo/config.toml
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
@@ -42,4 +48,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD curl -sf http://127.0.0.1:8080/healthz || exit 1
 
 ENTRYPOINT ["/usr/local/bin/fluxd-rust"]
-CMD ["--headless","--network","mainnet","--data-dir","/data","--params-dir","/data/params","--fetch-params","--rpc-addr","0.0.0.0:16124","--dashboard-addr","0.0.0.0:8080"]
+# Dashboard binds to loopback (`127.0.0.1:8080`) by default so the local HTTP dashboard is
+# not exposed outside the container unless an operator explicitly overrides `--dashboard-addr`.
+CMD ["--headless","--network","mainnet","--data-dir","/data","--params-dir","/data/params","--fetch-params","--rpc-addr","0.0.0.0:16124","--dashboard-addr","127.0.0.1:8080"]

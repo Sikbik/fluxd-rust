@@ -13,10 +13,10 @@ use fluxd_primitives::compact_block::{BlockTransactions, CompactBlock};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_storage::KeyValueStore;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::sync::{broadcast, oneshot, watch, Semaphore};
 use tokio::time::{timeout, Duration};
 
-use crate::mempool;
+use crate::mempool::{self, PeerVerifyBudget, TxVerifyLimiter};
 use crate::p2p::{
     build_addr_entries_payload, build_addrv2_entries_payload, build_blocktxn_payload,
     build_cfcheckpt_payload, build_cfheaders_payload, build_cfilter_payload,
@@ -28,6 +28,7 @@ use crate::p2p::{
     BIP157_MAX_CFILTERS_RANGE, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
     NODE_P2P_V2,
 };
+use crate::peer_book::{canonical_ip, peer_netgroup, MisbehaviorOutcome, PeerNetgroup};
 use crate::stats::MempoolMetrics;
 
 /// Optional Tor onion mesh context passed to the inbound P2P server ONLY when Tor/proxy mode is
@@ -35,16 +36,19 @@ use crate::stats::MempoolMetrics;
 #[derive(Clone)]
 pub struct InboundOnionContext {
     pub onion_book: Arc<crate::tor_control::OnionAddrBook>,
-    pub local_onion: Option<crate::tor_control::LocalOnionEndpoint>,
+    pub local_onion: Option<crate::tor_control::SharedLocalOnionEndpoint>,
 }
 
 const INBOUND_PING_INTERVAL_SECS: u64 = 120;
 const INBOUND_READ_TIMEOUT_SECS: u64 = 240;
-const MAX_INBOUND_PER_IP: usize = 16;
-const INBOUND_MISBEHAVIOR_BAN_THRESHOLD: u32 = 100;
-const INBOUND_MISBEHAVIOR_BAN_SECS: u64 = 900;
-const INBOUND_MISBEHAVIOR_DECAY_INTERVAL_SECS: u64 = 300;
-const INBOUND_MISBEHAVIOR_DECAY_POINTS: u32 = 10;
+const MAX_INBOUND_PER_IP: usize = 4;
+const MAX_INBOUND_PER_NETGROUP: usize = 8;
+const MAX_INBOUND_LOOPBACK: usize = 48;
+pub(crate) const PEER_MISBEHAVIOR_BAN_THRESHOLD: u32 = 100;
+pub(crate) const PEER_MISBEHAVIOR_BAN_SECS: u64 = 900;
+const INBOUND_MISBEHAVIOR_DECAY_INTERVAL_SECS: u64 =
+    crate::peer_book::MISBEHAVIOR_DECAY_INTERVAL_SECS;
+const INBOUND_MISBEHAVIOR_DECAY_POINTS: u32 = crate::peer_book::MISBEHAVIOR_DECAY_POINTS;
 const MAX_INBOUND_GETDATA: usize = 256;
 const MAX_INBOUND_ADDR: usize = 1000;
 const TX_GETDATA_BATCH: usize = 128;
@@ -149,28 +153,28 @@ impl CfCheckptCache {
     }
 }
 
-struct InboundAddrRateLimiter {
+pub(crate) struct InboundAddrRateLimiter {
     tokens: f64,
     last_refill: Instant,
 }
 
 impl InboundAddrRateLimiter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::new_at(Instant::now())
     }
 
-    fn new_at(now: Instant) -> Self {
+    pub(crate) fn new_at(now: Instant) -> Self {
         Self {
             tokens: INBOUND_ADDR_BUCKET_MAX,
             last_refill: now,
         }
     }
 
-    fn allow(&mut self, requested: usize) -> usize {
+    pub(crate) fn allow(&mut self, requested: usize) -> usize {
         self.allow_at(requested, Instant::now())
     }
 
-    fn allow_at(&mut self, requested: usize, now: Instant) -> usize {
+    pub(crate) fn allow_at(&mut self, requested: usize, now: Instant) -> usize {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
@@ -186,14 +190,14 @@ impl InboundAddrRateLimiter {
     }
 }
 
-struct InboundRateLimiter {
+pub(crate) struct InboundRateLimiter {
     window_start: Instant,
     bytes_sent: usize,
     bytes_recv: usize,
 }
 
 impl InboundRateLimiter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             window_start: Instant::now(),
             bytes_sent: 0,
@@ -209,26 +213,26 @@ impl InboundRateLimiter {
         }
     }
 
-    fn note_recv(&mut self, bytes: usize) -> Result<(), String> {
+    pub(crate) fn note_recv(&mut self, bytes: usize) -> Result<(), String> {
         self.reset_if_needed();
         self.bytes_recv = self.bytes_recv.saturating_add(bytes);
         if self.bytes_recv > INBOUND_MAX_BYTES_RECV_PER_WINDOW {
-            return Err("inbound peer rate limit exceeded (recv)".to_string());
+            return Err("peer rate limit exceeded (recv)".to_string());
         }
         Ok(())
     }
 
-    fn note_send(&mut self, bytes: usize) -> Result<(), String> {
+    pub(crate) fn note_send(&mut self, bytes: usize) -> Result<(), String> {
         self.reset_if_needed();
         self.bytes_sent = self.bytes_sent.saturating_add(bytes);
         if self.bytes_sent > INBOUND_MAX_BYTES_SENT_PER_WINDOW {
-            return Err("inbound peer rate limit exceeded (send)".to_string());
+            return Err("peer rate limit exceeded (send)".to_string());
         }
         Ok(())
     }
 }
 
-async fn send_message_limited(
+pub(crate) async fn send_message_limited(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
     command: &str,
@@ -238,7 +242,7 @@ async fn send_message_limited(
     peer.send_message(command, payload).await
 }
 
-async fn send_inv_tx_limited(
+pub(crate) async fn send_inv_tx_limited(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
     hashes: &[Hash256],
@@ -248,57 +252,341 @@ async fn send_inv_tx_limited(
 }
 
 fn canonical_peer_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
+    canonical_ip(ip)
 }
 
-struct InboundIpPermit {
+#[derive(Debug)]
+struct InboundPeerSlot {
+    id: u64,
     ip: IpAddr,
-    counts: Option<Arc<Mutex<HashMap<IpAddr, usize>>>>,
+    netgroup: PeerNetgroup,
+    remote_addr: SocketAddr,
+    connected_at: Instant,
+    last_valid_tx: Option<Instant>,
+    last_valid_block: Option<Instant>,
+    valid_tx_count: u64,
+    evict_tx: Option<oneshot::Sender<()>>,
 }
 
-impl InboundIpPermit {
-    fn try_acquire(ip: IpAddr, counts: Arc<Mutex<HashMap<IpAddr, usize>>>) -> Option<Self> {
-        let ip = canonical_peer_ip(ip);
-        if ip.is_loopback() {
-            return Some(Self { ip, counts: None });
+struct InboundSlotTable {
+    active: HashMap<u64, InboundPeerSlot>,
+    per_ip: HashMap<IpAddr, usize>,
+    per_netgroup: HashMap<PeerNetgroup, usize>,
+    next_id: u64,
+}
+
+impl InboundSlotTable {
+    fn new() -> Self {
+        Self {
+            active: HashMap::new(),
+            per_ip: HashMap::new(),
+            per_netgroup: HashMap::new(),
+            next_id: 0,
         }
-        let mut guard = counts.lock().ok()?;
-        let count = guard.entry(ip).or_insert(0);
-        if *count >= MAX_INBOUND_PER_IP {
-            return None;
-        }
-        *count += 1;
-        drop(guard);
-        Some(Self {
-            ip,
-            counts: Some(counts),
-        })
     }
-}
 
-impl Drop for InboundIpPermit {
-    fn drop(&mut self) {
-        if let Some(counts) = &self.counts {
-            if let Ok(mut guard) = counts.lock() {
-                if let Some(count) = guard.get_mut(&self.ip) {
-                    if *count <= 1 {
-                        guard.remove(&self.ip);
-                    } else {
-                        *count -= 1;
-                    }
+    fn decrement_counts(&mut self, ip: IpAddr, netgroup: PeerNetgroup) {
+        if netgroup != PeerNetgroup::Loopback {
+            if let Some(count) = self.per_ip.get_mut(&ip) {
+                if *count <= 1 {
+                    self.per_ip.remove(&ip);
+                } else {
+                    *count -= 1;
                 }
+            }
+        }
+        if let Some(count) = self.per_netgroup.get_mut(&netgroup) {
+            if *count <= 1 {
+                self.per_netgroup.remove(&netgroup);
+            } else {
+                *count -= 1;
             }
         }
     }
 }
 
-struct InboundMisbehavior {
+/// Manages inbound connection admission across per-IP, `/16` IPv4, `/64` IPv6, and bounded
+/// Tor loopback caps, plus useful-peer-protecting eviction when inbound slots are full.
+struct InboundSlotManager {
+    max_inbound: usize,
+    max_per_ip: usize,
+    max_per_netgroup: usize,
+    max_loopback: usize,
+    table: Mutex<InboundSlotTable>,
+}
+
+struct InboundSlotPermit {
+    id: u64,
+    manager: Arc<InboundSlotManager>,
+}
+
+impl InboundSlotPermit {
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for InboundSlotPermit {
+    fn drop(&mut self) {
+        self.manager.release(self.id);
+    }
+}
+
+struct InboundAdmitResult {
+    permit: InboundSlotPermit,
+    evict_rx: oneshot::Receiver<()>,
+    evicted_peer: Option<(SocketAddr, oneshot::Sender<()>)>,
+}
+
+impl InboundSlotManager {
+    fn new(max_inbound: usize, max_loopback: usize) -> Arc<Self> {
+        Self::with_limits(
+            max_inbound,
+            MAX_INBOUND_PER_IP,
+            MAX_INBOUND_PER_NETGROUP,
+            max_loopback,
+        )
+    }
+
+    fn with_limits(
+        max_inbound: usize,
+        max_per_ip: usize,
+        max_per_netgroup: usize,
+        max_loopback: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            max_inbound: max_inbound.max(1),
+            max_per_ip: max_per_ip.max(1),
+            max_per_netgroup: max_per_netgroup.max(1),
+            max_loopback: max_loopback.max(1),
+            table: Mutex::new(InboundSlotTable::new()),
+        })
+    }
+
+    #[cfg(test)]
+    fn try_admit(
+        self: &Arc<Self>,
+        remote_addr: SocketAddr,
+        now: Instant,
+    ) -> Result<InboundAdmitResult, &'static str> {
+        self.try_admit_with_total(remote_addr, now, 0, self.max_inbound, false)
+    }
+
+    fn try_admit_with_total(
+        self: &Arc<Self>,
+        remote_addr: SocketAddr,
+        now: Instant,
+        total_connections: usize,
+        max_total_connections: usize,
+        netgroup_throttled: bool,
+    ) -> Result<InboundAdmitResult, &'static str> {
+        let ip = canonical_peer_ip(remote_addr.ip());
+        let netgroup = peer_netgroup(ip);
+        let mut table = self
+            .table
+            .lock()
+            .map_err(|_| "inbound slot table lock poisoned")?;
+
+        if netgroup == PeerNetgroup::Loopback {
+            let loop_count = table.per_netgroup.get(&netgroup).copied().unwrap_or(0);
+            if loop_count >= self.max_loopback.min(self.max_inbound) {
+                return Err("loopback inbound connection cap reached");
+            }
+        } else {
+            let ip_count = table.per_ip.get(&ip).copied().unwrap_or(0);
+            if ip_count >= self.max_per_ip {
+                return Err("per-IP inbound connection cap reached");
+            }
+            let ng_count = table.per_netgroup.get(&netgroup).copied().unwrap_or(0);
+            let effective_ng_cap = if netgroup_throttled {
+                1
+            } else {
+                self.max_per_netgroup
+            };
+            if ng_count >= effective_ng_cap {
+                return Err(if netgroup_throttled {
+                    "throttled netgroup inbound connection cap reached"
+                } else {
+                    "per-netgroup inbound connection cap reached"
+                });
+            }
+        }
+
+        let mut evicted_peer = None;
+        if table.active.len() >= self.max_inbound || total_connections >= max_total_connections {
+            let Some(victim_id) = select_eviction_candidate(&table.active, &table.per_netgroup)
+            else {
+                return Err("inbound capacity reached with no evictable peer");
+            };
+            if let Some(mut victim) = table.active.remove(&victim_id) {
+                table.decrement_counts(victim.ip, victim.netgroup);
+                if let Some(tx) = victim.evict_tx.take() {
+                    evicted_peer = Some((victim.remote_addr, tx));
+                }
+            }
+        }
+
+        table.next_id = table.next_id.saturating_add(1);
+        let id = table.next_id;
+        let (evict_tx, evict_rx) = oneshot::channel();
+        table.active.insert(
+            id,
+            InboundPeerSlot {
+                id,
+                ip,
+                netgroup,
+                remote_addr,
+                connected_at: now,
+                last_valid_tx: None,
+                last_valid_block: None,
+                valid_tx_count: 0,
+                evict_tx: Some(evict_tx),
+            },
+        );
+        if netgroup != PeerNetgroup::Loopback {
+            *table.per_ip.entry(ip).or_insert(0) += 1;
+        }
+        *table.per_netgroup.entry(netgroup).or_insert(0) += 1;
+
+        Ok(InboundAdmitResult {
+            permit: InboundSlotPermit {
+                id,
+                manager: Arc::clone(self),
+            },
+            evict_rx,
+            evicted_peer,
+        })
+    }
+
+    fn note_valid_tx(&self, slot_id: u64, now: Instant) {
+        if let Ok(mut table) = self.table.lock() {
+            if let Some(slot) = table.active.get_mut(&slot_id) {
+                slot.last_valid_tx = Some(now);
+                slot.valid_tx_count = slot.valid_tx_count.saturating_add(1);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn note_valid_block(&self, slot_id: u64, now: Instant) {
+        if let Ok(mut table) = self.table.lock() {
+            if let Some(slot) = table.active.get_mut(&slot_id) {
+                slot.last_valid_block = Some(now);
+            }
+        }
+    }
+
+    fn release(&self, slot_id: u64) {
+        if let Ok(mut table) = self.table.lock() {
+            if let Some(slot) = table.active.remove(&slot_id) {
+                table.decrement_counts(slot.ip, slot.netgroup);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.table.lock().map(|t| t.active.len()).unwrap_or(0)
+    }
+}
+
+/// Selects one inbound peer to evict when at capacity while protecting useful peers:
+/// 1. Peers that most recently relayed valid blocks.
+/// 2. Peers that most recently relayed valid transactions.
+/// 3. Longest-lived peers (half of remaining candidates).
+/// 4. Among remaining unprotected peers, picks the youngest peer from the most crowded netgroup
+///    so diverse single-peer netgroups are preserved ahead of duplicate-netgroup slots.
+fn select_eviction_candidate(
+    active: &HashMap<u64, InboundPeerSlot>,
+    netgroup_counts: &HashMap<PeerNetgroup, usize>,
+) -> Option<u64> {
+    if active.is_empty() {
+        return None;
+    }
+    let total = active.len();
+    let mut candidates: Vec<&InboundPeerSlot> = active.values().collect();
+
+    // 1. Protect peers that recently relayed valid blocks (up to 4, scaled for small pools).
+    let protect_blocks = if total >= 4 {
+        4.min((total / 6).max(1))
+    } else {
+        0
+    };
+    if protect_blocks > 0 {
+        let mut block_relayers: Vec<(Instant, u64)> = candidates
+            .iter()
+            .filter_map(|slot| slot.last_valid_block.map(|ts| (ts, slot.id)))
+            .collect();
+        block_relayers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let protected: HashSet<u64> = block_relayers
+            .into_iter()
+            .take(protect_blocks.min(candidates.len().saturating_sub(1)))
+            .map(|(_, id)| id)
+            .collect();
+        candidates.retain(|slot| !protected.contains(&slot.id));
+    }
+    if candidates.len() <= 1 {
+        return candidates.first().map(|slot| slot.id);
+    }
+
+    // 2. Protect peers that recently relayed valid transactions (up to 4, scaled for small pools).
+    let protect_txs = if total >= 3 {
+        4.min((total / 4).max(1))
+    } else {
+        0
+    };
+    if protect_txs > 0 {
+        let mut tx_relayers: Vec<(Instant, u64, u64)> = candidates
+            .iter()
+            .filter_map(|slot| {
+                slot.last_valid_tx
+                    .map(|ts| (ts, slot.valid_tx_count, slot.id))
+            })
+            .collect();
+        tx_relayers.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let protected: HashSet<u64> = tx_relayers
+            .into_iter()
+            .take(protect_txs.min(candidates.len().saturating_sub(1)))
+            .map(|(_, _, id)| id)
+            .collect();
+        candidates.retain(|slot| !protected.contains(&slot.id));
+    }
+    if candidates.len() <= 1 {
+        return candidates.first().map(|slot| slot.id);
+    }
+
+    // 3. Protect longest-lived peers (half of the remaining pool).
+    candidates.sort_by(|a, b| {
+        a.connected_at
+            .cmp(&b.connected_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let protect_uptime = (candidates.len() / 2).min(candidates.len().saturating_sub(1));
+    let unprotected = &candidates[protect_uptime..];
+    if unprotected.is_empty() {
+        return candidates.last().map(|slot| slot.id);
+    }
+
+    // 4. Target the netgroup with the highest total connection share (preserving diverse
+    //    single-peer netgroups), evicting the youngest least-productive peer in that group.
+    unprotected
+        .iter()
+        .max_by(|a, b| {
+            let ng_a = netgroup_counts.get(&a.netgroup).copied().unwrap_or(1);
+            let ng_b = netgroup_counts.get(&b.netgroup).copied().unwrap_or(1);
+            ng_a.cmp(&ng_b)
+                .then_with(|| a.connected_at.cmp(&b.connected_at))
+                .then_with(|| b.valid_tx_count.cmp(&a.valid_tx_count))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|slot| slot.id)
+}
+
+pub(crate) struct InboundMisbehavior {
     score: u32,
     last_decay: Instant,
     remote_ip: IpAddr,
@@ -306,16 +594,17 @@ struct InboundMisbehavior {
 }
 
 impl InboundMisbehavior {
-    fn new(remote_ip: IpAddr, peer_book: Arc<crate::peer_book::HeaderPeerBook>) -> Self {
+    pub(crate) fn new(remote_ip: IpAddr, peer_book: Arc<crate::peer_book::HeaderPeerBook>) -> Self {
+        let now = Instant::now();
         Self {
             score: 0,
-            last_decay: Instant::now(),
+            last_decay: now,
             remote_ip: canonical_peer_ip(remote_ip),
             peer_book,
         }
     }
 
-    fn decay_at(&mut self, now: Instant) {
+    fn decay_local_at(&mut self, now: Instant) {
         let elapsed_secs = now.saturating_duration_since(self.last_decay).as_secs();
         let intervals = elapsed_secs / INBOUND_MISBEHAVIOR_DECAY_INTERVAL_SECS;
         if intervals > 0 {
@@ -332,39 +621,86 @@ impl InboundMisbehavior {
         }
     }
 
-    fn record(&mut self, points: u32, reason: &str) -> Result<(), String> {
+    pub(crate) fn record(&mut self, points: u32, reason: &str) -> Result<(), String> {
         self.record_at(points, reason, Instant::now())
     }
 
-    fn record_at(&mut self, points: u32, reason: &str, now: Instant) -> Result<(), String> {
-        self.decay_at(now);
-        if self.score == 0 {
-            self.last_decay = now;
-        }
-        self.score = self.score.saturating_add(points);
-        if self.score >= INBOUND_MISBEHAVIOR_BAN_THRESHOLD {
-            if self.remote_ip.is_loopback() {
+    pub(crate) fn record_at(
+        &mut self,
+        points: u32,
+        reason: &str,
+        now: Instant,
+    ) -> Result<(), String> {
+        if self.remote_ip.is_loopback() {
+            self.decay_local_at(now);
+            if self.score == 0 {
+                self.last_decay = now;
+            }
+            self.score = self.score.saturating_add(points);
+            let global_throttled = self.peer_book.record_loopback_misbehavior_at(points, now);
+            if self.score >= PEER_MISBEHAVIOR_BAN_THRESHOLD
+                || (global_throttled && self.score >= 40)
+            {
                 log_warn!(
-                    "Disconnecting loopback inbound peer {} without IP ban (misbehavior={}: {})",
+                    "Disconnecting loopback peer {} without IP ban (misbehavior={}: {}, global_throttled={})",
                     self.remote_ip,
                     self.score,
-                    reason
+                    reason,
+                    global_throttled
                 );
                 return Err(format!("inbound peer disconnected ({reason})"));
             }
-            self.peer_book
-                .ban_ip_for(self.remote_ip, INBOUND_MISBEHAVIOR_BAN_SECS);
-            log_warn!(
-                "Banning inbound peer {} for {}s (misbehavior={}: {})",
-                self.remote_ip,
-                INBOUND_MISBEHAVIOR_BAN_SECS,
-                self.score,
-                reason
-            );
-            return Err(format!("inbound peer banned ({reason})"));
+            return Ok(());
         }
-        Ok(())
+
+        match self.peer_book.record_misbehavior_at(
+            self.remote_ip,
+            points,
+            PEER_MISBEHAVIOR_BAN_THRESHOLD,
+            PEER_MISBEHAVIOR_BAN_SECS,
+            now,
+        ) {
+            MisbehaviorOutcome::Ok { score } => {
+                self.score = score;
+                Ok(())
+            }
+            MisbehaviorOutcome::DisconnectLoopback { .. } => {
+                Err(format!("inbound peer disconnected ({reason})"))
+            }
+            MisbehaviorOutcome::BannedIp { score } => {
+                self.score = score;
+                log_warn!(
+                    "Banning peer {} for {}s (cumulative misbehavior={}: {})",
+                    self.remote_ip,
+                    PEER_MISBEHAVIOR_BAN_SECS,
+                    score,
+                    reason
+                );
+                Err(format!("inbound peer banned ({reason})"))
+            }
+            MisbehaviorOutcome::BannedNetgroup {
+                ip_score,
+                netgroup_score,
+            } => {
+                self.score = ip_score;
+                log_warn!(
+                    "Banning peer {} and throttling netgroup inbound slots for {}s (ip_misbehavior={}, netgroup_misbehavior={}: {})",
+                    self.remote_ip,
+                    PEER_MISBEHAVIOR_BAN_SECS,
+                    ip_score,
+                    netgroup_score,
+                    reason
+                );
+                Err(format!("inbound peer banned ({reason})"))
+            }
+        }
     }
+}
+
+pub(crate) fn default_tx_verify_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -394,8 +730,10 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         log_info!("P2P listening");
     }
 
-    let conn_semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
-    let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let conn_semaphore = Arc::new(Semaphore::new(max_connections.max(1).saturating_add(16)));
+    let slot_manager = InboundSlotManager::new(max_connections.max(1), MAX_INBOUND_LOOPBACK);
+    let verify_limiter = Arc::new(TxVerifyLimiter::default());
+    let verify_semaphore = Arc::new(Semaphore::new(default_tx_verify_concurrency()));
     let cfcheckpt_cache = Arc::new(CfCheckptCache::default());
 
     loop {
@@ -424,43 +762,55 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
             drop(stream);
             continue;
         }
-
-        let Ok(conn_permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+        if canonical_ip.is_loopback() && peer_book.is_loopback_throttled() {
             log_debug!(
-                "Refusing inbound peer {}: maxconnections reached ({})",
-                remote_addr,
-                max_connections
+                "Throttling loopback inbound peer {} due to global Tor loopback misbehavior budget",
+                remote_addr
             );
-            drop(stream);
-            continue;
-        };
-
-        let connections = net_totals.snapshot().connections;
-        if connections >= max_connections {
-            log_debug!(
-                "Refusing inbound peer {}: maxconnections reached ({}/{})",
-                remote_addr,
-                connections,
-                max_connections
-            );
-            drop(conn_permit);
             drop(stream);
             continue;
         }
 
-        let Some(ip_permit) =
-            InboundIpPermit::try_acquire(canonical_ip, Arc::clone(&per_ip_counts))
-        else {
+        let Ok(conn_permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
             log_debug!(
-                "Refusing inbound peer {}: per-IP limit ({}) reached",
+                "Refusing inbound peer {}: task concurrency limit reached ({})",
                 remote_addr,
-                MAX_INBOUND_PER_IP
+                max_connections
             );
-            drop(conn_permit);
             drop(stream);
             continue;
         };
 
+        let total_connections = net_totals.snapshot().connections;
+        let netgroup_throttled = peer_book.is_netgroup_throttled(canonical_ip);
+        let admit = match slot_manager.try_admit_with_total(
+            remote_addr,
+            Instant::now(),
+            total_connections,
+            max_connections.max(1),
+            netgroup_throttled,
+        ) {
+            Ok(admit) => admit,
+            Err(reason) => {
+                log_debug!("Refusing inbound peer {}: {}", remote_addr, reason);
+                drop(conn_permit);
+                drop(stream);
+                continue;
+            }
+        };
+        if let Some((evicted_addr, evict_tx)) = admit.evicted_peer {
+            log_debug!(
+                "Evicting inbound peer {} to admit {}",
+                evicted_addr,
+                remote_addr
+            );
+            peer_registry.request_disconnect(evicted_addr);
+            let _ = evict_tx.send(());
+        }
+
+        let slot_permit = admit.permit;
+        let slot_id = slot_permit.id();
+        let evict_rx = admit.evict_rx;
         let magic = params.message_start;
         let chainstate = Arc::clone(&chainstate);
         let params = Arc::clone(&params);
@@ -477,14 +827,20 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let tx_announce = tx_announce.clone();
         let block_announce = block_announce.clone();
         let cfcheckpt_cache = Arc::clone(&cfcheckpt_cache);
+        let verify_limiter = Arc::clone(&verify_limiter);
+        let verify_semaphore = Arc::clone(&verify_semaphore);
+        let slot_manager_peer = Arc::clone(&slot_manager);
         let peer_shutdown = shutdown.clone();
 
         tokio::spawn(async move {
             let _conn_permit = conn_permit;
-            let _ip_permit = ip_permit;
+            let _slot_permit = slot_permit;
             if let Err(err) = handle_inbound_peer(
                 stream,
                 remote_addr,
+                slot_id,
+                slot_manager_peer,
+                evict_rx,
                 magic,
                 chainstate,
                 params,
@@ -501,6 +857,8 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 tx_announce,
                 block_announce,
                 cfcheckpt_cache,
+                verify_limiter,
+                verify_semaphore,
                 peer_shutdown,
             )
             .await
@@ -528,6 +886,9 @@ pub async fn bind_inbound_p2p(bind_addr: SocketAddr) -> Result<TcpListener, Stri
 async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     stream: tokio::net::TcpStream,
     remote_addr: SocketAddr,
+    slot_id: u64,
+    slot_manager: Arc<InboundSlotManager>,
+    mut evict_rx: oneshot::Receiver<()>,
     magic: [u8; 4],
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
@@ -544,6 +905,8 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     tx_announce: broadcast::Sender<Hash256>,
     block_announce: broadcast::Sender<Hash256>,
     cfcheckpt_cache: Arc<CfCheckptCache>,
+    verify_limiter: Arc<TxVerifyLimiter>,
+    verify_semaphore: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let v2_enabled = peer_registry.v2_transport_enabled();
@@ -590,16 +953,18 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     let mut peer_prefers_headers = false;
     let mut peer_wants_cmpct_hb = false;
     let mut sent_getaddr = false;
+    let mut onion_addrs_accepted: usize = 0;
     let mut limiter = InboundRateLimiter::new();
     let mut addr_limiter = InboundAddrRateLimiter::new();
     let mut misbehavior = InboundMisbehavior::new(remote_addr.ip(), peer_book);
+    let mut verify_budget = PeerVerifyBudget::new();
 
     let _ = peer
         .send_feefilter(mempool_policy.min_relay_fee_per_kb)
         .await;
     if let Some(ctx) = onion_ctx.as_ref() {
         if peer.wants_addrv2() {
-            if let Some(local_onion) = ctx.local_onion.as_ref() {
+            if let Some(local_onion) = ctx.local_onion.as_ref().map(|ep| ep.get()) {
                 let _ = peer
                     .send_self_onion_addr(
                         &local_onion.pubkey,
@@ -627,6 +992,9 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     break;
                 }
             }
+            _ = &mut evict_rx => {
+                return Err("evicted to make room for inbound peer".to_string());
+            }
             _ = tokio::time::sleep_until(read_deadline) => {
                 return Err("peer read timed out".to_string());
             }
@@ -649,6 +1017,11 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &mut limiter,
                     &mut addr_limiter,
                     &mut misbehavior,
+                    &mut verify_budget,
+                    &verify_limiter,
+                    &verify_semaphore,
+                    slot_id,
+                    slot_manager.as_ref(),
                     remote_addr,
                     &command,
                     &payload,
@@ -669,6 +1042,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &mut peer_prefers_headers,
                     &mut peer_wants_cmpct_hb,
                     &mut sent_getaddr,
+                    &mut onion_addrs_accepted,
                 ).await?;
             }
             announced = announce_rx.recv() => {
@@ -748,6 +1122,11 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     limiter: &mut InboundRateLimiter,
     addr_limiter: &mut InboundAddrRateLimiter,
     misbehavior: &mut InboundMisbehavior,
+    verify_budget: &mut PeerVerifyBudget,
+    verify_limiter: &Arc<TxVerifyLimiter>,
+    verify_semaphore: &Arc<Semaphore>,
+    slot_id: u64,
+    slot_manager: &InboundSlotManager,
     remote_addr: SocketAddr,
     command: &str,
     payload: &[u8],
@@ -768,6 +1147,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     peer_prefers_headers: &mut bool,
     peer_wants_cmpct_hb: &mut bool,
     sent_getaddr: &mut bool,
+    onion_addrs_accepted: &mut usize,
 ) -> Result<(), String> {
     match command {
         "ping" => send_message_limited(peer, limiter, "pong", payload).await?,
@@ -784,9 +1164,10 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 .unwrap_or(0);
             if let Some(ctx) = onion_ctx {
                 if peer.wants_addrv2() {
-                    let exclude_self = ctx.local_onion.as_ref().map(|ep| ep.pubkey);
+                    let local_ep = ctx.local_onion.as_ref().map(|ep| ep.get());
+                    let exclude_self = local_ep.as_ref().map(|ep| ep.pubkey);
                     let mut entries: Vec<([u8; 32], u16)> = Vec::new();
-                    if let Some(ep) = ctx.local_onion.as_ref() {
+                    if let Some(ep) = local_ep.as_ref() {
                         entries.push((ep.pubkey, ep.port));
                     }
                     let remaining = MAX_INBOUND_ADDR.saturating_sub(entries.len());
@@ -858,17 +1239,28 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 }
                 if let Some(ctx) = onion_ctx {
                     if !parsed.tor_v3.is_empty() {
-                        let allowed_onion = addr_limiter.allow(parsed.tor_v3.len());
-                        let exclude_self = ctx.local_onion.as_ref().map(|ep| ep.pubkey);
-                        let inserted_onion = ctx
-                            .onion_book
-                            .insert_many_addrv2(&parsed.tor_v3[..allowed_onion], exclude_self);
-                        if inserted_onion > 0 {
-                            log_debug!(
-                                "Addr discovery: learned {} .onion v3 peer(s) from {} (inbound)",
-                                inserted_onion,
-                                remote_addr
-                            );
+                        let peer_remaining = crate::tor_control::MAX_ONION_ADDRS_PER_PEER
+                            .saturating_sub(*onion_addrs_accepted);
+                        if peer_remaining > 0 {
+                            let allowed_onion =
+                                addr_limiter.allow(parsed.tor_v3.len().min(peer_remaining));
+                            if allowed_onion > 0 {
+                                let exclude_self =
+                                    ctx.local_onion.as_ref().map(|ep| ep.get().pubkey);
+                                let inserted_onion = ctx.onion_book.insert_many_addrv2(
+                                    &parsed.tor_v3[..allowed_onion],
+                                    exclude_self,
+                                );
+                                *onion_addrs_accepted =
+                                    onion_addrs_accepted.saturating_add(inserted_onion);
+                                if inserted_onion > 0 {
+                                    log_debug!(
+                                        "Addr discovery: learned {} .onion v3 peer(s) from {} (inbound)",
+                                        inserted_onion,
+                                        remote_addr
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -916,7 +1308,11 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
         "inv" => {
             handle_inv(
                 peer,
+                limiter,
                 misbehavior,
+                slot_id,
+                slot_manager,
+                chainstate.as_ref(),
                 mempool.as_ref(),
                 payload,
                 known,
@@ -927,7 +1323,14 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
         "tx" => {
             handle_tx(
                 peer,
+                limiter,
                 misbehavior,
+                verify_budget,
+                verify_limiter,
+                verify_semaphore,
+                slot_id,
+                slot_manager,
+                remote_addr.ip(),
                 chainstate,
                 params,
                 mempool,
@@ -994,9 +1397,14 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn handle_inv(
+#[allow(clippy::too_many_arguments)]
+async fn handle_inv<S: KeyValueStore>(
     peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
     misbehavior: &mut InboundMisbehavior,
+    slot_id: u64,
+    slot_manager: &InboundSlotManager,
+    chainstate: &ChainState<S>,
     mempool: &Mutex<mempool::Mempool>,
     payload: &[u8],
     known: &mut HashSet<Hash256>,
@@ -1010,16 +1418,36 @@ async fn handle_inv(
         }
     };
     let mut to_request = Vec::new();
+    let mut announced_recent_block = false;
+    let tip_height = chainstate.best_block().ok().flatten().map(|tip| tip.height);
     {
         let guard = mempool
             .lock()
             .map_err(|_| "mempool lock poisoned".to_string())?;
         for vector in vectors {
+            if vector.inv_type == MSG_BLOCK {
+                if !announced_recent_block && touch_known(known, vector.hash) {
+                    if let (Some(best_h), Ok(Some(entry))) =
+                        (tip_height, chainstate.header_entry(&vector.hash))
+                    {
+                        if entry.has_block()
+                            && !entry.is_failed()
+                            && entry.height >= best_h.saturating_sub(12)
+                        {
+                            announced_recent_block = true;
+                        }
+                    }
+                }
+                continue;
+            }
             if vector.inv_type != MSG_TX {
                 continue;
             }
             let _ = touch_known(known, vector.hash);
-            if guard.contains(&vector.hash) || guard.has_orphan(&vector.hash) {
+            if guard.contains(&vector.hash)
+                || guard.has_orphan(&vector.hash)
+                || guard.is_recent_reject(&vector.hash)
+            {
                 continue;
             }
             if requested.len() >= 4_096 {
@@ -1033,14 +1461,24 @@ async fn handle_inv(
             }
         }
     }
-    request_txids(peer, &to_request).await?;
+    if announced_recent_block {
+        slot_manager.note_valid_block(slot_id, Instant::now());
+    }
+    request_txids_limited(peer, limiter, &to_request).await?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
     peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
     misbehavior: &mut InboundMisbehavior,
+    verify_budget: &mut PeerVerifyBudget,
+    verify_limiter: &Arc<TxVerifyLimiter>,
+    verify_semaphore: &Arc<Semaphore>,
+    slot_id: u64,
+    slot_manager: &InboundSlotManager,
+    remote_ip: IpAddr,
     chainstate: &Arc<ChainState<S>>,
     params: &Arc<ChainParams>,
     mempool: &Arc<Mutex<mempool::Mempool>>,
@@ -1068,17 +1506,67 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
         }
     };
     let raw = payload.to_vec();
+    let _ = requested.remove(&txid);
 
-    let mempool_prevouts = {
-        let guard = mempool
+    enum PreVerifyDecision {
+        AlreadyPresent,
+        RecentReject,
+        Conflict,
+        Proceed(HashMap<fluxd_primitives::outpoint::OutPoint, mempool::MempoolPrevout>),
+    }
+
+    let decision = {
+        let mut guard = mempool
             .lock()
             .map_err(|_| "mempool lock poisoned".to_string())?;
         if guard.contains(&txid) {
+            PreVerifyDecision::AlreadyPresent
+        } else if guard.is_recent_reject(&txid) {
+            PreVerifyDecision::RecentReject
+        } else {
+            match guard.check_pre_verify_conflicts(&txid, &tx, false) {
+                Ok(()) => PreVerifyDecision::Proceed(guard.prevouts_for_tx(&tx)),
+                Err(err) => {
+                    if err.kind != mempool::MempoolErrorKind::AlreadyInMempool {
+                        guard.mark_recent_reject(txid);
+                    }
+                    if err.kind == mempool::MempoolErrorKind::AlreadyInMempool {
+                        PreVerifyDecision::AlreadyPresent
+                    } else {
+                        PreVerifyDecision::Conflict
+                    }
+                }
+            }
+        }
+    };
+
+    let mempool_prevouts = match decision {
+        PreVerifyDecision::AlreadyPresent => {
             let _ = touch_known(known, txid);
-            let _ = requested.remove(&txid);
             return Ok(());
         }
-        guard.prevouts_for_tx(&tx)
+        PreVerifyDecision::RecentReject | PreVerifyDecision::Conflict => {
+            // State-dependent mempool conflicts and recent-reject repeats are already filtered
+            // in O(1) before script/Groth16 work; never score/ban honest peers for them.
+            let _ = touch_known(known, txid);
+            mempool_metrics.note_relay_reject();
+            return Ok(());
+        }
+        PreVerifyDecision::Proceed(prevouts) => prevouts,
+    };
+
+    // Enforce per-connection and cross-connection IP verification work token budgets BEFORE
+    // spawning expensive script/Groth16 proof checks.
+    let verify_cost = mempool::estimate_tx_verify_cost(&tx, raw.len());
+    if !verify_budget.try_consume(verify_cost)
+        || !verify_limiter.try_consume(remote_ip, verify_cost)
+    {
+        mempool_metrics.note_relay_reject();
+        return Ok(());
+    }
+
+    let Ok(_verify_permit) = Arc::clone(verify_semaphore).acquire_owned().await else {
+        return Ok(());
     };
 
     // Offload script/shielded/UTXO verification onto the blocking pool so slow tx validation
@@ -1102,12 +1590,12 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
     })
     .await
     .map_err(|err| format!("tx validation task failed: {err}"))?;
+    drop(_verify_permit);
 
     let entry = match build_res {
         Ok(entry) => entry,
         Err(err) => {
             if err.kind == mempool::MempoolErrorKind::MissingInput {
-                let _ = requested.remove(&txid);
                 if let Ok(mut guard) = mempool.lock() {
                     guard.store_orphan(txid, raw, err.missing_inputs.clone(), true);
                 }
@@ -1134,7 +1622,7 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                     }
                 }
                 if !to_request.is_empty() {
-                    request_txids(peer, &to_request).await?;
+                    request_txids_limited(peer, limiter, &to_request).await?;
                 }
                 return Ok(());
             }
@@ -1144,13 +1632,19 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                     crate::stats::hash256_to_hex(&txid),
                     err
                 );
-            } else if matches!(
-                err.kind,
-                mempool::MempoolErrorKind::InvalidScript
-                    | mempool::MempoolErrorKind::InvalidShielded
-            ) {
-                misbehavior.record(10, "invalid transaction script/shielded proof")?;
+            } else {
+                if let Ok(mut guard) = mempool.lock() {
+                    guard.mark_recent_reject(txid);
+                }
+                if matches!(
+                    err.kind,
+                    mempool::MempoolErrorKind::InvalidScript
+                        | mempool::MempoolErrorKind::InvalidShielded
+                ) {
+                    misbehavior.record(10, "invalid transaction script/shielded proof")?;
+                }
             }
+            let _ = touch_known(known, txid);
             mempool_metrics.note_relay_reject();
             return Ok(());
         }
@@ -1165,7 +1659,7 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
         starting_priority: entry.starting_priority(),
         was_clear_at_entry: entry.was_clear_at_entry,
     };
-    let evicted_txids = {
+    let insert_result = {
         let mut guard = mempool
             .lock()
             .map_err(|_| "mempool lock poisoned".to_string())?;
@@ -1184,7 +1678,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
             if !missing_inputs.is_empty() {
                 guard.store_orphan(txid, raw, missing_inputs, true);
             }
-            let _ = requested.remove(&txid);
             let _ = touch_known(known, txid);
             return Ok(());
         }
@@ -1194,7 +1687,7 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                 if outcome.evicted > 0 {
                     mempool_metrics.note_evicted(outcome.evicted, outcome.evicted_bytes);
                 }
-                outcome.evicted_txids
+                Ok(outcome.evicted_txids)
             }
             Err(err) => {
                 if err.kind == mempool::MempoolErrorKind::Internal {
@@ -1203,12 +1696,22 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                         crate::stats::hash256_to_hex(&txid),
                         err
                     );
+                } else if err.kind != mempool::MempoolErrorKind::AlreadyInMempool {
+                    guard.mark_recent_reject(txid);
                 }
                 mempool_metrics.note_relay_reject();
-                return Ok(());
+                Err(err.kind)
             }
         }
     };
+    let evicted_txids = match insert_result {
+        Ok(evicted_txids) => evicted_txids,
+        Err(_kind) => {
+            // Never DoS-score state-dependent insert conflicts; pre-verify already keeps them cheap.
+            return Ok(());
+        }
+    };
+    slot_manager.note_valid_tx(slot_id, Instant::now());
     if let Ok(mut estimator) = fee_estimator.lock() {
         estimator.process_transaction(tx_info, current_estimate);
         for txid in evicted_txids {
@@ -1217,7 +1720,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
     }
 
     let _ = touch_known(known, txid);
-    let _ = requested.remove(&txid);
     let _ = tx_announce.send(txid);
 
     let cs_clone = Arc::clone(chainstate);
@@ -1920,9 +2422,14 @@ async fn handle_getcfcheckpt<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn request_txids(peer: &mut Peer, txids: &[Hash256]) -> Result<(), String> {
+pub(crate) async fn request_txids_limited(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    txids: &[Hash256],
+) -> Result<(), String> {
     for chunk in txids.chunks(TX_GETDATA_BATCH) {
-        peer.send_getdata_txs(chunk).await?;
+        let payload = build_inv_payload(chunk, MSG_TX);
+        send_message_limited(peer, limiter, "getdata", &payload).await?;
     }
     Ok(())
 }
@@ -1988,39 +2495,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inbound_ip_permit_allows_16_per_ip_and_exempts_loopback() {
-        let counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-        let remote: IpAddr = "198.51.100.7".parse().unwrap();
+    fn inbound_slot_manager_enforces_ip_netgroup_and_loopback_caps() {
+        let now = Instant::now();
+        let manager = InboundSlotManager::new(125, MAX_INBOUND_LOOPBACK);
+        let ip1: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        let ip2: SocketAddr = "198.51.100.8:40000".parse().unwrap();
+        let ip3: SocketAddr = "198.51.200.9:40000".parse().unwrap();
 
+        // Single IPv4 capped at MAX_INBOUND_PER_IP (4).
         let mut permits = Vec::new();
         for _ in 0..MAX_INBOUND_PER_IP {
             permits.push(
-                InboundIpPermit::try_acquire(remote, Arc::clone(&counts))
-                    .expect("permit within limit"),
+                manager
+                    .try_admit(ip1, now)
+                    .expect("within per-IP cap")
+                    .permit,
             );
         }
-        assert_eq!(MAX_INBOUND_PER_IP, 16);
-        assert!(InboundIpPermit::try_acquire(remote, Arc::clone(&counts)).is_none());
+        assert!(manager.try_admit(ip1, now).is_err());
 
+        // Second IP in the same /16 fills the remaining MAX_INBOUND_PER_NETGROUP (8) slots.
+        for _ in 0..(MAX_INBOUND_PER_NETGROUP - MAX_INBOUND_PER_IP) {
+            permits.push(
+                manager
+                    .try_admit(ip2, now)
+                    .expect("within /16 netgroup cap")
+                    .permit,
+            );
+        }
+        // Third IP in the same 198.51.0.0/16 netgroup must be refused.
+        assert!(manager.try_admit(ip3, now).is_err());
+
+        // Dropping one slot immediately restores admission for the netgroup.
         permits.pop();
-        assert!(InboundIpPermit::try_acquire(remote, Arc::clone(&counts)).is_some());
+        permits.push(
+            manager
+                .try_admit(ip3, now)
+                .expect("slot freed in /16 netgroup")
+                .permit,
+        );
 
-        // Loopback IPv4 and IPv6 are exempt beyond MAX_INBOUND_PER_IP.
-        let v4_loopback: IpAddr = "127.0.0.1".parse().unwrap();
-        let v6_loopback: IpAddr = "::1".parse().unwrap();
+        // IPv6 /64 netgroup is likewise capped at MAX_INBOUND_PER_NETGROUP.
+        let mut v6_permits = Vec::new();
+        for host in 1u16..=(MAX_INBOUND_PER_NETGROUP as u16) {
+            let addr: SocketAddr = format!("[2001:db8:abcd:1234::{host}]:40000")
+                .parse()
+                .unwrap();
+            v6_permits.push(manager.try_admit(addr, now).expect("within /64 cap").permit);
+        }
+        let v6_extra: SocketAddr = "[2001:db8:abcd:1234::999]:40000".parse().unwrap();
+        assert!(manager.try_admit(v6_extra, now).is_err());
+
+        // Loopback (v4, v6, and ::ffff:127.0.0.1) shares a dedicated bounded Tor loopback cap.
+        let loop_manager = InboundSlotManager::new(125, MAX_INBOUND_LOOPBACK);
         let mut loop_permits = Vec::new();
-        for _ in 0..(MAX_INBOUND_PER_IP + 8) {
+        let loop_addrs: [SocketAddr; 3] = [
+            "127.0.0.1:41000".parse().unwrap(),
+            "[::1]:41001".parse().unwrap(),
+            "[::ffff:127.0.0.1]:41002".parse().unwrap(),
+        ];
+        for i in 0..MAX_INBOUND_LOOPBACK {
             loop_permits.push(
-                InboundIpPermit::try_acquire(v4_loopback, Arc::clone(&counts))
-                    .expect("v4 loopback exempt"),
-            );
-            loop_permits.push(
-                InboundIpPermit::try_acquire(v6_loopback, Arc::clone(&counts))
-                    .expect("v6 loopback exempt"),
+                loop_manager
+                    .try_admit(loop_addrs[i % 3], now)
+                    .expect("within bounded loopback cap")
+                    .permit,
             );
         }
-        assert!(!counts.lock().unwrap().contains_key(&v4_loopback));
-        assert!(!counts.lock().unwrap().contains_key(&v6_loopback));
+        assert!(loop_manager.try_admit(loop_addrs[0], now).is_err());
+        assert!(loop_manager.try_admit(loop_addrs[2], now).is_err());
     }
 
     #[test]
@@ -2080,15 +2623,18 @@ mod tests {
         assert!(!book.is_ip_banned(loopback));
         assert!(!book.is_ip_banned(mapped_loopback));
 
-        let counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let manager = InboundSlotManager::new(125, MAX_INBOUND_LOOPBACK);
+        let mapped_addr: SocketAddr = "[::ffff:127.0.0.1]:42000".parse().unwrap();
         let mut mapped_permits = Vec::new();
         for _ in 0..(MAX_INBOUND_PER_IP + 4) {
             mapped_permits.push(
-                InboundIpPermit::try_acquire(mapped_loopback, Arc::clone(&counts))
-                    .expect("IPv4-mapped loopback exempt from per-IP cap"),
+                manager
+                    .try_admit(mapped_addr, now)
+                    .expect("IPv4-mapped loopback uses dedicated loopback cap beyond per-IP cap")
+                    .permit,
             );
         }
-        assert!(counts.lock().unwrap().is_empty());
+        assert_eq!(manager.active_count(), MAX_INBOUND_PER_IP + 4);
     }
 
     #[test]
@@ -2152,7 +2698,9 @@ mod tests {
             server_addr_book,
             Some(InboundOnionContext {
                 onion_book: server_onion_book,
-                local_onion: Some(local_onion.clone()),
+                local_onion: Some(crate::tor_control::SharedLocalOnionEndpoint::new(
+                    local_onion.clone(),
+                )),
             }),
             Arc::new(crate::peer_book::HeaderPeerBook::default()),
             Arc::new(crate::p2p::PeerRegistry::default()),
@@ -2823,5 +3371,135 @@ mod tests {
         assert_eq!(len, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inbound_misbehavior_persists_across_reconnects_and_throttles_netgroups_without_banning_bystanders(
+    ) {
+        let book = Arc::new(crate::peer_book::HeaderPeerBook::default());
+        let ip: IpAddr = "198.51.100.77".parse().expect("ip");
+        let t0 = Instant::now();
+
+        // Connection 1 accrues 60 points (below 100) and disconnects cleanly.
+        let mut conn1 = InboundMisbehavior::new(ip, Arc::clone(&book));
+        assert!(conn1.record_at(60, "bad payload 1", t0).is_ok());
+        assert!(!book.is_ip_banned(ip));
+
+        // Reconnecting immediately with a fresh InboundMisbehavior carries cumulative IP score:
+        // 50 more points reaches 110 and triggers a ban instead of evading the threshold.
+        let mut conn2 = InboundMisbehavior::new(ip, Arc::clone(&book));
+        assert!(conn2.record_at(50, "bad payload 2", t0).is_err());
+        assert!(book.is_ip_banned(ip));
+
+        // Netgroup throttling tightens inbound cap to 1 without banning innocent bystanders.
+        let manager = InboundSlotManager::with_limits(8, 4, 4, 8);
+        let a1: SocketAddr = "203.0.113.10:16125".parse().unwrap();
+        let a2: SocketAddr = "203.0.113.11:16125".parse().unwrap();
+        let _p1 = manager
+            .try_admit_with_total(a1, t0, 0, 8, true)
+            .expect("first peer in throttled netgroup admitted");
+        assert!(
+            manager.try_admit_with_total(a2, t0, 1, 8, true).is_err(),
+            "second peer in throttled netgroup must be refused"
+        );
+    }
+
+    #[test]
+    fn inbound_slot_eviction_protects_useful_long_lived_and_diverse_peers() {
+        let now = Instant::now();
+        // Capacity 12, max_per_ip=4, max_per_netgroup=8, max_loopback=12
+        let manager = InboundSlotManager::with_limits(12, 4, 8, 12);
+        let mut permits = Vec::new();
+
+        // 1. Long-lived diverse peer relaying blocks (must be protected).
+        let block_peer: SocketAddr = "198.51.100.1:16125".parse().unwrap();
+        let p_block = manager
+            .try_admit(block_peer, now)
+            .expect("admit block peer");
+        manager.note_valid_block(p_block.permit.id(), now + Duration::from_secs(50));
+        permits.push(p_block);
+
+        // 2. Long-lived diverse peer relaying txs (must be protected).
+        let tx_peer: SocketAddr = "203.0.113.1:16125".parse().unwrap();
+        let p_tx = manager
+            .try_admit(tx_peer, now + Duration::from_secs(1))
+            .expect("admit tx peer");
+        manager.note_valid_tx(p_tx.permit.id(), now + Duration::from_secs(55));
+        permits.push(p_tx);
+
+        // 3. Six more diverse long-lived peers from unique /16 netgroups.
+        for i in 1u8..=6 {
+            let addr: SocketAddr = format!("45.{i}.1.1:16125").parse().unwrap();
+            permits.push(
+                manager
+                    .try_admit(addr, now + Duration::from_secs(2 + i as u64))
+                    .expect("admit diverse"),
+            );
+        }
+
+        // 4. Four idle peers all in the same crowded 91.20.0.0/16 netgroup;
+        //    the youngest one (91.20.1.4) should be selected for eviction first.
+        let crowded_addrs: Vec<SocketAddr> = (1u8..=4)
+            .map(|i| format!("91.20.1.{i}:16125").parse().unwrap())
+            .collect();
+        for (idx, addr) in crowded_addrs.iter().enumerate() {
+            permits.push(
+                manager
+                    .try_admit(*addr, now + Duration::from_secs(100 + idx as u64))
+                    .expect("admit crowded"),
+            );
+        }
+
+        // Now at full capacity (12). A new peer from a fresh netgroup must evict the youngest
+        // idle peer from the crowded 91.20.0.0/16 netgroup (91.20.1.4), NOT the block/tx/old peers.
+        let newcomer: SocketAddr = "104.22.1.1:16125".parse().unwrap();
+        let admitted = manager
+            .try_admit(newcomer, now + Duration::from_secs(200))
+            .expect("evict crowded idle peer");
+        let (evicted_addr, evict_tx) = admitted.evicted_peer.expect("should evict a victim");
+        assert_eq!(evicted_addr, crowded_addrs[3]);
+        let _ = evict_tx.send(());
+        drop(permits);
+    }
+
+    #[tokio::test]
+    async fn request_txids_limited_enforces_send_rate_limiter() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let registry = Arc::new(crate::p2p::PeerRegistry::default());
+        let totals = Arc::new(crate::p2p::NetTotals::default());
+        let magic = [0xaa, 0xbb, 0xcc, 0xdd];
+        let (client_res, accept_res) = tokio::join!(
+            Peer::connect(
+                addr,
+                magic,
+                PeerKind::Relay,
+                Arc::clone(&registry),
+                Arc::clone(&totals)
+            ),
+            listener.accept()
+        );
+        let _client = client_res.expect("client");
+        let (server_stream, remote) = accept_res.expect("accept");
+        let mut server_peer = Peer::from_inbound(
+            server_stream,
+            remote,
+            magic,
+            PeerKind::Relay,
+            registry,
+            totals,
+        );
+        let mut limiter = InboundRateLimiter::new();
+        // Exhaust send window to just below one getdata payload size.
+        limiter
+            .note_send(INBOUND_MAX_BYTES_SENT_PER_WINDOW - 8)
+            .expect("pre-fill send budget");
+        let err = request_txids_limited(&mut server_peer, &mut limiter, &[[0x42; 32]])
+            .await
+            .expect_err("request_txids_limited must enforce send byte rate limit");
+        assert!(
+            err.contains("rate limit") && err.contains("send"),
+            "unexpected error: {err}"
+        );
     }
 }

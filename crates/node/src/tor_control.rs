@@ -7,12 +7,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -36,8 +36,17 @@ pub const ONION_KEY_FILE_NAME: &str = "onion_v3_private_key";
 pub const ONION_PEERS_FILE_NAME: &str = "onion_peers.dat";
 /// Hard cap on entries retained in `OnionAddrBook`.
 pub const MAX_ONION_PEERS: usize = 512;
+/// Maximum Tor v3 `.onion` peer entries accepted per announcing peer / batch.
+pub const MAX_ONION_ADDRS_PER_PEER: usize = 32;
 
 const ONION_PEERS_VERSION: u32 = 1;
+const PROVEN_ONION_DEMOTE_FAILURES: u32 = 5;
+const ONION_HARD_EXPIRE_FAILURES: u32 = 10;
+const PROVEN_ONION_STALE_SECS: u64 = 7 * 86_400;
+const ONION_EVICTION_BUCKETS: usize = 16;
+const ONION_EVICTION_SAMPLE_SIZE: usize = 8;
+const ONION_OUTBOUND_HARVEST_BURST: f64 = 64.0;
+const ONION_OUTBOUND_HARVEST_RATE_PER_SEC: f64 = 0.25;
 const MAX_CONTROL_LINE_BYTES: usize = 8 * 1024;
 const MAX_CONTROL_REPLY_LINES: usize = 256;
 const MAX_CONTROL_REPLY_BYTES: usize = 64 * 1024;
@@ -76,23 +85,97 @@ pub fn validate_tor_control_addr(addr: SocketAddr, allow_remote: bool) -> Result
     Ok(())
 }
 
-/// Reads a Tor ControlPort password from a file with a strict byte bound (`MAX_TOR_PASSWORD_FILE_BYTES`)
-/// and zeroization of all intermediate buffers on drop.
-pub fn read_tor_password_file(path: &Path) -> Result<Zeroizing<String>, String> {
-    let file = File::open(path)
-        .map_err(|err| format!("failed to open Tor password file {}: {err}", path.display()))?;
-    let meta = file.metadata().map_err(|err| {
-        format!(
-            "failed to inspect Tor password file {}: {err}",
-            path.display()
-        )
-    })?;
-    if !meta.file_type().is_file() {
+/// Opens an existing path without following symlinks and without blocking on FIFOs/devices
+/// (`O_NONBLOCK | O_NOFOLLOW` on Unix), then verifies via `fstat` that the open descriptor is
+/// a regular file.
+fn open_regular_file_nofollow_nonblock(path: &Path) -> Result<(File, fs::Metadata), String> {
+    let lmeta = fs::symlink_metadata(path).map_err(|err| err.to_string())?;
+    if lmeta.file_type().is_symlink() {
         return Err(format!(
-            "Tor password file {} is not a regular file",
+            "refusing to open symlink {} as regular file",
             path.display()
         ));
     }
+    if !lmeta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = unix_nofollow_nonblock_flags();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    let file = opts.open(path).map_err(|err| err.to_string())?;
+    let fmeta = file.metadata().map_err(|err| err.to_string())?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok((file, fmeta))
+}
+
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        0o4000 | 0o400000 // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o4000 | 0o100000 // O_NONBLOCK | O_NOFOLLOW (Linux ARM/AArch64)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0004 | 0x0100 // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        0
+    }
+}
+
+/// Reads a Tor ControlPort password from a file with a strict byte bound (`MAX_TOR_PASSWORD_FILE_BYTES`)
+/// and zeroization of all intermediate buffers on drop.
+pub fn read_tor_password_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    let (file, meta) = open_regular_file_nofollow_nonblock(path)
+        .map_err(|err| format!("failed to open Tor password file {}: {err}", path.display()))?;
     let mut buf = Zeroizing::new(Vec::with_capacity(
         (meta.len() as usize).min(MAX_TOR_PASSWORD_FILE_BYTES + 1),
     ));
@@ -502,6 +585,37 @@ impl LocalOnionEndpoint {
     }
 }
 
+/// Thread-safe handle to the node's live Tor v3 hidden service endpoint so ControlPort
+/// reconnects that mint a fresh ephemeral `.onion` immediately refresh inbound and outbound
+/// advertisements instead of keeping a stale address.
+#[derive(Clone, Debug)]
+pub struct SharedLocalOnionEndpoint {
+    inner: Arc<RwLock<LocalOnionEndpoint>>,
+}
+
+impl SharedLocalOnionEndpoint {
+    pub fn new(endpoint: LocalOnionEndpoint) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(endpoint)),
+        }
+    }
+
+    pub fn get(&self) -> LocalOnionEndpoint {
+        self.inner
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    pub fn set(&self, endpoint: LocalOnionEndpoint) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = endpoint;
+    }
+}
+
 /// Replaces any Tor v3 `.onion[:port]` hostname with a fixed zero-fingerprint mask
 /// (`<redacted>.onion[:port]`) so logs never leak linkable host characters.
 pub fn redact_onion_addr(addr: &str) -> String {
@@ -525,6 +639,10 @@ pub struct TorHiddenServiceConfig {
     pub io_timeout: Duration,
     /// Explicitly permits non-loopback Tor ControlPort addresses (default: `false`).
     pub allow_remote_control: bool,
+    /// Keepalive probe interval (`GETINFO version`) for detecting Tor daemon restarts.
+    pub keepalive_interval: Duration,
+    /// Initial backoff before attempting ControlPort reconnect.
+    pub reconnect_initial_backoff: Duration,
 }
 
 impl TorHiddenServiceConfig {
@@ -543,6 +661,8 @@ impl TorHiddenServiceConfig {
             key_path,
             io_timeout: DEFAULT_CONTROL_IO_TIMEOUT,
             allow_remote_control: false,
+            keepalive_interval: KEEPALIVE_INTERVAL,
+            reconnect_initial_backoff: RECONNECT_INITIAL_BACKOFF,
         }
     }
 }
@@ -1004,7 +1124,13 @@ impl TorControlClient {
 }
 
 fn read_tor_cookie_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
-    let file = File::open(path).map_err(|err| err.to_string())?;
+    let (file, meta) = open_regular_file_nofollow_nonblock(path)?;
+    if meta.len() != 32 {
+        return Err(format!(
+            "invalid Tor cookie length {} bytes (expected 32)",
+            meta.len()
+        ));
+    }
     let mut buf = Zeroizing::new(Vec::with_capacity(33));
     file.take(33)
         .read_to_end(&mut buf)
@@ -1275,10 +1401,22 @@ fn parse_add_onion_reply(lines: &[String]) -> Result<(String, Option<Zeroizing<S
 /// (`<virtual_port>` -> `127.0.0.1:<local_port>`), persists the private key atomically with mode
 /// `0600` (when `key_path` is set), and spawns a background keepalive/reconnect task that holds
 /// the ControlPort socket open until `shutdown` fires.
+#[cfg(test)]
 pub async fn start_tor_hidden_service(
     cfg: TorHiddenServiceConfig,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(LocalOnionEndpoint, tokio::task::JoinHandle<()>), String> {
+    let (shared, handle) = start_tor_hidden_service_shared(cfg, None, shutdown).await?;
+    Ok((shared.get(), handle))
+}
+
+/// Same as `start_tor_hidden_service`, returning a live `SharedLocalOnionEndpoint` handle and
+/// invoking `on_update` whenever ControlPort reconnect registers a fresh `.onion` endpoint.
+pub async fn start_tor_hidden_service_shared(
+    cfg: TorHiddenServiceConfig,
+    on_update: Option<Arc<dyn Fn(LocalOnionEndpoint) + Send + Sync>>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(SharedLocalOnionEndpoint, tokio::task::JoinHandle<()>), String> {
     validate_tor_control_addr(cfg.control_addr, cfg.allow_remote_control)?;
 
     let existing_key = match cfg.key_path.as_deref() {
@@ -1295,12 +1433,13 @@ pub async fn start_tor_hidden_service(
     let info = client.protocol_info().await?;
     client.authenticate(&info, &cfg.auth).await?;
 
+    let discard_initial_pk = cfg.key_path.is_none() && existing_key.is_none();
     let (endpoint, returned_pk) = client
         .add_onion(
             existing_key.as_deref().map(String::as_str),
             cfg.virtual_port,
             cfg.local_port,
-            false,
+            discard_initial_pk,
         )
         .await?;
 
@@ -1322,20 +1461,34 @@ pub async fn start_tor_hidden_service(
         returned_pk
     };
 
-    let endpoint_for_task = endpoint.clone();
+    let shared_endpoint = SharedLocalOnionEndpoint::new(endpoint.clone());
+    if let Some(cb) = on_update.as_ref() {
+        cb(endpoint.clone());
+    }
+    let shared_for_task = shared_endpoint.clone();
     let handle = tokio::spawn(async move {
-        tor_hidden_service_keepalive_loop(client, cfg, active_key, endpoint_for_task, shutdown)
-            .await;
+        tor_hidden_service_keepalive_loop(
+            client,
+            cfg,
+            active_key,
+            endpoint,
+            shared_for_task,
+            on_update,
+            shutdown,
+        )
+        .await;
     });
 
-    Ok((endpoint, handle))
+    Ok((shared_endpoint, handle))
 }
 
 async fn tor_hidden_service_keepalive_loop(
     mut client: TorControlClient,
     cfg: TorHiddenServiceConfig,
     active_key: Option<Zeroizing<String>>,
-    endpoint: LocalOnionEndpoint,
+    mut endpoint: LocalOnionEndpoint,
+    shared_endpoint: SharedLocalOnionEndpoint,
+    on_update: Option<Arc<dyn Fn(LocalOnionEndpoint) + Send + Sync>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -1359,14 +1512,14 @@ async fn tor_hidden_service_keepalive_loop(
                     return;
                 }
             }
-            _ = tokio::time::sleep(KEEPALIVE_INTERVAL) => {
+            _ = tokio::time::sleep(cfg.keepalive_interval) => {
                 if let Err(err) = client.ping().await {
                     log_warn!(
                         "Tor ControlPort {} connection lost ({err}); re-establishing hidden service {}",
                         cfg.control_addr,
                         endpoint.redacted_display_addr()
                     );
-                    let mut backoff = RECONNECT_INITIAL_BACKOFF;
+                    let mut backoff = cfg.reconnect_initial_backoff;
                     loop {
                         tokio::select! {
                             changed = shutdown.changed() => {
@@ -1387,12 +1540,23 @@ async fn tor_hidden_service_keepalive_loop(
                         {
                             Ok((new_client, new_ep)) => {
                                 client = new_client;
-                                if new_ep.service_id != endpoint.service_id {
-                                    log_warn!(
-                                        "Tor hidden service re-registered with unexpected ID {} (expected {})",
-                                        new_ep.redacted_display_addr(),
-                                        endpoint.redacted_display_addr()
-                                    );
+                                if new_ep != endpoint {
+                                    if active_key.is_some() {
+                                        log_warn!(
+                                            "Tor hidden service re-registered with changed ID {}; updating advertised local onion endpoint",
+                                            new_ep.redacted_display_addr(),
+                                        );
+                                    } else {
+                                        log_info!(
+                                            "Re-established ephemeral Tor v3 hidden service {}; updating advertised local onion endpoint",
+                                            new_ep.redacted_display_addr(),
+                                        );
+                                    }
+                                    endpoint = new_ep.clone();
+                                    shared_endpoint.set(new_ep.clone());
+                                    if let Some(cb) = on_update.as_ref() {
+                                        cb(new_ep);
+                                    }
                                 } else {
                                     log_info!(
                                         "Re-established Tor v3 hidden service {}",
@@ -1450,6 +1614,8 @@ struct OnionPeerEntry {
     port: u16,
     services: u64,
     last_seen: u64,
+    last_success: u64,
+    last_failure: u64,
     attempts: u32,
     failures: u32,
     successes: u32,
@@ -1457,20 +1623,137 @@ struct OnionPeerEntry {
 }
 
 impl OnionPeerEntry {
-    fn keep_rank(&self) -> (bool, std::cmp::Reverse<u32>, u64, u64) {
+    fn is_healthy_proven(&self, now: u64) -> bool {
+        if self.successes == 0 || self.failures >= PROVEN_ONION_DEMOTE_FAILURES {
+            return false;
+        }
+        if self.last_success > 0 && now.saturating_sub(self.last_success) >= PROVEN_ONION_STALE_SECS
+        {
+            return false;
+        }
+        true
+    }
+
+    fn keep_rank(&self, now: u64) -> (bool, std::cmp::Reverse<u32>, u64, u64, u64) {
         (
-            self.successes > 0,
+            self.is_healthy_proven(now),
             std::cmp::Reverse(self.failures),
+            self.last_success,
             self.last_seen,
             self.last_seq,
         )
     }
 }
 
-#[derive(Default)]
+fn salted_onion_bucket(salt: &[u8; 16], pubkey: &[u8; 32]) -> usize {
+    let mut input = [0u8; 48];
+    input[..16].copy_from_slice(salt);
+    input[16..].copy_from_slice(pubkey);
+    let digest = sha256(&input);
+    (u16::from_le_bytes([digest[0], digest[1]]) as usize) % ONION_EVICTION_BUCKETS
+}
+
 struct OnionAddrBookInner {
     entries: HashMap<([u8; 32], u16), OnionPeerEntry>,
     next_seq: u64,
+    bucket_salt: [u8; 16],
+    outbound_harvest_tokens: f64,
+    outbound_harvest_last: std::time::Instant,
+}
+
+impl Default for OnionAddrBookInner {
+    fn default() -> Self {
+        let mut salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        Self {
+            entries: HashMap::new(),
+            next_seq: 0,
+            bucket_salt: salt,
+            outbound_harvest_tokens: ONION_OUTBOUND_HARVEST_BURST,
+            outbound_harvest_last: std::time::Instant::now(),
+        }
+    }
+}
+
+impl OnionAddrBookInner {
+    fn allow_outbound_harvest(&mut self, requested: usize, now: std::time::Instant) -> usize {
+        let elapsed = now
+            .saturating_duration_since(self.outbound_harvest_last)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.outbound_harvest_tokens = (self.outbound_harvest_tokens
+                + elapsed * ONION_OUTBOUND_HARVEST_RATE_PER_SEC)
+                .min(ONION_OUTBOUND_HARVEST_BURST);
+            self.outbound_harvest_last = now;
+        }
+        let avail = self.outbound_harvest_tokens.floor().max(0.0) as usize;
+        let allowed = requested.min(avail);
+        self.outbound_harvest_tokens = (self.outbound_harvest_tokens - allowed as f64).max(0.0);
+        allowed
+    }
+
+    fn pick_eviction_victim(&self, now: u64) -> Option<([u8; 32], u16)> {
+        let mut rng = rand::thread_rng();
+
+        // 1. Prefer evicting unproven or failure-demoted/stale entries using bucketed +
+        //    randomized sampling so attackers cannot deterministically churn specific slots.
+        let unproven: Vec<(([u8; 32], u16), &OnionPeerEntry)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.is_healthy_proven(now))
+            .map(|(&k, entry)| (k, entry))
+            .collect();
+        if !unproven.is_empty() {
+            if unproven.len() <= ONION_EVICTION_SAMPLE_SIZE {
+                return unproven
+                    .into_iter()
+                    .min_by_key(|(_, entry)| entry.keep_rank(now))
+                    .map(|(k, _)| k);
+            }
+            let mut bucket_counts = [0usize; ONION_EVICTION_BUCKETS];
+            for ((pk, _), _) in &unproven {
+                bucket_counts[salted_onion_bucket(&self.bucket_salt, pk)] += 1;
+            }
+            let max_bucket_count = bucket_counts.iter().copied().max().unwrap_or(0);
+            let mut pool: Vec<(([u8; 32], u16), &OnionPeerEntry)> = if max_bucket_count >= 2 {
+                unproven
+                    .iter()
+                    .copied()
+                    .filter(|((pk, _), _)| {
+                        bucket_counts[salted_onion_bucket(&self.bucket_salt, pk)]
+                            == max_bucket_count
+                    })
+                    .collect()
+            } else {
+                unproven
+            };
+            pool.shuffle(&mut rng);
+            return pool
+                .into_iter()
+                .take(ONION_EVICTION_SAMPLE_SIZE)
+                .min_by_key(|(_, entry)| entry.keep_rank(now))
+                .map(|(k, _)| k);
+        }
+
+        // 2. If all slots are currently proven, allow evicting a randomly sampled failing proven
+        //    entry so dead/captured onion addresses cannot lock all 512 slots permanently.
+        let mut failing_proven: Vec<(([u8; 32], u16), &OnionPeerEntry)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.failures > 0)
+            .map(|(&k, entry)| (k, entry))
+            .collect();
+        if !failing_proven.is_empty() {
+            failing_proven.shuffle(&mut rng);
+            return failing_proven
+                .into_iter()
+                .take(ONION_EVICTION_SAMPLE_SIZE)
+                .min_by_key(|(_, entry)| entry.keep_rank(now))
+                .map(|(k, _)| k);
+        }
+
+        None
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1485,6 +1768,10 @@ struct OnionPeersFileEntry {
     port: u16,
     services: u64,
     last_seen: u64,
+    #[serde(default)]
+    last_success: u64,
+    #[serde(default)]
+    last_failure: u64,
     #[serde(default)]
     successes: u32,
     #[serde(default)]
@@ -1539,13 +1826,23 @@ impl OnionAddrBook {
         services: u64,
         last_seen: u64,
     ) -> bool {
+        self.insert_pubkey_at(pubkey, port, services, last_seen, unix_now_secs())
+    }
+
+    pub fn insert_pubkey_at(
+        &self,
+        pubkey: [u8; 32],
+        port: u16,
+        services: u64,
+        last_seen: u64,
+        now: u64,
+    ) -> bool {
         if port == 0 || pubkey == [0u8; 32] {
             return false;
         }
         let Ok(mut inner) = self.inner.lock() else {
             return false;
         };
-        let now = unix_now_secs();
         let clamped_seen = if last_seen == 0 {
             now
         } else {
@@ -1565,18 +1862,19 @@ impl OnionAddrBook {
         }
 
         if inner.entries.len() >= self.max_entries {
-            let victim = inner
+            inner
                 .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.keep_rank())
-                .map(|(&k, entry)| (k, entry.successes > 0));
-            match victim {
-                Some((victim_key, false)) => {
+                .retain(|_, entry| entry.failures < ONION_HARD_EXPIRE_FAILURES);
+        }
+
+        if inner.entries.len() >= self.max_entries {
+            match inner.pick_eviction_victim(now) {
+                Some(victim_key) => {
                     inner.entries.remove(&victim_key);
                 }
-                _ => {
-                    // All retained slots are proven reachable peers; do not let unproven gossip
-                    // evict them.
+                None => {
+                    // All retained slots are fresh, zero-failure proven peers; do not let
+                    // unproven gossip displace them.
                     return false;
                 }
             }
@@ -1591,6 +1889,8 @@ impl OnionAddrBook {
                 port,
                 services,
                 last_seen: clamped_seen,
+                last_success: 0,
+                last_failure: 0,
                 attempts: 0,
                 failures: 0,
                 successes: 0,
@@ -1610,14 +1910,65 @@ impl OnionAddrBook {
         self.insert_pubkey(pubkey, port, services, last_seen)
     }
 
-    /// Inserts validated BIP 155 Tor v3 entries, optionally skipping our own local pubkey.
+    /// Inserts validated BIP 155 Tor v3 entries (capped at `MAX_ONION_ADDRS_PER_PEER` per call),
+    /// optionally skipping our own local pubkey.
     pub fn insert_many_addrv2(
         &self,
         entries: &[crate::p2p::TorV3AddrV2],
         exclude_pubkey: Option<[u8; 32]>,
     ) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        let mut indices: Vec<usize> = (0..entries.len()).collect();
+        if indices.len() > MAX_ONION_ADDRS_PER_PEER {
+            indices.shuffle(&mut rand::thread_rng());
+            indices.truncate(MAX_ONION_ADDRS_PER_PEER);
+        }
         let mut inserted = 0usize;
-        for entry in entries {
+        for idx in indices {
+            let entry = &entries[idx];
+            if exclude_pubkey == Some(entry.pubkey) {
+                continue;
+            }
+            if self.insert_pubkey(
+                entry.pubkey,
+                entry.port,
+                entry.services,
+                u64::from(entry.time),
+            ) {
+                inserted += 1;
+            }
+        }
+        inserted
+    }
+
+    /// Outbound `.onion` address harvesting with both per-peer batch cap and global token-bucket
+    /// throttling so outbound peers cannot flood `onion_peers.dat`.
+    pub fn insert_many_addrv2_throttled(
+        &self,
+        entries: &[crate::p2p::TorV3AddrV2],
+        exclude_pubkey: Option<[u8; 32]>,
+    ) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        let requested = entries.len().min(MAX_ONION_ADDRS_PER_PEER);
+        let allowed = match self.inner.lock() {
+            Ok(mut inner) => inner.allow_outbound_harvest(requested, std::time::Instant::now()),
+            Err(_) => return 0,
+        };
+        if allowed == 0 {
+            return 0;
+        }
+        let mut indices: Vec<usize> = (0..entries.len()).collect();
+        if indices.len() > allowed {
+            indices.shuffle(&mut rand::thread_rng());
+            indices.truncate(allowed);
+        }
+        let mut inserted = 0usize;
+        for idx in indices {
+            let entry = &entries[idx];
             if exclude_pubkey == Some(entry.pubkey) {
                 continue;
             }
@@ -1645,6 +1996,10 @@ impl OnionAddrBook {
     }
 
     pub fn record_success(&self, host: &str, port: u16) {
+        self.record_success_at(host, port, unix_now_secs());
+    }
+
+    pub fn record_success_at(&self, host: &str, port: u16, now: u64) {
         let Ok(pubkey) = onion_v3_host_to_pubkey(host) else {
             return;
         };
@@ -1652,20 +2007,38 @@ impl OnionAddrBook {
             if let Some(entry) = inner.entries.get_mut(&(pubkey, port)) {
                 entry.successes = entry.successes.saturating_add(1);
                 entry.failures = 0;
-                entry.last_seen = unix_now_secs();
+                entry.last_success = now;
+                entry.last_seen = now;
                 self.revision.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
     pub fn record_failure(&self, host: &str, port: u16) {
+        self.record_failure_at(host, port, unix_now_secs());
+    }
+
+    pub fn record_failure_at(&self, host: &str, port: u16, now: u64) {
         let Ok(pubkey) = onion_v3_host_to_pubkey(host) else {
             return;
         };
         if let Ok(mut inner) = self.inner.lock() {
-            if let Some(entry) = inner.entries.get_mut(&(pubkey, port)) {
+            let key = (pubkey, port);
+            let mut should_remove = false;
+            if let Some(entry) = inner.entries.get_mut(&key) {
                 entry.failures = entry.failures.saturating_add(1);
+                entry.last_failure = now;
+                if entry.failures >= ONION_HARD_EXPIRE_FAILURES {
+                    should_remove = true;
+                } else if entry.failures >= PROVEN_ONION_DEMOTE_FAILURES {
+                    // Demote proven entries after repeated failures so dead/captured
+                    // hidden services can be evicted by new peers.
+                    entry.successes = 0;
+                }
                 self.revision.fetch_add(1, Ordering::Relaxed);
+            }
+            if should_remove {
+                inner.entries.remove(&key);
             }
         }
     }
@@ -1679,6 +2052,7 @@ impl OnionAddrBook {
         if limit == 0 {
             return Vec::new();
         }
+        let now = unix_now_secs();
         let mut items: Vec<(bool, u32, [u8; 32], u16)> = match self.inner.lock() {
             Ok(inner) => inner
                 .entries
@@ -1686,7 +2060,7 @@ impl OnionAddrBook {
                 .filter(|entry| exclude_pubkey != Some(entry.pubkey))
                 .map(|entry| {
                     (
-                        entry.successes > 0,
+                        entry.is_healthy_proven(now),
                         entry.failures,
                         entry.pubkey,
                         entry.port,
@@ -1696,7 +2070,7 @@ impl OnionAddrBook {
             Err(_) => return Vec::new(),
         };
         items.shuffle(&mut rand::thread_rng());
-        // Prefer proven peers with fewer failures while keeping randomized tie ordering.
+        // Prefer healthy proven peers with fewer failures while keeping randomized tie ordering.
         items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         items.truncate(limit);
         items
@@ -1738,14 +2112,29 @@ impl OnionAddrBook {
 
         let mut loaded = 0usize;
         for entry in file.peers.into_iter().take(self.max_entries) {
+            if entry.failures >= ONION_HARD_EXPIRE_FAILURES {
+                continue;
+            }
             let Ok(pubkey) = onion_v3_host_to_pubkey(&entry.host) else {
                 continue;
             };
             if self.insert_pubkey(pubkey, entry.port, entry.services, entry.last_seen) {
                 if let Ok(mut inner) = self.inner.lock() {
                     if let Some(stored) = inner.entries.get_mut(&(pubkey, entry.port)) {
-                        stored.successes = entry.successes;
+                        stored.successes = if entry.failures >= PROVEN_ONION_DEMOTE_FAILURES {
+                            0
+                        } else {
+                            entry.successes
+                        };
                         stored.failures = entry.failures;
+                        stored.last_success = if entry.last_success > 0 {
+                            entry.last_success
+                        } else if stored.successes > 0 {
+                            entry.last_seen
+                        } else {
+                            0
+                        };
+                        stored.last_failure = entry.last_failure;
                     }
                 }
                 loaded += 1;
@@ -1765,6 +2154,8 @@ impl OnionAddrBook {
                     port: entry.port,
                     services: entry.services,
                     last_seen: entry.last_seen,
+                    last_success: entry.last_success,
+                    last_failure: entry.last_failure,
                     successes: entry.successes,
                     failures: entry.failures,
                 })
@@ -2461,5 +2852,265 @@ mod tests {
         let count = reloaded.load_file(&onion_path).expect("reload onion peers");
         assert_eq!(count, 4);
         assert_eq!(reloaded.len(), 4);
+    }
+
+    #[test]
+    fn onion_addr_book_demotes_and_expires_failing_proven_entries_and_caps_harvest() {
+        // Fill a small book completely with proven entries, then fail one repeatedly.
+        let book = OnionAddrBook::new(4);
+        let mut pks = Vec::new();
+        for i in 1u8..=6 {
+            pks.push([i; 32]);
+        }
+        for pk in &pks[..4] {
+            assert!(book.insert_pubkey(*pk, 16125, 1, 1_000));
+            let host = tor_v3_pubkey_to_onion(pk);
+            book.record_success(&host, 16125);
+        }
+        assert_eq!(book.len(), 4);
+
+        // Fail pk[0] PROVEN_ONION_DEMOTE_FAILURES times -> demoted to evictable so pk[4] can enter!
+        let failing_host = tor_v3_pubkey_to_onion(&pks[0]);
+        for _ in 0..PROVEN_ONION_DEMOTE_FAILURES {
+            book.record_failure(&failing_host, 16125);
+        }
+        assert!(
+            book.insert_pubkey(pks[4], 16125, 1, 1_010),
+            "demoted failing proven entry must not permanently capture table slot"
+        );
+        let sampled = book.sample_pubkeys(10, None);
+        assert!(sampled.contains(&(pks[4], 16125)));
+        assert!(!sampled.contains(&(pks[0], 16125)));
+
+        // Hard expiry: failing another proven entry ONION_HARD_EXPIRE_FAILURES times removes it outright.
+        let hard_fail_host = tor_v3_pubkey_to_onion(&pks[1]);
+        for _ in 0..ONION_HARD_EXPIRE_FAILURES {
+            book.record_failure(&hard_fail_host, 16125);
+        }
+        let sampled_after = book.sample_pubkeys(10, None);
+        assert!(!sampled_after.contains(&(pks[1], 16125)));
+        assert_eq!(book.len(), 3);
+
+        // Per-peer cap & outbound harvest throttling bound inserts from a flood of gossiped onions.
+        let big_book = OnionAddrBook::new(512);
+        let mut batch = Vec::new();
+        for i in 0u16..200 {
+            let mut pk = [0x40u8; 32];
+            pk[0..2].copy_from_slice(&i.to_le_bytes());
+            batch.push(crate::p2p::TorV3AddrV2 {
+                pubkey: pk,
+                port: 16125,
+                services: 1,
+                time: 1_700_000_000,
+            });
+        }
+        let per_peer = big_book.insert_many_addrv2(&batch, None);
+        assert!(
+            per_peer <= MAX_ONION_ADDRS_PER_PEER,
+            "single peer addrv2 batch must be capped at {MAX_ONION_ADDRS_PER_PEER} (got {per_peer})"
+        );
+        // Repeated throttled harvests saturate the global outbound token bucket.
+        let mut total_throttled = 0usize;
+        for round in 1u16..=20 {
+            let mut round_batch = Vec::new();
+            for i in 0u16..64 {
+                let mut pk = [0x80u8; 32];
+                pk[0..2].copy_from_slice(&round.to_le_bytes());
+                pk[2..4].copy_from_slice(&i.to_le_bytes());
+                round_batch.push(crate::p2p::TorV3AddrV2 {
+                    pubkey: pk,
+                    port: 16125,
+                    services: 1,
+                    time: 1_700_000_000,
+                });
+            }
+            total_throttled += big_book.insert_many_addrv2_throttled(&round_batch, None);
+        }
+        assert!(
+            total_throttled <= ONION_OUTBOUND_HARVEST_BURST as usize,
+            "global throttled harvest must not exceed burst {ONION_OUTBOUND_HARVEST_BURST} (got {total_throttled})"
+        );
+    }
+
+    #[test]
+    fn tor_cookie_file_requires_32_byte_regular_file_and_rejects_symlinks_and_fifos() {
+        let tmp = TestTempDir::new("cookie-hardening");
+        let good = tmp.path().join("good.cookie");
+        fs::write(&good, [0xabu8; 32]).expect("write good cookie");
+        assert_eq!(
+            *read_tor_cookie_file(&good).expect("valid 32-byte cookie"),
+            [0xabu8; 32]
+        );
+
+        let short = tmp.path().join("short.cookie");
+        fs::write(&short, [0xabu8; 16]).expect("write short");
+        assert!(read_tor_cookie_file(&short).is_err());
+
+        let long = tmp.path().join("long.cookie");
+        fs::write(&long, [0xabu8; 64]).expect("write long");
+        assert!(read_tor_cookie_file(&long).is_err());
+
+        assert!(read_tor_cookie_file(tmp.path()).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.cookie");
+            std::os::unix::fs::symlink(&good, &link).expect("create symlink");
+            let err = read_tor_cookie_file(&link).expect_err("symlink cookie must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+
+            // Create a named pipe (FIFO) and ensure reading fails immediately without hanging.
+            let fifo = tmp.path().join("hang.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let err_fifo =
+                read_tor_cookie_file(&fifo).expect_err("FIFO cookie must fail immediately");
+            assert!(
+                err_fifo.contains("regular file"),
+                "unexpected FIFO error: {err_fifo}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tor_control_reconnect_updates_shared_ephemeral_onion_endpoint() {
+        let tmp = TestTempDir::new("reconnect-onion");
+        let cookie_path = tmp.path().join("control.authcookie");
+        let cookie_bytes = [0x42u8; 32];
+        fs::write(&cookie_path, cookie_bytes).expect("write cookie");
+
+        let pk1 = [0x11u8; 32];
+        let pk2 = [0x22u8; 32];
+        let sid1 = tor_v3_pubkey_to_service_id(&pk1);
+        let sid2 = tor_v3_pubkey_to_service_id(&pk2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let control_addr = listener.local_addr().expect("addr");
+        let cookie_srv = cookie_path.clone();
+        let sid1_srv = sid1.clone();
+        let sid2_srv = sid2.clone();
+
+        let server = tokio::spawn(async move {
+            for session_idx in 0..2 {
+                let (sock, _) = listener.accept().await.expect("accept");
+                let mut reader = BufReader::new(sock);
+                let mut line = String::new();
+
+                line.clear();
+                reader.read_line(&mut line).await.expect("protocolinfo");
+                let resp = format!(
+                    "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=SAFECOOKIE COOKIEFILE=\"{}\"\r\n250 OK\r\n",
+                    cookie_srv.display()
+                );
+                reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+
+                line.clear();
+                reader.read_line(&mut line).await.expect("authchallenge");
+                let client_nonce_hex = line
+                    .trim()
+                    .strip_prefix("AUTHCHALLENGE SAFECOOKIE ")
+                    .expect("AUTHCHALLENGE prefix");
+                let client_nonce = decode_hex_32(client_nonce_hex).expect("client nonce");
+                let server_nonce = [0x88u8; 32];
+                let mut transcript = [0u8; 96];
+                transcript[..32].copy_from_slice(&cookie_bytes);
+                transcript[32..64].copy_from_slice(&client_nonce);
+                transcript[64..96].copy_from_slice(&server_nonce);
+                let server_hash = hmac_sha256(TOR_SAFECOOKIE_SERVER_KEY, &transcript);
+                let challenge_resp = format!(
+                    "250 AUTHCHALLENGE SERVERHASH={} SERVERNONCE={}\r\n",
+                    encode_hex_upper(&server_hash),
+                    encode_hex_upper(&server_nonce),
+                );
+                reader
+                    .get_mut()
+                    .write_all(challenge_resp.as_bytes())
+                    .await
+                    .unwrap();
+
+                line.clear();
+                reader.read_line(&mut line).await.expect("auth");
+                reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+
+                line.clear();
+                reader.read_line(&mut line).await.expect("add_onion");
+                let sid = if session_idx == 0 {
+                    &sid1_srv
+                } else {
+                    &sid2_srv
+                };
+                let reply = format!("250-ServiceID={sid}\r\n250 OK\r\n");
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+
+                if session_idx == 0 {
+                    // Drop connection on first keepalive GETINFO to force ControlPort reconnect.
+                    line.clear();
+                    let _ = reader.read_line(&mut line).await;
+                    drop(reader);
+                } else {
+                    // Hold session 2 until DEL_ONION on shutdown.
+                    loop {
+                        line.clear();
+                        let n = reader.read_line(&mut line).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        if line.starts_with("GETINFO") {
+                            reader
+                                .get_mut()
+                                .write_all(b"250-version=0.4.8.12\r\n250 OK\r\n")
+                                .await
+                                .unwrap();
+                        } else if line.starts_with("DEL_ONION") {
+                            reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut cfg = TorHiddenServiceConfig::new(
+            control_addr,
+            TorControlAuth::default(),
+            16125,
+            16125,
+            None, // ephemeral (no persisted key) -> reconnect mints a fresh ServiceID
+        );
+        cfg.keepalive_interval = Duration::from_millis(40);
+        cfg.reconnect_initial_backoff = Duration::from_millis(20);
+
+        let updates = Arc::new(Mutex::new(Vec::<String>::new()));
+        let updates_cb = Arc::clone(&updates);
+        let (shared, handle) = start_tor_hidden_service_shared(
+            cfg,
+            Some(Arc::new(move |ep: LocalOnionEndpoint| {
+                if let Ok(mut guard) = updates_cb.lock() {
+                    guard.push(ep.service_id);
+                }
+            })),
+            shutdown_rx,
+        )
+        .await
+        .expect("start shared hidden service");
+
+        assert_eq!(shared.get().service_id, sid1);
+
+        // Wait for keepalive failure + reconnect to mint sid2 and update shared endpoint.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while shared.get().service_id != sid2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(shared.get().service_id, sid2);
+        assert_eq!(shared.get().pubkey, pk2);
+        assert!(updates.lock().unwrap().contains(&sid2));
+
+        let _ = shutdown_tx.send(true);
+        handle.await.expect("handle join");
+        server.await.expect("server join");
     }
 }

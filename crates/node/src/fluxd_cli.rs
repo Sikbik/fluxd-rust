@@ -20,6 +20,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde_json::{json, Value};
+use zeroize::Zeroize;
 
 const MAINNET_RPC_PORT: u16 = 16_124;
 const TESTNET_RPC_PORT: u16 = 26_124;
@@ -37,6 +38,134 @@ const MAX_HTTP_STATUS_LINE_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_CHUNK_LINE_BYTES: usize = 8 * 1024;
 const MAX_ERROR_PREVIEW_CHARS: usize = 256;
+const MAX_STDIN_PASS_BYTES: usize = 16 * 1024;
+const MAX_STDIN_PARAMS_BYTES: usize = 1024 * 1024;
+const MAX_STDIN_PARAM_LINES: usize = 1024;
+const DATA_DIR_LOCK_FILE_NAME: &str = ".lock";
+
+fn is_unsafe_terminal_char(ch: char) -> bool {
+    let code = ch as u32;
+    code < 0x20
+        || (0x7f..=0x9f).contains(&code)
+        || matches!(
+            code,
+            0x061C
+                | 0x200E
+                | 0x200F
+                | 0x202A..=0x202E
+                | 0x2066..=0x2069
+                | 0xFEFF
+        )
+        || ch.is_control()
+}
+
+fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte ESC sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if !is_unsafe_terminal_char(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_terminal_multiline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (line_idx, line) in input.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        for (tab_idx, seg) in line.split('\t').enumerate() {
+            if tab_idx > 0 {
+                out.push('\t');
+            }
+            out.push_str(&sanitize_terminal_text(seg));
+        }
+    }
+    out
+}
+
+fn is_secret_bearing_rpc_method(method: &str) -> bool {
+    matches!(
+        method.trim().to_ascii_lowercase().as_str(),
+        "walletpassphrase"
+            | "walletpassphrasechange"
+            | "encryptwallet"
+            | "importprivkey"
+            | "dumpprivkey"
+            | "dumpwallet"
+            | "z_exportwallet"
+            | "z_importwallet"
+            | "z_exportkey"
+            | "z_importkey"
+            | "z_exportviewingkey"
+            | "z_importviewingkey"
+            | "signrawtransaction"
+            | "signrawtransactionwithkey"
+            | "signmessage"
+            | "signmessagewithprivkey"
+            | "getpqseed"
+            | "recoverpqvaults"
+            | "spendpqtimelockvault"
+            | "importmulti"
+    )
+}
+
+fn is_data_dir_lock_held(dir: &Path) -> bool {
+    let lock_path = dir.join(DATA_DIR_LOCK_FILE_NAME);
+    let Ok(file) = fs::OpenOptions::new().read(true).open(&lock_path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_literal_loopback_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    is_literal_loopback_host(host) || host.eq_ignore_ascii_case("localhost")
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Network {
@@ -84,6 +213,9 @@ struct CliOptions {
     rpc_cookie_file: Option<PathBuf>,
     rpc_wait: bool,
     getinfo: bool,
+    stdin: bool,
+    stdin_rpc_pass: bool,
+    allow_plaintext_rpc: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +240,22 @@ struct ResolvedTarget {
     url: String,
     auth: Option<(String, String)>,
     auth_source: AuthSource,
+    allow_plaintext_rpc: bool,
+}
+
+impl Drop for ResolvedTarget {
+    fn drop(&mut self) {
+        if let Some((ref mut u, ref mut p)) = self.auth {
+            u.zeroize();
+            p.zeroize();
+        }
+        if let AuthSource::Cookie {
+            raw_bytes: Some(ref mut raw),
+        } = self.auth_source
+        {
+            raw.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -120,9 +268,12 @@ impl CliError {
     fn format_stderr(&self) -> String {
         match self {
             CliError::Rpc { code, message } => {
-                format!("error code: {code}\nerror message:\n{message}")
+                format!(
+                    "error code: {code}\nerror message:\n{}",
+                    sanitize_terminal_multiline(message)
+                )
             }
-            CliError::Other(msg) => msg.clone(),
+            CliError::Other(msg) => sanitize_terminal_multiline(msg),
         }
     }
 }
@@ -146,7 +297,10 @@ fn usage_text() -> String {
          \x20 -rpcport=<port>               Connect to JSON-RPC on <port> (default: {MAINNET_RPC_PORT})\n\
          \x20 -rpcuser=<user>               Username for JSON-RPC connections\n\
          \x20 -rpcpassword=<pw>             Password for JSON-RPC connections\n\
+         \x20 -stdinrpcpass                 Read RPC password from standard input (first line)\n\
+         \x20 -stdin                        Read extra RPC arguments from standard input (one per line)\n\
          \x20 -rpccookiefile=<path>         Location of the RPC auth cookie file\n\
+         \x20 -allowplaintextrpc            Allow sending credentials/secrets over plaintext HTTP to non-loopback targets\n\
          \x20 -rpcwait                      Wait for RPC server to start and finish warmup\n\
          \x20 -getinfo                      Shorthand for calling the `getinfo` RPC\n\
          \n\
@@ -267,6 +421,24 @@ fn parse_args(args: &[String]) -> Result<ParsedInvocation, String> {
             "rpcpassword" | "rpc-password" | "rpc-pass" => {
                 let val = take_flag_value(args, &mut i, arg, inline_val)?;
                 opts.rpc_password = Some(val);
+            }
+            "stdin" => {
+                opts.stdin = match inline_val {
+                    Some(v) => parse_bool_flag_value(arg, v)?,
+                    None => true,
+                };
+            }
+            "stdinrpcpass" | "stdin-rpc-pass" => {
+                opts.stdin_rpc_pass = match inline_val {
+                    Some(v) => parse_bool_flag_value(arg, v)?,
+                    None => true,
+                };
+            }
+            "allowplaintextrpc" | "allow-plaintext-rpc" => {
+                opts.allow_plaintext_rpc = match inline_val {
+                    Some(v) => parse_bool_flag_value(arg, v)?,
+                    None => true,
+                };
             }
             "rpccookiefile" | "rpc-cookie-file" => {
                 let val = take_flag_value(args, &mut i, arg, inline_val)?;
@@ -657,6 +829,26 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
     }
 
     let url = format_rpc_url(&host, port);
+    let parsed_url = parse_http_url(&url)?;
+
+    // Fail closed when tor= or proxy= is configured in flux.conf: allow ONLY literal loopback
+    // IP targets so no non-loopback traffic or OS DNS lookup (even for `localhost`) can occur.
+    let tor_configured = conf
+        .get_last(network, "tor")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || conf.get_global_bool("tor");
+    let proxy_configured = conf
+        .get_last(network, "proxy")
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+    if (tor_configured || proxy_configured) && !is_literal_loopback_host(&parsed_url.host) {
+        return Err(format!(
+            "error: refusing non-loopback or hostname RPC target '{url}' while tor/proxy privacy mode is configured in flux.conf (use literal 127.0.0.1 or [::1])"
+        ));
+    }
+
+    let cookie_lock_active = |cookie_path: &Path| -> bool {
+        is_data_dir_lock_held(&data_dir) || cookie_path.parent().is_some_and(is_data_dir_lock_held)
+    };
 
     // Resolve credentials: CLI user/pass > CLI cookiefile > conf user/pass > conf cookiefile > auto cookie discovery.
     let (auth, auth_source) = if opts.rpc_user.is_some() || opts.rpc_password.is_some() {
@@ -690,20 +882,31 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
         } else {
             data_dir.join(cookie_override)
         };
-        match read_cookie_file_with_bytes(&cookie_path) {
-            Ok((creds, raw_bytes)) => (
-                Some(creds),
-                AuthSource::Cookie {
-                    raw_bytes: Some(raw_bytes),
-                },
-            ),
-            Err(_) if opts.rpc_wait => (
-                None,
-                AuthSource::Cookie {
-                    raw_bytes: fs::read(&cookie_path).ok(),
-                },
-            ),
-            Err(err) => return Err(err),
+        if cookie_path.exists() && !cookie_lock_active(&cookie_path) {
+            if opts.rpc_wait {
+                (None, AuthSource::Cookie { raw_bytes: None })
+            } else {
+                return Err(format!(
+                    "error: refusing to send RPC cookie credentials from {} because data-dir .lock is not actively held by a live daemon process (stale cookie protection)",
+                    cookie_path.display()
+                ));
+            }
+        } else {
+            match read_cookie_file_with_bytes(&cookie_path) {
+                Ok((creds, raw_bytes)) => (
+                    Some(creds),
+                    AuthSource::Cookie {
+                        raw_bytes: Some(raw_bytes),
+                    },
+                ),
+                Err(_) if opts.rpc_wait => (
+                    None,
+                    AuthSource::Cookie {
+                        raw_bytes: fs::read(&cookie_path).ok(),
+                    },
+                ),
+                Err(err) => return Err(err),
+            }
         }
     } else if let (Some(u), Some(p)) = (
         conf.get_last(network, "rpcuser"),
@@ -728,10 +931,26 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
             candidates.push(data_dir.join("rpc.cookie"));
         }
 
-        match candidates
-            .into_iter()
-            .find_map(|path| read_cookie_file_with_bytes(&path).ok())
-        {
+        let mut resolved = None;
+        for path in candidates {
+            if !path.exists() {
+                continue;
+            }
+            if !cookie_lock_active(&path) {
+                if opts.rpc_wait {
+                    break;
+                }
+                return Err(format!(
+                    "error: refusing to send RPC cookie credentials from {} because data-dir .lock is not actively held by a live daemon process (stale cookie protection)",
+                    path.display()
+                ));
+            }
+            if let Ok(found) = read_cookie_file_with_bytes(&path) {
+                resolved = Some(found);
+                break;
+            }
+        }
+        match resolved {
             Some((creds, raw_bytes)) => (
                 Some(creds),
                 AuthSource::Cookie {
@@ -742,10 +961,21 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
         }
     };
 
+    if parsed_url.scheme == HttpScheme::Http
+        && !is_loopback_host(&parsed_url.host)
+        && !opts.allow_plaintext_rpc
+        && auth.is_some()
+    {
+        return Err(format!(
+            "error: refusing to send RPC credentials over plaintext HTTP to non-loopback target '{url}'; use https://, an SSH tunnel/loopback, or pass -allowplaintextrpc to override"
+        ));
+    }
+
     Ok(ResolvedTarget {
         url,
         auth,
         auth_source,
+        allow_plaintext_rpc: opts.allow_plaintext_rpc,
     })
 }
 
@@ -1367,20 +1597,24 @@ fn send_http_post_tcp(
         body.len()
     );
     if let Some((user, pass)) = auth {
-        let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+        let mut creds = format!("{user}:{pass}");
+        let mut encoded = BASE64_STANDARD.encode(&creds);
+        creds.zeroize();
         raw_req.push_str("Authorization: Basic ");
         raw_req.push_str(&encoded);
+        encoded.zeroize();
         raw_req.push_str("\r\n");
     }
     raw_req.push_str("\r\n");
     raw_req.push_str(body);
 
-    stream
+    let write_res = stream
         .write_all(raw_req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|err| HttpTransportError::PostSend {
-            message: format!("failed to write RPC request to {url}: {err}"),
-        })?;
+        .and_then(|()| stream.flush());
+    raw_req.zeroize();
+    write_res.map_err(|err| HttpTransportError::PostSend {
+        message: format!("failed to write RPC request to {url}: {err}"),
+    })?;
 
     let mut reader = BufReader::new(stream);
     read_http_response(&mut reader, max_body_bytes)
@@ -1470,7 +1704,8 @@ fn send_http_post(
 }
 
 fn truncate_str_preview(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
+    let sanitized = sanitize_terminal_text(text);
+    let trimmed = sanitized.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
     }
@@ -1492,7 +1727,8 @@ fn truncate_bytes_preview(raw: &[u8], max_chars: usize) -> String {
     let truncated_bytes = slice.len() > byte_cap;
     let window = &slice[..slice.len().min(byte_cap)];
     let lossy = String::from_utf8_lossy(window);
-    let trimmed = lossy.trim();
+    let sanitized = sanitize_terminal_text(&lossy);
+    let trimmed = sanitized.trim();
     if !truncated_bytes && trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
     }
@@ -1640,7 +1876,22 @@ fn execute_rpc_once(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<Value, RpcFailure> {
-    let body = serde_json::to_string(&json!({
+    if let Ok(parsed_url) = parse_http_url(&target.url) {
+        if parsed_url.scheme == HttpScheme::Http
+            && !is_loopback_host(&parsed_url.host)
+            && !target.allow_plaintext_rpc
+            && (target.auth.is_some() || is_secret_bearing_rpc_method(method))
+        {
+            return Err(RpcFailure::Fatal {
+                error: CliError::Other(format!(
+                    "error: refusing plaintext HTTP RPC call '{}' with credentials or secrets to non-loopback target '{}'; use https://, an SSH tunnel/loopback, or pass -allowplaintextrpc to override",
+                    sanitize_terminal_text(method),
+                    target.url
+                )),
+            });
+        }
+    }
+    let mut body = serde_json::to_string(&json!({
         "jsonrpc": "1.0",
         "id": RPC_REQUEST_ID,
         "method": method,
@@ -1650,14 +1901,15 @@ fn execute_rpc_once(
         error: CliError::Other(format!("error: failed to serialize RPC request: {err}")),
     })?;
 
-    let resp = send_http_post(
+    let resp_res = send_http_post(
         &target.url,
         &body,
         target.auth.as_ref(),
         timeout,
         max_body_bytes,
-    )
-    .map_err(|err| match err {
+    );
+    body.zeroize();
+    let resp = resp_res.map_err(|err| match err {
         HttpTransportError::Connect { message, retryable } => RpcFailure::Connect {
             error: CliError::Other(message),
             retryable,
@@ -1771,24 +2023,121 @@ fn execute_rpc(opts: &CliOptions, method: &str, raw_params: &[String]) -> Result
 fn format_rpc_result(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
-        Value::String(s) => Some(s.clone()),
-        other => Some(serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string())),
+        Value::String(s) => Some(sanitize_terminal_multiline(s)),
+        other => {
+            let pretty = serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string());
+            Some(sanitize_terminal_multiline(&pretty))
+        }
     }
 }
 
-fn run(args: &[String]) -> Result<Option<String>, CliError> {
+fn apply_stdin_inputs<R: BufRead>(
+    opts: &mut CliOptions,
+    params: &mut Vec<String>,
+    reader: &mut R,
+) -> Result<(), String> {
+    if opts.stdin_rpc_pass {
+        let mut line_bytes = Vec::new();
+        let n = reader
+            .by_ref()
+            .take((MAX_STDIN_PASS_BYTES as u64).saturating_add(1))
+            .read_until(b'\n', &mut line_bytes)
+            .map_err(|err| format!("error: failed reading -stdinrpcpass: {err}"))?;
+        if n == 0 {
+            return Err(
+                "error: -stdinrpcpass specified but standard input closed before reading a password"
+                    .to_string(),
+            );
+        }
+        if line_bytes.len() > MAX_STDIN_PASS_BYTES {
+            line_bytes.zeroize();
+            return Err(format!(
+                "error: -stdinrpcpass password exceeded maximum length ({MAX_STDIN_PASS_BYTES} bytes)"
+            ));
+        }
+        let mut trimmed = trim_crlf(&line_bytes).to_vec();
+        line_bytes.zeroize();
+        let pass = String::from_utf8(trimmed.clone()).map_err(|_| {
+            trimmed.zeroize();
+            "error: -stdinrpcpass input is not valid UTF-8".to_string()
+        })?;
+        trimmed.zeroize();
+        if pass.is_empty() {
+            return Err("error: -stdinrpcpass password must not be empty".to_string());
+        }
+        opts.rpc_password = Some(pass);
+    }
+
+    if opts.stdin {
+        let mut total_bytes = 0usize;
+        let mut line_count = 0usize;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|err| format!("error: failed reading -stdin parameters: {err}"))?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n);
+            line_count = line_count.saturating_add(1);
+            if total_bytes > MAX_STDIN_PARAMS_BYTES || line_count > MAX_STDIN_PARAM_LINES {
+                buf.zeroize();
+                return Err("error: -stdin parameter input exceeded maximum size limit".to_string());
+            }
+            let line = trim_crlf(&buf);
+            let s = String::from_utf8(line.to_vec()).map_err(|_| {
+                buf.zeroize();
+                "error: -stdin parameter line is not valid UTF-8".to_string()
+            })?;
+            params.push(s);
+        }
+        buf.zeroize();
+    }
+    Ok(())
+}
+
+fn run_with_reader<R: BufRead>(
+    args: &[String],
+    reader: &mut R,
+) -> Result<Option<String>, CliError> {
     match parse_args(args).map_err(CliError::Other)? {
         ParsedInvocation::Help => Ok(Some(usage_text())),
         ParsedInvocation::Version => Ok(Some(version_text())),
         ParsedInvocation::Rpc {
-            opts,
+            mut opts,
             method,
-            params,
+            mut params,
         } => {
+            if opts.rpc_password.is_some() && !opts.stdin_rpc_pass {
+                eprintln!(
+                    "Warning: passing -rpcpassword on the command line exposes secrets in process listings and shell history; use -stdinrpcpass, cookie authentication, or flux.conf."
+                );
+            }
+            if !params.is_empty() && !opts.stdin && is_secret_bearing_rpc_method(&method) {
+                eprintln!(
+                    "Warning: passing secrets to '{}' via CLI arguments exposes them in process listings and shell history; use -stdin instead.",
+                    sanitize_terminal_text(&method)
+                );
+            }
+            apply_stdin_inputs(&mut opts, &mut params, reader).map_err(CliError::Other)?;
             let result = execute_rpc(&opts, &method, &params)?;
+            if let Some(ref mut pw) = opts.rpc_password {
+                pw.zeroize();
+            }
+            for p in &mut params {
+                p.zeroize();
+            }
             Ok(format_rpc_result(&result))
         }
     }
+}
+
+fn run(args: &[String]) -> Result<Option<String>, CliError> {
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    run_with_reader(args, &mut locked)
 }
 
 fn main() {
@@ -1843,6 +2192,18 @@ mod tests {
         items.iter().map(|v| (*v).to_string()).collect()
     }
 
+    fn hold_test_lock(dir: &Path) -> fs::File {
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(DATA_DIR_LOCK_FILE_NAME))
+            .expect("open test .lock");
+        lock_file.try_lock().expect("acquire test .lock");
+        lock_file
+    }
+
     #[test]
     fn parses_flux_cli_flags_and_positional_args() {
         let parsed = parse_args(&s(&[
@@ -1875,6 +2236,9 @@ mod tests {
                     rpc_cookie_file: None,
                     rpc_wait: true,
                     getinfo: false,
+                    stdin: false,
+                    stdin_rpc_pass: false,
+                    allow_plaintext_rpc: false,
                 },
                 method: "prioritisetransaction".to_string(),
                 params: s(&["deadbeef", "0", "-1000"]),
@@ -1910,6 +2274,9 @@ mod tests {
                     rpc_cookie_file: Some(PathBuf::from("/tmp/reg/.cookie")),
                     rpc_wait: false,
                     getinfo: false,
+                    stdin: false,
+                    stdin_rpc_pass: false,
+                    allow_plaintext_rpc: false,
                 },
                 method: "getblockcount".to_string(),
                 params: Vec::new(),
@@ -2031,8 +2398,9 @@ mod tests {
             Some(("override".to_string(), "override_pw".to_string()))
         );
 
-        // 2. Fallback to zelcash.conf and testnet3/.cookie.
+        // 2. Fallback to zelcash.conf and testnet3/.cookie (with live .lock held).
         let dir2 = TempDirGuard::new("cookie");
+        let _lock2 = hold_test_lock(&dir2.path);
         fs::write(dir2.path.join("zelcash.conf"), "testnet=1\n").expect("write zelcash.conf");
         fs::create_dir_all(dir2.path.join("testnet3")).expect("mkdir testnet3");
         fs::write(
@@ -2057,8 +2425,9 @@ mod tests {
             Some(("__cookie__".to_string(), "testnet_cookie_token".to_string()))
         );
 
-        // 3. Fallback to data_dir/rpc.cookie on mainnet when .cookie is absent.
+        // 3. Fallback to data_dir/rpc.cookie on mainnet when .cookie is absent (with live .lock).
         let dir3 = TempDirGuard::new("rpccookie");
+        let _lock3 = hold_test_lock(&dir3.path);
         fs::write(
             dir3.path.join("rpc.cookie"),
             "__cookie__:mainnet_rpc_cookie\n",
@@ -2455,6 +2824,7 @@ mod tests {
         // A. Unchanged cookie (e.g. wrong datadir) stops after 1 attempt.
         {
             let dir = TempDirGuard::new("401-static");
+            let _lock = hold_test_lock(&dir.path);
             fs::write(dir.path.join(".cookie"), "__cookie__:stale\n").expect("write stale cookie");
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind static 401");
             let port = listener.local_addr().expect("addr").port();
@@ -2522,6 +2892,7 @@ mod tests {
         // C. Cookie rotates once during daemon startup -> retries once and succeeds.
         {
             let dir = TempDirGuard::new("401-rotate-ok");
+            let _lock = hold_test_lock(&dir.path);
             let cookie_path = dir.path.join(".cookie");
             fs::write(&cookie_path, "__cookie__:old_token\n").expect("write old cookie");
             let cookie_for_srv = cookie_path.clone();
@@ -2574,6 +2945,7 @@ mod tests {
         // D. Continuously rotating cookie is capped at MAX_RPCWAIT_401_RETRIES (5 retries = 6 total tries).
         {
             let dir = TempDirGuard::new("401-rotate-cap");
+            let _lock = hold_test_lock(&dir.path);
             let cookie_path = dir.path.join(".cookie");
             fs::write(&cookie_path, "__cookie__:tok0\n").expect("write tok0");
             let cookie_for_srv = cookie_path.clone();
@@ -3091,6 +3463,7 @@ mod tests {
     fn testnet_cookie_prefers_testnet_over_testnet3_and_blocks_mainnet_fallthrough() {
         // 1. Both testnet/.cookie and testnet3/.cookie exist -> testnet/.cookie wins.
         let dir1 = TempDirGuard::new("testnet-order");
+        let _lock1 = hold_test_lock(&dir1.path);
         fs::create_dir_all(dir1.path.join("testnet")).expect("mkdir testnet");
         fs::create_dir_all(dir1.path.join("testnet3")).expect("mkdir testnet3");
         fs::write(
@@ -3119,6 +3492,7 @@ mod tests {
 
         // 2. Explicit -testnet or -regtest MUST NOT fall through to base mainnet .cookie / rpc.cookie.
         let dir2 = TempDirGuard::new("no-mainnet-fallthrough");
+        let _lock2 = hold_test_lock(&dir2.path);
         fs::write(dir2.path.join(".cookie"), "__cookie__:mainnet_secret\n")
             .expect("write mainnet .cookie");
         fs::write(dir2.path.join("rpc.cookie"), "__cookie__:mainnet_rpc\n")
@@ -3150,5 +3524,134 @@ mod tests {
             t_mainnet.auth,
             Some(("__cookie__".to_string(), "mainnet_secret".to_string()))
         );
+    }
+
+    #[test]
+    fn fluxd_cli_hardening_stale_cookie_plaintext_tor_stdin_and_sanitization() {
+        // 1. M20: Refuses stale .cookie when .lock is NOT held by a live daemon process.
+        let dir = TempDirGuard::new("stale-cookie");
+        fs::write(dir.path.join(".cookie"), "__cookie__:stale_token\n").expect("write cookie");
+        let stale_err = resolve_target(&CliOptions {
+            datadir: Some(dir.path.clone()),
+            ..CliOptions::default()
+        })
+        .expect_err("must refuse stale cookie without .lock");
+        assert!(stale_err.contains("stale cookie"));
+
+        // With -rpcwait, stale cookie is NOT sent (auth = None) instead of leaking it.
+        let wait_target = resolve_target(&CliOptions {
+            datadir: Some(dir.path.clone()),
+            rpc_wait: true,
+            ..CliOptions::default()
+        })
+        .expect("rpcwait tolerates missing live lock");
+        assert_eq!(wait_target.auth, None);
+
+        // 2. D-L16: Refuses plaintext HTTP credentials to non-loopback without -allowplaintextrpc.
+        let remote_err = resolve_target(&CliOptions {
+            datadir: Some(dir.path.clone()),
+            rpc_connect: Some("203.0.113.5".to_string()),
+            rpc_user: Some("alice".to_string()),
+            rpc_password: Some("secret".to_string()),
+            ..CliOptions::default()
+        })
+        .expect_err("must refuse non-loopback plaintext HTTP creds");
+        assert!(remote_err.contains("-allowplaintextrpc"));
+
+        let remote_ok = resolve_target(&CliOptions {
+            datadir: Some(dir.path.clone()),
+            rpc_connect: Some("203.0.113.5".to_string()),
+            rpc_user: Some("alice".to_string()),
+            rpc_password: Some("secret".to_string()),
+            allow_plaintext_rpc: true,
+            ..CliOptions::default()
+        })
+        .expect("override permits non-loopback plaintext");
+        assert_eq!(remote_ok.url, "http://203.0.113.5:16124/");
+
+        // Under tor=1 in flux.conf, fail closed on BOTH remote IP and `localhost` hostname (no OS DNS).
+        let tor_dir = TempDirGuard::new("tor-conf");
+        fs::write(tor_dir.path.join("flux.conf"), "tor=1\n").expect("write tor conf");
+        assert!(resolve_target(&CliOptions {
+            datadir: Some(tor_dir.path.clone()),
+            rpc_connect: Some("203.0.113.5".to_string()),
+            allow_plaintext_rpc: true,
+            ..CliOptions::default()
+        })
+        .is_err());
+        assert!(resolve_target(&CliOptions {
+            datadir: Some(tor_dir.path.clone()),
+            rpc_connect: Some("localhost".to_string()),
+            ..CliOptions::default()
+        })
+        .is_err());
+        assert!(resolve_target(&CliOptions {
+            datadir: Some(tor_dir.path.clone()),
+            rpc_connect: Some("127.0.0.1".to_string()),
+            ..CliOptions::default()
+        })
+        .is_ok());
+        assert!(resolve_target(&CliOptions {
+            datadir: Some(tor_dir.path.clone()),
+            rpc_connect: Some("::1".to_string()),
+            ..CliOptions::default()
+        })
+        .is_ok());
+
+        // 3. D-L17: -stdinrpcpass and -stdin read password and extra params cleanly from reader.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stdin mock");
+        let port = listener.local_addr().expect("addr").port();
+        let expected_auth = format!(
+            "authorization: basic {}",
+            BASE64_STANDARD
+                .encode("alice:stdin-secret-pw")
+                .to_ascii_lowercase()
+        );
+        let h = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = read_http_request_text(&mut stream);
+            assert!(req.to_ascii_lowercase().contains(&expected_auth));
+            assert!(req.contains("\"params\":[\"my-passphrase\",60]"));
+            let body = r#"{"result":null,"error":null,"id":"fluxd-cli"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write ok");
+        });
+        let mut cursor = Cursor::new(b"stdin-secret-pw\nmy-passphrase\n60\n".as_slice());
+        let out = run_with_reader(
+            &s(&[
+                &format!("-rpcport={port}"),
+                "-rpcuser=alice",
+                "-stdinrpcpass",
+                "-stdin",
+                "walletpassphrase",
+            ]),
+            &mut cursor,
+        )
+        .expect("stdinrpcpass + stdin RPC succeeds");
+        assert_eq!(out, None);
+        h.join().expect("server");
+
+        // 4. D-L15: Sanitize OSC 52, ANSI CSI, and BiDi overrides in results, errors, and previews.
+        let dirty_str = json!("\x1b]52;c;ZWFzdA==\x07\x1b[31mhello\u{202E}world\nnext");
+        let clean = format_rpc_result(&dirty_str).expect("string");
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.contains("helloworld\nnext"));
+
+        let dirty_err = CliError::Rpc {
+            code: -1,
+            message: "\x1b]52;c;evil\x07bad\u{202E}msg".to_string(),
+        };
+        let clean_err = dirty_err.format_stderr();
+        assert!(!clean_err.contains('\x1b'));
+        assert!(!clean_err.contains('\u{202E}'));
+        assert!(clean_err.contains("badmsg"));
+
+        let clean_prev = truncate_bytes_preview(b"\x1b[31m\x1b]52;c;aa\x07preview", 64);
+        assert_eq!(clean_prev, "preview");
     }
 }

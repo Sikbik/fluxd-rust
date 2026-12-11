@@ -37,6 +37,7 @@ use ratatui::widgets::{
 use ratatui::Terminal;
 use serde::de::DeserializeOwned;
 use tokio::sync::{broadcast, watch};
+use zeroize::{Zeroize, Zeroizing};
 
 use fluxd_log as logging;
 
@@ -827,6 +828,7 @@ enum CommandAction {
     ToggleHelp,
     ToggleSetup,
     ToggleAdvanced,
+    TogglePrivacyMode,
     ToggleMouseCapture,
     ToggleRail,
     CycleSort,
@@ -978,6 +980,14 @@ const COMMANDS: &[CommandSpec] = &[
         category: "System",
         quick: false,
         action: CommandAction::ToggleAdvanced,
+    },
+    CommandSpec {
+        command: "/privacy",
+        aliases: &["/priv", "/streamer"],
+        description: "Toggle Privacy Mode (mask balances, addresses, QRs, paths)",
+        category: "System",
+        quick: true,
+        action: CommandAction::TogglePrivacyMode,
     },
     CommandSpec {
         command: "/mouse",
@@ -1947,9 +1957,11 @@ enum UiButtonAction {
     ToggleSetup,
     ToggleHelp,
     ToggleAdvanced,
+    TogglePrivacyMode,
     ToggleMouse,
     ToggleRail,
     ToggleOnionReveal,
+    SspTogglePairingQrReveal,
     OpenLocalExplorer,
     PromptQuit,
     ConfirmQuit,
@@ -2547,19 +2559,29 @@ fn execute_ui_click(
             state.toggle_help();
         }
         UiButtonAction::ToggleAdvanced => state.toggle_advanced(),
+        UiButtonAction::TogglePrivacyMode => state.toggle_privacy_mode(),
         UiButtonAction::ToggleMouse => toggle_mouse_capture(state)?,
         UiButtonAction::ToggleRail => state.toggle_rail(),
         UiButtonAction::ToggleOnionReveal => {
-            state.onion_revealed = !state.onion_revealed;
-            state.toast(
-                ToastTone::Info,
-                if state.onion_revealed {
-                    "Tor v3 hidden service address revealed (click Hide before screenshotting)"
-                } else {
-                    "Tor v3 hidden service address redacted"
-                },
-            );
+            if state.privacy_mode {
+                state.onion_revealed = false;
+                state.toast(
+                    ToastTone::Warning,
+                    "Privacy Mode is active: press Shift+P to turn it off before revealing .onion",
+                );
+            } else {
+                state.onion_revealed = !state.onion_revealed;
+                state.toast(
+                    ToastTone::Info,
+                    if state.onion_revealed {
+                        "Tor v3 hidden service address revealed (click Hide before screenshotting)"
+                    } else {
+                        "Tor v3 hidden service address redacted"
+                    },
+                );
+            }
         }
+        UiButtonAction::SspTogglePairingQrReveal => state.toggle_ssp_pairing_qr_revealed(),
         UiButtonAction::OpenLocalExplorer => open_local_explorer_feedback(state),
         UiButtonAction::PromptQuit => {
             if state.is_remote {
@@ -2730,6 +2752,7 @@ fn execute_ui_click(
         UiButtonAction::PqSeedHide => {
             state.pq_seed_revealed = false;
             state.pq_seed_confirm_rotate = false;
+            state.reseal_pq_vault_if_encrypted();
         }
         UiButtonAction::PqSeedPromptRotate => state.pq_seed_confirm_rotate = true,
         UiButtonAction::PqSeedConfirmRotate => tui_pq_rotate_seed(state, wallet_ops),
@@ -2737,6 +2760,7 @@ fn execute_ui_click(
         UiButtonAction::PqSeedClose => {
             state.pq_seed_revealed = false;
             state.pq_seed_confirm_rotate = false;
+            state.reseal_pq_vault_if_encrypted();
             state.wallet_modal = None;
         }
         UiButtonAction::PqOpenRecover => tui_pq_open_recover_modal(state),
@@ -2835,7 +2859,15 @@ fn execute_ui_click(
             }
         }
         UiButtonAction::SetupTogglePass => {
-            if let Some(setup) = state.setup.as_mut() {
+            if state.privacy_mode {
+                if let Some(setup) = state.setup.as_mut() {
+                    setup.show_pass = false;
+                    setup.status = Some(
+                        "Privacy Mode is active: press Shift+P to disable before revealing RPC password"
+                            .to_string(),
+                    );
+                }
+            } else if let Some(setup) = state.setup.as_mut() {
                 setup.toggle_pass_visible();
             }
         }
@@ -2932,7 +2964,7 @@ fn copy_feedback(state: &mut TuiState, payload: &str, what: &str) {
 }
 
 fn explorer_feedback(state: &mut TuiState, url: &str) {
-    if state.proxy_endpoint().is_some() || crate::configured_p2p_proxy().is_some() {
+    if state.privacy_mode_active() || crate::configured_p2p_proxy().is_some() {
         if clipboard_copy(url).is_ok() {
             state.toast(
                 ToastTone::Warning,
@@ -3093,6 +3125,7 @@ fn run_command(
         CommandAction::ToggleHelp => state.toggle_help(),
         CommandAction::ToggleSetup => state.toggle_setup(),
         CommandAction::ToggleAdvanced => state.toggle_advanced(),
+        CommandAction::TogglePrivacyMode => state.toggle_privacy_mode(),
         CommandAction::ToggleMouseCapture => toggle_mouse_capture(state)?,
         CommandAction::ToggleRail => state.toggle_rail(),
         CommandAction::CycleSort => match state.screen {
@@ -3649,7 +3682,7 @@ fn submit_ssp_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
     };
     if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
         &vault.relay_url,
-        state.proxy_endpoint().is_some(),
+        state.privacy_mode_active(),
     ) {
         state.wallet_status = Some(err);
         return;
@@ -3667,14 +3700,24 @@ fn submit_ssp_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
             return;
         }
     };
+    let coin_control = match ops.wallet.lock() {
+        Ok(guard) => guard.coin_control().clone(),
+        Err(_) => {
+            state.wallet_status = Some("Wallet lock poisoned.".to_string());
+            return;
+        }
+    };
     match crate::rpc::prepare_ssp_auto_send(
         ops.chainstate,
         ops.mempool,
+        &coin_control,
         &vault,
         &to,
         amount_zat,
         VAULT_SPEND_FEE_ZAT,
         Some(state.ssp_selected_addr as u32),
+        false,
+        false,
         ops.chain_params,
     ) {
         Ok(prepared) => {
@@ -3835,6 +3878,8 @@ fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps
             state.wallet_force_refresh = true;
             let archive_note = if outcome.archived {
                 "Vault auto-archived!".to_string()
+            } else if outcome.pending_confirmation {
+                "Pending on-chain confirmation before auto-archive".to_string()
             } else {
                 format!(
                     "{} UTXO(s) remain — sweep again to archive",
@@ -3857,11 +3902,12 @@ fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps
 }
 
 fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let seed_trimmed = Zeroizing::new(state.pq_recover_seed_input.trim().to_string());
+    state.clear_pq_recover_seed_input();
     let Some(ops) = wallet_ops else {
         state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
         return;
     };
-    let seed_trimmed = state.pq_recover_seed_input.trim().to_string();
     let seed_opt = (!seed_trimmed.is_empty()).then_some(seed_trimmed.as_str());
     match crate::rpc::recover_pq_vaults_from_seed(
         ops.chainstate,
@@ -3873,7 +3919,6 @@ fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
         state.network,
     ) {
         Ok(summary) => {
-            state.pq_recover_seed_input.clear();
             state.wallet_modal = None;
             state.reload_ssp_vault();
             state.clamp_pq_selection();
@@ -3881,8 +3926,13 @@ fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
             let total_zat = summary
                 .total_confirmed_zat
                 .saturating_add(summary.total_unconfirmed_zat);
+            let idx_note = if summary.address_index_enabled {
+                ""
+            } else {
+                " · Note: -addressindex disabled (spent history unavailable)"
+            };
             state.wallet_status = Some(format!(
-                "✓ Recovered {} PQ vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.",
+                "✓ Recovered {} PQ vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.{idx_note}",
                 summary.recovered_count,
                 summary.funded_count,
                 crate::format_amount(total_zat as i128),
@@ -4241,7 +4291,7 @@ fn spawn_ssp_sync_poll_inner(state: &mut TuiState, silent: bool, send_flux_reque
     };
     if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
         &vault.relay_url,
-        state.proxy_endpoint().is_some(),
+        state.privacy_mode_active(),
     ) {
         if !silent {
             state.wallet_status = Some(err);
@@ -4278,7 +4328,7 @@ fn spawn_ssp_action_poll(state: &mut TuiState) {
     };
     if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
         &vault.relay_url,
-        state.proxy_endpoint().is_some(),
+        state.privacy_mode_active(),
     ) {
         state.wallet_status = Some(err);
         return;
@@ -4305,7 +4355,7 @@ fn spawn_ssp_send_post(state: &mut TuiState, prepared: crate::rpc::SspPreparedSe
     };
     if let Err(err) = crate::ssp_relay::ensure_relay_allowed_under_proxy_with_flag(
         &vault.relay_url,
-        state.proxy_endpoint().is_some(),
+        state.privacy_mode_active(),
     ) {
         state.wallet_status = Some(err);
         return;
@@ -4321,6 +4371,7 @@ fn spawn_ssp_send_post(state: &mut TuiState, prepared: crate::rpc::SspPreparedSe
                 amount_zat: prepared.amount_zat,
                 fee_zat: prepared.fee_zat,
                 offline_qr: prepared.offline_sign_qr,
+                proposal: prepared.proposal,
             },
             Err(err) => SspAsyncEvent::ActionPostFailed(err),
         };
@@ -4382,10 +4433,11 @@ fn drain_ssp_async_events(
                             latest.wk_witness_script_hex =
                                 updated_vault.wk_witness_script_hex.clone();
                         }
-                        if latest.key_flux_xpub.is_none() {
+                        if latest.key_flux_xpub.is_none() && updated_vault.key_flux_xpub.is_some() {
                             latest.key_flux_xpub = updated_vault.key_flux_xpub.clone();
+                            latest.flux_address_confirmed = false;
                         }
-                        if latest.is_paired_flux() && latest.next_receive_index == 0 {
+                        if latest.key_flux_xpub.is_some() && latest.next_receive_index == 0 {
                             latest.next_receive_index = updated_vault.next_receive_index.max(1);
                         }
                         latest.save_with_wallet(&state.data_dir, &guard)?;
@@ -4405,7 +4457,15 @@ fn drain_ssp_async_events(
                             } else {
                                 0
                             };
-                            let msg = if outcome.paired_flux_now {
+                            let msg = if outcome.awaiting_flux_confirmation {
+                                format!(
+                                    "⚠ Verify Flux 2-of-2 address #0 ({}) on your SSP Key phone: press Shift+V to confirm or Shift+X to reject.",
+                                    outcome
+                                        .paired_flux_address_0
+                                        .as_deref()
+                                        .unwrap_or("-")
+                                )
+                            } else if outcome.paired_flux_now && persisted.is_paired_flux() {
                                 "✓ Paired! 2-of-2 Flux addresses are ready.".to_string()
                             } else if outcome.awaiting_wk_confirmation {
                                 format!(
@@ -4448,6 +4508,7 @@ fn drain_ssp_async_events(
                 amount_zat,
                 fee_zat,
                 offline_qr,
+                proposal,
             } => {
                 state.ssp_pending_tx = Some(SspPendingApproval {
                     to_address: to_address.clone(),
@@ -4455,7 +4516,23 @@ fn drain_ssp_async_events(
                     fee_zat,
                     started_at: Instant::now(),
                     offline_qr,
+                    proposal: Some(proposal.clone()),
                 });
+                if let Some(rt) = runtime {
+                    if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
+                        if let Ok(guard) = rt.wallet.lock() {
+                            if let Ok(Some(mut latest)) =
+                                crate::ssp::SspVaultState::load_unsealed_with_wallet(
+                                    &state.data_dir,
+                                    &guard,
+                                )
+                            {
+                                latest.pending_tx_proposal = Some(proposal);
+                                let _ = latest.save_with_wallet(&state.data_dir, &guard);
+                            }
+                        }
+                    }
+                }
                 state.ssp_last_auto_poll = Some(Instant::now());
                 state.wallet_status = Some(format!(
                     "◐ Phone notified! Approve in your SSP Key app to send {} FLUX → {}",
@@ -4484,7 +4561,21 @@ fn drain_ssp_async_events(
                     state.wallet_force_refresh = true;
                 }
                 crate::ssp_relay::SspTxActionOutcome::ApprovedRawTx(raw_tx) => {
-                    state.ssp_pending_tx = None;
+                    let pending = state.ssp_pending_tx.take();
+                    let Some(proposal) = pending.as_ref().and_then(|p| p.proposal.as_ref()) else {
+                        state.wallet_status = Some(
+                            "✗ Refusing to broadcast relay signed tx: no local pending transaction proposal matches."
+                                .to_string(),
+                        );
+                        continue;
+                    };
+                    if let Err(err) = proposal.verify_signed_raw_tx(&raw_tx) {
+                        state.wallet_status = Some(format!(
+                            "✗ Refusing to broadcast relay signed tx: {}",
+                            crate::p2p::sanitize_terminal_text(&err)
+                        ));
+                        continue;
+                    }
                     if let (Some(rt), Some(flags)) = (runtime, mempool_flags) {
                         match crate::rpc::broadcast_ssp_signed_tx(
                             rt.chainstate.as_ref(),
@@ -4515,7 +4606,8 @@ fn drain_ssp_async_events(
                 }
                 crate::ssp_relay::SspTxActionOutcome::Rejected(reason) => {
                     state.ssp_pending_tx = None;
-                    state.wallet_status = Some(format!("✗ {reason}"));
+                    state.wallet_status =
+                        Some(format!("✗ {}", crate::p2p::sanitize_terminal_text(&reason)));
                 }
             },
             SspAsyncEvent::ActionPollError(err) => {
@@ -4531,20 +4623,34 @@ fn tui_ssp_confirm_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProce
         state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
         return;
     }
-    let Some(displayed_wk) = state
-        .ssp_vault
-        .as_ref()
-        .filter(|v| v.is_paired_identity() && !v.wk_identity_confirmed)
-        .and_then(|v| v.wk_identity.clone())
-    else {
-        state.wallet_status =
-            Some("No pending wkIdentity fingerprint awaiting confirmation.".to_string());
+    enum PendingConfirm {
+        WkIdentity(String),
+        FluxAddress0(String),
+    }
+    let pending = state.ssp_vault.as_ref().and_then(|v| {
+        if v.is_paired_identity() && !v.wk_identity_confirmed {
+            v.wk_identity.clone().map(PendingConfirm::WkIdentity)
+        } else if v.is_awaiting_flux_confirmation() {
+            v.pending_flux_address_0(state.network)
+                .ok()
+                .flatten()
+                .map(|a| PendingConfirm::FluxAddress0(a.address))
+        } else {
+            None
+        }
+    });
+    let Some(pending) = pending else {
+        state.wallet_status = Some(
+            "No pending wkIdentity fingerprint or Flux address #0 awaiting confirmation."
+                .to_string(),
+        );
         return;
     };
     let Some(ops) = wallet_ops else {
         state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
         return;
     };
+    let is_flux_confirm = matches!(pending, PendingConfirm::FluxAddress0(_));
     let res = (|| -> Result<crate::ssp::SspVaultState, String> {
         let _ssp_lock = crate::ssp::ssp_vault_lock()
             .lock()
@@ -4558,28 +4664,60 @@ fn tui_ssp_confirm_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProce
         let mut latest =
             crate::ssp::SspVaultState::load_unsealed_with_wallet(&state.data_dir, &guard)?
                 .ok_or_else(|| "2-of-2 vault not initialized yet".to_string())?;
-        // Bind confirmation strictly to the exact wkIdentity displayed to the operator.
-        latest.confirm_wk_identity(Some(&displayed_wk))?;
+        match &pending {
+            PendingConfirm::WkIdentity(displayed_wk) => {
+                // Bind confirmation strictly to the exact wkIdentity displayed to the operator.
+                latest.confirm_wk_identity(Some(displayed_wk))?;
+            }
+            PendingConfirm::FluxAddress0(displayed_addr0) => {
+                // Bind confirmation strictly to the exact Flux 2-of-2 address #0 displayed.
+                latest.confirm_flux_address(Some(displayed_addr0), state.network)?;
+            }
+        }
         latest.save_with_wallet(&state.data_dir, &guard)?;
+        if let Ok(addrs) = latest.derive_flux_receive_addresses(state.network) {
+            for a in &addrs {
+                let _ = guard.import_redeem_script(a.redeem_script.clone());
+            }
+        }
         Ok(latest)
     })();
     match res {
         Ok(confirmed) => {
-            let wk = confirmed.wk_identity.clone().unwrap_or_default();
-            state.ssp_vault = Some(confirmed);
-            state.ssp_qr_step = 1;
-            state.wallet_status = Some(format!(
-                "✓ Fingerprint {wk} confirmed! Sending one-tap Flux sync request..."
-            ));
-            state.toast(
-                ToastTone::Success,
-                "wkIdentity fingerprint confirmed — requesting Flux key",
-            );
-            // Send the one-tap Flux chain sync request ONCE right after confirmation.
-            spawn_ssp_sync_poll_inner(state, false, true);
+            if is_flux_confirm {
+                let addr0 = confirmed
+                    .pending_flux_address_0(state.network)
+                    .ok()
+                    .flatten()
+                    .map(|a| a.address)
+                    .unwrap_or_default();
+                state.ssp_vault = Some(confirmed);
+                state.ssp_qr_step = 2;
+                state.wallet_status = Some(format!(
+                    "✓ Flux 2-of-2 address #0 ({addr0}) confirmed! 2-of-2 Flux addresses are ready."
+                ));
+                state.toast(
+                    ToastTone::Success,
+                    "Flux 2-of-2 address #0 confirmed — wallet ready",
+                );
+                state.wallet_force_refresh = true;
+            } else {
+                let wk = confirmed.wk_identity.clone().unwrap_or_default();
+                state.ssp_vault = Some(confirmed);
+                state.ssp_qr_step = 1;
+                state.wallet_status = Some(format!(
+                    "✓ Fingerprint {wk} confirmed! Sending one-tap Flux sync request..."
+                ));
+                state.toast(
+                    ToastTone::Success,
+                    "wkIdentity fingerprint confirmed — requesting Flux key",
+                );
+                // Send the one-tap Flux chain sync request ONCE right after confirmation.
+                spawn_ssp_sync_poll_inner(state, false, true);
+            }
         }
         Err(err) => {
-            state.wallet_status = Some(format!("Fingerprint confirmation failed: {err}"));
+            state.wallet_status = Some(format!("Confirmation failed: {err}"));
         }
     }
 }
@@ -4589,12 +4727,17 @@ fn tui_ssp_reject_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProces
         state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
         return;
     }
-    let awaiting = state
+    let awaiting_wk = state
         .ssp_vault
         .as_ref()
         .is_some_and(|v| v.is_paired_identity() && !v.wk_identity_confirmed);
-    if !awaiting {
-        state.wallet_status = Some("No unconfirmed wkIdentity fingerprint to reject.".to_string());
+    let awaiting_flux = state
+        .ssp_vault
+        .as_ref()
+        .is_some_and(|v| v.is_awaiting_flux_confirmation());
+    if !awaiting_wk && !awaiting_flux {
+        state.wallet_status =
+            Some("No unconfirmed wkIdentity fingerprint or Flux pairing to reject.".to_string());
         return;
     }
     let Some(ops) = wallet_ops else {
@@ -4614,19 +4757,33 @@ fn tui_ssp_reject_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProces
         let mut latest =
             crate::ssp::SspVaultState::load_unsealed_with_wallet(&state.data_dir, &guard)?
                 .ok_or_else(|| "2-of-2 vault not initialized yet".to_string())?;
-        latest.reject_unconfirmed_tofu_pairing()?;
+        if awaiting_flux {
+            latest.reject_unconfirmed_flux_pairing()?;
+        } else {
+            latest.reject_unconfirmed_tofu_pairing()?;
+        }
         latest.save_with_wallet(&state.data_dir, &guard)?;
         Ok(latest)
     })();
     match res {
         Ok(reset) => {
             state.ssp_vault = Some(reset);
-            state.ssp_qr_step = 0;
-            state.wallet_status = Some(
+            state.ssp_qr_step = if awaiting_flux { 1 } else { 0 };
+            state.wallet_status = Some(if awaiting_flux {
+                "Unconfirmed Flux pairing rejected and cleared. Rescan Step 2 Flux QR or press N to resync."
+                    .to_string()
+            } else {
                 "Unconfirmed pairing rejected and cleared. Rescan Step 1 QR or switch to a self-hosted relay."
-                    .to_string(),
+                    .to_string()
+            });
+            state.toast(
+                ToastTone::Warning,
+                if awaiting_flux {
+                    "Unconfirmed Flux pairing rejected"
+                } else {
+                    "Unconfirmed wkIdentity rejected"
+                },
             );
-            state.toast(ToastTone::Warning, "Unconfirmed wkIdentity rejected");
         }
         Err(err) => {
             state.wallet_status = Some(format!("Reject failed: {err}"));
@@ -4789,6 +4946,15 @@ fn tui_ensure_pq_vault(
 }
 
 fn tui_pq_reveal_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if state.privacy_mode {
+        state.pq_seed_revealed = false;
+        state.pq_seed_confirm_rotate = false;
+        state.wallet_status = Some(
+            "Privacy Mode is active: press Shift+P to disable before revealing PQ seed."
+                .to_string(),
+        );
+        return;
+    }
     if let Err(err) = tui_ensure_pq_vault(state, wallet_ops) {
         state.pq_seed_revealed = false;
         state.pq_seed_confirm_rotate = false;
@@ -4831,7 +4997,7 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             return;
         }
     };
-    let result = (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
+    let result = (|| -> Result<(Option<crate::pq_vault::PqVaultStore>, String, u32), String> {
         let mut guard = ops
             .wallet
             .lock()
@@ -4842,15 +5008,20 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
         let (vault, rec) = store.allocate_deterministic_single(state.network, unix_seconds())?;
         store.save_with_wallet(&state.data_dir, &guard)?;
         let _ = guard.import_redeem_script(vault.redeem_script.clone());
+        let cached = if guard.is_encrypted() {
+            crate::pq_vault::PqVaultStore::load_readonly(&state.data_dir)?.filter(|s| s.is_sealed())
+        } else {
+            Some(store)
+        };
         Ok((
-            store,
+            cached,
             vault.address.clone(),
             rec.derivation_index.unwrap_or(0),
         ))
     })();
     match result {
         Ok((store, address, idx)) => {
-            state.pq_vault = Some(store);
+            state.pq_vault = store;
             state.select_pq_vault_by_address(&address);
             state.wallet_status = Some(format!(
                 "Created Deterministic 1-of-1 PQ Vault (Seed #{idx}): {address}"
@@ -4888,7 +5059,7 @@ fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWal
             return;
         }
     };
-    let result = (|| -> Result<(crate::pq_vault::PqVaultStore, String, u32), String> {
+    let result = (|| -> Result<(Option<crate::pq_vault::PqVaultStore>, String, u32), String> {
         let mut guard = ops
             .wallet
             .lock()
@@ -4899,15 +5070,20 @@ fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWal
         let (vault, rec) = store.allocate_deterministic_multisig(state.network, unix_seconds())?;
         store.save_with_wallet(&state.data_dir, &guard)?;
         let _ = guard.import_redeem_script(vault.redeem_script.clone());
+        let cached = if guard.is_encrypted() {
+            crate::pq_vault::PqVaultStore::load_readonly(&state.data_dir)?.filter(|s| s.is_sealed())
+        } else {
+            Some(store)
+        };
         Ok((
-            store,
+            cached,
             vault.address.clone(),
             rec.derivation_index.unwrap_or(0),
         ))
     })();
     match result {
         Ok((store, address, idx)) => {
-            state.pq_vault = Some(store);
+            state.pq_vault = store;
             state.select_pq_vault_by_address(&address);
             state.wallet_status = Some(format!(
                 "Created Deterministic 2-of-2 PQ Vault (Seed #{idx}): {address}"
@@ -4930,6 +5106,9 @@ fn tui_pq_open_seed_modal(state: &mut TuiState, wallet_ops: Option<&InProcessWal
         state.wallet_status = Some(format!("Failed to open PQ seed store: {err}"));
         return;
     }
+    // Keep only the sealed on-disk store cached while the warning gate is shown on encrypted wallets;
+    // the unsealed copy is loaded strictly on explicit reveal consent.
+    state.reseal_pq_vault_if_encrypted();
     state.pq_seed_revealed = false;
     state.pq_seed_confirm_rotate = false;
     state.wallet_status = None;
@@ -4981,7 +5160,7 @@ fn tui_pq_open_recover_modal(state: &mut TuiState) {
             Some("Remote attach mode: PQ seed recovery requires local TUI.".to_string());
         return;
     }
-    state.pq_recover_seed_input.clear();
+    state.clear_pq_recover_seed_input();
     state.wallet_status = None;
     state.wallet_modal = Some(WalletModal::PqRecover);
 }
@@ -5057,7 +5236,7 @@ fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             return;
         }
     };
-    let res = (|| -> Result<(crate::pq_vault::PqVaultStore, String), String> {
+    let res = (|| -> Result<(Option<crate::pq_vault::PqVaultStore>, String), String> {
         let mut guard = ops
             .wallet
             .lock()
@@ -5076,11 +5255,16 @@ fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             format!("Unarchived PQ vault {addr_short} back to active inventory.")
         };
         store.save_with_wallet(&state.data_dir, &guard)?;
-        Ok((store, msg))
+        let cached = if guard.is_encrypted() {
+            crate::pq_vault::PqVaultStore::load_readonly(&state.data_dir)?.filter(|s| s.is_sealed())
+        } else {
+            Some(store)
+        };
+        Ok((cached, msg))
     })();
     match res {
         Ok((store, msg)) => {
-            state.pq_vault = Some(store);
+            state.pq_vault = store;
             state.clamp_pq_selection();
             state.wallet_status = Some(msg);
         }
@@ -5443,6 +5627,7 @@ struct SspPendingApproval {
     fee_zat: i64,
     started_at: Instant,
     offline_qr: String,
+    proposal: Option<crate::ssp::SspPendingTxProposal>,
 }
 
 enum SspAsyncEvent {
@@ -5460,6 +5645,7 @@ enum SspAsyncEvent {
         amount_zat: i64,
         fee_zat: i64,
         offline_qr: String,
+        proposal: crate::ssp::SspPendingTxProposal,
     },
     ActionPostFailed(String),
     ActionPolled(crate::ssp_relay::SspTxActionOutcome),
@@ -5647,6 +5833,26 @@ fn conf_line_key(raw_line: &str) -> Option<String> {
 fn conf_bool(value: &str) -> bool {
     let value = value.trim();
     value.is_empty() || matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+}
+
+/// Returns true only when `dir` contains a real Flux data-directory marker:
+/// a `db/` subdirectory, a `flux.conf` file, or a `.lock` file (ignoring symlinks).
+fn has_flux_data_dir_marker(dir: &Path) -> bool {
+    let db_ok = fs::symlink_metadata(dir.join("db"))
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        .unwrap_or(false);
+    if db_ok {
+        return true;
+    }
+    let conf_ok = fs::symlink_metadata(dir.join("flux.conf"))
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .unwrap_or(false);
+    if conf_ok {
+        return true;
+    }
+    fs::symlink_metadata(dir.join(crate::DATA_DIR_LOCK_FILE_NAME))
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .unwrap_or(false)
 }
 
 /// Whether another process (or this node) currently holds the data-dir lock in `dir`, or
@@ -5907,7 +6113,7 @@ impl SetupWizard {
                         .file_name()
                         .and_then(|value| value.to_str())
                         .unwrap_or("");
-                    if !name.starts_with("data") {
+                    if !name.starts_with("data") || !has_flux_data_dir_marker(&path) {
                         continue;
                     }
                     let path = normalize(path);
@@ -6009,16 +6215,18 @@ impl SetupWizard {
         self.custom_proxy = last("proxy").filter(|value| !value.trim().is_empty());
     }
 
-    fn datadir_pointer_path(&self) -> PathBuf {
-        self.active_data_dir
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join(crate::DATADIR_POINTER_FILE_NAME)
+    fn datadir_pointer_path(&self) -> Option<PathBuf> {
+        crate::user_datadir_pointer_path()
     }
 
     fn write_datadir_pointer(&self) -> Result<(), String> {
-        let pointer_path = self.datadir_pointer_path();
+        let Some(pointer_path) = self.datadir_pointer_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = pointer_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+        }
         let contents = format!("{}\n", self.data_dir.display());
         fs::write(&pointer_path, contents)
             .map_err(|err| format!("failed to write {}: {err}", pointer_path.display()))?;
@@ -6174,6 +6382,13 @@ impl SetupWizard {
             return Err(format!(
                 "Refusing to delete {}: it is inside the running node's active data dir.",
                 target.display()
+            ));
+        }
+        if !has_flux_data_dir_marker(&canonical_target) {
+            return Err(format!(
+                "Refusing to delete {}: missing Flux data-dir marker (db/, flux.conf, or {}).",
+                target.display(),
+                crate::DATA_DIR_LOCK_FILE_NAME
             ));
         }
         match data_dir_in_use(&canonical_target) {
@@ -6663,7 +6878,7 @@ struct TuiState {
     pq_selected: usize,
     pq_show_archived: bool,
     pq_balances: std::collections::HashMap<String, crate::rpc::PqVaultBalance>,
-    pq_recover_seed_input: String,
+    pq_recover_seed_input: Zeroizing<String>,
     pq_seed_revealed: bool,
     pq_seed_confirm_rotate: bool,
     setup: Option<SetupWizard>,
@@ -6700,6 +6915,10 @@ struct TuiState {
     hovered_rect: Option<Rect>,
     /// Whether the operator explicitly revealed the in-process Tor v3 `.onion` address.
     onion_revealed: bool,
+    /// Global streamer / privacy mode (`Shift+P`): masks balances, addresses, QRs, and home paths.
+    privacy_mode: bool,
+    /// Whether the private SSP 2-of-2 pairing QR & identity are explicitly revealed (`v`).
+    ssp_pairing_qr_revealed: bool,
     /// Sub-view inside `WalletMode::PqVault` showing Inheritance & Clawback timelock vaults.
     pq_timelock_open: bool,
     pq_timelock_snapshot: crate::tui_features::TimelockSnapshot,
@@ -6811,7 +7030,7 @@ impl TuiState {
             pq_selected: 0,
             pq_show_archived: false,
             pq_balances: std::collections::HashMap::new(),
-            pq_recover_seed_input: String::new(),
+            pq_recover_seed_input: Zeroizing::new(String::new()),
             pq_seed_revealed: false,
             pq_seed_confirm_rotate: false,
             setup: None,
@@ -6845,6 +7064,8 @@ impl TuiState {
             hovered_button: None,
             hovered_rect: None,
             onion_revealed: false,
+            privacy_mode: false,
+            ssp_pairing_qr_revealed: false,
             pq_timelock_open: false,
             pq_timelock_snapshot: crate::tui_features::TimelockSnapshot::default(),
             pq_timelock_selected: 0,
@@ -6913,7 +7134,7 @@ impl TuiState {
                 })
             }
             Layer::Wallet(WalletModal::PqRecover) => {
-                Some((InputKind::Seed, &mut self.pq_recover_seed_input))
+                Some((InputKind::Seed, &mut *self.pq_recover_seed_input))
             }
             Layer::Wallet(WalletModal::ImportWatch) => {
                 Some(match self.wallet_import_watch_form.focus {
@@ -6954,10 +7175,11 @@ impl TuiState {
             Layer::Wallet(WalletModal::PqSeed) => {
                 self.pq_seed_revealed = false;
                 self.pq_seed_confirm_rotate = false;
+                self.reseal_pq_vault_if_encrypted();
                 self.wallet_modal = None;
             }
             Layer::Wallet(WalletModal::PqRecover) => {
-                self.pq_recover_seed_input.clear();
+                self.clear_pq_recover_seed_input();
                 self.wallet_modal = None;
             }
             Layer::Wallet(WalletModal::ConfirmCollateralUnlock) => {
@@ -7021,7 +7243,76 @@ impl TuiState {
         spawn_tor_probe(self);
     }
 
+    fn set_privacy_mode(&mut self, enabled: bool) {
+        self.privacy_mode = enabled;
+        if enabled {
+            self.onion_revealed = false;
+            self.ssp_pairing_qr_revealed = false;
+            self.pq_seed_revealed = false;
+            self.pq_seed_confirm_rotate = false;
+            if let Some(setup) = self.setup.as_mut() {
+                setup.show_pass = false;
+            }
+            self.close_qr_popup();
+        }
+    }
+
+    fn toggle_privacy_mode(&mut self) {
+        let next = !self.privacy_mode;
+        self.set_privacy_mode(next);
+        self.toast(
+            ToastTone::Info,
+            if next {
+                "Privacy Mode ON: balances, addresses, QRs, and home paths are masked (Shift+P to disable)"
+            } else {
+                "Privacy Mode OFF"
+            },
+        );
+    }
+
+    fn is_ssp_pairing_qr_active(&self) -> bool {
+        self.wallet_mode == WalletMode::SspMultisig
+            && self.ssp_vault.is_some()
+            && !(self.ssp_qr_step == 3 && self.ssp_pending_tx.is_some())
+            && (self.ssp_qr_step <= 1
+                || self
+                    .ssp_vault
+                    .as_ref()
+                    .is_some_and(|vault| !vault.is_paired_flux()))
+    }
+
+    fn toggle_ssp_pairing_qr_revealed(&mut self) {
+        if self.privacy_mode {
+            self.ssp_pairing_qr_revealed = false;
+            let msg =
+                "Privacy Mode is active: press Shift+P to turn it off before showing pairing QR";
+            self.wallet_status = Some(msg.to_string());
+            self.toast(ToastTone::Warning, msg);
+            return;
+        }
+        self.ssp_pairing_qr_revealed = !self.ssp_pairing_qr_revealed;
+        let msg = if self.ssp_pairing_qr_revealed {
+            "SSP pairing QR revealed (press v to hide before screenshotting)"
+        } else {
+            "SSP pairing QR hidden"
+        };
+        self.wallet_status = Some(msg.to_string());
+        self.toast(ToastTone::Info, msg);
+    }
+
     fn open_qr_popup(&mut self) {
+        if self.privacy_mode {
+            let msg = "QR is hidden in Privacy Mode: press Shift+P to turn off Privacy Mode first";
+            self.wallet_status = Some(msg.to_string());
+            self.toast(ToastTone::Warning, msg);
+            return;
+        }
+        if self.is_ssp_pairing_qr_active() && !self.ssp_pairing_qr_revealed {
+            let msg = "Pairing QR is hidden: click Show Pairing QR or press v first";
+            self.wallet_status = Some(msg.to_string());
+            self.toast(ToastTone::Warning, msg);
+            return;
+        }
         match self.active_wallet_qr_payload() {
             Some((title, payload)) => {
                 if payload.contains(crate::airgap_qr::FXQR_PREFIX) {
@@ -7281,8 +7572,7 @@ impl TuiState {
         self.rail_override = Some(!self.rail_visible());
     }
 
-    /// Endpoint of the SOCKS5 / Tor proxy carrying outbound P2P traffic, if privacy mode is on.
-    /// In-process this is the configured proxy; in attach mode it comes from the daemon's stats.
+    /// Endpoint of the SOCKS5 / Tor proxy carrying outbound P2P traffic, if known locally.
     fn proxy_endpoint(&self) -> Option<String> {
         crate::configured_p2p_proxy()
             .map(|addr| addr.to_string())
@@ -7293,9 +7583,77 @@ impl TuiState {
             })
     }
 
+    /// True whenever outbound P2P runs through a Tor/SOCKS5 proxy, either in-process or as
+    /// reported via the non-sensitive `tor_active` indicator on `/stats` in attach mode.
+    fn privacy_mode_active(&self) -> bool {
+        self.proxy_endpoint().is_some()
+            || self
+                .last_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.tor_active)
+    }
+
+    fn clear_pq_recover_seed_input(&mut self) {
+        self.pq_recover_seed_input.zeroize();
+    }
+
+    /// Drops any cached PQ vault store (zeroizing secrets via `PqVaultStore::drop`) and resets
+    /// PQ seed reveal flags when leaving the Wallet tab.
+    fn drop_unsealed_pq_vault(&mut self) {
+        self.pq_seed_revealed = false;
+        self.pq_seed_confirm_rotate = false;
+        self.pq_vault = None;
+    }
+
+    /// Drops an unsealed in-memory PQ vault when the wallet locks and, if still on the Wallet tab,
+    /// keeps only a sealed on-disk store so plaintext secrets are never retained while locked.
+    fn reseal_pq_vault_on_lock(&mut self) {
+        self.pq_seed_revealed = false;
+        self.pq_seed_confirm_rotate = false;
+        self.pq_vault = None;
+        if self.screen == Screen::Wallet && self.can_use_ssp() {
+            if let Ok(Some(disk_store)) =
+                crate::pq_vault::PqVaultStore::load_readonly(&self.data_dir)
+            {
+                if disk_store.is_sealed() {
+                    self.pq_vault = Some(disk_store);
+                }
+            }
+            self.clamp_pq_selection();
+        }
+    }
+
+    /// Drops an unsealed in-memory PQ vault and reloads the sealed on-disk store when the wallet
+    /// is encrypted (or disk storage is sealed).
+    fn reseal_pq_vault_if_encrypted(&mut self) {
+        let encrypted = self.wallet_encrypted == Some(true);
+        let disk_sealed = crate::pq_vault::PqVaultStore::load_readonly(&self.data_dir)
+            .ok()
+            .flatten()
+            .filter(|store| store.is_sealed());
+        if encrypted || disk_sealed.is_some() {
+            self.pq_vault = None;
+            if self.screen == Screen::Wallet {
+                self.pq_vault = disk_sealed;
+                self.clamp_pq_selection();
+            }
+        }
+    }
+
     fn set_screen(&mut self, screen: Screen) {
+        let leaving_wallet = self.screen == Screen::Wallet && screen != Screen::Wallet;
+        let entering_wallet = self.screen != Screen::Wallet && screen == Screen::Wallet;
+        if screen != self.screen {
+            self.ssp_pairing_qr_revealed = false;
+        }
         self.screen = screen;
         self.logs_search_active = false;
+        if leaving_wallet {
+            self.drop_unsealed_pq_vault();
+            self.clear_pq_recover_seed_input();
+        } else if entering_wallet {
+            self.wallet_force_refresh = true;
+        }
     }
 
     fn can_use_ssp(&self) -> bool {
@@ -7303,7 +7661,14 @@ impl TuiState {
     }
 
     fn set_wallet_mode(&mut self, mode: WalletMode) {
+        let leaving_pq = self.wallet_mode == WalletMode::PqVault && mode != WalletMode::PqVault;
         self.wallet_mode = mode;
+        self.ssp_pairing_qr_revealed = false;
+        self.pq_seed_revealed = false;
+        self.pq_seed_confirm_rotate = false;
+        if leaving_pq {
+            self.reseal_pq_vault_if_encrypted();
+        }
         self.close_qr_popup();
         self.reload_ssp_vault();
     }
@@ -7691,6 +8056,17 @@ impl TuiState {
         self.wallet_tx_count = wallet_tx_count;
         self.wallet_pay_tx_fee_per_kb = wallet_pay_tx_fee_per_kb;
         self.wallet_has_sapling_keys = wallet_has_sapling_keys;
+        let now = unix_seconds();
+        let locked = wallet_encrypted == Some(true) && wallet_unlocked_until.unwrap_or(0) <= now;
+        if locked
+            && (self.pq_seed_revealed
+                || self
+                    .pq_vault
+                    .as_ref()
+                    .is_some_and(|store| !store.is_sealed()))
+        {
+            self.reseal_pq_vault_on_lock();
+        }
     }
 
     fn set_mempool_rows(&mut self, rows: Vec<MempoolRow>) {
@@ -8323,10 +8699,12 @@ fn collect_recent_blocks(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_tui(
     data_dir: PathBuf,
     conf_path: PathBuf,
     start_in_setup: bool,
+    start_in_privacy: bool,
     header_lead: i32,
     peer_registry: Arc<PeerRegistry>,
     net_totals: Arc<NetTotals>,
@@ -8349,6 +8727,9 @@ pub fn run_tui(
     state.network = network;
     state.reload_ssp_vault();
     state.setup = Some(SetupWizard::new(data_dir, conf_path, network, header_lead));
+    if start_in_privacy {
+        state.set_privacy_mode(true);
+    }
     if start_in_setup {
         state.toggle_setup();
     }
@@ -8550,7 +8931,7 @@ pub fn run_tui(
                     state.wallet_modal == Some(WalletModal::PqSeed) && state.pq_seed_revealed;
                 if keeping_revealed_seed {
                     // Revalidate wallet unlock while seed modal is open: if the wallet
-                    // relocked, immediately hide the seed and reload sealed state from disk.
+                    // relocked, immediately hide the seed and drop/re-seal the PQ store.
                     let still_unlocked = runtime.as_ref().is_some_and(|rt| {
                         rt.wallet
                             .lock()
@@ -8558,12 +8939,19 @@ pub fn run_tui(
                             .is_some_and(|g| g.require_unlocked_ref().is_ok())
                     });
                     if !still_unlocked {
-                        state.pq_seed_revealed = false;
-                        state.pq_seed_confirm_rotate = false;
-                        state.reload_ssp_vault();
+                        state.reseal_pq_vault_on_lock();
                     }
                 } else {
                     state.reload_ssp_vault();
+                    if state.wallet_encrypted == Some(true)
+                        && state.wallet_unlocked_until.unwrap_or(0) <= unix_seconds()
+                        && state
+                            .pq_vault
+                            .as_ref()
+                            .is_some_and(|store| !store.is_sealed())
+                    {
+                        state.reseal_pq_vault_on_lock();
+                    }
                 }
                 let tip_height = state
                     .last_snapshot
@@ -8631,6 +9019,22 @@ pub fn run_tui(
                                     None
                                 }
                             });
+                            if crate::rpc::reconcile_pq_vault_pending_spends(
+                                runtime.chainstate.as_ref(),
+                                runtime.mempool.as_ref(),
+                                runtime.wallet.as_ref(),
+                                state.network,
+                            )
+                            .unwrap_or(false)
+                            {
+                                state.reload_ssp_vault();
+                            }
+                            let _ = crate::rpc::reconcile_pq_timelock_pending_spends(
+                                runtime.chainstate.as_ref(),
+                                runtime.mempool.as_ref(),
+                                runtime.wallet.as_ref(),
+                                state.network,
+                            );
                             state.pq_balances = state
                                 .pq_vault
                                 .as_ref()
@@ -8830,7 +9234,12 @@ fn apply_remote_update(state: &mut TuiState, update: RemoteUpdate) {
     }
 }
 
-pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> Result<(), String> {
+pub fn run_remote_tui(
+    endpoint: String,
+    data_dir: PathBuf,
+    network: Network,
+    start_in_privacy: bool,
+) -> Result<(), String> {
     let endpoint = endpoint.trim().to_string();
     if endpoint.is_empty() {
         return Err("missing --tui-attach endpoint".to_string());
@@ -8855,6 +9264,9 @@ pub fn run_remote_tui(endpoint: String, data_dir: PathBuf, network: Network) -> 
     state.local_ssp_enabled = false;
     state.data_dir = data_dir;
     state.network = network;
+    if start_in_privacy {
+        state.set_privacy_mode(true);
+    }
     state.startup_status = Some(format!("Attaching to {endpoint}..."));
     set_mouse_capture(state.mouse_capture)?;
 
@@ -9678,7 +10090,11 @@ fn edit_focused_input(key: KeyEvent, state: &mut TuiState) -> bool {
             true
         }
         KeyCode::Char(_) if ctrl_u => {
-            buf.clear();
+            if kind == InputKind::Seed {
+                buf.zeroize();
+            } else {
+                buf.clear();
+            }
             true
         }
         KeyCode::Char(_) if ctrl_w => {
@@ -9833,6 +10249,7 @@ fn handle_wallet_modal_key(
             KeyCode::Char('h') | KeyCode::Char('H') => {
                 state.pq_seed_revealed = false;
                 state.pq_seed_confirm_rotate = false;
+                state.reseal_pq_vault_if_encrypted();
             }
             KeyCode::Char('g') | KeyCode::Char('G') if state.pq_seed_revealed => {
                 state.pq_seed_confirm_rotate = true;
@@ -9875,6 +10292,7 @@ fn handle_wallet_modal_key(
 fn handle_qr_key(key: KeyEvent, state: &mut TuiState) {
     match key.code {
         KeyCode::Esc | KeyCode::Enter => state.close_qr_popup(),
+        KeyCode::Char('P') => state.toggle_privacy_mode(),
         KeyCode::Char(' ') => state.qr_toggle_pause(),
         KeyCode::Left => state.qr_step_frame(-1),
         KeyCode::Right => state.qr_step_frame(1),
@@ -9970,6 +10388,10 @@ fn handle_setup_key(
             if let Some(setup) = state.setup.as_mut() {
                 setup.cycle_profile();
             }
+            return;
+        }
+        KeyCode::Char('P') => {
+            state.toggle_privacy_mode();
             return;
         }
         KeyCode::Char('t') => {
@@ -10145,6 +10567,7 @@ fn handle_base_key(
         KeyCode::BackTab | KeyCode::Left => state.cycle_screen_reverse(),
         KeyCode::Char('a') => state.toggle_advanced(),
         KeyCode::Char('b') => state.toggle_rail(),
+        KeyCode::Char('P') => state.toggle_privacy_mode(),
         KeyCode::Char('f') => {
             if state.screen == Screen::Logs {
                 state.cycle_logs_min_level();
@@ -10191,23 +10614,26 @@ fn handle_base_key(
                 tui_ssp_toggle_relay(state, wallet_ops);
             }
         }
+        KeyCode::Char('v') if on_wallet && state.wallet_mode == WalletMode::SspMultisig => {
+            state.toggle_ssp_pairing_qr_revealed();
+        }
         KeyCode::Char('V')
             if on_wallet
                 && state.wallet_mode == WalletMode::SspMultisig
-                && state
-                    .ssp_vault
-                    .as_ref()
-                    .is_some_and(|v| v.is_paired_identity() && !v.wk_identity_confirmed) =>
+                && state.ssp_vault.as_ref().is_some_and(|v| {
+                    (v.is_paired_identity() && !v.wk_identity_confirmed)
+                        || v.is_awaiting_flux_confirmation()
+                }) =>
         {
             tui_ssp_confirm_fingerprint(state, wallet_ops);
         }
         KeyCode::Char('X')
             if on_wallet
                 && state.wallet_mode == WalletMode::SspMultisig
-                && state
-                    .ssp_vault
-                    .as_ref()
-                    .is_some_and(|v| v.is_paired_identity() && !v.wk_identity_confirmed) =>
+                && state.ssp_vault.as_ref().is_some_and(|v| {
+                    (v.is_paired_identity() && !v.wk_identity_confirmed)
+                        || v.is_awaiting_flux_confirmation()
+                }) =>
         {
             tui_ssp_reject_fingerprint(state, wallet_ops);
         }
@@ -10869,9 +11295,16 @@ fn header_status_badges(state: &TuiState, density: BadgeDensity) -> Vec<(String,
     ));
 
     // Privacy badge: shown whenever outbound P2P runs through a SOCKS5 / Tor proxy, both
-    // in-process (configured proxy) and in attach mode (daemon-reported `stats.proxy`).
-    if state.proxy_endpoint().is_some() {
+    // in-process (configured proxy) and in attach mode (daemon-reported `stats.tor_active`).
+    if state.privacy_mode_active() {
         badges.push(("TOR".to_string(), PillTone::Violet));
+    }
+
+    if state.privacy_mode {
+        badges.push((
+            if rich { "PRIVACY" } else { "PRIV" }.to_string(),
+            PillTone::Warning,
+        ));
     }
 
     match snapshot {
@@ -11090,6 +11523,15 @@ fn draw_footer(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 active_if(rail),
             ),
             (
+                "Priv".to_string(),
+                UiButtonAction::TogglePrivacyMode,
+                if state.privacy_mode {
+                    PillTone::Warning
+                } else {
+                    PillTone::Normal
+                },
+            ),
+            (
                 "Quit".to_string(),
                 UiButtonAction::PromptQuit,
                 PillTone::Normal,
@@ -11121,6 +11563,15 @@ fn draw_footer(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 format!("Mouse:{}", on_off(state.mouse_capture)),
                 UiButtonAction::ToggleMouse,
                 active_if(state.mouse_capture),
+            ),
+            (
+                format!("Privacy:{}", on_off(state.privacy_mode)),
+                UiButtonAction::TogglePrivacyMode,
+                if state.privacy_mode {
+                    PillTone::Warning
+                } else {
+                    PillTone::Normal
+                },
             ),
             (
                 "? Help".to_string(),
@@ -11773,6 +12224,10 @@ fn draw_rail(
                 Span::styled("● Tor ", style_violet()),
                 Span::styled(endpoint, style_muted()),
             ],
+            None if state.privacy_mode_active() => vec![
+                Span::styled("● Tor ", style_violet()),
+                Span::styled("proxy active", style_muted()),
+            ],
             None => vec![Span::styled("clearnet", style_muted())],
         },
     ));
@@ -11928,6 +12383,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("s  F2", "Setup wizard"),
             ("a", "Advanced metrics"),
             ("b", "Telemetry rail"),
+            ("Shift+P", "Privacy / streamer mode"),
             ("q", "Quit (asks first)"),
             ("Esc", "Back / close"),
             ("Ctrl+C ×2", "Graceful exit"),
@@ -11978,6 +12434,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Space  x", "Lock / select UTXO"),
             ("T", "Focus txs (Standard)"),
             ("r  k", "Relay / QR step (2-of-2)"),
+            ("v", "Show/hide pairing QR (2-of-2)"),
             ("S  R", "Seed / recover (PQ)"),
             ("z  u", "Archive / show archived"),
         ],
@@ -12381,6 +12838,13 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
 
     // --- Configuration -----------------------------------------------------------------------
     {
+        let format_setup_path = |path: &Path| -> String {
+            if state.privacy_mode {
+                crate::tui_features::abbreviate_home_path(path)
+            } else {
+                path.display().to_string()
+            }
+        };
         let label_w = 11usize;
         let value_w = (config_area.width as usize).saturating_sub(label_w);
         let mut stack = RowStack::new(config_area);
@@ -12388,7 +12852,7 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
             "Data dir",
             label_w,
             vec![Span::styled(
-                shorten_suffix(&setup.data_dir.display().to_string(), value_w),
+                shorten_suffix(&format_setup_path(&setup.data_dir), value_w),
                 style_value(),
             )],
         ));
@@ -12400,7 +12864,7 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
                 if conf_missing {
                     "not written yet (press w)".to_string()
                 } else {
-                    shorten_suffix(&setup.conf_path.display().to_string(), value_w)
+                    shorten_suffix(&format_setup_path(&setup.conf_path), value_w)
                 },
                 if conf_missing {
                     style_warn()
@@ -12414,7 +12878,7 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
                 "Running",
                 label_w,
                 vec![Span::styled(
-                    shorten_suffix(&setup.active_data_dir.display().to_string(), value_w),
+                    shorten_suffix(&format_setup_path(&setup.active_data_dir), value_w),
                     style_muted(),
                 )],
             ));
@@ -12600,7 +13064,12 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
         if let Some(rect) = stack.next_row() {
             let mut row = PillRow::new(rect);
             row.text(pad_right("RPC user", label_w), style_muted());
-            row.text(format!("{} ", shorten(&setup.rpc_user, 20)), style_value());
+            let shown_user = if state.privacy_mode {
+                crate::tui_features::MASKED_SHORT.to_string()
+            } else {
+                shorten(&setup.rpc_user, 20)
+            };
+            row.text(format!("{shown_user} "), style_value());
             row.pill(
                 state,
                 "Regenerate (g)",
@@ -12635,12 +13104,14 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
     // --- Actions / delete confirmation / status ------------------------------------------------
     let mut stack = RowStack::new(footer);
     if let Some(confirm) = confirming {
+        let confirm_target = if state.privacy_mode {
+            crate::tui_features::abbreviate_home_path(&confirm.target)
+        } else {
+            confirm.target.display().to_string()
+        };
         stack.push(Line::from(Span::styled(
             shorten(
-                &format!(
-                    "⚠ Permanently delete {} and everything in it?",
-                    confirm.target.display()
-                ),
+                &format!("⚠ Permanently delete {confirm_target} and everything in it?"),
                 footer.width as usize,
             ),
             style_error(),
@@ -12719,10 +13190,15 @@ fn draw_setup(frame: Frame<'_, '_>, state: &mut TuiState) {
             stack.push(row.line());
         }
     }
-    let status = setup
+    let raw_status = setup
         .status
         .clone()
         .unwrap_or_else(|| "Changes are written to flux.conf and apply on restart.".to_string());
+    let status = if state.privacy_mode {
+        crate::tui_features::redact_home_in_text(&raw_status)
+    } else {
+        raw_status
+    };
     let status_style = match classify_status_tone(&status) {
         ToastTone::Error => style_error(),
         ToastTone::Warning => style_warn(),
@@ -12757,10 +13233,16 @@ fn collect_activity(
     let mut out: Vec<ActivityEntry> = Vec::with_capacity(limit);
     let mut consider = |ts_ms: u64, level: logging::Level, target: &str, msg: &str| {
         if (level as u8) <= (logging::Level::Info as u8) && keep(target, msg) {
+            let cleaned = sanitize_log_message(msg);
+            let display_msg = if state.privacy_mode {
+                crate::tui_features::redact_home_in_text(&cleaned)
+            } else {
+                cleaned
+            };
             out.push(ActivityEntry {
                 ts_ms,
                 level,
-                msg: sanitize_log_message(msg),
+                msg: display_msg,
             });
         }
         out.len() < limit
@@ -13581,7 +14063,7 @@ fn draw_monitor_kpi_strip(
     let tile2 = cols[2];
     let action2 = UiButtonAction::Screen(Screen::Peers);
     let hov2 = state.is_hovered(tile2, action2);
-    let mesh_tag = if state.proxy_endpoint().is_some() {
+    let mesh_tag = if state.privacy_mode_active() {
         "TOR"
     } else if summary.v2 > 0 {
         "BIP324 v2"
@@ -13595,7 +14077,7 @@ fn draw_monitor_kpi_strip(
         ),
         Span::styled(
             mesh_tag,
-            if state.proxy_endpoint().is_some() {
+            if state.privacy_mode_active() {
                 style_violet()
             } else {
                 fg_bold(theme.cyan)
@@ -14152,7 +14634,11 @@ fn draw_fluxnode_benchmark(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             "Collateral",
             label_w,
             vec![Span::styled(
-                shorten_middle(&collateral, value_w),
+                if state.privacy_mode {
+                    crate::tui_features::MASKED_ID.to_string()
+                } else {
+                    shorten_middle(&collateral, value_w)
+                },
                 style_accent(),
             )],
         ));
@@ -14186,7 +14672,13 @@ fn draw_fluxnode_benchmark(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
                 runtime
                     .last_confirm_txid
                     .as_ref()
-                    .map(|txid| shorten_middle(&stats::hash256_to_hex(txid), value_w))
+                    .map(|txid| {
+                        if state.privacy_mode {
+                            crate::tui_features::MASKED_ID.to_string()
+                        } else {
+                            shorten_middle(&stats::hash256_to_hex(txid), value_w)
+                        }
+                    })
                     .unwrap_or_else(|| "none yet".to_string()),
                 style_muted(),
             )],
@@ -14261,6 +14753,10 @@ fn draw_fluxnode_benchmark(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             Some(endpoint) => vec![
                 Span::styled("● Tor ", style_violet()),
                 Span::styled(shorten(&endpoint, value_w.saturating_sub(6)), style_muted()),
+            ],
+            None if state.privacy_mode_active() => vec![
+                Span::styled("● Tor ", style_violet()),
+                Span::styled("proxy active", style_muted()),
             ],
             None => vec![Span::styled("clearnet", style_muted())],
         },
@@ -14363,10 +14859,14 @@ fn draw_fluxnode_watchtower(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
             let wh_line = if snap.webhook.blocked_by_proxy {
                 "Webhook: blocked in Tor/proxy mode (fail-closed)".to_string()
             } else {
-                format!(
-                    "Webhook: {} ({})",
-                    snap.webhook.format.as_deref().unwrap_or("auto"),
+                let endpoint = if state.privacy_mode {
+                    "<hidden>"
+                } else {
                     snap.webhook.endpoint.as_deref().unwrap_or("<configured>")
+                };
+                format!(
+                    "Webhook: {} ({endpoint})",
+                    snap.webhook.format.as_deref().unwrap_or("auto"),
                 )
             };
             let style = if snap.webhook.blocked_by_proxy {
@@ -14434,8 +14934,12 @@ fn draw_fluxnode_watchtower(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
         node_budget.min(total_nodes)
     };
 
-    for node in snap.nodes.iter().take(max_node_lines) {
-        let raw_name = crate::p2p::sanitize_terminal_text(&node.display_name());
+    for (idx, node) in snap.nodes.iter().take(max_node_lines).enumerate() {
+        let raw_name = if state.privacy_mode {
+            format!("node #{} (hidden)", idx + 1)
+        } else {
+            crate::p2p::sanitize_terminal_text(&node.display_name())
+        };
         let (pill_text, pill_tone) = match node.status {
             WatchNodeStatus::Confirmed => ("CONFIRMED", PillTone::Success),
             WatchNodeStatus::Started => ("STARTED", PillTone::Active),
@@ -14550,9 +15054,17 @@ fn draw_fluxnode_watchtower(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
                 AlertSeverity::Warning => ("▲ ", style_warn()),
                 AlertSeverity::Info => ("• ", style_accent()),
             };
-            let who = crate::p2p::sanitize_terminal_text(
-                alert.label.as_deref().unwrap_or(&alert.node_key),
-            );
+            let who = if state.privacy_mode {
+                snap.nodes
+                    .iter()
+                    .position(|n| n.state_key == alert.node_key || n.target == alert.node_key)
+                    .map(|i| format!("node #{} (hidden)", i + 1))
+                    .unwrap_or_else(|| "node (hidden)".to_string())
+            } else {
+                crate::p2p::sanitize_terminal_text(
+                    alert.label.as_deref().unwrap_or(&alert.node_key),
+                )
+            };
             let msg = crate::p2p::sanitize_terminal_text(&alert.message);
             let text = format!("Alert #{}: {who} — {msg}", alert.height);
             lines.push(Line::from(vec![
@@ -16733,6 +17245,77 @@ fn draw_qr_fitted(
     false
 }
 
+/// Draws a deterministic, greyed-out synthetic QR mosaic filling `area` with a crisp centered
+/// clickable button pill overlaid in the middle. Never encodes or inspects any real QR payload.
+fn draw_dimmed_qr_placeholder(
+    frame: Frame<'_, '_>,
+    state: &mut TuiState,
+    area: Rect,
+    button_label: &str,
+    button_action: UiButtonAction,
+    button_tone: PillTone,
+    base: Style,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = th();
+    frame.render_widget(Block::default().style(base), area);
+
+    let max_mods_w = usize::from(area.width.saturating_sub(2));
+    let max_mods_h = usize::from(area.height) * 2;
+    let size = max_mods_w.min(max_mods_h).min(35);
+    if size >= 15 {
+        let cols = size as u16;
+        let rows = size.div_ceil(2) as u16;
+        let qr_rect = centered_fixed(cols, rows, area);
+        let mosaic_style = if is_mono() {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default()
+                .fg(theme.border)
+                .bg(theme.panel)
+                .add_modifier(Modifier::DIM)
+        };
+        let lines: Vec<Line<'static>> = (0..size.div_ceil(2))
+            .map(|row| {
+                let text: String = (0..size)
+                    .map(|x| {
+                        let top = crate::tui_features::synthetic_qr_module(x, row * 2, size);
+                        let bot = crate::tui_features::synthetic_qr_module(x, row * 2 + 1, size);
+                        match (top, bot) {
+                            (true, true) => '█',
+                            (true, false) => '▀',
+                            (false, true) => '▄',
+                            (false, false) => ' ',
+                        }
+                    })
+                    .collect();
+                Line::from(Span::styled(text, mosaic_style))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), qr_rect);
+    }
+
+    let label = shorten(button_label, usize::from(area.width));
+    let btn_w = width_u16(&label).min(area.width).max(1);
+    let halo_w = (btn_w + 2).min(area.width);
+    let halo_h: u16 = if area.height >= 3 { 3 } else { 1 };
+    let halo_rect = centered_fixed(halo_w, halo_h, area);
+    frame.render_widget(Block::default().style(base), halo_rect);
+
+    let btn_rect = centered_fixed(btn_w, 1, area);
+    let hovered = state.is_hovered(btn_rect, button_action);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            label,
+            pill_style(button_tone, hovered),
+        ))),
+        btn_rect,
+    );
+    state.register_button(btn_rect, button_action);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Rendering: Wallet
 // ---------------------------------------------------------------------------------------------
@@ -16873,29 +17456,40 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
             ],
         ));
         let transparent = state.wallet_transparent.as_ref();
+        let masked_flux = crate::tui_features::MASKED_FLUX;
         stack.push(kv_line(
             "Transparent",
             label_w,
             vec![
                 Span::styled(
-                    format!(
-                        "{} FLUX",
-                        fmt_opt_amount(transparent.map(|bucket| bucket.confirmed))
-                    ),
+                    if state.privacy_mode {
+                        masked_flux.to_string()
+                    } else {
+                        format!(
+                            "{} FLUX",
+                            fmt_opt_amount(transparent.map(|bucket| bucket.confirmed))
+                        )
+                    },
                     fg_bold(theme.accent),
                 ),
                 Span::styled(
-                    format!(
-                        " · unconfirmed {} · immature {} · watch-only {}",
-                        fmt_opt_amount(transparent.map(|bucket| bucket.unconfirmed)),
-                        fmt_opt_amount(transparent.map(|bucket| bucket.immature)),
-                        fmt_opt_amount(
-                            state
-                                .wallet_transparent_watchonly
-                                .as_ref()
-                                .map(|bucket| bucket.confirmed)
-                        ),
-                    ),
+                    if state.privacy_mode {
+                        format!(
+                            " · unconfirmed {masked_flux} · immature {masked_flux} · watch-only {masked_flux}"
+                        )
+                    } else {
+                        format!(
+                            " · unconfirmed {} · immature {} · watch-only {}",
+                            fmt_opt_amount(transparent.map(|bucket| bucket.unconfirmed)),
+                            fmt_opt_amount(transparent.map(|bucket| bucket.immature)),
+                            fmt_opt_amount(
+                                state
+                                    .wallet_transparent_watchonly
+                                    .as_ref()
+                                    .map(|bucket| bucket.confirmed)
+                            ),
+                        )
+                    },
                     style_muted(),
                 ),
             ],
@@ -16905,13 +17499,21 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
             label_w,
             vec![
                 Span::styled(
-                    format!("{} FLUX", fmt_opt_amount(state.wallet_sapling_spendable)),
+                    if state.privacy_mode {
+                        masked_flux.to_string()
+                    } else {
+                        format!("{} FLUX", fmt_opt_amount(state.wallet_sapling_spendable))
+                    },
                     fg_bold(theme.violet),
                 ),
                 Span::styled(
                     format!(
                         " · watch-only {} · {} notes · scanned to {}",
-                        fmt_opt_amount(state.wallet_sapling_watchonly),
+                        if state.privacy_mode {
+                            masked_flux.to_string()
+                        } else {
+                            fmt_opt_amount(state.wallet_sapling_watchonly)
+                        },
                         count(state.wallet_sapling_note_count),
                         state
                             .wallet_sapling_scan_height
@@ -17091,18 +17693,30 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             .map(WalletBalanceBucket::total)
             .unwrap_or(0);
         let balance = if row.kind.is_transparent() && (total != 0 || selected) {
-            crate::format_amount(i128::from(total))
+            if state.privacy_mode {
+                crate::tui_features::MASKED_FLUX.to_string()
+            } else {
+                crate::format_amount(i128::from(total))
+            }
         } else {
             String::new()
         };
         let balance_w = text_width(&balance);
         let budget = width.saturating_sub(2 + KIND_W + 1 + balance_w + 1);
-        let raw_label = row
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|label| !label.is_empty());
-        let addr_w = text_width(&row.address);
+        let display_addr = if state.privacy_mode {
+            crate::tui_features::mask_address(&row.address)
+        } else {
+            row.address.clone()
+        };
+        let raw_label = if state.privacy_mode {
+            None
+        } else {
+            row.label
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+        };
+        let addr_w = text_width(&display_addr);
         let label = match raw_label {
             // Room beside the full address: the label shrinks, the address never does.
             Some(text) if budget >= addr_w + 5 => {
@@ -17120,7 +17734,7 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             }
             None => String::new(),
         };
-        let address = shorten_middle(&row.address, budget.saturating_sub(text_width(&label)));
+        let address = shorten_middle(&display_addr, budget.saturating_sub(text_width(&label)));
         let pad = budget.saturating_sub(text_width(&address) + text_width(&label));
         let line = Line::from(vec![
             Span::styled(if selected { "▸ " } else { "  " }, style_key()),
@@ -17210,16 +17824,18 @@ fn draw_wallet_txs(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     {
         let index = start + offset;
         let is_selected = index == selected && focused;
+        let txid_display = if state.privacy_mode {
+            crate::tui_features::MASKED_ID.to_string()
+        } else {
+            shorten_middle(&stats::hash256_to_hex(&entry.txid), txid_w)
+        };
         let line = Line::from(vec![
             Span::styled(if is_selected { "▸ " } else { "  " }, style_key()),
             Span::styled(
                 pad_right(&format_age(now.saturating_sub(entry.received_at)), 6),
                 style_muted(),
             ),
-            Span::styled(
-                shorten_middle(&stats::hash256_to_hex(&entry.txid), txid_w),
-                style_text(),
-            ),
+            Span::styled(txid_display, style_text()),
         ]);
         let hovered = state.hovered_button == Some(UiButtonAction::WalletSelectTx(index));
         lines.push(if is_selected {
@@ -17266,8 +17882,29 @@ fn draw_wallet_receive_qr(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect
         );
         return;
     };
-    state.register_button(area, UiButtonAction::WalletExpandQr);
     let [label, qr] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    if state.privacy_mode {
+        render_lines(
+            frame,
+            label,
+            vec![centered_line(
+                shorten("Hidden in Privacy Mode (Shift+P)", label.width as usize),
+                style_muted(),
+            )],
+            style_panel(),
+        );
+        draw_dimmed_qr_placeholder(
+            frame,
+            state,
+            qr,
+            "[ Privacy Mode (P) ]",
+            UiButtonAction::TogglePrivacyMode,
+            PillTone::Warning,
+            style_panel(),
+        );
+        return;
+    }
+    state.register_button(area, UiButtonAction::WalletExpandQr);
     render_lines(
         frame,
         label,
@@ -17381,8 +18018,16 @@ fn draw_wallet_coin_control(frame: Frame<'_, '_>, state: &mut TuiState, area: Re
 
     if header_rows > 0 {
         let health = &state.wallet_utxo_health;
-        let spendable_str = format_compact_flux(health.spendable_balance_zat);
-        let locked_str = format_compact_flux(health.locked_balance_zat);
+        let spendable_str = if state.privacy_mode {
+            crate::tui_features::MASKED_FLUX.to_string()
+        } else {
+            format!("{} FLUX", format_compact_flux(health.spendable_balance_zat))
+        };
+        let locked_str = if state.privacy_mode {
+            crate::tui_features::MASKED_FLUX.to_string()
+        } else {
+            format!("{} FLUX", format_compact_flux(health.locked_balance_zat))
+        };
         let locked_style = if health.locked_count > 0 {
             style_warn()
         } else {
@@ -17397,10 +18042,10 @@ fn draw_wallet_coin_control(frame: Frame<'_, '_>, state: &mut TuiState, area: Re
         let meter_rect = Rect::new(header_area.x, header_area.y, header_area.width, 1);
         let meter_line = Line::from(vec![
             Span::styled("Spendable ", style_muted()),
-            Span::styled(format!("{spendable_str} FLUX"), fg_bold(theme.success)),
+            Span::styled(spendable_str, fg_bold(theme.success)),
             Span::styled(" · Locked/Collateral ", style_muted()),
             Span::styled(
-                format!("{locked_str} FLUX ({})", health.locked_count),
+                format!("{locked_str} ({})", health.locked_count),
                 locked_style,
             ),
             Span::styled(" · Dust UTXOs ", style_muted()),
@@ -17428,11 +18073,13 @@ fn draw_wallet_coin_control(frame: Frame<'_, '_>, state: &mut TuiState, area: Re
             );
             let (selected_count, selected_total) = state.wallet_selected_inputs_summary();
             if selected_count > 0 {
+                let selected_flux = if state.privacy_mode {
+                    crate::tui_features::MASKED_FLUX.to_string()
+                } else {
+                    format!("{} FLUX", format_compact_flux(selected_total))
+                };
                 row.text(
-                    format!(
-                        "Selected: {selected_count} ({} FLUX) ",
-                        format_compact_flux(selected_total)
-                    ),
+                    format!("Selected: {selected_count} ({selected_flux}) "),
                     fg_bold(theme.success),
                 );
                 row.pill(
@@ -17488,7 +18135,11 @@ fn draw_wallet_coin_control(frame: Frame<'_, '_>, state: &mut TuiState, area: Re
         let is_selected_input = state.wallet_selected_inputs.contains(&key);
         let is_locked = row.lock_reason.is_some();
 
-        let amount_text = format!("{} FLUX", format_compact_flux(row.value_zat));
+        let amount_text = if state.privacy_mode {
+            crate::tui_features::MASKED_FLUX.to_string()
+        } else {
+            format!("{} FLUX", format_compact_flux(row.value_zat))
+        };
         let amount_col_w = if width >= 72 { 15 } else { 12 };
         let amount_padded = pad_left(&shorten(&amount_text, amount_col_w), amount_col_w);
         let conf_text = if row.confirmations <= 0 {
@@ -17525,7 +18176,14 @@ fn draw_wallet_coin_control(frame: Frame<'_, '_>, state: &mut TuiState, area: Re
         let fixed_left = 2 + amount_col_w + 1 + 6 + 1;
         let addr_budget = width.saturating_sub(fixed_left + badge_width + 1);
         let short_addr = if addr_budget >= 6 {
-            shorten_middle(&row.address, addr_budget)
+            if state.privacy_mode {
+                shorten(
+                    &crate::tui_features::mask_address(&row.address),
+                    addr_budget,
+                )
+            } else {
+                shorten_middle(&row.address, addr_budget)
+            }
         } else {
             String::new()
         };
@@ -17612,15 +18270,20 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let relay_kind = ssp_relay_kind_label(&relay);
     let public_relay = is_public_ssp_relay(&relay);
     let paired = vault.as_ref().is_some_and(|vault| vault.is_paired_flux());
-    let awaiting_confirm = vault
+    let awaiting_wk_confirm = vault
         .as_ref()
         .is_some_and(|vault| vault.is_paired_identity() && !vault.wk_identity_confirmed);
+    let awaiting_flux_confirm = vault
+        .as_ref()
+        .is_some_and(|vault| vault.is_awaiting_flux_confirmation());
+    let awaiting_confirm = awaiting_wk_confirm || awaiting_flux_confirm;
     let pending = state.ssp_pending_tx.clone();
     let (badge, badge_style) = match vault.as_ref() {
         None => ("○ NOT INITIALIZED", style_muted()),
         Some(_) if pending.is_some() => ("◐ AWAITING PHONE APPROVAL", style_warn()),
         Some(vault) if vault.is_paired_flux() => ("● PAIRED · 2-of-2 READY", style_ok()),
-        Some(_) if awaiting_confirm => ("⚠ VERIFY FINGERPRINT (V/X)", style_warn()),
+        Some(_) if awaiting_wk_confirm => ("⚠ VERIFY FINGERPRINT (V/X)", style_warn()),
+        Some(_) if awaiting_flux_confirm => ("⚠ VERIFY FLUX ADDR #0 (V/X)", style_warn()),
         Some(vault) if vault.is_paired_identity() => {
             ("◐ IDENTITY PAIRED · FLUX KEY PENDING", style_warn())
         }
@@ -17639,7 +18302,12 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         let mut status = vec![Span::styled(badge, badge_style)];
         if let Some(balance) = state.ssp_balance_zat {
             status.push(Span::styled(" · ", style_muted()));
-            status.push(Span::styled(fmt_flux(balance), fg_bold(theme.success)));
+            let bal_str = if state.privacy_mode {
+                crate::tui_features::MASKED_FLUX.to_string()
+            } else {
+                fmt_flux(balance)
+            };
+            status.push(Span::styled(bal_str, fg_bold(theme.success)));
         }
         stack.push(kv_line("Status", label_w, status));
         stack.push(kv_line(
@@ -17741,13 +18409,23 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         let (label, text, style) = match pending.as_ref() {
             Some(pending) => (
                 "Phone",
-                format!(
-                    "approve in your SSP Key app: {} (fee {}) → {} · {}s",
-                    fmt_flux(pending.amount_zat),
-                    crate::format_amount(i128::from(pending.fee_zat)),
-                    shorten_middle(&pending.to_address, 16),
-                    pending.started_at.elapsed().as_secs(),
-                ),
+                if state.privacy_mode {
+                    format!(
+                        "approve in your SSP Key app: {} (fee {}) → {} · {}s",
+                        crate::tui_features::MASKED_FLUX,
+                        crate::tui_features::MASKED_SHORT,
+                        crate::tui_features::mask_address(&pending.to_address),
+                        pending.started_at.elapsed().as_secs(),
+                    )
+                } else {
+                    format!(
+                        "approve in your SSP Key app: {} (fee {}) → {} · {}s",
+                        fmt_flux(pending.amount_zat),
+                        crate::format_amount(i128::from(pending.fee_zat)),
+                        shorten_middle(&pending.to_address, 16),
+                        pending.started_at.elapsed().as_secs(),
+                    )
+                },
                 style_warn(),
             ),
             None if paired => (
@@ -17800,7 +18478,7 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         .areas(lower);
         let [identity, list] =
             Layout::vertical([Constraint::Length(9), Constraint::Min(0)]).areas(left);
-        draw_ssp_identity(frame, vault.as_ref(), identity);
+        draw_ssp_identity(frame, state, vault.as_ref(), identity);
         draw_ssp_addresses(frame, state, &addresses, vault.is_some(), list);
         draw_ssp_qr(frame, state, vault.as_ref(), right);
     } else {
@@ -17808,13 +18486,18 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         let [identity, list] =
             Layout::vertical([Constraint::Length(identity_rows), Constraint::Min(0)]).areas(lower);
         if identity_rows > 0 {
-            draw_ssp_identity(frame, vault.as_ref(), identity);
+            draw_ssp_identity(frame, state, vault.as_ref(), identity);
         }
         draw_ssp_addresses(frame, state, &addresses, vault.is_some(), list);
     }
 }
 
-fn draw_ssp_identity(frame: Frame<'_, '_>, vault: Option<&crate::ssp::SspVaultState>, area: Rect) {
+fn draw_ssp_identity(
+    frame: Frame<'_, '_>,
+    state: &TuiState,
+    vault: Option<&crate::ssp::SspVaultState>,
+    area: Rect,
+) {
     let theme = th();
     let block = panel_block("Identity & Pairing");
     let inner = block.inner(area);
@@ -17850,6 +18533,77 @@ fn draw_ssp_identity(frame: Frame<'_, '_>, vault: Option<&crate::ssp::SspVaultSt
             Span::styled(format!("○ {todo_text}"), style_text())
         }
     };
+    let is_pairing = !vault.is_paired_flux();
+    let redact_identity = state.privacy_mode || (is_pairing && !state.ssp_pairing_qr_revealed);
+    let wallet_id_span = if state.privacy_mode {
+        Span::styled(
+            shorten(crate::tui_features::MASKED_ID, value_w),
+            style_muted(),
+        )
+    } else if is_pairing && !state.ssp_pairing_qr_revealed {
+        Span::styled(shorten("hidden (press v to show)", value_w), style_muted())
+    } else {
+        Span::styled(
+            shorten_middle(&vault.wallet_identity, value_w),
+            style_accent(),
+        )
+    };
+    let paired_key_span = match vault.wk_identity.as_deref() {
+        Some(identity) if !vault.wk_identity_confirmed => {
+            if state.privacy_mode {
+                Span::styled(
+                    shorten("VERIFY: •••• (Privacy Mode on)", value_w),
+                    style_warn(),
+                )
+            } else if !state.ssp_pairing_qr_revealed {
+                Span::styled(
+                    shorten("VERIFY: hidden (press v to verify)", value_w),
+                    style_warn(),
+                )
+            } else {
+                Span::styled(format!("VERIFY: {identity}"), style_warn())
+            }
+        }
+        Some(identity) => {
+            if redact_identity {
+                Span::styled(
+                    shorten(crate::tui_features::MASKED_ID, value_w),
+                    style_muted(),
+                )
+            } else {
+                Span::styled(shorten_middle(identity, value_w), style_ok())
+            }
+        }
+        None => Span::styled("pending phone scan", style_warn()),
+    };
+    let step2_span = if vault.is_paired_flux() {
+        step(true, "Flux 2-of-2 key synced", "")
+    } else if vault.is_awaiting_flux_confirmation() {
+        let pending_addr = vault
+            .pending_flux_address_0(state.network)
+            .ok()
+            .flatten()
+            .map(|a| a.address)
+            .unwrap_or_else(|| "-".to_string());
+        if state.privacy_mode {
+            Span::styled(
+                shorten("VERIFY Flux #0: •••• (Privacy Mode on)", value_w),
+                style_warn(),
+            )
+        } else if !state.ssp_pairing_qr_revealed {
+            Span::styled(
+                shorten("VERIFY Flux #0: hidden (press v to verify)", value_w),
+                style_warn(),
+            )
+        } else {
+            Span::styled(
+                format!("VERIFY Flux #0: {pending_addr} (Shift+V/X)"),
+                style_warn(),
+            )
+        }
+    } else {
+        step(false, "", "scan the Step 2 QR or press N to sync")
+    };
     let lines = vec![
         kv_line(
             "Path",
@@ -17859,25 +18613,8 @@ fn draw_ssp_identity(frame: Frame<'_, '_>, vault: Option<&crate::ssp::SspVaultSt
                 style_text(),
             )],
         ),
-        kv_line(
-            "Wallet ID",
-            label_w,
-            vec![Span::styled(
-                shorten_middle(&vault.wallet_identity, value_w),
-                style_accent(),
-            )],
-        ),
-        kv_line(
-            "Paired key",
-            label_w,
-            vec![match vault.wk_identity.as_deref() {
-                Some(identity) if !vault.wk_identity_confirmed => {
-                    Span::styled(format!("VERIFY: {identity}"), style_warn())
-                }
-                Some(identity) => Span::styled(shorten_middle(identity, value_w), style_ok()),
-                None => Span::styled("pending phone scan", style_warn()),
-            }],
-        ),
+        kv_line("Wallet ID", label_w, vec![wallet_id_span]),
+        kv_line("Paired key", label_w, vec![paired_key_span]),
         kv_line(
             "Step 1",
             label_w,
@@ -17891,15 +18628,7 @@ fn draw_ssp_identity(frame: Frame<'_, '_>, vault: Option<&crate::ssp::SspVaultSt
                 },
             )],
         ),
-        kv_line(
-            "Step 2",
-            label_w,
-            vec![step(
-                vault.is_paired_flux(),
-                "Flux 2-of-2 key synced",
-                "scan the Step 2 QR or press N to sync",
-            )],
-        ),
+        kv_line("Step 2", label_w, vec![step2_span]),
         kv_line(
             "Self-host",
             label_w,
@@ -17960,10 +18689,15 @@ fn draw_ssp_addresses(
     for (offset, (address_index, address)) in addresses.iter().skip(start).take(view).enumerate() {
         let index = start + offset;
         let is_selected = index == selected;
+        let addr_display = if state.privacy_mode {
+            shorten(&crate::tui_features::mask_address(address), address_w)
+        } else {
+            shorten_middle(address, address_w)
+        };
         let line = Line::from(vec![
             Span::styled(if is_selected { "▸ " } else { "  " }, style_key()),
             Span::styled(pad_right(&format!("#{address_index}"), 7), style_muted()),
-            Span::styled(shorten_middle(address, address_w), style_text()),
+            Span::styled(addr_display, style_text()),
         ]);
         let hovered = state.hovered_button == Some(UiButtonAction::SspSelectAddress(index));
         lines.push(if is_selected {
@@ -18009,26 +18743,89 @@ fn draw_ssp_qr(
         );
         return;
     };
-    state.register_button(area, UiButtonAction::WalletExpandQr);
-    let pairing =
-        vault.is_some_and(|vault| !vault.is_paired_flux()) && state.ssp_pending_tx.is_none();
+    let pairing = vault.is_some_and(|vault| !vault.is_paired_flux() || state.ssp_qr_step <= 1)
+        && !(state.ssp_qr_step == 3 && state.ssp_pending_tx.is_some());
     let [label, qr] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-    render_lines(
-        frame,
-        label,
-        vec![if pairing {
-            centered_line(
+    if state.privacy_mode {
+        render_lines(
+            frame,
+            label,
+            vec![centered_line(
+                shorten("Hidden in Privacy Mode (Shift+P)", label.width as usize),
+                style_muted(),
+            )],
+            style_panel(),
+        );
+        draw_dimmed_qr_placeholder(
+            frame,
+            state,
+            qr,
+            "[ Privacy Mode (P) ]",
+            UiButtonAction::TogglePrivacyMode,
+            PillTone::Warning,
+            style_panel(),
+        );
+        return;
+    }
+    if pairing && !state.ssp_pairing_qr_revealed {
+        render_lines(
+            frame,
+            label,
+            vec![centered_line(
                 shorten(
-                    "⚠ Private pairing QR: scan with your own phone only",
+                    "⚠ Private pairing QR hidden · press v to reveal",
                     label.width as usize,
                 ),
                 style_warn(),
-            )
-        } else {
-            centered_line(shorten_middle(&payload, label.width as usize), style_key())
-        }],
-        style_panel(),
-    );
+            )],
+            style_panel(),
+        );
+        draw_dimmed_qr_placeholder(
+            frame,
+            state,
+            qr,
+            "[ Show Pairing QR (v) ]",
+            UiButtonAction::SspTogglePairingQrReveal,
+            PillTone::Primary,
+            style_panel(),
+        );
+        return;
+    }
+    state.register_button(qr, UiButtonAction::WalletExpandQr);
+    if pairing {
+        let mut row = PillRow::new(label);
+        let hide_label = "[ Hide (v) ]";
+        let warn_budget = (label.width as usize).saturating_sub(hide_label.len() + 3);
+        if warn_budget >= 8 {
+            row.text(
+                format!(
+                    "{} ",
+                    shorten(
+                        "⚠ Private pairing QR: scan with your phone only",
+                        warn_budget
+                    )
+                ),
+                style_warn(),
+            );
+        }
+        row.pill(
+            state,
+            hide_label,
+            UiButtonAction::SspTogglePairingQrReveal,
+            PillTone::Normal,
+        );
+        frame.render_widget(Paragraph::new(row.line()).style(style_panel()), label);
+    } else {
+        render_lines(
+            frame,
+            label,
+            vec![centered_line(
+                shorten_middle(&payload, label.width as usize),
+                style_key(),
+            )],
+            style_panel(),
+        );
+    }
     draw_qr_fitted(frame, qr, &payload, true, style_panel());
 }
 
@@ -18081,13 +18878,24 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     if inner.width >= 20 && inner.height > 0 {
         let label_w = 9usize;
         let mut stack = RowStack::new(inner);
-        let mut balance = vec![Span::styled(fmt_flux(confirmed), fg_bold(theme.success))];
+        let mut balance = vec![Span::styled(
+            if state.privacy_mode {
+                crate::tui_features::MASKED_FLUX.to_string()
+            } else {
+                fmt_flux(confirmed)
+            },
+            fg_bold(theme.success),
+        )];
         if unconfirmed > 0 {
             balance.push(Span::styled(
-                format!(
-                    " (+{} pending)",
-                    crate::format_amount(i128::from(unconfirmed))
-                ),
+                if state.privacy_mode {
+                    format!(" (+{} pending)", crate::tui_features::MASKED_FLUX)
+                } else {
+                    format!(
+                        " (+{} pending)",
+                        crate::format_amount(i128::from(unconfirmed))
+                    )
+                },
                 fg(theme.warning),
             ));
         }
@@ -18367,6 +19175,11 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
         } else {
             ("LOCKED", style_ok())
         };
+        let row_addr = if state.privacy_mode {
+            shorten(&crate::tui_features::mask_address(&row.address), addr_w)
+        } else {
+            shorten_middle(&row.address, addr_w)
+        };
         let line = Line::from(vec![
             Span::styled(
                 if is_selected { "▸ " } else { "  " },
@@ -18377,10 +19190,7 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
                 },
             ),
             Span::styled(pad_right(kind_str, 10), kind_style),
-            Span::styled(
-                pad_right(&shorten_middle(&row.address, addr_w), addr_w + 1),
-                style_text(),
-            ),
+            Span::styled(pad_right(&row_addr, addr_w + 1), style_text()),
             Span::styled(
                 pad_right(&shorten(&row.countdown_label, 17), 18),
                 if row.expired {
@@ -18408,12 +19218,17 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             dlines.push(Line::from(Span::styled("─".repeat(w), fg(theme.border))));
             if let Some(alert) = sel.active_alert.as_ref() {
                 let safe_msg = sanitize_terminal_text(&alert.message);
+                let shown_txid = if state.privacy_mode {
+                    crate::tui_features::MASKED_ID.to_string()
+                } else {
+                    shorten_middle(&alert.txid, 18)
+                };
                 dlines.push(Line::from(Span::styled(
                     shorten(
                         &format!(
                             "! ALARM: {} spend tx {} detected ({safe_msg})",
                             alert.branch.as_str(),
-                            shorten_middle(&alert.txid, 18),
+                            shown_txid,
                         ),
                         w,
                     ),
@@ -18426,13 +19241,21 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
                     style_warn(),
                 )));
             }
-            let safe_label = sel
-                .label
-                .as_deref()
-                .map(sanitize_terminal_text)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(" [{s}]"))
-                .unwrap_or_default();
+            let safe_label = if state.privacy_mode {
+                String::new()
+            } else {
+                sel.label
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default()
+            };
+            let shown_vault_addr = if state.privacy_mode {
+                crate::tui_features::mask_address(&sel.address)
+            } else {
+                sanitize_terminal_text(&sel.address)
+            };
             let lock_mode = match sel.locktime_kind {
                 crate::pq_timelock::LocktimeKind::BlockHeight => "height",
                 crate::pq_timelock::LocktimeKind::UnixTimestamp => "unix",
@@ -18447,7 +19270,7 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
                 vec![
                     Span::styled(
                         shorten(
-                            &format!("{}{safe_label}", sanitize_terminal_text(&sel.address)),
+                            &format!("{shown_vault_addr}{safe_label}"),
                             w.saturating_sub(30),
                         ),
                         style_value(),
@@ -18528,7 +19351,9 @@ fn draw_pq_inventory(
         let is_selected = position == selected_pos;
         let balance = state.pq_balance_for(&record.address);
         let (badge, badge_style) = pq_vault_badge(record);
-        let amount = if balance.unconfirmed_zat > 0 && balance.confirmed_zat == 0 {
+        let amount = if state.privacy_mode {
+            crate::tui_features::MASKED_FLUX.to_string()
+        } else if balance.unconfirmed_zat > 0 && balance.confirmed_zat == 0 {
             format!(
                 "{}*",
                 crate::format_amount(i128::from(balance.unconfirmed_zat))
@@ -18544,7 +19369,11 @@ fn draw_pq_inventory(
             style_muted()
         };
         let budget = width.saturating_sub(2 + 6 + text_width(&amount) + 1);
-        let address = shorten_middle(&record.address, budget);
+        let address = if state.privacy_mode {
+            shorten(&crate::tui_features::mask_address(&record.address), budget)
+        } else {
+            shorten_middle(&record.address, budget)
+        };
         let pad = budget.saturating_sub(text_width(&address));
         let line = Line::from(vec![
             Span::styled(if is_selected { "▸ " } else { "  " }, style_key()),
@@ -18614,7 +19443,11 @@ fn draw_pq_details(
         label_w,
         vec![
             Span::styled(
-                fmt_flux(balance.confirmed_zat),
+                if state.privacy_mode {
+                    crate::tui_features::MASKED_FLUX.to_string()
+                } else {
+                    fmt_flux(balance.confirmed_zat)
+                },
                 if balance.confirmed_zat > 0 {
                     fg_bold(theme.success)
                 } else {
@@ -18623,11 +19456,19 @@ fn draw_pq_details(
             ),
             Span::styled(
                 if balance.unconfirmed_zat > 0 {
-                    format!(
-                        " (+{} unconfirmed) · {} UTXO",
-                        crate::format_amount(i128::from(balance.unconfirmed_zat)),
-                        balance.utxo_count
-                    )
+                    if state.privacy_mode {
+                        format!(
+                            " (+{} unconfirmed) · {} UTXO",
+                            crate::tui_features::MASKED_FLUX,
+                            balance.utxo_count
+                        )
+                    } else {
+                        format!(
+                            " (+{} unconfirmed) · {} UTXO",
+                            crate::format_amount(i128::from(balance.unconfirmed_zat)),
+                            balance.utxo_count
+                        )
+                    }
                 } else {
                     format!(" · {} UTXO", balance.utxo_count)
                 },
@@ -18647,7 +19488,14 @@ fn draw_pq_details(
         lines.push(kv_line(
             "Spend tx",
             label_w,
-            vec![Span::styled(shorten_middle(txid, value_w), style_muted())],
+            vec![Span::styled(
+                if state.privacy_mode {
+                    shorten(crate::tui_features::MASKED_ID, value_w)
+                } else {
+                    shorten_middle(txid, value_w)
+                },
+                style_muted(),
+            )],
         ));
     } else if record.archived {
         lines.push(kv_line(
@@ -18676,7 +19524,11 @@ fn draw_pq_details(
         "Address",
         label_w,
         vec![Span::styled(
-            shorten_middle(&record.address, value_w),
+            if state.privacy_mode {
+                shorten(&crate::tui_features::mask_address(&record.address), value_w)
+            } else {
+                shorten_middle(&record.address, value_w)
+            },
             style_text(),
         )],
     ));
@@ -18704,7 +19556,14 @@ fn draw_pq_details(
         lines.push(kv_line(
             &format!("Commit {index}"),
             label_w,
-            vec![Span::styled(shorten_middle(commit, value_w), style_faint())],
+            vec![Span::styled(
+                if state.privacy_mode {
+                    shorten(crate::tui_features::MASKED_ID, value_w)
+                } else {
+                    shorten_middle(commit, value_w)
+                },
+                style_faint(),
+            )],
         ));
     }
     render_lines(frame, inner, lines, style_panel());
@@ -18760,8 +19619,29 @@ fn draw_pq_qr(
         );
         return;
     }
-    state.register_button(area, UiButtonAction::WalletExpandQr);
     let [label, qr] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    if state.privacy_mode {
+        render_lines(
+            frame,
+            label,
+            vec![centered_line(
+                shorten("Hidden in Privacy Mode (Shift+P)", label.width as usize),
+                style_muted(),
+            )],
+            style_panel(),
+        );
+        draw_dimmed_qr_placeholder(
+            frame,
+            state,
+            qr,
+            "[ Privacy Mode (P) ]",
+            UiButtonAction::TogglePrivacyMode,
+            PillTone::Warning,
+            style_panel(),
+        );
+        return;
+    }
+    state.register_button(area, UiButtonAction::WalletExpandQr);
     render_lines(
         frame,
         label,
@@ -19534,9 +20414,12 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     }
     let [body, actions] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-    let vault_path = crate::pq_vault::PqVaultStore::path_for(&state.data_dir)
-        .display()
-        .to_string();
+    let raw_vault_path = crate::pq_vault::PqVaultStore::path_for(&state.data_dir);
+    let vault_path = if state.privacy_mode {
+        crate::tui_features::abbreviate_home_path(&raw_vault_path)
+    } else {
+        raw_vault_path.display().to_string()
+    };
     let mut lines: Vec<Line<'static>> = Vec::new();
     let buttons: Vec<(&str, UiButtonAction, PillTone)>;
 
@@ -19715,8 +20598,13 @@ fn draw_wallet_pq_recover_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     }
     let areas = modal_areas(inner);
     let body_w = areas.body.width as usize;
-    let seed = state.pq_recover_seed_input.clone();
+    let seed = Zeroizing::new((*state.pq_recover_seed_input).clone());
     let words = seed.split_whitespace().count();
+    let display_seed = if state.privacy_mode && !seed.is_empty() {
+        Zeroizing::new("•".repeat(seed.chars().count()))
+    } else {
+        Zeroizing::new((*seed).clone())
+    };
     let mut stack = RowStack::new(areas.body);
     stack.push(modal_note(
         "Rebuilds deterministic 1-of-1 and 2-of-2 vaults (keys and preimages) from a seed.",
@@ -19735,7 +20623,7 @@ fn draw_wallet_pq_recover_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         style_muted(),
     ));
     stack.blank();
-    push_form_field(&mut stack, state, "Seed", &seed, true, 0, "");
+    push_form_field(&mut stack, state, "Seed", &display_seed, true, 0, "");
     stack.push(kv_line(
         "",
         FORM_LABEL_W,
@@ -20268,7 +21156,12 @@ fn build_log_rows(state: &TuiState, width: usize) -> LogRows {
         if (view.level as u8) > min_level {
             continue;
         }
-        let msg = sanitize_log_message(view.msg);
+        let sanitized = sanitize_log_message(view.msg);
+        let msg = if state.privacy_mode {
+            crate::tui_features::redact_home_in_text(&sanitized)
+        } else {
+            sanitized
+        };
         let matches = match needle {
             Some(needle) => {
                 let matches = find_ascii_ci(&msg, needle);
@@ -21826,8 +22719,8 @@ mod tests {
             "Flux pairing must stay blocked until operator confirms TOFU wkIdentity fingerprint"
         );
 
-        // Operator confirms the wkIdentity fingerprint (key `v`), which persists confirmation and
-        // automatically triggers the Flux sync poll to complete pairing.
+        // Operator confirms the wkIdentity fingerprint (Shift+V), which persists confirmation and
+        // automatically triggers the Flux sync poll to fetch the Flux cosigner xpub in TOFU mode.
         let ops = env.ops();
         tui_ssp_confirm_fingerprint(&mut state, Some(&ops));
         assert!(state.ssp_vault.as_ref().unwrap().wk_identity_confirmed);
@@ -21836,6 +22729,17 @@ mod tests {
             let _ = drain_ssp_async_events(&mut state, Some(&tui_init), None, &params);
             std::thread::sleep(Duration::from_millis(25));
         }
+        assert!(
+            state
+                .ssp_vault
+                .as_ref()
+                .unwrap()
+                .is_awaiting_flux_confirmation(),
+            "Pass-2 Flux sync must require explicit Flux address #0 confirmation"
+        );
+        assert!(!state.ssp_vault.as_ref().unwrap().is_paired_flux());
+        // Operator confirms Flux 2-of-2 address #0 (Shift+V), completing pairing!
+        tui_ssp_confirm_fingerprint(&mut state, Some(&ops));
         assert!(state.ssp_vault.as_ref().unwrap().is_paired_flux());
         assert_eq!(state.ssp_qr_step, 2);
 
@@ -21846,6 +22750,7 @@ mod tests {
             fee_zat: 10_000,
             started_at: Instant::now(),
             offline_qr: "flux:0-0:deadbeef".to_string(),
+            proposal: None,
         });
         let approved_txid = "b".repeat(64);
         let approved = crate::ssp_relay::SspActionRecord {
@@ -22136,12 +23041,13 @@ mod tests {
             assert_eq!(text_width(footer), usize::from(width));
         }
 
-        // Attach mode learns about the proxy from the daemon's stats (`StatsSnapshot.proxy`).
+        // Attach mode learns privacy mode from the daemon's non-sensitive `StatsSnapshot.tor_active`
+        // flag while `/stats` JSON omits the underlying `proxy` endpoint string.
         let mut snapshot = sample_snapshot(0);
-        snapshot.proxy = Some("127.0.0.1:9050".to_string());
+        snapshot.tor_active = true;
         h.state.is_remote = true;
         h.state.update_snapshot(snapshot);
-        assert_eq!(h.state.proxy_endpoint().as_deref(), Some("127.0.0.1:9050"));
+        assert!(h.state.privacy_mode_active());
         for width in [80u16, 120, 160] {
             let text = h.render(width, 32);
             let header = text.lines().next().expect("header row");
@@ -22149,19 +23055,26 @@ mod tests {
             assert!(header.contains("SYNCED"));
         }
 
-        // The stats JSON round-trips the field, and older daemons without it still parse.
+        // The stats JSON omits `proxy`, round-trips `tor_active`, and older daemons without it still parse.
         let json = sample_snapshot(0).to_json();
+        assert!(!json.contains("\"proxy\""));
         let parsed: StatsSnapshot = serde_json::from_str(&json).expect("parse stats json");
         assert_eq!(parsed.proxy, None);
+        assert!(!parsed.tor_active);
         let mut with_proxy = sample_snapshot(0);
         with_proxy.proxy = Some("127.0.0.1:9150".to_string());
+        let with_proxy_json = with_proxy.to_json();
+        assert!(!with_proxy_json.contains("127.0.0.1:9150"));
+        assert!(!with_proxy_json.contains("\"proxy\""));
         let parsed: StatsSnapshot =
-            serde_json::from_str(&with_proxy.to_json()).expect("parse stats json");
-        assert_eq!(parsed.proxy.as_deref(), Some("127.0.0.1:9150"));
-        let legacy = json.replace(",\"proxy\":null", "");
-        assert!(!legacy.contains("proxy"));
+            serde_json::from_str(&with_proxy_json).expect("parse stats json");
+        assert_eq!(parsed.proxy, None);
+        assert!(parsed.tor_active);
+        let legacy = json.replace(",\"tor_active\":false", "");
+        assert!(!legacy.contains("tor_active"));
         let parsed: StatsSnapshot = serde_json::from_str(&legacy).expect("parse legacy json");
         assert_eq!(parsed.proxy, None);
+        assert!(!parsed.tor_active);
     }
 
     #[test]
@@ -22575,9 +23488,16 @@ mod tests {
         // Seed recovery: a phrase pasted across lines keeps its word boundaries.
         tui_pq_open_recover_modal(&mut h.state);
         h.paste("abandon ability\r\nable   about\n");
-        assert_eq!(h.state.pq_recover_seed_input, "abandon ability able about ");
+        assert_eq!(
+            h.state.pq_recover_seed_input.as_str(),
+            "abandon ability able about "
+        );
         h.key(KeyCode::Esc);
-        assert_eq!(h.state.pq_recover_seed_input, "", "closing wipes the seed");
+        assert_eq!(
+            h.state.pq_recover_seed_input.as_str(),
+            "",
+            "closing wipes the seed"
+        );
 
         // Command palette and log search.
         h.state.open_palette();
@@ -23349,6 +24269,7 @@ mod tests {
         // A lock acquired after the confirmation opened is still honored.
         let late = h.root.join("data-late");
         fs::create_dir_all(&late).expect("create data-late");
+        fs::write(late.join("flux.conf"), "mainnet=1\n").expect("write late marker");
         let late = canonical(&late);
         h.action(UiButtonAction::SetupRescan);
         select(&mut h, &late);
@@ -24315,6 +25236,7 @@ mod tests {
         // 2. Typed delete confirmation isolates pointer/wheel events on the dataset list.
         let sibling = h.root.join("data-sibling");
         fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("flux.conf"), "mainnet=1\n").unwrap();
         let canonical_sibling = fs::canonicalize(&sibling).unwrap();
         h.state.setup_open = true;
         {
@@ -24925,6 +25847,8 @@ mod tests {
             tx_lock_time: 2_000_000,
             vault_locktime: 2_000_000,
             fee_zat: 10_000,
+            confirmed: false,
+            block_height: None,
             message: "Hot key spend detected in mempool".to_string(),
         };
         h.state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
@@ -25023,5 +25947,532 @@ mod tests {
         assert!(h.state.tx_sim_hex_input.is_empty());
         h.key(KeyCode::Esc);
         assert_eq!(h.state.wallet_modal, None);
+    }
+
+    #[test]
+    fn tui_ssp_pairing_qr_dimmed_by_default_toggles_and_auto_hides() {
+        let mut h = Harness::new("ssp-dimmed-qr");
+        populate(&mut h.state, 0);
+        h.state.set_screen(Screen::Wallet);
+        h.state.set_wallet_mode(WalletMode::SspMultisig);
+        let mut vault = crate::ssp::SspVaultState::from_seed(&[0x33; 32], None).unwrap();
+        let phone = crate::ssp::SspVaultState::from_seed(&[0x44; 32], None).unwrap();
+        let wk_id = vault.pair_btc_key_xpub(&phone.wallet_btc_xpub).unwrap();
+        vault.wk_identity_confirmed = false;
+        // Paired identity awaiting TOFU confirmation, Flux not yet paired -> still pairing.
+        assert!(vault.is_paired_identity() && !vault.wk_identity_confirmed);
+        assert!(!vault.is_paired_flux());
+        let wallet_id = vault.wallet_identity.clone();
+        h.state.ssp_vault = Some(vault);
+        h.state.ssp_qr_step = 0;
+
+        // Default: hidden, dimmed placeholder + Show Pairing QR button, Wallet ID & TOFU key redacted.
+        assert!(!h.state.ssp_pairing_qr_revealed);
+        let hidden_frame = h.render(160, 44);
+        assert!(hidden_frame.contains("[ Show Pairing QR (v) ]"));
+        assert!(hidden_frame.contains("hidden (press v to show)"));
+        assert!(hidden_frame.contains("VERIFY: hidden (press v to verify)"));
+        assert!(!hidden_frame.contains(&wallet_id[..12]));
+        assert!(!hidden_frame.contains(&wk_id[..12]));
+
+        // Step 2 pairing QR is also dimmed with the identical synthetic mosaic (zero real payload leakage).
+        let other_vault = crate::ssp::SspVaultState::from_seed(&[0x99; 32], None).unwrap();
+        let mut h_other = Harness::new("ssp-dimmed-qr-other");
+        populate(&mut h_other.state, 0);
+        h_other.state.set_screen(Screen::Wallet);
+        h_other.state.set_wallet_mode(WalletMode::SspMultisig);
+        h_other.state.ssp_vault = Some(other_vault);
+        h_other.state.ssp_qr_step = 1;
+        let step2_hidden = h_other.render(160, 44);
+        assert!(step2_hidden.contains("[ Show Pairing QR (v) ]"));
+        assert!(step2_hidden.contains("hidden (press v to show)"));
+        // Extract only the right-hand QR box area: synthetic mosaic rows match across distinct seeds.
+        let hidden_mosaic_lines: Vec<&str> = hidden_frame
+            .lines()
+            .filter(|line| line.contains("[ Show Pairing QR (v) ]") || line.contains("▀▀▀▀"))
+            .collect();
+        let step2_mosaic_lines: Vec<&str> = step2_hidden
+            .lines()
+            .filter(|line| line.contains("[ Show Pairing QR (v) ]") || line.contains("▀▀▀▀"))
+            .collect();
+        assert!(!hidden_mosaic_lines.is_empty());
+        assert_eq!(hidden_mosaic_lines.len(), step2_mosaic_lines.len());
+
+        // Pressing Enter / WalletExpandQr while hidden MUST NOT open the QR popup.
+        h.key(KeyCode::Enter);
+        assert!(!h.state.wallet_qr_expanded);
+        assert!(h
+            .state
+            .wallet_status
+            .as_deref()
+            .is_some_and(|s| s.contains("Pairing QR is hidden")));
+        h.action(UiButtonAction::WalletExpandQr);
+        assert!(!h.state.wallet_qr_expanded);
+
+        // Clicking the centered [ Show Pairing QR (v) ] button reveals the real QR, [ Hide (v) ],
+        // Wallet ID, and TOFU VERIFY: prompt.
+        let show_rect = h.button_rect(UiButtonAction::SspTogglePairingQrReveal);
+        h.click(show_rect.x + 1, show_rect.y);
+        assert!(h.state.ssp_pairing_qr_revealed);
+        let revealed_frame = h.render(160, 44);
+        assert!(revealed_frame.contains("[ Hide (v) ]"));
+        assert!(!revealed_frame.contains("[ Show Pairing QR (v) ]"));
+        assert!(revealed_frame.contains(&format!("VERIFY: {}", &wk_id[..16])));
+        assert!(revealed_frame.contains(&wallet_id[..8]));
+
+        // Once revealed, Enter opens the full-size QR popup.
+        h.key(KeyCode::Enter);
+        assert!(h.state.wallet_qr_expanded);
+        h.key(KeyCode::Esc);
+        assert!(!h.state.wallet_qr_expanded);
+
+        // Pressing `v` on the SSP subtab hides it again (does NOT jump to FluxNode tab).
+        h.key(KeyCode::Char('v'));
+        assert_eq!(h.state.screen, Screen::Wallet);
+        assert!(!h.state.ssp_pairing_qr_revealed);
+
+        // Auto-hide when switching tabs.
+        h.key(KeyCode::Char('v'));
+        assert!(h.state.ssp_pairing_qr_revealed);
+        h.state.set_screen(Screen::Monitor);
+        assert!(!h.state.ssp_pairing_qr_revealed);
+
+        // Auto-hide when switching wallet modes.
+        h.state.set_screen(Screen::Wallet);
+        h.state.set_wallet_mode(WalletMode::SspMultisig);
+        h.key(KeyCode::Char('v'));
+        assert!(h.state.ssp_pairing_qr_revealed);
+        h.state.set_wallet_mode(WalletMode::Standard);
+        assert!(!h.state.ssp_pairing_qr_revealed);
+
+        // Auto-hide when toggling Privacy Mode ON.
+        h.state.set_wallet_mode(WalletMode::SspMultisig);
+        h.key(KeyCode::Char('v'));
+        assert!(h.state.ssp_pairing_qr_revealed);
+        h.key(KeyCode::Char('P'));
+        assert!(h.state.privacy_mode);
+        assert!(!h.state.ssp_pairing_qr_revealed);
+    }
+
+    #[test]
+    fn tui_privacy_mode_masks_wallet_ssp_pq_watchtower_setup_and_logs() {
+        use crate::coin_control::{CollateralTier, CUMULUS_COLLATERAL_ZAT};
+        use crate::watchtower::{
+            FleetSummary, WatchAlertKind, WatchTier, WatchedNodeSnapshot, WatchtowerAlert,
+            WebhookStatusSnapshot,
+        };
+        use fluxd_fluxnode::storage::FluxnodeStatus;
+
+        let mut h = Harness::new("privacy-mode").with_setup();
+        populate(&mut h.state, 0);
+
+        // Pre-open sensitive reveal flags to verify Privacy Mode immediately resets all of them.
+        h.state.onion_revealed = true;
+        h.state.ssp_pairing_qr_revealed = true;
+        h.state.pq_seed_revealed = true;
+        if let Some(setup) = h.state.setup.as_mut() {
+            setup.show_pass = true;
+            setup.rpc_user = "secret_rpc_operator".to_string();
+        }
+
+        // Footer shows Privacy:off before toggling.
+        let off_frame = h.render(160, 44);
+        assert!(off_frame.contains("Privacy:off"));
+
+        // Click footer Privacy pill -> Privacy Mode ON, resets every reveal flag.
+        let priv_rect = h.button_rect(UiButtonAction::TogglePrivacyMode);
+        h.click(priv_rect.x + 1, priv_rect.y);
+        assert!(h.state.privacy_mode);
+        assert!(!h.state.onion_revealed);
+        assert!(!h.state.ssp_pairing_qr_revealed);
+        assert!(!h.state.pq_seed_revealed);
+        assert!(!h.state.setup.as_ref().unwrap().show_pass);
+
+        // Also verify Shift+P while a QR popup is open closes it immediately.
+        h.state.set_privacy_mode(false);
+        h.state.wallet_qr_expanded = true;
+        h.key(KeyCode::Char('P'));
+        assert!(h.state.privacy_mode);
+        assert!(!h.state.wallet_qr_expanded);
+
+        // 1. Standard Wallet: balances, addresses, txids, Coin Control UTXOs, and Receive QR masked.
+        h.state.set_screen(Screen::Wallet);
+        h.state.set_wallet_mode(WalletMode::Standard);
+        h.state.wallet_transparent = Some(WalletBalanceBucket {
+            confirmed: 123_456_789_000,
+            unconfirmed: 5_000_000_000,
+            immature: 7_500_000_000,
+        });
+        h.state.wallet_transparent_watchonly = Some(WalletBalanceBucket {
+            confirmed: 9_876_543_210,
+            unconfirmed: 0,
+            immature: 0,
+        });
+        h.state.wallet_sapling_spendable = Some(42_000_000_000);
+        h.state.wallet_sapling_watchonly = Some(3_333_000_000);
+        h.state.wallet_addresses = vec![
+            WalletAddressRow {
+                address: "t1SecretTransparentAddr111111111111".to_string(),
+                kind: WalletAddressKind::TransparentReceive,
+                label: Some("personal-cold".to_string()),
+                transparent_balance: Some(WalletBalanceBucket {
+                    confirmed: 123_456_789_000,
+                    unconfirmed: 0,
+                    immature: 0,
+                }),
+            },
+            WalletAddressRow {
+                address: "zs1secretsaplingaddr2222222222222222".to_string(),
+                kind: WalletAddressKind::Sapling,
+                label: Some("shielded-savings".to_string()),
+                transparent_balance: None,
+            },
+        ];
+        h.state.wallet_recent_txs = vec![WalletTxRow {
+            txid: [0xab; 32],
+            received_at: unix_seconds().saturating_sub(60),
+        }];
+        let std_frame = h.render(160, 44);
+        assert!(std_frame.contains("Privacy:on"));
+        assert!(std_frame.contains("•••• FLUX"));
+        assert!(std_frame.contains("t1••••…••••"));
+        assert!(std_frame.contains("zs1••••…••••"));
+        assert!(std_frame.contains("••••…••••"));
+        assert!(std_frame.contains("[ Privacy Mode (P) ]"));
+        assert!(!std_frame.contains("1234.56789"));
+        assert!(!std_frame.contains("420.00000"));
+        assert!(!std_frame.contains("SecretTransparentAddr"));
+        assert!(!std_frame.contains("secretsaplingaddr"));
+        assert!(!std_frame.contains("abababab"));
+        h.key(KeyCode::Enter);
+        assert!(
+            !h.state.wallet_qr_expanded,
+            "QR popup must be blocked while Privacy Mode is ON"
+        );
+
+        // Coin Control subview under Privacy Mode.
+        h.state.wallet_coin_control_open = true;
+        h.state.wallet_utxo_health = UtxoHealthReport {
+            spendable_balance_zat: 55_500_000_000,
+            locked_balance_zat: CUMULUS_COLLATERAL_ZAT,
+            locked_count: 1,
+            dust_count: 0,
+            ..UtxoHealthReport::default()
+        };
+        h.state.wallet_utxos = vec![WalletUtxoDisplayRow {
+            outpoint: OutPoint {
+                hash: [0x11; 32],
+                index: 0,
+            },
+            address: "t1SecretCollateralAddr999999999999".to_string(),
+            value_zat: CUMULUS_COLLATERAL_ZAT,
+            confirmations: 100,
+            is_coinbase: false,
+            spendable_keys: true,
+            collateral_kind: Some(CollateralKind::ActiveFluxNodeCollateral {
+                tier: Some(CollateralTier::Cumulus),
+                status: FluxnodeStatus::Confirmed,
+            }),
+            lock_reason: Some(LockReason::ActiveFluxNodeCollateral {
+                tier: Some(CollateralTier::Cumulus),
+                status: FluxnodeStatus::Confirmed,
+            }),
+        }];
+        let cc_frame = h.render(160, 44);
+        assert!(cc_frame.contains("•••• FLUX"));
+        assert!(cc_frame.contains("t1••••…••••"));
+        assert!(!cc_frame.contains("555.00"));
+        assert!(!cc_frame.contains("1000.00"));
+        assert!(!cc_frame.contains("SecretCollateralAddr"));
+        h.state.wallet_coin_control_open = false;
+
+        // 2. SSP 2-of-2 under Privacy Mode.
+        let ssp_vault = paired_ssp_vault();
+        let ssp_wid = ssp_vault.wallet_identity.clone();
+        let ssp_wk = ssp_vault.wk_identity.clone().unwrap();
+        let ssp_addr = ssp_vault
+            .derive_flux_receive_addresses(Network::Mainnet)
+            .unwrap()[0]
+            .address
+            .clone();
+        h.state.set_wallet_mode(WalletMode::SspMultisig);
+        h.state.ssp_vault = Some(ssp_vault);
+        h.state.ssp_balance_zat = Some(77_700_000_000);
+        h.state.ssp_qr_step = 2;
+        let ssp_frame = h.render(160, 44);
+        assert!(ssp_frame.contains("•••• FLUX"));
+        assert!(ssp_frame.contains("[ Privacy Mode (P) ]"));
+        assert!(!ssp_frame.contains("777."));
+        assert!(!ssp_frame.contains(&ssp_wid[..10]));
+        assert!(!ssp_frame.contains(&ssp_wk[..10]));
+        assert!(!ssp_frame.contains(&ssp_addr[4..14]));
+
+        // 3. PQ Vaults & Timelocks under Privacy Mode.
+        h.state.set_wallet_mode(WalletMode::PqVault);
+        funded_pq_vaults(&mut h);
+        let pq_addr = h.state.pq_vault.as_ref().unwrap().vaults[0].address.clone();
+        let pq_commit = h.state.pq_vault.as_ref().unwrap().vaults[0].commits_hex[0].clone();
+        let pq_frame = h.render(160, 44);
+        assert!(pq_frame.contains("•••• FLUX"));
+        assert!(pq_frame.contains("t3••••…••••"));
+        assert!(pq_frame.contains("[ Privacy Mode (P) ]"));
+        assert!(!pq_frame.contains(&pq_addr[4..14]));
+        assert!(!pq_frame.contains(&pq_commit[..10]));
+
+        // Timelock subview under Privacy Mode.
+        h.state.pq_timelock_open = true;
+        h.state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
+            rows: vec![crate::tui_features::TimelockVaultRow {
+                kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
+                address: "t3SecretTimelockVault12345678901234".to_string(),
+                label: Some("estate-vault".to_string()),
+                locktime: 2_500_000,
+                locktime_kind: crate::pq_timelock::LocktimeKind::BlockHeight,
+                countdown_label: "400000 blk".to_string(),
+                expired: false,
+                expired_warning: None,
+                archived: false,
+                spent_txid: None,
+                spent_branch: None,
+                active_alert: None,
+                redeem_script_len: 142,
+            }],
+            alerts: Vec::new(),
+            expired_count: 0,
+            error: None,
+        };
+        let tl_frame = h.render(160, 44);
+        assert!(tl_frame.contains("t3••••…••••"));
+        assert!(!tl_frame.contains("SecretTimelockVault"));
+        assert!(!tl_frame.contains("estate-vault"));
+        h.state.pq_timelock_open = false;
+
+        // 4. FluxNode Watchtower under Privacy Mode.
+        h.state.set_screen(Screen::Fluxnode);
+        h.state.watchtower_snapshot = Some(WatchtowerSnapshot {
+            tip_height: 2_100_000,
+            tip_time: 1_760_000_000,
+            pon_active: true,
+            block_spacing_seconds: 30,
+            confirm_warn_blocks: 60,
+            watched_targets: 1,
+            summary: FleetSummary {
+                total_nodes: 1,
+                confirmed: 1,
+                started: 0,
+                dos: 0,
+                missing: 0,
+            },
+            nodes: vec![WatchedNodeSnapshot {
+                state_key: "198.51.100.77:16125".to_string(),
+                target: "198.51.100.77:16125".to_string(),
+                label: Some("my-home-stratus".to_string()),
+                collateral: Some(format!("{}:0", "cc".repeat(32))),
+                ip: Some("198.51.100.77:16125".to_string()),
+                payment_address: None,
+                tier: WatchTier::Stratus,
+                status: WatchNodeStatus::Confirmed,
+                rank: Some(12),
+                tier_total: Some(1_000),
+                est_blocks_to_payout: Some(12),
+                est_seconds_to_payout: Some(360),
+                est_payout_zatoshi: Some(900_000_000),
+                blocks_until_confirm_expiry: Some(500),
+                dos_eligible_in: None,
+                start_height: Some(2_090_000),
+                confirmed_height: Some(2_090_010),
+                last_confirmed_height: Some(2_099_900),
+                last_paid_height: Some(2_098_000),
+                observed_payouts: 1,
+                observed_pon_mints: 0,
+                last_pon_mint_height: None,
+            }],
+            alerts: vec![WatchtowerAlert {
+                id: 1,
+                timestamp: 1_760_000_000,
+                height: 2_100_000,
+                node_key: "198.51.100.77:16125".to_string(),
+                label: Some("my-home-stratus".to_string()),
+                tier: WatchTier::Stratus,
+                kind: WatchAlertKind::ConfirmExpiringSoon,
+                severity: AlertSeverity::Warning,
+                message: "Confirmation expiring soon".to_string(),
+                webhook_dispatched: false,
+            }],
+            webhook: WebhookStatusSnapshot::default(),
+        });
+        let fn_frame = h.render(160, 44);
+        assert!(fn_frame.contains("node #1 (hidden)"));
+        assert!(!fn_frame.contains("my-home-stratus"));
+        assert!(!fn_frame.contains("198.51.100.77"));
+
+        // 5. Setup Modal: RPC user masked as •••• and $HOME abbreviated to ~.
+        let home_prefix = crate::tui_features::current_home_dir();
+        if let (Some(home), Some(setup)) = (home_prefix.as_deref(), h.state.setup.as_mut()) {
+            setup.data_dir = PathBuf::from(format!("{home}/.fluxd-rust-privtest"));
+            setup.conf_path = PathBuf::from(format!("{home}/.fluxd-rust-privtest/flux.conf"));
+        }
+        h.state.setup_open = true;
+        let setup_frame = h.render(120, 32);
+        assert!(setup_frame.contains("••••"));
+        assert!(!setup_frame.contains("secret_rpc_operator"));
+        if let Some(home) = home_prefix.as_deref() {
+            assert!(setup_frame.contains("~/.fluxd-rust-privtest"));
+            assert!(!setup_frame.contains(home));
+        }
+        h.state.setup_open = false;
+
+        // 6. Live Activity (Monitor) & 7:Logs replace $HOME with ~ while Privacy Mode is ON.
+        if let Some(home) = home_prefix.as_deref() {
+            h.state.logs.push(logging::CapturedLog {
+                ts_ms: 1_700_000_099_000,
+                level: logging::Level::Info,
+                target: "fluxd::init",
+                file: "crates/node/src/main.rs",
+                line: 1,
+                msg: format!("Loaded wallet from {home}/.fluxd-rust/wallet.dat"),
+            });
+            h.state.set_screen(Screen::Monitor);
+            let mon_frame = h.render(160, 44);
+            assert!(mon_frame.contains("~/.fluxd-rust/wallet.dat"));
+            assert!(!mon_frame.contains(home));
+
+            h.state.set_screen(Screen::Logs);
+            let logs_frame = h.render(160, 44);
+            assert!(logs_frame.contains("~/.fluxd-rust/wallet.dat"));
+            assert!(!logs_frame.contains(home));
+        }
+
+        // Shift+P toggles Privacy Mode back OFF.
+        h.key(KeyCode::Char('P'));
+        assert!(!h.state.privacy_mode);
+    }
+
+    #[test]
+    fn tui_setup_wizard_requires_flux_data_dir_marker_d_l13() {
+        let mut h = Harness::new("setup-marker-d-l13").with_setup();
+
+        // Arbitrary `data*` directory without db/, flux.conf, or .lock must NEVER be listed or deletable.
+        let arbitrary = h.root.join("data-unrelated");
+        fs::create_dir_all(&arbitrary).unwrap();
+        fs::write(arbitrary.join("important.txt"), "do not touch").unwrap();
+
+        // Real Flux data dirs containing db/, flux.conf, or .lock ARE recognized.
+        let with_db = h.root.join("data-with-db");
+        fs::create_dir_all(with_db.join("db")).unwrap();
+        let with_conf = h.root.join("data-with-conf");
+        fs::create_dir_all(&with_conf).unwrap();
+        fs::write(with_conf.join("flux.conf"), "mainnet=1\n").unwrap();
+        let with_lock = h.root.join("data-with-lock");
+        fs::create_dir_all(&with_lock).unwrap();
+        fs::write(
+            with_lock.join(crate::DATA_DIR_LOCK_FILE_NAME),
+            "pid=999999\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let symlink_marker = {
+            let dir = h.root.join("data-symlink-marker");
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(with_conf.join("flux.conf"), dir.join("flux.conf")).unwrap();
+            dir
+        };
+
+        let setup = h.state.setup.as_mut().unwrap();
+        setup.refresh_data_sets();
+
+        let canon = |p: &Path| fs::canonicalize(p).unwrap();
+        assert!(!setup.data_sets.contains(&canon(&arbitrary)));
+        assert!(setup.data_sets.contains(&canon(&with_db)));
+        assert!(setup.data_sets.contains(&canon(&with_conf)));
+        assert!(setup.data_sets.contains(&canon(&with_lock)));
+        #[cfg(unix)]
+        assert!(!setup.data_sets.contains(&canon(&symlink_marker)));
+
+        let err = setup
+            .delete_guard(&arbitrary)
+            .expect_err("arbitrary data* folder must be refused");
+        assert!(err.contains("missing Flux data-dir marker"));
+        #[cfg(unix)]
+        assert!(
+            setup.delete_guard(&symlink_marker).is_err(),
+            "symlinked marker must not authorize deletion"
+        );
+        assert!(setup.delete_guard(&with_db).is_ok());
+        assert!(setup.delete_guard(&with_conf).is_ok());
+        assert!(setup.delete_guard(&with_lock).is_ok());
+    }
+
+    #[test]
+    fn tui_pq_secret_retention_drops_on_tab_leave_lock_and_zeroizes_seed_input_d_l14() {
+        let mut h = Harness::new("pq-secret-retention-d-l14");
+        h.state.set_screen(Screen::Wallet);
+        h.state.set_wallet_mode(WalletMode::PqVault);
+
+        // 1. Leaving Wallet tab drops the cached unsealed PQ vault store and resets reveal flags.
+        h.state.pq_vault = Some(crate::pq_vault::PqVaultStore::generate_new().unwrap());
+        h.state.pq_seed_revealed = true;
+        h.state.set_screen(Screen::Monitor);
+        assert!(
+            h.state.pq_vault.is_none(),
+            "leaving Wallet tab must drop cached unsealed pq_vault"
+        );
+        assert!(!h.state.pq_seed_revealed);
+
+        // 2. Wallet lock state transition drops unsealed PQ vault and hides revealed seed.
+        h.state.set_screen(Screen::Wallet);
+        h.state.pq_vault = Some(crate::pq_vault::PqVaultStore::generate_new().unwrap());
+        h.state.pq_seed_revealed = true;
+        h.state.update_wallet(
+            Some(true),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(1000),
+            Some(false),
+        );
+        assert!(
+            h.state.pq_vault.as_ref().is_none_or(|s| s.is_sealed()),
+            "locking wallet must drop unsealed pq_vault"
+        );
+        assert!(!h.state.pq_seed_revealed);
+
+        // 3. When a sealed pq_vault.json exists on disk, locking replaces unsealed memory copy
+        //    with the sealed on-disk store only.
+        let mut sealed_disk = crate::pq_vault::PqVaultStore::generate_new().unwrap();
+        sealed_disk.master_seed_hex = "enc:v1:sealedciphertext".to_string();
+        sealed_disk.save(&h.data_dir).unwrap();
+        h.state.pq_vault = Some(crate::pq_vault::PqVaultStore::generate_new().unwrap());
+        h.state.pq_seed_revealed = true;
+        h.state.update_wallet(
+            Some(true),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(1000),
+            Some(false),
+        );
+        assert!(
+            h.state.pq_vault.as_ref().is_some_and(|s| s.is_sealed()),
+            "locked wallet on Wallet tab must retain only sealed pq_vault"
+        );
+        assert!(!h.state.pq_seed_revealed);
+
+        // 4. PQ recovery seed input buffer is Zeroizing<String> and clears on submit/close.
+        tui_pq_open_recover_modal(&mut h.state);
+        h.paste("abandon abandon abandon about");
+        assert_eq!(
+            h.state.pq_recover_seed_input.as_str(),
+            "abandon abandon abandon about"
+        );
+        // Submitting wipes/zeroizes the typed recovery seed buffer immediately.
+        h.key(KeyCode::Enter);
+        assert!(
+            h.state.pq_recover_seed_input.is_empty(),
+            "submitting PQ recovery must wipe seed input buffer"
+        );
     }
 }

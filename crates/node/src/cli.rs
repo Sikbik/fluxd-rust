@@ -20,8 +20,8 @@ use zeroize::Zeroize;
 
 use crate::airgap_qr::{
     crc32_ieee, encode_fxqr_frames, extract_fxqr_frames_from_text,
-    finalize_airgap_envelope_for_network, format_inspection_summary, inspect_envelope_with_keys,
-    reassemble_fxqr_envelope, render_fxqr_terminal_styled, sign_airgap_envelope_for_network,
+    finalize_airgap_envelope_with_height, format_inspection_summary, inspect_envelope_with_options,
+    reassemble_fxqr_envelope, render_fxqr_terminal_styled, sign_airgap_envelope_with_height,
     SigningMaterial, ZeroizingPreimage, ZeroizingSecretKey, DEFAULT_FXQR_CHUNK_BYTES,
     MAX_FXQR_CHUNK_BYTES, MAX_FXQR_PAYLOAD_BYTES, MIN_FXQR_CHUNK_BYTES,
 };
@@ -35,6 +35,7 @@ use crate::{
 pub const LOG_FILE_NAME: &str = "fluxd.log";
 const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RPC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ClientOpts {
@@ -46,6 +47,7 @@ pub struct ClientOpts {
     pub rpc_addr: Option<SocketAddr>,
     pub rpc_user: Option<String>,
     pub rpc_pass: Option<String>,
+    pub allow_plaintext_rpc: bool,
     pub json: bool,
     pub watch: bool,
 }
@@ -61,6 +63,7 @@ impl Default for ClientOpts {
             rpc_addr: None,
             rpc_user: None,
             rpc_pass: None,
+            allow_plaintext_rpc: false,
             json: false,
             watch: false,
         }
@@ -148,11 +151,15 @@ pub enum ColdCommand {
     Inspect {
         frame_sources: Vec<String>,
         network: Option<Network>,
+        target_height: Option<i32>,
+        key_stdin: bool,
+        key_file: Option<PathBuf>,
         json: bool,
     },
     Sign {
         frame_sources: Vec<String>,
         network: Network,
+        target_height: Option<i32>,
         confirm_digest: Option<String>,
         key_stdin: bool,
         key_file: Option<PathBuf>,
@@ -166,6 +173,7 @@ pub enum ColdCommand {
     Finalize {
         frame_sources: Vec<String>,
         network: Option<Network>,
+        target_height: Option<i32>,
         out_path: Option<PathBuf>,
         json: bool,
     },
@@ -398,6 +406,70 @@ struct ResolvedRpcEndpoint {
     addr: SocketAddr,
     auth: Option<(String, String)>,
     data_dir: PathBuf,
+    allow_plaintext_rpc: bool,
+}
+
+impl Drop for ResolvedRpcEndpoint {
+    fn drop(&mut self) {
+        if let Some((ref mut user, ref mut pass)) = self.auth {
+            user.zeroize();
+            pass.zeroize();
+        }
+    }
+}
+
+fn sanitize_terminal_multiline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (line_idx, line) in input.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        for (tab_idx, seg) in line.split('\t').enumerate() {
+            if tab_idx > 0 {
+                out.push('\t');
+            }
+            out.push_str(&crate::p2p::sanitize_terminal_text(seg));
+        }
+    }
+    out
+}
+
+fn is_secret_bearing_rpc_method(method: &str) -> bool {
+    matches!(
+        method.trim().to_ascii_lowercase().as_str(),
+        "walletpassphrase"
+            | "walletpassphrasechange"
+            | "encryptwallet"
+            | "importprivkey"
+            | "dumpprivkey"
+            | "dumpwallet"
+            | "z_exportwallet"
+            | "z_importwallet"
+            | "z_exportkey"
+            | "z_importkey"
+            | "z_exportviewingkey"
+            | "z_importviewingkey"
+            | "signrawtransaction"
+            | "signrawtransactionwithkey"
+            | "signmessage"
+            | "signmessagewithprivkey"
+            | "getpqseed"
+            | "recoverpqvaults"
+            | "spendpqtimelockvault"
+            | "importmulti"
+    )
+}
+
+fn conf_has_privacy_proxy(conf: &std::collections::HashMap<String, Vec<String>>) -> bool {
+    let tor = conf
+        .get("tor")
+        .and_then(|v| v.last())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let proxy = conf
+        .get("proxy")
+        .and_then(|v| v.last())
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+    tor || proxy || crate::configured_p2p_proxy().is_some()
 }
 
 fn resolve_rpc_endpoint(opts: &ClientOpts) -> Result<ResolvedRpcEndpoint, String> {
@@ -454,6 +526,12 @@ fn resolve_rpc_endpoint(opts: &ClientOpts) -> Result<ResolvedRpcEndpoint, String
         SocketAddr::new(ip, port)
     };
 
+    if conf_has_privacy_proxy(&conf) && !addr.ip().is_loopback() {
+        return Err(format!(
+            "Refusing non-loopback RPC connection to {addr} while Tor/proxy privacy mode is active; use loopback or an SSH tunnel."
+        ));
+    }
+
     let auth = if let (Some(u), Some(p)) = (&opts.rpc_user, &opts.rpc_pass) {
         Some((u.clone(), p.clone()))
     } else if let (Some(u), Some(p)) = (
@@ -469,23 +547,60 @@ fn resolve_rpc_endpoint(opts: &ClientOpts) -> Result<ResolvedRpcEndpoint, String
         }
         candidates.push(data_dir.join(RPC_COOKIE_FILE));
         candidates.push(data_dir.join(STANDARD_RPC_COOKIE_FILE));
-        candidates.into_iter().find_map(|cookie_path| {
-            fs::read_to_string(&cookie_path).ok().and_then(|raw| {
-                raw.trim()
+        let mut found = None;
+        for cookie_path in candidates {
+            if !cookie_path.exists() {
+                continue;
+            }
+            let lock_active = crate::is_data_dir_locked(&data_dir)
+                || cookie_path.parent().is_some_and(crate::is_data_dir_locked);
+            if !lock_active {
+                return Err(format!(
+                    "Refusing to send RPC cookie credentials from {} because {} is not actively locked by a running daemon (stale cookie protection). Start the node or configure explicit RPC credentials.",
+                    cookie_path.display(),
+                    data_dir.join(DATA_DIR_LOCK_FILE_NAME).display()
+                ));
+            }
+            if let Ok(mut raw) = fs::read_to_string(&cookie_path) {
+                let parsed = raw
+                    .trim()
                     .split_once(':')
-                    .map(|(u, p)| (u.to_string(), p.to_string()))
-            })
-        })
+                    .map(|(u, p)| (u.to_string(), p.to_string()));
+                raw.zeroize();
+                if parsed.is_some() {
+                    found = parsed;
+                    break;
+                }
+            }
+        }
+        found
     };
+
+    if !addr.ip().is_loopback() && !opts.allow_plaintext_rpc && auth.is_some() {
+        return Err(format!(
+            "Refusing to send RPC credentials over plaintext HTTP to non-loopback endpoint {addr}; use an SSH tunnel/loopback or pass --allow-plaintext-rpc to override."
+        ));
+    }
 
     Ok(ResolvedRpcEndpoint {
         addr,
         auth,
         data_dir,
+        allow_plaintext_rpc: opts.allow_plaintext_rpc,
     })
 }
 
 fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Result<Value, String> {
+    if !endpoint.addr.ip().is_loopback()
+        && !endpoint.allow_plaintext_rpc
+        && (endpoint.auth.is_some() || is_secret_bearing_rpc_method(method))
+    {
+        return Err(format!(
+            "Refusing plaintext HTTP RPC call '{}' with credentials or secrets to non-loopback endpoint {}; use an SSH tunnel/loopback or pass --allow-plaintext-rpc to override.",
+            crate::p2p::sanitize_terminal_text(method),
+            endpoint.addr
+        ));
+    }
     let mut stream = TcpStream::connect_timeout(&endpoint.addr, RPC_CONNECT_TIMEOUT).map_err(
         |_| {
             format!(
@@ -511,20 +626,31 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
         body.len()
     );
     if let Some((user, pass)) = &endpoint.auth {
-        let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+        let mut creds = format!("{user}:{pass}");
+        let mut encoded = BASE64_STANDARD.encode(&creds);
+        creds.zeroize();
         req.push_str(&format!("Authorization: Basic {encoded}\r\n"));
+        encoded.zeroize();
     }
     req.push_str("\r\n");
     req.push_str(&body);
 
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|err| format!("failed to send RPC request to {}: {err}", endpoint.addr))?;
+    let write_res = stream.write_all(req.as_bytes());
+    req.zeroize();
+    write_res.map_err(|err| format!("failed to send RPC request to {}: {err}", endpoint.addr))?;
 
     let mut raw_resp = Vec::new();
-    stream
+    (&mut stream)
+        .take((MAX_RPC_RESPONSE_BYTES as u64).saturating_add(1))
         .read_to_end(&mut raw_resp)
         .map_err(|err| format!("failed to read RPC response from {}: {err}", endpoint.addr))?;
+    if raw_resp.len() > MAX_RPC_RESPONSE_BYTES {
+        return Err(format!(
+            "RPC response from {} exceeded maximum allowed size ({} MiB)",
+            endpoint.addr,
+            MAX_RPC_RESPONSE_BYTES / (1024 * 1024)
+        ));
+    }
 
     let split_pos = raw_resp
         .windows(4)
@@ -561,10 +687,12 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
 
     if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
         let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        let msg = err_obj
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown RPC error");
+        let msg = crate::p2p::sanitize_terminal_text(
+            err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown RPC error"),
+        );
         return Err(format!("RPC error ({code}): {msg}"));
     }
 
@@ -952,12 +1080,16 @@ fn parse_client_opts(args: &[String], cmd_name: &str) -> Result<ClientOpts, Stri
             }
             "--rpc-pass" => {
                 i += 1;
+                eprintln!(
+                    "Warning: passing --rpc-pass on the command line exposes secrets in process listings and shell history; prefer cookie authentication or flux.conf."
+                );
                 opts.rpc_pass = Some(
                     args.get(i)
                         .ok_or_else(|| "missing value for --rpc-pass".to_string())?
                         .clone(),
                 );
             }
+            "--allow-plaintext-rpc" => opts.allow_plaintext_rpc = true,
             "--json" => opts.json = true,
             "--watch" | "-w" => opts.watch = true,
             other => {
@@ -1044,11 +1176,19 @@ fn parse_rpc_args(args: &[String]) -> Result<(ClientOpts, Vec<String>), String> 
                 }
                 "--rpc-pass" => {
                     i += 1;
+                    eprintln!(
+                        "Warning: passing --rpc-pass on the command line exposes secrets in process listings and shell history; prefer cookie authentication or flux.conf."
+                    );
                     opts.rpc_pass = Some(
                         args.get(i)
                             .ok_or_else(|| "missing value for --rpc-pass".to_string())?
                             .clone(),
                     );
+                    i += 1;
+                    continue;
+                }
+                "--allow-plaintext-rpc" => {
+                    opts.allow_plaintext_rpc = true;
                     i += 1;
                     continue;
                 }
@@ -1299,7 +1439,9 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
             }
             if let Some(net) = &net {
                 let conns = net.get("connections").and_then(Value::as_u64).unwrap_or(0);
-                let subver = net.get("subversion").and_then(Value::as_str).unwrap_or("");
+                let subver = crate::p2p::sanitize_terminal_text(
+                    net.get("subversion").and_then(Value::as_str).unwrap_or(""),
+                );
                 let proto = net
                     .get("protocolversion")
                     .and_then(Value::as_u64)
@@ -1307,11 +1449,12 @@ fn run_status(opts: &ClientOpts) -> Result<(), String> {
                 println!(
                     "  Network:   {} peer(s)  {}  (protocol {})",
                     bold(&conns.to_string()),
-                    dim(subver),
+                    dim(&subver),
                     proto
                 );
                 if let Some(local_onion) = net.get("local_onion").and_then(Value::as_str) {
-                    println!("  Onion:     {}", cyan(local_onion));
+                    let clean_onion = crate::p2p::sanitize_terminal_text(local_onion);
+                    println!("  Onion:     {}", cyan(&clean_onion));
                 }
             }
             if let Some(mp) = &mempool {
@@ -1402,16 +1545,19 @@ fn run_peers(opts: &ClientOpts) -> Result<(), String> {
         dim("CLIENT")
     );
     for peer in peers {
-        let addr = peer.get("addr").and_then(Value::as_str).unwrap_or("-");
+        let addr = crate::p2p::sanitize_terminal_text(
+            peer.get("addr").and_then(Value::as_str).unwrap_or("-"),
+        );
         let inbound = peer
             .get("inbound")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let dir = if inbound { "in" } else { "out" };
-        let transport = peer
-            .get("transport_protocol_type")
-            .and_then(Value::as_str)
-            .unwrap_or("v1");
+        let transport = crate::p2p::sanitize_terminal_text(
+            peer.get("transport_protocol_type")
+                .and_then(Value::as_str)
+                .unwrap_or("v1"),
+        );
         let height = peer
             .get("synced_headers")
             .or_else(|| peer.get("startingheight"))
@@ -1494,20 +1640,27 @@ fn run_fluxnodes(opts: &ClientOpts) -> Result<(), String> {
     Ok(())
 }
 
+fn format_cli_rpc_output(result: &Value, force_json: bool) -> String {
+    if !force_json {
+        if let Some(s) = result.as_str() {
+            return sanitize_terminal_multiline(s);
+        }
+    }
+    let formatted = serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
+    sanitize_terminal_multiline(&formatted)
+}
+
 fn run_rpc(opts: &ClientOpts, method: &str, raw_params: &[String]) -> Result<(), String> {
+    if !raw_params.is_empty() && is_secret_bearing_rpc_method(method) {
+        eprintln!(
+            "Warning: passing secrets to '{}' via CLI arguments exposes them in process listings and shell history; prefer `fluxd-cli -stdin`.",
+            crate::p2p::sanitize_terminal_text(method)
+        );
+    }
     let endpoint = resolve_rpc_endpoint(opts)?;
     let params: Vec<Value> = raw_params.iter().map(|s| parse_rpc_param(s)).collect();
     let result = rpc_call(&endpoint, method, Value::Array(params))?;
-    if !opts.json {
-        if let Some(s) = result.as_str() {
-            println!("{s}");
-            return Ok(());
-        }
-    }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
-    );
+    println!("{}", format_cli_rpc_output(&result, opts.json));
     Ok(())
 }
 
@@ -2165,8 +2318,7 @@ fn render_systemd_unit(
         format!(
             "User={user}\n\
 Group={user}\n\
-ProtectHome=read-only\n\
-ReadWritePaths={quoted_data}\n"
+ProtectHome=read-only\n"
         )
     } else {
         String::new()
@@ -2185,9 +2337,16 @@ RestartSec=5\n\
 TimeoutStopSec=90\n\
 KillSignal=SIGINT\n\
 LimitNOFILE=65536\n\
+UMask=0077\n\
 NoNewPrivileges=true\n\
 PrivateTmp=true\n\
-ProtectSystem=full\n\
+PrivateDevices=yes\n\
+ProtectSystem=strict\n\
+ProtectKernelTunables=yes\n\
+ProtectKernelModules=yes\n\
+ProtectControlGroups=yes\n\
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n\
+ReadWritePaths={quoted_data}\n\
 \n\
 [Install]\n\
 WantedBy={wanted_by}\n"
@@ -2949,6 +3108,8 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             let mut emergency_pubkey: Option<String> = None;
             let mut emergency_commit: Option<String> = None;
             let mut label: Option<String> = None;
+            let mut allow_unsynced = false;
+            let mut allow_hot_emergency_key = false;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
@@ -2986,22 +3147,26 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                                 .clone(),
                         );
                     }
+                    "--allow-unsynced" => allow_unsynced = true,
+                    "--allow-hot-emergency-key" => allow_hot_emergency_key = true,
                     other => {
                         return Err(format!(
-                            "unknown option '{other}' (expected: fluxd-rust pq clawback-new --delay-blocks <n> [--emergency-pubkey <hex>] [--emergency-commit <hex>] [--label <name>])"
+                            "unknown option '{other}' (expected: fluxd-rust pq clawback-new --delay-blocks <n> --emergency-pubkey <hex> [--emergency-commit <hex>] [--label <name>] [--allow-unsynced] [--allow-hot-emergency-key])"
                         ));
                     }
                 }
                 i += 1;
             }
             let delay = delay_blocks.ok_or_else(|| {
-                "usage: fluxd-rust pq clawback-new --delay-blocks <n> [--emergency-pubkey <hex>] [--emergency-commit <hex>] [--label <name>]".to_string()
+                "usage: fluxd-rust pq clawback-new --delay-blocks <n> --emergency-pubkey <hex> [--emergency-commit <hex>] [--label <name>] [--allow-unsynced] [--allow-hot-emergency-key]".to_string()
             })?;
             let params = vec![
                 json!(delay),
                 emergency_pubkey.map(Value::String).unwrap_or(Value::Null),
                 emergency_commit.map(Value::String).unwrap_or(Value::Null),
                 label.map(Value::String).unwrap_or(Value::Null),
+                Value::Bool(allow_unsynced),
+                Value::Bool(allow_hot_emergency_key),
             ];
             let val = rpc_call(&endpoint, "createpqclawbackvault", Value::Array(params))?;
             if opts.json {
@@ -3815,12 +3980,16 @@ pub(crate) fn run_tx_simulate_to_string(
             }
             "--rpc-pass" => {
                 i += 1;
+                eprintln!(
+                    "Warning: passing --rpc-pass on the command line exposes secrets in process listings and shell history; prefer cookie authentication or flux.conf."
+                );
                 opts.rpc_pass = Some(
                     args.get(i)
                         .ok_or_else(|| "missing value for --rpc-pass".to_string())?
                         .clone(),
                 );
             }
+            "--allow-plaintext-rpc" => opts.allow_plaintext_rpc = true,
             other if other.starts_with("--") => {
                 return Err(format!(
                     "unknown option '{other}' for `fluxd-rust tx simulate`\n\n{}",
@@ -3958,6 +4127,9 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
         "inspect" => {
             let mut frame_sources = Vec::new();
             let mut network: Option<Network> = None;
+            let mut target_height: Option<i32> = None;
+            let mut key_stdin = false;
+            let mut key_file: Option<PathBuf> = None;
             let mut json = false;
             let mut i = 0usize;
             while i < tail.len() {
@@ -3970,19 +4142,39 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
                 } else {
                     (raw, None)
                 };
+                let take_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+                    if let Some(v) = inline_val {
+                        return Ok(v.to_string());
+                    }
+                    *idx += 1;
+                    tail.get(*idx)
+                        .cloned()
+                        .ok_or_else(|| format!("missing value for {name}"))
+                };
                 match flag {
                     "-h" | "--help" => return Ok(ColdCommand::Help),
+                    "--key" | "--privkey" | "--wif" | "--pq-preimage" => {
+                        return Err(
+                            "refusing to accept secrets on command-line arguments (visible in shell history and ps); use --key-stdin or --key-file / --wif-file <path>"
+                                .to_string(),
+                        );
+                    }
                     "--json" => json = true,
                     "--network" => {
-                        let v = if let Some(val) = inline_val {
-                            val.to_string()
-                        } else {
-                            i += 1;
-                            tail.get(i)
-                                .cloned()
-                                .ok_or_else(|| "missing value for --network".to_string())?
-                        };
+                        let v = take_val(&mut i, "--network")?;
                         network = Some(parse_network_str(&v)?);
+                    }
+                    "--height" => {
+                        let v = take_val(&mut i, "--height")?;
+                        let h = v.parse::<i32>().ok().filter(|&h| h >= 0).ok_or_else(|| {
+                            format!("invalid --height '{v}' (expected non-negative block height)")
+                        })?;
+                        target_height = Some(h);
+                    }
+                    "--key-stdin" => key_stdin = true,
+                    "--key-file" | "--wif-file" => {
+                        let v = take_val(&mut i, flag)?;
+                        key_file = Some(PathBuf::from(v));
                     }
                     other if other.starts_with("--") => {
                         return Err(format!(
@@ -3995,19 +4187,29 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
             }
             if frame_sources.is_empty() {
                 return Err(
-                    "Missing FXQR frame input.\n  Usage: fluxd-rust cold inspect <fxqr-frames-or-@file> [--network <mainnet|testnet|regtest>] [--json]"
+                    "Missing FXQR frame input.\n  Usage: fluxd-rust cold inspect <fxqr-frames-or-@file> [--network <mainnet|testnet|regtest>] [--height <n>] [--key-stdin | --key-file/--wif-file <path>] [--json]"
+                        .to_string(),
+                );
+            }
+            if frame_sources.iter().any(|s| s == "-") && key_stdin {
+                return Err(
+                    "cannot read both FXQR frames ('-') and secrets from stdin simultaneously; pass frames as arguments or @file"
                         .to_string(),
                 );
             }
             Ok(ColdCommand::Inspect {
                 frame_sources,
                 network,
+                target_height,
+                key_stdin,
+                key_file,
                 json,
             })
         }
         "sign" => {
             let mut frame_sources = Vec::new();
             let mut network: Option<Network> = None;
+            let mut target_height: Option<i32> = None;
             let mut confirm_digest: Option<String> = None;
             let mut key_stdin = false;
             let mut key_file: Option<PathBuf> = None;
@@ -4043,7 +4245,7 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
                     "-h" | "--help" => return Ok(ColdCommand::Help),
                     "--key" | "--privkey" | "--wif" | "--pq-preimage" => {
                         return Err(
-                            "refusing to accept secrets on command-line arguments (visible in shell history and ps); use --key-stdin, --key-file <path>, --pq-preimage-stdin, or --pq-preimage-file <path>"
+                            "refusing to accept secrets on command-line arguments (visible in shell history and ps); use --key-stdin, --key-file / --wif-file <path>, --pq-preimage-stdin, or --pq-preimage-file <path>"
                                 .to_string(),
                         );
                     }
@@ -4051,13 +4253,20 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
                         let v = take_val(&mut i, "--network")?;
                         network = Some(parse_network_str(&v)?);
                     }
+                    "--height" => {
+                        let v = take_val(&mut i, "--height")?;
+                        let h = v.parse::<i32>().ok().filter(|&h| h >= 0).ok_or_else(|| {
+                            format!("invalid --height '{v}' (expected non-negative block height)")
+                        })?;
+                        target_height = Some(h);
+                    }
                     "--confirm-digest" => {
                         let v = take_val(&mut i, "--confirm-digest")?;
                         confirm_digest = Some(v);
                     }
                     "--key-stdin" => key_stdin = true,
-                    "--key-file" => {
-                        let v = take_val(&mut i, "--key-file")?;
+                    "--key-file" | "--wif-file" => {
+                        let v = take_val(&mut i, flag)?;
                         key_file = Some(PathBuf::from(v));
                     }
                     "--pq-preimage-stdin" => pq_preimage_stdin = true,
@@ -4095,7 +4304,7 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
 
             if frame_sources.is_empty() {
                 return Err(
-                    "Missing FXQR frame input.\n  Usage: fluxd-rust cold sign <fxqr-frames-or-@file> --network <mainnet|testnet|regtest> [--key-stdin | --key-file <path>] [--pq-preimage-stdin] [--confirm-digest <hex>] [--qr] [--out <file>]"
+                    "Missing FXQR frame input.\n  Usage: fluxd-rust cold sign <fxqr-frames-or-@file> --network <mainnet|testnet|regtest> [--height <n>] [--key-stdin | --key-file/--wif-file <path>] [--pq-preimage-stdin] [--confirm-digest <hex>] [--qr] [--out <file>]"
                         .to_string(),
                 );
             }
@@ -4105,7 +4314,7 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
             })?;
             if !key_stdin && key_file.is_none() {
                 return Err(
-                    "Missing signing key source: pass --key-stdin or --key-file <path> (secrets are never passed on CLI argv)."
+                    "Missing signing key source: pass --key-stdin or --key-file / --wif-file <path> (secrets are never passed on CLI argv)."
                         .to_string(),
                 );
             }
@@ -4119,6 +4328,7 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
             Ok(ColdCommand::Sign {
                 frame_sources,
                 network,
+                target_height,
                 confirm_digest,
                 key_stdin,
                 key_file,
@@ -4133,6 +4343,7 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
         "finalize" => {
             let mut frame_sources = Vec::new();
             let mut network: Option<Network> = None;
+            let mut target_height: Option<i32> = None;
             let mut out_path: Option<PathBuf> = None;
             let mut json = false;
             let mut i = 0usize;
@@ -4160,6 +4371,20 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
                         };
                         network = Some(parse_network_str(&v)?);
                     }
+                    "--height" => {
+                        let v = if let Some(val) = inline_val {
+                            val.to_string()
+                        } else {
+                            i += 1;
+                            tail.get(i)
+                                .cloned()
+                                .ok_or_else(|| "missing value for --height".to_string())?
+                        };
+                        let h = v.parse::<i32>().ok().filter(|&h| h >= 0).ok_or_else(|| {
+                            format!("invalid --height '{v}' (expected non-negative block height)")
+                        })?;
+                        target_height = Some(h);
+                    }
                     "--out" | "-o" => {
                         let v = if let Some(val) = inline_val {
                             val.to_string()
@@ -4182,13 +4407,14 @@ fn parse_cold_command(rest: &[String]) -> Result<ColdCommand, String> {
             }
             if frame_sources.is_empty() {
                 return Err(
-                    "Missing signed FXQR frame input.\n  Usage: fluxd-rust cold finalize <signed-fxqr-frames-or-@file> [--network <mainnet|testnet|regtest>] [--out <file>] [--json]"
+                    "Missing signed FXQR frame input.\n  Usage: fluxd-rust cold finalize <signed-fxqr-frames-or-@file> [--network <mainnet|testnet|regtest>] [--height <n>] [--out <file>] [--json]"
                         .to_string(),
                 );
             }
             Ok(ColdCommand::Finalize {
                 frame_sources,
                 network,
+                target_height,
                 out_path,
                 json,
             })
@@ -4326,13 +4552,13 @@ fn require_cold_sign_approval(
         let trimmed = provided.trim();
         if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!(
-                "invalid --confirm-digest '{}': expected 64-character SHA-256 hex digest (expected {expected_digest})",
+                "invalid --confirm-digest '{}': expected 64-character SHA-256 hex digest (obtain it from `fluxd-rust cold inspect` using the same signing keys)",
                 crate::p2p::sanitize_terminal_text(trimmed)
             ));
         }
         if !trimmed.eq_ignore_ascii_case(expected_digest) {
             return Err(format!(
-                "--confirm-digest mismatch: expected {expected_digest}, got {}",
+                "--confirm-digest mismatch (got {}): digest does not match the inspected transaction summary; re-run `fluxd-rust cold inspect` with the same signing keys and verify all inputs, outputs, and fees before signing",
                 crate::p2p::sanitize_terminal_text(trimmed)
             ));
         }
@@ -4340,9 +4566,10 @@ fn require_cold_sign_approval(
     }
 
     if !allow_interactive_tty {
-        return Err(format!(
-            "refusing to sign blindly without confirmation: inspect the transaction summary above and re-run with --confirm-digest {expected_digest} or confirm interactively in a terminal"
-        ));
+        return Err(
+            "refusing to sign blindly without confirmation: inspect the transaction with `fluxd-rust cold inspect` (using the same key options) and re-run with --confirm-digest <sha256>, or confirm interactively in a terminal"
+                .to_string(),
+        );
     }
 
     if !stdin_consumed && std::io::stdin().is_terminal() {
@@ -4355,23 +4582,22 @@ fn require_cold_sign_approval(
     #[cfg(unix)]
     if std::io::stderr().is_terminal() {
         let mut tty_out = OpenOptions::new().write(true).open("/dev/tty").map_err(|_| {
-            format!(
-                "refusing to sign blindly without an interactive terminal: re-run with --confirm-digest {expected_digest}"
-            )
+            "refusing to sign blindly without an interactive terminal: inspect with `fluxd-rust cold inspect` and re-run with --confirm-digest <sha256>"
+                .to_string()
         })?;
         let tty_in = File::open("/dev/tty").map_err(|_| {
-            format!(
-                "refusing to sign blindly without an interactive terminal: re-run with --confirm-digest {expected_digest}"
-            )
+            "refusing to sign blindly without an interactive terminal: inspect with `fluxd-rust cold inspect` and re-run with --confirm-digest <sha256>"
+                .to_string()
         })?;
         let _ = write!(tty_out, "Type 'SIGN' to confirm: ");
         let _ = tty_out.flush();
         return confirm_cold_sign_from_reader(BufReader::new(tty_in));
     }
 
-    Err(format!(
-        "refusing to sign blindly without confirmation: inspect the transaction summary above and re-run with --confirm-digest {expected_digest} or confirm interactively in a terminal"
-    ))
+    Err(
+        "refusing to sign blindly without confirmation: inspect the transaction with `fluxd-rust cold inspect` (using the same key options) and re-run with --confirm-digest <sha256>, or confirm interactively in a terminal"
+            .to_string(),
+    )
 }
 
 fn run_cold_cli(cmd: ColdCommand) -> Result<(), String> {
@@ -4388,11 +4614,51 @@ fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(
         ColdCommand::Inspect {
             frame_sources,
             network,
+            target_height,
+            key_stdin,
+            key_file,
             json: as_json,
         } => {
             let frames = load_fxqr_frames_from_sources(&frame_sources)?;
             let envelope = reassemble_fxqr_envelope(&frames)?;
-            let inspection = inspect_envelope_with_keys(&envelope, network, None)?;
+            let env_network = envelope.parse_network()?;
+            if let Some(expected) = network {
+                if env_network != expected {
+                    return Err(format!(
+                        "envelope network '{}' does not match expected --network '{}'",
+                        crate::airgap_qr::AirGapEnvelope::network_str(env_network),
+                        crate::airgap_qr::AirGapEnvelope::network_str(expected)
+                    ));
+                }
+            }
+            let key_network = network.unwrap_or(env_network);
+            let mut material = SigningMaterial::default();
+            if let Some(path) = key_file.as_deref() {
+                let file = File::open(path).map_err(|err| {
+                    format!("failed to open key file '{}': {err}", path.display())
+                })?;
+                let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "key file")?;
+                let res =
+                    parse_secret_material_text(&mut raw, key_network, true, false, &mut material);
+                raw.zeroize();
+                res?;
+            }
+            if key_stdin {
+                let mut raw =
+                    read_bounded_utf8(std::io::stdin().lock(), MAX_SECRET_INPUT_BYTES, "stdin")?;
+                let res =
+                    parse_secret_material_text(&mut raw, key_network, true, false, &mut material);
+                raw.zeroize();
+                res?;
+            }
+            let local_keys = if material.keys.is_empty() {
+                None
+            } else {
+                Some(material.keys.as_slice())
+            };
+            let inspection =
+                inspect_envelope_with_options(&envelope, network, local_keys, target_height)?;
+            drop(material);
             if as_json {
                 println!(
                     "{}",
@@ -4407,6 +4673,7 @@ fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(
         ColdCommand::Sign {
             frame_sources,
             network,
+            target_height,
             confirm_digest,
             key_stdin,
             key_file,
@@ -4466,8 +4733,12 @@ fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(
 
             // Always inspect using the loaded local keys and print the full verification summary
             // to stderr before requiring explicit operator approval.
-            let inspection =
-                inspect_envelope_with_keys(&envelope, Some(network), Some(&material.keys))?;
+            let inspection = inspect_envelope_with_options(
+                &envelope,
+                Some(network),
+                Some(&material.keys),
+                target_height,
+            )?;
             eprintln!("{}", format_inspection_summary(&inspection));
 
             let stdin_consumed =
@@ -4479,8 +4750,12 @@ fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(
                 allow_interactive_tty,
             )?;
 
-            let outcome =
-                sign_airgap_envelope_for_network(&mut envelope, Some(network), &material)?;
+            let outcome = sign_airgap_envelope_with_height(
+                &mut envelope,
+                Some(network),
+                target_height,
+                &material,
+            )?;
             drop(material);
 
             let compact = envelope.to_compact_bytes()?;
@@ -4536,12 +4811,14 @@ fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(
         ColdCommand::Finalize {
             frame_sources,
             network,
+            target_height,
             out_path,
             json: as_json,
         } => {
             let frames = load_fxqr_frames_from_sources(&frame_sources)?;
             let envelope = reassemble_fxqr_envelope(&frames)?;
-            let (txid, raw_hex) = finalize_airgap_envelope_for_network(&envelope, network)?;
+            let (txid, raw_hex) =
+                finalize_airgap_envelope_with_height(&envelope, network, target_height)?;
             if let Some(path) = out_path.as_deref() {
                 fs::write(path, format!("{raw_hex}\n")).map_err(|err| {
                     format!(
@@ -4795,7 +5072,14 @@ mod tests {
         ));
         assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("NoNewPrivileges=true"));
-        assert!(unit.contains("ProtectSystem=full"));
+        assert!(unit.contains("ProtectSystem=strict"));
+        assert!(unit.contains("UMask=0077"));
+        assert!(unit.contains("PrivateDevices=yes"));
+        assert!(unit.contains("ProtectKernelTunables=yes"));
+        assert!(unit.contains("ProtectKernelModules=yes"));
+        assert!(unit.contains("ProtectControlGroups=yes"));
+        assert!(unit.contains("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"));
+        assert!(unit.contains("ReadWritePaths=/var/lib/fluxd"));
         assert!(unit.contains("KillSignal=SIGINT"));
 
         let sys_unit = render_systemd_unit(
@@ -5248,6 +5532,7 @@ mod tests {
                 ColdCommand::Sign {
                     frame_sources: vec!["@unsigned.fxqr".to_string()],
                     network: Network::Mainnet,
+                    target_height: None,
                     confirm_digest: Some(sample_digest),
                     key_stdin: true,
                     key_file: None,
@@ -5256,6 +5541,43 @@ mod tests {
                     render_qr: true,
                     out_path: Some(PathBuf::from("/tmp/signed.fxqr")),
                     max_chunk_bytes: DEFAULT_FXQR_CHUNK_BYTES,
+                    json: false,
+                }
+            ),
+            _ => panic!("expected SimpleCommand::Cold"),
+        }
+
+        // `cold inspect` accepts `--wif-file` / `--key-file` and `--height` while rejecting raw `--wif`.
+        assert!(try_parse_simple_command(&[
+            "cold".to_string(),
+            "inspect".to_string(),
+            "@in.fxqr".to_string(),
+            "--wif".to_string(),
+            "secret".to_string(),
+        ])
+        .is_err());
+        let parsed_inspect = try_parse_simple_command(&[
+            "cold".to_string(),
+            "inspect".to_string(),
+            "@in.fxqr".to_string(),
+            "--network".to_string(),
+            "mainnet".to_string(),
+            "--wif-file".to_string(),
+            "/tmp/k.wif".to_string(),
+            "--height".to_string(),
+            "2020000".to_string(),
+        ])
+        .expect("parse cold inspect")
+        .expect("matched cold inspect");
+        match parsed_inspect {
+            SimpleCommand::Cold(cmd) => assert_eq!(
+                cmd,
+                ColdCommand::Inspect {
+                    frame_sources: vec!["@in.fxqr".to_string()],
+                    network: Some(Network::Mainnet),
+                    target_height: Some(2_020_000),
+                    key_stdin: false,
+                    key_file: Some(PathBuf::from("/tmp/k.wif")),
                     json: false,
                 }
             ),
@@ -5285,8 +5607,37 @@ mod tests {
         attacker_spk.extend_from_slice(&attacker_pkh);
         attacker_spk.extend_from_slice(&[0x88, 0xac]);
 
+        let prev_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x21; 32],
+                    index: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 100_000_000,
+                script_pubkey: spk.clone(),
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let prev_txid = prev_tx.txid().expect("prev txid");
+        let prev_tx_hex = crate::airgap_qr::hex_bytes(&prev_tx.consensus_encode().unwrap());
         let prevout = OutPoint {
-            hash: [0x21; 32],
+            hash: prev_txid,
             index: 0,
         };
         let tx = Transaction {
@@ -5317,6 +5668,7 @@ mod tests {
             version: FXPS_VERSION,
             network: "regtest".to_string(),
             consensus_branch_id: None,
+            target_height: None,
             unsigned_tx_hex: crate::airgap_qr::hex_bytes(&tx.consensus_encode().unwrap()),
             inputs: vec![AirGapInputMeta {
                 txid: crate::stats::hash256_to_hex(&prevout.hash),
@@ -5327,6 +5679,7 @@ mod tests {
                 script_kind: Some("p2pkh".to_string()),
                 signatures: Vec::new(),
             }],
+            prev_txs: vec![prev_tx_hex],
             signed: false,
             change_output_indices: Vec::new(),
         };
@@ -5339,15 +5692,18 @@ mod tests {
         fs::write(&key_path, format!("{wif}\n")).unwrap();
 
         let expected_digest =
-            inspect_envelope_with_keys(&env, Some(Network::Regtest), Some(&[key]))
+            inspect_envelope_with_options(&env, Some(Network::Regtest), Some(&[key]), None)
                 .expect("inspect digest")
                 .summary_digest;
 
-        // Inspect succeeds with matching --network and fails on mismatch.
+        // Inspect succeeds with matching --network (and --key-file) and fails on mismatch.
         run_cold_cli_inner(
             ColdCommand::Inspect {
                 frame_sources: vec![format!("@{}", unsigned_path.display())],
                 network: Some(Network::Regtest),
+                target_height: None,
+                key_stdin: false,
+                key_file: Some(key_path.clone()),
                 json: true,
             },
             false,
@@ -5357,17 +5713,22 @@ mod tests {
             ColdCommand::Inspect {
                 frame_sources: vec![format!("@{}", unsigned_path.display())],
                 network: Some(Network::Mainnet),
+                target_height: None,
+                key_stdin: false,
+                key_file: None,
                 json: false,
             },
             false,
         )
         .is_err());
 
-        // Refuses blind signing when neither --confirm-digest nor interactive terminal is provided!
-        assert!(run_cold_cli_inner(
+        // Refuses blind signing when neither --confirm-digest nor interactive terminal is provided,
+        // and NEVER leaks the expected digest in the error message (M14)!
+        let blind_err = run_cold_cli_inner(
             ColdCommand::Sign {
                 frame_sources: vec![format!("@{}", unsigned_path.display())],
                 network: Network::Regtest,
+                target_height: None,
                 confirm_digest: None,
                 key_stdin: false,
                 key_file: Some(key_path.clone()),
@@ -5380,13 +5741,18 @@ mod tests {
             },
             false,
         )
-        .is_err());
+        .expect_err("must refuse blind signing");
+        assert!(
+            !blind_err.contains(&expected_digest),
+            "blind signing error must NEVER print expected summary_digest"
+        );
 
-        // Refuses signing when --confirm-digest does not match!
-        assert!(run_cold_cli_inner(
+        // Refuses signing when --confirm-digest does not match, and NEVER leaks expected_digest!
+        let mismatch_err = run_cold_cli_inner(
             ColdCommand::Sign {
                 frame_sources: vec![format!("@{}", unsigned_path.display())],
                 network: Network::Regtest,
+                target_height: None,
                 confirm_digest: Some("0".repeat(64)),
                 key_stdin: false,
                 key_file: Some(key_path.clone()),
@@ -5399,13 +5765,18 @@ mod tests {
             },
             false,
         )
-        .is_err());
+        .expect_err("must refuse mismatched confirm-digest");
+        assert!(
+            !mismatch_err.contains(&expected_digest),
+            "confirm-digest mismatch error must NEVER print expected summary_digest"
+        );
 
         // Refuses signing when --network mismatches envelope.network!
         assert!(run_cold_cli_inner(
             ColdCommand::Sign {
                 frame_sources: vec![format!("@{}", unsigned_path.display())],
                 network: Network::Mainnet,
+                target_height: None,
                 confirm_digest: Some(expected_digest.clone()),
                 key_stdin: false,
                 key_file: Some(key_path.clone()),
@@ -5425,6 +5796,7 @@ mod tests {
             ColdCommand::Sign {
                 frame_sources: vec![format!("@{}", unsigned_path.display())],
                 network: Network::Regtest,
+                target_height: None,
                 confirm_digest: Some(expected_digest),
                 key_stdin: false,
                 key_file: Some(key_path.clone()),
@@ -5444,6 +5816,7 @@ mod tests {
             ColdCommand::Finalize {
                 frame_sources: vec![format!("@{}", signed_path.display())],
                 network: Some(Network::Mainnet),
+                target_height: None,
                 out_path: Some(final_path.clone()),
                 json: false,
             },
@@ -5455,6 +5828,7 @@ mod tests {
             ColdCommand::Finalize {
                 frame_sources: vec![format!("@{}", signed_path.display())],
                 network: Some(Network::Regtest),
+                target_height: None,
                 out_path: Some(final_path.clone()),
                 json: false,
             },
@@ -5474,17 +5848,23 @@ mod tests {
             version: FXPS_VERSION,
             network: "regtest".to_string(),
             consensus_branch_id: None,
+            target_height: None,
             unsigned_tx_hex: crate::airgap_qr::hex_bytes(
                 &forged_change_tx.consensus_encode().unwrap(),
             ),
             inputs: env.inputs.clone(),
+            prev_txs: env.prev_txs.clone(),
             signed: false,
             change_output_indices: vec![0],
         };
         let key_check = ZeroizingSecretKey::from_wif(&wif, Network::Regtest).expect("wif");
-        let forged_insp =
-            inspect_envelope_with_keys(&forged_env, Some(Network::Regtest), Some(&[key_check]))
-                .expect("inspect forged change");
+        let forged_insp = inspect_envelope_with_options(
+            &forged_env,
+            Some(Network::Regtest),
+            Some(&[key_check]),
+            None,
+        )
+        .expect("inspect forged change");
         assert_eq!(forged_insp.change_outputs.len(), 0);
         assert_eq!(forged_insp.external_outputs.len(), 1);
         assert!(forged_insp
@@ -5513,6 +5893,9 @@ mod tests {
             ColdCommand::Inspect {
                 frame_sources: vec![format!("@{}", legacy_path.display())],
                 network: Some(Network::Regtest),
+                target_height: None,
+                key_stdin: false,
+                key_file: None,
                 json: false,
             },
             false,
@@ -5537,6 +5920,9 @@ mod tests {
             ColdCommand::Inspect {
                 frame_sources: vec![format!("@{}", shielded_path.display())],
                 network: Some(Network::Regtest),
+                target_height: None,
+                key_stdin: false,
+                key_file: None,
                 json: false,
             },
             false,
@@ -5546,6 +5932,7 @@ mod tests {
             ColdCommand::Sign {
                 frame_sources: vec![format!("@{}", shielded_path.display())],
                 network: Network::Regtest,
+                target_height: None,
                 confirm_digest: Some("0".repeat(64)),
                 key_stdin: false,
                 key_file: Some(key_path),
@@ -5559,6 +5946,80 @@ mod tests {
             false,
         )
         .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_hardening_refuses_stale_cookie_plaintext_remote_rpc_and_sanitizes_output() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-cli-hardening-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(RPC_COOKIE_FILE), "__cookie__:stale-secret").unwrap();
+
+        // 1. M20: Refuses stale cookie when .lock is NOT held by a live daemon process.
+        let opts = ClientOpts {
+            data_dir: dir.clone(),
+            data_dir_set: true,
+            ..Default::default()
+        };
+        let err = resolve_rpc_endpoint(&opts).expect_err("must refuse stale cookie without .lock");
+        assert!(err.contains("stale cookie") || err.contains("not actively locked"));
+
+        // Holding an active .lock allows cookie auth on loopback!
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(DATA_DIR_LOCK_FILE_NAME))
+            .unwrap();
+        lock_file.try_lock().expect("acquire .lock");
+        let ep = resolve_rpc_endpoint(&opts).expect("live .lock permits loopback cookie");
+        assert_eq!(
+            ep.auth,
+            Some(("__cookie__".to_string(), "stale-secret".to_string()))
+        );
+        drop(lock_file);
+
+        // 2. D-L16: Refuses sending credentials over plaintext HTTP to non-loopback endpoint
+        //    unless --allow-plaintext-rpc is explicitly set.
+        let mut remote_opts = ClientOpts {
+            data_dir: dir.clone(),
+            rpc_addr: Some("203.0.113.10:16124".parse().unwrap()),
+            rpc_user: Some("u".to_string()),
+            rpc_pass: Some("p".to_string()),
+            ..Default::default()
+        };
+        let remote_err =
+            resolve_rpc_endpoint(&remote_opts).expect_err("must refuse remote plaintext creds");
+        assert!(remote_err.contains("--allow-plaintext-rpc"));
+
+        remote_opts.allow_plaintext_rpc = true;
+        assert!(resolve_rpc_endpoint(&remote_opts).is_ok());
+
+        // Under tor=1 in flux.conf, even --allow-plaintext-rpc MUST fail closed on non-loopback!
+        fs::write(dir.join("flux.conf"), "tor=1\n").unwrap();
+        let tor_err = resolve_rpc_endpoint(&remote_opts)
+            .expect_err("must fail closed on non-loopback under tor=1");
+        assert!(tor_err.contains("Tor/proxy privacy mode"));
+
+        // 3. D-L15: format_cli_rpc_output strips OSC 52, ANSI CSI, and BiDi overrides.
+        let dirty = json!("\x1b]52;c;ZWFzdA==\x07\x1b[31mhi\u{202E}ok\nline2");
+        let safe_str = format_cli_rpc_output(&dirty, false);
+        assert!(!safe_str.contains('\x1b'));
+        assert!(!safe_str.contains('\x07'));
+        assert!(!safe_str.contains('\u{202E}'));
+        assert!(safe_str.contains("hi"));
+        assert!(safe_str.contains("\nline2"));
+        let safe_json = format_cli_rpc_output(&json!({"msg": "\u{202E}evil"}), true);
+        assert!(!safe_json.contains('\u{202E}'));
 
         let _ = fs::remove_dir_all(&dir);
     }

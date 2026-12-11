@@ -40,20 +40,27 @@ use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::{script_pubkey_to_address, secret_key_to_wif, wif_to_secret_key};
 use fluxd_script::message::signed_message_hash;
 use fluxd_storage::KeyValueStore;
-use zeroize::Zeroize;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::coin_control::CoinControlStore;
 
 pub const WALLET_FILE_NAME: &str = "wallet.dat";
 
 pub const WALLET_FILE_VERSION: u32 = 16;
+pub const MAX_KEYPOOL_SIZE: usize = 10_000;
 
 const WALLET_DUMP_EPOCH: &str = "1970-01-01T00:00:00Z";
 const DEFAULT_KEYPOOL_SIZE: usize = 100;
 const WALLET_SECRETS_VERSION: u32 = 1;
-const WALLET_ENCRYPTION_VERSION: u8 = 1;
+const WALLET_ENCRYPTION_VERSION_LEGACY_V1: u8 = 1;
+const WALLET_ENCRYPTION_VERSION_WRAPPED_DEK_V2: u8 = 2;
 const WALLET_ENCRYPTION_SALT_BYTES: usize = 16;
 const WALLET_ENCRYPTION_NONCE_BYTES: usize = 12;
+const WALLET_REKEY_JOURNAL_FILE_NAME: &str = "wallet.dat.rekey.journal";
+pub(crate) const MAX_WALLET_KDF_MEM_KIB: u32 = 512 * 1024;
+pub(crate) const MAX_WALLET_KDF_ITERS: u32 = 64;
+pub(crate) const MAX_WALLET_KDF_PARALLELISM: u32 = 16;
 
 #[derive(Clone)]
 struct WalletKdfParams {
@@ -64,10 +71,29 @@ struct WalletKdfParams {
 }
 
 #[derive(Clone)]
-struct WalletEncryptedSecrets {
-    kdf: WalletKdfParams,
+struct WrappedDek {
     nonce: [u8; WALLET_ENCRYPTION_NONCE_BYTES],
     ciphertext: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct WalletEncryptedSecrets {
+    kdf: WalletKdfParams,
+    wrapped_dek: Option<WrappedDek>,
+    nonce: [u8; WALLET_ENCRYPTION_NONCE_BYTES],
+    ciphertext: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RekeyJournalEntry {
+    staged_name: String,
+    target_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RekeyJournal {
+    version: u32,
+    entries: Vec<RekeyJournalEntry>,
 }
 
 #[derive(Clone)]
@@ -81,6 +107,14 @@ struct SaplingKeyEntry {
     extfvk: [u8; 169],
     extsk: Option<[u8; 169]>,
     next_diversifier_index: [u8; 11],
+}
+
+impl Drop for SaplingKeyEntry {
+    fn drop(&mut self) {
+        if let Some(extsk) = self.extsk.as_mut() {
+            extsk.zeroize();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -179,6 +213,14 @@ struct WalletKey {
     secret: Option<[u8; 32]>,
     compressed: bool,
     pubkey_bytes: Vec<u8>,
+}
+
+impl Drop for WalletKey {
+    fn drop(&mut self) {
+        if let Some(secret) = self.secret.as_mut() {
+            secret.zeroize();
+        }
+    }
 }
 
 impl WalletKey {
@@ -298,9 +340,21 @@ pub struct Wallet {
     coin_control: CoinControlStore,
     pay_tx_fee_per_kb: i64,
     encrypted_secrets: Option<WalletEncryptedSecrets>,
+    covered_transparent_keys: HashSet<([u8; 20], bool)>,
+    covered_sapling_keys: HashSet<[u8; 169]>,
+    orphaned_transparent_keys: BTreeSet<[u8; 20]>,
+    orphaned_sapling_keys: BTreeSet<[u8; 169]>,
     unlocked_key: Option<[u8; 32]>,
     unlocked_until: u64,
     unlock_generation: u64,
+}
+
+impl Drop for Wallet {
+    fn drop(&mut self) {
+        if let Some(key) = self.unlocked_key.as_mut() {
+            key.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -326,6 +380,7 @@ impl Wallet {
     }
 
     pub fn load_or_create(data_dir: &Path, network: Network) -> Result<Self, WalletError> {
+        recover_pending_rekey_journal(data_dir)?;
         let path = data_dir.join(WALLET_FILE_NAME);
         match fs::read(&path) {
             Ok(bytes) => {
@@ -339,7 +394,9 @@ impl Wallet {
                     entries.flatten().any(|entry| {
                         let name = entry.file_name();
                         let s = name.to_string_lossy();
-                        s == "wallet.tmp" || s.starts_with("wallet.dat.tmp")
+                        s == "wallet.tmp"
+                            || s.starts_with("wallet.dat.tmp")
+                            || s.starts_with("wallet.dat.stage")
                     })
                 });
                 if has_stray_tmp {
@@ -373,6 +430,10 @@ impl Wallet {
                     coin_control,
                     pay_tx_fee_per_kb: 0,
                     encrypted_secrets: None,
+                    covered_transparent_keys: HashSet::new(),
+                    covered_sapling_keys: HashSet::new(),
+                    orphaned_transparent_keys: BTreeSet::new(),
+                    orphaned_sapling_keys: BTreeSet::new(),
                     unlocked_key: None,
                     unlocked_until: 0,
                     unlock_generation: 0,
@@ -401,6 +462,7 @@ impl Wallet {
         script_pubkey: Vec<u8>,
         label: String,
     ) -> Result<(), WalletError> {
+        self.lock_if_expired();
         if label.is_empty() {
             let prev = self.address_labels.remove(script_pubkey.as_slice());
             if prev.is_none() {
@@ -453,8 +515,22 @@ impl Wallet {
         self.unlock_generation
     }
 
-    fn can_generate_keys(&mut self) -> bool {
-        self.lock_if_expired();
+    pub(crate) fn is_unlocked_in_memory(&self) -> bool {
+        self.unlocked_key.is_some()
+    }
+
+    pub fn orphaned_key_count(&self) -> usize {
+        self.orphaned_transparent_keys.len() + self.orphaned_sapling_keys.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uses_wrapped_dek(&self) -> bool {
+        self.encrypted_secrets
+            .as_ref()
+            .is_some_and(|enc| enc.wrapped_dek.is_some())
+    }
+
+    fn can_generate_keys(&self) -> bool {
         !self.is_encrypted() || self.unlocked_key.is_some()
     }
 
@@ -626,131 +702,79 @@ impl Wallet {
         if self.is_encrypted() {
             return Err(WalletError::WalletAlreadyEncrypted);
         }
-        let mut secrets = self.encode_secrets_blob()?;
+        let secrets = Zeroizing::new(self.encode_secrets_blob()?);
 
-        let (kdf, key) = new_wallet_kdf(passphrase)?;
+        let (kdf, kek) = new_wallet_kdf(passphrase)?;
+        let mut dek = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *dek);
+        let wrapped_dek = wrap_wallet_dek(self.network, &kek, &dek)?;
         let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let ciphertext = encrypt_wallet_secrets(self.network, &key, &nonce, &secrets)?;
-
-        let data_dir = self.data_dir();
-        let staged_pq =
-            match crate::pq_vault::stage_encrypt_pq_vault_unlocked(&data_dir, self.network, &key) {
-                Ok(staged) => staged,
-                Err(err) => {
-                    secrets.zeroize();
-                    let mut key = key;
-                    key.zeroize();
-                    return Err(WalletError::Io(std::io::Error::other(format!(
-                        "failed to encrypt pq vault: {err}"
-                    ))));
-                }
-            };
-        let staged_pq_timelock = match crate::pq_timelock::stage_encrypt_pq_timelock_unlocked(
-            &data_dir,
-            self.network,
-            &key,
-        ) {
-            Ok(staged) => staged,
-            Err(err) => {
-                drop(staged_pq);
-                secrets.zeroize();
-                let mut key = key;
-                key.zeroize();
-                return Err(WalletError::Io(std::io::Error::other(format!(
-                    "failed to encrypt pq timelock vaults: {err}"
-                ))));
-            }
-        };
-        let staged_ssp =
-            match crate::ssp::stage_encrypt_ssp_vault_unlocked(&data_dir, self.network, &key) {
-                Ok(staged) => staged,
-                Err(err) => {
-                    drop(staged_pq_timelock);
-                    drop(staged_pq);
-                    secrets.zeroize();
-                    let mut key = key;
-                    key.zeroize();
-                    return Err(WalletError::Io(std::io::Error::other(format!(
-                        "failed to encrypt ssp vault: {err}"
-                    ))));
-                }
-            };
-
-        let prev_wallet_bytes = fs::read(&self.path).ok();
-        self.encrypted_secrets = Some(WalletEncryptedSecrets {
+        let ciphertext = encrypt_wallet_secrets(self.network, &dek, &nonce, &secrets)?;
+        let new_encrypted = WalletEncryptedSecrets {
             kdf,
+            wrapped_dek: Some(wrapped_dek),
             nonce,
             ciphertext,
-        });
+        };
+
+        let data_dir = self.data_dir();
+        let mut staged_files: Vec<StagedPrivateFile> = Vec::new();
+        if let Some(staged_pq) =
+            crate::pq_vault::stage_encrypt_pq_vault_unlocked(&data_dir, self.network, &dek)
+                .map_err(|err| {
+                    WalletError::Io(std::io::Error::other(format!(
+                        "failed to encrypt pq vault: {err}"
+                    )))
+                })?
+        {
+            staged_files.push(staged_pq);
+        }
+        let staged_pq_backups =
+            crate::pq_vault::stage_encrypt_pq_vault_backups_unlocked(&data_dir, self.network, &dek)
+                .map_err(|err| {
+                    WalletError::Io(std::io::Error::other(format!(
+                        "failed to encrypt pq vault backups: {err}"
+                    )))
+                })?;
+        staged_files.extend(staged_pq_backups);
+        if let Some(staged_pq_timelock) =
+            crate::pq_timelock::stage_encrypt_pq_timelock_unlocked(&data_dir, self.network, &dek)
+                .map_err(|err| {
+                    WalletError::Io(std::io::Error::other(format!(
+                        "failed to encrypt pq timelock vaults: {err}"
+                    )))
+                })?
+        {
+            staged_files.push(staged_pq_timelock);
+        }
+        if let Some(staged_ssp) =
+            crate::ssp::stage_encrypt_ssp_vault_unlocked(&data_dir, self.network, &dek).map_err(
+                |err| {
+                    WalletError::Io(std::io::Error::other(format!(
+                        "failed to encrypt ssp vault: {err}"
+                    )))
+                },
+            )?
+        {
+            staged_files.push(staged_ssp);
+        }
+
+        let wallet_bytes = self.encode_wallet_file_bytes(
+            Some(&new_encrypted),
+            Some(new_encrypted.nonce),
+            &new_encrypted.ciphertext,
+        )?;
+        let staged_wallet = StagedPrivateFile::stage(&self.path, &wallet_bytes)?;
+        staged_files.push(staged_wallet);
+
+        commit_staged_files_with_journal(&data_dir, staged_files)?;
+
+        self.encrypted_secrets = Some(new_encrypted);
+        self.orphaned_transparent_keys.clear();
+        self.orphaned_sapling_keys.clear();
+        self.refresh_covered_keys_from_memory();
         self.lock_inner();
-        if let Err(err) = self.save() {
-            drop(staged_ssp);
-            drop(staged_pq_timelock);
-            drop(staged_pq);
-            self.encrypted_secrets = None;
-            let _ = self.apply_secrets_blob(&secrets);
-            secrets.zeroize();
-            let mut key = key;
-            key.zeroize();
-            return Err(err);
-        }
-
-        let committed_pq = match staged_pq.map(|s| s.commit()).transpose() {
-            Ok(c) => c,
-            Err(err) => {
-                drop(staged_ssp);
-                drop(staged_pq_timelock);
-                if let Some(prev_bytes) = prev_wallet_bytes {
-                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
-                }
-                self.encrypted_secrets = None;
-                let _ = self.apply_secrets_blob(&secrets);
-                secrets.zeroize();
-                let mut key = key;
-                key.zeroize();
-                return Err(WalletError::Io(err));
-            }
-        };
-        let committed_pq_timelock = match staged_pq_timelock.map(|s| s.commit()).transpose() {
-            Ok(c) => c,
-            Err(err) => {
-                drop(staged_ssp);
-                if let Some(pq) = committed_pq {
-                    let _ = pq.rollback();
-                }
-                if let Some(prev_bytes) = prev_wallet_bytes {
-                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
-                }
-                self.encrypted_secrets = None;
-                let _ = self.apply_secrets_blob(&secrets);
-                secrets.zeroize();
-                let mut key = key;
-                key.zeroize();
-                return Err(WalletError::Io(err));
-            }
-        };
-        if let Err(err) = staged_ssp.map(|s| s.commit()).transpose() {
-            if let Some(tl) = committed_pq_timelock {
-                let _ = tl.rollback();
-            }
-            if let Some(pq) = committed_pq {
-                let _ = pq.rollback();
-            }
-            if let Some(prev_bytes) = prev_wallet_bytes {
-                let _ = write_private_file_atomic(&self.path, &prev_bytes);
-            }
-            self.encrypted_secrets = None;
-            let _ = self.apply_secrets_blob(&secrets);
-            secrets.zeroize();
-            let mut key = key;
-            key.zeroize();
-            return Err(WalletError::Io(err));
-        }
-
-        secrets.zeroize();
-        let mut key = key;
-        key.zeroize();
         Ok(())
     }
 
@@ -772,11 +796,19 @@ impl Wallet {
             .encrypted_secrets
             .as_ref()
             .ok_or(WalletError::WalletNotEncrypted)?;
-        let key = derive_wallet_key(passphrase, &encrypted.kdf)?;
-        let mut plaintext =
-            decrypt_wallet_secrets(self.network, &key, &encrypted.nonce, &encrypted.ciphertext)?;
+        let kek = derive_wallet_key(passphrase, &encrypted.kdf)?;
+        let dek = match encrypted.wrapped_dek.as_ref() {
+            Some(wrapped) => unwrap_wallet_dek(self.network, &kek, wrapped)?,
+            None => Zeroizing::new(*kek),
+        };
+        let plaintext = Zeroizing::new(decrypt_wallet_secrets(
+            self.network,
+            &dek,
+            &encrypted.nonce,
+            &encrypted.ciphertext,
+        )?);
         self.apply_secrets_blob(&plaintext)?;
-        plaintext.zeroize();
+        drop(plaintext);
 
         let unlocked_until = current_unix_seconds().saturating_add(timeout);
         self.unlocked_until = unlocked_until;
@@ -784,12 +816,10 @@ impl Wallet {
         if let Some(existing) = self.unlocked_key.as_mut() {
             existing.zeroize();
         }
-        self.unlocked_key = Some(key);
+        self.unlocked_key = Some(*dek);
         if needs_pubkey_persist {
             self.save()?;
         }
-        let mut key = key;
-        key.zeroize();
         Ok((unlocked_until, self.unlock_generation))
     }
 
@@ -806,177 +836,140 @@ impl Wallet {
             .encrypted_secrets
             .clone()
             .ok_or(WalletError::WalletNotEncrypted)?;
-        let prev_unlocked_key = self.unlocked_key;
-        let old_key = derive_wallet_key(old_passphrase, &prev.kdf)?;
-        let mut plaintext =
-            decrypt_wallet_secrets(self.network, &old_key, &prev.nonce, &prev.ciphertext)?;
+        let old_kek = derive_wallet_key(old_passphrase, &prev.kdf)?;
 
-        let (kdf, new_key) = new_wallet_kdf(new_passphrase)?;
-        let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let ciphertext = encrypt_wallet_secrets(self.network, &new_key, &nonce, &plaintext)?;
-        plaintext.zeroize();
+        // Fast, single-file crash-atomic path for v2 wrapped-DEK wallets: re-wrap the
+        // existing master DEK under the new Argon2 KEK inside wallet.dat without touching
+        // any sidecar files or backups.
+        if let Some(prev_wrapped) = prev.wrapped_dek.as_ref() {
+            let dek = unwrap_wallet_dek(self.network, &old_kek, prev_wrapped)?;
+            let _verified = Zeroizing::new(decrypt_wallet_secrets(
+                self.network,
+                &dek,
+                &prev.nonce,
+                &prev.ciphertext,
+            )?);
+            let (new_kdf, new_kek) = new_wallet_kdf(new_passphrase)?;
+            let new_wrapped = wrap_wallet_dek(self.network, &new_kek, &dek)?;
+            let new_encrypted = WalletEncryptedSecrets {
+                kdf: new_kdf,
+                wrapped_dek: Some(new_wrapped),
+                nonce: prev.nonce,
+                ciphertext: prev.ciphertext.clone(),
+            };
+            let wallet_bytes = self.encode_wallet_file_bytes(
+                Some(&new_encrypted),
+                Some(new_encrypted.nonce),
+                &new_encrypted.ciphertext,
+            )?;
+            write_file_atomic(&self.path, &wallet_bytes)?;
+            self.encrypted_secrets = Some(new_encrypted);
+            return Ok(());
+        }
+
+        // Legacy v1 -> v2 upgrade path: generate a fresh random master DEK, re-encrypt
+        // wallet secrets and all sidecars (including pq_vault.json.bak.*), wrap the DEK
+        // under the new Argon2 KEK, and commit atomically via the recovery journal.
+        let old_key = old_kek;
+        let plaintext = Zeroizing::new(decrypt_wallet_secrets(
+            self.network,
+            &old_key,
+            &prev.nonce,
+            &prev.ciphertext,
+        )?);
+
+        let (new_kdf, new_kek) = new_wallet_kdf(new_passphrase)?;
+        let mut new_dek = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *new_dek);
+        let new_wrapped = wrap_wallet_dek(self.network, &new_kek, &new_dek)?;
+        let mut new_nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
+        rand::rngs::OsRng.fill_bytes(&mut new_nonce);
+        let new_ciphertext =
+            encrypt_wallet_secrets(self.network, &new_dek, &new_nonce, &plaintext)?;
+        drop(plaintext);
+        let new_encrypted = WalletEncryptedSecrets {
+            kdf: new_kdf,
+            wrapped_dek: Some(new_wrapped),
+            nonce: new_nonce,
+            ciphertext: new_ciphertext,
+        };
 
         let data_dir = self.data_dir();
-        let staged_pq = match crate::pq_vault::stage_reencrypt_pq_vault_unlocked(
+        let mut staged_files: Vec<StagedPrivateFile> = Vec::new();
+        if let Some(staged_pq) = crate::pq_vault::stage_reencrypt_pq_vault_unlocked(
             &data_dir,
             self.network,
             &old_key,
-            &new_key,
-        ) {
-            Ok(staged) => staged,
-            Err(err) => {
-                let mut old_key = old_key;
-                old_key.zeroize();
-                let mut new_key = new_key;
-                new_key.zeroize();
-                return Err(WalletError::Io(std::io::Error::other(format!(
-                    "failed to re-encrypt pq vault: {err}"
-                ))));
-            }
-        };
-        let staged_pq_timelock = match crate::pq_timelock::stage_reencrypt_pq_timelock_unlocked(
+            &new_dek,
+        )
+        .map_err(|err| {
+            WalletError::Io(std::io::Error::other(format!(
+                "failed to re-encrypt pq vault: {err}"
+            )))
+        })? {
+            staged_files.push(staged_pq);
+        }
+        let staged_pq_backups = crate::pq_vault::stage_reencrypt_pq_vault_backups_unlocked(
             &data_dir,
             self.network,
             &old_key,
-            &new_key,
-        ) {
-            Ok(staged) => staged,
-            Err(err) => {
-                drop(staged_pq);
-                let mut old_key = old_key;
-                old_key.zeroize();
-                let mut new_key = new_key;
-                new_key.zeroize();
-                return Err(WalletError::Io(std::io::Error::other(format!(
-                    "failed to re-encrypt pq timelock vaults: {err}"
-                ))));
-            }
-        };
-        let staged_ssp = match crate::ssp::stage_reencrypt_ssp_vault_unlocked(
+            &new_dek,
+        )
+        .map_err(|err| {
+            WalletError::Io(std::io::Error::other(format!(
+                "failed to re-encrypt pq vault backups: {err}"
+            )))
+        })?;
+        staged_files.extend(staged_pq_backups);
+        if let Some(staged_pq_timelock) = crate::pq_timelock::stage_reencrypt_pq_timelock_unlocked(
             &data_dir,
             self.network,
             &old_key,
-            &new_key,
-        ) {
-            Ok(staged) => staged,
-            Err(err) => {
-                drop(staged_pq_timelock);
-                drop(staged_pq);
-                let mut old_key = old_key;
-                old_key.zeroize();
-                let mut new_key = new_key;
-                new_key.zeroize();
-                return Err(WalletError::Io(std::io::Error::other(format!(
-                    "failed to re-encrypt ssp vault: {err}"
-                ))));
-            }
-        };
+            &new_dek,
+        )
+        .map_err(|err| {
+            WalletError::Io(std::io::Error::other(format!(
+                "failed to re-encrypt pq timelock vaults: {err}"
+            )))
+        })? {
+            staged_files.push(staged_pq_timelock);
+        }
+        if let Some(staged_ssp) = crate::ssp::stage_reencrypt_ssp_vault_unlocked(
+            &data_dir,
+            self.network,
+            &old_key,
+            &new_dek,
+        )
+        .map_err(|err| {
+            WalletError::Io(std::io::Error::other(format!(
+                "failed to re-encrypt ssp vault: {err}"
+            )))
+        })? {
+            staged_files.push(staged_ssp);
+        }
 
-        let prev_wallet_bytes = fs::read(&self.path).ok();
-        self.encrypted_secrets = Some(WalletEncryptedSecrets {
-            kdf,
-            nonce,
-            ciphertext,
-        });
+        let wallet_bytes = self.encode_wallet_file_bytes(
+            Some(&new_encrypted),
+            Some(new_encrypted.nonce),
+            &new_encrypted.ciphertext,
+        )?;
+        let staged_wallet = StagedPrivateFile::stage(&self.path, &wallet_bytes)?;
+        staged_files.push(staged_wallet);
+
+        commit_staged_files_with_journal(&data_dir, staged_files)?;
+
+        self.encrypted_secrets = Some(new_encrypted);
         if self.unlocked_key.is_some() {
             if let Some(key) = self.unlocked_key.as_mut() {
                 key.zeroize();
             }
-            self.unlocked_key = Some(new_key);
+            self.unlocked_key = Some(*new_dek);
         }
-
-        if let Err(err) = self.save() {
-            drop(staged_ssp);
-            drop(staged_pq_timelock);
-            drop(staged_pq);
-            self.encrypted_secrets = Some(prev);
-            if let Some(key) = self.unlocked_key.as_mut() {
-                key.zeroize();
-            }
-            self.unlocked_key = prev_unlocked_key;
-            let mut old_key = old_key;
-            old_key.zeroize();
-            let mut new_key = new_key;
-            new_key.zeroize();
-            return Err(err);
-        }
-
-        let committed_pq = match staged_pq.map(|s| s.commit()).transpose() {
-            Ok(c) => c,
-            Err(err) => {
-                drop(staged_ssp);
-                drop(staged_pq_timelock);
-                if let Some(prev_bytes) = prev_wallet_bytes {
-                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
-                }
-                self.encrypted_secrets = Some(prev);
-                if let Some(key) = self.unlocked_key.as_mut() {
-                    key.zeroize();
-                }
-                self.unlocked_key = prev_unlocked_key;
-                let mut old_key = old_key;
-                old_key.zeroize();
-                let mut new_key = new_key;
-                new_key.zeroize();
-                return Err(WalletError::Io(err));
-            }
-        };
-        let committed_pq_timelock = match staged_pq_timelock.map(|s| s.commit()).transpose() {
-            Ok(c) => c,
-            Err(err) => {
-                drop(staged_ssp);
-                if let Some(pq) = committed_pq {
-                    let _ = pq.rollback();
-                }
-                if let Some(prev_bytes) = prev_wallet_bytes {
-                    let _ = write_private_file_atomic(&self.path, &prev_bytes);
-                }
-                self.encrypted_secrets = Some(prev);
-                if let Some(key) = self.unlocked_key.as_mut() {
-                    key.zeroize();
-                }
-                self.unlocked_key = prev_unlocked_key;
-                let mut old_key = old_key;
-                old_key.zeroize();
-                let mut new_key = new_key;
-                new_key.zeroize();
-                return Err(WalletError::Io(err));
-            }
-        };
-        if let Err(err) = staged_ssp.map(|s| s.commit()).transpose() {
-            if let Some(tl) = committed_pq_timelock {
-                let _ = tl.rollback();
-            }
-            if let Some(pq) = committed_pq {
-                let _ = pq.rollback();
-            }
-            if let Some(prev_bytes) = prev_wallet_bytes {
-                let _ = write_private_file_atomic(&self.path, &prev_bytes);
-            }
-            self.encrypted_secrets = Some(prev);
-            if let Some(key) = self.unlocked_key.as_mut() {
-                key.zeroize();
-            }
-            self.unlocked_key = prev_unlocked_key;
-            let mut old_key = old_key;
-            old_key.zeroize();
-            let mut new_key = new_key;
-            new_key.zeroize();
-            return Err(WalletError::Io(err));
-        }
-
-        if let Some(mut prev_key) = prev_unlocked_key {
-            prev_key.zeroize();
-        }
-        let mut old_key = old_key;
-        old_key.zeroize();
-        let mut new_key = new_key;
-        new_key.zeroize();
         Ok(())
     }
 
     pub fn set_pay_tx_fee_per_kb(&mut self, fee: i64) -> Result<(), WalletError> {
+        self.lock_if_expired();
         let prev = self.pay_tx_fee_per_kb;
         self.pay_tx_fee_per_kb = fee;
         if let Err(err) = self.save() {
@@ -1062,6 +1055,7 @@ impl Wallet {
         &mut self,
         txids: impl IntoIterator<Item = Hash256>,
     ) -> Result<usize, WalletError> {
+        self.lock_if_expired();
         let now = current_unix_seconds();
         let prev_len = self.tx_history.len();
         for txid in txids {
@@ -1081,6 +1075,7 @@ impl Wallet {
         &mut self,
         transactions: impl IntoIterator<Item = (Hash256, Vec<u8>)>,
     ) -> Result<usize, WalletError> {
+        self.lock_if_expired();
         let now = current_unix_seconds();
         let prev_len = self.tx_history.len();
         let mut changed = false;
@@ -1113,6 +1108,7 @@ impl Wallet {
         raw: Vec<u8>,
         values: BTreeMap<String, String>,
     ) -> Result<(), WalletError> {
+        self.lock_if_expired();
         let now = current_unix_seconds();
         let mut changed = false;
 
@@ -1426,6 +1422,9 @@ impl Wallet {
     ) -> Result<Option<SecretKey>, WalletError> {
         self.require_unlocked_ref()?;
         for key in &self.keys {
+            if key.secret.is_none() && self.orphaned_transparent_keys.contains(&key.key_hash) {
+                continue;
+            }
             let secret = key.secret_key()?;
             let candidate = PublicKey::from_secret_key(secp(), &secret);
             if &candidate == pubkey {
@@ -1433,6 +1432,11 @@ impl Wallet {
             }
         }
         for entry in &self.keypool {
+            if entry.key.secret.is_none()
+                && self.orphaned_transparent_keys.contains(&entry.key.key_hash)
+            {
+                continue;
+            }
             let secret = entry.key.secret_key()?;
             let candidate = PublicKey::from_secret_key(secp(), &secret);
             if &candidate == pubkey {
@@ -1476,6 +1480,7 @@ impl Wallet {
         &mut self,
         script_pubkey: Vec<u8>,
     ) -> Result<(), WalletError> {
+        self.lock_if_expired();
         let owned = self
             .all_script_pubkeys()?
             .iter()
@@ -1500,6 +1505,7 @@ impl Wallet {
     }
 
     pub fn import_redeem_script(&mut self, redeem_script: Vec<u8>) -> Result<(), WalletError> {
+        self.lock_if_expired();
         let hash = hash160(&redeem_script);
         if self
             .redeem_scripts
@@ -1535,7 +1541,10 @@ impl Wallet {
         Ok(None)
     }
 
-    pub fn export_wallet_dump(&self, include_sapling_keys: bool) -> Result<String, WalletError> {
+    pub fn export_wallet_dump(
+        &self,
+        include_sapling_keys: bool,
+    ) -> Result<Zeroizing<String>, WalletError> {
         self.require_unlocked_ref()?;
         #[derive(Clone, Copy)]
         enum TransparentDumpFlag {
@@ -1546,21 +1555,26 @@ impl Wallet {
 
         struct TransparentDumpEntry {
             address: String,
-            wif: String,
+            wif: Zeroizing<String>,
             flag: TransparentDumpFlag,
             label: String,
         }
 
-        let mut out = String::new();
+        let mut out = Zeroizing::new(String::new());
         out.push_str("# Wallet dump created by fluxd-rust\n");
         out.push_str(&format!("# * Created on {WALLET_DUMP_EPOCH}\n"));
         out.push('\n');
 
         let mut transparent = Vec::new();
+        let mut orphaned_addresses = Vec::new();
 
         for key in &self.keys {
             let address = key.address(self.network)?;
-            let wif = key.wif(self.network)?;
+            if key.secret.is_none() && self.orphaned_transparent_keys.contains(&key.key_hash) {
+                orphaned_addresses.push(address);
+                continue;
+            }
+            let wif = Zeroizing::new(key.wif(self.network)?);
             let key_hash = key.p2pkh_key_hash()?;
             let label = if let Ok(script_pubkey) = key.p2pkh_script_pubkey() {
                 self.label_for_script_pubkey(&script_pubkey)
@@ -1584,7 +1598,13 @@ impl Wallet {
 
         for entry in &self.keypool {
             let address = entry.key.address(self.network)?;
-            let wif = entry.key.wif(self.network)?;
+            if entry.key.secret.is_none()
+                && self.orphaned_transparent_keys.contains(&entry.key.key_hash)
+            {
+                orphaned_addresses.push(address);
+                continue;
+            }
+            let wif = Zeroizing::new(entry.key.wif(self.network)?);
             transparent.push(TransparentDumpEntry {
                 address,
                 wif,
@@ -1605,7 +1625,16 @@ impl Wallet {
             };
             out.push_str(&format!(
                 "{} {} {} # addr={}\n",
-                entry.wif, WALLET_DUMP_EPOCH, flag, entry.address
+                entry.wif.as_str(),
+                WALLET_DUMP_EPOCH,
+                flag,
+                entry.address
+            ));
+        }
+
+        for addr in orphaned_addresses {
+            out.push_str(&format!(
+                "# WARNING: missing encrypted secret for orphaned address {addr}\n"
             ));
         }
 
@@ -1630,8 +1659,14 @@ impl Wallet {
             let sk_hrp = Hrp::parse(sk_hrp)
                 .map_err(|_| WalletError::InvalidData("invalid sapling spending key hrp"))?;
 
-            let mut sapling_lines = BTreeSet::new();
+            let mut sapling_lines: Vec<(Zeroizing<String>, String)> = Vec::new();
             for entry in &self.sapling_keys {
+                if entry.extsk.is_none() && self.orphaned_sapling_keys.contains(&entry.extfvk) {
+                    out.push_str(
+                        "# WARNING: missing encrypted spending key for orphaned sapling entry\n",
+                    );
+                    continue;
+                }
                 let extsk_bytes = entry.extsk.ok_or(WalletError::WalletLocked)?;
                 let extsk = ExtendedSpendingKey::from_bytes(&extsk_bytes).map_err(|_| {
                     WalletError::InvalidData("invalid sapling spending key encoding")
@@ -1643,17 +1678,23 @@ impl Wallet {
                 let addr_bytes = addr.to_bytes();
                 let zaddr = bech32::encode::<Bech32>(addr_hrp, addr_bytes.as_slice())
                     .map_err(|_| WalletError::InvalidData("failed to encode sapling address"))?;
-                let zkey =
+                let zkey = Zeroizing::new(
                     bech32::encode::<Bech32>(sk_hrp, extsk_bytes.as_slice()).map_err(|_| {
                         WalletError::InvalidData("failed to encode sapling spending key")
-                    })?;
-                sapling_lines.insert((zkey, zaddr));
+                    })?,
+                );
+                sapling_lines.push((zkey, zaddr));
             }
+            sapling_lines
+                .sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.cmp(&b.1)));
+            sapling_lines.dedup_by(|a, b| a.0.as_str() == b.0.as_str() && a.1 == b.1);
 
             for (zkey, zaddr) in sapling_lines {
                 out.push_str(&format!(
                     "{} {} # zaddr={}\n",
-                    zkey, WALLET_DUMP_EPOCH, zaddr
+                    zkey.as_str(),
+                    WALLET_DUMP_EPOCH,
+                    zaddr
                 ));
             }
 
@@ -1699,6 +1740,7 @@ impl Wallet {
         key: SaplingNoteKey,
         rseed: SaplingRseedBytes,
     ) -> Result<bool, WalletError> {
+        self.lock_if_expired();
         let Some(note) = self.sapling_notes.get(&key) else {
             return Ok(false);
         };
@@ -1720,6 +1762,7 @@ impl Wallet {
     }
 
     pub fn reset_sapling_scan(&mut self) -> Result<(), WalletError> {
+        self.lock_if_expired();
         let prev_scan_height = self.sapling_scan_height;
         let prev_scan_hash = self.sapling_scan_hash;
         let prev_next_position = self.sapling_next_position;
@@ -1752,6 +1795,7 @@ impl Wallet {
         &mut self,
         chainstate: &ChainState<S>,
     ) -> Result<(), WalletError> {
+        self.lock_if_expired();
         if self.sapling_scan_height >= 0 {
             return Ok(());
         }
@@ -1802,6 +1846,7 @@ impl Wallet {
         &mut self,
         chainstate: &ChainState<S>,
     ) -> Result<(), WalletError> {
+        self.lock_if_expired();
         if self.sapling_keys.is_empty() && self.sapling_viewing_keys.is_empty() {
             return Ok(());
         }
@@ -1935,13 +1980,14 @@ impl Wallet {
     }
 
     pub fn generate_new_sapling_address_bytes(&mut self) -> Result<[u8; 43], WalletError> {
+        self.lock_if_expired();
         let mut added_key = false;
         if self.sapling_keys.is_empty() {
             self.require_unlocked()?;
             let mut rng = rand::rngs::OsRng;
-            let mut seed = [0u8; 32];
-            rng.fill_bytes(&mut seed);
-            let extsk = ExtendedSpendingKey::master(&seed);
+            let mut seed = Zeroizing::new([0u8; 32]);
+            rng.fill_bytes(&mut *seed);
+            let extsk = ExtendedSpendingKey::master(&*seed);
             let extsk_bytes = extsk.to_bytes();
             let extfvk = sapling_extfvk_from_extsk(&extsk_bytes)?;
             self.sapling_keys.push(SaplingKeyEntry {
@@ -2143,6 +2189,7 @@ impl Wallet {
     }
 
     pub fn import_sapling_extfvk(&mut self, extfvk: [u8; 169]) -> Result<bool, WalletError> {
+        self.lock_if_expired();
         let extfvk_parsed = sapling_crypto::zip32::ExtendedFullViewingKey::read(extfvk.as_slice())
             .map_err(|_| WalletError::InvalidData("invalid sapling viewing key encoding"))?;
 
@@ -2221,13 +2268,19 @@ impl Wallet {
     }
 
     pub fn refill_keypool(&mut self, newsize: usize) -> Result<(), WalletError> {
+        if newsize > MAX_KEYPOOL_SIZE {
+            return Err(WalletError::InvalidData(
+                "keypool size exceeds maximum allowed",
+            ));
+        }
         self.require_unlocked()?;
         if self.keypool.len() >= newsize {
             return Ok(());
         }
         let prev_len = self.keypool.len();
+        let mut existing = self.all_transparent_key_hashes();
         while self.keypool.len() < newsize {
-            let key = self.generate_unique_key(true)?;
+            let key = generate_unique_key_with_set(true, &mut existing)?;
             let created_at = current_unix_seconds();
             self.keypool.push_back(KeyPoolEntry { key, created_at });
         }
@@ -2250,16 +2303,41 @@ impl Wallet {
         let prev_key_len = self.keys.len();
         let mut change_added = None;
 
+        let mut dropped_orphaned = Vec::new();
         let popped = if compressed {
-            self.keypool.pop_front()
+            loop {
+                let Some(entry) = self.keypool.pop_front() else {
+                    break None;
+                };
+                let is_orphaned = self.orphaned_transparent_keys.contains(&entry.key.key_hash)
+                    || (self.can_generate_keys() && entry.key.secret.is_none());
+                if is_orphaned {
+                    dropped_orphaned.push(entry);
+                    continue;
+                }
+                break Some(entry);
+            }
         } else {
             None
         };
         let mut reserved = match popped.as_ref() {
             Some(entry) => entry.key.clone(),
             None => {
-                self.require_unlocked()?;
-                self.generate_unique_key(compressed)?
+                if let Err(err) = self.require_unlocked() {
+                    for entry in dropped_orphaned.into_iter().rev() {
+                        self.keypool.push_front(entry);
+                    }
+                    return Err(err);
+                }
+                match self.generate_unique_key(compressed) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        for entry in dropped_orphaned.into_iter().rev() {
+                            self.keypool.push_front(entry);
+                        }
+                        return Err(err);
+                    }
+                }
             }
         };
 
@@ -2301,9 +2379,13 @@ impl Wallet {
     }
 
     fn ensure_keypool_minimum(&mut self, target: usize) -> Result<usize, WalletError> {
+        if self.keypool.len() >= target {
+            return Ok(0);
+        }
+        let mut existing = self.all_transparent_key_hashes();
         let mut added = 0usize;
         while self.keypool.len() < target {
-            let key = self.generate_unique_key(true)?;
+            let key = generate_unique_key_with_set(true, &mut existing)?;
             self.keypool.push_back(KeyPoolEntry {
                 key,
                 created_at: current_unix_seconds(),
@@ -2313,33 +2395,20 @@ impl Wallet {
         Ok(added)
     }
 
-    fn generate_unique_key(&self, compressed: bool) -> Result<WalletKey, WalletError> {
-        let mut rng = rand::rngs::OsRng;
-        let mut seed = [0u8; 32];
-        for _ in 0..100 {
-            rng.fill_bytes(&mut seed);
-            let key = match WalletKey::from_secret(seed, compressed) {
-                Ok(key) => key,
-                Err(WalletError::InvalidSecretKey) => continue,
-                Err(err) => return Err(err),
-            };
-            if self
-                .keys
-                .iter()
-                .any(|existing| existing.key_hash == key.key_hash)
-            {
-                continue;
-            }
-            if self
-                .keypool
-                .iter()
-                .any(|entry| entry.key.key_hash == key.key_hash)
-            {
-                continue;
-            }
-            return Ok(key);
+    fn all_transparent_key_hashes(&self) -> HashSet<[u8; 20]> {
+        let mut set = HashSet::with_capacity(self.keys.len().saturating_add(self.keypool.len()));
+        for key in &self.keys {
+            set.insert(key.key_hash);
         }
-        Err(WalletError::InvalidData("failed to generate secret key"))
+        for entry in &self.keypool {
+            set.insert(entry.key.key_hash);
+        }
+        set
+    }
+
+    fn generate_unique_key(&self, compressed: bool) -> Result<WalletKey, WalletError> {
+        let mut existing = self.all_transparent_key_hashes();
+        generate_unique_key_with_set(compressed, &mut existing)
     }
 
     pub fn scripts_for_filter(&self, addresses: &[String]) -> Result<Vec<Vec<u8>>, WalletError> {
@@ -2418,6 +2487,7 @@ impl Wallet {
     }
 
     pub fn backup_to(&mut self, destination: &Path) -> Result<(), WalletError> {
+        self.lock_if_expired();
         if destination
             .components()
             .any(|c| matches!(c, Component::ParentDir))
@@ -2450,40 +2520,60 @@ impl Wallet {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if parent.exists() {
-            let file_name = destination
-                .file_name()
-                .ok_or(WalletError::InvalidData("invalid backup destination"))?;
-            let dst_canonical = fs::canonicalize(parent)?.join(file_name);
-            if dst_canonical == src_canonical {
-                return Err(WalletError::InvalidData(
-                    "backup destination must differ from wallet.dat",
-                ));
-            }
+        let parent_meta = fs::symlink_metadata(parent)
+            .map_err(|_| WalletError::InvalidData("backup destination directory does not exist"))?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return Err(WalletError::InvalidData(
+                "backup destination directory must be a real directory (not a symlink)",
+            ));
+        }
+        let file_name = destination
+            .file_name()
+            .ok_or(WalletError::InvalidData("invalid backup destination"))?;
+        let dst_canonical = fs::canonicalize(parent)?.join(file_name);
+        if dst_canonical == src_canonical {
+            return Err(WalletError::InvalidData(
+                "backup destination must differ from wallet.dat",
+            ));
         }
 
-        let bytes = fs::read(&src_canonical)?;
-        write_private_file_new(destination, &bytes)?;
+        let bytes = Zeroizing::new(fs::read(&src_canonical)?);
+        write_private_file_new_in_existing_dir(destination, &bytes)?;
         Ok(())
     }
 
     fn encode_secrets_blob(&self) -> Result<Vec<u8>, WalletError> {
         let mut transparent: Vec<([u8; 32], bool)> = Vec::new();
         for key in &self.keys {
-            let secret = key.secret.ok_or(WalletError::WalletLocked)?;
-            transparent.push((secret, key.compressed));
+            if let Some(secret) = key.secret {
+                transparent.push((secret, key.compressed));
+            } else if self.orphaned_transparent_keys.contains(&key.key_hash) {
+                continue;
+            } else {
+                return Err(WalletError::WalletLocked);
+            }
         }
         for entry in &self.keypool {
-            let secret = entry.key.secret.ok_or(WalletError::WalletLocked)?;
-            transparent.push((secret, entry.key.compressed));
+            if let Some(secret) = entry.key.secret {
+                transparent.push((secret, entry.key.compressed));
+            } else if self.orphaned_transparent_keys.contains(&entry.key.key_hash) {
+                continue;
+            } else {
+                return Err(WalletError::WalletLocked);
+            }
         }
         transparent.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         transparent.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 
         let mut sapling: Vec<[u8; 169]> = Vec::new();
         for entry in &self.sapling_keys {
-            let extsk = entry.extsk.ok_or(WalletError::WalletLocked)?;
-            sapling.push(extsk);
+            if let Some(extsk) = entry.extsk {
+                sapling.push(extsk);
+            } else if self.orphaned_sapling_keys.contains(&entry.extfvk) {
+                continue;
+            } else {
+                return Err(WalletError::WalletLocked);
+            }
         }
         sapling.sort();
         sapling.dedup();
@@ -2491,13 +2581,15 @@ impl Wallet {
         let mut encoder = Encoder::new();
         encoder.write_u32_le(WALLET_SECRETS_VERSION);
         encoder.write_varint(transparent.len() as u64);
-        for (secret, compressed) in transparent {
+        for (mut secret, compressed) in transparent {
             encoder.write_bytes(&secret);
+            secret.zeroize();
             encoder.write_u8(if compressed { 1 } else { 0 });
         }
         encoder.write_varint(sapling.len() as u64);
-        for extsk in sapling {
+        for mut extsk in sapling {
             encoder.write_bytes(&extsk);
+            extsk.zeroize();
         }
         Ok(encoder.into_inner())
     }
@@ -2514,21 +2606,23 @@ impl Wallet {
         let transparent_count = decoder.read_varint()?;
         let transparent_count = usize::try_from(transparent_count)
             .map_err(|_| WalletError::InvalidData("wallet secrets key count too large"))?;
-        let mut transparent =
-            HashMap::<[u8; 20], ([u8; 32], bool)>::with_capacity(transparent_count.min(8192));
+        let mut transparent = HashMap::<[u8; 20], (Zeroizing<[u8; 32]>, bool)>::with_capacity(
+            transparent_count.min(8192),
+        );
         for _ in 0..transparent_count {
-            let secret = decoder.read_fixed::<32>()?;
+            let secret = Zeroizing::new(decoder.read_fixed::<32>()?);
             let compressed = decoder.read_bool()?;
-            let key = WalletKey::from_secret(secret, compressed)?;
+            let key = WalletKey::from_secret(*secret, compressed)?;
             transparent.insert(key.key_hash, (secret, compressed));
         }
 
         let sapling_count = decoder.read_varint()?;
         let sapling_count = usize::try_from(sapling_count)
             .map_err(|_| WalletError::InvalidData("wallet secrets sapling count too large"))?;
-        let mut sapling = HashMap::<[u8; 169], [u8; 169]>::with_capacity(sapling_count.min(64));
+        let mut sapling =
+            HashMap::<[u8; 169], Zeroizing<[u8; 169]>>::with_capacity(sapling_count.min(64));
         for _ in 0..sapling_count {
-            let extsk_bytes = decoder.read_fixed::<169>()?;
+            let extsk_bytes = Zeroizing::new(decoder.read_fixed::<169>()?);
             let extfvk = sapling_extfvk_from_extsk(&extsk_bytes)?;
             sapling.insert(extfvk, extsk_bytes);
         }
@@ -2539,41 +2633,167 @@ impl Wallet {
             ));
         }
 
-        for key in &mut self.keys {
+        // Apply decrypted secrets to staging copies first so any validation error leaves
+        // live wallet state completely untouched.
+        let mut staged_keys = self.keys.clone();
+        let staged_keypool = self.keypool.clone();
+        let mut staged_sapling_keys = self.sapling_keys.clone();
+        let mut new_covered_transparent: HashSet<([u8; 20], bool)> = transparent
+            .iter()
+            .map(|(hash, (_, compressed))| (*hash, *compressed))
+            .collect();
+        let mut new_covered_sapling: HashSet<[u8; 169]> = sapling.keys().copied().collect();
+        let mut new_orphaned_transparent = BTreeSet::new();
+        let mut new_orphaned_sapling = BTreeSet::new();
+        let mut orphaned_key_addrs: Vec<String> = Vec::new();
+        let mut orphaned_pool_addrs: Vec<String> = Vec::new();
+        let mut orphaned_pool_count: usize = 0;
+
+        for key in &mut staged_keys {
             let Some((secret, compressed)) = transparent.get(&key.key_hash) else {
-                return Err(WalletError::InvalidData("missing wallet secret key"));
+                key.secret = None;
+                new_orphaned_transparent.insert(key.key_hash);
+                if let Ok(addr) = key.address(self.network) {
+                    orphaned_key_addrs.push(addr);
+                }
+                continue;
             };
             if key.compressed != *compressed {
                 return Err(WalletError::InvalidData(
                     "wallet secret compression mismatch",
                 ));
             }
-            key.secret = Some(*secret);
+            key.secret = Some(**secret);
             key.ensure_pubkey_bytes()?;
             key.validate_pubkey_bytes()?;
+            new_covered_transparent.insert((key.key_hash, key.compressed));
         }
 
-        for entry in &mut self.keypool {
+        let mut retained_keypool = VecDeque::with_capacity(staged_keypool.len());
+        for mut entry in staged_keypool {
             let Some((secret, compressed)) = transparent.get(&entry.key.key_hash) else {
-                return Err(WalletError::InvalidData("missing keypool secret key"));
+                entry.key.secret = None;
+                new_orphaned_transparent.insert(entry.key.key_hash);
+                orphaned_pool_count = orphaned_pool_count.saturating_add(1);
+                if let Ok(addr) = entry.key.address(self.network) {
+                    orphaned_pool_addrs.push(addr);
+                }
+                continue;
             };
             if entry.key.compressed != *compressed {
                 return Err(WalletError::InvalidData(
                     "wallet keypool compression mismatch",
                 ));
             }
-            entry.key.secret = Some(*secret);
+            entry.key.secret = Some(**secret);
             entry.key.ensure_pubkey_bytes()?;
             entry.key.validate_pubkey_bytes()?;
+            new_covered_transparent.insert((entry.key.key_hash, entry.key.compressed));
+            retained_keypool.push_back(entry);
         }
+        let staged_keypool = retained_keypool;
 
-        for entry in &mut self.sapling_keys {
+        for entry in &mut staged_sapling_keys {
             let Some(extsk) = sapling.get(&entry.extfvk) else {
-                return Err(WalletError::InvalidData("missing sapling spending key"));
+                entry.extsk = None;
+                new_orphaned_sapling.insert(entry.extfvk);
+                continue;
             };
-            entry.extsk = Some(*extsk);
+            entry.extsk = Some(**extsk);
+            new_covered_sapling.insert(entry.extfvk);
         }
 
+        let orphaned_total = new_orphaned_transparent.len() + new_orphaned_sapling.len();
+        if orphaned_total > 0 {
+            log_error!(
+                "Wallet unlock detected {orphaned_total} orphaned public key entry(s) missing secrets from encrypted blob (keys={}, dropped_keypool={}, sapling={}); intact keys remain unlocked and usable. Do not send funds to orphaned addresses: keys={:?}, dropped_keypool={:?}",
+                orphaned_key_addrs.len(),
+                orphaned_pool_count,
+                new_orphaned_sapling.len(),
+                orphaned_key_addrs,
+                orphaned_pool_addrs
+            );
+        }
+
+        self.keys = staged_keys;
+        self.keypool = staged_keypool;
+        self.sapling_keys = staged_sapling_keys;
+        self.covered_transparent_keys = new_covered_transparent;
+        self.covered_sapling_keys = new_covered_sapling;
+        self.orphaned_transparent_keys = new_orphaned_transparent;
+        self.orphaned_sapling_keys = new_orphaned_sapling;
+        Ok(())
+    }
+
+    fn refresh_covered_keys_from_memory(&mut self) {
+        self.covered_transparent_keys.clear();
+        self.covered_sapling_keys.clear();
+        for key in &self.keys {
+            if key.secret.is_some() {
+                self.covered_transparent_keys
+                    .insert((key.key_hash, key.compressed));
+            }
+        }
+        for entry in &self.keypool {
+            if entry.key.secret.is_some() {
+                self.covered_transparent_keys
+                    .insert((entry.key.key_hash, entry.key.compressed));
+            }
+        }
+        for entry in &self.sapling_keys {
+            if entry.extsk.is_some() {
+                self.covered_sapling_keys.insert(entry.extfvk);
+            }
+        }
+    }
+
+    fn verify_locked_secrets_coverage(&self) -> Result<(), WalletError> {
+        for key in &self.keys {
+            if key.secret.is_some() {
+                return Err(WalletError::InvalidData(
+                    "refusing to save locked wallet with plaintext secret in memory",
+                ));
+            }
+            if !self
+                .covered_transparent_keys
+                .contains(&(key.key_hash, key.compressed))
+                && !self.orphaned_transparent_keys.contains(&key.key_hash)
+            {
+                return Err(WalletError::InvalidData(
+                    "refusing to save locked wallet: transparent key missing from encrypted secrets",
+                ));
+            }
+        }
+        for entry in &self.keypool {
+            if entry.key.secret.is_some() {
+                return Err(WalletError::InvalidData(
+                    "refusing to save locked wallet with plaintext keypool secret in memory",
+                ));
+            }
+            if !self
+                .covered_transparent_keys
+                .contains(&(entry.key.key_hash, entry.key.compressed))
+                && !self.orphaned_transparent_keys.contains(&entry.key.key_hash)
+            {
+                return Err(WalletError::InvalidData(
+                    "refusing to save locked wallet: keypool entry missing from encrypted secrets",
+                ));
+            }
+        }
+        for entry in &self.sapling_keys {
+            if entry.extsk.is_some() {
+                return Err(WalletError::InvalidData(
+                    "refusing to save locked wallet with plaintext sapling secret in memory",
+                ));
+            }
+            if !self.covered_sapling_keys.contains(&entry.extfvk)
+                && !self.orphaned_sapling_keys.contains(&entry.extfvk)
+            {
+                return Err(WalletError::InvalidData(
+                    "refusing to save locked wallet: sapling key missing from encrypted secrets",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -2800,6 +3020,10 @@ impl Wallet {
                 )?,
                 pay_tx_fee_per_kb,
                 encrypted_secrets: None,
+                covered_transparent_keys: HashSet::new(),
+                covered_sapling_keys: HashSet::new(),
+                orphaned_transparent_keys: BTreeSet::new(),
+                orphaned_sapling_keys: BTreeSet::new(),
                 unlocked_key: None,
                 unlocked_until: 0,
                 unlock_generation: 0,
@@ -2810,7 +3034,9 @@ impl Wallet {
         let mut encrypted_secrets = None;
         if encrypted_flag {
             let enc_version = decoder.read_u8()?;
-            if enc_version != WALLET_ENCRYPTION_VERSION {
+            if enc_version != WALLET_ENCRYPTION_VERSION_LEGACY_V1
+                && enc_version != WALLET_ENCRYPTION_VERSION_WRAPPED_DEK_V2
+            {
                 return Err(WalletError::InvalidData(
                     "unsupported wallet encryption version",
                 ));
@@ -2819,14 +3045,32 @@ impl Wallet {
             let iters = decoder.read_u32_le()?;
             let parallelism = decoder.read_u32_le()?;
             let salt = decoder.read_fixed::<WALLET_ENCRYPTION_SALT_BYTES>()?;
+            let kdf = WalletKdfParams {
+                mem_kib,
+                iters,
+                parallelism,
+                salt,
+            };
+            validate_wallet_kdf_params(&kdf)?;
+            let wrapped_dek = if enc_version == WALLET_ENCRYPTION_VERSION_WRAPPED_DEK_V2 {
+                let wrap_nonce = decoder.read_fixed::<WALLET_ENCRYPTION_NONCE_BYTES>()?;
+                let wrap_ciphertext = decoder.read_var_bytes()?;
+                if wrap_ciphertext.len() != 32 + 16 {
+                    return Err(WalletError::InvalidData(
+                        "invalid wrapped wallet key length",
+                    ));
+                }
+                Some(WrappedDek {
+                    nonce: wrap_nonce,
+                    ciphertext: wrap_ciphertext,
+                })
+            } else {
+                None
+            };
             let nonce = decoder.read_fixed::<WALLET_ENCRYPTION_NONCE_BYTES>()?;
             encrypted_secrets = Some(WalletEncryptedSecrets {
-                kdf: WalletKdfParams {
-                    mem_kib,
-                    iters,
-                    parallelism,
-                    salt,
-                },
+                kdf,
+                wrapped_dek,
                 nonce,
                 ciphertext: Vec::new(),
             });
@@ -3080,6 +3324,20 @@ impl Wallet {
             return Err(WalletError::InvalidData("wallet file has trailing bytes"));
         }
 
+        let mut covered_transparent_keys = HashSet::new();
+        let mut covered_sapling_keys = HashSet::new();
+        if encrypted_secrets.is_some() {
+            for key in &keys {
+                covered_transparent_keys.insert((key.key_hash, key.compressed));
+            }
+            for entry in &keypool {
+                covered_transparent_keys.insert((entry.key.key_hash, entry.key.compressed));
+            }
+            for entry in &sapling_keys {
+                covered_sapling_keys.insert(entry.extfvk);
+            }
+        }
+
         let mut wallet = Self {
             path: path.to_path_buf(),
             network,
@@ -3109,6 +3367,10 @@ impl Wallet {
             )?,
             pay_tx_fee_per_kb,
             encrypted_secrets,
+            covered_transparent_keys,
+            covered_sapling_keys,
+            orphaned_transparent_keys: BTreeSet::new(),
+            orphaned_sapling_keys: BTreeSet::new(),
             unlocked_key: None,
             unlocked_until: 0,
             unlock_generation: 0,
@@ -3117,36 +3379,21 @@ impl Wallet {
         if let Some(enc) = wallet.encrypted_secrets.as_mut() {
             enc.ciphertext = secrets_payload;
         } else {
+            let secrets_payload = Zeroizing::new(secrets_payload);
             wallet.apply_secrets_blob(&secrets_payload)?;
         }
 
         Ok(wallet)
     }
 
-    fn save(&mut self) -> Result<(), WalletError> {
-        self.lock_if_expired();
-
-        let encrypted_flag = self.encrypted_secrets.is_some();
-        let mut pending_encrypted: Option<([u8; WALLET_ENCRYPTION_NONCE_BYTES], Vec<u8>)> = None;
-        let (header_nonce, mut secrets_payload) = if encrypted_flag {
-            if let Some(key) = self.unlocked_key.as_ref() {
-                let mut plaintext = self.encode_secrets_blob()?;
-                let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
-                rand::rngs::OsRng.fill_bytes(&mut nonce);
-                let ciphertext = encrypt_wallet_secrets(self.network, key, &nonce, &plaintext)?;
-                plaintext.zeroize();
-                pending_encrypted = Some((nonce, ciphertext.clone()));
-                (Some(nonce), ciphertext)
-            } else {
-                let enc = self
-                    .encrypted_secrets
-                    .as_ref()
-                    .ok_or(WalletError::WalletNotEncrypted)?;
-                (Some(enc.nonce), enc.ciphertext.clone())
-            }
-        } else {
-            (None, self.encode_secrets_blob()?)
-        };
+    fn encode_wallet_file_bytes(
+        &mut self,
+        encrypted_override: Option<&WalletEncryptedSecrets>,
+        header_nonce: Option<[u8; WALLET_ENCRYPTION_NONCE_BYTES]>,
+        secrets_payload: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, WalletError> {
+        let enc_ref = encrypted_override.or(self.encrypted_secrets.as_ref());
+        let encrypted_flag = enc_ref.is_some();
 
         let mut encoder = Encoder::new();
         encoder.write_u32_le(WALLET_FILE_VERSION);
@@ -3154,12 +3401,21 @@ impl Wallet {
         encoder.write_i64_le(self.pay_tx_fee_per_kb);
 
         encoder.write_u8(if encrypted_flag { 1 } else { 0 });
-        if let Some(enc) = self.encrypted_secrets.as_ref() {
-            encoder.write_u8(WALLET_ENCRYPTION_VERSION);
+        if let Some(enc) = enc_ref {
+            let enc_version = if enc.wrapped_dek.is_some() {
+                WALLET_ENCRYPTION_VERSION_WRAPPED_DEK_V2
+            } else {
+                WALLET_ENCRYPTION_VERSION_LEGACY_V1
+            };
+            encoder.write_u8(enc_version);
             encoder.write_u32_le(enc.kdf.mem_kib);
             encoder.write_u32_le(enc.kdf.iters);
             encoder.write_u32_le(enc.kdf.parallelism);
             encoder.write_bytes(&enc.kdf.salt);
+            if let Some(wrapped) = enc.wrapped_dek.as_ref() {
+                encoder.write_bytes(&wrapped.nonce);
+                encoder.write_var_bytes(&wrapped.ciphertext);
+            }
             encoder.write_bytes(&header_nonce.unwrap_or(enc.nonce));
         }
 
@@ -3284,18 +3540,45 @@ impl Wallet {
             encoder.write_var_bytes(label.as_bytes());
         }
 
-        encoder.write_var_bytes(&secrets_payload);
-        secrets_payload.zeroize();
+        encoder.write_var_bytes(secrets_payload);
+        Ok(Zeroizing::new(encoder.into_inner()))
+    }
 
-        let mut bytes = encoder.into_inner();
-        let write_result = write_file_atomic(&self.path, &bytes);
-        bytes.zeroize();
-        write_result?;
+    fn save(&mut self) -> Result<(), WalletError> {
+        let encrypted_flag = self.encrypted_secrets.is_some();
+        let mut pending_encrypted: Option<([u8; WALLET_ENCRYPTION_NONCE_BYTES], Vec<u8>)> = None;
+        let (header_nonce, secrets_payload) = if encrypted_flag {
+            if let Some(key) = self.unlocked_key.as_ref() {
+                let plaintext = Zeroizing::new(self.encode_secrets_blob()?);
+                let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
+                rand::rngs::OsRng.fill_bytes(&mut nonce);
+                let ciphertext = encrypt_wallet_secrets(self.network, key, &nonce, &plaintext)?;
+                drop(plaintext);
+                pending_encrypted = Some((nonce, ciphertext.clone()));
+                (Some(nonce), Zeroizing::new(ciphertext))
+            } else {
+                self.verify_locked_secrets_coverage()?;
+                let enc = self
+                    .encrypted_secrets
+                    .as_ref()
+                    .ok_or(WalletError::WalletNotEncrypted)?;
+                (Some(enc.nonce), Zeroizing::new(enc.ciphertext.clone()))
+            }
+        } else {
+            (None, Zeroizing::new(self.encode_secrets_blob()?))
+        };
+
+        let bytes = self.encode_wallet_file_bytes(None, header_nonce, &secrets_payload)?;
+        drop(secrets_payload);
+        write_file_atomic(&self.path, &bytes)?;
+        drop(bytes);
+
         if let Some((nonce, ciphertext)) = pending_encrypted {
             if let Some(enc) = self.encrypted_secrets.as_mut() {
                 enc.nonce = nonce;
                 enc.ciphertext = ciphertext;
             }
+            self.refresh_covered_keys_from_memory();
         }
         Ok(())
     }
@@ -3509,7 +3792,23 @@ fn extract_p2pkh_hash(script_pubkey: &[u8]) -> Option<[u8; 20]> {
 pub(crate) fn encode_wallet_dump_string(value: &str) -> String {
     let mut out = String::new();
     for byte in value.as_bytes() {
-        if *byte <= 32 || *byte >= 128 || *byte == b'%' {
+        let is_shell_meta = matches!(
+            *byte,
+            b'$' | b'`'
+                | b';'
+                | b'|'
+                | b'&'
+                | b'('
+                | b')'
+                | b'<'
+                | b'>'
+                | b'"'
+                | b'\''
+                | b'\\'
+                | b'\n'
+                | b'\r'
+        );
+        if *byte <= 32 || *byte >= 127 || *byte == b'%' || is_shell_meta {
             out.push('%');
             out.push(hex_nibble_to_char(byte >> 4));
             out.push(hex_nibble_to_char(byte & 0x0f));
@@ -3733,6 +4032,27 @@ fn sapling_extfvk_from_extsk(extsk: &[u8; 169]) -> Result<[u8; 169], WalletError
         .map_err(|_| WalletError::InvalidData("invalid sapling viewing key encoding"))
 }
 
+fn generate_unique_key_with_set(
+    compressed: bool,
+    existing_hashes: &mut HashSet<[u8; 20]>,
+) -> Result<WalletKey, WalletError> {
+    let mut rng = rand::rngs::OsRng;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    for _ in 0..100 {
+        rng.fill_bytes(&mut *seed);
+        let key = match WalletKey::from_secret(*seed, compressed) {
+            Ok(key) => key,
+            Err(WalletError::InvalidSecretKey) => continue,
+            Err(err) => return Err(err),
+        };
+        if !existing_hashes.insert(key.key_hash) {
+            continue;
+        }
+        return Ok(key);
+    }
+    Err(WalletError::InvalidData("failed to generate secret key"))
+}
+
 fn wallet_secrets_aad(network: Network) -> Vec<u8> {
     const PREFIX: &[u8] = b"fluxd-wallet-secrets-v1:";
     let mut out = Vec::with_capacity(PREFIX.len() + 1);
@@ -3741,18 +4061,51 @@ fn wallet_secrets_aad(network: Network) -> Vec<u8> {
     out
 }
 
-fn derive_wallet_key(passphrase: &str, kdf: &WalletKdfParams) -> Result<[u8; 32], WalletError> {
+fn wallet_dek_wrap_aad(network: Network) -> Vec<u8> {
+    const PREFIX: &[u8] = b"fluxd-wallet-dek-wrap-v2:";
+    let mut out = Vec::with_capacity(PREFIX.len() + 1);
+    out.extend_from_slice(PREFIX);
+    out.push(encode_network(network));
+    out
+}
+
+fn validate_wallet_kdf_params(kdf: &WalletKdfParams) -> Result<(), WalletError> {
+    if kdf.mem_kib < Argon2Params::MIN_M_COST || kdf.mem_kib > MAX_WALLET_KDF_MEM_KIB {
+        return Err(WalletError::InvalidData(
+            "wallet kdf memory cost out of safe bounds",
+        ));
+    }
+    if kdf.iters < Argon2Params::MIN_T_COST || kdf.iters > MAX_WALLET_KDF_ITERS {
+        return Err(WalletError::InvalidData(
+            "wallet kdf iteration count out of safe bounds",
+        ));
+    }
+    if kdf.parallelism < Argon2Params::MIN_P_COST || kdf.parallelism > MAX_WALLET_KDF_PARALLELISM {
+        return Err(WalletError::InvalidData(
+            "wallet kdf parallelism out of safe bounds",
+        ));
+    }
+    Argon2Params::new(kdf.mem_kib, kdf.iters, kdf.parallelism, Some(32))
+        .map_err(|_| WalletError::InvalidData("invalid wallet kdf parameters"))?;
+    Ok(())
+}
+
+fn derive_wallet_key(
+    passphrase: &str,
+    kdf: &WalletKdfParams,
+) -> Result<Zeroizing<[u8; 32]>, WalletError> {
+    validate_wallet_kdf_params(kdf)?;
     let params = Argon2Params::new(kdf.mem_kib, kdf.iters, kdf.parallelism, Some(32))
         .map_err(|_| WalletError::InvalidData("invalid wallet kdf parameters"))?;
     let argon2 = Argon2::new(Argon2Algorithm::Argon2id, Argon2Version::V0x13, params);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), &kdf.salt, &mut out)
+        .hash_password_into(passphrase.as_bytes(), &kdf.salt, &mut *out)
         .map_err(|_| WalletError::InvalidData("wallet key derivation failed"))?;
     Ok(out)
 }
 
-fn new_wallet_kdf(passphrase: &str) -> Result<(WalletKdfParams, [u8; 32]), WalletError> {
+fn new_wallet_kdf(passphrase: &str) -> Result<(WalletKdfParams, Zeroizing<[u8; 32]>), WalletError> {
     const MEM_KIB: u32 = 64 * 1024;
     const ITERS: u32 = 3;
     const PAR: u32 = 1;
@@ -3767,6 +4120,215 @@ fn new_wallet_kdf(passphrase: &str) -> Result<(WalletKdfParams, [u8; 32]), Walle
     };
     let key = derive_wallet_key(passphrase, &kdf)?;
     Ok((kdf, key))
+}
+
+fn wrap_wallet_dek(
+    network: Network,
+    kek: &[u8; 32],
+    dek: &[u8; 32],
+) -> Result<WrappedDek, WalletError> {
+    let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(kek));
+    let aad = wallet_dek_wrap_aad(network);
+    let ciphertext = cipher
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: dek,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| WalletError::InvalidData("wallet key wrapping failed"))?;
+    Ok(WrappedDek { nonce, ciphertext })
+}
+
+fn unwrap_wallet_dek(
+    network: Network,
+    kek: &[u8; 32],
+    wrapped: &WrappedDek,
+) -> Result<Zeroizing<[u8; 32]>, WalletError> {
+    let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(kek));
+    let aad = wallet_dek_wrap_aad(network);
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                (&wrapped.nonce).into(),
+                Payload {
+                    msg: &wrapped.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| WalletError::IncorrectPassphrase)?,
+    );
+    let arr: [u8; 32] = plaintext
+        .as_slice()
+        .try_into()
+        .map_err(|_| WalletError::InvalidData("unwrapped wallet key has invalid length"))?;
+    Ok(Zeroizing::new(arr))
+}
+
+fn validate_journal_filename(name: &str) -> Result<(), WalletError> {
+    if name.is_empty() {
+        return Err(WalletError::InvalidData("empty filename in rekey journal"));
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(WalletError::InvalidData(
+            "invalid path component in rekey journal",
+        )),
+    }
+}
+
+fn recover_pending_rekey_journal(data_dir: &Path) -> Result<(), WalletError> {
+    let journal_path = data_dir.join(WALLET_REKEY_JOURNAL_FILE_NAME);
+    let meta = match fs::symlink_metadata(&journal_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(WalletError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(WalletError::InvalidData(
+            "refusing to replay non-regular wallet rekey journal",
+        ));
+    }
+    let raw = fs::read_to_string(&journal_path)?;
+    let journal: RekeyJournal = serde_json::from_str(&raw)
+        .map_err(|_| WalletError::InvalidData("invalid wallet rekey journal"))?;
+    if journal.version != 1 {
+        return Err(WalletError::InvalidData(
+            "unsupported wallet rekey journal version",
+        ));
+    }
+    for entry in &journal.entries {
+        validate_journal_filename(&entry.staged_name)?;
+        validate_journal_filename(&entry.target_name)?;
+        let staged = data_dir.join(&entry.staged_name);
+        let target = data_dir.join(&entry.target_name);
+        if let Ok(m) = fs::symlink_metadata(&staged) {
+            if m.file_type().is_symlink() {
+                return Err(WalletError::InvalidData(
+                    "refusing to replay symlink staged file from rekey journal",
+                ));
+            }
+        }
+        if let Ok(m) = fs::symlink_metadata(&target) {
+            if m.file_type().is_symlink() {
+                return Err(WalletError::InvalidData(
+                    "refusing to replay into symlink target from rekey journal",
+                ));
+            }
+        }
+        if staged.exists() {
+            fs::rename(&staged, &target)?;
+            sync_parent_dir(&target);
+        } else if !target.exists() {
+            return Err(WalletError::InvalidData(
+                "incomplete wallet rekey journal: staged and target files both missing",
+            ));
+        }
+    }
+    fs::remove_file(&journal_path)?;
+    sync_parent_dir(&journal_path);
+    Ok(())
+}
+
+fn commit_staged_files_with_journal(
+    data_dir: &Path,
+    mut staged_files: Vec<StagedPrivateFile>,
+) -> Result<(), std::io::Error> {
+    if staged_files.is_empty() {
+        return Ok(());
+    }
+    if staged_files.len() == 1 {
+        let single = staged_files.remove(0);
+        single.commit()?;
+        return Ok(());
+    }
+
+    let mut journal_entries = Vec::with_capacity(staged_files.len());
+    for staged in &staged_files {
+        let staged_name = staged
+            .staged_path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid staged filename")
+            })?
+            .to_string();
+        let target_name = staged
+            .target_path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid target filename")
+            })?
+            .to_string();
+        journal_entries.push(RekeyJournalEntry {
+            staged_name,
+            target_name,
+        });
+    }
+    let journal = RekeyJournal {
+        version: 1,
+        entries: journal_entries,
+    };
+    let journal_bytes = serde_json::to_vec(&journal).map_err(|err| {
+        std::io::Error::other(format!("failed to serialize wallet rekey journal: {err}"))
+    })?;
+    let journal_path = data_dir.join(WALLET_REKEY_JOURNAL_FILE_NAME);
+    write_private_file_atomic(&journal_path, &journal_bytes)?;
+
+    let mut committed: Vec<CommittedPrivateFile> = Vec::with_capacity(staged_files.len());
+    let mut iter = staged_files.into_iter();
+    while let Some(staged) = iter.next() {
+        match staged.commit() {
+            Ok(done) => committed.push(done),
+            Err(commit_err) => {
+                let mut rollback_errors: Vec<String> = Vec::new();
+                while let Some(prev) = committed.pop() {
+                    let target_display = prev.target.display().to_string();
+                    if let Err(rb_err) = prev.rollback() {
+                        rollback_errors.push(format!("{target_display}: {rb_err}"));
+                    }
+                }
+                if rollback_errors.is_empty() {
+                    // Rollback succeeded completely: let remaining staged files clean up on drop
+                    // and remove the recovery journal.
+                    drop(iter);
+                    if let Err(rm_err) = fs::remove_file(&journal_path) {
+                        log_error!(
+                            "Wallet multi-file commit failed ({commit_err}) and journal cleanup failed ({rm_err})"
+                        );
+                        return Err(std::io::Error::other(format!(
+                            "multi-file commit failed ({commit_err}); failed to clean up rekey journal ({rm_err})"
+                        )));
+                    }
+                    sync_parent_dir(&journal_path);
+                    return Err(commit_err);
+                }
+
+                // Rollback failed: disarm remaining staged files and keep the recovery journal
+                // intact so forward recovery can complete cleanly on next load.
+                for remaining in iter {
+                    remaining.disarm();
+                }
+                let rb_summary = rollback_errors.join("; ");
+                log_error!(
+                    "Wallet multi-file commit failed ({commit_err}) and rollback failed ({rb_summary}); recovery journal preserved at {}",
+                    journal_path.display()
+                );
+                return Err(std::io::Error::other(format!(
+                    "multi-file commit failed ({commit_err}); rollback failed ({rb_summary}); recovery journal preserved"
+                )));
+            }
+        }
+    }
+
+    fs::remove_file(&journal_path)?;
+    sync_parent_dir(&journal_path);
+    Ok(())
 }
 
 fn encrypt_wallet_secrets(
@@ -3947,6 +4509,18 @@ impl StagedPrivateFile {
         })
     }
 
+    pub fn staged_path(&self) -> &Path {
+        &self.tmp
+    }
+
+    pub fn target_path(&self) -> &Path {
+        &self.target
+    }
+
+    pub fn disarm(mut self) {
+        self.committed = true;
+    }
+
     pub fn commit(mut self) -> Result<CommittedPrivateFile, std::io::Error> {
         fs::rename(&self.tmp, &self.target)?;
         self.committed = true;
@@ -3960,18 +4534,34 @@ impl StagedPrivateFile {
 
 impl Drop for StagedPrivateFile {
     fn drop(&mut self) {
+        if let Some(prev) = self.previous_bytes.as_mut() {
+            prev.zeroize();
+        }
         if !self.committed {
             let _ = fs::remove_file(&self.tmp);
         }
     }
 }
 
+impl Drop for CommittedPrivateFile {
+    fn drop(&mut self) {
+        if let Some(prev) = self.previous_bytes.as_mut() {
+            prev.zeroize();
+        }
+    }
+}
+
 impl CommittedPrivateFile {
-    pub fn rollback(self) -> Result<(), std::io::Error> {
-        if let Some(prev) = self.previous_bytes {
+    pub fn rollback(mut self) -> Result<(), std::io::Error> {
+        if let Some(prev) = self.previous_bytes.take() {
+            let prev = Zeroizing::new(prev);
             write_private_file_atomic(&self.target, &prev)?;
         } else {
-            let _ = fs::remove_file(&self.target);
+            match fs::remove_file(&self.target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -3979,9 +4569,24 @@ impl CommittedPrivateFile {
 
 /// Creates a brand-new owner-only (`0o600`) file with `create_new(true)` and `sync_all()`,
 /// refusing to overwrite existing files or follow symlinks.
-pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub fn write_private_file_new_in_existing_dir(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+        let meta = fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write private file into symlink or non-directory",
+            ));
+        }
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target file already exists",
+        ));
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -3997,6 +4602,13 @@ pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::
     }
     sync_parent_dir(path);
     Ok(())
+}
+
+pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    write_private_file_new_in_existing_dir(path, bytes)
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
@@ -4381,5 +4993,548 @@ mod tests {
             wallet.export_wallet_dump(true),
             Err(WalletError::WalletLocked)
         ));
+    }
+
+    #[test]
+    fn h2_mid_operation_unlock_expiry_preserves_encrypted_keys_and_keypool() {
+        let data_dir = temp_data_dir("fluxd-wallet-h2-mid-op-expiry");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        wallet
+            .encryptwallet("h2-strong-pass")
+            .expect("encryptwallet");
+        assert!(wallet.uses_wrapped_dek());
+
+        wallet
+            .walletpassphrase("h2-strong-pass", 60)
+            .expect("unlock");
+        // Verify C-L12 keypool upper bound rejection.
+        assert!(matches!(
+            wallet.refill_keypool(MAX_KEYPOOL_SIZE + 1),
+            Err(WalletError::InvalidData(_))
+        ));
+
+        // Generate fresh transparent key, Sapling key, and keypool entries, then simulate the
+        // unlock timer expiring mid-operation BEFORE `save()` runs. `save()` must NOT wipe
+        // in-memory secrets or fall into the locked branch.
+        let addr_before = wallet.generate_new_address(true).expect("new addr");
+        let z_before = wallet
+            .generate_new_sapling_address_bytes()
+            .expect("new sapling");
+        wallet.refill_keypool(128).expect("refill 128 keys");
+
+        let mid_op_key = WalletKey::from_secret([0x41u8; 32], true).expect("fresh mid-op key");
+        let mid_op_addr = mid_op_key.address(Network::Regtest).expect("mid-op addr");
+        wallet.keys.push(mid_op_key);
+        // Simulate clock step past `unlocked_until` right before save().
+        wallet.unlocked_until = 1;
+        wallet.save().expect("save while unlocked key still held");
+
+        drop(wallet);
+
+        let mut reloaded =
+            Wallet::load_or_create(&data_dir, Network::Regtest).expect("reload after mid-op save");
+        assert!(reloaded.is_encrypted());
+        reloaded
+            .walletpassphrase("h2-strong-pass", 60)
+            .expect("unlock reloaded wallet cleanly");
+        assert_eq!(reloaded.orphaned_key_count(), 0);
+        assert!(reloaded
+            .dump_wif_for_address(&addr_before)
+            .expect("dump addr_before")
+            .is_some());
+        assert!(reloaded
+            .dump_wif_for_address(&mid_op_addr)
+            .expect("dump mid_op_addr")
+            .is_some());
+        assert_eq!(reloaded.sapling_key_count(), 1);
+        assert!(reloaded.sapling_keys[0].extsk.is_some());
+        assert!(reloaded.keypool.len() >= 128);
+        assert!(reloaded.keypool.iter().all(|e| e.key.secret.is_some()));
+        let _ = z_before;
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn h2_locked_save_refuses_uncovered_entries_and_damaged_wallet_unlocks_intact_keys() {
+        let data_dir = temp_data_dir("fluxd-wallet-h2-locked-coverage");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        let intact_addr = wallet.generate_new_address(true).expect("intact addr");
+        wallet
+            .generate_new_sapling_address_bytes()
+            .expect("intact sapling");
+        wallet.encryptwallet("cov-pass").expect("encrypt");
+        assert!(!wallet.is_unlocked_in_memory());
+
+        // Injecting an uncovered public key while locked must cause `save()` to refuse cleanly.
+        let mut orphan_key = WalletKey::from_secret([0x42u8; 32], true).expect("orphan key");
+        orphan_key.secret = None;
+        wallet.keys.push(orphan_key.clone());
+        assert!(wallet.save().is_err());
+
+        // Now simulate a pre-damaged wallet.dat on disk containing that orphaned transparent key
+        // and an orphaned Sapling entry missing from the encrypted secrets blob.
+        let mut orphan_sapling_fvk = [0u8; 169];
+        orphan_sapling_fvk[0] = 0x42;
+        wallet.sapling_keys.push(SaplingKeyEntry {
+            extsk: None,
+            extfvk: orphan_sapling_fvk,
+            next_diversifier_index: [0u8; 11],
+        });
+        let existing_ct = wallet
+            .encrypted_secrets
+            .as_ref()
+            .expect("encrypted")
+            .ciphertext
+            .clone();
+        let damaged_bytes = wallet
+            .encode_wallet_file_bytes(None, None, &existing_ct)
+            .expect("encode damaged");
+        write_file_atomic(&wallet.path, &damaged_bytes).expect("write damaged");
+        drop(wallet);
+
+        // Reload and unlock: intact keys MUST unlock cleanly while orphaned entries are tracked.
+        let mut reloaded =
+            Wallet::load_or_create(&data_dir, Network::Regtest).expect("reload damaged");
+        reloaded
+            .walletpassphrase("cov-pass", 60)
+            .expect("unlock pre-damaged wallet must succeed for intact keys");
+        assert_eq!(reloaded.orphaned_key_count(), 2);
+        assert!(reloaded
+            .dump_wif_for_address(&intact_addr)
+            .expect("intact wif still dumpable")
+            .is_some());
+        assert_eq!(reloaded.sapling_keys.len(), 2);
+        assert!(reloaded.sapling_keys[0].extsk.is_some());
+        assert!(reloaded.sapling_keys[1].extsk.is_none());
+        reloaded.save().expect("subsequent save remains safe");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn m11_wrapped_dek_passphrase_change_keeps_sidecars_and_upgrades_legacy_v1() {
+        let data_dir = temp_data_dir("fluxd-wallet-m11-dek");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        let addr = wallet.generate_new_address(true).expect("addr");
+
+        // Create all sidecars including a timestamped PQ vault backup.
+        let mut pq = crate::pq_vault::PqVaultStore::load_or_create(&data_dir).expect("pq");
+        let _ = pq
+            .allocate_deterministic_single(Network::Regtest, 100)
+            .expect("pq single");
+        let orig_pq_seed = pq.master_seed_hex.clone();
+        pq.save(&data_dir).expect("save pq");
+        let bak_path = pq
+            .backup_timestamped_with_wallet(&data_dir, &wallet)
+            .expect("create plaintext pq backup");
+
+        let ssp = crate::ssp::SspVaultState::generate_new(None).expect("ssp");
+        let orig_ssp_seed = ssp.master_seed_hex.clone();
+        ssp.save(&data_dir).expect("save ssp");
+
+        let (sk_a, pk_a) = crate::pq_timelock::generate_fresh_keypair().expect("kp a");
+        let (sk_b, pk_b) = crate::pq_timelock::generate_fresh_keypair().expect("kp b");
+        let pre_a = crate::pq_timelock::generate_fresh_preimage();
+        let pre_b = crate::pq_timelock::generate_fresh_preimage();
+        let spec = crate::pq_timelock::build_pq_inheritance_vault_with_secrets(
+            &pk_a,
+            pre_a,
+            &pk_b,
+            fluxd_primitives::hash::sha256(&pre_b),
+            Some(pre_b),
+            500,
+            Network::Regtest,
+        )
+        .expect("timelock spec");
+        let orig_tl_wif = crate::pq_timelock::encode_secret_key_wif(&sk_a, Network::Regtest);
+        let mut tl_store = crate::pq_timelock::PqTimelockVaultStore::default();
+        tl_store
+            .vaults
+            .push(crate::pq_timelock::PqTimelockVaultRecord {
+                kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
+                address: spec.address.clone(),
+                label: Some("dek-test".to_string()),
+                redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
+                locktime: spec.locktime,
+                locktime_kind: spec.locktime_kind,
+                creation_height: Some(1),
+                delay_blocks: None,
+                immediate_pubkey_hex: crate::ssp::hex_encode(&spec.owner_pubkey),
+                immediate_commit_hex: crate::ssp::hex_encode(&spec.owner_commit),
+                immediate_privkey_wif: Some(orig_tl_wif.clone()),
+                immediate_preimage_hex: Some(crate::ssp::hex_encode(&pre_a)),
+                delayed_pubkey_hex: crate::ssp::hex_encode(&spec.heir_pubkey),
+                delayed_commit_hex: crate::ssp::hex_encode(&spec.heir_commit),
+                delayed_privkey_wif: Some(crate::pq_timelock::encode_secret_key_wif(
+                    &sk_b,
+                    Network::Regtest,
+                )),
+                delayed_preimage_hex: Some(crate::ssp::hex_encode(&pre_b)),
+                created_at: 100,
+                archived: false,
+                spent_txid: None,
+                spent_branch: None,
+                pending_spend_txid: None,
+                pending_spend_branch: None,
+            });
+        tl_store.save(&data_dir).expect("save timelock");
+
+        // 1. Encrypt wallet -> v2 wrapped DEK seals all sidecars including `.bak.*`.
+        wallet.encryptwallet("pass-v2-one").expect("encrypt v2");
+        assert!(wallet.uses_wrapped_dek());
+        let pq_bytes_before = fs::read(crate::pq_vault::PqVaultStore::path_for(&data_dir)).unwrap();
+        let bak_bytes_before = fs::read(&bak_path).unwrap();
+        let ssp_bytes_before = fs::read(crate::ssp::SspVaultState::path_for(&data_dir)).unwrap();
+        let tl_bytes_before = fs::read(crate::pq_timelock::PqTimelockVaultStore::path_for(
+            &data_dir,
+        ))
+        .unwrap();
+        assert!(String::from_utf8_lossy(&bak_bytes_before).contains("enc:v1:"));
+
+        // 2. Passphrase change on v2 wallet ONLY re-wraps DEK inside wallet.dat without touching sidecars!
+        wallet
+            .walletpassphrasechange("pass-v2-one", "pass-v2-two")
+            .expect("v2 passphrase change");
+        assert_eq!(
+            fs::read(crate::pq_vault::PqVaultStore::path_for(&data_dir)).unwrap(),
+            pq_bytes_before
+        );
+        assert_eq!(fs::read(&bak_path).unwrap(), bak_bytes_before);
+        assert_eq!(
+            fs::read(crate::ssp::SspVaultState::path_for(&data_dir)).unwrap(),
+            ssp_bytes_before
+        );
+        assert_eq!(
+            fs::read(crate::pq_timelock::PqTimelockVaultStore::path_for(
+                &data_dir
+            ))
+            .unwrap(),
+            tl_bytes_before
+        );
+
+        drop(wallet);
+        let mut reloaded = Wallet::load_or_create(&data_dir, Network::Regtest).expect("reload v2");
+        assert!(reloaded.uses_wrapped_dek());
+        assert!(reloaded.walletpassphrase("pass-v2-one", 60).is_err());
+        reloaded
+            .walletpassphrase("pass-v2-two", 60)
+            .expect("unlock v2 with new pass");
+        assert!(reloaded
+            .dump_wif_for_address(&addr)
+            .expect("dump addr")
+            .is_some());
+        let unsealed_pq =
+            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &reloaded)
+                .expect("unseal pq");
+        assert_eq!(unsealed_pq.master_seed_hex, orig_pq_seed);
+        let mut unsealed_bak = crate::pq_vault::PqVaultStore::load_from_path(&bak_path)
+            .expect("load bak")
+            .expect("bak present");
+        unsealed_bak
+            .unseal_with_wallet(&reloaded)
+            .expect("unseal bak");
+        assert_eq!(unsealed_bak.master_seed_hex, orig_pq_seed);
+        let unsealed_ssp =
+            crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &reloaded)
+                .expect("unseal ssp")
+                .expect("ssp present");
+        assert_eq!(unsealed_ssp.master_seed_hex, orig_ssp_seed);
+        let unsealed_tl = crate::pq_timelock::PqTimelockVaultStore::load_or_create_with_wallet(
+            &data_dir, &reloaded,
+        )
+        .expect("unseal tl");
+        assert_eq!(
+            unsealed_tl.vaults[0].immediate_privkey_wif.as_deref(),
+            Some(orig_tl_wif.as_str())
+        );
+
+        // 3. Construct a legacy v1 encrypted wallet + legacy-keyed sidecars & backup, then verify
+        //    seamless read + clean upgrade to wrapped-DEK v2 on walletpassphrasechange.
+        let legacy_dir = temp_data_dir("fluxd-wallet-m11-legacy-v1");
+        fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        let mut legacy = Wallet::load_or_create(&legacy_dir, Network::Regtest).expect("legacy");
+        let legacy_addr = legacy.generate_new_address(true).expect("legacy addr");
+        let mut legacy_salt = [0u8; WALLET_ENCRYPTION_SALT_BYTES];
+        rand::rngs::OsRng.fill_bytes(&mut legacy_salt);
+        let legacy_kdf = WalletKdfParams {
+            mem_kib: 64 * 1024,
+            iters: 3,
+            parallelism: 1,
+            salt: legacy_salt,
+        };
+        let legacy_kek = derive_wallet_key("legacy-v1-pass", &legacy_kdf).expect("derive legacy");
+        let legacy_plaintext = legacy.encode_secrets_blob().expect("encode secrets");
+        let mut legacy_nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
+        rand::rngs::OsRng.fill_bytes(&mut legacy_nonce);
+        let legacy_ct = encrypt_wallet_secrets(
+            Network::Regtest,
+            &legacy_kek,
+            &legacy_nonce,
+            &legacy_plaintext,
+        )
+        .expect("encrypt legacy");
+        legacy.encrypted_secrets = Some(WalletEncryptedSecrets {
+            kdf: legacy_kdf,
+            wrapped_dek: None,
+            nonce: legacy_nonce,
+            ciphertext: legacy_ct.clone(),
+        });
+        legacy.lock_inner();
+        let legacy_bytes = legacy
+            .encode_wallet_file_bytes(None, None, &legacy_ct)
+            .expect("encode legacy v1");
+        write_file_atomic(&legacy.path, &legacy_bytes).expect("write legacy v1");
+
+        let mut legacy_pq = unsealed_pq.clone();
+        legacy_pq
+            .seal_secrets_with_key(Network::Regtest, &legacy_kek)
+            .expect("seal legacy pq");
+        legacy_pq.save(&legacy_dir).expect("save legacy pq");
+        let legacy_bak = legacy_dir.join("pq_vault.json.bak.1700000000");
+        write_private_file_atomic(
+            &legacy_bak,
+            serde_json::to_string_pretty(&legacy_pq).unwrap().as_bytes(),
+        )
+        .expect("write legacy bak");
+        let mut legacy_ssp = unsealed_ssp.clone();
+        legacy_ssp
+            .seal_secrets_with_key(Network::Regtest, &legacy_kek)
+            .expect("seal legacy ssp");
+        legacy_ssp.save(&legacy_dir).expect("save legacy ssp");
+        let mut legacy_tl = unsealed_tl.clone();
+        legacy_tl
+            .seal_secrets_with_key(Network::Regtest, &legacy_kek)
+            .expect("seal legacy tl");
+        legacy_tl.save(&legacy_dir).expect("save legacy tl");
+        drop(legacy);
+
+        let mut upgraded =
+            Wallet::load_or_create(&legacy_dir, Network::Regtest).expect("load legacy v1");
+        assert!(!upgraded.uses_wrapped_dek());
+        upgraded
+            .walletpassphrasechange("legacy-v1-pass", "upgraded-v2-pass")
+            .expect("upgrade legacy v1 to wrapped DEK v2");
+        assert!(upgraded.uses_wrapped_dek());
+        drop(upgraded);
+
+        let mut after_upgrade =
+            Wallet::load_or_create(&legacy_dir, Network::Regtest).expect("reload upgraded");
+        assert!(after_upgrade.uses_wrapped_dek());
+        after_upgrade
+            .walletpassphrase("upgraded-v2-pass", 60)
+            .expect("unlock upgraded v2");
+        assert!(after_upgrade
+            .dump_wif_for_address(&legacy_addr)
+            .expect("dump legacy addr")
+            .is_some());
+        let pq_up =
+            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&legacy_dir, &after_upgrade)
+                .expect("unseal upgraded pq");
+        assert_eq!(pq_up.master_seed_hex, orig_pq_seed);
+        let mut bak_up = crate::pq_vault::PqVaultStore::load_from_path(&legacy_bak)
+            .expect("load upgraded bak")
+            .expect("upgraded bak exists");
+        bak_up
+            .unseal_with_wallet(&after_upgrade)
+            .expect("unseal upgraded bak");
+        assert_eq!(bak_up.master_seed_hex, orig_pq_seed);
+        let ssp_up =
+            crate::ssp::SspVaultState::load_unsealed_with_wallet(&legacy_dir, &after_upgrade)
+                .expect("unseal upgraded ssp")
+                .expect("upgraded ssp exists");
+        assert_eq!(ssp_up.master_seed_hex, orig_ssp_seed);
+        let tl_up = crate::pq_timelock::PqTimelockVaultStore::load_or_create_with_wallet(
+            &legacy_dir,
+            &after_upgrade,
+        )
+        .expect("unseal upgraded tl");
+        assert_eq!(
+            tl_up.vaults[0].immediate_privkey_wif.as_deref(),
+            Some(orig_tl_wif.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&legacy_dir);
+    }
+
+    #[test]
+    fn m11_rekey_journal_recovers_forward_and_rejects_path_traversal() {
+        let data_dir = temp_data_dir("fluxd-wallet-m11-journal");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        let addr = wallet.generate_new_address(true).expect("addr");
+        let secrets = wallet.encode_secrets_blob().expect("encode secrets");
+        let wallet_bytes = wallet
+            .encode_wallet_file_bytes(None, None, &secrets)
+            .expect("encode");
+        drop(wallet);
+
+        // Simulate crash after writing journal + staged files before final renames.
+        let staged_wallet = data_dir.join("wallet.dat.stage.test");
+        let staged_sidecar = data_dir.join("sidecar.json.stage.test");
+        write_private_file_atomic(&staged_wallet, &wallet_bytes).expect("write staged wallet");
+        write_private_file_atomic(&staged_sidecar, br#"{"recovered":true}"#)
+            .expect("write staged sidecar");
+        let journal = RekeyJournal {
+            version: 1,
+            entries: vec![
+                RekeyJournalEntry {
+                    staged_name: "sidecar.json.stage.test".to_string(),
+                    target_name: "sidecar.json".to_string(),
+                },
+                RekeyJournalEntry {
+                    staged_name: "wallet.dat.stage.test".to_string(),
+                    target_name: "wallet.dat".to_string(),
+                },
+            ],
+        };
+        let journal_path = data_dir.join(WALLET_REKEY_JOURNAL_FILE_NAME);
+        write_private_file_atomic(&journal_path, &serde_json::to_vec(&journal).unwrap())
+            .expect("write journal");
+
+        let recovered =
+            Wallet::load_or_create(&data_dir, Network::Regtest).expect("replay journal on load");
+        assert!(!journal_path.exists());
+        assert!(!staged_sidecar.exists());
+        assert_eq!(
+            fs::read_to_string(data_dir.join("sidecar.json")).unwrap(),
+            r#"{"recovered":true}"#
+        );
+        assert!(recovered.dump_wif_for_address(&addr).unwrap().is_some());
+        drop(recovered);
+
+        // Malicious journal with path traversal must be rejected.
+        let bad_journal = RekeyJournal {
+            version: 1,
+            entries: vec![RekeyJournalEntry {
+                staged_name: "../escape".to_string(),
+                target_name: "wallet.dat".to_string(),
+            }],
+        };
+        write_private_file_atomic(&journal_path, &serde_json::to_vec(&bad_journal).unwrap())
+            .expect("write bad journal");
+        assert!(Wallet::load_or_create(&data_dir, Network::Regtest).is_err());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn c_l10_and_c_l20_kdf_parameter_bounds_and_staged_unlock_atomicity() {
+        // C-L20: excessive or zero KDF parameters must fail validation and decode.
+        let too_much_mem = WalletKdfParams {
+            salt: [7u8; WALLET_ENCRYPTION_SALT_BYTES],
+            mem_kib: MAX_WALLET_KDF_MEM_KIB + 1,
+            iters: 3,
+            parallelism: 1,
+        };
+        assert!(validate_wallet_kdf_params(&too_much_mem).is_err());
+        assert!(derive_wallet_key("pass", &too_much_mem).is_err());
+
+        let too_many_iters = WalletKdfParams {
+            salt: [7u8; WALLET_ENCRYPTION_SALT_BYTES],
+            mem_kib: 64 * 1024,
+            iters: MAX_WALLET_KDF_ITERS + 1,
+            parallelism: 1,
+        };
+        assert!(validate_wallet_kdf_params(&too_many_iters).is_err());
+
+        let too_much_par = WalletKdfParams {
+            salt: [7u8; WALLET_ENCRYPTION_SALT_BYTES],
+            mem_kib: 64 * 1024,
+            iters: 3,
+            parallelism: MAX_WALLET_KDF_PARALLELISM + 1,
+        };
+        assert!(validate_wallet_kdf_params(&too_much_par).is_err());
+
+        let zero_mem = WalletKdfParams {
+            salt: [7u8; WALLET_ENCRYPTION_SALT_BYTES],
+            mem_kib: 0,
+            iters: 3,
+            parallelism: 1,
+        };
+        assert!(validate_wallet_kdf_params(&zero_mem).is_err());
+
+        // Verify Wallet::decode rejects a serialized wallet with out-of-bounds KDF params.
+        let data_dir = temp_data_dir("fluxd-wallet-c-l20-decode");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        wallet.encryptwallet("kdf-bound-pass").expect("encrypt");
+        let mut bad_enc = wallet.encrypted_secrets.clone().expect("encrypted");
+        bad_enc.kdf.mem_kib = MAX_WALLET_KDF_MEM_KIB + 1024;
+        let bad_ct = bad_enc.ciphertext.clone();
+        let encoded_bad = wallet
+            .encode_wallet_file_bytes(Some(&bad_enc), None, &bad_ct)
+            .expect("encode bad");
+        assert!(Wallet::decode(&wallet.path, Network::Regtest, &encoded_bad).is_err());
+
+        // C-L10: failed apply_secrets_blob must leave live wallet state completely unchanged.
+        assert!(wallet.apply_secrets_blob(&[0xffu8; 4]).is_err());
+        assert!(wallet.keys.iter().all(|k| k.secret.is_none()));
+        assert!(wallet.keypool.iter().all(|e| e.key.secret.is_none()));
+        assert!(wallet.sapling_keys.iter().all(|s| s.extsk.is_none()));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn unlock_drops_orphaned_keypool_entries_so_getnewaddress_never_returns_unspendable_key_m3() {
+        let data_dir = temp_data_dir("fluxd-wallet-m3-orphan-keypool");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        wallet.refill_keypool(4).expect("refill keypool");
+        wallet.encryptwallet("orphan-pool-pass").expect("encrypt");
+        assert!(wallet.keypool.len() >= 2);
+
+        // Inject a synthetic orphaned public-only keypool entry at the front of the keypool
+        // (simulating a damaged wallet whose encrypted blob lacks the secret for that keypool entry).
+        let mut orphan_key = wallet
+            .generate_unique_key(true)
+            .expect("generate orphan template");
+        let orphan_addr = orphan_key.address(Network::Regtest).expect("orphan addr");
+        let orphan_hash = orphan_key.key_hash;
+        orphan_key.secret = None;
+        wallet.keypool.push_front(KeyPoolEntry {
+            key: orphan_key,
+            created_at: 1,
+        });
+
+        // Unlocking in damaged-wallet recovery mode must drop the orphaned keypool entry so
+        // neither getnewaddress nor change generation can hand out an unspendable address.
+        wallet
+            .walletpassphrase("orphan-pool-pass", 60)
+            .expect("unlock damaged wallet");
+        assert!(
+            !wallet
+                .keypool
+                .iter()
+                .any(|entry| entry.key.key_hash == orphan_hash),
+            "orphaned keypool entry must be removed during unlock"
+        );
+        let issued = wallet
+            .generate_new_address(true)
+            .expect("getnewaddress must succeed using intact keys");
+        assert_ne!(
+            issued, orphan_addr,
+            "getnewaddress must never return an orphaned keypool address"
+        );
+        assert!(
+            wallet
+                .keys
+                .iter()
+                .find(|k| k.address(Network::Regtest).ok().as_deref() == Some(issued.as_str()))
+                .and_then(|k| k.secret)
+                .is_some(),
+            "issued address must have a live private key"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

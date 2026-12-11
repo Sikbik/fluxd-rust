@@ -685,9 +685,29 @@ def _git_env():
     return env
 
 
+def _is_safe_git_arg(value):
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not value.startswith("-")
+        and "\x00" not in value
+        and "\n" not in value
+        and "\r" not in value
+    )
+
+
+def _require_safe_git_arg(value, label):
+    if not _is_safe_git_arg(value):
+        raise RuntimeError(
+            "invalid %s %r (must be non-empty and must not start with '-')" % (label, value)
+        )
+
+
 def _git_ref_exists(ref, cwd="."):
+    if not _is_safe_git_arg(ref):
+        return False
     done = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"],
         cwd=cwd,
         env=_git_env(),
         stdout=subprocess.DEVNULL,
@@ -736,8 +756,9 @@ MAX_SYMLINK_HOPS = 8
 
 
 def _git_ls_tree_entry(ref, git_path, cwd="."):
+    _require_safe_git_arg(ref, "git ref")
     done = subprocess.run(
-        ["git", "ls-tree", "-z", "--full-tree", ref, "--", git_path],
+        ["git", "ls-tree", "-z", "--full-tree", "--end-of-options", ref, "--", git_path],
         cwd=cwd,
         env=_git_env(),
         stdout=subprocess.PIPE,
@@ -762,6 +783,8 @@ def _git_ls_tree_entry(ref, git_path, cwd="."):
 
 
 def _git_cat_file_blob(sha, ref, git_path, cwd="."):
+    if not re.match(r"\A[0-9a-fA-F]{40,64}\Z", sha or ""):
+        raise RuntimeError("invalid git blob sha %r (%s:%s)" % (sha, ref, git_path))
     done = subprocess.run(
         ["git", "cat-file", "blob", sha],
         cwd=cwd,
@@ -858,9 +881,13 @@ def git_show_optional(ref, path, cwd="."):
 
 def _git_fetch_main_ref_result(remote, local_ref="refs/fluxd-ci/main", cwd=".", timeout=15):
     """Shallow-fetch `<remote>/main` into `local_ref`; returns `(ok, error_detail)`."""
+    if not _is_safe_git_arg(remote) or any(ch.isspace() for ch in remote):
+        return False, "invalid git remote %r (must not start with '-' or contain whitespace)" % (remote,)
+    if not _is_safe_git_arg(local_ref) or any(ch.isspace() for ch in local_ref):
+        return False, "invalid local git ref %r" % (local_ref,)
     try:
         done = subprocess.run(
-            ["git", "fetch", "--no-tags", "--depth=1", remote, "+refs/heads/main:%s" % local_ref],
+            ["git", "fetch", "--no-tags", "--depth=1", "--", remote, "+refs/heads/main:%s" % local_ref],
             cwd=cwd,
             env=_git_env(),
             stdout=subprocess.PIPE,
@@ -885,8 +912,10 @@ def git_fetch_main_ref(remote, local_ref="refs/fluxd-ci/main", cwd=".", timeout=
 
 
 def git_changed_files(base_ref, head_ref="HEAD", cwd="."):
+    if not _is_safe_git_arg(base_ref) or not _is_safe_git_arg(head_ref):
+        return []
     done = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-only", "-z", base_ref, head_ref],
+        ["git", "diff", "--no-renames", "--name-only", "-z", "--end-of-options", base_ref, head_ref, "--"],
         cwd=cwd,
         env=_git_env(),
         stdout=subprocess.PIPE,
@@ -1271,7 +1300,7 @@ def cmd_unreleased_prs(args):
         print("Error: base ref %r could not be resolved" % args.base, file=sys.stderr)
         return 1
     output = subprocess.check_output(
-        ["git", "log", "--first-parent", "--format=%h %cs %s", "%s..HEAD" % args.base],
+        ["git", "log", "--first-parent", "--format=%h %cs %s", "--end-of-options", "%s..HEAD" % args.base, "--"],
         env=_git_env(),
         text=True,
         encoding="utf-8",

@@ -9,8 +9,9 @@
 //! - Exposes live runtime state for `getfluxnodestatus`, `getmininginfo`, and `PONMinter`.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,7 +38,7 @@ use fluxd_storage::KeyValueStore;
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::mempool::{self, Mempool, MempoolPolicy};
 use crate::stats::hash256_to_hex;
@@ -53,14 +54,41 @@ const ACTIVE_POLL_INTERVAL_SECS: u64 = 5;
 const INITIAL_CONFIRM_RETRY_BLOCKS: i32 = 3;
 
 /// Configuration parsed from `flux.conf` / CLI (`fluxnode*` or legacy `zelnode*` keys).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ActiveFluxnodeConfig {
     pub enabled: bool,
-    pub privkey_wif: Option<String>,
+    pub privkey_wif: Option<Zeroizing<String>>,
     pub outpoint_hash: Option<String>,
     pub outpoint_index: Option<u32>,
     pub arcane: bool,
     pub pon_minter: bool,
+    pub fluxbench_daemon_path: Option<PathBuf>,
+    pub fluxbench_cli_path: Option<PathBuf>,
+}
+
+impl ActiveFluxnodeConfig {
+    /// Zeroizes and clears the plaintext operator WIF from configuration after key init.
+    pub fn clear_secret(&mut self) {
+        self.privkey_wif = None;
+    }
+}
+
+impl std::fmt::Debug for ActiveFluxnodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveFluxnodeConfig")
+            .field("enabled", &self.enabled)
+            .field(
+                "privkey_wif",
+                &self.privkey_wif.as_ref().map(|_| "<redacted>"),
+            )
+            .field("outpoint_hash", &self.outpoint_hash)
+            .field("outpoint_index", &self.outpoint_index)
+            .field("arcane", &self.arcane)
+            .field("pon_minter", &self.pon_minter)
+            .field("fluxbench_daemon_path", &self.fluxbench_daemon_path)
+            .field("fluxbench_cli_path", &self.fluxbench_cli_path)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,6 +108,8 @@ pub struct ActiveFluxnodeIdentity {
     pub collateral: OutPoint,
     pub arcane: bool,
     pub pon_minter_enabled: bool,
+    pub fluxbench_daemon_path: Option<PathBuf>,
+    pub fluxbench_cli_path: Option<PathBuf>,
     pon_minter_running: AtomicBool,
     pon_blocks_minted: AtomicU64,
     runtime: Mutex<ActiveFluxnodeRuntimeStatus>,
@@ -134,15 +164,16 @@ impl ActiveFluxnodeIdentity {
         let wif = cfg
             .privkey_wif
             .as_deref()
-            .map(str::trim)
+            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 "You must specify a fluxnodeprivkey in the configuration.".to_string()
             })?;
-        let (secret_bytes, compressed) = wif_to_secret_key(wif, network).map_err(|_| {
+        let (secret_bytes_raw, compressed) = wif_to_secret_key(wif, network).map_err(|_| {
             "Invalid fluxnodeprivkey. Please check WIF format and network.".to_string()
         })?;
-        let secret = SecretKey::from_slice(&secret_bytes)
+        let secret_bytes = Zeroizing::new(secret_bytes_raw);
+        let secret = SecretKey::from_slice(&*secret_bytes)
             .map_err(|_| "Invalid fluxnodeprivkey scalar.".to_string())?;
         let secp = Secp256k1::new();
         let pubkey = PublicKey::from_secret_key(&secp, &secret);
@@ -152,13 +183,22 @@ impl ActiveFluxnodeIdentity {
             pubkey.serialize_uncompressed().to_vec()
         };
 
+        let fluxbench_daemon_path = validate_configured_binary_path(
+            cfg.fluxbench_daemon_path.as_deref(),
+            "fluxbenchdpath",
+        )?;
+        let fluxbench_cli_path =
+            validate_configured_binary_path(cfg.fluxbench_cli_path.as_deref(), "fluxbenchclipath")?;
+
         Ok(Self {
-            secret_bytes,
+            secret_bytes: *secret_bytes,
             compressed,
             public_key_bytes,
             collateral,
             arcane: cfg.arcane,
             pon_minter_enabled: cfg.pon_minter,
+            fluxbench_daemon_path,
+            fluxbench_cli_path,
             pon_minter_running: AtomicBool::new(false),
             pon_blocks_minted: AtomicU64::new(0),
             runtime: Mutex::new(ActiveFluxnodeRuntimeStatus {
@@ -390,48 +430,94 @@ pub fn build_operator_signed_confirm_tx(
 }
 
 fn mempool_has_fluxnode_tx_for_collateral(mempool: &Mempool, collateral: &OutPoint) -> bool {
-    mempool
-        .entries()
-        .any(|entry| match entry.tx.fluxnode.as_ref() {
-            Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(c)))
-            | Some(FluxnodeTx::V6(FluxnodeTxV6::Confirm(c))) => &c.collateral == collateral,
-            Some(FluxnodeTx::V5(FluxnodeTxV5::Start(s))) => &s.collateral == collateral,
-            Some(FluxnodeTx::V6(FluxnodeTxV6::Start(s))) => match &s.variant {
-                fluxd_primitives::transaction::FluxnodeStartVariantV6::Normal {
-                    collateral: c,
-                    ..
-                }
-                | fluxd_primitives::transaction::FluxnodeStartVariantV6::P2sh {
-                    collateral: c,
-                    ..
-                } => c == collateral,
-            },
-            None => false,
-        })
+    mempool.fluxnode_tx_for_collateral(collateral).is_some()
 }
 
-fn find_bench_binary(names: &[&str]) -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+pub(crate) fn validate_configured_binary_path(
+    path: Option<&Path>,
+    label: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(format!(
+            "Invalid {label}: must be an absolute path to a benchmark binary (refusing relative path '{}')",
+            path.display()
+        ));
+    }
+    Ok(Some(path.to_path_buf()))
+}
+
+fn is_regular_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_bench_binary_in(
+    explicit_path: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_var: Option<&OsStr>,
+    names: &[&str],
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_path {
+        if explicit.is_absolute() && is_regular_executable_file(explicit) {
+            return Some(explicit.to_path_buf());
+        }
+        return None;
+    }
+    if let Some(dir) = exe_dir {
+        if dir.is_absolute() {
             for name in names {
                 let candidate = dir.join(name);
-                if candidate.is_file() {
+                if is_regular_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
         }
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            // Skip empty or relative PATH entries (such as "" or ".") so benchmark
+            // binaries are never resolved from the current working directory.
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             for name in names {
                 let candidate = dir.join(name);
-                if candidate.is_file() {
+                if is_regular_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
         }
     }
     None
+}
+
+fn find_bench_binary(explicit_path: Option<&Path>, names: &[&str]) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let path_var = std::env::var_os("PATH");
+    find_bench_binary_in(
+        explicit_path,
+        exe_dir.as_deref(),
+        path_var.as_deref(),
+        names,
+    )
 }
 
 /// Canonical network CLI flag passed to `fluxbenchd` / `fluxbench-cli`
@@ -573,11 +659,12 @@ fn run_command_capture(
 }
 
 fn run_bench_cli_with_timeout(
+    explicit_cli_path: Option<&Path>,
     network: Network,
     args: &[&str],
     timeout: Duration,
 ) -> Result<BenchCliOutput, String> {
-    let cli = find_bench_binary(&["fluxbench-cli", "zelbench-cli"])
+    let cli = find_bench_binary(explicit_cli_path, &["fluxbench-cli", "zelbench-cli"])
         .ok_or_else(|| "fluxbench-cli not found".to_string())?;
     let mut cmd = Command::new(cli);
     if let Some(arg) = bench_network_arg(network) {
@@ -587,12 +674,16 @@ fn run_bench_cli_with_timeout(
     run_command_capture(&mut cmd, timeout, MAX_BENCH_CLI_OUTPUT_BYTES)
 }
 
-fn run_bench_cli(network: Network, args: &[&str]) -> Result<BenchCliOutput, String> {
-    run_bench_cli_with_timeout(network, args, BENCH_CLI_TIMEOUT)
+fn run_bench_cli(
+    explicit_cli_path: Option<&Path>,
+    network: Network,
+    args: &[&str],
+) -> Result<BenchCliOutput, String> {
+    run_bench_cli_with_timeout(explicit_cli_path, network, args, BENCH_CLI_TIMEOUT)
 }
 
-pub fn is_fluxbenchd_online(network: Network) -> bool {
-    let Ok(output) = run_bench_cli(network, &["getstatus", "true"]) else {
+fn is_fluxbenchd_online_with_path(explicit_cli_path: Option<&Path>, network: Network) -> bool {
+    let Ok(output) = run_bench_cli(explicit_cli_path, network, &["getstatus", "true"]) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<Value>(&output.stdout) else {
@@ -605,6 +696,13 @@ pub fn is_fluxbenchd_online(network: Network) -> bool {
         return false;
     };
     matches!(value.get("status").and_then(Value::as_str), Some("online"))
+}
+
+#[allow(dead_code)]
+pub fn is_fluxbenchd_online(network: Network) -> bool {
+    let explicit_cli_path =
+        crate::active_fluxnode().and_then(|id| id.fluxbench_cli_path.as_deref());
+    is_fluxbenchd_online_with_path(explicit_cli_path, network)
 }
 
 fn reap_or_kill_child(child: &mut Child) {
@@ -667,9 +765,20 @@ fn stop_managed_child_with_graceful<F>(
     let _ = child.wait();
 }
 
-fn stop_managed_child(child: &mut Child, network: Network, grace_period: Duration) {
+fn stop_managed_child(
+    child: &mut Child,
+    explicit_cli_path: Option<&Path>,
+    network: Network,
+    grace_period: Duration,
+) {
     stop_managed_child_with_graceful(child, grace_period, || {
-        run_bench_cli_with_timeout(network, &["stop"], BENCH_STOP_CLI_TIMEOUT).is_ok()
+        run_bench_cli_with_timeout(
+            explicit_cli_path,
+            network,
+            &["stop"],
+            BENCH_STOP_CLI_TIMEOUT,
+        )
+        .is_ok()
     });
 }
 
@@ -679,28 +788,55 @@ pub fn stop_managed_fluxbenchd(identity: &ActiveFluxnodeIdentity, network: Netwo
     let Some(mut child) = identity.take_managed_bench_child() else {
         return;
     };
-    stop_managed_child(&mut child, network, BENCH_SHUTDOWN_GRACE_PERIOD);
+    stop_managed_child(
+        &mut child,
+        identity.fluxbench_cli_path.as_deref(),
+        network,
+        BENCH_SHUTDOWN_GRACE_PERIOD,
+    );
 }
 
 /// Ensures `fluxbenchd` is running when starting in `fluxnode=1` mode (skipped on ArcaneOS
-/// where systemd manages `fluxbenchd`, and skipped on regtest).
+/// where systemd manages `fluxbenchd`, skipped on regtest, and refused while `--tor`/`--proxy`
+/// privacy mode is active because `fluxbenchd` performs direct clearnet benchmark connections).
 pub fn ensure_fluxbenchd_started(identity: &ActiveFluxnodeIdentity, network: Network) {
+    ensure_fluxbenchd_started_with_proxy_flag(
+        identity,
+        network,
+        crate::configured_p2p_proxy().is_some(),
+    );
+}
+
+fn ensure_fluxbenchd_started_with_proxy_flag(
+    identity: &ActiveFluxnodeIdentity,
+    network: Network,
+    proxy_active: bool,
+) -> bool {
     if identity.arcane || network == Network::Regtest {
-        return;
+        return false;
     }
-    if is_fluxbenchd_online(network) {
+    if proxy_active {
+        let msg = "refusing to auto-launch fluxbenchd while --tor/--proxy privacy mode is active (fluxbenchd makes direct clearnet benchmark connections)";
+        log_warn!("Active FluxNode: {msg}");
+        identity.set_last_error(msg);
+        return false;
+    }
+    if is_fluxbenchd_online_with_path(identity.fluxbench_cli_path.as_deref(), network) {
         log_info!("Active FluxNode: fluxbenchd is online");
-        return;
+        return false;
     }
     if identity.has_live_managed_bench_child() {
         log_info!("Active FluxNode: managed fluxbenchd process is already running");
-        return;
+        return false;
     }
-    let Some(daemon) = find_bench_binary(&["fluxbenchd", "zelbenchd"]) else {
+    let Some(daemon) = find_bench_binary(
+        identity.fluxbench_daemon_path.as_deref(),
+        &["fluxbenchd", "zelbenchd"],
+    ) else {
         log_warn!(
-            "Active FluxNode: fluxbenchd binary not found in executable directory or PATH; auto-confirm will retry once fluxbenchd is started"
+            "Active FluxNode: fluxbenchd binary not found in configured path, executable directory, or absolute PATH entries; auto-confirm will retry once fluxbenchd is started"
         );
-        return;
+        return false;
     };
     let mut cmd = Command::new(&daemon);
     if let Some(arg) = bench_network_arg(network) {
@@ -714,17 +850,19 @@ pub fn ensure_fluxbenchd_started(identity: &ActiveFluxnodeIdentity, network: Net
             identity.set_managed_bench_child(child);
             log_info!("Active FluxNode: launched {}", daemon.display());
             std::thread::sleep(Duration::from_secs(4));
-            if is_fluxbenchd_online(network) {
+            if is_fluxbenchd_online_with_path(identity.fluxbench_cli_path.as_deref(), network) {
                 log_info!("Active FluxNode: fluxbenchd came online");
             } else {
                 log_warn!("Active FluxNode: fluxbenchd is still initializing");
             }
+            true
         }
         Err(err) => {
             log_warn!(
                 "Active FluxNode: failed to start {}: {err}",
                 daemon.display()
             );
+            false
         }
     }
 }
@@ -906,7 +1044,7 @@ fn sign_confirm_with_fluxbench(
     // on all networks, including regtest (`REGTEST_BENCHMARKING_KEYS`). Always sign via
     // `fluxbench-cli` (with `-regtest` on regtest) instead of fabricating an empty-signature
     // confirm tx that mempool validation would reject.
-    if !is_fluxbenchd_online(params.network) {
+    if !is_fluxbenchd_online_with_path(identity.fluxbench_cli_path.as_deref(), params.network) {
         if params.network == Network::Regtest {
             return Err(
                 "fluxbenchd is not running (regtest confirm transactions require fluxbenchd -regtest for a valid benchmark signature)"
@@ -919,7 +1057,11 @@ fn sign_confirm_with_fluxbench(
         .consensus_encode()
         .map_err(|err| format!("failed to encode confirm tx: {err}"))?;
     let hex_str = hex_encode(&raw);
-    let output = run_bench_cli(params.network, &["signfluxnodetransaction", &hex_str])?;
+    let output = run_bench_cli(
+        identity.fluxbench_cli_path.as_deref(),
+        params.network,
+        &["signfluxnodetransaction", &hex_str],
+    )?;
     let signed_tx = parse_benchmark_sign_output(&output)?;
     verify_benchmark_signed_confirm_tx(tx, &signed_tx, &identity.public_key_bytes)?;
     Ok(signed_tx)
@@ -1326,13 +1468,14 @@ mod tests {
         let wif = secret_key_to_wif(&secret, Network::Mainnet, true);
         let cfg = ActiveFluxnodeConfig {
             enabled: true,
-            privkey_wif: Some(wif),
+            privkey_wif: Some(Zeroizing::new(wif)),
             outpoint_hash: Some(
                 "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".to_string(),
             ),
             outpoint_index: Some(1),
             arcane: false,
             pon_minter: true,
+            ..Default::default()
         };
         let identity =
             ActiveFluxnodeIdentity::from_config(&cfg, Network::Mainnet).expect("identity");
@@ -1537,13 +1680,14 @@ mod tests {
         let wif = secret_key_to_wif(&secret, Network::Mainnet, true);
         let cfg = ActiveFluxnodeConfig {
             enabled: true,
-            privkey_wif: Some(wif),
+            privkey_wif: Some(Zeroizing::new(wif)),
             outpoint_hash: Some(
                 "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".to_string(),
             ),
             outpoint_index: Some(1),
             arcane: false,
             pon_minter: false,
+            ..Default::default()
         };
         let identity =
             ActiveFluxnodeIdentity::from_config(&cfg, Network::Mainnet).expect("identity");
@@ -1698,7 +1842,7 @@ mod tests {
         let other_secret = [0x43u8; 32];
         let other_wif = secret_key_to_wif(&other_secret, Network::Mainnet, true);
         let other_cfg = ActiveFluxnodeConfig {
-            privkey_wif: Some(other_wif),
+            privkey_wif: Some(Zeroizing::new(other_wif)),
             ..cfg
         };
         let other_identity =
@@ -1769,5 +1913,101 @@ mod tests {
             !matches!(child.try_wait(), Ok(None)),
             "managed child must be terminated and reaped on shutdown"
         );
+    }
+
+    #[test]
+    fn active_fluxnode_config_redacts_wif_in_debug_and_clears_secret() {
+        let secret_wif = "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ";
+        let mut cfg = ActiveFluxnodeConfig {
+            enabled: true,
+            privkey_wif: Some(Zeroizing::new(secret_wif.to_string())),
+            outpoint_hash: Some("aa".repeat(32)),
+            outpoint_index: Some(0),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains(secret_wif),
+            "Debug output must never leak plaintext privkey_wif"
+        );
+        assert!(dbg.contains("<redacted>"));
+
+        cfg.clear_secret();
+        assert!(cfg.privkey_wif.is_none());
+    }
+
+    #[test]
+    fn bench_binary_lookup_skips_relative_path_entries_and_tor_blocks_autostart() {
+        let dir =
+            std::env::temp_dir().join(format!("fluxd-bench-path-hardening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let abs_dir = dir.join("abs_bin");
+        std::fs::create_dir_all(&abs_dir).expect("mkdir");
+        let bin_path = abs_dir.join("fluxbench-cli");
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").expect("write bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, perms).expect("chmod");
+        }
+
+        // Relative PATH entries ("", ".", "./bin") must be skipped.
+        let rel_path = std::ffi::OsStr::new(":.:./bin:relative/dir");
+        assert!(
+            find_bench_binary_in(None, None, Some(rel_path), &["fluxbench-cli"]).is_none(),
+            "relative and empty PATH entries must never resolve binaries"
+        );
+
+        // Absolute PATH entry resolves cleanly.
+        let mixed_path = format!(":.:{}", abs_dir.display());
+        let found = find_bench_binary_in(
+            None,
+            None,
+            Some(std::ffi::OsStr::new(&mixed_path)),
+            &["fluxbench-cli"],
+        );
+        assert_eq!(found.as_deref(), Some(bin_path.as_path()));
+
+        // Explicit binary path validation refuses relative paths and accepts absolute paths.
+        assert!(
+            validate_configured_binary_path(Some(Path::new("./fluxbenchd")), "fluxbenchdpath")
+                .is_err()
+        );
+        assert_eq!(
+            validate_configured_binary_path(Some(&bin_path), "fluxbenchclipath")
+                .expect("abs path ok"),
+            Some(bin_path.clone())
+        );
+
+        // Privacy mode (--tor/--proxy) refuses auto-launching fluxbenchd.
+        let secret = [0x42u8; 32];
+        let wif = secret_key_to_wif(&secret, Network::Mainnet, true);
+        let cfg = ActiveFluxnodeConfig {
+            enabled: true,
+            privkey_wif: Some(Zeroizing::new(wif)),
+            outpoint_hash: Some("11".repeat(32)),
+            outpoint_index: Some(0),
+            fluxbench_daemon_path: Some(bin_path),
+            ..Default::default()
+        };
+        let identity =
+            ActiveFluxnodeIdentity::from_config(&cfg, Network::Mainnet).expect("identity");
+        let started = ensure_fluxbenchd_started_with_proxy_flag(&identity, Network::Mainnet, true);
+        assert!(
+            !started,
+            "privacy mode must refuse auto-launching fluxbenchd"
+        );
+        let last_err = identity
+            .runtime_snapshot()
+            .last_error
+            .expect("refusal must record diagnostic");
+        assert!(
+            last_err.contains("--tor/--proxy"),
+            "unexpected privacy auto-launch error: {last_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

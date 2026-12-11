@@ -37,6 +37,7 @@ const META_BEST_BLOCK_KEY: &[u8] = b"best_block";
 const MAX_SNAP_KEY_LEN: usize = 4 * 1024;
 const MAX_SNAP_VAL_LEN: usize = 16 * 1024 * 1024;
 const IMPORT_BATCH_RECORDS: usize = 10_000;
+const IMPORT_BATCH_MAX_BYTES: usize = 32 * 1024 * 1024;
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 
 /// Consensus `Column::Meta` keys exported inside section tag 12 (tip keys are written atomically
@@ -97,6 +98,7 @@ pub enum SnapshotError {
         expected: Hash256,
         actual: Option<Hash256>,
     },
+    UnauthenticatedSnapshot(String),
     IncompleteImport,
     NonEmptyDatabase,
     NoTipToExport,
@@ -140,6 +142,9 @@ impl fmt::Display for SnapshotError {
                         "snapshot checkpoint missing at height {height}: expected {expected_hex}"
                     ),
                 }
+            }
+            SnapshotError::UnauthenticatedSnapshot(msg) => {
+                write!(f, "refusing unauthenticated snapshot import: {msg}")
             }
             SnapshotError::IncompleteImport => write!(
                 f,
@@ -386,7 +391,9 @@ fn constant_time_eq_32(a: &Hash256, b: &Hash256) -> bool {
 }
 
 /// Verifies the imported header chain by walking strictly along `prev_hash` (never trusting
-/// `entry.skip_hash`) from `tip_hash` down to height 0:
+/// `entry.skip_hash`) from `tip_hash` down to height 0, then drops any off-chain header entries
+/// not on the verified active chain and recomputes every active header's `skip_hash` pointer
+/// from the verified active chain:
 /// - Every compiled checkpoint at or below `tip_height` must match both `HeightIndex` and the
 ///   genuine `prev_hash` ancestry chain.
 /// - Every header strictly above the latest compiled checkpoint (or all headers when no checkpoint
@@ -395,6 +402,9 @@ fn constant_time_eq_32(a: &Hash256, b: &Hash256) -> bool {
 /// - Every header along the chain must have contiguous height, non-failed status, valid difficulty
 ///   bounds, and exact non-overflowing monotonic `chainwork` (rejecting impossible values like
 ///   `[0xff; 32]`).
+/// - All off-chain `HeaderIndex`, `BlockHeader`, and out-of-range `HeightIndex` entries are
+///   removed, and every active `HeaderIndex` entry gets its canonical `skip_hash` recomputed from
+///   the verified `0..=tip_height` chain.
 fn verify_imported_header_chain<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     params: &ChainParams,
@@ -464,6 +474,11 @@ fn verify_imported_header_chain<S: KeyValueStore>(
 
     let latest_checkpoint_height = checkpoints_by_height.keys().copied().max();
     let pow_limit = U256::from_little_endian(&params.consensus.pow_limit);
+    let chain_len = usize::try_from(tip_height)
+        .ok()
+        .and_then(|h| h.checked_add(1))
+        .ok_or_else(|| SnapshotError::InvalidFormat("snapshot tip height overflow".to_string()))?;
+    let mut active_hashes: Vec<Hash256> = vec![[0u8; 32]; chain_len];
 
     let mut current_hash = tip_hash;
     let mut entry = tip_entry;
@@ -487,6 +502,8 @@ fn verify_imported_header_chain<S: KeyValueStore>(
             )));
         }
 
+        active_hashes[expected_height as usize] = current_hash;
+
         if let Some(&cp_hash) = checkpoints_by_height.get(&expected_height) {
             if current_hash != cp_hash {
                 return Err(SnapshotError::CheckpointMismatch {
@@ -505,12 +522,20 @@ fn verify_imported_header_chain<S: KeyValueStore>(
         let above_latest_checkpoint =
             latest_checkpoint_height.is_none_or(|cp_h| expected_height > cp_h);
 
-        if above_latest_checkpoint {
-            if chainstate.height_hash(expected_height)? != Some(current_hash) {
+        let indexed_hash = chainstate.height_hash(expected_height)?;
+        if let Some(h) = indexed_hash {
+            if h != current_hash {
                 return Err(SnapshotError::Corrupt(format!(
-                    "height index mismatch above checkpoint at height {expected_height}"
+                    "height index mismatch at height {expected_height}"
                 )));
             }
+        } else if above_latest_checkpoint {
+            return Err(SnapshotError::Corrupt(format!(
+                "height index mismatch above checkpoint at height {expected_height}"
+            )));
+        }
+
+        if above_latest_checkpoint {
             let raw_header = chainstate
                 .store()
                 .get(Column::BlockHeader, &current_hash)?
@@ -626,6 +651,158 @@ fn verify_imported_header_chain<S: KeyValueStore>(
         expected_height = prev_height;
     }
 
+    // Normalize header tables against the verified active chain:
+    // 1. Drop every off-chain or malformed HeaderIndex entry (and any matching BlockHeader).
+    // 2. Recompute canonical `skip_hash` pointers for every active header from `active_hashes`.
+    // 3. Drop any off-chain BlockHeader entries and any out-of-range HeightIndex entries, and
+    //    ensure HeightIndex[0..=tip_height] is complete.
+    let snap = chainstate.store().snapshot();
+    let mut norm_batch = WriteBatch::new();
+    let mut norm_bytes: usize = 0;
+    let mut norm_err: Option<SnapshotError> = None;
+
+    let flush_norm = |batch: &mut WriteBatch, bytes: &mut usize| -> Result<(), SnapshotError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(batch);
+        *bytes = 0;
+        chainstate.commit_batch(pending)?;
+        Ok(())
+    };
+
+    {
+        let mut visitor = |k: &[u8], v: &[u8]| -> Result<(), StoreError> {
+            if norm_err.is_some() {
+                return Ok(());
+            }
+            let Ok(hash): Result<Hash256, _> = k.try_into() else {
+                norm_batch.delete(Column::HeaderIndex, k);
+                norm_bytes = norm_bytes.saturating_add(k.len());
+                if norm_batch.len() >= IMPORT_BATCH_RECORDS || norm_bytes >= IMPORT_BATCH_MAX_BYTES
+                {
+                    if let Err(err) = flush_norm(&mut norm_batch, &mut norm_bytes) {
+                        norm_err = Some(err);
+                    }
+                }
+                return Ok(());
+            };
+            let decoded = crate::index::decode_header_entry(v);
+            let on_active = decoded.as_ref().ok().is_some_and(|ent| {
+                usize::try_from(ent.height)
+                    .ok()
+                    .and_then(|h| active_hashes.get(h))
+                    .is_some_and(|exp| *exp == hash)
+            });
+            if !on_active {
+                norm_batch.delete(Column::HeaderIndex, hash);
+                norm_batch.delete(Column::BlockHeader, hash);
+                norm_bytes = norm_bytes.saturating_add(64);
+            } else if let Ok(mut ent) = decoded {
+                let expected_skip = if ent.height == 0 {
+                    [0u8; 32]
+                } else {
+                    let skip_h = crate::state::get_skip_height(ent.height);
+                    active_hashes[skip_h as usize]
+                };
+                if ent.skip_hash != expected_skip {
+                    ent.skip_hash = expected_skip;
+                    let encoded = crate::index::encode_header_entry(&ent);
+                    norm_bytes = norm_bytes.saturating_add(32 + encoded.len());
+                    norm_batch.put(Column::HeaderIndex, hash, encoded);
+                }
+            }
+            if norm_batch.len() >= IMPORT_BATCH_RECORDS || norm_bytes >= IMPORT_BATCH_MAX_BYTES {
+                if let Err(err) = flush_norm(&mut norm_batch, &mut norm_bytes) {
+                    norm_err = Some(err);
+                }
+            }
+            Ok(())
+        };
+        snap.for_each_prefix(Column::HeaderIndex, &[], &mut visitor)?;
+        if let Some(err) = norm_err.take() {
+            return Err(err);
+        }
+    }
+
+    {
+        let mut visitor = |k: &[u8], _v: &[u8]| -> Result<(), StoreError> {
+            if norm_err.is_some() {
+                return Ok(());
+            }
+            let keep = if let Ok(hash) = TryInto::<Hash256>::try_into(k) {
+                match snap.get(Column::HeaderIndex, &hash)? {
+                    Some(raw_entry) => crate::index::decode_header_entry(&raw_entry)
+                        .ok()
+                        .and_then(|ent| {
+                            usize::try_from(ent.height)
+                                .ok()
+                                .and_then(|h| active_hashes.get(h))
+                                .map(|exp| *exp == hash)
+                        })
+                        .unwrap_or(false),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !keep {
+                norm_batch.delete(Column::BlockHeader, k);
+                norm_bytes = norm_bytes.saturating_add(k.len());
+                if norm_batch.len() >= IMPORT_BATCH_RECORDS || norm_bytes >= IMPORT_BATCH_MAX_BYTES
+                {
+                    if let Err(err) = flush_norm(&mut norm_batch, &mut norm_bytes) {
+                        norm_err = Some(err);
+                    }
+                }
+            }
+            Ok(())
+        };
+        snap.for_each_prefix(Column::BlockHeader, &[], &mut visitor)?;
+        if let Some(err) = norm_err.take() {
+            return Err(err);
+        }
+    }
+
+    {
+        let mut visitor = |k: &[u8], _v: &[u8]| -> Result<(), StoreError> {
+            if norm_err.is_some() {
+                return Ok(());
+            }
+            let in_range = k.len() == 4 && {
+                let h = i32::from_le_bytes(k.try_into().expect("i32"));
+                (0..=tip_height).contains(&h)
+            };
+            if !in_range {
+                norm_batch.delete(Column::HeightIndex, k);
+                norm_bytes = norm_bytes.saturating_add(k.len());
+                if norm_batch.len() >= IMPORT_BATCH_RECORDS || norm_bytes >= IMPORT_BATCH_MAX_BYTES
+                {
+                    if let Err(err) = flush_norm(&mut norm_batch, &mut norm_bytes) {
+                        norm_err = Some(err);
+                    }
+                }
+            }
+            Ok(())
+        };
+        snap.for_each_prefix(Column::HeightIndex, &[], &mut visitor)?;
+        if let Some(err) = norm_err.take() {
+            return Err(err);
+        }
+    }
+
+    for (idx, active_hash) in active_hashes.iter().enumerate() {
+        let h_key = crate::index::height_key(idx as i32);
+        if snap.get(Column::HeightIndex, &h_key)?.as_deref() != Some(active_hash.as_slice()) {
+            norm_batch.put(Column::HeightIndex, h_key, *active_hash);
+            norm_bytes = norm_bytes.saturating_add(36);
+            if norm_batch.len() >= IMPORT_BATCH_RECORDS || norm_bytes >= IMPORT_BATCH_MAX_BYTES {
+                flush_norm(&mut norm_batch, &mut norm_bytes)?;
+            }
+        }
+    }
+
+    flush_norm(&mut norm_batch, &mut norm_bytes)?;
     Ok(())
 }
 
@@ -747,9 +924,31 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         // Section 12: consensus Meta entries (excluding best_header / best_block).
+        // Materialize canonical empty shielded trees if absent on pre-shielded DBs so every
+        // exported snapshot carries all 4 mandatory consensus Meta keys.
         hw.write_u8(META_SECTION_TAG)?;
         for meta_key in SNAPSHOT_META_KEYS {
-            if let Some(val) = snap.get(Column::Meta, meta_key)? {
+            let val = match snap.get(Column::Meta, meta_key)? {
+                Some(val) => Some(val),
+                None if meta_key == b"sprout_tree" => Some(
+                    crate::shielded::sprout_tree_to_bytes(&crate::shielded::empty_sprout_tree())
+                        .map_err(|err| {
+                            SnapshotError::Corrupt(format!(
+                                "failed to encode empty sprout tree: {err}"
+                            ))
+                        })?,
+                ),
+                None if meta_key == b"sapling_tree" => Some(
+                    crate::shielded::sapling_tree_to_bytes(&crate::shielded::empty_sapling_tree())
+                        .map_err(|err| {
+                            SnapshotError::Corrupt(format!(
+                                "failed to encode empty sapling tree: {err}"
+                            ))
+                        })?,
+                ),
+                None => None,
+            };
+            if let Some(val) = val {
                 hw.write_u32(meta_key.len() as u32)?;
                 hw.write_u32(val.len() as u32)?;
                 hw.write_hashed(meta_key)?;
@@ -776,22 +975,37 @@ impl<S: KeyValueStore> ChainState<S> {
         })
     }
 
-    /// Streams a consensus snapshot from `reader` into an empty `ChainState`, committing in
-    /// bounded chunks, verifying trailing SHA-256d checksum and compiled consensus checkpoints
-    /// for `expected_network`, and clearing the `IN_PROGRESS` marker + publishing `best_header` /
-    /// `best_block` ONLY AFTER all checks succeed.
+    /// Streams a consensus snapshot from `reader` into an empty `ChainState`, verifying the
+    /// required full-file SHA-256 `expected_checksum`, trailing SHA-256d checksum, and compiled
+    /// consensus checkpoints for `expected_network`, and clearing the `IN_PROGRESS` marker +
+    /// publishing `best_header` / `best_block` ONLY AFTER all checks succeed.
     pub fn import_snapshot<R: Read>(
         &self,
         expected_network: Network,
         reader: R,
+        expected_checksum: &str,
     ) -> Result<SnapshotSummary, SnapshotError> {
         let params = chain_params(expected_network);
-        self.import_snapshot_with_params(&params, reader)
+        self.import_snapshot_with_params(&params, reader, expected_checksum)
     }
 
-    /// Streams a consensus snapshot from `reader` into an empty `ChainState`, validating against
-    /// `params.network` and `params.consensus.checkpoints`.
+    /// Streams a consensus snapshot from `reader` into an empty `ChainState`, verifying the
+    /// required full-file SHA-256 `expected_checksum` and validating against `params.network`
+    /// and `params.consensus.checkpoints`.
     pub fn import_snapshot_with_params<R: Read>(
+        &self,
+        params: &ChainParams,
+        reader: R,
+        expected_checksum: &str,
+    ) -> Result<SnapshotSummary, SnapshotError> {
+        self.import_snapshot_with_checksum(params, reader, Some(expected_checksum))
+    }
+
+    /// Explicitly imports a snapshot WITHOUT authenticating the full-file SHA-256 checksum
+    /// (for regtest or trusted manual operator tooling only). Still verifies trailing integrity
+    /// checksum, mandatory consensus sections/meta keys, header chainwork, and compiled
+    /// consensus checkpoints.
+    pub fn import_snapshot_unverified<R: Read>(
         &self,
         params: &ChainParams,
         reader: R,
@@ -800,22 +1014,60 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     /// Streams a consensus snapshot from `reader` into an empty `ChainState` in a single pass,
-    /// validating against `params.network` and `params.consensus.checkpoints`. When
-    /// `expected_checksum` is `Some(hex)`, parses the expected SHA-256 up front and verifies
-    /// constant-time equality against the full-file streaming SHA-256 computed during the same
-    /// read pass before header-chain verification, clearing `IN_PROGRESS`, or publishing tip
-    /// pointers.
+    /// validating against `params.network` and `params.consensus.checkpoints`. Refuses imports
+    /// when `expected_checksum` is `None` (`SnapshotError::UnauthenticatedSnapshot`); callers
+    /// that explicitly opt into unverified local/regtest imports must call
+    /// [`ChainState::import_snapshot_unverified`].
     pub fn import_snapshot_with_checksum<R: Read>(
         &self,
         params: &ChainParams,
         reader: R,
         expected_checksum: Option<&str>,
     ) -> Result<SnapshotSummary, SnapshotError> {
-        let expected_file_sha256 = expected_checksum.map(parse_sha256_hex).transpose()?;
-        self.import_snapshot_stream(params, reader, expected_file_sha256)
+        let Some(raw_checksum) = expected_checksum else {
+            return Err(SnapshotError::UnauthenticatedSnapshot(
+                "pass --expected-checksum <sha256> or a matching --assumeutxo-checkpoint (or --allow-unverified-snapshot for trusted local/regtest tooling)"
+                    .to_string(),
+            ));
+        };
+        let expected_file_sha256 = parse_sha256_hex(raw_checksum)?;
+        self.import_snapshot_stream(params, reader, Some(expected_file_sha256))
     }
 
     fn import_snapshot_stream<R: Read>(
+        &self,
+        params: &ChainParams,
+        reader: R,
+        expected_file_sha256: Option<Hash256>,
+    ) -> Result<SnapshotSummary, SnapshotError> {
+        let summary = self.import_snapshot_staged(params, reader, expected_file_sha256)?;
+        let finalize_batch = Self::snapshot_publish_tip_batch(&summary);
+        self.commit_batch(finalize_batch)?;
+        self.sync()?;
+        Ok(summary)
+    }
+
+    /// Builds the atomic `WriteBatch` that publishes snapshot tip pointers and clears
+    /// `META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY`.
+    pub(crate) fn snapshot_publish_tip_batch(summary: &SnapshotSummary) -> WriteBatch {
+        let mut finalize_batch = WriteBatch::new();
+        finalize_batch.put(Column::Meta, META_BEST_HEADER_KEY, summary.block_hash);
+        finalize_batch.put(Column::Meta, META_BEST_BLOCK_KEY, summary.block_hash);
+        finalize_batch.put(
+            Column::Meta,
+            META_SNAPSHOT_IMPORTED_HEIGHT_KEY,
+            summary.height.to_le_bytes().to_vec(),
+        );
+        finalize_batch.delete(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY);
+        finalize_batch
+    }
+
+    /// Stages a snapshot import: validates format, checksums, mandatory sections and consensus
+    /// metadata keys, and header chainwork/checkpoints, normalizes headers, and commits payload
+    /// records while keeping `META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY` set and tip pointers
+    /// unpublished so callers (such as AssumeUTXO activation) can atomically commit tip pointers,
+    /// auxiliary metadata, and clear `IN_PROGRESS` in one single `WriteBatch`.
+    pub(crate) fn import_snapshot_staged<R: Read>(
         &self,
         params: &ChainParams,
         reader: R,
@@ -893,11 +1145,13 @@ impl<S: KeyValueStore> ChainState<S> {
             let mut marker_batch = WriteBatch::new();
             marker_batch.put(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY, b"1");
             self.commit_batch(marker_batch)?;
-            self.store().sync()?;
+            self.sync()?;
         }
 
         let mut batch = WriteBatch::new();
+        let mut batch_bytes: usize = 0;
         let mut seen_section_mask: u32 = 0;
+        let mut seen_meta_mask: u8 = 0;
         let mut total_records: u64 = 0;
         let mut utxo_records: u64 = 0;
         let mut fluxnode_records: u64 = 0;
@@ -939,15 +1193,29 @@ impl<S: KeyValueStore> ChainState<S> {
                 hr.read_hashed(&mut val_buf)?;
 
                 // Strict allowlist for section 12 (Column::Meta): reject any key outside
-                // SNAPSHOT_META_KEYS so snapshots cannot inject tip pointers, import markers,
-                // flatfile cursors, or arbitrary metadata.
-                if column == Column::Meta && !SNAPSHOT_META_KEYS.contains(&key_buf.as_slice()) {
-                    return Err(SnapshotError::InvalidFormat(
-                        "unexpected metadata key inside Meta section".to_string(),
-                    ));
+                // SNAPSHOT_META_KEYS and reject duplicate keys so snapshots cannot inject
+                // tip pointers, import markers, flatfile cursors, or ambiguous metadata.
+                if column == Column::Meta {
+                    let Some(meta_idx) = SNAPSHOT_META_KEYS
+                        .iter()
+                        .position(|allowed| *allowed == key_buf.as_slice())
+                    else {
+                        return Err(SnapshotError::InvalidFormat(
+                            "unexpected metadata key inside Meta section".to_string(),
+                        ));
+                    };
+                    let meta_bit = 1u8 << meta_idx;
+                    if (seen_meta_mask & meta_bit) != 0 {
+                        return Err(SnapshotError::Corrupt(format!(
+                            "duplicate snapshot metadata key '{}'",
+                            String::from_utf8_lossy(SNAPSHOT_META_KEYS[meta_idx])
+                        )));
+                    }
+                    seen_meta_mask |= meta_bit;
                 }
 
                 batch.put(column, key_buf.as_slice(), val_buf.as_slice());
+                batch_bytes = batch_bytes.saturating_add(key_len).saturating_add(val_len);
                 total_records = total_records.saturating_add(1);
                 match column {
                     Column::Utxo => utxo_records = utxo_records.saturating_add(1),
@@ -956,9 +1224,10 @@ impl<S: KeyValueStore> ChainState<S> {
                     _ => {}
                 }
 
-                if batch.len() >= IMPORT_BATCH_RECORDS {
+                if batch.len() >= IMPORT_BATCH_RECORDS || batch_bytes >= IMPORT_BATCH_MAX_BYTES {
                     self.commit_batch(batch)?;
                     batch = WriteBatch::new();
+                    batch_bytes = 0;
                 }
             }
         }
@@ -996,6 +1265,16 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
+        // Verify all 4 mandatory consensus Meta keys appeared before finalizing.
+        for (idx, meta_key) in SNAPSHOT_META_KEYS.iter().enumerate() {
+            if (seen_meta_mask & (1u8 << idx)) == 0 {
+                return Err(SnapshotError::Corrupt(format!(
+                    "missing mandatory snapshot metadata key '{}'",
+                    String::from_utf8_lossy(meta_key)
+                )));
+            }
+        }
+
         // Commit remaining payload records while keeping tip pointers unpublished and IN_PROGRESS set
         // so we can verify the imported header chain and every consensus checkpoint before finalizing.
         if !batch.is_empty() {
@@ -1003,20 +1282,6 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         verify_imported_header_chain(self, params, tip_hash, tip_height, tip_chainwork)?;
-
-        // Atomically publish tip pointers + snapshot height marker AND clear IN_PROGRESS ONLY AFTER
-        // checksum verification, tip verification, and all consensus checkpoint checks succeeded.
-        let mut finalize_batch = WriteBatch::new();
-        finalize_batch.put(Column::Meta, META_BEST_HEADER_KEY, tip_hash);
-        finalize_batch.put(Column::Meta, META_BEST_BLOCK_KEY, tip_hash);
-        finalize_batch.put(
-            Column::Meta,
-            META_SNAPSHOT_IMPORTED_HEIGHT_KEY,
-            tip_height.to_le_bytes().to_vec(),
-        );
-        finalize_batch.delete(Column::Meta, META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY);
-        self.commit_batch(finalize_batch)?;
-        self.store().sync()?;
 
         Ok(SnapshotSummary {
             network: expected_network,
@@ -1298,7 +1563,11 @@ mod tests {
         let dst = ChainState::new(dst_store, dst_blocks, dst_undo);
 
         let imported = dst
-            .import_snapshot_with_params(&params, Cursor::new(&buf))
+            .import_snapshot_with_params(
+                &params,
+                Cursor::new(&buf),
+                &format_sha256_hex(&exported.file_sha256),
+            )
             .expect("import snapshot");
         assert_eq!(imported, exported);
         assert!(check_snapshot_import_complete(dst.store()).is_ok());
@@ -1388,8 +1657,10 @@ mod tests {
     fn snapshot_import_rejects_corrupted_bytes_and_network_mismatch() {
         let (src, params, _block1, _src_dir) = setup_chain_with_blocks();
         let mut buf = Vec::new();
-        src.export_snapshot(Network::Regtest, &mut buf)
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut buf)
             .expect("export");
+        let sha_hex = format_sha256_hex(&exported.file_sha256);
 
         // 1. Network mismatch rejected before writing anything or setting IN_PROGRESS.
         let dst_dir = tempfile::tempdir().expect("dst");
@@ -1399,7 +1670,7 @@ mod tests {
             FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = dst
-            .import_snapshot(Network::Mainnet, Cursor::new(&buf))
+            .import_snapshot(Network::Mainnet, Cursor::new(&buf), &sha_hex)
             .unwrap_err();
         assert!(matches!(err, SnapshotError::NetworkMismatch { .. }));
         assert!(dst.best_block().unwrap().is_none());
@@ -1411,7 +1682,7 @@ mod tests {
         let mid = corrupted.len() / 2;
         corrupted[mid] ^= 0x01;
         let err = dst
-            .import_snapshot_with_params(&params, Cursor::new(&corrupted))
+            .import_snapshot_unverified(&params, Cursor::new(&corrupted))
             .unwrap_err();
         assert!(
             matches!(
@@ -1436,7 +1707,7 @@ mod tests {
 
         // 3. Refusing non-empty database.
         let err = src
-            .import_snapshot_with_params(&params, Cursor::new(&buf))
+            .import_snapshot_with_params(&params, Cursor::new(&buf), &sha_hex)
             .unwrap_err();
         assert!(matches!(err, SnapshotError::NonEmptyDatabase));
     }
@@ -1445,8 +1716,10 @@ mod tests {
     fn snapshot_import_in_progress_marker_detects_interrupted_and_clears_on_success() {
         let (src, params, _block1, _src_dir) = setup_chain_with_blocks();
         let mut buf = Vec::new();
-        src.export_snapshot(Network::Regtest, &mut buf)
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut buf)
             .expect("export");
+        let sha_hex = format_sha256_hex(&exported.file_sha256);
 
         // 1. Interrupted / truncated stream mid-import leaves IN_PROGRESS set and blocks reuse.
         let truncated_dir = tempfile::tempdir().expect("truncated dst");
@@ -1457,7 +1730,7 @@ mod tests {
         );
         let truncated = &buf[..buf.len() / 2];
         let err = truncated_dst
-            .import_snapshot_with_params(&params, Cursor::new(truncated))
+            .import_snapshot_unverified(&params, Cursor::new(truncated))
             .unwrap_err();
         assert!(matches!(err, SnapshotError::Io(_)), "unexpected err: {err}");
         assert!(truncated_dst.best_block().unwrap().is_none());
@@ -1467,7 +1740,7 @@ mod tests {
         ));
         // Attempting another import on the dirty store must also fail with IncompleteImport.
         let reuse_err = truncated_dst
-            .import_snapshot_with_params(&params, Cursor::new(&buf))
+            .import_snapshot_with_params(&params, Cursor::new(&buf), &sha_hex)
             .unwrap_err();
         assert!(matches!(reuse_err, SnapshotError::IncompleteImport));
 
@@ -1481,7 +1754,7 @@ mod tests {
         let mut bad_cksum = buf.clone();
         *bad_cksum.last_mut().expect("checksum byte") ^= 0x80;
         let err = bad_cksum_dst
-            .import_snapshot_with_params(&params, Cursor::new(&bad_cksum))
+            .import_snapshot_unverified(&params, Cursor::new(&bad_cksum))
             .unwrap_err();
         assert!(matches!(err, SnapshotError::ChecksumMismatch { .. }));
         assert!(bad_cksum_dst.best_block().unwrap().is_none());
@@ -1498,7 +1771,7 @@ mod tests {
             FlatFileStore::new(ok_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         ok_dst
-            .import_snapshot_with_params(&params, Cursor::new(&buf))
+            .import_snapshot_with_params(&params, Cursor::new(&buf), &sha_hex)
             .expect("valid snapshot import");
         assert!(check_snapshot_import_complete(ok_dst.store()).is_ok());
         assert!(ok_dst.check_snapshot_import_complete().is_ok());
@@ -1516,8 +1789,10 @@ mod tests {
         let tip_hash = block1.header.hash();
 
         let mut buf = Vec::new();
-        src.export_snapshot(Network::Regtest, &mut buf)
+        let exported = src
+            .export_snapshot(Network::Regtest, &mut buf)
             .expect("export");
+        let sha_hex = format_sha256_hex(&exported.file_sha256);
 
         // 1. Matching checkpoints at height 0, tip height 1, and a future checkpoint at height 100 pass.
         let mut matching_params = base_params.clone();
@@ -1542,7 +1817,7 @@ mod tests {
             FlatFileStore::new(ok_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         ok_dst
-            .import_snapshot_with_params(&matching_params, Cursor::new(&buf))
+            .import_snapshot_with_params(&matching_params, Cursor::new(&buf), &sha_hex)
             .expect("matching checkpoints succeed");
         assert!(check_snapshot_import_complete(ok_dst.store()).is_ok());
 
@@ -1559,7 +1834,7 @@ mod tests {
             FlatFileStore::new(bad0_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = bad0_dst
-            .import_snapshot_with_params(&bad_cp0_params, Cursor::new(&buf))
+            .import_snapshot_with_params(&bad_cp0_params, Cursor::new(&buf), &sha_hex)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -1588,7 +1863,7 @@ mod tests {
             FlatFileStore::new(bad1_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = bad1_dst
-            .import_snapshot_with_params(&bad_cp1_params, Cursor::new(&buf))
+            .import_snapshot_with_params(&bad_cp1_params, Cursor::new(&buf), &sha_hex)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -1608,7 +1883,7 @@ mod tests {
             FlatFileStore::new(default_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = default_dst
-            .import_snapshot(Network::Regtest, Cursor::new(&buf))
+            .import_snapshot(Network::Regtest, Cursor::new(&buf), &sha_hex)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -1679,7 +1954,7 @@ mod tests {
             FlatFileStore::new(missing_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = missing_dst
-            .import_snapshot_with_params(&params, Cursor::new(&missing_utxo_bytes))
+            .import_snapshot_unverified(&params, Cursor::new(&missing_utxo_bytes))
             .unwrap_err();
         match err {
             SnapshotError::Corrupt(detail) => {
@@ -1707,7 +1982,7 @@ mod tests {
             FlatFileStore::new(dup_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = dup_dst
-            .import_snapshot_with_params(&params, Cursor::new(&duplicate_hdr_bytes))
+            .import_snapshot_unverified(&params, Cursor::new(&duplicate_hdr_bytes))
             .unwrap_err();
         match err {
             SnapshotError::Corrupt(detail) => {
@@ -1800,7 +2075,7 @@ mod tests {
             FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = dst
-            .import_snapshot_with_params(&params, Cursor::new(&bad_meta_snap))
+            .import_snapshot_unverified(&params, Cursor::new(&bad_meta_snap))
             .unwrap_err();
         assert!(
             matches!(err, SnapshotError::InvalidFormat(ref msg) if msg.contains("unexpected metadata key")),
@@ -1815,6 +2090,21 @@ mod tests {
         let genesis_hash = base_params.consensus.hash_genesis_block;
         let tip_hash = block1.header.hash();
         let tip_entry = src.header_entry(&tip_hash).unwrap().unwrap();
+
+        let valid_meta_rows = || -> Vec<(Vec<u8>, Vec<u8>)> {
+            SNAPSHOT_META_KEYS
+                .iter()
+                .map(|&k| {
+                    (
+                        k.to_vec(),
+                        src.store()
+                            .get(Column::Meta, k)
+                            .unwrap()
+                            .expect("src meta key present"),
+                    )
+                })
+                .collect()
+        };
 
         // 1. Fake `[0xff; 32]` chainwork in snapshot header & HeaderIndex must be rejected.
         let mut fake_work_entry = tip_entry.clone();
@@ -1833,7 +2123,7 @@ mod tests {
                 (tag, rows)
             })
             .collect();
-        sections_ff.push((META_SECTION_TAG, Vec::new()));
+        sections_ff.push((META_SECTION_TAG, valid_meta_rows()));
 
         let snap_ff = build_custom_snapshot(
             Network::Regtest,
@@ -1849,7 +2139,7 @@ mod tests {
             FlatFileStore::new(ff_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = ff_dst
-            .import_snapshot_with_params(&base_params, Cursor::new(&snap_ff))
+            .import_snapshot_unverified(&base_params, Cursor::new(&snap_ff))
             .unwrap_err();
         assert!(
             matches!(err, SnapshotError::Corrupt(_)),
@@ -1875,7 +2165,7 @@ mod tests {
                 (tag, rows)
             })
             .collect();
-        sections_plus1.push((META_SECTION_TAG, Vec::new()));
+        sections_plus1.push((META_SECTION_TAG, valid_meta_rows()));
         let snap_plus1 = build_custom_snapshot(
             Network::Regtest,
             tip_entry.height,
@@ -1890,7 +2180,7 @@ mod tests {
             FlatFileStore::new(p1_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = p1_dst
-            .import_snapshot_with_params(&base_params, Cursor::new(&snap_plus1))
+            .import_snapshot_unverified(&base_params, Cursor::new(&snap_plus1))
             .unwrap_err();
         assert!(
             matches!(err, SnapshotError::Corrupt(_)),
@@ -1992,7 +2282,7 @@ mod tests {
                 _ => (tag, Vec::new()),
             })
             .collect();
-        sections_skip.push((META_SECTION_TAG, Vec::new()));
+        sections_skip.push((META_SECTION_TAG, valid_meta_rows()));
 
         let snap_skip = build_custom_snapshot(
             Network::Regtest,
@@ -2014,7 +2304,7 @@ mod tests {
             FlatFileStore::new(skip_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = skip_dst
-            .import_snapshot_with_params(&cp_params, Cursor::new(&snap_skip))
+            .import_snapshot_unverified(&cp_params, Cursor::new(&snap_skip))
             .unwrap_err();
         assert!(
             matches!(
@@ -2047,7 +2337,7 @@ mod tests {
                 (tag, rows)
             })
             .collect();
-        sections_bad_hdr.push((META_SECTION_TAG, Vec::new()));
+        sections_bad_hdr.push((META_SECTION_TAG, valid_meta_rows()));
         let snap_bad_hdr = build_custom_snapshot(
             Network::Regtest,
             tip_entry.height,
@@ -2062,7 +2352,7 @@ mod tests {
             FlatFileStore::new(bh_dir.path().join("undo"), 1024 * 1024).unwrap(),
         );
         let err = bh_dst
-            .import_snapshot_with_params(&cp_params, Cursor::new(&snap_bad_hdr))
+            .import_snapshot_unverified(&cp_params, Cursor::new(&snap_bad_hdr))
             .unwrap_err();
         assert!(
             matches!(err, SnapshotError::Corrupt(ref msg) if msg.contains("hash mismatch")),
@@ -2209,5 +2499,436 @@ mod tests {
         )
         .expect("matching 0x uppercase checksum succeeds");
         assert_eq!(imported_upper, exported);
+    }
+
+    #[test]
+    fn snapshot_import_drops_offchain_headers_and_recomputes_skip_pointers() {
+        let (src, params, block1, _src_dir) = setup_chain_with_blocks();
+        let tip_hash = block1.header.hash();
+        let tip_entry = src.header_entry(&tip_hash).unwrap().unwrap();
+        let genesis_hash = params.consensus.hash_genesis_block;
+
+        // Build a 3-block active chain (0..=2) so height 2 has a non-trivial skip_hash, then inject:
+        // - an off-chain fork header in HeaderIndex + BlockHeader
+        // - an out-of-range HeightIndex entry (height 99)
+        // - a tampered self-looping skip_hash on height 2 and wrong skip_hash on height 1
+        let cb2 = make_coinbase(2, block_subsidy(2, &params.consensus), vec![0x53]);
+        let txid2 = cb2.txid().expect("txid2");
+        let time2 = block1.header.time + 150;
+        let bits2 = src
+            .next_work_required_bits(&tip_hash, 2, time2 as i64, &params.consensus)
+            .expect("bits2");
+        let block2 = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block: tip_hash,
+                merkle_root: txid2,
+                final_sapling_root: [0u8; 32],
+                time: time2,
+                bits: bits2,
+                nonce: [0u8; 32],
+                solution: Vec::new(),
+                nodes_collateral: OutPoint::null(),
+                block_sig: Vec::new(),
+            },
+            transactions: vec![cb2],
+        };
+        let bytes2 = block2.consensus_encode().expect("enc2");
+        let flags = ValidationFlags {
+            check_pow: false,
+            ..Default::default()
+        };
+        let mut hb2 = WriteBatch::new();
+        src.insert_headers_batch_with_pow(
+            std::slice::from_ref(&block2.header),
+            &params.consensus,
+            &mut hb2,
+            false,
+        )
+        .expect("hdr2");
+        src.commit_batch(hb2).expect("commit hdr2");
+        let conn2 = src
+            .connect_block(
+                &block2,
+                2,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&bytes2),
+                None,
+            )
+            .expect("connect2");
+        src.commit_batch(conn2).expect("commit2");
+
+        let hash2 = block2.header.hash();
+        let entry2 = src.header_entry(&hash2).unwrap().unwrap();
+
+        let offchain_hdr = BlockHeader {
+            version: 4,
+            prev_block: genesis_hash,
+            merkle_root: [0x77; 32],
+            final_sapling_root: [0u8; 32],
+            time: block1.header.time + 1,
+            bits: block1.header.bits,
+            nonce: [0x42; 32],
+            solution: Vec::new(),
+            nodes_collateral: OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let offchain_hash = offchain_hdr.hash();
+        assert_ne!(offchain_hash, tip_hash);
+        let offchain_entry = crate::index::HeaderEntry {
+            prev_hash: genesis_hash,
+            skip_hash: genesis_hash,
+            height: 1,
+            time: offchain_hdr.time,
+            bits: offchain_hdr.bits,
+            chainwork: tip_entry.chainwork,
+            status: crate::index::status_with_header(0),
+        };
+
+        let mut sections: Vec<(u8, Vec<(Vec<u8>, Vec<u8>)>)> = SNAPSHOT_COLUMNS
+            .iter()
+            .map(|&(tag, col)| {
+                let mut rows = src.store().scan_prefix(col, &[]).unwrap();
+                match col {
+                    Column::HeaderIndex => {
+                        // Corrupt skip_hash on height 1 & height 2 to bogus/self-looping values.
+                        for (k, v) in &mut rows {
+                            if k.as_slice() == tip_hash.as_slice()
+                                || k.as_slice() == hash2.as_slice()
+                            {
+                                let mut entry = crate::index::decode_header_entry(v).unwrap();
+                                entry.skip_hash = hash2; // self-loop / ascending pointer!
+                                *v = crate::index::encode_header_entry(&entry);
+                            }
+                        }
+                        rows.push((
+                            offchain_hash.to_vec(),
+                            crate::index::encode_header_entry(&offchain_entry),
+                        ));
+                    }
+                    Column::BlockHeader => {
+                        rows.push((offchain_hash.to_vec(), offchain_hdr.consensus_encode()));
+                    }
+                    Column::HeightIndex => {
+                        rows.push((
+                            crate::index::height_key(99).to_vec(),
+                            offchain_hash.to_vec(),
+                        ));
+                    }
+                    _ => {}
+                }
+                (tag, rows)
+            })
+            .collect();
+        let meta_rows: Vec<(Vec<u8>, Vec<u8>)> = SNAPSHOT_META_KEYS
+            .iter()
+            .map(|key| {
+                let val = src.store().get(Column::Meta, key).unwrap().expect("meta");
+                (key.to_vec(), val)
+            })
+            .collect();
+        sections.push((META_SECTION_TAG, meta_rows));
+
+        let snap = build_custom_snapshot(Network::Regtest, 2, hash2, entry2.chainwork, &sections);
+        let snap_sha = format_sha256_hex(&Sha256::digest(&snap).into());
+
+        let dst_dir = tempfile::tempdir().expect("dst");
+        let dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dst_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        dst.import_snapshot_with_params(&params, Cursor::new(&snap), &snap_sha)
+            .expect("import with off-chain cleanup");
+
+        // Off-chain headers and out-of-range HeightIndex entries must be removed.
+        assert!(dst.header_entry(&offchain_hash).unwrap().is_none());
+        assert!(dst
+            .store()
+            .get(Column::BlockHeader, &offchain_hash)
+            .unwrap()
+            .is_none());
+        assert!(dst
+            .store()
+            .get(Column::HeightIndex, &crate::index::height_key(99))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            dst.store()
+                .scan_prefix(Column::HeaderIndex, &[])
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            dst.store()
+                .scan_prefix(Column::BlockHeader, &[])
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            dst.store()
+                .scan_prefix(Column::HeightIndex, &[])
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // Canonical skip_hash pointers must be recomputed from the verified active chain.
+        let active = [genesis_hash, tip_hash, hash2];
+        for (h, hash) in active.iter().enumerate() {
+            let entry = dst.header_entry(hash).unwrap().expect("active header");
+            let expected_skip = if h == 0 {
+                [0u8; 32]
+            } else {
+                active[crate::state::get_skip_height(h as i32) as usize]
+            };
+            assert_eq!(
+                entry.skip_hash, expected_skip,
+                "skip_hash at height {h} must be recomputed from verified active chain"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_import_requires_checksum_by_default() {
+        let (src, params, _block1, _src_dir) = setup_chain_with_blocks();
+        let mut buf = Vec::new();
+        src.export_snapshot(Network::Regtest, &mut buf)
+            .expect("export");
+
+        let dst_dir = tempfile::tempdir().expect("dst");
+        let dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dst_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let err = dst
+            .import_snapshot_with_checksum(&params, Cursor::new(&buf), None)
+            .expect_err("None checksum must be rejected by default");
+        assert!(
+            matches!(err, SnapshotError::UnauthenticatedSnapshot(_)),
+            "expected UnauthenticatedSnapshot, got {err:?}"
+        );
+        // Must fail closed before mutating the store or setting IN_PROGRESS.
+        assert!(dst.best_block().unwrap().is_none());
+        assert!(check_snapshot_import_complete(dst.store()).is_ok());
+        assert!(dst
+            .store()
+            .scan_prefix(Column::HeaderIndex, &[])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn snapshot_import_requires_all_four_consensus_meta_keys_and_rejects_duplicates() {
+        let (src, params, block1, _src_dir) = setup_chain_with_blocks();
+        let tip_hash = block1.header.hash();
+        let tip_entry = src.header_entry(&tip_hash).unwrap().unwrap();
+
+        let base_sections: Vec<(u8, Vec<(Vec<u8>, Vec<u8>)>)> = SNAPSHOT_COLUMNS
+            .iter()
+            .map(|&(tag, col)| (tag, src.store().scan_prefix(col, &[]).unwrap()))
+            .collect();
+        let all_meta: Vec<(Vec<u8>, Vec<u8>)> = SNAPSHOT_META_KEYS
+            .iter()
+            .map(|key| {
+                (
+                    key.to_vec(),
+                    src.store().get(Column::Meta, key).unwrap().expect("meta"),
+                )
+            })
+            .collect();
+
+        // 1. Omitting ANY of the 4 required consensus Meta keys must fail with Corrupt.
+        for (omit_idx, omitted_key) in SNAPSHOT_META_KEYS.iter().enumerate() {
+            let omitted_name = std::str::from_utf8(omitted_key).unwrap();
+            let partial_meta: Vec<(Vec<u8>, Vec<u8>)> = all_meta
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != omit_idx)
+                .map(|(_, row)| row.clone())
+                .collect();
+            let mut sections = base_sections.clone();
+            sections.push((META_SECTION_TAG, partial_meta));
+            let snap = build_custom_snapshot(
+                Network::Regtest,
+                tip_entry.height,
+                tip_hash,
+                tip_entry.chainwork,
+                &sections,
+            );
+            let snap_sha = format_sha256_hex(&Sha256::digest(&snap).into());
+
+            let dst_dir = tempfile::tempdir().expect("dst");
+            let dst = ChainState::new(
+                Arc::new(MemoryStore::new()),
+                FlatFileStore::new(dst_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+                FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).unwrap(),
+            );
+            let err = dst
+                .import_snapshot_with_params(&params, Cursor::new(&snap), &snap_sha)
+                .expect_err("missing consensus meta key must fail");
+            assert!(
+                matches!(err, SnapshotError::Corrupt(ref msg) if msg.contains(omitted_name)),
+                "omitting {omitted_name} must yield Corrupt mentioning key, got {err:?}"
+            );
+            assert!(dst.best_block().unwrap().is_none());
+        }
+
+        // 2. Duplicate consensus Meta key must fail with Corrupt.
+        let mut dup_meta = all_meta.clone();
+        dup_meta.push(all_meta[0].clone());
+        let mut sections = base_sections;
+        sections.push((META_SECTION_TAG, dup_meta));
+        let snap = build_custom_snapshot(
+            Network::Regtest,
+            tip_entry.height,
+            tip_hash,
+            tip_entry.chainwork,
+            &sections,
+        );
+        let snap_sha = format_sha256_hex(&Sha256::digest(&snap).into());
+        let dst_dir = tempfile::tempdir().expect("dst");
+        let dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dst_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        let err = dst
+            .import_snapshot_with_params(&params, Cursor::new(&snap), &snap_sha)
+            .expect_err("duplicate meta key must fail");
+        assert!(
+            matches!(err, SnapshotError::Corrupt(ref msg) if msg.contains("duplicate")),
+            "expected duplicate Meta Corrupt error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_import_caps_batches_by_serialized_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BatchCountingStore {
+            inner: MemoryStore,
+            utxo_batches: AtomicUsize,
+        }
+
+        impl KeyValueStore for BatchCountingStore {
+            fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.get(column, key)
+            }
+
+            fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+                self.inner.put(column, key, value)
+            }
+
+            fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
+                self.inner.delete(column, key)
+            }
+
+            fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
+                if batch.iter().any(|op| {
+                    matches!(
+                        op,
+                        fluxd_storage::WriteOp::Put {
+                            column: Column::Utxo,
+                            ..
+                        }
+                    )
+                }) {
+                    self.utxo_batches.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.write_batch(batch)
+            }
+
+            fn scan_prefix(
+                &self,
+                column: Column,
+                prefix: &[u8],
+            ) -> Result<fluxd_storage::ScanResult, StoreError> {
+                self.inner.scan_prefix(column, prefix)
+            }
+
+            fn for_each_prefix<'a>(
+                &self,
+                column: Column,
+                prefix: &[u8],
+                visitor: &mut fluxd_storage::PrefixVisitor<'a>,
+            ) -> Result<(), StoreError> {
+                self.inner.for_each_prefix(column, prefix, visitor)
+            }
+
+            fn snapshot(&self) -> Box<dyn fluxd_storage::ReadSnapshot> {
+                self.inner.snapshot()
+            }
+
+            fn sync(&self) -> Result<(), StoreError> {
+                self.inner.sync()
+            }
+        }
+
+        let (src, params, block1, _src_dir) = setup_chain_with_blocks();
+        let tip_hash = block1.header.hash();
+        let tip_entry = src.header_entry(&tip_hash).unwrap().unwrap();
+
+        // 5 UTXO rows * 8 MiB = 40 MiB total (> IMPORT_BATCH_MAX_BYTES = 32 MiB, while count 5 <<
+        // IMPORT_BATCH_RECORDS = 10_000), forcing at least 2 separate UTXO write batches.
+        let big_val = vec![0xab; 8 * 1024 * 1024];
+        let mut sections: Vec<(u8, Vec<(Vec<u8>, Vec<u8>)>)> = SNAPSHOT_COLUMNS
+            .iter()
+            .map(|&(tag, col)| {
+                let mut rows = src.store().scan_prefix(col, &[]).unwrap();
+                if col == Column::Utxo {
+                    for i in 0u8..5 {
+                        let mut key = [0u8; 36];
+                        key[0] = 0xf0 + i;
+                        rows.push((key.to_vec(), big_val.clone()));
+                    }
+                }
+                (tag, rows)
+            })
+            .collect();
+        let meta_rows: Vec<(Vec<u8>, Vec<u8>)> = SNAPSHOT_META_KEYS
+            .iter()
+            .map(|key| {
+                (
+                    key.to_vec(),
+                    src.store().get(Column::Meta, key).unwrap().expect("meta"),
+                )
+            })
+            .collect();
+        sections.push((META_SECTION_TAG, meta_rows));
+
+        let snap = build_custom_snapshot(
+            Network::Regtest,
+            tip_entry.height,
+            tip_hash,
+            tip_entry.chainwork,
+            &sections,
+        );
+        let snap_sha = format_sha256_hex(&Sha256::digest(&snap).into());
+
+        let dst_dir = tempfile::tempdir().expect("dst");
+        let counting = Arc::new(BatchCountingStore {
+            inner: MemoryStore::new(),
+            utxo_batches: AtomicUsize::new(0),
+        });
+        let dst = ChainState::new(
+            Arc::clone(&counting),
+            FlatFileStore::new(dst_dir.path().join("blocks"), 1024 * 1024).unwrap(),
+            FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).unwrap(),
+        );
+        dst.import_snapshot_with_params(&params, Cursor::new(&snap), &snap_sha)
+            .expect("byte-capped batch import succeeds");
+        assert!(
+            counting.utxo_batches.load(Ordering::SeqCst) >= 2,
+            "expected >= 2 UTXO batches under 32 MiB byte cap, got {}",
+            counting.utxo_batches.load(Ordering::SeqCst)
+        );
     }
 }

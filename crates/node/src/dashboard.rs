@@ -14,9 +14,10 @@ use tokio::sync::{watch, Semaphore};
 use fluxd_chainstate::validation::ValidationMetrics;
 
 use crate::electrum::{
-    canonical_ip, esplora_route_cost, handle_esplora_route, read_http_request_bounded,
-    ElectrumContext, HttpReadOutcome, PerIpConnPermit, PerIpConnTracker, PerIpCostTracker,
-    ESPLORA_IP_COST_BUCKET_MAX, ESPLORA_IP_COST_REFILL_PER_SEC, MAX_ESPLORA_TX_BODY_BYTES,
+    canonical_ip, esplora_route_cost, handle_esplora_route_with_work, read_http_request_bounded,
+    validate_esplora_post_csrf, ElectrumContext, HttpReadOutcome, PerIpConnPermit,
+    PerIpConnTracker, PerIpCostTracker, ESPLORA_IP_COST_BUCKET_MAX, ESPLORA_IP_COST_REFILL_PER_SEC,
+    MAX_ESPLORA_TX_BODY_BYTES,
 };
 use crate::explorer_ui;
 use crate::p2p::{sanitize_terminal_text, NetTotals, PeerKind, PeerRegistry};
@@ -29,7 +30,77 @@ const MAX_REQUEST_BYTES: usize = 8192;
 const MAX_DASHBOARD_CONNECTIONS: usize = 64;
 const MAX_DASHBOARD_CONNS_PER_IP: usize = 16;
 const DASHBOARD_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MEMPOOL_HISTOGRAM_CACHE_TTL: Duration = Duration::from_secs(1);
+const PON_STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
 const DASHBOARD_SERVICE_HEADER: (&str, &str) = ("X-Fluxd-Service", "fluxd-dashboard");
+pub(crate) const DASHBOARD_ATTACH_TOKEN_HEADER: &str = "X-Fluxd-Attach-Token";
+pub(crate) const DASHBOARD_ATTACH_VERIFIED_HEADER: (&str, &str) = ("X-Fluxd-Attach-Verified", "1");
+
+#[derive(Default)]
+struct DashboardApiCache {
+    mempool_histogram: Mutex<Option<(Instant, String)>>,
+    pon_status: Mutex<Option<(Instant, String)>>,
+}
+
+impl DashboardApiCache {
+    fn get_mempool_histogram(&self) -> Option<String> {
+        let guard = self.mempool_histogram.lock().ok()?;
+        let (ts, body) = guard.as_ref()?;
+        if ts.elapsed() < MEMPOOL_HISTOGRAM_CACHE_TTL {
+            Some(body.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put_mempool_histogram(&self, body: String) {
+        if let Ok(mut guard) = self.mempool_histogram.lock() {
+            *guard = Some((Instant::now(), body));
+        }
+    }
+
+    fn get_pon_status(&self) -> Option<String> {
+        let guard = self.pon_status.lock().ok()?;
+        let (ts, body) = guard.as_ref()?;
+        if ts.elapsed() < PON_STATUS_CACHE_TTL {
+            Some(body.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put_pon_status(&self, body: String) {
+        if let Ok(mut guard) = self.pon_status.lock() {
+            *guard = Some((Instant::now(), body));
+        }
+    }
+}
+
+fn is_sensitive_dashboard_route_authorized(
+    client_ip: IpAddr,
+    expected_token: Option<&str>,
+    supplied_token: Option<&str>,
+) -> bool {
+    if client_ip.is_loopback() {
+        return true;
+    }
+    expected_token.is_some_and(|expected| {
+        !expected.is_empty()
+            && supplied_token
+                .is_some_and(|supplied| ct_eq(expected.as_bytes(), supplied.as_bytes()))
+    })
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
@@ -49,6 +120,7 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
     esplora_enabled: bool,
+    attach_token: Option<Arc<zeroize::Zeroizing<String>>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
@@ -79,13 +151,14 @@ pub async fn serve_dashboard<S: KeyValueStore + Send + Sync + 'static>(
         start_time,
         esplora_ctx,
         esplora_enabled,
+        attach_token,
         shutdown,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>(
+pub(crate) async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>(
     listener: TcpListener,
     chainstate: Arc<ChainState<S>>,
     store: Arc<Store>,
@@ -102,6 +175,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
     esplora_enabled: bool,
+    attach_token: Option<Arc<zeroize::Zeroizing<String>>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let bound_addr = listener
@@ -113,6 +187,7 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
         ESPLORA_IP_COST_BUCKET_MAX,
         ESPLORA_IP_COST_REFILL_PER_SEC,
     ));
+    let api_cache = Arc::new(DashboardApiCache::default());
 
     loop {
         let (stream, remote_addr) = tokio::select! {
@@ -155,7 +230,9 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
         let net_totals = Arc::clone(&net_totals);
         let peer_registry = Arc::clone(&peer_registry);
         let esplora_ctx = Arc::clone(&esplora_ctx);
+        let attach_token = attach_token.as_ref().map(Arc::clone);
         let ip_cost_tracker = Arc::clone(&ip_cost_tracker);
+        let api_cache = Arc::clone(&api_cache);
         tokio::spawn(async move {
             let _permit = permit;
             let _ip_permit = ip_permit;
@@ -178,7 +255,9 @@ async fn serve_dashboard_with_listener<S: KeyValueStore + Send + Sync + 'static>
                 start_time,
                 esplora_ctx,
                 esplora_enabled,
+                attach_token,
                 ip_cost_tracker,
+                api_cache,
             )
             .await
             {
@@ -270,7 +349,9 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     start_time: Instant,
     esplora_ctx: Arc<ElectrumContext<S>>,
     esplora_enabled: bool,
+    attach_token: Option<Arc<zeroize::Zeroizing<String>>>,
     ip_cost_tracker: Arc<PerIpCostTracker>,
+    api_cache: Arc<DashboardApiCache>,
 ) -> Result<(), String> {
     let max_body_bytes = if esplora_enabled {
         MAX_ESPLORA_TX_BODY_BYTES
@@ -305,8 +386,14 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     let path = parsed.path.as_str();
     let query = parsed.query.clone();
 
+    // Always allow local loopback /healthz probes (e.g. Docker HEALTHCHECK and local TUI attach)
+    // without being starved by remote dashboard/Esplora traffic exhausting the shared global budget.
+    let exempt_loopback_healthz =
+        client_ip.is_loopback() && method.eq_ignore_ascii_case("GET") && path == "/healthz";
     let route_cost = dashboard_route_cost(method, path, esplora_enabled);
-    if !ip_cost_tracker.try_consume_at(client_ip, route_cost, Instant::now()) {
+    if !exempt_loopback_healthz
+        && !ip_cost_tracker.try_consume_at(client_ip, route_cost, Instant::now())
+    {
         let response = build_response(
             "429 Too Many Requests",
             "text/plain; charset=utf-8",
@@ -324,6 +411,20 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
             path.strip_prefix("/esplora/")
         };
         if let Some(sub_path) = esplora_sub_path {
+            if parsed.method.eq_ignore_ascii_case("POST") {
+                if let Err((status, message)) = validate_esplora_post_csrf(
+                    parsed.origin.as_deref(),
+                    parsed.sec_fetch_site.as_deref(),
+                    parsed.host.as_deref(),
+                    bound_addr,
+                ) {
+                    let response = build_response(status, "text/plain; charset=utf-8", message);
+                    let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response))
+                        .await;
+                    let _ = tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.shutdown()).await;
+                    return Ok(());
+                }
+            }
             let method_owned = parsed.method.clone();
             let sub_path_owned = if sub_path.starts_with('/') {
                 sub_path.to_string()
@@ -331,8 +432,8 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 format!("/{sub_path}")
             };
             let req_body = parsed.body;
-            let resp = tokio::task::spawn_blocking(move || {
-                handle_esplora_route(
+            let (resp, block_reads) = tokio::task::spawn_blocking(move || {
+                handle_esplora_route_with_work(
                     &method_owned,
                     &sub_path_owned,
                     &req_body,
@@ -340,11 +441,19 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 )
             })
             .await
-            .unwrap_or_else(|err| crate::electrum::EsploraResponse {
-                status: "500 Internal Server Error",
-                content_type: "text/plain; charset=utf-8",
-                body: format!("esplora task error: {err}"),
+            .unwrap_or_else(|err| {
+                (
+                    crate::electrum::EsploraResponse {
+                        status: "500 Internal Server Error",
+                        content_type: "text/plain; charset=utf-8",
+                        body: format!("esplora task error: {err}"),
+                    },
+                    0,
+                )
             });
+            if block_reads > 0 {
+                ip_cost_tracker.debit_at(client_ip, (block_reads as f64) * 2.0, Instant::now());
+            }
             let response = build_response(resp.status, resp.content_type, &resp.body);
             tokio::time::timeout(DASHBOARD_IO_TIMEOUT, stream.write_all(&response))
                 .await
@@ -402,53 +511,75 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
             }
         }
         ("GET", "/api/pon/status") => {
-            let cs = Arc::clone(&chainstate);
-            let params = Arc::clone(&esplora_ctx.chain_params);
-            match tokio::task::spawn_blocking(move || {
-                explorer_ui::build_pon_status_now(cs.as_ref(), params.as_ref())
-            })
-            .await
-            {
-                Ok(Ok(status_view)) => match serde_json::to_string(&status_view) {
-                    Ok(body) => ("200 OK", "application/json", body),
-                    Err(err) => (
+            if let Some(cached) = api_cache.get_pon_status() {
+                ("200 OK", "application/json", cached)
+            } else {
+                let cs = Arc::clone(&chainstate);
+                let params = Arc::clone(&esplora_ctx.chain_params);
+                match tokio::task::spawn_blocking(move || {
+                    explorer_ui::build_pon_status_now(cs.as_ref(), params.as_ref())
+                })
+                .await
+                {
+                    Ok(Ok(status_view)) => match serde_json::to_string(&status_view) {
+                        Ok(body) => {
+                            api_cache.put_pon_status(body.clone());
+                            ("200 OK", "application/json", body)
+                        }
+                        Err(err) => (
+                            "500 Internal Server Error",
+                            "application/json",
+                            serde_json::json!({ "error": format!("encode error: {err}") })
+                                .to_string(),
+                        ),
+                    },
+                    Ok(Err(err)) => (
                         "500 Internal Server Error",
                         "application/json",
-                        serde_json::json!({ "error": format!("encode error: {err}") }).to_string(),
+                        serde_json::json!({ "error": err }).to_string(),
                     ),
-                },
-                Ok(Err(err)) => (
-                    "500 Internal Server Error",
-                    "application/json",
-                    serde_json::json!({ "error": err }).to_string(),
-                ),
-                Err(err) => (
-                    "500 Internal Server Error",
-                    "application/json",
-                    serde_json::json!({ "error": format!("pon status task error: {err}") })
-                        .to_string(),
-                ),
-            }
-        }
-        ("GET", "/api/mempool/histogram") => match mempool.lock() {
-            Err(_) => (
-                "500 Internal Server Error",
-                "application/json",
-                serde_json::json!({ "error": "mempool lock poisoned" }).to_string(),
-            ),
-            Ok(guard) => {
-                let hist = explorer_ui::build_mempool_histogram(&guard);
-                match serde_json::to_string(&hist) {
-                    Ok(body) => ("200 OK", "application/json", body),
                     Err(err) => (
                         "500 Internal Server Error",
                         "application/json",
-                        serde_json::json!({ "error": format!("mempool histogram error: {err}") })
+                        serde_json::json!({ "error": format!("pon status task error: {err}") })
                             .to_string(),
                     ),
                 }
             }
-        },
+        }
+        ("GET", "/api/mempool/histogram") => {
+            if let Some(cached) = api_cache.get_mempool_histogram() {
+                ("200 OK", "application/json", cached)
+            } else {
+                let mp = Arc::clone(&mempool);
+                match tokio::task::spawn_blocking(move || match mp.lock() {
+                    Err(_) => Err("mempool lock poisoned".to_string()),
+                    Ok(guard) => {
+                        let hist = explorer_ui::build_mempool_histogram(&guard);
+                        serde_json::to_string(&hist)
+                            .map_err(|err| format!("mempool histogram error: {err}"))
+                    }
+                })
+                .await
+                {
+                    Ok(Ok(body)) => {
+                        api_cache.put_mempool_histogram(body.clone());
+                        ("200 OK", "application/json", body)
+                    }
+                    Ok(Err(err)) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        serde_json::json!({ "error": err }).to_string(),
+                    ),
+                    Err(err) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        serde_json::json!({ "error": format!("mempool histogram task error: {err}") })
+                            .to_string(),
+                    ),
+                }
+            }
+        }
         ("GET", "/api/search") => {
             let cs = Arc::clone(&chainstate);
             let mp = Arc::clone(&mempool);
@@ -504,8 +635,10 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                     stats.to_prometheus(),
                 ),
                 Ok(Ok(mut stats)) => {
-                    // Defense-in-depth: never expose the node's `.onion` hidden service address on
-                    // the unauthenticated `/stats` HTTP endpoint.
+                    // Defense-in-depth: never expose the node's `.onion` hidden service address or
+                    // internal SOCKS5/Tor proxy endpoint on the unauthenticated `/stats` endpoint.
+                    stats.tor_active = stats.tor_active || stats.proxy.is_some();
+                    stats.proxy = None;
                     stats.local_onion = None;
                     ("200 OK", "application/json", stats.to_json())
                 }
@@ -543,48 +676,60 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
             }
         }
         ("GET", "/peers") => {
-            #[derive(serde::Serialize)]
-            struct PeerInfoView {
-                addr: String,
-                kind: String,
-                inbound: bool,
-                version: i32,
-                start_height: i32,
-                user_agent: String,
-                bytes_recv: u64,
-                bytes_sent: u64,
-                transport_protocol_type: &'static str,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                v2_session_id: Option<String>,
-            }
-            let peers = peer_registry.snapshot();
-            let view = peers
-                .into_iter()
-                .map(|peer| PeerInfoView {
-                    addr: peer.display_addr(),
-                    kind: match peer.kind {
-                        PeerKind::Block => "block",
-                        PeerKind::Header => "header",
-                        PeerKind::Relay => "relay",
-                    }
-                    .to_string(),
-                    inbound: peer.inbound,
-                    version: peer.version,
-                    start_height: peer.start_height,
-                    user_agent: sanitize_terminal_text(&peer.user_agent),
-                    bytes_recv: peer.bytes_recv,
-                    bytes_sent: peer.bytes_sent,
-                    transport_protocol_type: peer.transport_protocol.as_str(),
-                    v2_session_id: peer.v2_session_id,
-                })
-                .collect::<Vec<_>>();
-            match serde_json::to_string(&view) {
-                Ok(body) => ("200 OK", "application/json", body),
-                Err(err) => (
-                    "500 Internal Server Error",
+            if !is_sensitive_dashboard_route_authorized(
+                client_ip,
+                attach_token.as_deref().map(|s| s.as_str()),
+                parsed.attach_token.as_deref().map(|s| s.as_str()),
+            ) {
+                (
+                    "403 Forbidden",
                     "text/plain; charset=utf-8",
-                    format!("peers error: {err}"),
-                ),
+                    "endpoint requires loopback access or valid dashboard token".to_string(),
+                )
+            } else {
+                #[derive(serde::Serialize)]
+                struct PeerInfoView {
+                    addr: String,
+                    kind: String,
+                    inbound: bool,
+                    version: i32,
+                    start_height: i32,
+                    user_agent: String,
+                    bytes_recv: u64,
+                    bytes_sent: u64,
+                    transport_protocol_type: &'static str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    v2_session_id: Option<String>,
+                }
+                let peers = peer_registry.snapshot();
+                let view = peers
+                    .into_iter()
+                    .map(|peer| PeerInfoView {
+                        addr: peer.display_addr(),
+                        kind: match peer.kind {
+                            PeerKind::Block => "block",
+                            PeerKind::Header => "header",
+                            PeerKind::Relay => "relay",
+                        }
+                        .to_string(),
+                        inbound: peer.inbound,
+                        version: peer.version,
+                        start_height: peer.start_height,
+                        user_agent: sanitize_terminal_text(&peer.user_agent),
+                        bytes_recv: peer.bytes_recv,
+                        bytes_sent: peer.bytes_sent,
+                        transport_protocol_type: peer.transport_protocol.as_str(),
+                        v2_session_id: peer.v2_session_id,
+                    })
+                    .collect::<Vec<_>>();
+                match serde_json::to_string(&view) {
+                    Ok(body) => ("200 OK", "application/json", body),
+                    Err(err) => (
+                        "500 Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        format!("peers error: {err}"),
+                    ),
+                }
             }
         }
         ("GET", "/mempool") => match mempool.lock() {
@@ -668,33 +813,45 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
             }
         },
         ("GET", "/logs") => {
-            #[derive(serde::Serialize)]
-            struct LogEntryView {
-                ts_ms: u64,
-                level: &'static str,
-                target: &'static str,
-                file: &'static str,
-                line: u32,
-                msg: String,
-            }
-            let entries = fluxd_log::capture_snapshot(1000)
-                .into_iter()
-                .map(|entry| LogEntryView {
-                    ts_ms: entry.ts_ms,
-                    level: entry.level.as_str(),
-                    target: entry.target,
-                    file: entry.file,
-                    line: entry.line,
-                    msg: entry.msg,
-                })
-                .collect::<Vec<_>>();
-            match serde_json::to_string(&entries) {
-                Ok(body) => ("200 OK", "application/json", body),
-                Err(err) => (
-                    "500 Internal Server Error",
+            if !is_sensitive_dashboard_route_authorized(
+                client_ip,
+                attach_token.as_deref().map(|s| s.as_str()),
+                parsed.attach_token.as_deref().map(|s| s.as_str()),
+            ) {
+                (
+                    "403 Forbidden",
                     "text/plain; charset=utf-8",
-                    format!("logs error: {err}"),
-                ),
+                    "endpoint requires loopback access or valid dashboard token".to_string(),
+                )
+            } else {
+                #[derive(serde::Serialize)]
+                struct LogEntryView {
+                    ts_ms: u64,
+                    level: &'static str,
+                    target: &'static str,
+                    file: &'static str,
+                    line: u32,
+                    msg: String,
+                }
+                let entries = fluxd_log::capture_snapshot(1000)
+                    .into_iter()
+                    .map(|entry| LogEntryView {
+                        ts_ms: entry.ts_ms,
+                        level: entry.level.as_str(),
+                        target: entry.target,
+                        file: entry.file,
+                        line: entry.line,
+                        msg: entry.msg,
+                    })
+                    .collect::<Vec<_>>();
+                match serde_json::to_string(&entries) {
+                    Ok(body) => ("200 OK", "application/json", body),
+                    Err(err) => (
+                        "500 Internal Server Error",
+                        "text/plain; charset=utf-8",
+                        format!("logs error: {err}"),
+                    ),
+                }
             }
         }
         ("GET", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok".to_string()),
@@ -706,6 +863,14 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
     };
 
     let is_healthz = matches!((method, path), ("GET", "/healthz"));
+    let attach_verified = is_healthz
+        && attach_token.as_deref().is_some_and(|expected| {
+            !expected.is_empty()
+                && parsed
+                    .attach_token
+                    .as_deref()
+                    .is_some_and(|supplied| ct_eq(expected.as_bytes(), supplied.as_bytes()))
+        });
     let response = if is_html {
         build_response_with_headers(
             status,
@@ -715,6 +880,13 @@ async fn handle_connection<S: KeyValueStore + Send + Sync + 'static>(
                 ("Content-Security-Policy", explorer_ui::EXPLORER_CSP_HEADER),
                 ("Referrer-Policy", "no-referrer"),
             ],
+        )
+    } else if is_healthz && attach_verified {
+        build_response_with_headers(
+            status,
+            content_type,
+            &body,
+            &[DASHBOARD_SERVICE_HEADER, DASHBOARD_ATTACH_VERIFIED_HEADER],
         )
     } else if is_healthz {
         build_response_with_headers(status, content_type, &body, &[DASHBOARD_SERVICE_HEADER])
@@ -1011,6 +1183,7 @@ mod tests {
             Instant::now(),
             Arc::clone(&esplora_ctx),
             false,
+            None,
             shutdown_rx,
         ));
 
@@ -1327,9 +1500,14 @@ mod tests {
 
         // Spawn a short-lived server loop handling 5 requests with Esplora explicitly opted in
         // and a tight per-IP cost budget so we can verify both Esplora routes and 429 throttling.
-        let ip_cost_tracker = Arc::new(PerIpCostTracker::new(22.0, 0.0));
+        let test_attach_token = Arc::new(zeroize::Zeroizing::new(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ));
+        let ip_cost_tracker = Arc::new(PerIpCostTracker::new(23.0, 0.0));
+        let api_cache = Arc::new(DashboardApiCache::default());
+        let srv_token = Arc::clone(&test_attach_token);
         let srv = tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..7 {
                 let (stream, remote_addr) = listener.accept().await.unwrap();
                 handle_connection(
                     stream,
@@ -1350,7 +1528,9 @@ mod tests {
                     start_time,
                     Arc::clone(&esplora_ctx),
                     true,
+                    Some(Arc::clone(&srv_token)),
                     Arc::clone(&ip_cost_tracker),
+                    Arc::clone(&api_cache),
                 )
                 .await
                 .unwrap();
@@ -1394,7 +1574,7 @@ mod tests {
         s3.read_to_string(&mut r3).await.unwrap();
         assert!(r3.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
 
-        // 4. GET /healthz emits X-Fluxd-Service: fluxd-dashboard (cost 0.5 -> remaining 10.5)
+        // 4. GET /healthz emits X-Fluxd-Service: fluxd-dashboard without leaking token or setting verified (cost 0.5 -> remaining 11.5)
         let mut s4 = tokio::net::TcpStream::connect(addr).await.unwrap();
         s4.write_all(format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
             .await
@@ -1403,6 +1583,42 @@ mod tests {
         s4.read_to_string(&mut r4).await.unwrap();
         assert!(r4.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(r4.contains("X-Fluxd-Service: fluxd-dashboard"));
+        assert!(!r4.contains("X-Fluxd-Attach-Verified"));
+        assert!(!r4.contains(test_attach_token.as_str()));
+
+        // 4b. GET /healthz with wrong X-Fluxd-Attach-Token must NOT verify (cost 0.5 -> remaining 11.0)
+        let mut s4b = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s4b.write_all(
+            format!(
+                "GET /healthz HTTP/1.1\r\nHost: {addr}\r\n{DASHBOARD_ATTACH_TOKEN_HEADER}: wrongtoken\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r4b = String::new();
+        s4b.read_to_string(&mut r4b).await.unwrap();
+        assert!(r4b.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r4b.contains("X-Fluxd-Service: fluxd-dashboard"));
+        assert!(!r4b.contains("X-Fluxd-Attach-Verified"));
+
+        // 4c. GET /healthz with matching X-Fluxd-Attach-Token emits X-Fluxd-Attach-Verified: 1 without echoing token (cost 0.5 -> remaining 10.5)
+        let mut s4c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s4c.write_all(
+            format!(
+                "GET /healthz HTTP/1.1\r\nHost: {addr}\r\n{DASHBOARD_ATTACH_TOKEN_HEADER}: {}\r\n\r\n",
+                test_attach_token.as_str()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r4c = String::new();
+        s4c.read_to_string(&mut r4c).await.unwrap();
+        assert!(r4c.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(r4c.contains("X-Fluxd-Service: fluxd-dashboard"));
+        assert!(r4c.contains("X-Fluxd-Attach-Verified: 1"));
+        assert!(!r4c.contains(test_attach_token.as_str()));
 
         // 5. GET /esplora/address/t1abc/txs (cost 15.0 > remaining 10.5) -> 429 Too Many Requests
         let mut s5 = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1420,5 +1636,47 @@ mod tests {
 
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dashboard_dl6_dl7_dl8_sensitive_routes_and_api_cache() {
+        let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let remote_ip: IpAddr = "203.0.113.25".parse().unwrap();
+        let token = Some("secret-attach-token");
+
+        // D-L6: Loopback always authorized; remote requires matching dashboard.token header.
+        assert!(is_sensitive_dashboard_route_authorized(
+            loopback_ip,
+            None,
+            token
+        ));
+        assert!(!is_sensitive_dashboard_route_authorized(
+            remote_ip, None, token
+        ));
+        assert!(!is_sensitive_dashboard_route_authorized(
+            remote_ip,
+            Some("wrong-token"),
+            token
+        ));
+        assert!(!is_sensitive_dashboard_route_authorized(
+            remote_ip,
+            Some("secret-attach-token"),
+            None
+        ));
+        assert!(is_sensitive_dashboard_route_authorized(
+            remote_ip,
+            Some("secret-attach-token"),
+            token
+        ));
+
+        // D-L7 & D-L8: DashboardApiCache caches histogram (~1s) and PoN status (~2s) briefly.
+        let cache = DashboardApiCache::default();
+        assert!(cache.get_mempool_histogram().is_none());
+        cache.put_mempool_histogram("{\"ok\":1}".to_string());
+        assert_eq!(cache.get_mempool_histogram().as_deref(), Some("{\"ok\":1}"));
+
+        assert!(cache.get_pon_status().is_none());
+        cache.put_pon_status("{\"pon\":true}".to_string());
+        assert_eq!(cache.get_pon_status().as_deref(), Some("{\"pon\":true}"));
     }
 }

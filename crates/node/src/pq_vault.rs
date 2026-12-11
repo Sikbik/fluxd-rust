@@ -675,6 +675,42 @@ pub fn pq_vault_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// Lists all regular non-symlink timestamped PQ vault backups (`pq_vault.json.bak.*`)
+/// in `data_dir`, sorted deterministically by filename.
+pub fn pq_vault_backup_paths(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let prefix = format!("{PQ_VAULT_FILE_NAME}.bak.");
+    let entries = match fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "failed to scan {} for pq vault backups: {err}",
+                data_dir.display()
+            ));
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) || name_str.contains(".stage.") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 pub fn stage_encrypt_pq_vault_unlocked(
     data_dir: &Path,
     network: Network,
@@ -690,6 +726,33 @@ pub fn stage_encrypt_pq_vault_unlocked(
     let staged = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
         .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
     Ok(Some(staged))
+}
+
+pub fn stage_encrypt_pq_vault_backups_unlocked(
+    data_dir: &Path,
+    network: Network,
+    key: &[u8; 32],
+) -> Result<Vec<crate::wallet::StagedPrivateFile>, String> {
+    let mut staged = Vec::new();
+    for path in pq_vault_backup_paths(data_dir)? {
+        let Some(mut store) = PqVaultStore::load_from_path(&path)? else {
+            continue;
+        };
+        if !store.has_unsealed_secrets() {
+            continue;
+        }
+        store.seal_secrets_with_key(network, key)?;
+        let json = serde_json::to_string_pretty(&store).map_err(|e| {
+            format!(
+                "failed to serialize pq vault backup {}: {e}",
+                path.display()
+            )
+        })?;
+        let file = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
+            .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
+        staged.push(file);
+    }
+    Ok(staged)
 }
 
 pub fn stage_reencrypt_pq_vault_unlocked(
@@ -709,6 +772,62 @@ pub fn stage_reencrypt_pq_vault_unlocked(
     let staged = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
         .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
     Ok(Some(staged))
+}
+
+pub fn stage_reencrypt_pq_vault_backups_unlocked(
+    data_dir: &Path,
+    network: Network,
+    old_key: &[u8; 32],
+    new_key: &[u8; 32],
+) -> Result<Vec<crate::wallet::StagedPrivateFile>, String> {
+    let mut staged = Vec::new();
+    for path in pq_vault_backup_paths(data_dir)? {
+        let Some(mut store) = PqVaultStore::load_from_path(&path)? else {
+            continue;
+        };
+        store.unseal_secrets_with_key(network, old_key)?;
+        store.seal_secrets_with_key(network, new_key)?;
+        let json = serde_json::to_string_pretty(&store).map_err(|e| {
+            format!(
+                "failed to serialize pq vault backup {}: {e}",
+                path.display()
+            )
+        })?;
+        let file = crate::wallet::StagedPrivateFile::stage(&path, json.as_bytes())
+            .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
+        staged.push(file);
+    }
+    Ok(staged)
+}
+
+pub fn reseal_pq_vault_backups_with_wallet(
+    data_dir: &Path,
+    wallet: &crate::wallet::Wallet,
+) -> Result<(), String> {
+    if !wallet.is_encrypted() {
+        return Ok(());
+    }
+    for path in pq_vault_backup_paths(data_dir)? {
+        let Some(mut store) = PqVaultStore::load_from_path(&path)? else {
+            continue;
+        };
+        if !store.has_unsealed_secrets() {
+            continue;
+        }
+        if store.is_sealed() {
+            store.unseal_with_wallet(wallet)?;
+        }
+        store.seal_with_wallet(wallet)?;
+        let json = serde_json::to_string_pretty(&store).map_err(|e| {
+            format!(
+                "failed to serialize pq vault backup {}: {e}",
+                path.display()
+            )
+        })?;
+        crate::wallet::write_private_file_atomic(&path, json.as_bytes())
+            .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Decodes a 24-word (256-bit) or legacy 12-word (128-bit) BIP-39 English mnemonic and verifies its SHA-256 checksum.
@@ -953,16 +1072,19 @@ impl PqVaultStore {
         Ok(())
     }
 
-    pub fn load(data_dir: &Path) -> Result<Option<Self>, String> {
-        let path = Self::path_for(data_dir);
+    pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(&path)
+        let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let state: Self =
             serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         Ok(Some(state))
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Option<Self>, String> {
+        Self::load_from_path(&Self::path_for(data_dir))
     }
 
     /// Loads `pq_vault.json`, transparently migrating any PQ vaults that previously lived inside
@@ -1102,6 +1224,43 @@ impl PqVaultStore {
                 .vaults
                 .iter()
                 .any(|v| v.preimages_hex.iter().any(|p| p.starts_with("enc:v1:")))
+    }
+
+    pub fn has_unsealed_secrets(&self) -> bool {
+        !self.master_seed_hex.starts_with("enc:v1:")
+            || self
+                .vaults
+                .iter()
+                .any(|v| v.preimages_hex.iter().any(|p| !p.starts_with("enc:v1:")))
+    }
+
+    pub fn seal_with_wallet(&mut self, wallet: &crate::wallet::Wallet) -> Result<(), String> {
+        if !wallet.is_encrypted() {
+            return Ok(());
+        }
+        if !self.master_seed_hex.starts_with("enc:v1:") {
+            if let Some(ct) = wallet
+                .seal_external_secret(PQ_VAULT_SEAL_AAD, self.master_seed_hex.as_bytes())
+                .map_err(|e| e.to_string())?
+            {
+                self.master_seed_hex.zeroize();
+                self.master_seed_hex = ct;
+            }
+        }
+        for vault in &mut self.vaults {
+            for pre in &mut vault.preimages_hex {
+                if !pre.starts_with("enc:v1:") {
+                    if let Some(ct) = wallet
+                        .seal_external_secret(PQ_VAULT_SEAL_AAD, pre.as_bytes())
+                        .map_err(|e| e.to_string())?
+                    {
+                        pre.zeroize();
+                        *pre = ct;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn seal_secrets_with_key(
@@ -1271,6 +1430,7 @@ impl PqVaultStore {
             created_at,
             archived: false,
             spent_txid: None,
+            pending_spend_txid: None,
             derivation_index: Some(idx),
         };
         self.vaults.retain(|v| v.address != rec.address);
@@ -1311,6 +1471,7 @@ impl PqVaultStore {
             created_at,
             archived: false,
             spent_txid: None,
+            pending_spend_txid: None,
             derivation_index: Some(idx),
         };
         self.vaults.retain(|v| v.address != rec.address);
@@ -1718,6 +1879,7 @@ mod tests {
             created_at: 123,
             archived: false,
             spent_txid: None,
+            pending_spend_txid: None,
             derivation_index: None,
         });
         ssp.save(&dir).unwrap();
@@ -1829,6 +1991,7 @@ mod tests {
             created_at: 456,
             archived: false,
             spent_txid: None,
+            pending_spend_txid: None,
             derivation_index: None,
         });
         ssp.save(&dir).unwrap();

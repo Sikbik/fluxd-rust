@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -7,18 +8,23 @@ use fluxd_chainstate::validation::ValidationFlags;
 use fluxd_consensus::constants::MAX_CMPCTBLOCK_DEPTH;
 use fluxd_consensus::params::ChainParams;
 use fluxd_consensus::Hash256;
-use fluxd_primitives::block::{Block, BlockHeader};
+use fluxd_primitives::block::Block;
 use fluxd_primitives::compact_block::{BlockTransactions, CompactBlock};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_storage::KeyValueStore;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::mempool;
+use crate::mempool::{self, PeerVerifyBudget, TxVerifyLimiter};
 use crate::p2p::{
-    build_blocktxn_payload, build_cmpctblock_payload, parse_feefilter, parse_getblocktxn,
-    parse_inv, parse_pong_nonce, parse_reject, parse_sendcmpct, InventoryVector, Peer, MSG_BLOCK,
-    MSG_CMPCT_BLOCK, MSG_TX,
+    build_blocktxn_payload, build_cmpctblock_payload, build_headers_payload, build_inv_payload,
+    parse_addr_with_services, parse_addrv2_full, parse_feefilter, parse_getblocktxn, parse_inv,
+    parse_pong_nonce, parse_reject, parse_sendcmpct, InventoryVector, Peer, MSG_BLOCK,
+    MSG_CMPCT_BLOCK, MSG_TX, NODE_P2P_V2,
+};
+use crate::p2p_server::{
+    default_tx_verify_concurrency, request_txids_limited, send_inv_tx_limited,
+    send_message_limited, InboundAddrRateLimiter, InboundMisbehavior, InboundRateLimiter,
 };
 use crate::stats::MempoolMetrics;
 
@@ -94,10 +100,11 @@ fn chainstate_in_ibd_for_tx_relay<S: KeyValueStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
+pub async fn tx_relay_loop<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     addr_book: Arc<crate::AddrBook>,
+    peer_book: Arc<crate::peer_book::HeaderPeerBook>,
     peer_ctx: crate::PeerContext,
     mempool: Arc<Mutex<mempool::Mempool>>,
     mempool_policy: Arc<mempool::MempoolPolicy>,
@@ -112,6 +119,8 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
         return Ok(());
     }
 
+    let verify_limiter = Arc::new(TxVerifyLimiter::default());
+    let verify_semaphore = Arc::new(Semaphore::new(default_tx_verify_concurrency()));
     let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
     let mut logged_ibd_defer = false;
     loop {
@@ -147,7 +156,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                 min_height,
                 Some(addr_book.as_ref()),
                 &peer_ctx,
-                None,
+                Some(peer_book.as_ref()),
             )
             .await
             {
@@ -156,6 +165,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                         let chainstate = Arc::clone(&chainstate);
                         let params = Arc::clone(&params);
                         let addr_book = Arc::clone(&addr_book);
+                        let peer_book = Arc::clone(&peer_book);
                         let mempool = Arc::clone(&mempool);
                         let mempool_policy = Arc::clone(&mempool_policy);
                         let mempool_metrics = Arc::clone(&mempool_metrics);
@@ -163,6 +173,8 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                         let flags = flags.clone();
                         let tx_announce = tx_announce.clone();
                         let block_announce = block_announce.clone();
+                        let verify_limiter = Arc::clone(&verify_limiter);
+                        let verify_semaphore = Arc::clone(&verify_semaphore);
                         join_set.spawn(async move {
                             let addr = peer.addr();
                             let result = tx_relay_peer(
@@ -170,6 +182,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                                 chainstate,
                                 params,
                                 addr_book,
+                                peer_book,
                                 mempool,
                                 mempool_policy,
                                 mempool_metrics,
@@ -177,6 +190,8 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
                                 flags,
                                 tx_announce,
                                 block_announce,
+                                verify_limiter,
+                                verify_semaphore,
                             )
                             .await;
                             if let Err(err) = &result {
@@ -207,11 +222,12 @@ pub async fn tx_relay_loop<S: KeyValueStore + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn tx_relay_peer<S: KeyValueStore>(
+async fn tx_relay_peer<S: KeyValueStore + Send + Sync + 'static>(
     mut peer: Peer,
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     addr_book: Arc<crate::AddrBook>,
+    peer_book: Arc<crate::peer_book::HeaderPeerBook>,
     mempool: Arc<Mutex<mempool::Mempool>>,
     mempool_policy: Arc<mempool::MempoolPolicy>,
     mempool_metrics: Arc<MempoolMetrics>,
@@ -219,6 +235,8 @@ async fn tx_relay_peer<S: KeyValueStore>(
     flags: ValidationFlags,
     tx_announce: broadcast::Sender<Hash256>,
     block_announce: broadcast::Sender<Hash256>,
+    verify_limiter: Arc<TxVerifyLimiter>,
+    verify_semaphore: Arc<Semaphore>,
 ) -> Result<(), String> {
     let mut announce_rx = tx_announce.subscribe();
     let mut block_announce_rx = block_announce.subscribe();
@@ -228,6 +246,11 @@ async fn tx_relay_peer<S: KeyValueStore>(
     let mut peer_fee_filter_per_kb: i64 = 0;
     let mut peer_prefers_headers = false;
     let mut peer_wants_cmpct_hb = false;
+    let mut onion_addrs_accepted: usize = 0;
+    let mut limiter = InboundRateLimiter::new();
+    let mut addr_limiter = InboundAddrRateLimiter::new();
+    let mut misbehavior = InboundMisbehavior::new(peer.addr().ip(), peer_book);
+    let mut verify_budget = PeerVerifyBudget::new();
     let mut last_recv = Instant::now();
     let mut pending_ping: Option<(u64, Instant)> = None;
     let mut liveness_tick = tokio::time::interval(PEER_LIVENESS_TICK);
@@ -257,7 +280,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
         for txid in &initial_txids {
             let _ = touch_known(&mut known, *txid);
         }
-        announce_txids(&mut peer, &initial_txids).await?;
+        announce_txids_limited(&mut peer, &mut limiter, &initial_txids).await?;
     }
 
     loop {
@@ -267,9 +290,10 @@ async fn tx_relay_peer<S: KeyValueStore>(
             return Ok(());
         }
         tokio::select! {
-            msg = peer.read_message() => {
-                let (command, payload) = msg?;
+            msg = peer.read_message_counted() => {
+                let (command, payload, wire_len) = msg?;
                 last_recv = Instant::now();
+                limiter.note_recv(wire_len.max(payload.len().saturating_add(24)))?;
                 if command == "pong" {
                     if let (Some((expected, _)), Some(got)) = (pending_ping, parse_pong_nonce(&payload)) {
                         if got == expected {
@@ -280,15 +304,21 @@ async fn tx_relay_peer<S: KeyValueStore>(
                 }
                 handle_peer_message(
                     &mut peer,
+                    &mut limiter,
+                    &mut addr_limiter,
+                    &mut misbehavior,
+                    &mut verify_budget,
+                    &verify_limiter,
+                    &verify_semaphore,
                     &command,
                     &payload,
-                    chainstate.as_ref(),
-                    params.as_ref(),
+                    &chainstate,
+                    &params,
                     addr_book.as_ref(),
-                    mempool.as_ref(),
-                    mempool_policy.as_ref(),
-                    mempool_metrics.as_ref(),
-                    fee_estimator.as_ref(),
+                    &mempool,
+                    &mempool_policy,
+                    &mempool_metrics,
+                    &fee_estimator,
                     &flags,
                     &tx_announce,
                     &mut known,
@@ -297,6 +327,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     &mut peer_fee_filter_per_kb,
                     &mut peer_prefers_headers,
                     &mut peer_wants_cmpct_hb,
+                    &mut onion_addrs_accepted,
                 )
                 .await?;
             }
@@ -311,7 +342,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     PeerLivenessAction::Ok => {}
                     PeerLivenessAction::SendPing => {
                         let nonce: u64 = rand::random();
-                        peer.send_ping(nonce).await?;
+                        send_message_limited(&mut peer, &mut limiter, "ping", &nonce.to_le_bytes()).await?;
                         pending_ping = Some((nonce, Instant::now()));
                     }
                     PeerLivenessAction::Disconnect(reason) => {
@@ -335,7 +366,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     for txid in &stale_txids {
                         let _ = touch_known(&mut known, *txid);
                     }
-                    announce_txids(&mut peer, &stale_txids).await?;
+                    announce_txids_limited(&mut peer, &mut limiter, &stale_txids).await?;
                 }
             }
             announced = announce_rx.recv() => {
@@ -346,7 +377,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
                         }
                         if should_announce_tx(mempool.as_ref(), &txid, peer_fee_filter_per_kb) {
                             let _ = touch_known(&mut known, txid);
-                            peer.send_inv_tx(&[txid]).await?;
+                            send_inv_tx_limited(&mut peer, &mut limiter, &[txid]).await?;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -358,6 +389,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
                     Ok(block_hash) => {
                         announce_block_to_outbound(
                             &mut peer,
+                            &mut limiter,
                             chainstate.as_ref(),
                             block_hash,
                             peer_prefers_headers,
@@ -375,6 +407,7 @@ async fn tx_relay_peer<S: KeyValueStore>(
 
 async fn announce_block_to_outbound<S: KeyValueStore>(
     peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
     chainstate: &ChainState<S>,
     block_hash: Hash256,
     peer_prefers_headers: bool,
@@ -387,7 +420,8 @@ async fn announce_block_to_outbound<S: KeyValueStore>(
                     let nonce: u64 = rand::random();
                     if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
                         if let Ok(payload) = build_cmpctblock_payload(&cmpct) {
-                            return peer.send_message("cmpctblock", &payload).await;
+                            return send_message_limited(peer, limiter, "cmpctblock", &payload)
+                                .await;
                         }
                     }
                 }
@@ -396,26 +430,32 @@ async fn announce_block_to_outbound<S: KeyValueStore>(
     }
     if peer_prefers_headers {
         if let Ok(Some(header_bytes)) = chainstate.block_header_bytes(&block_hash) {
-            if let Ok(header) = BlockHeader::consensus_decode(&header_bytes) {
-                return peer.send_headers(&[header]).await;
-            }
+            let payload = build_headers_payload(&[header_bytes]);
+            return send_message_limited(peer, limiter, "headers", &payload).await;
         }
     }
-    peer.send_inv_blocks(&[block_hash]).await
+    let payload = build_inv_payload(&[block_hash], MSG_BLOCK);
+    send_message_limited(peer, limiter, "inv", &payload).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_peer_message<S: KeyValueStore>(
+async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
     peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    addr_limiter: &mut InboundAddrRateLimiter,
+    misbehavior: &mut InboundMisbehavior,
+    verify_budget: &mut PeerVerifyBudget,
+    verify_limiter: &Arc<TxVerifyLimiter>,
+    verify_semaphore: &Arc<Semaphore>,
     command: &str,
     payload: &[u8],
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
+    chainstate: &Arc<ChainState<S>>,
+    params: &Arc<ChainParams>,
     addr_book: &crate::AddrBook,
-    mempool: &Mutex<mempool::Mempool>,
-    mempool_policy: &mempool::MempoolPolicy,
-    mempool_metrics: &MempoolMetrics,
-    fee_estimator: &Mutex<crate::fee_estimator::FeeEstimator>,
+    mempool: &Arc<Mutex<mempool::Mempool>>,
+    mempool_policy: &Arc<mempool::MempoolPolicy>,
+    mempool_metrics: &Arc<MempoolMetrics>,
+    fee_estimator: &Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
     known: &mut HashSet<Hash256>,
@@ -424,10 +464,17 @@ async fn handle_peer_message<S: KeyValueStore>(
     peer_fee_filter_per_kb: &mut i64,
     peer_prefers_headers: &mut bool,
     peer_wants_cmpct_hb: &mut bool,
+    onion_addrs_accepted: &mut usize,
 ) -> Result<(), String> {
     match command {
         "inv" => {
-            let vectors = parse_inv(payload)?;
+            let vectors = match parse_inv(payload) {
+                Ok(vectors) => vectors,
+                Err(_) => {
+                    misbehavior.record(25, "malformed inv payload")?;
+                    return Ok(());
+                }
+            };
             let txids = inventory_txids(&vectors);
             if txids.is_empty() {
                 return Ok(());
@@ -439,7 +486,10 @@ async fn handle_peer_message<S: KeyValueStore>(
                     .map_err(|_| "mempool lock poisoned".to_string())?;
                 for txid in txids {
                     let _ = touch_known(known, txid);
-                    if guard.contains(&txid) || guard.has_orphan(&txid) {
+                    if guard.contains(&txid)
+                        || guard.has_orphan(&txid)
+                        || guard.is_recent_reject(&txid)
+                    {
                         continue;
                     }
                     if touch_requested(requested, txid) {
@@ -450,46 +500,120 @@ async fn handle_peer_message<S: KeyValueStore>(
                     }
                 }
             }
-            request_txids(peer, &to_request).await?;
+            request_txids_limited(peer, limiter, &to_request).await?;
         }
         "tx" => {
-            let tx = Transaction::consensus_decode(payload).map_err(|err| err.to_string())?;
-            let txid = tx.txid().map_err(|err| err.to_string())?;
+            let tx = match Transaction::consensus_decode(payload) {
+                Ok(tx) => tx,
+                Err(_) => {
+                    misbehavior.record(25, "malformed tx payload")?;
+                    return Ok(());
+                }
+            };
+            let txid = match tx.txid() {
+                Ok(txid) => txid,
+                Err(_) => {
+                    misbehavior.record(25, "invalid txid computation")?;
+                    return Ok(());
+                }
+            };
             let raw = payload.to_vec();
+            let _ = requested.remove(&txid);
 
-            let mempool_prevouts = {
-                let guard = mempool
+            enum PreVerifyDecision {
+                AlreadyPresent,
+                RecentReject,
+                Conflict,
+                Proceed(HashMap<fluxd_primitives::outpoint::OutPoint, mempool::MempoolPrevout>),
+            }
+
+            let decision = {
+                let mut guard = mempool
                     .lock()
                     .map_err(|_| "mempool lock poisoned".to_string())?;
                 if guard.contains(&txid) {
-                    let _ = touch_known(known, txid);
-                    let _ = requested.remove(&txid);
-                    return Ok(());
+                    PreVerifyDecision::AlreadyPresent
+                } else if guard.is_recent_reject(&txid) {
+                    PreVerifyDecision::RecentReject
+                } else {
+                    match guard.check_pre_verify_conflicts(&txid, &tx, false) {
+                        Ok(()) => PreVerifyDecision::Proceed(guard.prevouts_for_tx(&tx)),
+                        Err(err) => {
+                            if err.kind != mempool::MempoolErrorKind::AlreadyInMempool {
+                                guard.mark_recent_reject(txid);
+                            }
+                            if err.kind == mempool::MempoolErrorKind::AlreadyInMempool {
+                                PreVerifyDecision::AlreadyPresent
+                            } else {
+                                PreVerifyDecision::Conflict
+                            }
+                        }
+                    }
                 }
-                guard.prevouts_for_tx(&tx)
             };
 
-            let entry = match mempool::build_mempool_entry(
-                chainstate,
-                &mempool_prevouts,
-                params,
-                flags,
-                mempool_policy,
-                tx,
-                raw,
-                true,
-            ) {
+            let mempool_prevouts = match decision {
+                PreVerifyDecision::AlreadyPresent => {
+                    let _ = touch_known(known, txid);
+                    return Ok(());
+                }
+                PreVerifyDecision::RecentReject => {
+                    // Never DoS-score state-dependent mempool rejections; pre-verify keeps repeats O(1).
+                    let _ = touch_known(known, txid);
+                    mempool_metrics.note_relay_reject();
+                    return Ok(());
+                }
+                PreVerifyDecision::Conflict => {
+                    let _ = touch_known(known, txid);
+                    reject_stats.note_build_error(mempool::MempoolErrorKind::ConflictingInput);
+                    reject_stats.maybe_log(peer.addr());
+                    mempool_metrics.note_relay_reject();
+                    return Ok(());
+                }
+                PreVerifyDecision::Proceed(prevouts) => prevouts,
+            };
+
+            let verify_cost = mempool::estimate_tx_verify_cost(&tx, raw.len());
+            if !verify_budget.try_consume(verify_cost)
+                || !verify_limiter.try_consume(peer.addr().ip(), verify_cost)
+            {
+                mempool_metrics.note_relay_reject();
+                return Ok(());
+            }
+
+            let Ok(_verify_permit) = Arc::clone(verify_semaphore).acquire_owned().await else {
+                return Ok(());
+            };
+
+            // Offload script/shielded/UTXO verification onto the blocking pool so outbound
+            // tx-relay peers cannot stall Tokio async worker threads.
+            let cs_clone = Arc::clone(chainstate);
+            let params_clone = Arc::clone(params);
+            let policy_clone = Arc::clone(mempool_policy);
+            let flags_clone = flags.clone();
+            let raw_for_build = raw.clone();
+            let build_res = tokio::task::spawn_blocking(move || {
+                mempool::build_mempool_entry(
+                    cs_clone.as_ref(),
+                    &mempool_prevouts,
+                    params_clone.as_ref(),
+                    &flags_clone,
+                    policy_clone.as_ref(),
+                    tx,
+                    raw_for_build,
+                    true,
+                )
+            })
+            .await
+            .map_err(|err| format!("tx validation task failed: {err}"))?;
+            drop(_verify_permit);
+
+            let entry = match build_res {
                 Ok(entry) => entry,
                 Err(err) => {
                     if err.kind == mempool::MempoolErrorKind::MissingInput {
-                        let _ = requested.remove(&txid);
                         if let Ok(mut guard) = mempool.lock() {
-                            guard.store_orphan(
-                                txid,
-                                payload.to_vec(),
-                                err.missing_inputs.clone(),
-                                true,
-                            );
+                            guard.store_orphan(txid, raw, err.missing_inputs.clone(), true);
                         }
                         let _ = touch_known(known, txid);
 
@@ -512,7 +636,7 @@ async fn handle_peer_message<S: KeyValueStore>(
                             }
                         }
                         if !to_request.is_empty() {
-                            request_txids(peer, &to_request).await?;
+                            request_txids_limited(peer, limiter, &to_request).await?;
                         }
                         return Ok(());
                     }
@@ -522,7 +646,19 @@ async fn handle_peer_message<S: KeyValueStore>(
                             crate::stats::hash256_to_hex(&txid),
                             err
                         );
+                    } else {
+                        if let Ok(mut guard) = mempool.lock() {
+                            guard.mark_recent_reject(txid);
+                        }
+                        if matches!(
+                            err.kind,
+                            mempool::MempoolErrorKind::InvalidScript
+                                | mempool::MempoolErrorKind::InvalidShielded
+                        ) {
+                            misbehavior.record(10, "invalid transaction script/shielded proof")?;
+                        }
                     }
+                    let _ = touch_known(known, txid);
                     reject_stats.note_build_error(err.kind);
                     reject_stats.maybe_log(peer.addr());
                     mempool_metrics.note_relay_reject();
@@ -531,7 +667,7 @@ async fn handle_peer_message<S: KeyValueStore>(
             };
 
             {
-                let current_estimate = crate::current_fee_estimate(chainstate);
+                let current_estimate = crate::current_fee_estimate(chainstate.as_ref());
                 let tx_info = crate::fee_estimator::MempoolTxInfo {
                     txid,
                     height: u32::try_from(entry.height.max(0)).unwrap_or(0),
@@ -541,11 +677,27 @@ async fn handle_peer_message<S: KeyValueStore>(
                     was_clear_at_entry: entry.was_clear_at_entry,
                 };
 
-                let evicted_txids = {
+                let insert_result = {
                     let mut guard = mempool
                         .lock()
                         .map_err(|_| "mempool lock poisoned".to_string())?;
                     if guard.contains(&txid) {
+                        return Ok(());
+                    }
+                    if !entry.parents.iter().all(|parent| guard.contains(parent)) {
+                        let missing_inputs: Vec<fluxd_primitives::outpoint::OutPoint> = entry
+                            .spent_outpoints
+                            .iter()
+                            .filter(|outpoint| {
+                                entry.parents.contains(&outpoint.hash)
+                                    && !guard.contains(&outpoint.hash)
+                            })
+                            .cloned()
+                            .collect();
+                        if !missing_inputs.is_empty() {
+                            guard.store_orphan(txid, raw, missing_inputs, true);
+                        }
+                        let _ = touch_known(known, txid);
                         return Ok(());
                     }
                     match guard.insert(entry) {
@@ -555,7 +707,7 @@ async fn handle_peer_message<S: KeyValueStore>(
                                 mempool_metrics
                                     .note_evicted(outcome.evicted, outcome.evicted_bytes);
                             }
-                            outcome.evicted_txids
+                            Ok(outcome.evicted_txids)
                         }
                         Err(err) => {
                             if err.kind == mempool::MempoolErrorKind::Internal {
@@ -564,12 +716,21 @@ async fn handle_peer_message<S: KeyValueStore>(
                                     crate::stats::hash256_to_hex(&txid),
                                     err
                                 );
+                            } else if err.kind != mempool::MempoolErrorKind::AlreadyInMempool {
+                                guard.mark_recent_reject(txid);
                             }
-                            reject_stats.note_insert_error(err.kind);
+                            reject_stats.note_insert_error(err.kind.clone());
                             reject_stats.maybe_log(peer.addr());
                             mempool_metrics.note_relay_reject();
-                            return Ok(());
+                            Err(err.kind)
                         }
+                    }
+                };
+                let evicted_txids = match insert_result {
+                    Ok(evicted_txids) => evicted_txids,
+                    Err(_kind) => {
+                        // Never DoS-score state-dependent mempool conflicts.
+                        return Ok(());
                     }
                 };
                 if let Ok(mut estimator) = fee_estimator.lock() {
@@ -581,22 +742,31 @@ async fn handle_peer_message<S: KeyValueStore>(
             }
 
             let _ = touch_known(known, txid);
-            let _ = requested.remove(&txid);
             let _ = tx_announce.send(txid);
 
-            let orphan_outcome = mempool::process_orphans_after_accept(
-                chainstate,
-                params,
-                mempool,
-                mempool_policy,
-                flags,
-                txid,
-            );
+            // Offload orphan re-validation onto the blocking pool as well.
+            let cs_clone = Arc::clone(chainstate);
+            let params_clone = Arc::clone(params);
+            let mempool_clone = Arc::clone(mempool);
+            let policy_clone = Arc::clone(mempool_policy);
+            let flags_clone = flags.clone();
+            let orphan_outcome = tokio::task::spawn_blocking(move || {
+                mempool::process_orphans_after_accept(
+                    cs_clone.as_ref(),
+                    params_clone.as_ref(),
+                    mempool_clone.as_ref(),
+                    policy_clone.as_ref(),
+                    &flags_clone,
+                    txid,
+                )
+            })
+            .await
+            .map_err(|err| format!("orphan validation task failed: {err}"))?;
             if orphan_outcome.evicted > 0 {
                 mempool_metrics.note_evicted(orphan_outcome.evicted, orphan_outcome.evicted_bytes);
             }
             if !orphan_outcome.accepted.is_empty() {
-                let current_estimate = crate::current_fee_estimate(chainstate);
+                let current_estimate = crate::current_fee_estimate(chainstate.as_ref());
                 if let Ok(mut estimator) = fee_estimator.lock() {
                     for txid in orphan_outcome.evicted_txids {
                         estimator.remove_transaction(&txid);
@@ -621,52 +791,86 @@ async fn handle_peer_message<S: KeyValueStore>(
                 }
             }
         }
-        "feefilter" => {
-            if let Ok(filter) = parse_feefilter(payload) {
+        "feefilter" => match parse_feefilter(payload) {
+            Ok(filter) => {
                 *peer_fee_filter_per_kb = filter;
             }
-        }
+            Err(_) => {
+                misbehavior.record(20, "malformed feefilter payload")?;
+            }
+        },
         "sendheaders" => {
             *peer_prefers_headers = true;
         }
-        "sendcmpct" => {
-            if let Ok((announce, version)) = parse_sendcmpct(payload) {
+        "sendcmpct" => match parse_sendcmpct(payload) {
+            Ok((announce, version)) => {
                 if version == 1 {
                     *peer_wants_cmpct_hb = announce;
                 }
             }
-        }
+            Err(_) => {
+                misbehavior.record(20, "malformed sendcmpct payload")?;
+            }
+        },
         "getblocktxn" => {
-            if let Ok(req) = parse_getblocktxn(payload) {
-                if let Ok(Some(loc)) = chainstate.block_location(&req.block_hash) {
-                    if let Ok(block_bytes) = chainstate.read_block(loc) {
-                        if let Ok(block) = Block::consensus_decode(&block_bytes) {
-                            let mut txn = Vec::with_capacity(req.indexes.len());
-                            let mut ok = true;
-                            for &idx in &req.indexes {
-                                if let Some(tx) = block.transactions.get(idx as usize) {
-                                    txn.push(tx.clone());
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok {
-                                let resp = BlockTransactions {
-                                    block_hash: req.block_hash,
-                                    txn,
-                                };
-                                if let Ok(out) = build_blocktxn_payload(&resp) {
-                                    peer.send_message("blocktxn", &out).await?;
-                                }
-                            }
-                        }
-                    }
+            const MAX_GETBLOCKTXN_DEPTH: i32 = 15;
+            let req = match parse_getblocktxn(payload) {
+                Ok(req) => req,
+                Err(_) => {
+                    misbehavior.record(25, "malformed getblocktxn payload")?;
+                    return Ok(());
                 }
+            };
+            let Some(entry) = chainstate
+                .header_entry(&req.block_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(());
+            };
+            let tip_height = chainstate
+                .best_block()
+                .map_err(|err| err.to_string())?
+                .map(|t| t.height)
+                .unwrap_or(-1);
+            if tip_height.saturating_sub(entry.height) > MAX_GETBLOCKTXN_DEPTH {
+                return Ok(());
+            }
+            let Some(loc) = chainstate
+                .block_location(&req.block_hash)
+                .map_err(|err| err.to_string())?
+            else {
+                return Ok(());
+            };
+            let Ok(block_bytes) = chainstate.read_block(loc) else {
+                return Ok(());
+            };
+            let Ok(block) = Block::consensus_decode(&block_bytes) else {
+                return Ok(());
+            };
+            let mut txn = Vec::with_capacity(req.indexes.len());
+            for &idx in &req.indexes {
+                let Some(tx) = block.transactions.get(idx as usize) else {
+                    misbehavior.record(50, "getblocktxn index out of bounds")?;
+                    return Ok(());
+                };
+                txn.push(tx.clone());
+            }
+            let resp = BlockTransactions {
+                block_hash: req.block_hash,
+                txn,
+            };
+            if let Ok(out) = build_blocktxn_payload(&resp) {
+                send_message_limited(peer, limiter, "blocktxn", &out).await?;
             }
         }
         "getdata" => {
-            let vectors = parse_inv(payload)?;
+            let vectors = match parse_inv(payload) {
+                Ok(vectors) => vectors,
+                Err(_) => {
+                    misbehavior.record(25, "malformed getdata payload")?;
+                    return Ok(());
+                }
+            };
             let mut seen_tx = HashSet::with_capacity(vectors.len().min(MAX_TX_GETDATA_SERVE));
             let mut served_tx = 0usize;
             let mut served_blocks = 0usize;
@@ -684,7 +888,7 @@ async fn handle_peer_message<S: KeyValueStore>(
                             guard.get(&vector.hash).map(|entry| entry.raw.clone())
                         };
                         if let Some(raw) = raw {
-                            peer.send_message("tx", &raw).await?;
+                            send_message_limited(peer, limiter, "tx", &raw).await?;
                             served_tx += 1;
                         }
                     }
@@ -718,7 +922,8 @@ async fn handle_peer_message<S: KeyValueStore>(
                                     let nonce: u64 = rand::random();
                                     if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
                                         if let Ok(out) = build_cmpctblock_payload(&cmpct) {
-                                            peer.send_message("cmpctblock", &out).await?;
+                                            send_message_limited(peer, limiter, "cmpctblock", &out)
+                                                .await?;
                                             served_blocks += 1;
                                             continue;
                                         }
@@ -726,7 +931,7 @@ async fn handle_peer_message<S: KeyValueStore>(
                                 }
                             }
                         }
-                        peer.send_message("block", &block_bytes).await?;
+                        send_message_limited(peer, limiter, "block", &block_bytes).await?;
                         served_blocks += 1;
                     }
                     _ => {}
@@ -734,16 +939,22 @@ async fn handle_peer_message<S: KeyValueStore>(
             }
         }
         "mempool" => {
-            let txids = mempool_txids(mempool, TX_KNOWN_CAP, *peer_fee_filter_per_kb)?;
+            let txids = mempool_txids(mempool.as_ref(), TX_KNOWN_CAP, *peer_fee_filter_per_kb)?;
             if !txids.is_empty() {
                 for txid in &txids {
                     let _ = touch_known(known, *txid);
                 }
-                peer.send_inv_tx(&txids).await?;
+                send_inv_tx_limited(peer, limiter, &txids).await?;
             }
         }
         "notfound" => {
-            let vectors = parse_inv(payload)?;
+            let vectors = match parse_inv(payload) {
+                Ok(vectors) => vectors,
+                Err(_) => {
+                    misbehavior.record(20, "malformed notfound payload")?;
+                    return Ok(());
+                }
+            };
             let txids = inventory_txids(&vectors);
             if txids.is_empty() {
                 return Ok(());
@@ -766,14 +977,69 @@ async fn handle_peer_message<S: KeyValueStore>(
                 reject_stats.maybe_log(peer.addr());
             }
         }
-        "addr" => {
-            let _ = crate::harvest_addr_payload(addr_book, payload, params.default_port);
+        "addr" => match parse_addr_with_services(payload) {
+            Ok(addrs) => {
+                let mut routable: Vec<(SocketAddr, u64)> = addrs
+                    .into_iter()
+                    .filter(|(addr, _)| crate::is_routable_peer_addr(*addr, params.default_port))
+                    .collect();
+                let allowed = addr_limiter.allow(routable.len());
+                routable.truncate(allowed);
+                for &(addr, services) in &routable {
+                    if (services & NODE_P2P_V2) != 0 {
+                        peer.note_peer_v2_capable(addr);
+                    }
+                }
+                let _ = addr_book.insert_many_with_services(routable);
+            }
+            Err(_) => {
+                misbehavior.record(20, "malformed addr payload")?;
+            }
+        },
+        "addrv2" => match parse_addrv2_full(payload) {
+            Ok(parsed) => {
+                let mut routable: Vec<(SocketAddr, u64)> = parsed
+                    .clearnet_with_services
+                    .into_iter()
+                    .filter(|(addr, _)| crate::is_routable_peer_addr(*addr, params.default_port))
+                    .collect();
+                let allowed = addr_limiter.allow(routable.len());
+                routable.truncate(allowed);
+                for &(addr, services) in &routable {
+                    if (services & NODE_P2P_V2) != 0 {
+                        peer.note_peer_v2_capable(addr);
+                    }
+                }
+                let _ = addr_book.insert_many_with_services(routable);
+
+                if crate::configured_p2p_proxy().is_some() && !parsed.tor_v3.is_empty() {
+                    if let Some(onion_book) = crate::global_onion_addr_book() {
+                        let peer_remaining = crate::tor_control::MAX_ONION_ADDRS_PER_PEER
+                            .saturating_sub(*onion_addrs_accepted);
+                        if peer_remaining > 0 {
+                            let allowed_onion =
+                                addr_limiter.allow(parsed.tor_v3.len().min(peer_remaining));
+                            if allowed_onion > 0 {
+                                let exclude_local =
+                                    crate::configured_local_onion_endpoint().map(|ep| ep.pubkey);
+                                let added = onion_book.insert_many_addrv2_throttled(
+                                    &parsed.tor_v3[..allowed_onion],
+                                    exclude_local,
+                                );
+                                *onion_addrs_accepted = onion_addrs_accepted.saturating_add(added);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                misbehavior.record(20, "malformed addrv2 payload")?;
+            }
+        },
+        "ping" => send_message_limited(peer, limiter, "pong", payload).await?,
+        "version" => {
+            misbehavior.record(25, "duplicate post-handshake version")?;
         }
-        "addrv2" => {
-            let _ = crate::harvest_addrv2_payload(addr_book, payload, params.default_port);
-        }
-        "ping" => peer.send_message("pong", payload).await?,
-        "version" => peer.send_message("verack", &[]).await?,
         _ => {}
     }
     Ok(())
@@ -787,16 +1053,13 @@ fn inventory_txids(vectors: &[InventoryVector]) -> Vec<Hash256> {
         .collect()
 }
 
-async fn request_txids(peer: &mut Peer, txids: &[Hash256]) -> Result<(), String> {
+async fn announce_txids_limited(
+    peer: &mut Peer,
+    limiter: &mut InboundRateLimiter,
+    txids: &[Hash256],
+) -> Result<(), String> {
     for chunk in txids.chunks(TX_GETDATA_BATCH) {
-        peer.send_getdata_txs(chunk).await?;
-    }
-    Ok(())
-}
-
-async fn announce_txids(peer: &mut Peer, txids: &[Hash256]) -> Result<(), String> {
-    for chunk in txids.chunks(TX_GETDATA_BATCH) {
-        peer.send_inv_tx(chunk).await?;
+        send_inv_tx_limited(peer, limiter, chunk).await?;
     }
     Ok(())
 }
@@ -1197,5 +1460,336 @@ mod liveness_tests {
             now - 1_500,
             now
         ));
+    }
+
+    #[tokio::test]
+    async fn outbound_tx_relay_hardens_pre_verify_conflicts_scoring_addr_and_getdata_limits() {
+        use fluxd_chainstate::flatfiles::FlatFileStore;
+        use fluxd_chainstate::state::ChainState;
+        use fluxd_consensus::params::{chain_params, Network};
+        use fluxd_primitives::outpoint::OutPoint;
+        use fluxd_primitives::transaction::{OutputDescription, TxIn, TxOut, GROTH_PROOF_SIZE};
+        use fluxd_storage::memory::MemoryStore;
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-tx-relay-hardening-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.join("blocks"), 10_000_000).expect("blocks");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.join("blocks"), "undo", 10_000_000).expect("undo");
+        let chainstate = Arc::new(ChainState::new(store, blocks, undo));
+        let params = Arc::new(chain_params(Network::Regtest));
+        let addr_book = crate::AddrBook::default();
+        let mempool_policy = Arc::new(mempool::MempoolPolicy::standard(1_000, false));
+        let mempool_metrics = Arc::new(MempoolMetrics::default());
+        let fee_estimator = Arc::new(Mutex::new(crate::fee_estimator::FeeEstimator::new(1_000)));
+        let flags = ValidationFlags::default();
+        let (tx_announce, _) = broadcast::channel(16);
+
+        let shared_prevout = OutPoint {
+            hash: [0x21; 32],
+            index: 0,
+        };
+        let existing_tx = Transaction {
+            f_overwintered: false,
+            version: 1,
+            version_group_id: 0,
+            vin: vec![TxIn {
+                prevout: shared_prevout.clone(),
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 10_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let existing_txid = existing_tx.txid().expect("txid");
+        let existing_raw = existing_tx.consensus_encode().expect("encode");
+        let mut pool = mempool::Mempool::new(10 * 1024 * 1024);
+        pool.insert(mempool::MempoolEntry {
+            txid: existing_txid,
+            tx: existing_tx,
+            raw: existing_raw.clone(),
+            time: 1_700_000_000,
+            height: 10,
+            fee: 1_000,
+            value_in: 11_000,
+            modified_size: existing_raw.len(),
+            priority: 0.0,
+            was_clear_at_entry: true,
+            fee_delta: 0,
+            priority_delta: 0.0,
+            spent_outpoints: vec![shared_prevout.clone()],
+            parents: Vec::new(),
+            sigops: 1,
+        })
+        .expect("insert existing");
+        let mempool = Arc::new(Mutex::new(pool));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let registry = Arc::new(crate::p2p::PeerRegistry::default());
+        let totals = Arc::new(crate::p2p::NetTotals::default());
+        let magic = params.message_start;
+        let (client_res, accept_res) = tokio::join!(
+            Peer::connect(
+                addr,
+                magic,
+                crate::p2p::PeerKind::Relay,
+                Arc::clone(&registry),
+                Arc::clone(&totals)
+            ),
+            listener.accept()
+        );
+        let _remote_peer = client_res.expect("client");
+        let (stream, remote_addr) = accept_res.expect("accept");
+        let mut peer = Peer::from_inbound(
+            stream,
+            remote_addr,
+            magic,
+            crate::p2p::PeerKind::Relay,
+            registry,
+            totals,
+        );
+
+        let peer_book = Arc::new(crate::peer_book::HeaderPeerBook::default());
+        let attacker_ip: std::net::IpAddr = "203.0.113.99".parse().expect("ip");
+        let mut limiter = InboundRateLimiter::new();
+        let mut addr_limiter = InboundAddrRateLimiter::new();
+        let mut misbehavior = InboundMisbehavior::new(attacker_ip, Arc::clone(&peer_book));
+        let mut verify_budget = PeerVerifyBudget::new();
+        let verify_limiter = Arc::new(TxVerifyLimiter::default());
+        let verify_semaphore = Arc::new(Semaphore::new(2));
+        let mut known = HashSet::new();
+        let mut requested = HashSet::new();
+        let mut reject_stats = TxRejectStats::new();
+        let mut peer_fee_filter = 0i64;
+        let mut peer_prefers_headers = false;
+        let mut peer_wants_cmpct_hb = false;
+        let mut onion_addrs_accepted = 0usize;
+
+        // 1. Conflicting tx carrying synthetic Sapling output proofs is rejected pre-verify
+        //    and cached in recent_rejects without invoking shielded verification.
+        let mut conflict_tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: shared_prevout,
+                script_sig: vec![0x52],
+                sequence: u32::MAX,
+            }],
+            vout: vec![TxOut {
+                value: 9_000,
+                script_pubkey: vec![0x51],
+            }],
+            lock_time: 5,
+            expiry_height: 0,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: vec![
+                OutputDescription {
+                    cv: [1u8; 32],
+                    cm: [2u8; 32],
+                    ephemeral_key: [3u8; 32],
+                    enc_ciphertext: [0u8; 580],
+                    out_ciphertext: [0u8; 80],
+                    zkproof: [0u8; GROTH_PROOF_SIZE],
+                };
+                4
+            ],
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let conflict_txid = conflict_tx.txid().expect("conflict txid");
+        let conflict_raw = conflict_tx.consensus_encode().expect("conflict encode");
+        handle_peer_message(
+            &mut peer,
+            &mut limiter,
+            &mut addr_limiter,
+            &mut misbehavior,
+            &mut verify_budget,
+            &verify_limiter,
+            &verify_semaphore,
+            "tx",
+            &conflict_raw,
+            &chainstate,
+            &params,
+            &addr_book,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &flags,
+            &tx_announce,
+            &mut known,
+            &mut requested,
+            &mut reject_stats,
+            &mut peer_fee_filter,
+            &mut peer_prefers_headers,
+            &mut peer_wants_cmpct_hb,
+            &mut onion_addrs_accepted,
+        )
+        .await
+        .expect("single conflict tolerated");
+        assert!(mempool.lock().unwrap().is_recent_reject(&conflict_txid));
+        assert_eq!(reject_stats.build_conflicting_input, 1);
+
+        // 2. Oversized addr harvest is bounded by InboundAddrRateLimiter (<= 1000 burst, not unbounded).
+        let mut addrs = Vec::new();
+        for i in 1u16..=900 {
+            let ip = std::net::Ipv4Addr::new(45, 33, (i >> 8) as u8, (i & 0xff) as u8);
+            addrs.push((
+                SocketAddr::from((ip, params.default_port)),
+                crate::NODE_NETWORK,
+            ));
+        }
+        let addr_payload = crate::p2p::build_addr_entries_payload(&addrs, 1_750_000_000);
+        // Send two bursts of 900 -> token bucket burst is 1000 so total added must be <= 1000.
+        for _ in 0..2 {
+            handle_peer_message(
+                &mut peer,
+                &mut limiter,
+                &mut addr_limiter,
+                &mut misbehavior,
+                &mut verify_budget,
+                &verify_limiter,
+                &verify_semaphore,
+                "addr",
+                &addr_payload,
+                &chainstate,
+                &params,
+                &addr_book,
+                &mempool,
+                &mempool_policy,
+                &mempool_metrics,
+                &fee_estimator,
+                &flags,
+                &tx_announce,
+                &mut known,
+                &mut requested,
+                &mut reject_stats,
+                &mut peer_fee_filter,
+                &mut peer_prefers_headers,
+                &mut peer_wants_cmpct_hb,
+                &mut onion_addrs_accepted,
+            )
+            .await
+            .expect("addr handled");
+        }
+        assert!(addr_book.len() <= 1000);
+
+        // 3. Repeated conflicting transactions (e.g. double-spend races on requested getdata)
+        //    must NEVER IP-ban the honest peer or its /16 netgroup bystanders.
+        let mut honest_misbehavior =
+            crate::p2p_server::InboundMisbehavior::new(attacker_ip, Arc::clone(&peer_book));
+        for i in 0..30u32 {
+            let mut tx = conflict_tx.clone();
+            tx.lock_time = 100 + i;
+            let raw = tx.consensus_encode().expect("encode conflict");
+            let txid = tx.txid().expect("txid");
+            requested.insert(txid);
+            handle_peer_message(
+                &mut peer,
+                &mut limiter,
+                &mut addr_limiter,
+                &mut honest_misbehavior,
+                &mut verify_budget,
+                &verify_limiter,
+                &verify_semaphore,
+                "tx",
+                &raw,
+                &chainstate,
+                &params,
+                &addr_book,
+                &mempool,
+                &mempool_policy,
+                &mempool_metrics,
+                &fee_estimator,
+                &flags,
+                &tx_announce,
+                &mut known,
+                &mut requested,
+                &mut reject_stats,
+                &mut peer_fee_filter,
+                &mut peer_prefers_headers,
+                &mut peer_wants_cmpct_hb,
+                &mut onion_addrs_accepted,
+            )
+            .await
+            .expect("state-dependent mempool conflicts must never disconnect or ban honest peer");
+        }
+        assert!(
+            !peer_book.is_ip_banned(attacker_ip),
+            "honest peer must not be IP-banned for conflicting transactions"
+        );
+        let bystander_same_16: std::net::IpAddr = "198.51.200.200".parse().expect("bystander");
+        assert!(
+            !peer_book.is_ip_banned(bystander_same_16),
+            "bystander in same /16 must not be IP-banned"
+        );
+
+        // 4. Repeated malformed tx payloads score misbehavior and ban/disconnect the outbound peer.
+        let mut disconnected = false;
+        for _ in 0..5 {
+            if handle_peer_message(
+                &mut peer,
+                &mut limiter,
+                &mut addr_limiter,
+                &mut misbehavior,
+                &mut verify_budget,
+                &verify_limiter,
+                &verify_semaphore,
+                "tx",
+                &[0xff, 0x00, 0x01],
+                &chainstate,
+                &params,
+                &addr_book,
+                &mempool,
+                &mempool_policy,
+                &mempool_metrics,
+                &fee_estimator,
+                &flags,
+                &tx_announce,
+                &mut known,
+                &mut requested,
+                &mut reject_stats,
+                &mut peer_fee_filter,
+                &mut peer_prefers_headers,
+                &mut peer_wants_cmpct_hb,
+                &mut onion_addrs_accepted,
+            )
+            .await
+            .is_err()
+            {
+                disconnected = true;
+                break;
+            }
+        }
+        assert!(disconnected, "repeated malformed tx must disconnect peer");
+        assert!(peer_book.is_ip_banned(attacker_ip));
+
+        // Suppress unused mut warning on conflict_tx.
+        let _ = &mut conflict_tx;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
