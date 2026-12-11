@@ -33,6 +33,9 @@ pub const DEFAULT_HD_GAP_LIMIT: u32 = 20;
 /// Maximum BIP-44 gap limit allowed on RPC/CLI recovery requests.
 pub const MAX_HD_GAP_LIMIT: u32 = 1_000;
 
+/// Maximum valid non-hardened BIP-32 child index (`2^31 - 1`).
+pub const MAX_UNHARDENED_HD_INDEX: u32 = HARDENED_BIT - 1;
+
 const HARDENED_BIT: u32 = 0x8000_0000;
 
 /// Pure-Rust HMAC-SHA256 with automatic key-block and pad zeroization.
@@ -40,8 +43,9 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
     let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
     if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
+        let mut hashed: [u8; 32] = Sha256::digest(key).into();
         k_block[..32].copy_from_slice(&hashed);
+        hashed.zeroize();
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -80,8 +84,9 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 64]> {
     const BLOCK_SIZE: usize = 128;
     let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
     if key.len() > BLOCK_SIZE {
-        let hashed = Sha512::digest(key);
+        let mut hashed: [u8; 64] = Sha512::digest(key).into();
         k_block[..64].copy_from_slice(&hashed);
+        hashed.zeroize();
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -123,13 +128,18 @@ pub fn pbkdf2_hmac_sha512_64(password: &[u8], salt: &[u8], rounds: u32) -> Zeroi
     t
 }
 
-/// Validates an optional BIP-39 25th-word passphrase (ASCII-only to prevent cross-platform
-/// Unicode NFKD normalization mismatches across Linux/macOS/Windows).
+/// Validates an optional BIP-39 25th-word passphrase (printable ASCII-only to prevent
+/// cross-platform Unicode NFKD normalization mismatches or accidental control-char typos).
 pub fn validate_bip39_passphrase(passphrase: &str) -> Result<(), String> {
     if !passphrase.is_ascii() {
         return Err(
             "BIP-39 optional passphrase must be ASCII-only to guarantee deterministic cross-platform recovery"
                 .to_string(),
+        );
+    }
+    if passphrase.bytes().any(|b| b.is_ascii_control()) {
+        return Err(
+            "BIP-39 optional passphrase must not contain ASCII control characters".to_string(),
         );
     }
     if passphrase.len() > 256 {
@@ -395,20 +405,22 @@ impl HdMasterSeed {
     }
 
     /// Reconstructs an `HdMasterSeed` from persisted secrets-blob fields and validates its
-    /// BIP-32 master key and BIP-44 account chain.
+    /// BIP-32 master key and BIP-44 account chain, zeroizing inputs on any error path (L5).
     pub fn from_parts(
         scheme_id: u8,
         entropy: Vec<u8>,
         seed: [u8; 64],
         has_passphrase: bool,
     ) -> Result<Self, String> {
+        let mut entropy = Zeroizing::new(entropy);
+        let seed = Zeroizing::new(seed);
         if scheme_id != HD_SCHEME_BIP39_V1 {
             return Err(format!("unsupported HD seed scheme id {scheme_id}"));
         }
         if !matches!(entropy.len(), 16 | 20 | 24 | 28 | 32) {
             return Err("invalid HD seed entropy length".to_string());
         }
-        let master = HdExtPrivKey::from_seed(&seed)?;
+        let master = HdExtPrivKey::from_seed(&*seed)?;
         let fingerprint = master.fingerprint()?;
         // Verify the BIP-44 Flux account branch is derivable.
         let _ = master
@@ -417,11 +429,31 @@ impl HdMasterSeed {
             .derive_child(HARDENED_BIT)?;
         Ok(Self {
             scheme_id,
-            entropy,
-            seed,
+            entropy: std::mem::take(&mut *entropy),
+            seed: *seed,
             fingerprint,
             has_passphrase,
         })
+    }
+
+    /// Verifies that the stored entropy still encodes cleanly to a valid BIP-39 mnemonic and
+    /// (when no 25th-word passphrase was used) re-derives the exact stored master seed and
+    /// fingerprint before displaying recovery words to the operator.
+    pub fn verify_entropy_consistency(&self) -> Result<(), String> {
+        let mnemonic = self.mnemonic_words()?;
+        let master = HdExtPrivKey::from_seed(&self.seed)?;
+        if master.fingerprint()? != self.fingerprint {
+            return Err("stored HD master seed does not match master fingerprint".to_string());
+        }
+        if !self.has_passphrase {
+            let (_, derived_seed) = bip39_mnemonic_to_seed(&mnemonic, "")?;
+            if *derived_seed != self.seed {
+                return Err(
+                    "stored HD entropy does not reproduce stored BIP-39 master seed".to_string(),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn fingerprint_hex(&self) -> String {
@@ -438,12 +470,18 @@ impl HdMasterSeed {
     }
 
     /// Derives the BIP-44 transparent Flux chain key `m/44'/19167'/0'/{0|1}/{index}` (compressed
-    /// P2PKH), skipping any invalid BIP-32 child tweaks and returning `(secret_bytes, used_index)`.
+    /// P2PKH), refusing hardened indices (`>= 0x8000_0000`) and skipping any invalid BIP-32 child
+    /// tweaks, returning `(secret_bytes, used_index)`.
     pub fn derive_transparent_key(
         &self,
         change: bool,
         start_index: u32,
     ) -> Result<(Zeroizing<[u8; 32]>, u32), String> {
+        if start_index >= HARDENED_BIT {
+            return Err(
+                "HD transparent derivation index must be non-hardened (< 0x80000000)".to_string(),
+            );
+        }
         let master = HdExtPrivKey::from_seed(&self.seed)?;
         let acct = master
             .derive_child(44 | HARDENED_BIT)?
@@ -477,10 +515,15 @@ impl HdMasterSeed {
         out
     }
 
-    /// Returns the 64-byte BIP-39 seed for standard hardened BIP-48 2-of-2 SSP co-signer
-    /// derivation (`m/48'/0'/0'/2'` and `m/48'/19167'/0'/0'`).
-    pub fn derive_ssp_seed(&self) -> Zeroizing<[u8; 64]> {
-        Zeroizing::new(self.seed)
+    /// Derives a one-way domain-separated 32-byte SSP 2-of-2 local co-signer seed from the
+    /// 64-byte BIP-39 seed (M6). Storing this sub-seed in `ssp_vault.json` ensures compromise of
+    /// `ssp_vault.json` can never derive transparent, Sapling, or PQ Vault keys, while the single
+    /// wallet recovery phrase still deterministically reproduces the SSP co-signer half.
+    pub fn derive_ssp_seed(&self) -> Zeroizing<[u8; 32]> {
+        let full = hmac_sha512(b"fluxd-rust:hd-v1:ssp-vault", &self.seed);
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&full[..32]);
+        out
     }
 }
 
@@ -725,10 +768,18 @@ mod tests {
             .expect("pq single");
         assert!(pq_spec.address.starts_with("t3"));
 
-        // SSP BIP-48 co-signer derives cleanly from the 64-byte BIP-39 seed.
+        // M6: SSP BIP-48 co-signer derives from a one-way domain-separated 32-byte sub-seed,
+        // distinct from both the raw BIP-39 master seed and the PQ vault sub-seed.
         let ssp_seed = hd.derive_ssp_seed();
+        assert_ne!(&ssp_seed[..], &hd.seed[..32]);
+        assert_ne!(&ssp_seed[..], &pq_seed[..]);
         let ssp = crate::ssp::SspVaultState::from_seed(&*ssp_seed, None).expect("ssp from hd");
         assert!(ssp.wallet_btc_xpub.starts_with("xpub"));
         assert!(ssp.wallet_flux_xpub.starts_with("xpub"));
+
+        // M3 / L4 / Info guards:
+        assert!(hd.derive_transparent_key(false, 0x8000_0000).is_err());
+        assert!(validate_bip39_passphrase("line\nbreak").is_err());
+        assert!(hd.verify_entropy_consistency().is_ok());
     }
 }

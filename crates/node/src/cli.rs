@@ -2667,6 +2667,23 @@ fn print_ssp_status_summary(val: &Value) {
     }
 }
 
+#[cfg(unix)]
+fn warn_if_secret_file_too_open(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            eprintln!(
+                "WARNING: '{}' has group/world permissions ({mode:03o}); restrict it with `chmod 600`.",
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_secret_file_too_open(_path: &Path) {}
+
 fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
     let endpoint = resolve_rpc_endpoint(opts)?;
     let sub = subcommand.to_ascii_lowercase();
@@ -2698,6 +2715,18 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 .get("imported_keys")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
+            let retired_seeds = hd
+                .get("retired_seed_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let pq_status = hd
+                .get("pq_vault_seed_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let ssp_status = hd
+                .get("ssp_vault_seed_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
             let bal = info.get("balance").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let enc_label = if !encrypted {
                 yellow("Unencrypted (run: fluxd-rust wallet encrypt)")
@@ -2716,11 +2745,33 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
             println!(
                 "  HD Seed:        {}",
                 if hd_enabled {
-                    format!("BIP-39 24-Word · fingerprint {fp} · {backup_label}")
+                    format!("BIP-39 HD · fingerprint {fp} · {backup_label}")
                 } else {
                     "Legacy non-HD wallet".to_string()
                 }
             );
+            if hd_enabled {
+                let pq_desc = match pq_status {
+                    "covered" => green("Covered by HD seed"),
+                    "derived_on_first_use" => dim("Derives from HD seed on first use"),
+                    "separate_seed" => yellow("Separate PQ sub-seed (back up pq_vault.json / pq seed)"),
+                    _ => dim(pq_status),
+                };
+                let ssp_desc = match ssp_status {
+                    "covered" => green("Covered by HD seed"),
+                    "derived_on_first_use" => dim("Derives from HD seed on first use"),
+                    "separate_seed" => yellow("Separate SSP seed (back up ssp_vault.json)"),
+                    _ => dim(ssp_status),
+                };
+                println!("  PQ Vaults:      {pq_desc}");
+                println!("  SSP 2-of-2:     {ssp_desc}");
+            }
+            if retired_seeds > 0 {
+                println!(
+                    "  Retired Seeds:  {} pre-encryption seed(s) stored (run: fluxd-rust wallet seed --include-retired)",
+                    yellow(&retired_seeds.to_string())
+                );
+            }
             if imported > 0 {
                 println!(
                     "  Imported Keys:  {imported} standalone key(s) (back up wallet.dat as well)"
@@ -2734,24 +2785,28 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
         "seed" => {
             let mut allow_unencrypted = false;
             let mut confirm_backup = false;
+            let mut include_retired = false;
             for arg in args {
                 match arg.as_str() {
                     "--allow-unencrypted" => allow_unencrypted = true,
                     "--confirm" => confirm_backup = true,
+                    "--include-retired" => include_retired = true,
                     other => {
                         return Err(format!(
-                            "unknown option '{other}' (expected: fluxd-rust wallet seed [--allow-unencrypted] [--confirm])"
+                            "unknown option '{other}' (expected: fluxd-rust wallet seed [--allow-unencrypted] [--confirm] [--include-retired])"
                         ));
                     }
                 }
             }
             if !endpoint.addr.ip().is_loopback() {
                 return Err(format!(
-                    "Refusing to fetch the 24-word wallet seed over unencrypted HTTP from non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    "Refusing to fetch the wallet recovery phrase over unencrypted HTTP from non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
                     endpoint.addr
                 ));
             }
-            let params = if allow_unencrypted {
+            let params = if include_retired {
+                vec![json!(allow_unencrypted), json!(true)]
+            } else if allow_unencrypted {
                 vec![json!(true)]
             } else {
                 Vec::new()
@@ -2768,10 +2823,14 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 .get("fingerprint")
                 .and_then(|v| v.as_str())
                 .unwrap_or("--------");
+            let word_count = val
+                .get("word_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(24);
             println!(
                 "{}",
                 bold(&cyan(&format!(
-                    "Unified 24-Word Wallet Seed (BIP-39 · fingerprint {fp})"
+                    "Unified {word_count}-Word Wallet Seed (BIP-39 · fingerprint {fp})"
                 )))
             );
             if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
@@ -2795,9 +2854,66 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                     println!();
                 }
             }
-            println!(
-                "  Covers:         Transparent (m/44'/19167'/0'), Sapling (m/32'/19167'/0'), PQ Hash Vaults, and local SSP half."
-            );
+            let pq_covered = val
+                .get("pq_vault_covered")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ssp_covered = val
+                .get("ssp_vault_covered")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut covers = vec![
+                "Transparent (m/44'/19167'/0')",
+                "Sapling (m/32'/19167'/0')",
+            ];
+            let mut separate = Vec::new();
+            if pq_covered {
+                covers.push("PQ Hash Vaults");
+            } else {
+                separate.push("PQ Hash Vaults (uses separate sub-seed)");
+            }
+            if ssp_covered {
+                covers.push("local SSP co-signer half");
+            } else {
+                separate.push("SSP 2-of-2 (uses separate seed)");
+            }
+            println!("  Covers:         {}.", covers.join(", "));
+            if !separate.is_empty() {
+                println!(
+                    "  Not Covered:    {}",
+                    yellow(&separate.join("; "))
+                );
+            }
+            if let Some(retired) = val.get("retired_seeds").and_then(|v| v.as_array()) {
+                if !retired.is_empty() {
+                    println!(
+                        "\n  {}",
+                        bold(&yellow("Retired Pre-Encryption Seed(s):"))
+                    );
+                    for entry in retired {
+                        let rfp = entry
+                            .get("fingerprint")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("--------");
+                        let rphrase = entry
+                            .get("mnemonic")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        println!("    [{rfp}] {rphrase}");
+                    }
+                }
+            } else {
+                let retired_count = val
+                    .get("retired_seed_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if retired_count > 0 {
+                    println!(
+                        "  Retired Seeds:  {} pre-encryption seed(s) present (pass --include-retired to export)",
+                        yellow(&retired_count.to_string())
+                    );
+                }
+            }
             if confirm_backup {
                 let _ = rpc_call(&endpoint, "confirmwalletseedbackup", Value::Array(Vec::new()))?;
                 println!("  Backup Status:  {}", green("Marked as backed up"));
@@ -2866,6 +2982,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 if read_stdin {
                     return Err("cannot combine --seed-file with --stdin".to_string());
                 }
+                warn_if_secret_file_too_open(&path);
                 let mut raw = fs::read_to_string(&path)
                     .map_err(|e| format!("failed to read --seed-file '{}': {e}", path.display()))?;
                 let trimmed = raw.trim().to_string();
@@ -2889,6 +3006,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 return Err("recovery seed phrase was empty".to_string());
             }
             let mut passphrase = if let Some(path) = passphrase_file {
+                warn_if_secret_file_too_open(&path);
                 let mut raw = fs::read_to_string(&path).map_err(|e| {
                     format!("failed to read --passphrase-file '{}': {e}", path.display())
                 })?;
@@ -2939,6 +3057,14 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
             println!("  Fingerprint:    {}", green(fp));
             println!("  Derived Keys:   {recv} receive + {chg} change + Sapling account 0");
             println!("  Rescan Range:   height {start_h}..{stop_h}");
+            if let Some(bak) = val.get("backup_path").and_then(|v| v.as_str()) {
+                println!("  Prior Backup:   {}", dim(bak));
+            }
+            if let Some(warnings) = val.get("warnings").and_then(|v| v.as_array()) {
+                for w in warnings.iter().filter_map(|v| v.as_str()) {
+                    println!("  WARNING:        {}", yellow(w));
+                }
+            }
             Ok(())
         }
         "encrypt" => {
@@ -2965,6 +3091,12 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                         .to_string(),
                 );
             }
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                return Err(
+                    "Refusing to read a wallet passphrase from an interactive terminal (input would echo). Pipe from a file or password manager, or use the TUI [Encrypt Wallet] modal."
+                        .to_string(),
+                );
+            }
             let mut raw = String::new();
             std::io::stdin()
                 .read_to_string(&mut raw)
@@ -2976,7 +3108,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
             let _ = rpc_call(&endpoint, "encryptwallet", Value::Array(params))?;
             println!(
                 "{}",
-                green("Wallet encrypted. Pre-encryption seeds rotated; unlock and back up your new 24-word seed.")
+                green("Wallet encrypted. Unlock and run `fluxd-rust wallet seed` to verify and back up your recovery phrase.")
             );
             Ok(())
         }
@@ -3014,6 +3146,12 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                         .to_string(),
                 );
             }
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                return Err(
+                    "Refusing to read wallet passphrases from an interactive terminal (input would echo). Pipe from a file or password manager."
+                        .to_string(),
+                );
+            }
             let mut raw = String::new();
             std::io::stdin()
                 .read_to_string(&mut raw)
@@ -3047,7 +3185,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
         "help" | "--help" | "-h" => {
             println!("{}", bold(&cyan("Flux HD Wallet CLI")));
             println!("  fluxd-rust wallet info");
-            println!("  fluxd-rust wallet seed [--allow-unencrypted] [--confirm]");
+            println!("  fluxd-rust wallet seed [--allow-unencrypted] [--confirm] [--include-retired]");
             println!(
                 "  fluxd-rust wallet restore --stdin | --seed-file <path> [--passphrase-file <path>] [--birthday <h>] [--gap-limit <n>] [--force]"
             );
@@ -3106,9 +3244,9 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                "New Post-Quantum Master Seed Generated (BIP-39 24-Word)"
+                "New Post-Quantum Vault Sub-Seed Generated (BIP-39 24-Word)"
             } else {
-                "Post-Quantum Master Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
+                "Post-Quantum Vault Sub-Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
             };
             println!("{}", bold(&cyan(title)));
             if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
@@ -3326,6 +3464,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                             .to_string(),
                     );
                 }
+                warn_if_secret_file_too_open(&path);
                 let mut raw = fs::read_to_string(&path)
                     .map_err(|e| format!("failed to read --seed-file '{}': {e}", path.display()))?;
                 let trimmed = raw.trim().to_string();

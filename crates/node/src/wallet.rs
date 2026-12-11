@@ -44,11 +44,14 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::coin_control::CoinControlStore;
 use crate::hd_wallet::{
     ct_eq_32, hmac_sha256, HdMasterSeed, HdPublicMeta, DEFAULT_HD_GAP_LIMIT, MAX_HD_GAP_LIMIT,
+    MAX_UNHARDENED_HD_INDEX,
 };
 
 pub const WALLET_FILE_NAME: &str = "wallet.dat";
 
 pub const WALLET_FILE_VERSION: u32 = 17;
+const WALLET_FILE_VERSION_V16: u32 = 16;
+pub const MAX_HD_DISCOVERY_LIMIT: u32 = 10_000;
 pub const MAX_KEYPOOL_SIZE: usize = 10_000;
 pub const MIN_WALLET_PASSPHRASE_LEN: usize = 8;
 
@@ -351,12 +354,19 @@ pub struct Wallet {
     hd_meta: Option<HdPublicMeta>,
     hd_seed: Option<HdMasterSeed>,
     retired_hd_seeds: Vec<HdMasterSeed>,
+    retired_hd_fingerprints: Vec<([u8; 4], bool)>,
     sidecars_sealed: bool,
     header_mac: Option<[u8; 32]>,
     integrity_alert: Option<String>,
     unlocked_key: Option<[u8; 32]>,
     unlocked_until: u64,
     unlock_generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetiredHdSeedInfo {
+    pub fingerprint: String,
+    pub has_passphrase: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -367,6 +377,7 @@ pub struct HdRestoreSummary {
     pub change_keys_derived: u32,
     pub sapling_restored: bool,
     pub has_passphrase: bool,
+    pub backup_path: Option<String>,
 }
 
 impl Drop for Wallet {
@@ -471,6 +482,7 @@ impl Wallet {
                     hd_meta: Some(hd_meta),
                     hd_seed: Some(hd_seed),
                     retired_hd_seeds: Vec::new(),
+                    retired_hd_fingerprints: Vec::new(),
                     sidecars_sealed: false,
                     header_mac: None,
                     integrity_alert: None,
@@ -567,8 +579,44 @@ impl Wallet {
         self.hd_meta.as_ref()
     }
 
+    pub fn hd_fingerprint_hex(&self) -> Option<String> {
+        self.hd_meta.as_ref().map(HdPublicMeta::fingerprint_hex)
+    }
+
     pub fn has_hd_seed(&self) -> bool {
         self.hd_meta.is_some()
+    }
+
+    pub fn retired_hd_seeds_info(&self) -> Vec<RetiredHdSeedInfo> {
+        if !self.retired_hd_seeds.is_empty() {
+            self.retired_hd_seeds
+                .iter()
+                .map(|seed| RetiredHdSeedInfo {
+                    fingerprint: format!(
+                        "{:02x}{:02x}{:02x}{:02x}",
+                        seed.fingerprint[0],
+                        seed.fingerprint[1],
+                        seed.fingerprint[2],
+                        seed.fingerprint[3]
+                    ),
+                    has_passphrase: seed.has_passphrase,
+                })
+                .collect()
+        } else {
+            self.retired_hd_fingerprints
+                .iter()
+                .map(|(fp, has_passphrase)| RetiredHdSeedInfo {
+                    fingerprint: format!("{:02x}{:02x}{:02x}{:02x}", fp[0], fp[1], fp[2], fp[3]),
+                    has_passphrase: *has_passphrase,
+                })
+                .collect()
+        }
+    }
+
+    pub fn retired_hd_seed_count(&self) -> usize {
+        self.retired_hd_seeds
+            .len()
+            .max(self.retired_hd_fingerprints.len())
     }
 
     pub fn sidecars_sealed(&self) -> bool {
@@ -584,12 +632,37 @@ impl Wallet {
         self.integrity_alert.as_deref()
     }
 
+    pub fn set_integrity_alert(&mut self, alert: String) {
+        self.integrity_alert = Some(alert);
+    }
+
     pub fn imported_key_count(&self) -> usize {
         self.imported_key_hashes.len()
     }
 
     pub fn is_imported_key_hash(&self, key_hash: &[u8; 20]) -> bool {
         self.imported_key_hashes.contains(key_hash)
+    }
+
+    /// Returns `true` when this wallet already contains keys, history, Sapling state,
+    /// confirmed HD backups, retired seeds, or vault sidecars on disk (M4).
+    pub fn has_populated_state(&self) -> bool {
+        let data_dir = self.data_dir();
+        let has_sidecars = crate::pq_vault::PqVaultStore::path_for(&data_dir).exists()
+            || crate::ssp::SspVaultState::path_for(&data_dir).exists()
+            || crate::pq_timelock::PqTimelockVaultStore::path_for(&data_dir).exists();
+        !self.keys.is_empty()
+            || !self.keypool.is_empty()
+            || !self.sapling_keys.is_empty()
+            || !self.sapling_viewing_keys.is_empty()
+            || !self.tx_history.is_empty()
+            || !self.sapling_notes.is_empty()
+            || !self.retired_hd_seeds.is_empty()
+            || !self.retired_hd_fingerprints.is_empty()
+            || self.hd_meta.as_ref().is_some_and(|m| {
+                m.next_receive_index > 0 || m.next_change_index > 0 || m.seed_backed_up
+            })
+            || has_sidecars
     }
 
     /// Exports the active BIP-39 recovery phrase inside a `Zeroizing<String>`.
@@ -603,13 +676,16 @@ impl Wallet {
             self.require_unlocked_ref()?;
         } else if !allow_unencrypted {
             return Err(WalletError::InvalidData(
-                "encrypt the wallet before backing up your 24-word seed (encryptwallet rotates pre-encryption seeds)",
+                "encrypt the wallet before backing up your recovery phrase (encryptwallet rotates unbacked pre-encryption seeds)",
             ));
         }
         let seed = self
             .hd_seed
             .as_ref()
             .ok_or(WalletError::InvalidData("wallet does not have an HD seed"))?;
+        seed.verify_entropy_consistency().map_err(|_| {
+            WalletError::InvalidData("HD seed entropy does not match stored master seed")
+        })?;
         let meta = self
             .hd_meta
             .clone()
@@ -620,9 +696,54 @@ impl Wallet {
         Ok((mnemonic, meta))
     }
 
-    /// Records that the operator verified and backed up the active 24-word HD seed phrase.
+    /// Exports any retired pre-encryption BIP-39 recovery phrases stored in this wallet (H3)
+    /// under the same unlocked / `allow_unencrypted` guard as `export_hd_mnemonic`.
+    pub fn export_retired_hd_mnemonics(
+        &self,
+        allow_unencrypted: bool,
+    ) -> Result<Vec<(Zeroizing<String>, RetiredHdSeedInfo)>, WalletError> {
+        if self.is_encrypted() {
+            self.require_unlocked_ref()?;
+        } else if !allow_unencrypted {
+            return Err(WalletError::InvalidData(
+                "encrypt the wallet before exporting recovery phrases",
+            ));
+        }
+        let mut out = Vec::with_capacity(self.retired_hd_seeds.len());
+        for seed in &self.retired_hd_seeds {
+            seed.verify_entropy_consistency().map_err(|_| {
+                WalletError::InvalidData(
+                    "retired HD seed entropy does not match stored master seed",
+                )
+            })?;
+            let mnemonic = seed
+                .mnemonic_words()
+                .map_err(|_| WalletError::InvalidData("failed to encode retired HD mnemonic"))?;
+            let info = RetiredHdSeedInfo {
+                fingerprint: format!(
+                    "{:02x}{:02x}{:02x}{:02x}",
+                    seed.fingerprint[0],
+                    seed.fingerprint[1],
+                    seed.fingerprint[2],
+                    seed.fingerprint[3]
+                ),
+                has_passphrase: seed.has_passphrase,
+            };
+            out.push((mnemonic, info));
+        }
+        Ok(out)
+    }
+
+    /// Records that the operator verified and backed up the active HD seed phrase.
+    /// Requires the wallet to be unlocked when encrypted so the v17 security index MAC
+    /// authenticates `seed_backed_up` (M3).
     pub fn confirm_hd_seed_backup(&mut self) -> Result<(), WalletError> {
-        self.lock_if_expired();
+        self.require_unlocked()?;
+        if self.integrity_alert.is_some() {
+            return Err(WalletError::InvalidData(
+                "refusing to confirm seed backup while wallet integrity alert is active",
+            ));
+        }
         let Some(meta) = self.hd_meta.as_mut() else {
             return Err(WalletError::InvalidData("wallet does not have an HD seed"));
         };
@@ -652,19 +773,198 @@ impl Wallet {
             .map(HdMasterSeed::derive_pq_master_seed))
     }
 
-    /// Derives the 64-byte BIP-39 seed for hardened BIP-48 2-of-2 SSP co-signer derivation when
-    /// unlocked, returning `Ok(None)` if this wallet has no active HD seed.
-    pub fn derive_hd_ssp_seed(&self) -> Result<Option<Zeroizing<[u8; 64]>>, WalletError> {
+    /// Derives the domain-separated 32-byte SSP co-signer sub-seed from the active HD seed when
+    /// unlocked, returning `Ok(None)` if this wallet has no active HD seed (M6).
+    pub fn derive_hd_ssp_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
         if self.is_encrypted() {
             self.require_unlocked_ref()?;
         }
         Ok(self.hd_seed.as_ref().map(HdMasterSeed::derive_ssp_seed))
     }
 
+    /// Promotes or derives a batch of BIP-44 receive (`is_change == false`) or change
+    /// (`is_change == true`) keys in `[start_index, start_index + count)` into `self.keys`
+    /// during iterative gap-limit discovery (M5). Returns `(index, key_hash)` pairs for the
+    /// requested range so callers can check chainstate activity.
+    pub fn extend_hd_discovery_range(
+        &mut self,
+        is_change: bool,
+        start_index: u32,
+        count: u32,
+    ) -> Result<Vec<(u32, [u8; 20])>, WalletError> {
+        self.require_unlocked()?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let end_index = start_index
+            .checked_add(count)
+            .ok_or(WalletError::InvalidData("HD discovery index overflow"))?;
+        if end_index > MAX_HD_DISCOVERY_LIMIT || end_index > MAX_UNHARDENED_HD_INDEX {
+            return Err(WalletError::InvalidData(
+                "HD discovery index exceeds maximum limit",
+            ));
+        }
+        let hd_seed = self
+            .hd_seed
+            .clone()
+            .ok_or(WalletError::InvalidData("wallet does not have an HD seed"))?;
+        if self.hd_meta.is_none() {
+            return Err(WalletError::InvalidData("wallet HD metadata missing"));
+        }
+
+        let prev_keys = self.keys.clone();
+        let prev_keypool = self.keypool.clone();
+        let prev_change = self.change_key_hashes.clone();
+        let prev_meta = self.hd_meta.clone();
+
+        let mut in_keys: HashSet<[u8; 20]> = self.keys.iter().map(|k| k.key_hash).collect();
+        let mut results = Vec::with_capacity(count as usize);
+        let mut max_next_idx = if is_change {
+            self.hd_meta
+                .as_ref()
+                .map(|m| m.next_change_index)
+                .unwrap_or(0)
+        } else {
+            self.hd_meta
+                .as_ref()
+                .map(|m| m.next_receive_index)
+                .unwrap_or(0)
+        };
+        let mut mutated = false;
+
+        for idx in start_index..end_index {
+            let (secret, used_idx) = hd_seed
+                .derive_transparent_key(is_change, idx)
+                .map_err(|_| WalletError::InvalidData("HD transparent key derivation failed"))?;
+            let key = WalletKey::from_secret(*secret, true)?;
+            let hash = key.key_hash;
+            results.push((used_idx, hash));
+            if !in_keys.contains(&hash) {
+                if let Some(pos) = self.keypool.iter().position(|e| e.key.key_hash == hash) {
+                    if let Some(entry) = self.keypool.remove(pos) {
+                        self.keys.push(entry.key);
+                    }
+                } else {
+                    self.keys.push(key);
+                }
+                in_keys.insert(hash);
+                if is_change {
+                    self.change_key_hashes.insert(hash);
+                }
+                mutated = true;
+            } else if is_change && self.change_key_hashes.insert(hash) {
+                mutated = true;
+            }
+            let next_after = used_idx
+                .checked_add(1)
+                .filter(|&v| v <= MAX_UNHARDENED_HD_INDEX)
+                .ok_or(WalletError::InvalidData(
+                    "HD key derivation index exhausted",
+                ))?;
+            if next_after > max_next_idx {
+                max_next_idx = next_after;
+            }
+        }
+
+        if let Some(meta) = self.hd_meta.as_mut() {
+            if is_change {
+                if max_next_idx > meta.next_change_index {
+                    meta.next_change_index = max_next_idx;
+                    mutated = true;
+                }
+            } else if max_next_idx > meta.next_receive_index {
+                meta.next_receive_index = max_next_idx;
+                mutated = true;
+            }
+        }
+
+        if !is_change && self.keypool.len() < DEFAULT_KEYPOOL_SIZE {
+            if let Err(err) = self.ensure_keypool_minimum(DEFAULT_KEYPOOL_SIZE) {
+                self.keys = prev_keys;
+                self.keypool = prev_keypool;
+                self.change_key_hashes = prev_change;
+                self.hd_meta = prev_meta;
+                return Err(err);
+            }
+            mutated = true;
+        }
+
+        if mutated {
+            if let Err(err) = self.save() {
+                self.keys = prev_keys;
+                self.keypool = prev_keypool;
+                self.change_key_hashes = prev_change;
+                self.hd_meta = prev_meta;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
+
+        Ok(results)
+    }
+
+    /// Writes an atomic `0o600` pre-restore backup of `wallet.dat` (and any sidecar files) into
+    /// `<data_dir>/backups/` before destructive seed replacement (M4).
+    fn create_pre_restore_backup(&self) -> Result<Option<String>, WalletError> {
+        let data_dir = self.data_dir();
+        let wallet_exists = self.path.exists();
+        let sidecar_names = [
+            "pq_vault.json",
+            "ssp_vault.json",
+            "pq_timelock_vaults.json",
+            "coin_control.json",
+        ];
+        let existing_sidecars: Vec<(&str, PathBuf)> = sidecar_names
+            .iter()
+            .filter_map(|&name| {
+                let p = data_dir.join(name);
+                p.exists().then_some((name, p))
+            })
+            .collect();
+        if !wallet_exists && existing_sidecars.is_empty() {
+            return Ok(None);
+        }
+
+        let backups_dir = data_dir.join("backups");
+        ensure_private_backup_dir(&backups_dir)?;
+
+        static PRE_RESTORE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let ts = current_unix_seconds();
+        let seq = PRE_RESTORE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp = format!("{ts}-{}-{}", std::process::id(), seq);
+
+        let mut wallet_backup_path = None;
+        if wallet_exists {
+            let src_meta = fs::symlink_metadata(&self.path)?;
+            if src_meta.file_type().is_symlink() {
+                return Err(WalletError::InvalidData(
+                    "refusing to back up symlinked wallet.dat before restore",
+                ));
+            }
+            let bytes = Zeroizing::new(fs::read(&self.path)?);
+            let dest = backups_dir.join(format!("wallet-pre-restore-{stamp}.dat"));
+            write_private_file_new_in_existing_dir(&dest, &bytes)?;
+            wallet_backup_path = Some(dest.display().to_string());
+        }
+
+        for (name, src_path) in existing_sidecars {
+            if let Ok(meta) = fs::symlink_metadata(&src_path) {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let bytes = Zeroizing::new(fs::read(&src_path)?);
+                let dest = backups_dir.join(format!("pre-restore-{stamp}-{name}"));
+                write_private_file_new_in_existing_dir(&dest, &bytes)?;
+            }
+        }
+
+        Ok(wallet_backup_path)
+    }
+
     /// Restores this wallet from a valid 12/15/18/21/24-word BIP-39 seed phrase and optional
     /// ASCII 25th-word passphrase, deriving BIP-44 receive/change gap-limit keys and ZIP-32
     /// Sapling spending key (`m/32'/19167'/0'`). Refuses to overwrite a populated wallet unless
-    /// `force` is `true`.
+    /// `force` is `true`, and always creates a `0o600` pre-restore backup in `backups/` first (M4).
     pub fn restore_from_hd_mnemonic(
         &mut self,
         mnemonic: &str,
@@ -674,13 +974,9 @@ impl Wallet {
         force: bool,
     ) -> Result<HdRestoreSummary, WalletError> {
         self.require_unlocked()?;
-        if !force
-            && (!self.keys.is_empty()
-                || !self.tx_history.is_empty()
-                || !self.sapling_notes.is_empty())
-        {
+        if !force && self.has_populated_state() {
             return Err(WalletError::InvalidData(
-                "wallet already has addresses or transactions; pass force=true after backing up",
+                "wallet already has addresses, transactions, or vault sidecars; pass force=true after backing up",
             ));
         }
         let clamped_gap = if gap_limit == 0 {
@@ -693,9 +989,14 @@ impl Wallet {
             gap_limit
         };
         let new_seed = HdMasterSeed::from_mnemonic(mnemonic, passphrase).map_err(|_| {
-            WalletError::InvalidData("invalid BIP-39 seed phrase or non-ASCII passphrase")
+            WalletError::InvalidData(
+                "invalid BIP-39 seed phrase or passphrase (ASCII printable characters only)",
+            )
         })?;
         let new_birthday = birthday_height.max(0);
+
+        // M4: Always create a 0600 pre-restore backup before replacing wallet state on disk.
+        let backup_path = self.create_pre_restore_backup()?;
 
         // Derive BIP-44 receive + change look-ahead keys and ZIP-32 Sapling account 0.
         let mut new_keys = Vec::with_capacity((clamped_gap as usize) * 2);
@@ -706,7 +1007,12 @@ impl Wallet {
             let (secret, used) = new_seed
                 .derive_transparent_key(false, next_recv)
                 .map_err(|_| WalletError::InvalidData("HD receive key derivation failed"))?;
-            next_recv = used.saturating_add(1);
+            next_recv = used
+                .checked_add(1)
+                .filter(|&v| v <= MAX_UNHARDENED_HD_INDEX)
+                .ok_or(WalletError::InvalidData(
+                    "HD receive key derivation index exhausted",
+                ))?;
             let key = WalletKey::from_secret(*secret, true)?;
             if seen_hashes.insert(key.key_hash) {
                 new_keys.push(key);
@@ -717,7 +1023,12 @@ impl Wallet {
             let (secret, used) = new_seed
                 .derive_transparent_key(true, next_change)
                 .map_err(|_| WalletError::InvalidData("HD change key derivation failed"))?;
-            next_change = used.saturating_add(1);
+            next_change = used
+                .checked_add(1)
+                .filter(|&v| v <= MAX_UNHARDENED_HD_INDEX)
+                .ok_or(WalletError::InvalidData(
+                    "HD change key derivation index exhausted",
+                ))?;
             let key = WalletKey::from_secret(*secret, true)?;
             if seen_hashes.insert(key.key_hash) {
                 new_change_hashes.insert(key.key_hash);
@@ -730,7 +1041,12 @@ impl Wallet {
             let (secret, used) = new_seed
                 .derive_transparent_key(false, next_recv)
                 .map_err(|_| WalletError::InvalidData("HD keypool derivation failed"))?;
-            next_recv = used.saturating_add(1);
+            next_recv = used
+                .checked_add(1)
+                .filter(|&v| v <= MAX_UNHARDENED_HD_INDEX)
+                .ok_or(WalletError::InvalidData(
+                    "HD keypool derivation index exhausted",
+                ))?;
             let key = WalletKey::from_secret(*secret, true)?;
             if seen_hashes.insert(key.key_hash) {
                 new_keypool.push_back(KeyPoolEntry {
@@ -766,6 +1082,7 @@ impl Wallet {
             change_keys_derived: clamped_gap,
             sapling_restored: true,
             has_passphrase: new_meta.has_passphrase,
+            backup_path,
         };
 
         // Preserve rollback state in case atomic save fails.
@@ -777,6 +1094,7 @@ impl Wallet {
         let prev_hd_meta = self.hd_meta.replace(new_meta);
         let prev_hd_seed = self.hd_seed.replace(new_seed);
         let prev_retired = std::mem::take(&mut self.retired_hd_seeds);
+        let prev_retired_fps = std::mem::take(&mut self.retired_hd_fingerprints);
         let prev_tx_history = std::mem::take(&mut self.tx_history);
         let prev_tx_received = std::mem::take(&mut self.tx_received_at);
         let prev_tx_store = std::mem::take(&mut self.tx_store);
@@ -801,6 +1119,7 @@ impl Wallet {
             self.hd_meta = prev_hd_meta;
             self.hd_seed = prev_hd_seed;
             self.retired_hd_seeds = prev_retired;
+            self.retired_hd_fingerprints = prev_retired_fps;
             self.tx_history = prev_tx_history;
             self.tx_received_at = prev_tx_received;
             self.tx_store = prev_tx_store;
@@ -812,6 +1131,16 @@ impl Wallet {
             self.sapling_scan_hash = prev_scan_hash;
             self.sapling_next_position = prev_next_pos;
             return Err(err);
+        }
+
+        // H4: Rotate any empty/unpaired sidecar stores so future PQ/SSP vaults align with the
+        // restored HD seed, while leaving funded PQ vaults or paired SSP vaults untouched.
+        let data_dir = self.data_dir();
+        if let Err(err) = crate::pq_vault::reset_empty_pq_vault_for_hd_restore(&data_dir, self) {
+            log_warn!("Could not realign empty PQ vault sidecar after HD restore: {err}");
+        }
+        if let Err(err) = crate::ssp::reset_empty_ssp_vault_for_hd_restore(&data_dir, self) {
+            log_warn!("Could not realign empty SSP vault sidecar after HD restore: {err}");
         }
 
         self.orphaned_transparent_keys.clear();
@@ -1041,68 +1370,109 @@ impl Wallet {
         }
         validate_new_wallet_passphrase(passphrase)?;
 
-        // M2: Rotate pre-encryption plaintext secrets so keys/seeds previously stored in clear
-        // on disk are never used for future receives, while keeping already-issued addresses and
-        // notes spendable.
+        // L2 + H3: Stage all seed, keypool, and Sapling updates in local variables BEFORE mutating
+        // `self` so any early error leaves in-memory wallet state untouched.
+        // H3: If the operator already restored or confirmed backup of the active HD seed
+        // (`seed_backed_up == true`), preserve that seed (including any 25th-word passphrase)
+        // instead of silently rotating it away. Only unbacked auto-generated pre-encryption seeds
+        // are rotated (M2) so plaintext seeds are never used for future receives.
+        let data_dir = self.data_dir();
         let prev_hd_meta = self.hd_meta.clone();
         let prev_hd_seed = self.hd_seed.clone();
         let prev_retired = self.retired_hd_seeds.clone();
+        let prev_retired_fps = self.retired_hd_fingerprints.clone();
         let prev_keypool = self.keypool.clone();
         let prev_sapling_keys = self.sapling_keys.clone();
         let prev_sidecars_sealed = self.sidecars_sealed;
         let prev_header_mac = self.header_mac;
-
         let prev_keypool_len = self.keypool.len();
-        self.keypool.clear();
-        if let Some(old_seed) = self.hd_seed.take() {
-            self.retired_hd_seeds.push(old_seed);
-            let fresh_seed = HdMasterSeed::generate_new("")
-                .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
-            let birthday = prev_hd_meta
-                .as_ref()
-                .map(|m| m.birthday_height)
-                .unwrap_or(0);
-            self.hd_meta = Some(HdPublicMeta {
-                scheme_id: fresh_seed.scheme_id,
-                fingerprint: fresh_seed.fingerprint,
-                birthday_height: birthday,
-                next_receive_index: 0,
-                next_change_index: 0,
-                has_passphrase: false,
-                seed_backed_up: false,
-            });
-            if !self.sapling_keys.is_empty() {
-                let fresh_extsk = fresh_seed
-                    .derive_sapling_extsk(0)
-                    .map_err(|_| WalletError::InvalidData("HD Sapling ZIP-32 derivation failed"))?;
-                let fresh_extfvk = sapling_extfvk_from_extsk(&fresh_extsk)?;
-                if !self
-                    .sapling_keys
-                    .iter()
-                    .any(|entry| entry.extfvk == fresh_extfvk)
+
+        let mut staged_hd_seed = self.hd_seed.clone();
+        let mut staged_hd_meta = self.hd_meta.clone();
+        let mut staged_retired = self.retired_hd_seeds.clone();
+        let mut staged_retired_fps = self.retired_hd_fingerprints.clone();
+        let mut staged_sapling_keys = self.sapling_keys.clone();
+        let mut rotated_hd_info: Option<(
+            String,
+            Zeroizing<[u8; 32]>,
+            Zeroizing<[u8; 32]>,
+            String,
+        )> = None;
+
+        if let Some(old_seed) = staged_hd_seed.clone() {
+            let preserve_seed = staged_hd_meta.as_ref().is_some_and(|m| m.seed_backed_up);
+            if !preserve_seed {
+                let old_fp_hex = format!(
+                    "{:02x}{:02x}{:02x}{:02x}",
+                    old_seed.fingerprint[0],
+                    old_seed.fingerprint[1],
+                    old_seed.fingerprint[2],
+                    old_seed.fingerprint[3]
+                );
+                let pre_enc_used = !self.keys.is_empty()
+                    || !self.sapling_keys.is_empty()
+                    || crate::pq_vault::has_populated_vaults(&data_dir)
+                    || crate::ssp::has_populated_state(&data_dir);
+                if pre_enc_used
+                    && !staged_retired
+                        .iter()
+                        .any(|s| s.fingerprint == old_seed.fingerprint)
                 {
-                    self.sapling_keys.insert(
-                        0,
-                        SaplingKeyEntry {
-                            extfvk: fresh_extfvk,
-                            extsk: Some(*fresh_extsk),
-                            next_diversifier_index: [0u8; 11],
-                        },
-                    );
+                    staged_retired_fps.push((old_seed.fingerprint, old_seed.has_passphrase));
+                    staged_retired.push(old_seed);
                 }
+                let fresh_seed = HdMasterSeed::generate_new("")
+                    .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
+                let birthday = staged_hd_meta
+                    .as_ref()
+                    .map(|m| m.birthday_height)
+                    .unwrap_or(0);
+                let fresh_meta = HdPublicMeta {
+                    scheme_id: fresh_seed.scheme_id,
+                    fingerprint: fresh_seed.fingerprint,
+                    birthday_height: birthday,
+                    next_receive_index: 0,
+                    next_change_index: 0,
+                    has_passphrase: false,
+                    seed_backed_up: false,
+                };
+                let new_fp_hex = fresh_meta.fingerprint_hex();
+                let new_pq_seed = fresh_seed.derive_pq_master_seed();
+                let new_ssp_seed = fresh_seed.derive_ssp_seed();
+                rotated_hd_info = Some((old_fp_hex, new_pq_seed, new_ssp_seed, new_fp_hex));
+
+                if !staged_sapling_keys.is_empty() {
+                    let fresh_extsk = fresh_seed.derive_sapling_extsk(0).map_err(|_| {
+                        WalletError::InvalidData("HD Sapling ZIP-32 derivation failed")
+                    })?;
+                    let fresh_extfvk = sapling_extfvk_from_extsk(&fresh_extsk)?;
+                    if !staged_sapling_keys
+                        .iter()
+                        .any(|entry| entry.extfvk == fresh_extfvk)
+                    {
+                        staged_sapling_keys.insert(
+                            0,
+                            SaplingKeyEntry {
+                                extfvk: fresh_extfvk,
+                                extsk: Some(*fresh_extsk),
+                                next_diversifier_index: [0u8; 11],
+                            },
+                        );
+                    }
+                }
+                staged_hd_meta = Some(fresh_meta);
+                staged_hd_seed = Some(fresh_seed);
             }
-            self.hd_seed = Some(fresh_seed);
-        } else if !self.sapling_keys.is_empty() {
+        } else if !staged_sapling_keys.is_empty() {
             let seed = crate::crypto_rng::random_array::<32>()
                 .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
             let fresh_extsk = Zeroizing::new(ExtendedSpendingKey::master(&*seed).to_bytes());
             let fresh_extfvk = sapling_extfvk_from_extsk(&fresh_extsk)?;
-            if !self
-                .sapling_keys
+            if !staged_sapling_keys
                 .iter()
                 .any(|entry| entry.extfvk == fresh_extfvk)
             {
-                self.sapling_keys.insert(
+                staged_sapling_keys.insert(
                     0,
                     SaplingKeyEntry {
                         extfvk: fresh_extfvk,
@@ -1112,18 +1482,54 @@ impl Wallet {
                 );
             }
         }
+
+        // Build replacement look-ahead keypool in locals before mutating `self`.
+        let mut staged_keypool = VecDeque::with_capacity(prev_keypool_len);
         if prev_keypool_len > 0 {
-            if let Err(err) = self.ensure_keypool_minimum(prev_keypool_len) {
-                self.hd_meta = prev_hd_meta;
-                self.hd_seed = prev_hd_seed;
-                self.retired_hd_seeds = prev_retired;
-                self.keypool = prev_keypool;
-                self.sapling_keys = prev_sapling_keys;
-                self.sidecars_sealed = prev_sidecars_sealed;
-                self.header_mac = prev_header_mac;
-                return Err(err);
+            let mut existing: HashSet<[u8; 20]> = self.keys.iter().map(|k| k.key_hash).collect();
+            while staged_keypool.len() < prev_keypool_len {
+                let key = if let (Some(hd_seed), Some(hd_meta)) =
+                    (staged_hd_seed.as_ref(), staged_hd_meta.as_mut())
+                {
+                    let mut idx = hd_meta.next_receive_index;
+                    loop {
+                        if idx > MAX_UNHARDENED_HD_INDEX {
+                            return Err(WalletError::InvalidData(
+                                "HD key derivation index exhausted",
+                            ));
+                        }
+                        let (secret, used_idx) =
+                            hd_seed.derive_transparent_key(false, idx).map_err(|_| {
+                                WalletError::InvalidData("HD transparent key derivation failed")
+                            })?;
+                        idx = used_idx
+                            .checked_add(1)
+                            .filter(|&v| v <= MAX_UNHARDENED_HD_INDEX)
+                            .ok_or(WalletError::InvalidData(
+                                "HD key derivation index exhausted",
+                            ))?;
+                        let k = WalletKey::from_secret(*secret, true)?;
+                        if existing.insert(k.key_hash) {
+                            hd_meta.next_receive_index = idx;
+                            break k;
+                        }
+                    }
+                } else {
+                    generate_unique_key_with_set(true, &mut existing)?
+                };
+                staged_keypool.push_back(KeyPoolEntry {
+                    key,
+                    created_at: current_unix_seconds(),
+                });
             }
         }
+
+        self.hd_meta = staged_hd_meta;
+        self.hd_seed = staged_hd_seed;
+        self.retired_hd_seeds = staged_retired;
+        self.retired_hd_fingerprints = staged_retired_fps;
+        self.keypool = staged_keypool;
+        self.sapling_keys = staged_sapling_keys;
         self.sidecars_sealed = true;
 
         let commit_res = (|| -> Result<(WalletEncryptedSecrets, [u8; 32]), WalletError> {
@@ -1145,16 +1551,27 @@ impl Wallet {
                 ciphertext,
             };
 
-            let data_dir = self.data_dir();
+            let pq_rotation = rotated_hd_info
+                .as_ref()
+                .map(|(old_fp, pq_seed, _, new_fp)| (old_fp.as_str(), &**pq_seed, new_fp.as_str()));
+            let ssp_rotation = rotated_hd_info
+                .as_ref()
+                .map(|(old_fp, _, ssp_seed, new_fp)| {
+                    (old_fp.as_str(), &**ssp_seed, new_fp.as_str())
+                });
+
             let mut staged_files: Vec<StagedPrivateFile> = Vec::new();
-            if let Some(staged_pq) =
-                crate::pq_vault::stage_encrypt_pq_vault_unlocked(&data_dir, self.network, &dek)
-                    .map_err(|err| {
-                        WalletError::Io(std::io::Error::other(format!(
-                            "failed to encrypt pq vault: {err}"
-                        )))
-                    })?
-            {
+            if let Some(staged_pq) = crate::pq_vault::stage_encrypt_pq_vault_unlocked(
+                &data_dir,
+                self.network,
+                &dek,
+                pq_rotation,
+            )
+            .map_err(|err| {
+                WalletError::Io(std::io::Error::other(format!(
+                    "failed to encrypt pq vault: {err}"
+                )))
+            })? {
                 staged_files.push(staged_pq);
             }
             let staged_pq_backups = crate::pq_vault::stage_encrypt_pq_vault_backups_unlocked(
@@ -1182,14 +1599,17 @@ impl Wallet {
             {
                 staged_files.push(staged_pq_timelock);
             }
-            if let Some(staged_ssp) =
-                crate::ssp::stage_encrypt_ssp_vault_unlocked(&data_dir, self.network, &dek)
-                    .map_err(|err| {
-                        WalletError::Io(std::io::Error::other(format!(
-                            "failed to encrypt ssp vault: {err}"
-                        )))
-                    })?
-            {
+            if let Some(staged_ssp) = crate::ssp::stage_encrypt_ssp_vault_unlocked(
+                &data_dir,
+                self.network,
+                &dek,
+                ssp_rotation,
+            )
+            .map_err(|err| {
+                WalletError::Io(std::io::Error::other(format!(
+                    "failed to encrypt ssp vault: {err}"
+                )))
+            })? {
                 staged_files.push(staged_ssp);
             }
 
@@ -1212,6 +1632,7 @@ impl Wallet {
                 self.hd_meta = prev_hd_meta;
                 self.hd_seed = prev_hd_seed;
                 self.retired_hd_seeds = prev_retired;
+                self.retired_hd_fingerprints = prev_retired_fps;
                 self.keypool = prev_keypool;
                 self.sapling_keys = prev_sapling_keys;
                 self.sidecars_sealed = prev_sidecars_sealed;
@@ -1277,7 +1698,175 @@ impl Wallet {
             existing.zeroize();
         }
         self.unlocked_key = Some(*dek);
+
+        // H1 + M2: On first unlock of a pre-0.2.0 encrypted wallet (missing v17 header MAC or
+        // `sidecars_sealed`), seal/authenticate any existing sidecars and persist v17 MAC +
+        // `sidecars_sealed = true` atomically via the journal. On already-sealed wallets (M7),
+        // immediately verify live sidecars and raise `integrity_alert` if downgraded or tampered.
+        if self.header_mac.is_none() || !self.sidecars_sealed {
+            self.upgrade_legacy_wallet_and_sidecars_on_unlock(&dek);
+        } else {
+            self.verify_sealed_sidecars_on_unlock(&dek);
+        }
+
         Ok((unlocked_until, self.unlock_generation))
+    }
+
+    fn upgrade_legacy_wallet_and_sidecars_on_unlock(&mut self, dek: &[u8; 32]) {
+        let data_dir = self.data_dir();
+        let prev_sidecars_sealed = self.sidecars_sealed;
+        let prev_encrypted = self.encrypted_secrets.clone();
+        let prev_mac = self.header_mac;
+        self.sidecars_sealed = true;
+
+        let res = (|| -> Result<(WalletEncryptedSecrets, [u8; 32]), WalletError> {
+            let mut staged_files: Vec<StagedPrivateFile> = Vec::new();
+            if let Some(staged_pq) = crate::pq_vault::stage_reencrypt_pq_vault_unlocked(
+                &data_dir,
+                self.network,
+                dek,
+                dek,
+                false,
+            )
+            .map_err(|err| {
+                WalletError::Io(std::io::Error::other(format!(
+                    "failed to upgrade pq vault sidecar: {err}"
+                )))
+            })? {
+                staged_files.push(staged_pq);
+            }
+            let staged_pq_backups = crate::pq_vault::stage_reencrypt_pq_vault_backups_unlocked(
+                &data_dir,
+                self.network,
+                dek,
+                dek,
+                false,
+            )
+            .map_err(|err| {
+                WalletError::Io(std::io::Error::other(format!(
+                    "failed to upgrade pq vault backups: {err}"
+                )))
+            })?;
+            staged_files.extend(staged_pq_backups);
+            if let Some(staged_tl) = crate::pq_timelock::stage_reencrypt_pq_timelock_unlocked(
+                &data_dir,
+                self.network,
+                dek,
+                dek,
+                false,
+            )
+            .map_err(|err| {
+                WalletError::Io(std::io::Error::other(format!(
+                    "failed to upgrade pq timelock sidecar: {err}"
+                )))
+            })? {
+                staged_files.push(staged_tl);
+            }
+            if let Some(staged_ssp) = crate::ssp::stage_reencrypt_ssp_vault_unlocked(
+                &data_dir,
+                self.network,
+                dek,
+                dek,
+                false,
+            )
+            .map_err(|err| {
+                WalletError::Io(std::io::Error::other(format!(
+                    "failed to upgrade ssp vault sidecar: {err}"
+                )))
+            })? {
+                staged_files.push(staged_ssp);
+            }
+
+            let enc_base = self
+                .encrypted_secrets
+                .as_ref()
+                .ok_or(WalletError::WalletNotEncrypted)?;
+            let secrets = self.encode_secrets_blob(true)?;
+            let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
+            crate::crypto_rng::fill_os_random(&mut nonce)
+                .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
+            let ciphertext = encrypt_wallet_secrets(self.network, dek, &nonce, &secrets)?;
+            drop(secrets);
+            let mac = self.compute_security_index_mac(dek, &nonce, &ciphertext);
+            let updated_enc = WalletEncryptedSecrets {
+                kdf: enc_base.kdf.clone(),
+                wrapped_dek: enc_base.wrapped_dek.clone(),
+                nonce,
+                ciphertext,
+            };
+            let wallet_bytes = self.encode_wallet_file_bytes(
+                Some(&updated_enc),
+                Some(updated_enc.nonce),
+                &updated_enc.ciphertext,
+                Some(mac),
+            )?;
+            staged_files.push(StagedPrivateFile::stage(&self.path, &wallet_bytes)?);
+            commit_staged_files_with_journal(&data_dir, staged_files)?;
+            Ok((updated_enc, mac))
+        })();
+
+        match res {
+            Ok((updated_enc, mac)) => {
+                self.encrypted_secrets = Some(updated_enc);
+                self.header_mac = Some(mac);
+                self.refresh_covered_keys_from_memory();
+                log_info!(
+                    "Upgraded legacy encrypted wallet to v17 security-index MAC and sealed sidecar protection"
+                );
+            }
+            Err(err) => {
+                self.sidecars_sealed = prev_sidecars_sealed;
+                self.encrypted_secrets = prev_encrypted;
+                self.header_mac = prev_mac;
+                log_warn!(
+                    "Unlocked legacy encrypted wallet, but could not complete one-time v17 sidecar upgrade: {err}"
+                );
+                if self.header_mac.is_none() {
+                    if let Err(save_err) = self.save() {
+                        log_warn!(
+                            "Could not persist v17 wallet.dat integrity MAC during legacy unlock: {save_err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn verify_sealed_sidecars_on_unlock(&mut self, dek: &[u8; 32]) {
+        let data_dir = self.data_dir();
+        let mut alerts: Vec<String> = Vec::new();
+        if let Err(err) =
+            crate::pq_vault::verify_sealed_pq_vault_with_key(&data_dir, self.network, dek)
+        {
+            log_error!("SECURITY ALERT: {err}");
+            alerts.push(err);
+        }
+        if let Ok(baks) = crate::pq_vault::pq_vault_backup_paths(&data_dir) {
+            for bak in baks {
+                if let Ok(Some(pq)) = crate::pq_vault::PqVaultStore::load_from_path(&bak) {
+                    if pq.has_unsealed_secrets() {
+                        log_error!(
+                            "SECURITY ALERT: {} contains unsealed plaintext secrets while wallet sidecars are sealed; refusing to auto-seal possible downgrade",
+                            bak.display()
+                        );
+                    }
+                }
+            }
+        }
+        if let Err(err) = crate::ssp::verify_sealed_ssp_vault_with_key(&data_dir, self.network, dek)
+        {
+            log_error!("SECURITY ALERT: {err}");
+            alerts.push(err);
+        }
+        if let Err(err) =
+            crate::pq_timelock::verify_sealed_pq_timelock_with_key(&data_dir, self.network, dek)
+        {
+            log_error!("SECURITY ALERT: {err}");
+            alerts.push(err);
+        }
+        if !alerts.is_empty() {
+            self.integrity_alert = Some(alerts.join("; "));
+        }
     }
 
     pub fn walletpassphrasechange(
@@ -1302,6 +1891,12 @@ impl Wallet {
         if !self.is_encrypted() {
             return Err(WalletError::WalletNotEncrypted);
         }
+        // M1: Never re-MAC or re-encrypt a wallet with an active integrity alert.
+        if self.integrity_alert.is_some() {
+            return Err(WalletError::InvalidData(
+                "refusing to change passphrase while wallet integrity alert is active",
+            ));
+        }
         validate_new_wallet_passphrase(new_passphrase)?;
         self.lock_if_expired();
         let prev = self
@@ -1320,20 +1915,30 @@ impl Wallet {
                     let actual_mac =
                         self.compute_security_index_mac(&dek, &prev.nonce, &prev.ciphertext);
                     if !ct_eq_32(&actual_mac, &expected_mac) {
+                        let alert = "wallet.dat security index failed integrity MAC check; possible tampering or corruption".to_string();
+                        log_error!("{alert}");
+                        self.integrity_alert = Some(alert);
                         return Err(WalletError::InvalidData(
                             "wallet.dat security index failed integrity MAC check; possible tampering or corruption",
                         ));
                     }
                 }
-                let _verified = Zeroizing::new(decrypt_wallet_secrets(
+                let verified = Zeroizing::new(decrypt_wallet_secrets(
                     self.network,
                     &dek,
                     &prev.nonce,
                     &prev.ciphertext,
                 )?);
+                // M1: Verify AEAD-authenticated blob flags & HD identity BEFORE writing any MAC.
+                let blob_meta = inspect_secrets_blob_metadata(&verified)?;
+                self.verify_blob_metadata_against_public_index(&blob_meta)?;
+                drop(verified);
+
                 let (new_kdf, new_kek) = new_wallet_kdf(new_passphrase)?;
                 let new_wrapped = wrap_wallet_dek(self.network, &new_kek, &dek)?;
-                let new_mac = self.compute_security_index_mac(&dek, &prev.nonce, &prev.ciphertext);
+                let new_mac = self
+                    .header_mac
+                    .map(|_| self.compute_security_index_mac(&dek, &prev.nonce, &prev.ciphertext));
                 let new_encrypted = WalletEncryptedSecrets {
                     kdf: new_kdf,
                     wrapped_dek: Some(new_wrapped),
@@ -1344,11 +1949,11 @@ impl Wallet {
                     Some(&new_encrypted),
                     Some(new_encrypted.nonce),
                     &new_encrypted.ciphertext,
-                    Some(new_mac),
+                    new_mac,
                 )?;
                 write_file_atomic(&self.path, &wallet_bytes)?;
                 self.encrypted_secrets = Some(new_encrypted);
-                self.header_mac = Some(new_mac);
+                self.header_mac = new_mac;
                 return Ok(());
             }
         }
@@ -1364,6 +1969,9 @@ impl Wallet {
             let actual_mac =
                 self.compute_security_index_mac(&old_key, &prev.nonce, &prev.ciphertext);
             if !ct_eq_32(&actual_mac, &expected_mac) {
+                let alert = "wallet.dat security index failed integrity MAC check; possible tampering or corruption".to_string();
+                log_error!("{alert}");
+                self.integrity_alert = Some(alert);
                 return Err(WalletError::InvalidData(
                     "wallet.dat security index failed integrity MAC check; possible tampering or corruption",
                 ));
@@ -1375,6 +1983,14 @@ impl Wallet {
             &prev.nonce,
             &prev.ciphertext,
         )?);
+        // M1: Verify AEAD-authenticated blob flags & HD identity BEFORE re-encrypting or re-MACing.
+        let blob_meta = inspect_secrets_blob_metadata(&plaintext)?;
+        self.verify_blob_metadata_against_public_index(&blob_meta)?;
+        let require_sealed = blob_meta.sidecars_sealed;
+
+        // M2: Upgrade secrets blob flags to require_header_mac | sidecars_sealed on full rekey.
+        let upgraded_plaintext = upgrade_secrets_blob_flags(&plaintext, 0x03)?;
+        drop(plaintext);
 
         let (new_kdf, new_kek) = new_wallet_kdf(new_passphrase)?;
         let new_dek = crate::crypto_rng::random_array::<32>()
@@ -1384,8 +2000,8 @@ impl Wallet {
         crate::crypto_rng::fill_os_random(&mut new_nonce)
             .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
         let new_ciphertext =
-            encrypt_wallet_secrets(self.network, &new_dek, &new_nonce, &plaintext)?;
-        drop(plaintext);
+            encrypt_wallet_secrets(self.network, &new_dek, &new_nonce, &upgraded_plaintext)?;
+        drop(upgraded_plaintext);
         let new_mac = self.compute_security_index_mac(&new_dek, &new_nonce, &new_ciphertext);
         let new_encrypted = WalletEncryptedSecrets {
             kdf: new_kdf,
@@ -1401,8 +2017,12 @@ impl Wallet {
             self.network,
             &old_key,
             &new_dek,
+            require_sealed,
         )
         .map_err(|err| {
+            if require_sealed {
+                self.integrity_alert = Some(format!("pq_vault.json rekey check failed: {err}"));
+            }
             WalletError::Io(std::io::Error::other(format!(
                 "failed to re-encrypt pq vault: {err}"
             )))
@@ -1414,6 +2034,7 @@ impl Wallet {
             self.network,
             &old_key,
             &new_dek,
+            require_sealed,
         )
         .map_err(|err| {
             WalletError::Io(std::io::Error::other(format!(
@@ -1426,8 +2047,13 @@ impl Wallet {
             self.network,
             &old_key,
             &new_dek,
+            require_sealed,
         )
         .map_err(|err| {
+            if require_sealed {
+                self.integrity_alert =
+                    Some(format!("pq_timelock_vaults.json rekey check failed: {err}"));
+            }
             WalletError::Io(std::io::Error::other(format!(
                 "failed to re-encrypt pq timelock vaults: {err}"
             )))
@@ -1439,8 +2065,12 @@ impl Wallet {
             self.network,
             &old_key,
             &new_dek,
+            require_sealed,
         )
         .map_err(|err| {
+            if require_sealed {
+                self.integrity_alert = Some(format!("ssp_vault.json rekey check failed: {err}"));
+            }
             WalletError::Io(std::io::Error::other(format!(
                 "failed to re-encrypt ssp vault: {err}"
             )))
@@ -1461,11 +2091,42 @@ impl Wallet {
 
         self.encrypted_secrets = Some(new_encrypted);
         self.header_mac = Some(new_mac);
+        self.sidecars_sealed = true;
         if self.unlocked_key.is_some() {
             if let Some(key) = self.unlocked_key.as_mut() {
                 key.zeroize();
             }
             self.unlocked_key = Some(*new_dek);
+        }
+        Ok(())
+    }
+
+    fn verify_blob_metadata_against_public_index(
+        &mut self,
+        meta: &SecretsBlobMeta,
+    ) -> Result<(), WalletError> {
+        if meta.require_header_mac && self.is_encrypted() && self.header_mac.is_none() {
+            let alert =
+                "wallet.dat integrity MAC missing or file version downgraded; refusing operation"
+                    .to_string();
+            log_error!("{alert}");
+            self.integrity_alert = Some(alert);
+            return Err(WalletError::InvalidData(
+                "wallet.dat integrity MAC missing or file version downgraded",
+            ));
+        }
+        if let (Some((scheme_id, fp)), Some(pub_meta)) =
+            (meta.hd_seed_identity, self.hd_meta.as_ref())
+        {
+            if scheme_id != pub_meta.scheme_id || fp != pub_meta.fingerprint {
+                let alert =
+                    "wallet.dat HD metadata does not match encrypted master seed".to_string();
+                log_error!("{alert}");
+                self.integrity_alert = Some(alert);
+                return Err(WalletError::InvalidData(
+                    "wallet.dat HD metadata does not match encrypted master seed",
+                ));
+            }
         }
         Ok(())
     }
@@ -2494,31 +3155,51 @@ impl Wallet {
                 "refusing to generate Sapling addresses while wallet integrity alert is active",
             ));
         }
-        let mut added_key = false;
-        if self.sapling_keys.is_empty() {
-            self.require_unlocked()?;
-            let extsk_bytes = if let Some(hd_seed) = self.hd_seed.as_ref() {
-                hd_seed
-                    .derive_sapling_extsk(0)
-                    .map_err(|_| WalletError::InvalidData("HD Sapling ZIP-32 derivation failed"))?
-            } else {
-                let seed = crate::crypto_rng::random_array::<32>()
-                    .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
-                let extsk = ExtendedSpendingKey::master(&*seed);
-                Zeroizing::new(extsk.to_bytes())
-            };
+        let mut inserted_at_zero = false;
+        let mut target_idx = 0usize;
+        if let Some(hd_seed) = self.hd_seed.as_ref() {
+            // Ensure HD Sapling account 0 (`m/32'/19167'/0'`) is always derived and used as the
+            // primary Sapling key even if an external spending key was imported first.
+            let extsk_bytes = hd_seed
+                .derive_sapling_extsk(0)
+                .map_err(|_| WalletError::InvalidData("HD Sapling ZIP-32 derivation failed"))?;
             let extfvk = sapling_extfvk_from_extsk(&extsk_bytes)?;
-            self.sapling_keys.push(SaplingKeyEntry {
-                extfvk,
-                extsk: Some(*extsk_bytes),
-                next_diversifier_index: [0u8; 11],
-            });
-            added_key = true;
+            if let Some(pos) = self.sapling_keys.iter().position(|e| e.extfvk == extfvk) {
+                target_idx = pos;
+            } else {
+                self.sapling_keys.insert(
+                    0,
+                    SaplingKeyEntry {
+                        extfvk,
+                        extsk: Some(*extsk_bytes),
+                        next_diversifier_index: [0u8; 11],
+                    },
+                );
+                inserted_at_zero = true;
+                target_idx = 0;
+            }
+        } else if self.sapling_keys.is_empty() {
+            self.require_unlocked()?;
+            let seed = crate::crypto_rng::random_array::<32>()
+                .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
+            let extsk = ExtendedSpendingKey::master(&*seed);
+            let extsk_bytes = Zeroizing::new(extsk.to_bytes());
+            let extfvk = sapling_extfvk_from_extsk(&extsk_bytes)?;
+            self.sapling_keys.insert(
+                0,
+                SaplingKeyEntry {
+                    extfvk,
+                    extsk: Some(*extsk_bytes),
+                    next_diversifier_index: [0u8; 11],
+                },
+            );
+            inserted_at_zero = true;
+            target_idx = 0;
         }
 
         let entry = self
             .sapling_keys
-            .first_mut()
+            .get_mut(target_idx)
             .ok_or(WalletError::InvalidData("sapling key state missing"))?;
         let prev_entry = entry.clone();
 
@@ -2541,11 +3222,10 @@ impl Wallet {
         entry.next_diversifier_index = *next_index.as_bytes();
 
         if let Err(err) = self.save() {
-            if let Some(first) = self.sapling_keys.first_mut() {
-                *first = prev_entry;
-            }
-            if added_key {
-                self.sapling_keys.clear();
+            if inserted_at_zero {
+                self.sapling_keys.remove(0);
+            } else if let Some(slot) = self.sapling_keys.get_mut(target_idx) {
+                *slot = prev_entry;
             }
             return Err(err);
         }
@@ -2692,10 +3372,17 @@ impl Wallet {
         }
 
         let prev_len = self.sapling_keys.len();
+        let extfvk_parsed = sapling_crypto::zip32::ExtendedFullViewingKey::read(extfvk.as_slice())
+            .map_err(|_| WalletError::InvalidData("invalid sapling viewing key encoding"))?;
+        let (default_index, _) = extfvk_parsed.default_address();
+        let mut next_index = default_index;
+        next_index
+            .increment()
+            .map_err(|_| WalletError::InvalidData("sapling diversifier index overflow"))?;
         self.sapling_keys.push(SaplingKeyEntry {
             extfvk,
             extsk: Some(extsk),
-            next_diversifier_index: [0u8; 11],
+            next_diversifier_index: *next_index.as_bytes(),
         });
 
         if let Err(err) = self.save() {
@@ -2836,12 +3523,20 @@ impl Wallet {
             hd_meta.next_receive_index
         };
         loop {
+            if idx > MAX_UNHARDENED_HD_INDEX {
+                return Err(WalletError::InvalidData(
+                    "HD key derivation index exhausted",
+                ));
+            }
             let (secret, used_idx) = hd_seed
                 .derive_transparent_key(is_change, idx)
                 .map_err(|_| WalletError::InvalidData("HD transparent key derivation failed"))?;
-            idx = used_idx.checked_add(1).ok_or(WalletError::InvalidData(
-                "HD key derivation index exhausted",
-            ))?;
+            idx = used_idx
+                .checked_add(1)
+                .filter(|&v| v <= MAX_UNHARDENED_HD_INDEX)
+                .ok_or(WalletError::InvalidData(
+                    "HD key derivation index exhausted",
+                ))?;
             let key = WalletKey::from_secret(*secret, true)?;
             if existing.insert(key.key_hash) {
                 if is_change {
@@ -3194,14 +3889,30 @@ impl Wallet {
         for extfvk in sapling {
             msg.write_bytes(&extfvk);
         }
+        // M3: Authenticate imported key set, complete HD public metadata (including derivation
+        // indices, birthday height, and backup flag), and retired seed fingerprints. All of these
+        // fields are invariant across locked saves.
+        msg.write_varint(self.imported_key_hashes.len() as u64);
+        for key_hash in &self.imported_key_hashes {
+            msg.write_bytes(key_hash);
+        }
         match self.hd_meta.as_ref() {
             Some(meta) => {
                 msg.write_u8(1);
                 msg.write_u8(meta.scheme_id);
                 msg.write_bytes(&meta.fingerprint);
+                msg.write_i32_le(meta.birthday_height);
+                msg.write_u32_le(meta.next_receive_index);
+                msg.write_u32_le(meta.next_change_index);
                 msg.write_u8(if meta.has_passphrase { 1 } else { 0 });
+                msg.write_u8(if meta.seed_backed_up { 1 } else { 0 });
             }
             None => msg.write_u8(0),
+        }
+        msg.write_varint(self.retired_hd_fingerprints.len() as u64);
+        for (fp, has_passphrase) in &self.retired_hd_fingerprints {
+            msg.write_bytes(fp);
+            msg.write_u8(if *has_passphrase { 1 } else { 0 });
         }
         msg.write_bytes(nonce);
         let ct_digest = sha256(ciphertext);
@@ -3573,6 +4284,10 @@ impl Wallet {
         self.orphaned_sapling_keys = new_orphaned_sapling;
         self.sidecars_sealed = decoded_sidecars_sealed;
         self.hd_seed = decoded_hd_seed;
+        self.retired_hd_fingerprints = decoded_retired_hd_seeds
+            .iter()
+            .map(|s| (s.fingerprint, s.has_passphrase))
+            .collect();
         self.retired_hd_seeds = decoded_retired_hd_seeds;
         if let (Some(seed), None) = (self.hd_seed.as_ref(), self.hd_meta.as_ref()) {
             // Reconstruct minimal HD metadata if the public index lost hd_meta (L6).
@@ -3892,6 +4607,7 @@ impl Wallet {
                 hd_meta: None,
                 hd_seed: None,
                 retired_hd_seeds: Vec::new(),
+                retired_hd_fingerprints: Vec::new(),
                 sidecars_sealed: false,
                 header_mac: None,
                 integrity_alert: None,
@@ -4191,6 +4907,7 @@ impl Wallet {
 
         let mut imported_key_hashes = BTreeSet::new();
         let mut hd_meta: Option<HdPublicMeta> = None;
+        let mut retired_hd_fingerprints: Vec<([u8; 4], bool)> = Vec::new();
         if version >= 17 {
             let imported_count = decoder.read_varint()?;
             let imported_count = usize::try_from(imported_count)
@@ -4205,6 +4922,14 @@ impl Wallet {
                 let birthday_height = decoder.read_i32_le()?;
                 let next_receive_index = decoder.read_u32_le()?;
                 let next_change_index = decoder.read_u32_le()?;
+                // M3: Reject indices in the BIP-32 hardened bit range (>= 0x8000_0000).
+                if next_receive_index > MAX_UNHARDENED_HD_INDEX
+                    || next_change_index > MAX_UNHARDENED_HD_INDEX
+                {
+                    return Err(WalletError::InvalidData(
+                        "HD derivation index exceeds BIP-32 unhardened range",
+                    ));
+                }
                 let has_passphrase = decoder.read_bool()?;
                 let seed_backed_up = decoder.read_bool()?;
                 hd_meta = Some(HdPublicMeta {
@@ -4216,6 +4941,20 @@ impl Wallet {
                     has_passphrase,
                     seed_backed_up,
                 });
+            }
+            let retired_fp_count = decoder.read_varint()?;
+            let retired_fp_count = usize::try_from(retired_fp_count)
+                .map_err(|_| WalletError::InvalidData("retired HD fingerprint count too large"))?;
+            if retired_fp_count > 64 {
+                return Err(WalletError::InvalidData(
+                    "retired HD fingerprint count exceeds limit",
+                ));
+            }
+            retired_hd_fingerprints.reserve(retired_fp_count);
+            for _ in 0..retired_fp_count {
+                let fp = decoder.read_fixed::<4>()?;
+                let has_passphrase = decoder.read_bool()?;
+                retired_hd_fingerprints.push((fp, has_passphrase));
             }
         }
 
@@ -4287,6 +5026,7 @@ impl Wallet {
             hd_meta,
             hd_seed: None,
             retired_hd_seeds: Vec::new(),
+            retired_hd_fingerprints,
             sidecars_sealed: false,
             header_mac,
             integrity_alert: None,
@@ -4314,9 +5054,20 @@ impl Wallet {
     ) -> Result<Zeroizing<Vec<u8>>, WalletError> {
         let enc_ref = encrypted_override.or(self.encrypted_secrets.as_ref());
         let encrypted_flag = enc_ref.is_some();
+        let effective_mac = header_mac_override.or(self.header_mac);
+        // H1: Legacy pre-0.2.0 encrypted wallets loaded without a v17 header MAC MUST stay in
+        // v16 wire format during locked saves (such as tx tracking or backupwallet) until the
+        // first unlock computes and persists the v17 MAC. This keeps locked saves reloadable by
+        // both 0.2.0 and 0.1.3 while keeping v17 encrypted wallets strictly MAC-required.
+        let write_v17 = !encrypted_flag || effective_mac.is_some();
+        let file_version = if write_v17 {
+            WALLET_FILE_VERSION
+        } else {
+            WALLET_FILE_VERSION_V16
+        };
 
         let mut encoder = Encoder::new();
-        encoder.write_u32_le(WALLET_FILE_VERSION);
+        encoder.write_u32_le(file_version);
         encoder.write_u8(encode_network(self.network));
         encoder.write_i64_le(self.pay_tx_fee_per_kb);
 
@@ -4467,32 +5218,41 @@ impl Wallet {
             encoder.write_var_bytes(label.as_bytes());
         }
 
-        encoder.write_varint(self.imported_key_hashes.len() as u64);
-        for key_hash in &self.imported_key_hashes {
-            encoder.write_bytes(key_hash);
-        }
-        match self.hd_meta.as_ref() {
-            Some(meta) => {
-                encoder.write_u8(1);
-                encoder.write_u8(meta.scheme_id);
-                encoder.write_bytes(&meta.fingerprint);
-                encoder.write_i32_le(meta.birthday_height);
-                encoder.write_u32_le(meta.next_receive_index);
-                encoder.write_u32_le(meta.next_change_index);
-                encoder.write_u8(if meta.has_passphrase { 1 } else { 0 });
-                encoder.write_u8(if meta.seed_backed_up { 1 } else { 0 });
+        if write_v17 {
+            encoder.write_varint(self.imported_key_hashes.len() as u64);
+            for key_hash in &self.imported_key_hashes {
+                encoder.write_bytes(key_hash);
             }
-            None => encoder.write_u8(0),
+            match self.hd_meta.as_ref() {
+                Some(meta) => {
+                    encoder.write_u8(1);
+                    encoder.write_u8(meta.scheme_id);
+                    encoder.write_bytes(&meta.fingerprint);
+                    encoder.write_i32_le(meta.birthday_height);
+                    encoder.write_u32_le(meta.next_receive_index);
+                    encoder.write_u32_le(meta.next_change_index);
+                    encoder.write_u8(if meta.has_passphrase { 1 } else { 0 });
+                    encoder.write_u8(if meta.seed_backed_up { 1 } else { 0 });
+                }
+                None => encoder.write_u8(0),
+            }
+            encoder.write_varint(self.retired_hd_fingerprints.len() as u64);
+            for (fp, has_passphrase) in &self.retired_hd_fingerprints {
+                encoder.write_bytes(fp);
+                encoder.write_u8(if *has_passphrase { 1 } else { 0 });
+            }
         }
 
         encoder.write_var_bytes(secrets_payload);
 
-        match header_mac_override.or(self.header_mac) {
-            Some(mac) => {
-                encoder.write_u8(1);
-                encoder.write_bytes(&mac);
+        if write_v17 {
+            match effective_mac {
+                Some(mac) => {
+                    encoder.write_u8(1);
+                    encoder.write_bytes(&mac);
+                }
+                None => encoder.write_u8(0),
             }
-            None => encoder.write_u8(0),
         }
         Ok(Zeroizing::new(encoder.into_inner()))
     }
@@ -5627,6 +6387,160 @@ pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::
         fs::create_dir_all(parent)?;
     }
     write_private_file_new_in_existing_dir(path, bytes)
+}
+
+struct SecretsBlobMeta {
+    sidecars_sealed: bool,
+    require_header_mac: bool,
+    hd_seed_identity: Option<(u8, [u8; 4])>,
+}
+
+/// Parses the AEAD-authenticated secrets blob metadata (`flags` and active HD seed identity)
+/// without mutating wallet state, so `walletpassphrasechange_with_rekey` enforces the same M1
+/// downgrade and HD-identity guards as `walletpassphrase`.
+fn inspect_secrets_blob_metadata(blob: &[u8]) -> Result<SecretsBlobMeta, WalletError> {
+    let mut decoder = Decoder::new(blob);
+    let version = decoder.read_u32_le()?;
+    if version != WALLET_SECRETS_VERSION_V1 && version != WALLET_SECRETS_VERSION {
+        return Err(WalletError::InvalidData(
+            "unsupported wallet secrets version",
+        ));
+    }
+    let transparent_count = usize::try_from(decoder.read_varint()?)
+        .map_err(|_| WalletError::InvalidData("wallet secrets key count too large"))?;
+    for _ in 0..transparent_count {
+        let _secret = Zeroizing::new(decoder.read_fixed::<32>()?);
+        let _compressed = decoder.read_bool()?;
+    }
+    let sapling_count = usize::try_from(decoder.read_varint()?)
+        .map_err(|_| WalletError::InvalidData("wallet secrets sapling count too large"))?;
+    for _ in 0..sapling_count {
+        let _extsk = Zeroizing::new(decoder.read_fixed::<169>()?);
+    }
+
+    let mut sidecars_sealed = false;
+    let mut require_header_mac = false;
+    let mut hd_seed_identity = None;
+    if version >= WALLET_SECRETS_VERSION {
+        let flags = decoder.read_u8()?;
+        sidecars_sealed = (flags & 0x01) != 0;
+        require_header_mac = (flags & 0x02) != 0;
+        if decoder.read_bool()? {
+            let scheme_id = decoder.read_u8()?;
+            let entropy = Zeroizing::new(decoder.read_var_bytes()?);
+            if !matches!(entropy.len(), 16 | 20 | 24 | 28 | 32) {
+                return Err(WalletError::InvalidData("invalid HD seed entropy length"));
+            }
+            let _seed = Zeroizing::new(decoder.read_fixed::<64>()?);
+            let fp = decoder.read_fixed::<4>()?;
+            let _has_passphrase = decoder.read_bool()?;
+            hd_seed_identity = Some((scheme_id, fp));
+        }
+        let retired_count = usize::try_from(decoder.read_varint()?)
+            .map_err(|_| WalletError::InvalidData("retired HD seed count too large"))?;
+        if retired_count > 64 {
+            return Err(WalletError::InvalidData(
+                "retired HD seed count exceeds limit",
+            ));
+        }
+        for _ in 0..retired_count {
+            let _scheme_id = decoder.read_u8()?;
+            let entropy = Zeroizing::new(decoder.read_var_bytes()?);
+            if !matches!(entropy.len(), 16 | 20 | 24 | 28 | 32) {
+                return Err(WalletError::InvalidData("invalid HD seed entropy length"));
+            }
+            let _seed = Zeroizing::new(decoder.read_fixed::<64>()?);
+            let _fp = decoder.read_fixed::<4>()?;
+            let _has_passphrase = decoder.read_bool()?;
+        }
+    }
+    if !decoder.is_empty() {
+        return Err(WalletError::InvalidData(
+            "wallet secrets blob has trailing bytes",
+        ));
+    }
+    Ok(SecretsBlobMeta {
+        sidecars_sealed,
+        require_header_mac,
+        hd_seed_identity,
+    })
+}
+
+/// Upgrades a decrypted secrets blob (v1 or v2) to v2 with `set_flags` OR'd into its flags byte.
+fn upgrade_secrets_blob_flags(
+    blob: &[u8],
+    set_flags: u8,
+) -> Result<Zeroizing<Vec<u8>>, WalletError> {
+    let mut decoder = Decoder::new(blob);
+    let version = decoder.read_u32_le()?;
+    if version != WALLET_SECRETS_VERSION_V1 && version != WALLET_SECRETS_VERSION {
+        return Err(WalletError::InvalidData(
+            "unsupported wallet secrets version",
+        ));
+    }
+    let transparent_count = usize::try_from(decoder.read_varint()?)
+        .map_err(|_| WalletError::InvalidData("wallet secrets key count too large"))?;
+    for _ in 0..transparent_count {
+        let _secret = Zeroizing::new(decoder.read_fixed::<32>()?);
+        let _compressed = decoder.read_bool()?;
+    }
+    let sapling_count = usize::try_from(decoder.read_varint()?)
+        .map_err(|_| WalletError::InvalidData("wallet secrets sapling count too large"))?;
+    for _ in 0..sapling_count {
+        let _extsk = Zeroizing::new(decoder.read_fixed::<169>()?);
+    }
+    let flags_offset = blob.len().saturating_sub(decoder.remaining());
+    if version == WALLET_SECRETS_VERSION_V1 {
+        if !decoder.is_empty() {
+            return Err(WalletError::InvalidData(
+                "wallet secrets blob has trailing bytes",
+            ));
+        }
+        let mut out = Zeroizing::new(Vec::with_capacity(blob.len() + 3));
+        out.extend_from_slice(&WALLET_SECRETS_VERSION.to_le_bytes());
+        out.extend_from_slice(&blob[4..]);
+        out.push(set_flags);
+        out.push(0); // has_hd_seed = false
+        out.push(0); // retired_count = 0
+        Ok(out)
+    } else {
+        if flags_offset >= blob.len() {
+            return Err(WalletError::InvalidData(
+                "wallet secrets v2 blob missing flags byte",
+            ));
+        }
+        let mut out = Zeroizing::new(blob.to_vec());
+        out[flags_offset] |= set_flags;
+        Ok(out)
+    }
+}
+
+fn ensure_private_backup_dir(dir: &Path) -> Result<(), WalletError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(WalletError::InvalidData(
+                    "backups path must be a real directory (not a symlink)",
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir(dir)?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(WalletError::Io(err)),
+    }
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
@@ -6842,5 +7756,270 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&restore_dir);
+    }
+
+    fn write_legacy_v16_encrypted_wallet_fixture(dir: &Path, pass: &str) -> (String, [u8; 32]) {
+        let mut w = Wallet::load_or_create(dir, Network::Regtest).expect("wallet");
+        w.hd_meta = None;
+        w.hd_seed = None;
+        let addr = w.generate_new_address(true).expect("legacy addr");
+
+        let mut blob = Encoder::new();
+        blob.write_u32_le(WALLET_SECRETS_VERSION_V1);
+        let mut secrets: Vec<([u8; 32], bool)> = Vec::new();
+        for k in &w.keys {
+            secrets.push((k.secret.expect("secret"), k.compressed));
+        }
+        for e in &w.keypool {
+            secrets.push((e.key.secret.expect("secret"), e.key.compressed));
+        }
+        blob.write_varint(secrets.len() as u64);
+        for (s, c) in &secrets {
+            blob.write_bytes(s);
+            blob.write_u8(u8::from(*c));
+        }
+        blob.write_varint(0); // sapling count
+        let blob_bytes = blob.into_inner();
+
+        let (kdf, kek) = new_wallet_kdf(pass).expect("kdf");
+        let dek = crate::crypto_rng::random_array::<32>().expect("dek");
+        let wrapped = wrap_wallet_dek(Network::Regtest, &kek, &dek).expect("wrap");
+        let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
+        crate::crypto_rng::fill_os_random(&mut nonce).expect("nonce");
+        let ct = encrypt_wallet_secrets(Network::Regtest, &dek, &nonce, &blob_bytes)
+            .expect("encrypt v1 blob");
+        let enc = WalletEncryptedSecrets {
+            kdf,
+            wrapped_dek: Some(wrapped),
+            nonce,
+            ciphertext: ct.clone(),
+        };
+        w.header_mac = None;
+        let v16 = w
+            .encode_wallet_file_bytes(Some(&enc), Some(nonce), &ct, None)
+            .expect("encode v16");
+        assert_eq!(u32::from_le_bytes(v16[0..4].try_into().unwrap()), 16);
+        let path = w.path.clone();
+        drop(w);
+        fs::write(&path, &*v16).expect("write v16");
+        (addr, *dek)
+    }
+
+    #[test]
+    fn legacy_v16_encrypted_wallet_locked_saves_and_first_unlock_upgrade() {
+        let dir = temp_data_dir("fluxd-wallet-v16-upgrade");
+        fs::create_dir_all(&dir).unwrap();
+        let (addr, dek) = write_legacy_v16_encrypted_wallet_fixture(&dir, "legacy-pass-0.1.3");
+
+        // Plant a legacy 0.1.3-style sealed pq_vault.json (encrypted secrets, no MAC).
+        let mut pq = crate::pq_vault::PqVaultStore::generate_new().unwrap();
+        let _ = pq
+            .allocate_deterministic_single(Network::Regtest, 1)
+            .unwrap();
+        pq.seal_secrets_with_key(Network::Regtest, &dek).unwrap();
+        pq.integrity_mac_hex = None;
+        pq.save(&dir).unwrap();
+
+        // 1. Load v16 encrypted wallet and perform routine locked saves + backup.
+        let mut w = Wallet::load_or_create(&dir, Network::Regtest).expect("load v16");
+        assert!(w.is_encrypted());
+        assert!(w.header_mac.is_none());
+        w.record_txids([[0x11u8; 32]]).expect("locked record_txids");
+        w.set_pay_tx_fee_per_kb(1234).expect("locked set fee");
+        let bak = dir.join("locked-backup.dat");
+        w.backup_to(&bak).expect("locked backup_to");
+        let on_disk = fs::read(dir.join(WALLET_FILE_NAME)).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(on_disk[0..4].try_into().unwrap()),
+            16,
+            "locked saves on legacy pre-v17 encrypted wallet must stay v16"
+        );
+        drop(w);
+
+        // 2. Reload BOTH wallet.dat and the backup cleanly before unlock.
+        let bdir = temp_data_dir("fluxd-wallet-v16-upgrade-bak");
+        fs::create_dir_all(&bdir).unwrap();
+        fs::copy(&bak, bdir.join(WALLET_FILE_NAME)).unwrap();
+        assert!(Wallet::load_or_create(&bdir, Network::Regtest).is_ok());
+
+        // 3. First unlock upgrades wallet.dat to v17 + header_mac + sidecars_sealed and MACs pq_vault.json.
+        let mut w = Wallet::load_or_create(&dir, Network::Regtest).expect("reload v16");
+        w.walletpassphrase("legacy-pass-0.1.3", 600)
+            .expect("first unlock");
+        assert!(w.header_mac.is_some());
+        assert!(w.sidecars_sealed());
+        assert!(w.dump_wif_for_address(&addr).unwrap().is_some());
+        let upgraded_disk = fs::read(dir.join(WALLET_FILE_NAME)).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(upgraded_disk[0..4].try_into().unwrap()),
+            WALLET_FILE_VERSION
+        );
+        let pq_after = crate::pq_vault::PqVaultStore::load(&dir).unwrap().unwrap();
+        assert!(pq_after.integrity_mac_hex.is_some());
+        drop(w);
+
+        // 4. Subsequent plaintext sidecar downgrade is now caught and raises integrity_alert on unlock.
+        let evil = crate::pq_vault::PqVaultStore::generate_new().unwrap();
+        evil.save(&dir).unwrap();
+        let mut w2 = Wallet::load_or_create(&dir, Network::Regtest).expect("reload v17");
+        w2.walletpassphrase("legacy-pass-0.1.3", 600)
+            .expect("unlock surfaces sidecar alert");
+        assert!(w2.integrity_alert().is_some());
+        assert!(w2.generate_new_address(true).is_err());
+        assert!(crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&dir, &w2).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bdir);
+    }
+
+    #[test]
+    fn passphrase_change_blocks_v16_downgrade_sidecar_downgrade_and_skips_corrupt_bak() {
+        let dir = temp_data_dir("fluxd-wallet-m1-rekey-guards");
+        fs::create_dir_all(&dir).unwrap();
+        let mut w = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        let _ = w.generate_new_address(true).unwrap();
+        let _ = w.generate_new_sapling_address_bytes().unwrap();
+        w.encryptwallet("victim-passphrase-1").unwrap();
+        w.walletpassphrase("victim-passphrase-1", 600).unwrap();
+        let mut pq = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&dir, &w).unwrap();
+        let _ = pq
+            .allocate_deterministic_single(Network::Regtest, 1)
+            .unwrap();
+        pq.save_with_wallet(&dir, &w).unwrap();
+        w.walletlock().unwrap();
+        let orig_wallet_bytes = fs::read(&w.path).unwrap();
+        let orig_pq_bytes = fs::read(crate::pq_vault::PqVaultStore::path_for(&dir)).unwrap();
+        drop(w);
+
+        // 1. Downgrade v17 -> v16 (strip MAC + tamper sapling viewing key):
+        //    BOTH fast passphrase change AND full DEK rotation MUST refuse.
+        let mut t = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        let attacker_extsk = ExtendedSpendingKey::master(&[0x66u8; 32]).to_bytes();
+        t.sapling_keys[0].extfvk = sapling_extfvk_from_extsk(&attacker_extsk).unwrap();
+        let ct = t.encrypted_secrets.as_ref().unwrap().ciphertext.clone();
+        t.header_mac = None;
+        let v16 = t.encode_wallet_file_bytes(None, None, &ct, None).unwrap();
+        assert_eq!(u32::from_le_bytes(v16[0..4].try_into().unwrap()), 16);
+        let path = t.path.clone();
+        drop(t);
+        fs::write(&path, &*v16).unwrap();
+
+        let mut victim = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        assert!(victim
+            .walletpassphrasechange("victim-passphrase-1", "victim-passphrase-2")
+            .is_err());
+        assert!(victim.integrity_alert().is_some());
+        let mut victim_fresh = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        assert!(victim_fresh
+            .walletpassphrasechange_with_rekey("victim-passphrase-1", "victim-passphrase-2", true)
+            .is_err());
+        assert!(victim_fresh.integrity_alert().is_some());
+
+        // Restore genuine v17 wallet.dat.
+        fs::write(&path, &orig_wallet_bytes).unwrap();
+
+        // 2. Plant plaintext pq_vault.json on sealed v17 wallet: full DEK rotation MUST refuse
+        //    instead of sealing/laundering the attacker sidecar.
+        let evil_pq = crate::pq_vault::PqVaultStore::generate_new().unwrap();
+        evil_pq.save(&dir).unwrap();
+        let mut v2 = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        assert!(v2
+            .walletpassphrasechange_with_rekey("victim-passphrase-1", "victim-passphrase-2", true)
+            .is_err());
+        assert!(v2.integrity_alert().is_some());
+
+        // Restore genuine sealed pq_vault.json and add a corrupt .bak.* file:
+        // full DEK rotation MUST skip the corrupt backup and succeed on live files.
+        fs::write(
+            crate::pq_vault::PqVaultStore::path_for(&dir),
+            &orig_pq_bytes,
+        )
+        .unwrap();
+        fs::write(dir.join("pq_vault.json.bak.1700000999"), b"{not valid json").unwrap();
+        let mut v3 = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        v3.walletpassphrasechange_with_rekey("victim-passphrase-1", "victim-passphrase-2", true)
+            .expect("live DEK rotation succeeds despite corrupt .bak.*");
+        v3.walletpassphrase("victim-passphrase-2", 600)
+            .expect("unlock after rekey");
+        assert!(crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&dir, &v3).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hd_index_tampering_caught_by_mac_and_hardened_index_rejected() {
+        let dir = temp_data_dir("fluxd-wallet-m3-hd-index");
+        fs::create_dir_all(&dir).unwrap();
+        let mut w = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        w.encryptwallet("strong-m3-passphrase-1").unwrap();
+        // Locked confirm_hd_seed_backup must fail so seed_backed_up remains MAC-authenticated.
+        assert!(matches!(
+            w.confirm_hd_seed_backup(),
+            Err(WalletError::WalletLocked)
+        ));
+        let path = w.path.clone();
+        drop(w);
+
+        // Tamper hd_meta.next_receive_index without modifying ciphertext -> MAC must reject.
+        let mut t = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        t.hd_meta.as_mut().unwrap().next_receive_index = 5_000_000;
+        let ct = t.encrypted_secrets.as_ref().unwrap().ciphertext.clone();
+        let bytes = t.encode_wallet_file_bytes(None, None, &ct, None).unwrap();
+        drop(t);
+        fs::write(&path, &*bytes).unwrap();
+
+        let mut v = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        assert!(v.walletpassphrase("strong-m3-passphrase-1", 600).is_err());
+        assert!(v.integrity_alert().is_some());
+
+        // Setting next_receive_index into the hardened bit range must fail decode immediately.
+        let mut t2 = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        t2.hd_meta.as_mut().unwrap().next_receive_index = 0x8000_0000;
+        let ct2 = t2.encrypted_secrets.as_ref().unwrap().ciphertext.clone();
+        let bytes2 = t2.encode_wallet_file_bytes(None, None, &ct2, None).unwrap();
+        drop(t2);
+        assert!(Wallet::decode(&path, Network::Regtest, &bytes2).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_guards_sapling_creates_backup_and_hd_sapling_derives_with_imported_key() {
+        let dir = temp_data_dir("fluxd-wallet-m4-sapling-guard");
+        fs::create_dir_all(&dir).unwrap();
+        let mut w = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        // Import an external Sapling key BEFORE generating a z-address: HD Sapling account 0
+        // must still be derived and used as the primary z-address key.
+        let external_extsk = ExtendedSpendingKey::master(&[0x55u8; 32]).to_bytes();
+        w.import_sapling_extsk(external_extsk).unwrap();
+        let hd_z = w.generate_new_sapling_address_bytes().unwrap();
+        let expected_hd_extsk = w.hd_seed.as_ref().unwrap().derive_sapling_extsk(0).unwrap();
+        assert_eq!(
+            w.sapling_extsk_for_address(&hd_z).unwrap(),
+            Some(*expected_hd_extsk),
+            "HD wallet must derive ZIP-32 Sapling account 0 even when an imported Sapling key exists"
+        );
+
+        // Non-forced restore must refuse a wallet that only has Sapling keys.
+        const ABANDON_ART: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        assert!(w
+            .restore_from_hd_mnemonic(ABANDON_ART, "", 0, 20, false)
+            .is_err());
+
+        // Forced restore writes an atomic 0600 pre-restore backup before replacing.
+        let summary = w
+            .restore_from_hd_mnemonic(ABANDON_ART, "", 0, 20, true)
+            .expect("forced restore");
+        let bak_path = PathBuf::from(summary.backup_path.expect("pre-restore backup path"));
+        assert!(bak_path.exists());
+        let restored_from_bak_dir = temp_data_dir("fluxd-wallet-m4-pre-restore-verify");
+        fs::create_dir_all(&restored_from_bak_dir).unwrap();
+        fs::copy(&bak_path, restored_from_bak_dir.join(WALLET_FILE_NAME)).unwrap();
+        let old_wallet =
+            Wallet::load_or_create(&restored_from_bak_dir, Network::Regtest).expect("load backup");
+        assert!(old_wallet.sapling_address_is_mine(&hd_z).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&restored_from_bak_dir);
     }
 }

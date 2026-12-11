@@ -2491,10 +2491,20 @@ fn input_paste_checked(kind: InputKind, buf: &mut String, text: &str) -> Result<
         buf.push_str(trimmed);
         return Ok(trimmed.len());
     }
+    // L4: Strip line breaks from pasted passphrases so clipboard newlines from password managers
+    // are never silently converted into trailing spaces.
+    let text = if kind == InputKind::Passphrase {
+        text.trim_end_matches(&['\r', '\n'][..])
+    } else {
+        text
+    };
     let mut inserted = 0usize;
     let mut in_break = false;
     for raw in text.chars() {
         let is_break = matches!(raw, '\r' | '\n' | '\t');
+        if kind == InputKind::Passphrase && is_break {
+            continue;
+        }
         if is_break && in_break {
             continue;
         }
@@ -3374,7 +3384,12 @@ fn modal_cycle_focus(state: &mut TuiState) {
             state.hd_seed_verify_form.focus = (state.hd_seed_verify_form.focus + 1) % 2;
         }
         Some(WalletModal::HdRestore) => {
-            state.hd_restore_form.focus = (state.hd_restore_form.focus + 1) % 3;
+            let fields = if state.hd_restore_form.confirm_overwrite {
+                5
+            } else {
+                4
+            };
+            state.hd_restore_form.focus = (state.hd_restore_form.focus + 1) % fields;
         }
         _ => {}
     }
@@ -3412,7 +3427,12 @@ fn modal_focus_field(state: &mut TuiState, index: u8) {
             state.hd_seed_verify_form.focus = index.min(1);
         }
         Some(WalletModal::HdRestore) => {
-            state.hd_restore_form.focus = index.min(2);
+            let max_idx = if state.hd_restore_form.confirm_overwrite {
+                4
+            } else {
+                3
+            };
+            state.hd_restore_form.focus = index.min(max_idx);
         }
         _ => {}
     }
@@ -5478,38 +5498,42 @@ fn submit_wallet_unlock(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
         state.wallet_status = Some("Enter your wallet passphrase.".to_string());
         return;
     }
-    let res = match ops.wallet.lock() {
-        Ok(mut guard) => {
-            let r = guard.walletpassphrase(&pass, timeout);
-            if r.is_ok() {
-                state.wallet_hd_meta = guard.hd_meta().cloned();
-                state.wallet_integrity_alert = guard.integrity_alert().map(ToString::to_string);
-            } else {
-                state.wallet_integrity_alert = guard.integrity_alert().map(ToString::to_string);
-            }
-            r
-        }
-        Err(_) => {
-            drop(pass);
-            state.hd_unlock_form.clear();
-            state.wallet_status = Some("Wallet lock poisoned.".to_string());
-            return;
-        }
-    };
+    // L6 + M2 + M7: Use the shared RPC/TUI unlock path so strict lock order, automatic relock
+    // timer, legacy v17/sidecar upgrade, and sealed sidecar downgrade alerts all apply identically.
+    let res = crate::rpc::unlock_wallet_with_sidecar_checks(ops.wallet, &pass, timeout);
     drop(pass);
     state.hd_unlock_form.clear();
+    if let Ok(_pq_lock) = crate::pq_vault::pq_vault_lock().lock() {
+        if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
+            if let Ok(guard) = ops.wallet.lock() {
+                let active_fp = guard.hd_fingerprint_hex();
+                let coverage = crate::rpc::inspect_sidecar_seed_coverage(
+                    &guard.data_dir(),
+                    active_fp.as_deref(),
+                );
+                state.wallet_hd_meta = guard.hd_meta().cloned();
+                state.wallet_retired_seeds = Some(guard.retired_hd_seed_count());
+                state.wallet_integrity_alert = guard.integrity_alert().map(ToString::to_string);
+                state.wallet_sidecar_coverage = Some(coverage);
+            }
+        }
+    }
     match res {
         Ok((until, _gen)) => {
             state.wallet_unlocked_until = Some(until);
             state.wallet_modal = None;
             state.wallet_force_refresh = true;
-            state.toast(
-                ToastTone::Success,
-                format!("Wallet unlocked for {timeout}s"),
-            );
+            if let Some(alert) = state.wallet_integrity_alert.clone() {
+                state.toast(ToastTone::Error, format!("INTEGRITY ALERT: {alert}"));
+            } else {
+                state.toast(
+                    ToastTone::Success,
+                    format!("Wallet unlocked for {timeout}s"),
+                );
+            }
         }
         Err(err) => {
-            state.wallet_status = Some(format!("Unlock failed: {err}"));
+            state.wallet_status = Some(format!("Unlock failed: {}", err.message()));
         }
     }
 }
@@ -5539,6 +5563,13 @@ fn submit_hd_restore(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
         .trim()
         .parse::<u32>()
         .unwrap_or(0) as i32;
+    let gap_limit: u32 = state
+        .hd_restore_form
+        .gap_limit
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(crate::hd_wallet::DEFAULT_HD_GAP_LIMIT)
+        .clamp(1, crate::hd_wallet::MAX_HD_GAP_LIMIT);
     if mnemonic.is_empty() {
         state.wallet_status = Some("Paste or type your 12- to 24-word BIP-39 phrase.".to_string());
         return;
@@ -5551,81 +5582,67 @@ fn submit_hd_restore(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
         .wallet
         .lock()
         .ok()
-        .is_some_and(|g| g.key_count() > 0 || g.tx_count() > 0 || g.sapling_note_count() > 0);
-    if has_existing_data && !state.hd_restore_form.confirm_overwrite {
+        .is_some_and(|g| g.has_populated_state());
+    // M4: Require typing RESTORE explicitly before replacing any populated wallet/sidecar state.
+    if has_existing_data && state.hd_restore_form.confirm_text.trim() != "RESTORE" {
         state.hd_restore_form.confirm_overwrite = true;
+        state.hd_restore_form.focus = 4;
         state.wallet_status = Some(
-            "Wallet already has keys/history. Press Enter again to confirm replacing with this seed."
+            "Wallet already has keys, history, or sidecars. A 0600 pre-restore backup will be saved first; type RESTORE below to confirm."
                 .to_string(),
         );
         return;
     }
 
-    let restore_res = (|| -> Result<crate::wallet::HdRestoreSummary, String> {
-        let _pq_lock = crate::pq_vault::pq_vault_lock()
-            .lock()
-            .map_err(|_| "pq vault lock poisoned".to_string())?;
-        let _ssp_lock = crate::ssp::ssp_vault_lock()
-            .lock()
-            .map_err(|_| "ssp vault lock poisoned".to_string())?;
-        let mut guard = ops
-            .wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?;
-        let summary = guard
-            .restore_from_hd_mnemonic(
-                &mnemonic,
-                &passphrase,
-                birthday,
-                crate::hd_wallet::DEFAULT_HD_GAP_LIMIT,
-                true,
-            )
-            .map_err(|e| e.to_string())?;
-        state.wallet_hd_meta = guard.hd_meta().cloned();
-        Ok(summary)
-    })();
+    let restore_res = crate::rpc::restore_hd_wallet_with_gap_discovery(
+        ops.chainstate,
+        ops.wallet,
+        &mnemonic,
+        &passphrase,
+        birthday,
+        gap_limit,
+        true,
+    );
     drop(mnemonic);
     drop(passphrase);
     state.hd_restore_form.clear();
 
-    match restore_res {
-        Ok(summary) => {
-            // Rescan transparent address index and Sapling notes from birthday height.
-            if let Ok(scripts) = ops
-                .wallet
-                .lock()
-                .map_err(|_| ())
-                .and_then(|g| g.all_script_pubkeys_including_watchonly().map_err(|_| ()))
-            {
-                let mut txids = BTreeSet::new();
-                for spk in &scripts {
-                    let mut visitor = |d: fluxd_chainstate::address_deltas::AddressDeltaEntry| {
-                        if d.height >= summary.birthday_height.max(0) as u32 {
-                            txids.insert(d.txid);
-                        }
-                        Ok(())
-                    };
-                    let _ = ops.chainstate.for_each_address_delta(spk, &mut visitor);
-                }
-                if let Ok(mut guard) = ops.wallet.lock() {
-                    if !txids.is_empty() {
-                        let _ = guard.record_txids(txids);
-                    }
-                    let _ = guard.sync_sapling_notes(ops.chainstate);
-                }
+    if let Ok(_pq_lock) = crate::pq_vault::pq_vault_lock().lock() {
+        if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
+            if let Ok(guard) = ops.wallet.lock() {
+                let active_fp = guard.hd_fingerprint_hex();
+                let coverage = crate::rpc::inspect_sidecar_seed_coverage(
+                    &guard.data_dir(),
+                    active_fp.as_deref(),
+                );
+                state.wallet_hd_meta = guard.hd_meta().cloned();
+                state.wallet_retired_seeds = Some(guard.retired_hd_seed_count());
+                state.wallet_sidecar_coverage = Some(coverage);
             }
+        }
+    }
+
+    match restore_res {
+        Ok(report) => {
+            let summary = report.summary;
             state.wallet_modal = None;
             state.wallet_force_refresh = true;
-            state.toast(
-                ToastTone::Success,
-                format!(
-                    "Restored HD wallet fp:{} ({} recv + {} change + Sapling)",
-                    summary.fingerprint, summary.receive_keys_derived, summary.change_keys_derived
-                ),
+            let mut msg = format!(
+                "Restored HD wallet fp:{} ({} recv + {} change + Sapling)",
+                summary.fingerprint, summary.receive_keys_derived, summary.change_keys_derived
             );
+            if let Some(bak) = summary.backup_path {
+                msg.push_str(&format!(" · prior backup saved: {bak}"));
+            }
+            if !report.warnings.is_empty() {
+                state.wallet_status = Some(report.warnings.join(" "));
+                state.toast(ToastTone::Warning, msg);
+            } else {
+                state.toast(ToastTone::Success, msg);
+            }
         }
         Err(err) => {
-            state.wallet_status = Some(format!("Restore failed: {err}"));
+            state.wallet_status = Some(format!("Restore failed: {}", err.message()));
         }
     }
 }
@@ -5652,30 +5669,19 @@ fn submit_wallet_backup(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             Some("Enter a plain filename (no slashes or '..'); saved inside backups/.".to_string());
         return;
     }
-    let backups_dir = state.data_dir.join("backups");
-    if let Err(err) = fs::create_dir_all(&backups_dir) {
-        state.wallet_status = Some(format!("Failed to create backups directory: {err}"));
-        return;
-    }
-    let dest = backups_dir.join(&name);
-    let res = match ops.wallet.lock() {
-        Ok(mut guard) => guard.backup_to(&dest),
-        Err(_) => {
-            state.wallet_status = Some("Wallet lock poisoned.".to_string());
-            return;
-        }
-    };
-    match res {
-        Ok(()) => {
+    // L6: Share the exact RPC backup path so coin_control.json, PQ/SSP/timelock sidecars, and
+    // pq_vault.json.bak.* files are backed up atomically alongside wallet.dat.
+    match crate::rpc::backup_wallet_with_sidecars(ops.wallet, &name, None) {
+        Ok(resolved) => {
             state.hd_backup_form.filename.clear();
             state.wallet_modal = None;
             state.toast(
                 ToastTone::Success,
-                format!("Saved 0600 backup to backups/{name}"),
+                format!("Saved 0600 backup (+ sidecars) to {}", resolved.display()),
             );
         }
         Err(err) => {
-            state.wallet_status = Some(format!("Backup failed: {err}"));
+            state.wallet_status = Some(format!("Backup failed: {}", err.message()));
         }
     }
 }
@@ -6196,6 +6202,8 @@ struct WalletHdRestoreForm {
     mnemonic: Zeroizing<String>,
     passphrase: Zeroizing<String>,
     birthday: String,
+    gap_limit: String,
+    confirm_text: String,
     focus: u8,
     confirm_overwrite: bool,
 }
@@ -6206,6 +6214,8 @@ impl Default for WalletHdRestoreForm {
             mnemonic: Zeroizing::new(String::new()),
             passphrase: Zeroizing::new(String::new()),
             birthday: "0".to_string(),
+            gap_limit: crate::hd_wallet::DEFAULT_HD_GAP_LIMIT.to_string(),
+            confirm_text: String::new(),
             focus: 0,
             confirm_overwrite: false,
         }
@@ -6217,6 +6227,8 @@ impl WalletHdRestoreForm {
         self.mnemonic.zeroize();
         self.passphrase.zeroize();
         self.birthday = "0".to_string();
+        self.gap_limit = crate::hd_wallet::DEFAULT_HD_GAP_LIMIT.to_string();
+        self.confirm_text.clear();
         self.focus = 0;
         self.confirm_overwrite = false;
     }
@@ -7510,6 +7522,8 @@ struct TuiState {
     pq_seed_confirm_rotate: bool,
     wallet_hd_meta: Option<crate::hd_wallet::HdPublicMeta>,
     wallet_imported_keys: Option<usize>,
+    wallet_retired_seeds: Option<usize>,
+    wallet_sidecar_coverage: Option<crate::rpc::SidecarSeedCoverage>,
     wallet_integrity_alert: Option<String>,
     hd_seed_revealed: bool,
     hd_seed_words: Zeroizing<String>,
@@ -7673,6 +7687,8 @@ impl TuiState {
             pq_seed_confirm_rotate: false,
             wallet_hd_meta: None,
             wallet_imported_keys: None,
+            wallet_retired_seeds: None,
+            wallet_sidecar_coverage: None,
             wallet_integrity_alert: None,
             hd_seed_revealed: false,
             hd_seed_words: Zeroizing::new(String::new()),
@@ -7820,7 +7836,9 @@ impl TuiState {
             Layer::Wallet(WalletModal::HdRestore) => Some(match self.hd_restore_form.focus {
                 0 => (InputKind::Seed, &mut *self.hd_restore_form.mnemonic),
                 1 => (InputKind::Passphrase, &mut *self.hd_restore_form.passphrase),
-                _ => (InputKind::Amount, &mut self.hd_restore_form.birthday),
+                2 => (InputKind::Amount, &mut self.hd_restore_form.birthday),
+                3 => (InputKind::Amount, &mut self.hd_restore_form.gap_limit),
+                _ => (InputKind::Confirm, &mut self.hd_restore_form.confirm_text),
             }),
             Layer::Wallet(WalletModal::BackupFile) => {
                 Some((InputKind::Label, &mut self.hd_backup_form.filename))
@@ -8804,10 +8822,14 @@ impl TuiState {
         &mut self,
         hd_meta: Option<crate::hd_wallet::HdPublicMeta>,
         imported_keys: Option<usize>,
+        retired_seeds: Option<usize>,
+        sidecar_coverage: Option<crate::rpc::SidecarSeedCoverage>,
         integrity_alert: Option<String>,
     ) {
         self.wallet_hd_meta = hd_meta;
         self.wallet_imported_keys = imported_keys;
+        self.wallet_retired_seeds = retired_seeds;
+        self.wallet_sidecar_coverage = sidecar_coverage;
         self.wallet_integrity_alert = integrity_alert;
     }
 
@@ -9263,7 +9285,7 @@ fn wallet_ops_for<'a>(
         fee_estimator: runtime.fee_estimator.as_ref(),
         tx_confirm_target: runtime.tx_confirm_target,
         mempool_flags: flags,
-        wallet: runtime.wallet.as_ref(),
+        wallet: &runtime.wallet,
         chain_params,
         tx_announce: &runtime.tx_announce,
     })
@@ -9624,27 +9646,44 @@ pub fn run_tui(
                             state.watchtower_snapshot = Some(wt);
                         }
 
-                        let (wallet_snapshot, hd_snapshot) = match runtime.wallet.lock() {
-                            Ok(mut guard) => (
-                                (
-                                    Some(guard.is_encrypted()),
-                                    Some(guard.unlocked_until()),
-                                    Some(guard.key_count()),
-                                    Some(guard.keypool_size()),
-                                    Some(guard.tx_count()),
-                                    Some(guard.pay_tx_fee_per_kb()),
-                                    Some(guard.has_sapling_keys()),
+                        let (wallet_snapshot, hd_snapshot) = {
+                            let _pq_lock = crate::pq_vault::pq_vault_lock().try_lock().ok();
+                            let _ssp_lock = crate::ssp::ssp_vault_lock().try_lock().ok();
+                            match runtime.wallet.lock() {
+                                Ok(mut guard) => {
+                                    let active_fp = guard.hd_fingerprint_hex();
+                                    let coverage = if _pq_lock.is_some() && _ssp_lock.is_some() {
+                                        Some(crate::rpc::inspect_sidecar_seed_coverage(
+                                            &guard.data_dir(),
+                                            active_fp.as_deref(),
+                                        ))
+                                    } else {
+                                        state.wallet_sidecar_coverage.clone()
+                                    };
+                                    (
+                                        (
+                                            Some(guard.is_encrypted()),
+                                            Some(guard.unlocked_until()),
+                                            Some(guard.key_count()),
+                                            Some(guard.keypool_size()),
+                                            Some(guard.tx_count()),
+                                            Some(guard.pay_tx_fee_per_kb()),
+                                            Some(guard.has_sapling_keys()),
+                                        ),
+                                        (
+                                            guard.hd_meta().cloned(),
+                                            Some(guard.imported_key_count()),
+                                            Some(guard.retired_hd_seed_count()),
+                                            coverage,
+                                            guard.integrity_alert().map(ToString::to_string),
+                                        ),
+                                    )
+                                }
+                                Err(_) => (
+                                    (None, None, None, None, None, None, None),
+                                    (None, None, None, None, None),
                                 ),
-                                (
-                                    guard.hd_meta().cloned(),
-                                    Some(guard.imported_key_count()),
-                                    guard.integrity_alert().map(ToString::to_string),
-                                ),
-                            ),
-                            Err(_) => (
-                                (None, None, None, None, None, None, None),
-                                (None, None, None),
-                            ),
+                            }
                         };
                         state.update_wallet(
                             wallet_snapshot.0,
@@ -9655,13 +9694,19 @@ pub fn run_tui(
                             wallet_snapshot.5,
                             wallet_snapshot.6,
                         );
-                        state.update_wallet_hd(hd_snapshot.0, hd_snapshot.1, hd_snapshot.2);
+                        state.update_wallet_hd(
+                            hd_snapshot.0,
+                            hd_snapshot.1,
+                            hd_snapshot.2,
+                            hd_snapshot.3,
+                            hd_snapshot.4,
+                        );
                     }
                     Err(err) => {
                         state.update_error(err);
                         state.update_orphans(None, None);
                         state.update_wallet(None, None, None, None, None, None, None);
-                        state.update_wallet_hd(None, None, None);
+                        state.update_wallet_hd(None, None, None, None, None);
                     }
                 }
             }
@@ -10797,7 +10842,7 @@ struct InProcessWalletOps<'a> {
     fee_estimator: &'a Mutex<FeeEstimator>,
     tx_confirm_target: u32,
     mempool_flags: &'a ValidationFlags,
-    wallet: &'a Mutex<Wallet>,
+    wallet: &'a Arc<Mutex<Wallet>>,
     chain_params: &'a ChainParams,
     tx_announce: &'a broadcast::Sender<Hash256>,
 }
@@ -18286,16 +18331,24 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
                 0 => String::new(),
                 n => format!(" · {n} imported"),
             };
+            let retired_suffix = match state.wallet_retired_seeds.unwrap_or(0) {
+                0 => String::new(),
+                n => format!(" · {n} retired seed(s)"),
+            };
             let fp_display = if state.privacy_mode {
                 "••••••••".to_string()
             } else {
                 meta.fingerprint_hex()
             };
-            vec![
-                Span::styled(format!("BIP-39 24-Word · fp:{fp_display} · "), style_text()),
+            let mut spans = vec![
+                Span::styled(format!("BIP-39 HD · fp:{fp_display} · "), style_text()),
                 Span::styled(backup_txt, backup_style),
                 Span::styled(imported_suffix, style_muted()),
-            ]
+            ];
+            if !retired_suffix.is_empty() {
+                spans.push(Span::styled(retired_suffix, style_warn()));
+            }
+            spans
         } else {
             vec![Span::styled("Legacy non-HD wallet", style_muted())]
         };
@@ -19189,9 +19242,16 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         Some(_) => ("◐ WAITING FOR PHONE SCAN", style_warn()),
     };
 
+    let sidecar_unverified = state.wallet_encrypted == Some(true)
+        && state.wallet_unlocked_until.unwrap_or(0) <= unix_seconds();
+    let ssp_title = if sidecar_unverified && vault.is_some() {
+        format!("{WALLET_MODE_SSP} (unverified while locked)")
+    } else {
+        WALLET_MODE_SSP.to_string()
+    };
     let [summary_area, lower] =
         Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).areas(area);
-    let block = panel_block_accent(WALLET_MODE_SSP, theme.accent);
+    let block = panel_block_accent(&ssp_title, theme.accent);
     let inner = block.inner(summary_area);
     frame.render_widget(block, summary_area);
     if inner.width >= 20 && inner.height > 0 {
@@ -19769,9 +19829,16 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     });
     let selected_archived = selected.as_ref().is_some_and(|record| record.archived);
 
+    let pq_unverified = state.wallet_encrypted == Some(true)
+        && state.wallet_unlocked_until.unwrap_or(0) <= unix_seconds();
+    let pq_title = if pq_unverified && state.pq_vault.is_some() {
+        format!("{WALLET_MODE_PQ} (unverified while locked)")
+    } else {
+        WALLET_MODE_PQ.to_string()
+    };
     let [summary_area, lower] =
         Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).areas(area);
-    let block = panel_block_accent(WALLET_MODE_PQ, theme.violet);
+    let block = panel_block_accent(&pq_title, theme.violet);
     let inner = block.inner(summary_area);
     frame.render_widget(block, summary_area);
     if inner.width >= 20 && inner.height > 0 {
@@ -21298,13 +21365,16 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let confirming = state.pq_seed_confirm_rotate;
     let (title, accent) = if !revealed {
         (
-            "⚠ Post Quantum Master Seed · Security Warning",
+            "⚠ Post Quantum Vault Sub-Seed · Security Warning",
             theme.danger,
         )
     } else if confirming {
-        ("⚠ Confirm New Post Quantum Seed", theme.danger)
+        ("⚠ Confirm New Post Quantum Sub-Seed", theme.danger)
     } else {
-        ("Post Quantum Master Seed (24-word BIP-39)", theme.warning)
+        (
+            "Post Quantum Vault Sub-Seed (24-word BIP-39)",
+            theme.warning,
+        )
     };
     let (width, height) = modal_dimensions(frame.area(), 92, 22);
     let inner = begin_modal(frame, state, title, accent, width, height, false);
@@ -21324,7 +21394,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 
     if !revealed {
         lines.push(Line::from(Span::styled(
-            "STOP. Read this before revealing your private master seed.",
+            "STOP. Read this before revealing your Post Quantum Vault sub-seed (distinct from your unified wallet seed).",
             style_error(),
         )));
         lines.push(Line::raw(""));
@@ -21675,39 +21745,71 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         return;
     }
 
+    let revealed_word_count = state.hd_seed_words.split_whitespace().count();
+    let word_count_label = if revealed_word_count >= 12 {
+        format!("{revealed_word_count}-Word")
+    } else {
+        "BIP-39".to_string()
+    };
     let (title, accent) = if !is_encrypted {
-        ("Encrypt Wallet Before Seed Backup", theme.warning)
+        (
+            "Encrypt Wallet Before Seed Backup".to_string(),
+            theme.warning,
+        )
     } else if !is_unlocked {
-        ("Wallet Locked · Unlock to View 24-Word Seed", theme.warning)
+        (
+            "Wallet Locked · Unlock to View Recovery Seed".to_string(),
+            theme.warning,
+        )
     } else if !state.hd_seed_revealed {
         (
-            "⚠ Unified 24-Word Wallet Seed · Security Gate",
+            "⚠ Unified Wallet Recovery Seed · Security Gate".to_string(),
             theme.danger,
         )
     } else {
-        ("Unified 24-Word Wallet Seed (BIP-39)", theme.warning)
+        (
+            format!("Unified {word_count_label} Wallet Seed (BIP-39)"),
+            theme.warning,
+        )
     };
-    let (width, height) = modal_dimensions(frame.area(), 92, 22);
-    let inner = begin_modal(frame, state, title, accent, width, height, false);
+    let (width, height) = modal_dimensions(frame.area(), 92, 23);
+    let inner = begin_modal(frame, state, &title, accent, width, height, false);
     if inner.width < 24 || inner.height < 4 {
         return;
     }
     let [body, actions] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    let pq_covered = state
+        .wallet_sidecar_coverage
+        .as_ref()
+        .is_none_or(|c| c.pq_covered);
+    let ssp_covered = state
+        .wallet_sidecar_coverage
+        .as_ref()
+        .is_none_or(|c| c.ssp_covered);
+    let retired_count = state.wallet_retired_seeds.unwrap_or(0);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let buttons: Vec<(&str, UiButtonAction, PillTone)> = if !is_encrypted {
         lines.push(Line::from(Span::styled(
-            "Encrypt your wallet before writing down your 24-word recovery seed.",
+            "Encrypt your wallet before writing down your recovery seed.",
             style_warn(),
         )));
         lines.push(Line::raw(""));
         for text in [
-            "• Encrypting rotates pre-encryption plaintext seeds so leaked disk blocks cannot be reused.",
-            "• Once encrypted and unlocked, this single 24-word BIP-39 phrase covers:",
+            "• Encrypting rotates unbacked auto-generated seeds (restored/confirmed seeds are preserved).",
+            "• Once encrypted and unlocked, this unified BIP-39 phrase covers:",
             "  - Transparent (t1) BIP-44 receive & change addresses (m/44'/19167'/0')",
             "  - Sapling Shielded (za) ZIP-32 spending keys (m/32'/19167'/0')",
-            "  - Post Quantum Hash Vaults (domain-separated sub-seed)",
-            "  - Local co-signer half of 2-of-2 SSP Multisig (m/48'/19167'/0'/0')",
+            if pq_covered {
+                "  - Post Quantum Hash Vaults (domain-separated sub-seed)"
+            } else {
+                "  - Note: existing PQ Hash Vaults use a separate sub-seed (back up separately)"
+            },
+            if ssp_covered {
+                "  - Local co-signer half of 2-of-2 SSP Multisig (domain-separated sub-seed)"
+            } else {
+                "  - Note: existing SSP 2-of-2 vault uses a separate seed (back up ssp_vault.json)"
+            },
         ] {
             lines.push(Line::from(Span::styled(text, style_text())));
         }
@@ -21721,7 +21823,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         ]
     } else if !is_unlocked {
         lines.push(Line::from(Span::styled(
-            "Wallet is encrypted and locked. Unlock first to decrypt and view your 24-word seed.",
+            "Wallet is encrypted and locked. Unlock first to decrypt and view your recovery seed.",
             style_warn(),
         )));
         vec![
@@ -21734,17 +21836,45 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         ]
     } else if !state.hd_seed_revealed {
         lines.push(Line::from(Span::styled(
-            "STOP. Anyone who sees these 24 words controls all funds in this wallet.",
+            "STOP. Anyone who sees this recovery phrase controls funds derived from it.",
             style_error(),
         )));
         lines.push(Line::raw(""));
+        let mut covers_parts = vec!["Transparent (t1)", "Sapling (za)"];
+        if pq_covered {
+            covers_parts.push("PQ Hash Vaults");
+        }
+        if ssp_covered {
+            covers_parts.push("local SSP co-signer half");
+        }
+        let covers_line = format!("• Covers: {}.", covers_parts.join(", "));
         for text in [
             "• Confirm nobody is watching and screen sharing / recording is off.",
-            "• Write the 24 words offline on paper or stamped metal in exact numbered order.",
-            "• Covers Transparent (t1), Sapling (za), PQ Hash Vaults, and your local SSP co-signer half.",
+            "• Write the words offline on paper or stamped metal in exact numbered order.",
+            covers_line.as_str(),
             "• Imported standalone keys (if any) still need an encrypted wallet.dat backup.",
         ] {
-            lines.push(Line::from(Span::styled(text, style_text())));
+            lines.push(Line::from(Span::styled(text.to_string(), style_text())));
+        }
+        if !pq_covered {
+            lines.push(Line::from(Span::styled(
+                "⚠ PQ Hash Vaults currently use a separate sub-seed (not covered by this phrase).",
+                style_warn(),
+            )));
+        }
+        if !ssp_covered {
+            lines.push(Line::from(Span::styled(
+                "⚠ SSP 2-of-2 currently uses a separate seed (not covered by this phrase).",
+                style_warn(),
+            )));
+        }
+        if retired_count > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "⚠ {retired_count} retired pre-encryption seed(s) stored; export via `fluxd-rust wallet seed --include-retired`."
+                ),
+                style_warn(),
+            )));
         }
         if let Some(status) = state.wallet_status.as_ref() {
             lines.push(Line::raw(""));
@@ -21752,7 +21882,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
         vec![
             (
-                "Show 24-Word Seed (Enter)",
+                "Show Recovery Seed (Enter)",
                 UiButtonAction::WalletHdSeedReveal,
                 PillTone::Danger,
             ),
@@ -21787,9 +21917,25 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             lines.push(Line::from(spans));
         }
         lines.push(Line::raw(""));
-        lines.push(muted_line(
-            "Scheme: BIP-39 24-Word + PBKDF2-HMAC-SHA512 · Transparent m/44'/19167'/0' · Sapling m/32'/19167'/0'",
-        ));
+        lines.push(muted_line(format!(
+            "Scheme: BIP-39 {word_count_label} + PBKDF2-HMAC-SHA512 · Transparent m/44'/19167'/0' · Sapling m/32'/19167'/0'"
+        )));
+        if !pq_covered || !ssp_covered || retired_count > 0 {
+            let mut notes = Vec::new();
+            if !pq_covered {
+                notes.push("PQ vaults on separate sub-seed".to_string());
+            }
+            if !ssp_covered {
+                notes.push("SSP on separate seed".to_string());
+            }
+            if retired_count > 0 {
+                notes.push(format!("{retired_count} retired pre-encryption seed(s)"));
+            }
+            lines.push(Line::from(Span::styled(
+                format!("⚠ Also back up: {}", notes.join(" · ")),
+                style_warn(),
+            )));
+        }
         vec![
             (
                 "Verify Backup (v)",
@@ -21810,7 +21956,12 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 }
 
 fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let (width, height) = modal_dimensions(frame.area(), 90, 18);
+    let modal_h = if state.hd_restore_form.confirm_overwrite {
+        22
+    } else {
+        20
+    };
+    let (width, height) = modal_dimensions(frame.area(), 90, modal_h);
     let inner = begin_modal(
         frame,
         state,
@@ -21851,7 +22002,7 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 
     let mut stack = RowStack::new(areas.body);
     stack.push(modal_note(
-        "Restores Transparent (BIP-44), Sapling (ZIP-32), PQ Vault, and SSP keys from a 12- to 24-word BIP-39 phrase.",
+        "Restores Transparent (BIP-44 with iterative gap discovery), Sapling (ZIP-32), PQ Vault, and SSP keys. Saves a 0600 pre-restore backup first.",
         body_w,
         style_text(),
     ));
@@ -21884,6 +22035,28 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         2,
         "optional start block height for faster rescan (default 0)",
     );
+    let gap_val = state.hd_restore_form.gap_limit.clone();
+    push_form_field(
+        &mut stack,
+        state,
+        "Gap Limit",
+        &gap_val,
+        state.hd_restore_form.focus == 3,
+        3,
+        "BIP-44 iterative look-ahead gap (default 20, max 1000)",
+    );
+    if state.hd_restore_form.confirm_overwrite {
+        let confirm_val = state.hd_restore_form.confirm_text.clone();
+        push_form_field(
+            &mut stack,
+            state,
+            "Confirm",
+            &confirm_val,
+            state.hd_restore_form.focus == 4,
+            4,
+            "type RESTORE to replace existing wallet state",
+        );
+    }
     stack.push(kv_line(
         "Preview",
         FORM_LABEL_W,
@@ -21900,6 +22073,8 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     ));
     stack.render(frame, style_surface());
     draw_modal_status(frame, state, areas.status);
+    let confirmed_ready = !state.hd_restore_form.confirm_overwrite
+        || state.hd_restore_form.confirm_text.trim() == "RESTORE";
     draw_modal_actions(
         frame,
         state,
@@ -21907,12 +22082,12 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         &[
             (
                 if state.hd_restore_form.confirm_overwrite {
-                    "Confirm Replace & Restore (Enter)"
+                    "Replace & Restore (Enter)"
                 } else {
                     "Restore Wallet (Enter)"
                 },
                 UiButtonAction::ModalSubmit,
-                if state.hd_restore_form.confirm_overwrite {
+                if state.hd_restore_form.confirm_overwrite && confirmed_ready {
                     PillTone::Danger
                 } else {
                     PillTone::Primary
@@ -21929,7 +22104,7 @@ fn draw_wallet_backup_file_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let inner = begin_modal(
         frame,
         state,
-        "Backup wallet.dat (0600 Atomic Copy)",
+        "Backup wallet.dat + Vault Sidecars (0600 Atomic Copy)",
         th().brand,
         width,
         height,
@@ -21943,7 +22118,7 @@ fn draw_wallet_backup_file_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let filename = state.hd_backup_form.filename.clone();
     let mut stack = RowStack::new(areas.body);
     stack.push(modal_note(
-        "Writes an atomic 0600 backup copy of wallet.dat inside your node's backups/ directory.",
+        "Writes atomic 0600 backup copies of wallet.dat, coin_control.json, and vault sidecars inside backups/.",
         body_w,
         style_text(),
     ));
@@ -23084,7 +23259,7 @@ mod tests {
                 fee_estimator: self.fee_estimator.as_ref(),
                 tx_confirm_target: 2,
                 mempool_flags: &self.mempool_flags,
-                wallet: self.wallet.as_ref(),
+                wallet: &self.wallet,
                 chain_params: &self.chain_params,
                 tx_announce: &self.tx_announce,
             }
@@ -27949,5 +28124,14 @@ mod tests {
             assert!(h.state.wallet_modal.is_none());
             assert!(h.state.hd_seed_words.is_empty());
         }
+
+        // 4. L4: Pasting into a passphrase field strips trailing line breaks rather than
+        //    turning them into trailing spaces.
+        let mut pass = String::new();
+        assert_eq!(
+            input_paste(InputKind::Passphrase, &mut pass, "my-secret-pass\r\n"),
+            "my-secret-pass".len()
+        );
+        assert_eq!(pass, "my-secret-pass");
     }
 }

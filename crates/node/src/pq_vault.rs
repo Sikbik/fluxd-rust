@@ -733,10 +733,20 @@ pub fn stage_encrypt_pq_vault_unlocked(
     data_dir: &Path,
     network: Network,
     key: &[u8; 32],
+    rotated_hd_seed: Option<(&str, &[u8; 32], &str)>,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut store) = PqVaultStore::load(data_dir)? else {
         return Ok(None);
     };
+    if let Some((old_fp, new_pq_seed, new_fp)) = rotated_hd_seed {
+        if store.vaults.is_empty() && store.hd_fingerprint_hex.as_deref() == Some(old_fp) {
+            store.master_seed_hex.zeroize();
+            store.master_seed_hex = crate::ssp::hex_encode(new_pq_seed);
+            store.hd_fingerprint_hex = Some(new_fp.to_string());
+            store.next_single_index = 0;
+            store.next_multisig_index = 0;
+        }
+    }
     store.seal_secrets_with_key(network, key)?;
     let json = serde_json::to_string_pretty(&store)
         .map_err(|e| format!("failed to serialize pq vault: {e}"))?;
@@ -778,10 +788,17 @@ pub fn stage_reencrypt_pq_vault_unlocked(
     network: Network,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
+    require_sealed: bool,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut store) = PqVaultStore::load(data_dir)? else {
         return Ok(None);
     };
+    if require_sealed && (store.has_unsealed_secrets() || store.integrity_mac_hex.is_none()) {
+        return Err(
+            "pq_vault.json is unsealed or missing integrity MAC while wallet sidecars are sealed; refusing to re-encrypt possible downgrade"
+                .to_string(),
+        );
+    }
     store.unseal_secrets_with_key(network, old_key)?;
     store.seal_secrets_with_key(network, new_key)?;
     let json = serde_json::to_string_pretty(&store)
@@ -797,13 +814,37 @@ pub fn stage_reencrypt_pq_vault_backups_unlocked(
     network: Network,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
+    require_sealed: bool,
 ) -> Result<Vec<crate::wallet::StagedPrivateFile>, String> {
     let mut staged = Vec::new();
     for path in pq_vault_backup_paths(data_dir)? {
-        let Some(mut store) = PqVaultStore::load_from_path(&path)? else {
-            continue;
+        // L7: Log and skip unverifiable/corrupt/downgraded backup files rather than aborting
+        // live DEK rotation or laundering tampered backups under the new DEK.
+        let mut store = match PqVaultStore::load_from_path(&path) {
+            Ok(Some(store)) => store,
+            Ok(None) => continue,
+            Err(err) => {
+                log_error!(
+                    "SECURITY ALERT: skipping unreadable PQ vault backup {} during key rotation: {err}",
+                    path.display()
+                );
+                continue;
+            }
         };
-        store.unseal_secrets_with_key(network, old_key)?;
+        if require_sealed && (store.has_unsealed_secrets() || store.integrity_mac_hex.is_none()) {
+            log_error!(
+                "SECURITY ALERT: skipping unsealed or unauthenticated PQ vault backup {} during key rotation",
+                path.display()
+            );
+            continue;
+        }
+        if let Err(err) = store.unseal_secrets_with_key(network, old_key) {
+            log_error!(
+                "SECURITY ALERT: skipping unverifiable PQ vault backup {} during key rotation: {err}",
+                path.display()
+            );
+            continue;
+        }
         store.seal_secrets_with_key(network, new_key)?;
         let json = serde_json::to_string_pretty(&store).map_err(|e| {
             format!(
@@ -816,6 +857,66 @@ pub fn stage_reencrypt_pq_vault_backups_unlocked(
         staged.push(file);
     }
     Ok(staged)
+}
+
+pub fn verify_sealed_pq_vault_with_key(
+    data_dir: &Path,
+    network: Network,
+    key: &[u8; 32],
+) -> Result<(), String> {
+    let Some(store) = PqVaultStore::load(data_dir)? else {
+        return Ok(());
+    };
+    if store.has_unsealed_secrets() {
+        return Err(
+            "pq_vault.json contains unsealed plaintext secrets while wallet sidecars are sealed; possible downgrade or tampering"
+                .to_string(),
+        );
+    }
+    let payload = store.canonical_mac_payload()?;
+    let expected = crate::wallet::Wallet::compute_sidecar_mac_with_key(
+        network,
+        key,
+        PQ_VAULT_MAC_DOMAIN,
+        &payload,
+    );
+    store.verify_integrity_mac_bytes(expected, true)
+}
+
+pub fn has_populated_vaults(data_dir: &Path) -> bool {
+    let path = PqVaultStore::path_for(data_dir);
+    if !path.exists() {
+        return false;
+    }
+    match PqVaultStore::load(data_dir) {
+        Ok(Some(store)) => !store.vaults.is_empty(),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// If `pq_vault.json` exists on disk with zero allocated vaults, realigns its master seed to the
+/// wallet's restored HD seed so future PQ vaults remain covered by the restored recovery phrase.
+/// Stores with existing vaults are never overwritten.
+pub fn reset_empty_pq_vault_for_hd_restore(
+    data_dir: &Path,
+    wallet: &crate::wallet::Wallet,
+) -> Result<(), String> {
+    let Some(existing) = PqVaultStore::load(data_dir)? else {
+        return Ok(());
+    };
+    if !existing.vaults.is_empty() {
+        return Ok(());
+    }
+    let Some(hd_seed) = wallet
+        .derive_hd_pq_master_seed()
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    let mut fresh = PqVaultStore::from_seed(hd_seed.as_ref())?;
+    fresh.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
+    fresh.save_with_wallet(data_dir, wallet)
 }
 
 pub fn reseal_pq_vault_backups_with_wallet(
@@ -948,11 +1049,15 @@ pub fn parse_pq_seed_input(input: &str) -> Result<Vec<u8>, String> {
 
 const PQ_VAULT_MAC_DOMAIN: &[u8] = b"fluxd-pq-vault-mac-v1";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PqVaultStore {
     #[serde(default = "default_pq_store_version")]
     pub version: u32,
     pub master_seed_hex: String,
+    /// Active HD wallet 4-byte master fingerprint hex when this PQ vault store was derived from
+    /// the wallet's unified BIP-39 HD seed (`None` for independent/rotated/recovered seeds) (H4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hd_fingerprint_hex: Option<String>,
     #[serde(default)]
     pub next_single_index: u32,
     #[serde(default)]
@@ -963,6 +1068,20 @@ pub struct PqVaultStore {
     /// plaintext downgrade attacks (M1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity_mac_hex: Option<String>,
+}
+
+impl std::fmt::Debug for PqVaultStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqVaultStore")
+            .field("version", &self.version)
+            .field("master_seed_hex", &"<redacted>")
+            .field("hd_fingerprint_hex", &self.hd_fingerprint_hex)
+            .field("next_single_index", &self.next_single_index)
+            .field("next_multisig_index", &self.next_multisig_index)
+            .field("vaults_count", &self.vaults.len())
+            .field("has_integrity_mac", &self.integrity_mac_hex.is_some())
+            .finish()
+    }
 }
 
 impl Drop for PqVaultStore {
@@ -1006,6 +1125,7 @@ impl PqVaultStore {
         Ok(Self {
             version: 1,
             master_seed_hex: crate::ssp::hex_encode(seed),
+            hd_fingerprint_hex: None,
             next_single_index: 0,
             next_multisig_index: 0,
             vaults: Vec::new(),
@@ -1018,16 +1138,22 @@ impl PqVaultStore {
         struct MacView<'a> {
             version: u32,
             master_seed_hex: &'a str,
+            hd_fingerprint_hex: &'a Option<String>,
             next_single_index: u32,
             next_multisig_index: u32,
-            vaults: &'a [crate::ssp::PqVaultRecord],
+            vaults: Vec<crate::ssp::PqVaultMacView<'a>>,
         }
         serde_json::to_vec(&MacView {
             version: self.version,
             master_seed_hex: &self.master_seed_hex,
+            hd_fingerprint_hex: &self.hd_fingerprint_hex,
             next_single_index: self.next_single_index,
             next_multisig_index: self.next_multisig_index,
-            vaults: &self.vaults,
+            vaults: self
+                .vaults
+                .iter()
+                .map(crate::ssp::PqVaultRecord::mac_view)
+                .collect(),
         })
         .map_err(|e| format!("failed to serialize pq vault MAC payload: {e}"))
     }
@@ -1131,6 +1257,7 @@ impl PqVaultStore {
         let seed = crate::crypto_rng::random_array::<32>()?;
         self.master_seed_hex.zeroize();
         self.master_seed_hex = crate::ssp::hex_encode(seed.as_ref());
+        self.hd_fingerprint_hex = None;
         self.next_single_index = 0;
         self.next_multisig_index = 0;
         self.vaults.retain(|v| v.derivation_index.is_none());
@@ -1168,6 +1295,7 @@ impl PqVaultStore {
         Ok(Some(Self {
             version: 1,
             master_seed_hex: std::mem::take(&mut ssp.master_seed_hex),
+            hd_fingerprint_hex: ssp.hd_fingerprint_hex.clone(),
             next_single_index: ssp.next_pq_single_index,
             next_multisig_index: ssp.next_pq_multisig_index,
             vaults: std::mem::take(&mut ssp.pq_vaults),
@@ -1234,7 +1362,9 @@ impl PqVaultStore {
             .derive_hd_pq_master_seed()
             .map_err(|e| e.to_string())?
         {
-            Self::from_seed(hd_pq_seed.as_ref())?
+            let mut store = Self::from_seed(hd_pq_seed.as_ref())?;
+            store.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
+            store
         } else {
             Self::generate_new()?
         };
@@ -1268,8 +1398,16 @@ impl PqVaultStore {
             let mut seed = ssp.master_seed_bytes()?;
             let mut s = Self::from_seed_for_recovery(&seed)?;
             seed.zeroize();
+            s.hd_fingerprint_hex = ssp.hd_fingerprint_hex.clone();
             s.next_single_index = ssp.next_pq_single_index;
             s.next_multisig_index = ssp.next_pq_multisig_index;
+            s
+        } else if let Some(hd_pq_seed) = wallet
+            .derive_hd_pq_master_seed()
+            .map_err(|e| e.to_string())?
+        {
+            let mut s = Self::from_seed(hd_pq_seed.as_ref())?;
+            s.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
             s
         } else {
             Self::generate_new()?

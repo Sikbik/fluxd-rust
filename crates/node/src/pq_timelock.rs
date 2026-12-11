@@ -1387,7 +1387,7 @@ where
 // Persistent Encrypted Store (`pq_timelock_vaults.json`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PqTimelockVaultRecord {
     pub kind: PqTimelockVaultKind,
     pub address: String,
@@ -1425,6 +1425,23 @@ pub struct PqTimelockVaultRecord {
     pub pending_spend_txid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_spend_branch: Option<TimelockSpendBranch>,
+}
+
+impl std::fmt::Debug for PqTimelockVaultRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqTimelockVaultRecord")
+            .field("kind", &self.kind)
+            .field("address", &self.address)
+            .field("label", &self.label)
+            .field("locktime", &self.locktime)
+            .field("locktime_kind", &self.locktime_kind)
+            .field("created_at", &self.created_at)
+            .field("archived", &self.archived)
+            .field("spent_txid", &self.spent_txid)
+            .field("pending_spend_txid", &self.pending_spend_txid)
+            .field("secrets", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Drop for PqTimelockVaultRecord {
@@ -1518,14 +1535,60 @@ impl PqTimelockVaultStore {
     }
 
     fn canonical_mac_payload(&self) -> Result<Vec<u8>, String> {
+        /// Canonical MAC projection excluding mutable spend bookkeeping fields
+        /// (`archived`, `spent_txid`, `spent_branch`, `pending_spend_txid`,
+        /// `pending_spend_branch`) that may be updated while the wallet is locked (H2).
+        #[derive(Serialize)]
+        struct RecordMacView<'a> {
+            kind: PqTimelockVaultKind,
+            address: &'a str,
+            label: &'a Option<String>,
+            redeem_script_hex: &'a str,
+            locktime: u32,
+            locktime_kind: LocktimeKind,
+            creation_height: Option<u32>,
+            delay_blocks: Option<u32>,
+            immediate_pubkey_hex: &'a str,
+            immediate_commit_hex: &'a str,
+            immediate_privkey_wif: &'a Option<String>,
+            immediate_preimage_hex: &'a Option<String>,
+            delayed_pubkey_hex: &'a str,
+            delayed_commit_hex: &'a str,
+            delayed_privkey_wif: &'a Option<String>,
+            delayed_preimage_hex: &'a Option<String>,
+            created_at: u64,
+        }
         #[derive(Serialize)]
         struct MacView<'a> {
             version: u32,
-            vaults: &'a [PqTimelockVaultRecord],
+            vaults: Vec<RecordMacView<'a>>,
         }
+        let vaults = self
+            .vaults
+            .iter()
+            .map(|v| RecordMacView {
+                kind: v.kind,
+                address: &v.address,
+                label: &v.label,
+                redeem_script_hex: &v.redeem_script_hex,
+                locktime: v.locktime,
+                locktime_kind: v.locktime_kind,
+                creation_height: v.creation_height,
+                delay_blocks: v.delay_blocks,
+                immediate_pubkey_hex: &v.immediate_pubkey_hex,
+                immediate_commit_hex: &v.immediate_commit_hex,
+                immediate_privkey_wif: &v.immediate_privkey_wif,
+                immediate_preimage_hex: &v.immediate_preimage_hex,
+                delayed_pubkey_hex: &v.delayed_pubkey_hex,
+                delayed_commit_hex: &v.delayed_commit_hex,
+                delayed_privkey_wif: &v.delayed_privkey_wif,
+                delayed_preimage_hex: &v.delayed_preimage_hex,
+                created_at: v.created_at,
+            })
+            .collect();
         serde_json::to_vec(&MacView {
             version: self.version,
-            vaults: &self.vaults,
+            vaults,
         })
         .map_err(|e| format!("failed to serialize pq timelock MAC payload: {e}"))
     }
@@ -1768,10 +1831,17 @@ pub fn stage_reencrypt_pq_timelock_unlocked(
     network: Network,
     old_key: &[u8; 32],
     new_key: &[u8; 32],
+    require_sealed: bool,
 ) -> Result<Option<StagedPrivateFile>, String> {
     let Some(mut store) = PqTimelockVaultStore::load(data_dir)? else {
         return Ok(None);
     };
+    if require_sealed && (store.has_unsealed_secrets() || store.integrity_mac_hex.is_none()) {
+        return Err(
+            "pq_timelock_vaults.json is unsealed or missing integrity MAC while wallet sidecars are sealed; refusing to re-encrypt possible downgrade"
+                .to_string(),
+        );
+    }
     store.unseal_secrets_with_key(network, old_key)?;
     store.seal_secrets_with_key(network, new_key)?;
     let json = serde_json::to_string_pretty(&store)
@@ -1780,6 +1850,26 @@ pub fn stage_reencrypt_pq_timelock_unlocked(
     let staged = StagedPrivateFile::stage(&path, json.as_bytes())
         .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
     Ok(Some(staged))
+}
+
+pub fn verify_sealed_pq_timelock_with_key(
+    data_dir: &Path,
+    network: Network,
+    key: &[u8; 32],
+) -> Result<(), String> {
+    let Some(store) = PqTimelockVaultStore::load(data_dir)? else {
+        return Ok(());
+    };
+    if store.has_unsealed_secrets() {
+        return Err(
+            "pq_timelock_vaults.json contains unsealed plaintext secrets while wallet sidecars are sealed; possible downgrade or tampering"
+                .to_string(),
+        );
+    }
+    let payload = store.canonical_mac_payload()?;
+    let expected =
+        Wallet::compute_sidecar_mac_with_key(network, key, PQ_TIMELOCK_MAC_DOMAIN, &payload);
+    store.verify_integrity_mac_bytes(expected, true)
 }
 
 #[cfg(test)]
