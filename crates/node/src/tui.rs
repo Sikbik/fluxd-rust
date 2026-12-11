@@ -5483,7 +5483,7 @@ fn submit_wallet_encrypt(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             } else {
                 state.toast(
                     ToastTone::Success,
-                    "Wallet encrypted! Unlock (u) and press B to back up your recovery seed.",
+                    "Wallet encrypted! Unlock (E) and press B to back up your recovery seed.",
                 );
             }
         }

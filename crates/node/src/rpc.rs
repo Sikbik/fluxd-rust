@@ -13109,6 +13109,14 @@ fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
     let redeem_script = bytes_from_hex(&record.redeem_script_hex)
         .ok_or_else(|| "vault has invalid redeem script hex".to_string())?;
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
+    let derived_addr = script_pubkey_to_address(&expected_spk, network)
+        .ok_or_else(|| "failed to derive P2SH address from vault redeem script".to_string())?;
+    if derived_addr != record.address {
+        return Err(format!(
+            "vault redeem script derives address '{derived_addr}', which does not match record address '{}'",
+            record.address
+        ));
+    }
 
     // Collect ONLY confirmed UTXOs to prevent unconfirmed dust-griefing/double-spend attacks
     // from rendering a sweep unconfirmable.
@@ -16116,6 +16124,16 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                 ));
             }
             if let (Some(st), Some(idx)) = (store.as_mut(), local_rec_idx) {
+                if guard.is_encrypted() {
+                    st.unseal_with_wallet(&guard).map_err(|err| {
+                        let alert = format!(
+                            "SECURITY ALERT: pq_timelock_vaults.json integrity verification failed during spend: {err}"
+                        );
+                        fluxd_log::log_error!("{alert}");
+                        guard.set_integrity_alert(alert);
+                        RpcError::new(RPC_WALLET_ERROR, err)
+                    })?;
+                }
                 let rec = &st.vaults[idx];
                 if !rec
                     .redeem_script_hex
@@ -16135,12 +16153,6 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                             rec.kind.as_str()
                         ),
                     ));
-                }
-                let needs_stored = override_wif.is_none() || override_preimage_hex.is_none();
-                if needs_stored && st.vaults[idx].is_sealed() {
-                    guard.require_unlocked_mut().map_err(map_wallet_error)?;
-                    st.unseal_with_wallet(&guard)
-                        .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
                 }
                 let rec_cloned = st.vaults[idx].clone();
                 (rec_cloned.kind, parsed.locktime, rs_bytes, Some(rec_cloned))
@@ -16174,6 +16186,16 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                     ),
                 )
             })?;
+            if guard.is_encrypted() {
+                st.unseal_with_wallet(&guard).map_err(|err| {
+                    let alert = format!(
+                        "SECURITY ALERT: pq_timelock_vaults.json integrity verification failed during spend: {err}"
+                    );
+                    fluxd_log::log_error!("{alert}");
+                    guard.set_integrity_alert(alert);
+                    RpcError::new(RPC_WALLET_ERROR, err)
+                })?;
+            }
             let kind = st.vaults[idx].kind;
             if !branch.matches_kind(kind) {
                 return Err(RpcError::new(
@@ -16185,22 +16207,59 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                     ),
                 ));
             }
-            let needs_stored_secrets = override_wif.is_none() || override_preimage_hex.is_none();
-            if needs_stored_secrets && st.vaults[idx].is_sealed() {
-                guard.require_unlocked_mut().map_err(map_wallet_error)?;
-                st.unseal_with_wallet(&guard)
-                    .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
-            }
             let rec_cloned = st.vaults[idx].clone();
             let rs_bytes = bytes_from_hex(&rec_cloned.redeem_script_hex).ok_or_else(|| {
                 RpcError::new(RPC_INTERNAL_ERROR, "vault has invalid redeemScript hex")
             })?;
-            (
-                rec_cloned.kind,
-                rec_cloned.locktime,
-                rs_bytes,
-                Some(rec_cloned),
-            )
+            let parsed = crate::pq_timelock::parse_pq_timelock_redeem_script(&rs_bytes)
+                .ok_or_else(|| {
+                    let alert = format!(
+                        "SECURITY ALERT: stored redeem_script_hex for PQ timelock vault '{vault_addr}' is not a canonical PQ timelock redeem script"
+                    );
+                    fluxd_log::log_error!("{alert}");
+                    guard.set_integrity_alert(alert);
+                    RpcError::new(
+                        RPC_WALLET_ERROR,
+                        "stored redeem_script_hex is not a canonical PQ timelock vault redeem script",
+                    )
+                })?;
+            let derived_spk = crate::pq_vault::pq_vault_script_pubkey(&rs_bytes);
+            let derived_addr = script_pubkey_to_address(&derived_spk, chain_params.network)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RPC_INTERNAL_ERROR,
+                        "failed to derive P2SH address from stored redeem_script_hex",
+                    )
+                })?;
+            if derived_addr != vault_addr {
+                let alert = format!(
+                    "SECURITY ALERT: stored redeem_script_hex for PQ timelock vault '{vault_addr}' derives P2SH address '{derived_addr}'; possible local vault tampering"
+                );
+                fluxd_log::log_error!("{alert}");
+                guard.set_integrity_alert(alert);
+                return Err(RpcError::new(
+                    RPC_WALLET_ERROR,
+                    format!(
+                        "stored redeem_script_hex derives P2SH address '{derived_addr}', which does not match vault_address '{vault_addr}'"
+                    ),
+                ));
+            }
+            if parsed.locktime != rec_cloned.locktime {
+                let alert = format!(
+                    "SECURITY ALERT: stored locktime {} for PQ timelock vault '{vault_addr}' does not match redeem script locktime {}",
+                    rec_cloned.locktime, parsed.locktime
+                );
+                fluxd_log::log_error!("{alert}");
+                guard.set_integrity_alert(alert);
+                return Err(RpcError::new(
+                    RPC_WALLET_ERROR,
+                    format!(
+                        "stored locktime {} conflicts with redeem script locktime {}",
+                        rec_cloned.locktime, parsed.locktime
+                    ),
+                ));
+            }
+            (rec_cloned.kind, parsed.locktime, rs_bytes, Some(rec_cloned))
         };
 
         let wif_to_use = match override_wif {
@@ -49364,5 +49423,239 @@ mod hardening_tests {
 
         let _ = fs::remove_dir_all(&orig_dir);
         let _ = fs::remove_dir_all(&restore_dir);
+    }
+
+    #[test]
+    fn spendpqtimelockvault_rejects_tampered_redeem_script_and_downgraded_store() {
+        let (chainstate, params, data_dir) = super::tests::setup_regtest_chainstate();
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(1_000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let mempool_flags = ValidationFlags::default();
+        let (tx_announce, _rx) = tokio::sync::broadcast::channel::<[u8; 32]>(8);
+        let wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&data_dir, params.network).unwrap(),
+        ));
+        let dest_addr = wallet
+            .lock()
+            .unwrap()
+            .generate_new_address(true)
+            .expect("dest addr");
+
+        rpc_encryptwallet(&wallet, vec![json!("strong-tl-spend-pass-1")]).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            rpc_walletpassphrase(&wallet, vec![json!("strong-tl-spend-pass-1"), json!(600)])
+                .expect("unlock");
+        });
+
+        let claw = rpc_createpqclawbackvault(
+            &chainstate,
+            &wallet,
+            vec![
+                json!(100),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                json!(true),
+            ],
+            &params,
+        )
+        .expect("create clawback vault");
+        let claw_addr = claw["address"].as_str().unwrap().to_string();
+        let claw_spk = bytes_from_hex(claw["scriptPubKey"].as_str().unwrap()).unwrap();
+        let claw_rs = bytes_from_hex(claw["redeemScript"].as_str().unwrap()).unwrap();
+        let emerg_wif = claw["emergencyRecoveryKit"]["emergency_privkey_wif"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let emerg_pre = claw["emergencyRecoveryKit"]["emergency_preimage_hex"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Build a decoy timelock script with the SAME emergency pubkey and commit, different locktime.
+        let parsed = crate::pq_timelock::parse_pq_timelock_redeem_script(&claw_rs).unwrap();
+        let decoy_rs = crate::pq_timelock::build_pq_timelock_redeem_script(
+            &parsed.immediate_commit,
+            &parsed.immediate_pubkey,
+            parsed.locktime + 1,
+            &parsed.delayed_commit,
+            &parsed.delayed_pubkey,
+        )
+        .unwrap();
+        let decoy_spk = crate::pq_vault::pq_vault_script_pubkey(&decoy_rs);
+
+        // Fund BOTH real clawback vault (3 FLUX) and decoy script (0.0009 FLUX).
+        let mut batch = fluxd_storage::WriteBatch::new();
+        for (tag, val, spk) in [
+            (0xa1u8, 300_000_000i64, claw_spk),
+            (0xa2u8, 90_000i64, decoy_spk),
+        ] {
+            let op = OutPoint {
+                hash: [tag; 32],
+                index: 0,
+            };
+            let entry = fluxd_chainstate::utxo::UtxoEntry {
+                value: val,
+                script_pubkey: spk,
+                height: 0,
+                is_coinbase: false,
+            };
+            batch.put(
+                fluxd_storage::Column::Utxo,
+                fluxd_chainstate::utxo::OutPointKey::new(&op).as_bytes(),
+                entry.encode(),
+            );
+        }
+        chainstate.commit_batch(batch).unwrap();
+
+        let original_on_disk = fs::read(crate::pq_timelock::PqTimelockVaultStore::path_for(
+            &data_dir,
+        ))
+        .expect("snapshot authentic timelock store");
+
+        // PoC A: Swap stored redeem_script_hex to the decoy script on sealed, unlocked wallet and
+        // attempt emergency clawback with override WIF + override preimage (no redeem_script_hex).
+        {
+            let mut on_disk = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
+                .unwrap()
+                .unwrap();
+            on_disk.vaults[0].redeem_script_hex = hex_bytes(&decoy_rs);
+            on_disk.save(&data_dir).unwrap();
+        }
+        let err_a = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &wallet,
+            vec![
+                json!(claw_addr),
+                json!("emergency"),
+                json!(dest_addr),
+                json!(10_000),
+                json!(emerg_wif),
+                json!(emerg_pre),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect_err(
+            "spendpqtimelockvault must reject tampered redeem_script_hex on sealed wallet even with override secrets",
+        );
+        assert_eq!(err_a.code, RPC_WALLET_ERROR);
+        assert!(wallet.lock().unwrap().integrity_alert().is_some());
+        assert!(mempool.lock().unwrap().txids().is_empty());
+
+        // PoC B: Restore authentic store, then downgrade hot preimage to plaintext + strip MAC.
+        fs::write(
+            crate::pq_timelock::PqTimelockVaultStore::path_for(&data_dir),
+            &original_on_disk,
+        )
+        .unwrap();
+        {
+            let mut on_disk = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
+                .unwrap()
+                .unwrap();
+            on_disk.vaults[0].delayed_preimage_hex = Some("ef".repeat(32));
+            on_disk.integrity_mac_hex = None;
+            on_disk.save(&data_dir).unwrap();
+        }
+        let err_b = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &wallet,
+            vec![
+                json!(claw_addr),
+                json!("emergency"),
+                json!(dest_addr),
+                json!(10_000),
+                json!(emerg_wif),
+                json!(emerg_pre),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect_err(
+            "spendpqtimelockvault must reject plaintext-downgraded store on encrypted wallet",
+        );
+        assert_eq!(err_b.code, RPC_WALLET_ERROR);
+        assert!(mempool.lock().unwrap().txids().is_empty());
+
+        // PoC C: Unencrypted wallet with tampered decoy redeem_script_hex must still be rejected
+        // by the P2SH address derivation check.
+        let unenc_dir = super::tests::temp_data_dir("fluxd-rpc-tl-unenc-tamper");
+        fs::create_dir_all(&unenc_dir).unwrap();
+        let unenc_wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&unenc_dir, params.network).unwrap(),
+        ));
+        let unenc_claw = rpc_createpqclawbackvault(
+            &chainstate,
+            &unenc_wallet,
+            vec![
+                json!(100),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                json!(true),
+            ],
+            &params,
+        )
+        .expect("unenc clawback");
+        let unenc_addr = unenc_claw["address"].as_str().unwrap().to_string();
+        let unenc_wif = unenc_claw["emergencyRecoveryKit"]["emergency_privkey_wif"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let unenc_pre = unenc_claw["emergencyRecoveryKit"]["emergency_preimage_hex"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let mut on_disk = crate::pq_timelock::PqTimelockVaultStore::load(&unenc_dir)
+                .unwrap()
+                .unwrap();
+            on_disk.vaults[0].redeem_script_hex = hex_bytes(&decoy_rs);
+            on_disk.save(&unenc_dir).unwrap();
+        }
+        let err_c = rpc_spendpqtimelockvault(
+            &chainstate,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            &unenc_wallet,
+            vec![
+                json!(unenc_addr),
+                json!("emergency"),
+                json!(dest_addr),
+                json!(10_000),
+                json!(unenc_wif),
+                json!(unenc_pre),
+            ],
+            &params,
+            &tx_announce,
+        )
+        .expect_err(
+            "spendpqtimelockvault must reject tampered redeem_script_hex on unencrypted wallet",
+        );
+        assert_eq!(err_c.code, RPC_WALLET_ERROR);
+        assert!(err_c.message.contains("does not match vault_address"));
+        assert!(unenc_wallet.lock().unwrap().integrity_alert().is_some());
+        assert!(mempool.lock().unwrap().txids().is_empty());
+
+        let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&unenc_dir);
     }
 }

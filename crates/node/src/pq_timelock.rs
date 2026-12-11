@@ -1626,12 +1626,17 @@ impl PqTimelockVaultStore {
     }
 
     pub fn load(data_dir: &Path) -> Result<Option<Self>, String> {
-        let path = Self::path_for(data_dir);
+        Self::load_from_path(&Self::path_for(data_dir))
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let raw = zeroize::Zeroizing::new(
+            fs::read_to_string(path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?,
+        );
         let state: Self =
             serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         Ok(Some(state))
