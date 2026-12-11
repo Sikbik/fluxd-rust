@@ -2592,6 +2592,52 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
         }
     }
 
+    if sub == "align-hd" {
+        let mut force_if_funded = false;
+        for a in args {
+            if a == "--force-if-funded" {
+                force_if_funded = true;
+            } else {
+                return Err("usage: fluxd-rust ssp align-hd [--force-if-funded]".to_string());
+            }
+        }
+        let val = rpc_call(
+            &endpoint,
+            "alignssptohd",
+            Value::Array(vec![json!(force_if_funded)]),
+        )?;
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+            );
+            return Ok(());
+        }
+        println!("{}", bold(&cyan("SSP 2-of-2 Aligned to Unified HD Seed")));
+        if let Some(fp) = val.get("hdFingerprint").and_then(|v| v.as_str()) {
+            println!("  HD fingerprint: {}", green(fp));
+        }
+        if val
+            .get("requiresRepair")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            println!(
+                "  {}",
+                yellow(
+                    "Note: Previous phone pairing was archived; scan the new Pairing QR in SSP Key to re-pair."
+                )
+            );
+        }
+        if let Some(bak) = val.get("backupFile").and_then(|v| v.as_str()) {
+            println!(
+                "  Backup saved:   {}",
+                crate::p2p::sanitize_terminal_text(bak)
+            );
+        }
+        return Ok(());
+    }
+
     let (method, params): (&str, Vec<Value>) = match sub.as_str() {
         "status" => ("sspstatus", vec![]),
         "init" => ("sspinit", args.iter().take(1).map(|s| json!(s)).collect()),
@@ -2604,7 +2650,7 @@ fn run_ssp_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(
         }
         other => {
             return Err(format!(
-                "unknown ssp subcommand '{other}' (expected: status | init [relay] | pair [--wait | poll | <btc_xpub> [flux_xpub]] | send <to> <amount> [fee] | relay <url>)"
+                "unknown ssp subcommand '{other}' (expected: status | init [relay] | pair [--wait | poll | <btc_xpub> [flux_xpub]] | send <to> <amount> [fee] | relay <url> | align-hd [--force-if-funded])"
             ));
         }
     };

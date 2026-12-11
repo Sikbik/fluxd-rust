@@ -2001,6 +2001,9 @@ enum UiButtonAction {
     WalletAlignPqToHd,
     WalletConfirmAlignPqToHd,
     WalletCancelAlignPqToHd,
+    WalletAlignSspToHd,
+    WalletConfirmAlignSspToHd,
+    WalletCancelAlignSspToHd,
     WalletUnlockTimeoutPreset(u64),
     WalletOpenHdRestore,
     HdRestoreWordCount(u8),
@@ -2020,6 +2023,7 @@ enum UiButtonAction {
     SspConfirmFingerprint,
     SspRejectFingerprint,
     SspOpenSend,
+    SspOpenSeed,
     SspToggleRelay,
     SspCycleQr,
     SspSelectAddress(usize),
@@ -2416,6 +2420,7 @@ enum InputKind {
     Address,
     Amount,
     Label,
+    Memo,
     Seed,
     SeedWord,
     Passphrase,
@@ -2432,6 +2437,7 @@ impl InputKind {
             InputKind::Address => 128,
             InputKind::Amount => 24,
             InputKind::Label => 64,
+            InputKind::Memo => 160,
             InputKind::Seed => 400,
             InputKind::SeedWord => 12,
             InputKind::Passphrase => 256,
@@ -2450,9 +2456,11 @@ impl InputKind {
             InputKind::Passphrase => !ch.is_control(),
             InputKind::PrivateKey => ch.is_ascii_alphanumeric() || ch == '-',
             InputKind::Hex => ch.is_ascii_hexdigit(),
-            InputKind::Command | InputKind::Search | InputKind::Label | InputKind::Confirm => {
-                !ch.is_control()
-            }
+            InputKind::Command
+            | InputKind::Search
+            | InputKind::Label
+            | InputKind::Memo
+            | InputKind::Confirm => !ch.is_control(),
         }
     }
 
@@ -2463,6 +2471,7 @@ impl InputKind {
             InputKind::Command
                 | InputKind::Search
                 | InputKind::Label
+                | InputKind::Memo
                 | InputKind::Seed
                 | InputKind::Passphrase
         )
@@ -2512,7 +2521,7 @@ fn input_paste_checked(kind: InputKind, buf: &mut String, text: &str) -> Result<
     }
     // L4: Strip line breaks from pasted passphrases so clipboard newlines from password managers
     // are never silently converted into trailing spaces.
-    let text = if kind == InputKind::Passphrase {
+    let text = if matches!(kind, InputKind::Passphrase | InputKind::Memo) {
         text.trim_end_matches(&['\r', '\n'][..])
     } else if kind == InputKind::PrivateKey {
         text.trim()
@@ -2523,7 +2532,7 @@ fn input_paste_checked(kind: InputKind, buf: &mut String, text: &str) -> Result<
     let mut in_break = false;
     for raw in text.chars() {
         let is_break = matches!(raw, '\r' | '\n' | '\t');
-        if kind == InputKind::Passphrase && is_break {
+        if matches!(kind, InputKind::Passphrase | InputKind::Memo) && is_break {
             continue;
         }
         if is_break && in_break {
@@ -2712,12 +2721,23 @@ fn execute_ui_click(
         UiButtonAction::WalletHdSeedStartVerify => tui_hd_start_verify(state),
         UiButtonAction::WalletAlignPqToHd => {
             state.pq_align_confirm = true;
+            state.ssp_align_confirm = false;
             state.pq_seed_confirm_rotate = false;
             state.wallet_status = None;
         }
         UiButtonAction::WalletConfirmAlignPqToHd => tui_align_pq_to_hd(state, wallet_ops),
         UiButtonAction::WalletCancelAlignPqToHd => {
             state.pq_align_confirm = false;
+            state.wallet_status = None;
+        }
+        UiButtonAction::WalletAlignSspToHd => {
+            state.ssp_align_confirm = true;
+            state.pq_align_confirm = false;
+            state.wallet_status = None;
+        }
+        UiButtonAction::WalletConfirmAlignSspToHd => tui_align_ssp_to_hd(state, wallet_ops),
+        UiButtonAction::WalletCancelAlignSspToHd => {
+            state.ssp_align_confirm = false;
             state.wallet_status = None;
         }
         UiButtonAction::WalletUnlockTimeoutPreset(secs) => {
@@ -2814,6 +2834,7 @@ fn execute_ui_click(
         UiButtonAction::SspConfirmFingerprint => tui_ssp_confirm_fingerprint(state, wallet_ops),
         UiButtonAction::SspRejectFingerprint => tui_ssp_reject_fingerprint(state, wallet_ops),
         UiButtonAction::SspOpenSend => tui_ssp_open_send_modal(state),
+        UiButtonAction::SspOpenSeed => open_ssp_seed_modal(state),
         UiButtonAction::SspToggleRelay => tui_ssp_toggle_relay(state, wallet_ops),
         UiButtonAction::SspCycleQr => tui_ssp_cycle_qr(state),
         UiButtonAction::SspSelectAddress(index) => {
@@ -3388,12 +3409,19 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         }
         Some(WalletModal::Encrypt) => submit_wallet_encrypt(state, wallet_ops),
         Some(WalletModal::Unlock) => submit_wallet_unlock(state, wallet_ops),
+        Some(WalletModal::SspSeed) => {
+            if state.ssp_align_confirm {
+                tui_align_ssp_to_hd(state, wallet_ops);
+            }
+        }
         Some(WalletModal::HdSeed) => {
             let is_encrypted = state.wallet_encrypted == Some(true);
             let is_unlocked =
                 is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
             if state.pq_align_confirm {
                 tui_align_pq_to_hd(state, wallet_ops);
+            } else if state.ssp_align_confirm {
+                tui_align_ssp_to_hd(state, wallet_ops);
             } else if state.hd_seed_challenge_indices.is_some() {
                 submit_hd_verify(state, wallet_ops);
             } else if is_encrypted && is_unlocked && state.wallet_hd_meta.is_none() {
@@ -3438,7 +3466,14 @@ fn modal_toggle_option(state: &mut TuiState) {
 
 fn modal_cycle_focus(state: &mut TuiState) {
     match state.wallet_modal {
-        Some(WalletModal::Send) | Some(WalletModal::SspSend) => {
+        Some(WalletModal::Send) => {
+            state.wallet_send_form.focus = match state.wallet_send_form.focus {
+                WalletSendField::To => WalletSendField::Amount,
+                WalletSendField::Amount => WalletSendField::Memo,
+                WalletSendField::Memo => WalletSendField::To,
+            };
+        }
+        Some(WalletModal::SspSend) => {
             state.wallet_send_form.focus = state.wallet_send_form.focus.other();
         }
         Some(WalletModal::PqSweep) => {
@@ -3484,7 +3519,14 @@ fn modal_focus_field(state: &mut TuiState, index: u8) {
         WalletSendField::Amount
     };
     match state.wallet_modal {
-        Some(WalletModal::Send) | Some(WalletModal::SspSend) => {
+        Some(WalletModal::Send) => {
+            state.wallet_send_form.focus = match index {
+                0 => WalletSendField::To,
+                1 => WalletSendField::Amount,
+                _ => WalletSendField::Memo,
+            };
+        }
+        Some(WalletModal::SspSend) => {
             state.wallet_send_form.focus = send_field;
         }
         Some(WalletModal::PqSweep) => {
@@ -3530,8 +3572,18 @@ fn submit_wallet_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
     };
     let to = state.wallet_send_form.to.trim().to_string();
     let amount = state.wallet_send_form.amount.trim().to_string();
+    let memo = state.wallet_send_form.memo.trim().to_string();
     if to.is_empty() || amount.is_empty() {
         state.wallet_status = Some("Missing address or amount.".to_string());
+        return;
+    }
+    let max_op_return = ops.mempool_policy.max_op_return_bytes;
+    if memo.len() > max_op_return {
+        state.wallet_status = Some(format!(
+            "Memo is {} bytes (maximum {max_op_return} bytes for OP_RETURN).",
+            memo.len()
+        ));
+        state.wallet_send_form.focus = WalletSendField::Memo;
         return;
     }
 
@@ -3562,7 +3614,7 @@ fn submit_wallet_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
         prefer_consolidate: false,
     };
 
-    match crate::rpc::rpc_sendtoaddress_with_coin_selection(
+    match crate::rpc::rpc_sendtoaddress_with_options(
         ops.chainstate,
         ops.mempool,
         ops.mempool_policy,
@@ -3575,6 +3627,7 @@ fn submit_wallet_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
         ops.chain_params,
         ops.tx_announce,
         coin_selection,
+        (!memo.is_empty()).then_some(memo.as_str()),
     ) {
         Ok(value) => {
             let txid = value
@@ -5952,6 +6005,75 @@ fn tui_align_pq_to_hd(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
     }
 }
 
+fn open_ssp_seed_modal(state: &mut TuiState) {
+    if !state.can_use_ssp() {
+        state.wallet_status =
+            Some("Remote attach mode: SSP 2-of-2 keys stay on the node.".to_string());
+        return;
+    }
+    state.ssp_align_confirm = false;
+    state.wallet_status = None;
+    state.wallet_modal = Some(WalletModal::SspSeed);
+}
+
+fn tui_align_ssp_to_hd(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.ssp_align_confirm = false;
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    match crate::rpc::align_ssp_vault_to_hd_guarded(
+        ops.chainstate,
+        ops.mempool,
+        ops.wallet,
+        ops.chain_params.network,
+        false,
+    ) {
+        Ok((vault, bak, was_paired)) => {
+            state.ssp_vault = Some(vault);
+            state.ssp_align_confirm = false;
+            state.ssp_pairing_qr_revealed = false;
+            state.ssp_qr_step = 0;
+            state.ssp_balance_zat = None;
+            state.wallet_force_refresh = true;
+            if let Ok(_pq_lock) = crate::pq_vault::pq_vault_lock().lock() {
+                if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
+                    if let Ok(guard) = ops.wallet.lock() {
+                        let active_fp = guard.hd_fingerprint_hex();
+                        state.wallet_sidecar_coverage =
+                            Some(crate::rpc::inspect_sidecar_seed_coverage(
+                                &guard.data_dir(),
+                                active_fp.as_deref(),
+                            ));
+                    }
+                }
+            }
+            let bak_note = bak
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| format!(" (archived to {n})"))
+                .unwrap_or_default();
+            let repair_note = if was_paired {
+                " Re-pair your SSP Key phone via Pairing QR."
+            } else {
+                ""
+            };
+            state.wallet_status = None;
+            state.toast(
+                ToastTone::Success,
+                format!(
+                    "SSP 2-of-2 local co-signer aligned to 24-word HD seed{bak_note}.{repair_note}"
+                ),
+            );
+        }
+        Err(err) => {
+            state.ssp_align_confirm = false;
+            state.wallet_status = Some(format!("Cannot align SSP vault: {err}"));
+        }
+    }
+}
+
 fn submit_wallet_unlock(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     let Some(ops) = wallet_ops else {
         state.hd_unlock_form.clear();
@@ -6616,6 +6738,7 @@ struct WalletAddressRow {
 enum WalletModal {
     Send,
     SspSend,
+    SspSeed,
     PqSweep,
     PqSeed,
     PqRecover,
@@ -6991,13 +7114,14 @@ enum WalletSendField {
     #[default]
     To,
     Amount,
+    Memo,
 }
 
 impl WalletSendField {
     fn other(self) -> Self {
         match self {
             WalletSendField::To => WalletSendField::Amount,
-            WalletSendField::Amount => WalletSendField::To,
+            WalletSendField::Amount | WalletSendField::Memo => WalletSendField::To,
         }
     }
 }
@@ -7006,6 +7130,7 @@ impl WalletSendField {
 struct WalletSendForm {
     to: String,
     amount: String,
+    memo: String,
     subtract_fee: bool,
     focus: WalletSendField,
 }
@@ -8242,6 +8367,7 @@ struct TuiState {
     pq_seed_revealed: bool,
     pq_seed_confirm_rotate: bool,
     pq_align_confirm: bool,
+    ssp_align_confirm: bool,
     wallet_hd_meta: Option<crate::hd_wallet::HdPublicMeta>,
     wallet_imported_keys: Option<usize>,
     wallet_retired_seeds: Option<usize>,
@@ -8409,6 +8535,7 @@ impl TuiState {
             pq_seed_revealed: false,
             pq_seed_confirm_rotate: false,
             pq_align_confirm: false,
+            ssp_align_confirm: false,
             wallet_hd_meta: None,
             wallet_imported_keys: None,
             wallet_retired_seeds: None,
@@ -8505,21 +8632,26 @@ impl TuiState {
     fn focused_input(&mut self) -> Option<(InputKind, &mut String)> {
         match self.layer() {
             Layer::Palette => Some((InputKind::Command, &mut self.command_input)),
-            Layer::Wallet(WalletModal::Send) | Layer::Wallet(WalletModal::SspSend) => {
-                Some(match self.wallet_send_form.focus {
-                    WalletSendField::To => (InputKind::Address, &mut self.wallet_send_form.to),
-                    WalletSendField::Amount => {
-                        (InputKind::Amount, &mut self.wallet_send_form.amount)
-                    }
-                })
-            }
+            Layer::Wallet(WalletModal::Send) => Some(match self.wallet_send_form.focus {
+                WalletSendField::To => (InputKind::Address, &mut self.wallet_send_form.to),
+                WalletSendField::Amount => (InputKind::Amount, &mut self.wallet_send_form.amount),
+                WalletSendField::Memo => (InputKind::Memo, &mut self.wallet_send_form.memo),
+            }),
+            Layer::Wallet(WalletModal::SspSend) => Some(match self.wallet_send_form.focus {
+                WalletSendField::To => (InputKind::Address, &mut self.wallet_send_form.to),
+                WalletSendField::Amount | WalletSendField::Memo => {
+                    (InputKind::Amount, &mut self.wallet_send_form.amount)
+                }
+            }),
             Layer::Wallet(WalletModal::PqSweep) => {
                 if self.pq_sweep_form.stage != PqSweepStage::Edit {
                     return None;
                 }
                 Some(match self.pq_sweep_form.focus {
                     WalletSendField::To => (InputKind::Address, &mut self.pq_sweep_form.to),
-                    WalletSendField::Amount => (InputKind::Amount, &mut self.pq_sweep_form.amount),
+                    WalletSendField::Amount | WalletSendField::Memo => {
+                        (InputKind::Amount, &mut self.pq_sweep_form.amount)
+                    }
                 })
             }
             Layer::Wallet(WalletModal::PqRecover) => {
@@ -8585,6 +8717,7 @@ impl TuiState {
                 Some((InputKind::Label, &mut self.hd_backup_form.filename))
             }
             Layer::Wallet(WalletModal::PqSeed)
+            | Layer::Wallet(WalletModal::SspSeed)
             | Layer::Wallet(WalletModal::ConfirmCollateralUnlock)
             | Layer::Qr
             | Layer::Help => None,
@@ -8611,6 +8744,10 @@ impl TuiState {
                 self.pq_seed_confirm_rotate = false;
                 self.pq_align_confirm = false;
                 self.reseal_pq_vault_if_encrypted();
+                self.wallet_modal = None;
+            }
+            Layer::Wallet(WalletModal::SspSeed) => {
+                self.ssp_align_confirm = false;
                 self.wallet_modal = None;
             }
             Layer::Wallet(WalletModal::PqRecover) => {
@@ -9063,6 +9200,7 @@ impl TuiState {
         self.hd_seed_challenge_indices = None;
         self.hd_seed_verify_form.clear();
         self.pq_align_confirm = false;
+        self.ssp_align_confirm = false;
     }
 
     /// Drops any cached PQ and SSP vault stores (zeroizing secrets on drop) and resets seed
@@ -9071,6 +9209,7 @@ impl TuiState {
         self.pq_seed_revealed = false;
         self.pq_seed_confirm_rotate = false;
         self.pq_align_confirm = false;
+        self.ssp_align_confirm = false;
         self.pq_vault = None;
         self.ssp_vault = None;
         self.clear_hd_seed_reveal();
@@ -11857,6 +11996,43 @@ fn handle_wallet_modal_key(
         return;
     }
 
+    if modal == WalletModal::SspSeed {
+        let is_encrypted = state.wallet_encrypted == Some(true);
+        let is_unlocked =
+            !is_encrypted || state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
+        let ssp_covered = state
+            .wallet_sidecar_coverage
+            .as_ref()
+            .is_none_or(|c| c.ssp_covered);
+        match key.code {
+            KeyCode::Esc => {
+                if state.ssp_align_confirm {
+                    state.ssp_align_confirm = false;
+                } else {
+                    state.close_top_layer();
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if is_unlocked
+                    && !ssp_covered
+                    && state.wallet_hd_meta.is_some()
+                    && !state.ssp_align_confirm =>
+            {
+                state.ssp_align_confirm = true;
+                state.wallet_status = None;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') if !state.ssp_align_confirm => {
+                state.ssp_align_confirm = false;
+                open_hd_seed_modal(state);
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') if state.ssp_align_confirm => {
+                tui_align_ssp_to_hd(state, wallet_ops);
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if modal == WalletModal::HdSeed && state.hd_seed_challenge_indices.is_none() {
         let is_encrypted = state.wallet_encrypted == Some(true);
         let is_unlocked = is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
@@ -11864,10 +12040,16 @@ fn handle_wallet_modal_key(
             .wallet_sidecar_coverage
             .as_ref()
             .is_none_or(|c| c.pq_covered);
+        let ssp_covered = state
+            .wallet_sidecar_coverage
+            .as_ref()
+            .is_none_or(|c| c.ssp_covered);
         match key.code {
             KeyCode::Esc => {
                 if state.pq_align_confirm {
                     state.pq_align_confirm = false;
+                } else if state.ssp_align_confirm {
+                    state.ssp_align_confirm = false;
                 } else {
                     state.close_top_layer();
                 }
@@ -11885,9 +12067,21 @@ fn handle_wallet_modal_key(
                     && state.wallet_hd_meta.is_some()
                     && !state.hd_seed_revealed
                     && !pq_covered
-                    && !state.pq_align_confirm =>
+                    && !state.pq_align_confirm
+                    && !state.ssp_align_confirm =>
             {
                 state.pq_align_confirm = true;
+                state.wallet_status = None;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S')
+                if is_unlocked
+                    && state.wallet_hd_meta.is_some()
+                    && !state.hd_seed_revealed
+                    && !ssp_covered
+                    && !state.pq_align_confirm
+                    && !state.ssp_align_confirm =>
+            {
+                state.ssp_align_confirm = true;
                 state.wallet_status = None;
             }
             KeyCode::Char('r') | KeyCode::Char('R')
@@ -11897,6 +12091,9 @@ fn handle_wallet_modal_key(
             }
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') if state.pq_align_confirm => {
                 tui_align_pq_to_hd(state, wallet_ops);
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') if state.ssp_align_confirm => {
+                tui_align_ssp_to_hd(state, wallet_ops);
             }
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y')
                 if is_unlocked && state.wallet_hd_meta.is_none() =>
@@ -12574,8 +12771,12 @@ fn handle_base_key(
             }
         }
         KeyCode::Char('B') => {
-            if on_wallet && state.wallet_mode == WalletMode::Standard {
-                open_hd_seed_modal(state);
+            if on_wallet {
+                match state.wallet_mode {
+                    WalletMode::Standard => open_hd_seed_modal(state),
+                    WalletMode::SspMultisig => open_ssp_seed_modal(state),
+                    WalletMode::PqVault => tui_pq_open_seed_modal(state, wallet_ops),
+                }
             }
         }
         KeyCode::Char('W') => {
@@ -13034,6 +13235,7 @@ fn draw(
         Layer::Qr => draw_wallet_qr_modal(frame, state),
         Layer::Wallet(WalletModal::Send) => draw_wallet_send_modal(frame, state),
         Layer::Wallet(WalletModal::SspSend) => draw_wallet_ssp_send_modal(frame, state),
+        Layer::Wallet(WalletModal::SspSeed) => draw_wallet_ssp_seed_modal(frame, state),
         Layer::Wallet(WalletModal::PqSweep) => draw_wallet_pq_sweep_modal(frame, state),
         Layer::Wallet(WalletModal::PqSeed) => draw_wallet_pq_seed_modal(frame, state),
         Layer::Wallet(WalletModal::PqRecover) => draw_wallet_pq_recover_modal(frame, state),
@@ -20264,7 +20466,7 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         WALLET_MODE_SSP.to_string()
     };
     let [summary_area, lower] =
-        Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).areas(area);
+        Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).areas(area);
     let block = panel_block_accent(&ssp_title, theme.accent);
     let inner = block.inner(summary_area);
     frame.render_widget(block, summary_area);
@@ -20301,6 +20503,44 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 ),
             ],
         ));
+        let ssp_covered = state
+            .wallet_sidecar_coverage
+            .as_ref()
+            .is_none_or(|c| c.ssp_covered);
+        let seed_spans = if let Some(meta) = state.wallet_hd_meta.as_ref() {
+            let fp = if state.privacy_mode {
+                "••••••••".to_string()
+            } else {
+                meta.fingerprint_hex()
+            };
+            if vault.is_none() {
+                vec![Span::styled(
+                    format!(
+                        "✓ Unified 24-Word HD (fp:{fp}) · links automatically on Initialize (n)"
+                    ),
+                    style_ok(),
+                )]
+            } else if ssp_covered {
+                vec![
+                    Span::styled(format!("✓ Linked to Unified HD (fp:{fp})"), style_ok()),
+                    Span::styled(
+                        " · local half covered (phone holds 2nd half)",
+                        style_muted(),
+                    ),
+                ]
+            } else {
+                vec![Span::styled(
+                    "⚠ Separate local SSP seed · press B for Seed Info or align to 24-word HD",
+                    style_warn(),
+                )]
+            }
+        } else {
+            vec![Span::styled(
+                "Legacy standalone seed (not covered by an HD recovery phrase)",
+                style_muted(),
+            )]
+        };
+        stack.push(kv_line("Seed", label_w, seed_spans));
         if let Some(rect) = stack.next_row() {
             let mut row = PillRow::new(rect);
             if paired {
@@ -20355,15 +20595,29 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             }
             row.pill(
                 state,
+                "Seed (B)",
+                UiButtonAction::SspOpenSeed,
+                tone_if(
+                    vault.is_some()
+                        && state.wallet_hd_meta.is_some()
+                        && !state
+                            .wallet_sidecar_coverage
+                            .as_ref()
+                            .is_none_or(|c| c.ssp_covered),
+                    PillTone::Warning,
+                ),
+            );
+            row.pill(
+                state,
                 "Relay (r)",
                 UiButtonAction::SspToggleRelay,
                 PillTone::Normal,
             );
             let qr_label = match state.ssp_qr_step {
-                0 => "QR: Step 1 (k)",
-                1 => "QR: Step 2 (k)",
-                3 => "QR: Offline (k)",
-                _ => "QR: Receive (k)",
+                0 => "Step 1 (k)",
+                1 => "Step 2 (k)",
+                3 => "Offline (k)",
+                _ => "Receive (k)",
             };
             row.pill(
                 state,
@@ -20373,7 +20627,7 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             );
             row.pill(
                 state,
-                "Show QR (Enter)",
+                "QR (Enter)",
                 UiButtonAction::WalletExpandQr,
                 PillTone::Normal,
             );
@@ -20853,7 +21107,7 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         WALLET_MODE_PQ.to_string()
     };
     let [summary_area, lower] =
-        Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).areas(area);
+        Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).areas(area);
     let block = panel_block_accent(&pq_title, theme.violet);
     let inner = block.inner(summary_area);
     frame.render_widget(block, summary_area);
@@ -21771,7 +22025,7 @@ fn modal_note(text: &str, width: usize, style: Style) -> Line<'static> {
 }
 
 fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let (width, height) = modal_dimensions(frame.area(), 78, 13);
+    let (width, height) = modal_dimensions(frame.area(), 84, 16);
     let inner = begin_modal(frame, state, "Send FLUX", th().brand, width, height, false);
     if inner.width < 24 || inner.height < 4 {
         return;
@@ -21846,6 +22100,41 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         1,
         "FLUX",
     );
+    push_form_field(
+        &mut stack,
+        state,
+        "Memo",
+        &form.memo,
+        form.focus == WalletSendField::Memo,
+        2,
+        "",
+    );
+    let memo_bytes = form.memo.trim().len();
+    let (memo_hint, memo_style) = if memo_bytes == 0 {
+        (
+            "Optional OP_RETURN memo (e.g. Flux Cloud app hash · public on-chain · max 80 bytes)"
+                .to_string(),
+            style_faint(),
+        )
+    } else if memo_bytes <= 80 {
+        (
+            format!("OP_RETURN · {memo_bytes}/80 bytes (public on-chain)"),
+            style_accent(),
+        )
+    } else {
+        (
+            format!("⚠ {memo_bytes}/80 bytes (exceeds 80-byte OP_RETURN limit)"),
+            style_error(),
+        )
+    };
+    stack.push(kv_line(
+        "",
+        FORM_LABEL_W,
+        vec![Span::styled(
+            shorten(&memo_hint, body_w.saturating_sub(FORM_LABEL_W)),
+            memo_style,
+        )],
+    ));
     if let Some(rect) = stack.next_row() {
         let mut row = PillRow::new(rect);
         row.text(pad_right("Fee", FORM_LABEL_W), style_muted());
@@ -22093,6 +22382,175 @@ fn draw_wallet_ssp_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
         "Tab switches field",
+    );
+}
+
+fn draw_wallet_ssp_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let theme = th();
+    let confirming_align = state.ssp_align_confirm;
+    let ssp_covered = state
+        .wallet_sidecar_coverage
+        .as_ref()
+        .is_none_or(|c| c.ssp_covered);
+    let has_hd = state.wallet_hd_meta.is_some();
+    let can_align = !ssp_covered && has_hd;
+    let is_encrypted = state.wallet_encrypted == Some(true);
+    let is_unlocked = !is_encrypted || state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
+    let (title, accent) = if confirming_align {
+        (
+            "Align SSP 2-of-2 Co-Signer to Unified 24-Word HD Seed",
+            theme.warning,
+        )
+    } else if has_hd && ssp_covered {
+        (
+            "SSP 2-of-2 Multisig · Seed & Recovery Info (HD Linked)",
+            theme.success,
+        )
+    } else {
+        ("SSP 2-of-2 Multisig · Seed & Recovery Info", theme.warning)
+    };
+    let (width, height) = modal_dimensions(frame.area(), 92, 22);
+    let inner = begin_modal(frame, state, title, accent, width, height, false);
+    if inner.width < 24 || inner.height < 4 {
+        return;
+    }
+    let [body, actions] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    let raw_vault_path = crate::ssp::SspVaultState::path_for(&state.data_dir);
+    let vault_path = if state.privacy_mode {
+        crate::tui_features::abbreviate_home_path(&raw_vault_path)
+    } else {
+        raw_vault_path.display().to_string()
+    };
+    let vault = state.ssp_vault.as_ref();
+    let has_pairing = vault.is_some_and(|v| v.has_any_pairing_data());
+    let fp_display = state
+        .wallet_hd_meta
+        .as_ref()
+        .map(|m| {
+            if state.privacy_mode {
+                "••••••••".to_string()
+            } else {
+                m.fingerprint_hex()
+            }
+        })
+        .unwrap_or_else(|| "none".to_string());
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut buttons: Vec<(&str, UiButtonAction, PillTone)>;
+    if confirming_align {
+        lines.push(Line::from(Span::styled(
+            "Archive existing 0-balance SSP vault and align local co-signer to your unified 24-word HD seed?",
+            style_warn(),
+        )));
+        lines.push(Line::raw(""));
+        for text in [
+            "• Verifies all paired SSP 2-of-2 addresses hold 0 FLUX (refuses automatically if funded).",
+            "• Saves a timestamped sealed backup (ssp_vault.json.bak.<ts>) before resetting.",
+            "• Preserves your configured relay URL and derives Half 1 from your unified 24-word HD seed.",
+            if has_pairing {
+                "• Note: Your current phone pairing will be archived; scan the new Pairing QR in SSP Key to re-pair."
+            } else {
+                "• Your node is not yet paired with a phone, so you can scan Pairing QR immediately after."
+            },
+        ] {
+            lines.push(Line::from(Span::styled(text, style_text())));
+        }
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(status.clone(), style_error())));
+        }
+        buttons = vec![
+            (
+                "Confirm Align SSP (Enter)",
+                UiButtonAction::WalletConfirmAlignSspToHd,
+                PillTone::Primary,
+            ),
+            (
+                "Cancel (Esc)",
+                UiButtonAction::WalletCancelAlignSspToHd,
+                PillTone::Normal,
+            ),
+        ];
+    } else {
+        if has_hd && ssp_covered {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "✓ Local SSP co-signer half is linked to your Unified 24-Word Wallet Seed (fp:{fp_display})."
+                ),
+                style_ok(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  Restoring your single 24-word wallet phrase recovers this node's co-signer half automatically.",
+                style_text(),
+            )));
+        } else if has_hd {
+            lines.push(Line::from(Span::styled(
+                "⚠ SSP 2-of-2 currently uses a separate local seed (NOT covered by your 24-word wallet phrase).",
+                style_warn(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  Back up ssp_vault.json, or press 'a' (Align SSP to HD) if your 2-of-2 balance is 0 FLUX.",
+                style_text(),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Legacy wallet without a 24-word HD seed — upgrade on Standard Wallet (B) first.",
+                style_warn(),
+            )));
+        }
+        lines.push(Line::raw(""));
+        for text in [
+            "How 2-of-2 Multisig Recovery Works:",
+            "• Half 1 (This Node): One-way HMAC-SHA512 sub-seed derived from your 24-word wallet seed",
+            "  (blast-radius isolated: leaking ssp_vault.json can never expose your root wallet seed).",
+            "• Half 2 (Your Phone): Stored inside your SSP Key mobile app and backed up by your phone's",
+            "  own SSP Key recovery phrase. Neither half alone can spend 2-of-2 funds.",
+            "• Full 2-of-2 recovery requires BOTH your node's 24-word wallet seed AND your SSP Key phone backup.",
+        ] {
+            let style = if text.starts_with("How ") {
+                fg_bold(theme.accent)
+            } else {
+                style_text()
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("Vault file  ", style_muted()),
+            Span::styled(vault_path, style_text()),
+        ]));
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(status.clone(), style_error())));
+        }
+        buttons = vec![(
+            "Open 24-Word Seed (s)",
+            UiButtonAction::WalletOpenHdSeed,
+            PillTone::Primary,
+        )];
+        if can_align && is_unlocked {
+            buttons.push((
+                "Align SSP to HD (a)",
+                UiButtonAction::WalletAlignSspToHd,
+                PillTone::Warning,
+            ));
+        }
+        buttons.push(("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal));
+    }
+    render_wrapped(frame, body, lines, style_surface());
+    draw_modal_actions(
+        frame,
+        state,
+        actions,
+        &buttons,
+        if confirming_align {
+            "Enter confirms · Esc cancels"
+        } else if can_align && is_unlocked {
+            "s root seed · a align to HD · Esc closes"
+        } else {
+            "s root seed · Esc closes"
+        },
     );
 }
 
@@ -22397,13 +22855,18 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         )
     } else if confirming {
         ("⚠ Confirm New Post Quantum Sub-Seed", theme.danger)
+    } else if pq_covered && state.wallet_hd_meta.is_some() {
+        (
+            "Post Quantum Vault Sub-Seed (Linked to Unified 24-Word HD)",
+            theme.success,
+        )
     } else {
         (
             "Post Quantum Vault Sub-Seed (24-word BIP-39)",
             theme.warning,
         )
     };
-    let (width, height) = modal_dimensions(frame.area(), 92, 22);
+    let (width, height) = modal_dimensions(frame.area(), 92, 24);
     let inner = begin_modal(frame, state, title, accent, width, height, false);
     if inner.width < 24 || inner.height < 4 {
         return;
@@ -22451,16 +22914,48 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ),
         ];
     } else if !revealed {
+        let hd_fp = state.wallet_hd_meta.as_ref().map(|m| {
+            if state.privacy_mode {
+                "••••••••".to_string()
+            } else {
+                m.fingerprint_hex()
+            }
+        });
+        if pq_covered && hd_fp.is_some() {
+            let fp = hd_fp.as_deref().unwrap_or("--------");
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "✓ Linked to Unified 24-Word Wallet Seed (fp:{fp}) — NO separate backup needed."
+                ),
+                style_ok(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  These 24 PQ sub-seed words differ from your main phrase on purpose (one-way HMAC-SHA512 isolation).",
+                style_text(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  Restoring your single Unified 24-Word Seed (R) automatically rebuilds this exact PQ sub-seed.",
+                style_muted(),
+            )));
+            lines.push(Line::raw(""));
+        } else if hd_fp.is_some() {
+            lines.push(Line::from(Span::styled(
+                "⚠ Separate PQ sub-seed — NOT covered by your Unified 24-Word Wallet Seed.",
+                style_warn(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  Write these 24 words down if funded, or press 'a' (Align PQ to HD) if all PQ vaults hold 0 FLUX.",
+                style_text(),
+            )));
+            lines.push(Line::raw(""));
+        }
         lines.push(Line::from(Span::styled(
-            "STOP. Read this before revealing your Post Quantum Vault sub-seed (distinct from your unified wallet seed).",
+            "STOP. Anyone who sees this PQ sub-seed can spend every deterministic PQ Hash Vault.",
             style_error(),
         )));
-        lines.push(Line::raw(""));
         for text in [
-            "• The 24-word phrase controls every deterministic 1-of-1 and 2-of-2 vault.",
-            "• Anyone who sees it can rebuild the preimages and signing keys and take the funds.",
             "• Make sure nobody is watching and you are not screen-sharing or recording.",
-            "• Write the words down offline. Never paste them into chat, notes, or websites.",
+            "• Never paste seed words into chat, notes, or websites.",
         ] {
             lines.push(Line::from(Span::styled(text, style_text())));
         }
@@ -22513,6 +23008,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             style_text(),
         )));
         for text in [
+            "• Detaches PQ Hash Vaults from your Unified 24-Word Wallet Seed (you must back up the new 24 PQ words separately).",
             "• Future vaults start again at seed index #0 on the new seed.",
             "• If any existing deterministic vault holds FLUX, write down the current 24 words \
              first. They are the only way to recover it.",
@@ -22546,10 +23042,34 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             )));
             buttons = vec![("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Active)];
         } else {
-            lines.push(Line::from(Span::styled(
-                "⚠ PRIVATE. Do not screenshot or share. Write these 24 words down in order:",
-                style_warn(),
-            )));
+            if pq_covered && state.wallet_hd_meta.is_some() {
+                let fp = state
+                    .wallet_hd_meta
+                    .as_ref()
+                    .map(|m| {
+                        if state.privacy_mode {
+                            "••••••••".to_string()
+                        } else {
+                            m.fingerprint_hex()
+                        }
+                    })
+                    .unwrap_or_else(|| "--------".to_string());
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "✓ Derived one-way from Unified 24-Word Seed (fp:{fp}) · auto-recovered by main phrase (no separate backup needed)"
+                    ),
+                    style_ok(),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "⚠ PRIVATE sub-seed words (isolated from root seed via HMAC-SHA512; do not screenshot):",
+                    style_warn(),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "⚠ PRIVATE separate PQ seed (NOT covered by your 24-word wallet seed). Write in order:",
+                    style_warn(),
+                )));
+            }
             lines.push(Line::raw(""));
             match store.mnemonic_24() {
                 Ok(words) if words.len() == 24 => {
@@ -22865,6 +23385,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     };
     let is_legacy_no_hd = is_encrypted && is_unlocked && state.wallet_hd_meta.is_none();
     let confirming_align_pq = state.pq_align_confirm;
+    let confirming_align_ssp = state.ssp_align_confirm;
     let (title, accent) = if !is_encrypted {
         (
             "Encrypt Wallet Before Seed Backup".to_string(),
@@ -22878,6 +23399,11 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     } else if confirming_align_pq {
         (
             "Align PQ Hash Vaults to Unified 24-Word HD Seed".to_string(),
+            theme.warning,
+        )
+    } else if confirming_align_ssp {
+        (
+            "Align SSP 2-of-2 Co-Signer to Unified 24-Word HD Seed".to_string(),
             theme.warning,
         )
     } else if is_legacy_no_hd {
@@ -22987,6 +23513,35 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                 PillTone::Normal,
             ),
         ]
+    } else if confirming_align_ssp {
+        lines.push(Line::from(Span::styled(
+            "Archive existing 0-balance SSP vault and align local co-signer to your unified 24-word HD seed?",
+            style_warn(),
+        )));
+        lines.push(Line::raw(""));
+        for text in [
+            "• Verifies all paired SSP 2-of-2 addresses hold 0 FLUX (refuses automatically if funded).",
+            "• Saves a timestamped sealed backup (ssp_vault.json.bak.<ts>) before resetting.",
+            "• Preserves your relay URL and links Half 1 to this 24-word seed (re-pair phone if previously paired).",
+        ] {
+            lines.push(Line::from(Span::styled(text, style_text())));
+        }
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(status.clone(), style_error())));
+        }
+        vec![
+            (
+                "Confirm Align SSP (Enter)",
+                UiButtonAction::WalletConfirmAlignSspToHd,
+                PillTone::Primary,
+            ),
+            (
+                "Cancel (Esc)",
+                UiButtonAction::WalletCancelAlignSspToHd,
+                PillTone::Normal,
+            ),
+        ]
     } else if is_legacy_no_hd {
         lines.push(Line::from(Span::styled(
             "This wallet was created before v0.2.0 and does not have a 24-word HD seed yet.",
@@ -23062,7 +23617,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
         if !ssp_covered {
             lines.push(Line::from(Span::styled(
-                "⚠ SSP 2-of-2 currently uses a separate seed (not covered by this phrase).",
+                "⚠ SSP 2-of-2 currently uses a separate seed (press s or click Align SSP to HD if 0-balance).",
                 style_warn(),
             )));
         }
@@ -23087,6 +23642,13 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             gate_buttons.push((
                 "Align PQ to HD (a)",
                 UiButtonAction::WalletAlignPqToHd,
+                PillTone::Warning,
+            ));
+        }
+        if !ssp_covered {
+            gate_buttons.push((
+                "Align SSP to HD (s)",
+                UiButtonAction::WalletAlignSspToHd,
                 PillTone::Warning,
             ));
         }
@@ -23423,7 +23985,7 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         &pass_mask,
         state.hd_restore_form.focus == pass_focus,
         pass_focus,
-        "optional BIP-39 passphrase (not wallet password)",
+        "optional BIP-39 passphrase",
     );
     let bday_focus = state.hd_restore_form.birthday_focus();
     let gap_focus = state.hd_restore_form.gap_focus();
@@ -23718,7 +24280,7 @@ fn draw_wallet_import_watch_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 }
 
 fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let (width, height) = modal_dimensions(frame.area(), 86, 21);
+    let (width, height) = modal_dimensions(frame.area(), 92, 18);
     let inner = begin_modal(
         frame,
         state,
@@ -23815,7 +24377,7 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let masked_key = if key_len == 0 {
         String::new()
     } else {
-        let dots = "•".repeat(key_len.min(36));
+        let dots = "•".repeat(key_len.min(52));
         format!("{dots} ({key_len} chars)")
     };
     let preview = if key_len == 0 {
@@ -23844,13 +24406,18 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         style_error(),
     )));
     stack.push(modal_note(
-        "Back up wallet.dat (W) right after importing, or sweep funds to a seed-backed receive address. Future addresses & change still derive from your 24-word seed.",
+        "Back up wallet.dat (W) right after importing, or sweep funds to a seed-backed address.",
         body_w,
         style_warn(),
     ));
+    stack.push(modal_note(
+        "Future receive and change addresses still derive from your 24-word HD seed.",
+        body_w,
+        style_muted(),
+    ));
     if !is_encrypted {
         stack.push(modal_note(
-            "⚠ Wallet is unencrypted: imported key will be saved unencrypted until you Encrypt Wallet (E).",
+            "⚠ Wallet is unencrypted: key will be saved unencrypted until you Encrypt Wallet (E).",
             body_w,
             style_error(),
         ));
@@ -23863,17 +24430,21 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         &masked_key,
         focus == WalletImportKeyField::Key,
         0,
-        "paste WIF (t-addr) or Sapling spending key (always masked)",
+        "",
     );
     match preview {
         None => {
-            stack.push(Line::from(Span::styled(
-                shorten(
-                    "Masked on screen · never logged · Ctrl+U wipes input",
-                    body_w,
-                ),
-                style_faint(),
-            )));
+            stack.push(kv_line(
+                "",
+                FORM_LABEL_W,
+                vec![Span::styled(
+                    shorten(
+                        "Paste WIF (t-addr) or Sapling spending key · always masked · Ctrl+U wipes",
+                        body_w.saturating_sub(FORM_LABEL_W),
+                    ),
+                    style_faint(),
+                )],
+            ));
         }
         Some(Ok(p)) => {
             let shown_addr = if state.privacy_mode {
@@ -23892,19 +24463,30 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                     format!("Valid {:?} Sapling spending key", state.network)
                 }
             };
-            stack.push(Line::from(Span::styled(
-                shorten(&format!("✓ {kind_str} -> {shown_addr}"), body_w),
-                style_ok(),
-            )));
+            stack.push(kv_line(
+                "",
+                FORM_LABEL_W,
+                vec![Span::styled(
+                    shorten(
+                        &format!("✓ {kind_str} -> {shown_addr}"),
+                        body_w.saturating_sub(FORM_LABEL_W),
+                    ),
+                    style_ok(),
+                )],
+            ));
         }
         Some(Err(reason)) => {
-            stack.push(Line::from(Span::styled(
-                shorten(
-                    &format!("✗ {reason} (network: {:?})", state.network),
-                    body_w,
-                ),
-                style_error(),
-            )));
+            stack.push(kv_line(
+                "",
+                FORM_LABEL_W,
+                vec![Span::styled(
+                    shorten(
+                        &format!("✗ {reason} (network: {:?})", state.network),
+                        body_w.saturating_sub(FORM_LABEL_W),
+                    ),
+                    style_error(),
+                )],
+            ));
         }
     }
     push_form_field(
@@ -23915,9 +24497,9 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         focus == WalletImportKeyField::Label,
         1,
         if is_sapling_preview {
-            "unused for Sapling z-addresses"
+            "(unused for z-addr)"
         } else {
-            "optional label for imported t-address"
+            "(optional)"
         },
     );
     stack.blank();
@@ -23925,7 +24507,7 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         state.register_button(ack_rect, UiButtonAction::WalletImportKeyToggleAck);
         let box_mark = if ack { "[✓] " } else { "[ ] " };
         let ack_text =
-            "I understand this key is NOT covered by my 24-word seed and requires a wallet.dat backup";
+            "I understand this key is NOT in my 24-word seed and requires a wallet.dat backup";
         let (mark_style, text_style) = if focus == WalletImportKeyField::ConfirmAck {
             (
                 if ack {
@@ -26150,6 +26732,7 @@ mod tests {
                     for modal in [
                         WalletModal::Send,
                         WalletModal::SspSend,
+                        WalletModal::SspSeed,
                         WalletModal::PqSweep,
                         WalletModal::PqSeed,
                         WalletModal::PqRecover,
@@ -29882,5 +30465,99 @@ mod tests {
         );
         assert!(h.state.wallet_import_key_form.key.is_empty());
         assert!(h.state.wallet_modal.is_none());
+    }
+
+    #[test]
+    fn tui_v023_pq_and_ssp_seed_clarity_and_ssp_seed_modal() {
+        let mut h = Harness::new("tui-v023-pq-ssp-seed-clarity");
+        h.state.set_screen(Screen::Wallet);
+        h.state.wallet_encrypted = Some(true);
+        h.state.wallet_unlocked_until = Some(crate::wallet::WALLET_UNLOCK_NO_TIMEOUT);
+        h.state.wallet_hd_meta = Some(crate::hd_wallet::HdPublicMeta {
+            scheme_id: crate::hd_wallet::HD_SCHEME_BIP39_V1,
+            fingerprint: [0x12, 0x34, 0x56, 0x78],
+            birthday_height: 0,
+            next_receive_index: 1,
+            next_change_index: 0,
+            has_passphrase: false,
+            seed_backed_up: true,
+        });
+        h.state.wallet_sidecar_coverage = Some(crate::rpc::SidecarSeedCoverage {
+            pq_covered: true,
+            pq_status: "derived from active HD seed",
+            ssp_covered: true,
+            ssp_status: "derived from active HD seed",
+        });
+        h.state.pq_vault = Some(crate::pq_vault::PqVaultStore::generate_new().unwrap());
+        h.state.ssp_vault = Some(crate::ssp::SspVaultState::generate_new(None).unwrap());
+
+        // 1. PQ Seed modal clearly states HD linkage both before reveal and after reveal.
+        h.state.wallet_modal = Some(WalletModal::PqSeed);
+        h.state.pq_seed_revealed = false;
+        let pre_reveal = h.render(100, 30);
+        assert!(pre_reveal.contains("Linked to Unified 24-Word Wallet Seed"));
+        assert!(pre_reveal.contains("NO separate backup needed"));
+        h.state.pq_seed_revealed = true;
+        let post_reveal = h.render(100, 30);
+        assert!(post_reveal.contains("Derived one-way from Unified 24-Word Seed"));
+        assert!(post_reveal.contains("no separate backup needed"));
+        h.state.close_top_layer();
+
+        // 2. SSP 2-of-2 screen shows Seed coverage row + Seed (B) button, and 'B' opens SspSeed modal.
+        h.state.set_wallet_mode(WalletMode::SspMultisig);
+        let ssp_uninit = h.render(110, 30);
+        assert!(ssp_uninit.contains("Unified 24-Word HD"));
+        assert!(ssp_uninit.contains("Seed (B)"));
+        h.state.ssp_vault = Some(crate::ssp::SspVaultState::generate_new(None).unwrap());
+        let ssp_screen = h.render(110, 30);
+        assert!(ssp_screen.contains("Linked to Unified HD"));
+        assert!(ssp_screen.contains("Seed (B)"));
+        h.key(KeyCode::Char('B'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::SspSeed));
+        let ssp_modal_linked = h.render(100, 30);
+        assert!(ssp_modal_linked.contains("How 2-of-2 Multisig Recovery Works"));
+        assert!(ssp_modal_linked.contains("Half 1 (This Node)"));
+        assert!(ssp_modal_linked.contains("Half 2 (Your Phone)"));
+        h.render(40, 12);
+
+        // 3. Separate SSP seed enables 'a' -> align confirmation view inside SspSeed modal.
+        h.state.wallet_sidecar_coverage = Some(crate::rpc::SidecarSeedCoverage {
+            pq_covered: true,
+            pq_status: "derived from active HD seed",
+            ssp_covered: false,
+            ssp_status: "separate SSP seed",
+        });
+        let ssp_modal_sep = h.render(100, 30);
+        assert!(ssp_modal_sep.contains("Align SSP to HD (a)"));
+        h.key(KeyCode::Char('a'));
+        assert!(h.state.ssp_align_confirm);
+        let ssp_modal_confirm = h.render(100, 30);
+        assert!(ssp_modal_confirm.contains("Confirm Align SSP"));
+        h.key(KeyCode::Esc);
+        assert!(!h.state.ssp_align_confirm);
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::SspSeed));
+        h.key(KeyCode::Esc);
+        assert!(h.state.wallet_modal.is_none());
+
+        // 4. Send FLUX modal supports OP_RETURN Memo (Tab cycling, paste strip, live byte counter).
+        h.state.set_wallet_mode(WalletMode::Standard);
+        h.state.wallet_modal = Some(WalletModal::Send);
+        h.state.wallet_send_form = WalletSendForm::default();
+        assert_eq!(h.state.wallet_send_form.focus, WalletSendField::To);
+        h.key(KeyCode::Tab);
+        assert_eq!(h.state.wallet_send_form.focus, WalletSendField::Amount);
+        h.key(KeyCode::Tab);
+        assert_eq!(h.state.wallet_send_form.focus, WalletSendField::Memo);
+        let flux_app_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(handle_paste(&format!("{flux_app_hash}\r\n"), &mut h.state));
+        assert_eq!(h.state.wallet_send_form.memo, flux_app_hash);
+        let send_rendered = h.render(100, 30);
+        assert!(send_rendered.contains("64/80 bytes"));
+        h.state.wallet_send_form.memo = "x".repeat(81);
+        let send_over = h.render(100, 30);
+        assert!(send_over.contains("81/80 bytes"));
+        h.key(KeyCode::Tab);
+        assert_eq!(h.state.wallet_send_form.focus, WalletSendField::To);
+        h.state.close_top_layer();
     }
 }

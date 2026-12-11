@@ -206,6 +206,7 @@ const RPC_METHODS: &[&str] = &[
     "spendpqmultisigvault",
     "getpqseed",
     "alignpqtohd",
+    "alignssptohd",
     "listpqvaults",
     "recoverpqvaults",
     "createpqinheritancevault",
@@ -2310,6 +2311,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
         ),
         "getpqseed" => rpc_getpqseed(chainstate, mempool, wallet, params, chain_params),
         "alignpqtohd" => rpc_alignpqtohd(chainstate, mempool, wallet, params, chain_params),
+        "alignssptohd" => rpc_alignssptohd(chainstate, mempool, wallet, params, chain_params),
         "listpqvaults" => rpc_listpqvaults(chainstate, mempool, wallet, params, chain_params),
         "recoverpqvaults" => rpc_recoverpqvaults(chainstate, mempool, wallet, params, chain_params),
         "createpqinheritancevault" => {
@@ -14310,6 +14312,166 @@ fn rpc_alignpqtohd<S: fluxd_storage::KeyValueStore>(
     }))
 }
 
+fn ssp_total_owned_zat<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    vault: &crate::ssp::SspVaultState,
+    network: Network,
+) -> Result<i64, String> {
+    let mut total: i64 = 0;
+    if vault.key_flux_xpub.is_some() {
+        let derived = vault.derive_flux_receive_addresses(network)?;
+        if !derived.is_empty() {
+            let scripts: Vec<Vec<u8>> = derived.iter().map(|a| a.script_pubkey.clone()).collect();
+            let utxos =
+                collect_wallet_utxos(chainstate, mempool, &scripts, true).map_err(|e| e.message)?;
+            for utxo in utxos {
+                total = total.saturating_add(utxo.value);
+            }
+        }
+    }
+    if !vault.pq_vaults.is_empty() {
+        let pq_total = pq_vaults_owned_zat(chainstate, mempool, &vault.pq_vaults, network)?;
+        total = total.saturating_add(pq_total);
+    }
+    Ok(total)
+}
+
+/// Guarded alignment of `ssp_vault.json` onto the wallet's unified 24-word BIP-39 HD seed.
+///
+/// Enforces the strict global lock order (`pq_vault_lock -> ssp_vault_lock -> wallet`),
+/// requires an unlocked wallet with an active HD seed and no integrity alert, refuses when
+/// any paired SSP 2-of-2 address or legacy migrated vault holds confirmed/unconfirmed funds
+/// (unless `force_if_funded` is explicitly set), writes a sealed timestamped backup first,
+/// and replaces `ssp_vault.json` with a fresh HD-derived local co-signer seed while
+/// preserving the configured relay URL.
+pub(crate) fn align_ssp_vault_to_hd_guarded<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    network: Network,
+    force_if_funded: bool,
+) -> Result<(crate::ssp::SspVaultState, Option<PathBuf>, bool), String> {
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
+    let (data_dir, active_fp, initial_seed_hex, existing_state) = {
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        if let Some(alert) = guard.integrity_alert() {
+            return Err(format!(
+                "Refusing to align SSP vault while wallet integrity alert is active: {alert}"
+            ));
+        }
+        let active_fp = guard.hd_fingerprint_hex().ok_or_else(|| {
+            "wallet does not have an HD seed yet; upgrade or restore first".to_string()
+        })?;
+        let data_dir = guard.data_dir();
+        let Some(mut state) = crate::ssp::SspVaultState::load(&data_dir)? else {
+            let hd_ssp_seed = guard
+                .derive_hd_ssp_seed()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "wallet does not have an HD seed".to_string())?;
+            let mut fresh = crate::ssp::SspVaultState::from_seed(hd_ssp_seed.as_ref(), None)?;
+            fresh.hd_fingerprint_hex = Some(active_fp);
+            fresh.save_with_wallet(&data_dir, &guard)?;
+            return Ok((fresh, None, false));
+        };
+        state.unseal_with_wallet(&guard)?;
+        if state.hd_fingerprint_hex.as_deref() == Some(active_fp.as_str()) {
+            return Err(
+                "SSP 2-of-2 local co-signer is already aligned with your unified 24-word HD seed"
+                    .to_string(),
+            );
+        }
+        (data_dir, active_fp, state.master_seed_hex.clone(), state)
+    };
+
+    let was_paired = existing_state.has_any_pairing_data();
+    if was_paired && !force_if_funded {
+        check_node_synced_and_tip_fresh(
+            chainstate,
+            network,
+            "align SSP 2-of-2 vault to unified HD seed",
+            " or pass force_if_funded=true after confirming existing SSP 2-of-2 addresses hold 0 FLUX.",
+        )
+        .map_err(|err| {
+            format!(
+                "Refusing to align SSP 2-of-2 vault to unified HD seed: {}",
+                err.message
+            )
+        })?;
+        let funded_total = ssp_total_owned_zat(chainstate, mempool, &existing_state, network)?;
+        if funded_total > 0 {
+            return Err(format!(
+                "Refusing to align SSP 2-of-2 vault to unified HD seed while existing SSP addresses hold {} FLUX. Sweep funds to a standard address first.",
+                crate::format_amount(funded_total as i128)
+            ));
+        }
+    }
+
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+    let hd_ssp_seed = guard
+        .derive_hd_ssp_seed()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "wallet does not have an HD seed".to_string())?;
+    let state = crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)?
+        .ok_or_else(|| "SSP vault disappeared concurrently; retry alignment".to_string())?;
+    if state.master_seed_hex != initial_seed_hex {
+        return Err("SSP vault state changed concurrently; retry alignment".to_string());
+    }
+    let relay_url = state.relay_url.clone();
+    let bak = state.backup_timestamped_with_wallet(&data_dir, &guard)?;
+    let mut fresh = crate::ssp::SspVaultState::from_seed(hd_ssp_seed.as_ref(), Some(&relay_url))?;
+    fresh.hd_fingerprint_hex = Some(active_fp);
+    fresh.save_with_wallet(&data_dir, &guard)?;
+    Ok((fresh, Some(bak), was_paired))
+}
+
+fn rpc_alignssptohd<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "alignssptohd expects 0 or 1 parameter ([force_if_funded: bool])",
+        ));
+    }
+    let force_if_funded = match params.first() {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "force_if_funded must be a boolean")
+        })?,
+    };
+    let (state, backup_path, was_paired) = align_ssp_vault_to_hd_guarded(
+        chainstate,
+        mempool,
+        wallet,
+        chain_params.network,
+        force_if_funded,
+    )
+    .map_err(|err| RpcError::new(RPC_WALLET_ERROR, err))?;
+    Ok(json!({
+        "aligned": true,
+        "hdFingerprint": state.hd_fingerprint_hex,
+        "wasPaired": was_paired,
+        "requiresRepair": was_paired,
+        "backupFile": backup_path.map(|p| p.display().to_string()),
+    }))
+}
+
 fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -21459,6 +21621,38 @@ pub(crate) fn rpc_sendtoaddress<S: fluxd_storage::KeyValueStore>(
     )
 }
 
+/// Encodes a standard `OP_RETURN` data-carrier script (`0x6a <pushdata(data)>`) bounded by
+/// `max_bytes` (80 bytes under standard Flux/Bitcoin relay policy).
+pub(crate) fn encode_op_return_script(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, RpcError> {
+    if data.is_empty() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "OP_RETURN memo cannot be empty",
+        ));
+    }
+    if data.len() > max_bytes || data.len() > u8::MAX as usize {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!(
+                "OP_RETURN memo is {} bytes (maximum {max_bytes} bytes)",
+                data.len()
+            ),
+        ));
+    }
+    const OP_RETURN: u8 = 0x6a;
+    const OP_PUSHDATA1: u8 = 0x4c;
+    let mut script = Vec::with_capacity(data.len() + 3);
+    script.push(OP_RETURN);
+    if data.len() <= 0x4b {
+        script.push(data.len() as u8);
+    } else {
+        script.push(OP_PUSHDATA1);
+        script.push(data.len() as u8);
+    }
+    script.extend_from_slice(data);
+    Ok(script)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rpc_sendtoaddress_with_coin_selection<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
@@ -21473,6 +21667,39 @@ pub(crate) fn rpc_sendtoaddress_with_coin_selection<S: fluxd_storage::KeyValueSt
     chain_params: &ChainParams,
     tx_announce: &broadcast::Sender<Hash256>,
     coin_selection: CoinSelectionOptions,
+) -> Result<Value, RpcError> {
+    rpc_sendtoaddress_with_options(
+        chainstate,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        tx_confirm_target,
+        mempool_flags,
+        wallet,
+        params,
+        chain_params,
+        tx_announce,
+        coin_selection,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rpc_sendtoaddress_with_options<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    tx_confirm_target: u32,
+    mempool_flags: &ValidationFlags,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+    coin_selection: CoinSelectionOptions,
+    op_return_memo: Option<&str>,
 ) -> Result<Value, RpcError> {
     const DEFAULT_TX_EXPIRY_DELTA: u32 = 20;
 
@@ -21550,6 +21777,22 @@ pub(crate) fn rpc_sendtoaddress_with_coin_selection<S: fluxd_storage::KeyValueSt
     );
     let lock_time = wallet_tx_lock_time(next_height.saturating_sub(1));
 
+    let mut vout = vec![TxOut {
+        value: amount,
+        script_pubkey,
+    }];
+    if let Some(raw_memo) = op_return_memo {
+        let trimmed = raw_memo.trim();
+        if !trimmed.is_empty() {
+            let op_return_script =
+                encode_op_return_script(trimmed.as_bytes(), mempool_policy.max_op_return_bytes)?;
+            vout.push(TxOut {
+                value: 0,
+                script_pubkey: op_return_script,
+            });
+        }
+    }
+
     let tx = Transaction {
         f_overwintered: sapling_active,
         version: if sapling_active { 4 } else { 1 },
@@ -21559,10 +21802,7 @@ pub(crate) fn rpc_sendtoaddress_with_coin_selection<S: fluxd_storage::KeyValueSt
             0
         },
         vin: Vec::new(),
-        vout: vec![TxOut {
-            value: amount,
-            script_pubkey,
-        }],
+        vout,
         lock_time,
         expiry_height: if sapling_active {
             (next_height as u32).saturating_add(DEFAULT_TX_EXPIRY_DELTA)
@@ -44091,6 +44331,7 @@ mod hardening_tests {
         for forbidden in [
             "getpqseed",
             "alignpqtohd",
+            "alignssptohd",
             "getwalletseed",
             "restorewalletseed",
             "confirmwalletseedbackup",
@@ -50081,6 +50322,70 @@ mod hardening_tests {
         assert_eq!(already_err.code, RPC_WALLET_ERROR);
         assert!(already_err.message.contains("already aligned"));
 
+        // Seed a separate-seed legacy SSP 2-of-2 vault with a custom relay URL and confirm
+        // gethdinfo reports ssp_vault_covered=false until aligned via alignssptohd.
+        let custom_relay = "https://relay.example.invalid";
+        {
+            let guard = wallet.lock().unwrap();
+            let separate_ssp = crate::ssp::SspVaultState::generate_new(Some(custom_relay)).unwrap();
+            separate_ssp.save_with_wallet(&data_dir, &guard).unwrap();
+        }
+        let ssp_info_before = rpc_gethdinfo(&wallet, vec![]).expect("gethdinfo before ssp align");
+        assert_eq!(ssp_info_before["ssp_vault_covered"], json!(false));
+
+        let ssp_aligned = rpc_alignssptohd(&chainstate, &mempool, &wallet, vec![], &params)
+            .expect("alignssptohd");
+        assert_eq!(ssp_aligned["aligned"], json!(true));
+        assert_eq!(ssp_aligned["wasPaired"], json!(false));
+        assert!(ssp_aligned["backupFile"].as_str().is_some());
+        let ssp_info_after = rpc_gethdinfo(&wallet, vec![]).expect("gethdinfo after ssp align");
+        assert_eq!(ssp_info_after["ssp_vault_covered"], json!(true));
+        {
+            let guard = wallet.lock().unwrap();
+            let reloaded_ssp =
+                crate::ssp::SspVaultState::load_unsealed_with_wallet(&data_dir, &guard)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(reloaded_ssp.relay_url, custom_relay);
+            assert_eq!(reloaded_ssp.hd_fingerprint_hex, guard.hd_fingerprint_hex());
+        }
+        let ssp_already_err = rpc_alignssptohd(&chainstate, &mempool, &wallet, vec![], &params)
+            .expect_err("alignssptohd must refuse when already aligned");
+        assert_eq!(ssp_already_err.code, RPC_WALLET_ERROR);
+        assert!(ssp_already_err.message.contains("already aligned"));
+
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn op_return_memo_encoding_matches_standard_flux_relay_policy() {
+        // 64-byte Flux Cloud app registration hash uses direct single-byte length push (0x40).
+        let app_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let script_64 = encode_op_return_script(app_hash.as_bytes(), 80).expect("64-byte hash");
+        assert_eq!(script_64[0], 0x6a);
+        assert_eq!(script_64[1], 64);
+        assert_eq!(&script_64[2..], app_hash.as_bytes());
+        assert!(crate::mempool::is_standard_op_return(&script_64, 80));
+
+        // 75-byte boundary uses direct length push (0x4b); 76..=80 bytes use OP_PUSHDATA1 (0x4c).
+        let payload_75 = [b'a'; 75];
+        let script_75 = encode_op_return_script(&payload_75, 80).expect("75-byte memo");
+        assert_eq!(script_75[0], 0x6a);
+        assert_eq!(script_75[1], 75);
+        assert!(crate::mempool::is_standard_op_return(&script_75, 80));
+
+        let payload_80 = [b'z'; 80];
+        let script_80 = encode_op_return_script(&payload_80, 80).expect("80-byte memo");
+        assert_eq!(script_80[0], 0x6a);
+        assert_eq!(script_80[1], 0x4c);
+        assert_eq!(script_80[2], 80);
+        assert_eq!(script_80.len(), 83);
+        assert!(crate::mempool::is_standard_op_return(&script_80, 80));
+
+        // Empty and >80-byte memos are rejected cleanly.
+        assert!(encode_op_return_script(b"", 80).is_err());
+        let err_81 = encode_op_return_script(&[b'x'; 81], 80).unwrap_err();
+        assert_eq!(err_81.code, RPC_INVALID_PARAMETER);
+        assert!(err_81.message.contains("81 bytes"));
     }
 }

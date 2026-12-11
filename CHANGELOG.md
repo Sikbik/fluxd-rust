@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.3] - 2026-12-11 - PQ and SSP Seed Clarity and Alignment UX
+
+Version 0.2.3 clarifies how Post Quantum and 2-of-2 SSP Multisig sub-seeds link to the unified 24-word HD wallet seed and adds guarded alignment of empty legacy SSP 2-of-2 vaults onto the unified seed across RPC, CLI, and the terminal UI.
+
+### Added
+
+- **On-Chain OP_RETURN Memo Field on Standard Sends:** Added an optional `Memo` input to the terminal UI `Send FLUX` modal that attaches a standard 0-value `OP_RETURN` data-carrier output (up to 80 bytes, such as a 64-character Flux Cloud app registration hash) with live byte-count feedback, public on-chain notice, and strict rejection of over-limit memos instead of silent truncation.
+- **SSP 2-of-2 Seed Status Row, Info Modal, and Guarded HD Alignment:** Added a live `Seed` coverage row and `Seed (B)` button on the terminal UI SSP 2-of-2 screen explaining the two-half multisig recovery model (local node co-signer half derived one-way from the 24-word wallet seed plus the mobile SSP Key app half), alongside `alignssptohd`, `fluxd-rust ssp align-hd`, and in-app `Align SSP to HD` actions that verify 0 FLUX balance, save a sealed timestamped backup, preserve the relay URL, and align `ssp_vault.json` onto the unified 24-word HD seed.
+
+### Updated
+
+- **Post Quantum Seed Modal HD Linkage Clarity:** Updated the terminal UI Post Quantum seed modal to display a clear linked-seed banner before and after revealing words whenever `pq_vault.json` is derived from the unified 24-word HD seed, explaining why the isolated sub-seed words differ from the root phrase and confirming that restoring the main 24-word phrase recovers them automatically without a separate backup.
+- **Wider Private Key Import and Seed Restore Inputs:** Expanded the `Private Key` and `Label` fields inside the `Import Key (K)` modal to full modal width by moving guidance text below the input box, split the backup warning and confirmation copy cleanly without ellipsis truncation, and widened the `25th Word` input inside `Restore Seed (R)`.
+
 ## [0.2.2] - 2026-12-11 - PQ HD Alignment, Seed Grid Restore, and Private Key Import UX
 
 Version 0.2.2 adds guarded one-click alignment of empty legacy Post Quantum vaults to the unified 24-word HD seed, upgrades the terminal UI seed restore modal to a numbered word-box grid with Tab navigation and BIP-39 suggestions, adds clickable unlock timeout presets with a no-auto-lock option, and adds a masked terminal UI private key import flow with explicit `wallet.dat` backup warnings and hardened secret zeroization.
