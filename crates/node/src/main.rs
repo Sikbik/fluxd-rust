@@ -2103,7 +2103,15 @@ fn lock_data_dir(data_dir: &Path) -> Result<DataDirLock, String> {
         .open(&lock_path)
         .map_err(|err| format!("failed to open lock file {}: {err}", lock_path.display()))?;
 
-    match file.try_lock() {
+    let mut lock_res = file.try_lock();
+    for _ in 0..3 {
+        if !matches!(lock_res, Err(std::fs::TryLockError::WouldBlock)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+        lock_res = file.try_lock();
+    }
+    match lock_res {
         Ok(()) => {
             let pid = std::process::id();
             let _ = file.set_len(0);
@@ -2226,10 +2234,10 @@ pub(crate) fn is_data_dir_locked(data_dir: &Path) -> bool {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return false;
     }
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+    let Ok(file) = OpenOptions::new().read(true).open(&lock_path) else {
         return false;
     };
-    match file.try_lock() {
+    match file.try_lock_shared() {
         Ok(()) => {
             let _ = file.unlock();
             false
@@ -2738,6 +2746,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
         .map_err(|err| err.to_string())?;
     let assumeutxo_mismatch = Arc::new(AtomicBool::new(false));
+    let assumeutxo_bg_health = Arc::new(assumeutxo_bg::AssumeUtxoBgHealth::default());
     if let Some(state) = fluxd_chainstate::assumeutxo::load_assumeutxo_state(store.as_ref())
         .map_err(|err| err.to_string())?
     {
@@ -3489,6 +3498,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         let wallet = Arc::clone(&wallet);
         let watchtower = Arc::clone(&watchtower_engine);
         let assumeutxo_mismatch = Arc::clone(&assumeutxo_mismatch);
+        let assumeutxo_bg_health = Arc::clone(&assumeutxo_bg_health);
         let shutdown_tx = shutdown_tx.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3524,6 +3534,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                     wallet,
                     watchtower,
                     assumeutxo_mismatch,
+                    assumeutxo_bg_health,
                     shutdown_tx,
                 )
                 .await
@@ -4020,7 +4031,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         kind: PeerKind::Header,
     };
 
-    let assumeutxo_bg_health = Arc::new(assumeutxo_bg::AssumeUtxoBgHealth::default());
     let mut assumeutxo_bg_handle: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(
         assumeutxo_bg::assumeutxo_background_loop(assumeutxo_bg::BackgroundVerifyConfig {
             primary_chainstate: Arc::clone(&chainstate),
@@ -8818,7 +8828,15 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                         Err(err) => {
                             log_warn!("header validation failed: {err}");
                             download_state.reset(chainstate.as_ref(), &params)?;
-                            if is_compact_batch {
+                            let is_state_conflict = matches!(
+                                err,
+                                ChainStateError::MissingHeader
+                                    | ChainStateError::InvalidHeader(
+                                        "compact header conflicts with existing parent"
+                                            | "compact header forks from active header chain"
+                                    )
+                            );
+                            if is_compact_batch && !is_state_conflict {
                                 peer_book.record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
                             } else {
                                 peer_book.record_failure(peer_addr);
@@ -9877,16 +9895,22 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
     let best_is_checkpoint_anchored = chainstate
         .is_checkpoint_ancestor(&best_header.hash, best_header.height, &params.consensus)
         .map_err(|err| err.to_string())?;
+    let stalled_is_blockless_compact = chainstate
+        .header_entry(&stalled_root)
+        .map_err(|err| err.to_string())?
+        .is_some_and(|e| e.is_compact_header() && !e.has_block());
     let stalled_is_unanchored_compact = best_header.height < latest_checkpoint
         && !best_is_checkpoint_anchored
-        && chainstate
-            .header_entry(&stalled_root)
-            .map_err(|err| err.to_string())?
-            .is_some_and(|e| e.is_compact_header());
+        && stalled_is_blockless_compact;
 
-    let should_mark_failed = !best_header_descends_from_best_block || stalled_is_unanchored_compact;
-    let should_rewind =
-        should_mark_failed || (pon_active_at_header && best_header.height >= latest_checkpoint);
+    // Only permanently mark `STATUS_FAILED` for unanchored pre-checkpoint compact entries.
+    // Honest competing full-header branches use rewind + cooldown instead of permanent failure so
+    // transient Tor latency or slow block peers cannot brick an active reorg branch.
+    let should_mark_failed = stalled_is_unanchored_compact;
+    let should_purge_blockless_compact = stalled_is_blockless_compact && !should_mark_failed;
+    let should_rewind = !best_header_descends_from_best_block
+        || stalled_is_blockless_compact
+        || (pon_active_at_header && best_header.height >= latest_checkpoint);
     if !should_rewind {
         return Ok(false);
     }
@@ -9913,6 +9937,7 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
             || params.consensus.checkpoints.iter().any(|cp| cp.hash == *h)
     };
 
+    let mut purged_compact = 0usize;
     let rewind_res: Result<(), String> = {
         let _guard = write_lock
             .lock()
@@ -9942,10 +9967,19 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
                     .commit_batch(fail_batch)
                     .map_err(|err| err.to_string())?;
             }
+            chainstate
+                .set_best_header(&rewind_hash)
+                .map_err(|err| err.to_string())
+        } else if should_purge_blockless_compact {
+            purged_compact = chainstate
+                .purge_blockless_compact_chain_and_rewind(&best_header.hash, &rewind_hash)
+                .map_err(|err| err.to_string())?;
+            Ok(())
+        } else {
+            chainstate
+                .set_best_header(&rewind_hash)
+                .map_err(|err| err.to_string())
         }
-        chainstate
-            .set_best_header(&rewind_hash)
-            .map_err(|err| err.to_string())
     };
 
     if let Err(err) = rewind_res {
@@ -9962,10 +9996,11 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
     }
     header_notify.notify_waiters();
     log_warn!(
-        "Block fetch stalled across fresh peers on branch root {} (gap {}, marked_failed={}); rewound header tip to {} ({})",
+        "Block fetch stalled across fresh peers on branch root {} (gap {}, marked_failed={}, purged_compact={}); rewound header tip to {} ({})",
         hash256_to_hex(&stalled_root),
         gap,
         should_mark_failed,
+        purged_compact,
         rewind_height,
         hash256_to_hex(&rewind_hash),
     );
@@ -13371,9 +13406,24 @@ fn read_datadir_pointer(pointer: &Path) -> Option<PathBuf> {
 pub(crate) fn resolve_default_data_dir() -> PathBuf {
     // Only trust data-dir pointers under the user's XDG config / $HOME directory (never CWD
     // or executable directories) and verify UID ownership on Unix.
-    for candidate in default_datadir_pointer_candidates() {
-        if let Some(dir) = read_datadir_pointer(&candidate) {
+    let trusted_candidates = default_datadir_pointer_candidates();
+    for candidate in &trusted_candidates {
+        if let Some(dir) = read_datadir_pointer(candidate) {
             return dir;
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_pointer = cwd.join(DATADIR_POINTER_FILE_NAME);
+        if cwd_pointer.is_file() && !trusted_candidates.iter().any(|p| p == &cwd_pointer) {
+            static WARNED_CWD_POINTER: std::sync::Once = std::sync::Once::new();
+            WARNED_CWD_POINTER.call_once(|| {
+                eprintln!(
+                    "Warning: ignoring untrusted {} in current working directory; pass --data-dir or move the pointer under ~/.config/fluxd-rust/{}",
+                    DATADIR_POINTER_FILE_NAME,
+                    DATADIR_POINTER_FILE_NAME,
+                );
+            });
         }
     }
 
@@ -18628,12 +18678,14 @@ mod tests {
             chainstate.best_header().expect("best").map(|t| t.hash),
             Some(hash1_canon)
         );
-        assert!(chainstate
+        // Honest full-header competing branches must be rewound with cooldown, NOT permanently
+        // marked STATUS_FAILED, so transient Tor/peer stalls cannot brick a valid reorg.
+        assert!(!chainstate
             .header_entry(&hash1_fork)
             .unwrap()
             .unwrap()
             .is_failed());
-        assert!(chainstate
+        assert!(!chainstate
             .header_entry(&hash2_fork)
             .unwrap()
             .unwrap()
@@ -20863,6 +20915,305 @@ mod tests {
             _ => panic!("expected CliAction::Run"),
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_header_forged_intermediate_hash_recovers_via_purge_and_honest_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-h2-compact-recover-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.join("blocks"), 10_000_000).expect("blocks");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.join("blocks"), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(store, blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+
+        let mk_pow = |prev: Hash256, time: u32, nonce: u8| BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: prev,
+            merkle_root: [0x10; 32],
+            final_sapling_root: [0u8; 32],
+            time,
+            bits: 0x200f_0f0f,
+            nonce: [nonce; 32],
+            solution: vec![0xaa; 32],
+            nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let h0 = mk_pow([0u8; 32], 1_700_000_000, 0);
+        let hash0 = h0.hash();
+        let h1 = mk_pow(hash0, 1_700_000_120, 1);
+        let hash1 = h1.hash();
+        let h2 = mk_pow(hash1, 1_700_000_240, 2);
+        let hash2 = h2.hash();
+        let h3 = mk_pow(hash2, 1_700_000_360, 3);
+        let hash3 = h3.hash();
+        let h4 = mk_pow(hash3, 1_700_000_480, 4);
+        let hash4 = h4.hash();
+
+        params.consensus.hash_genesis_block = hash0;
+        params.consensus.checkpoints = vec![
+            fluxd_consensus::params::Checkpoint {
+                height: 0,
+                hash: hash0,
+            },
+            fluxd_consensus::params::Checkpoint {
+                height: 4,
+                hash: hash4,
+            },
+        ];
+
+        let mut seed = WriteBatch::new();
+        chainstate
+            .insert_compact_headers_batch(
+                &[CompactBlockHeader::from_header(h0.clone())],
+                &params.consensus,
+                &mut seed,
+            )
+            .expect("seed genesis");
+        chainstate.commit_batch(seed).expect("commit genesis");
+
+        // Malicious peer forges intermediate height 2 hash while ending at real checkpoint hash4.
+        let phantom: Hash256 = [0x66; 32];
+        let mut c2_forged = CompactBlockHeader::from_header(h2.clone());
+        c2_forged.hash_block = phantom;
+        let mut h3_relinked = h3.clone();
+        h3_relinked.prev_block = phantom;
+        let c3_forged = CompactBlockHeader {
+            header: h3_relinked,
+            hash_block: hash3,
+        };
+        let attacker_batch = vec![
+            CompactBlockHeader::from_header(h1.clone()),
+            c2_forged,
+            c3_forged,
+            CompactBlockHeader::from_header(h4.clone()),
+        ];
+
+        let mut dl = HeaderDownloadState::new(&chainstate, &params).expect("dl");
+        let validated = chainstate
+            .validate_compact_headers_batch(&attacker_batch, &params.consensus, &mut dl.pending)
+            .expect("validate forged");
+        let ready = dl
+            .stage_compact_batch(attacker_batch, &validated, &params.consensus)
+            .expect("stage")
+            .expect("anchored");
+        let metrics = HeaderMetrics::default();
+        commit_headers_batch(&chainstate, &params, &ready, 1, &metrics).expect("commit forged");
+
+        let mut bb = WriteBatch::new();
+        bb.put(
+            fluxd_storage::Column::Meta,
+            b"best_block".to_vec(),
+            hash1.to_vec(),
+        );
+        chainstate.commit_batch(bb).expect("set best block");
+
+        // 1. Even BEFORE purging (after a simple rewind), an honest compact batch MUST overwrite
+        //    conflicting blockless compact entries and repair height 2 -> hash2.
+        chainstate.set_best_header(&hash1).expect("rewind");
+        let honest_batch = vec![
+            CompactBlockHeader::from_header(h2.clone()),
+            CompactBlockHeader::from_header(h3.clone()),
+            CompactBlockHeader::from_header(h4.clone()),
+        ];
+        let mut dl_honest = HeaderDownloadState::new(&chainstate, &params).expect("dl honest");
+        let honest_val = chainstate
+            .validate_compact_headers_batch(
+                &honest_batch,
+                &params.consensus,
+                &mut dl_honest.pending,
+            )
+            .expect("honest compact batch must overwrite conflicting blockless compact entries");
+        assert_eq!(honest_val.len(), 3);
+        let mut wb = WriteBatch::new();
+        chainstate
+            .insert_compact_headers_batch(&honest_batch, &params.consensus, &mut wb)
+            .expect("insert honest repair batch");
+        chainstate.commit_batch(wb).expect("commit honest repair");
+        assert_eq!(
+            chainstate.header_ancestor_hash(&hash4, 2).expect("anc"),
+            Some(hash2)
+        );
+
+        // 2. Also verify stall recovery purges blockless compact entries on a checkpoint-anchored
+        //    stall and rewinds best_header back to best_block so fresh peers can redownload.
+        let write_lock = Mutex::new(());
+        let cursor = Arc::new(Mutex::new(
+            init_header_cursor(&chainstate, &params).expect("cursor"),
+        ));
+        let notify = Notify::new();
+        let recovered = recover_stalled_header_tip(
+            &chainstate,
+            &params,
+            &write_lock,
+            &cursor,
+            &notify,
+            hash2,
+            3,
+        )
+        .expect("recover call");
+        assert!(
+            recovered,
+            "stall on blockless compact entry must trigger purge + rewind even when anchored"
+        );
+        assert_eq!(
+            chainstate.best_header().expect("best").map(|t| t.hash),
+            Some(hash1)
+        );
+        assert!(
+            chainstate.header_entry(&hash2).expect("entry").is_none(),
+            "blockless compact entry at height 2 must be purged"
+        );
+        assert!(
+            chainstate.header_entry(&hash4).expect("entry").is_none(),
+            "blockless compact entry at checkpoint height 4 must be purged for clean re-sync"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stall_recovery_does_not_poison_honest_reorg_and_full_headers_reject_failed_parent() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-m1-reorg-safe-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(MemoryStore::new());
+        let blocks = FlatFileStore::new(dir.join("blocks"), 10_000_000).expect("blocks");
+        let undo =
+            FlatFileStore::new_with_prefix(dir.join("blocks"), "undo", 10_000_000).expect("undo");
+        let chainstate = ChainState::new(store, blocks, undo);
+        let mut params = chain_params(Network::Regtest);
+
+        let mk_pow = |prev: Hash256, time: u32, nonce: u8| BlockHeader {
+            version: fluxd_primitives::block::CURRENT_VERSION,
+            prev_block: prev,
+            merkle_root: [0x10; 32],
+            final_sapling_root: [0u8; 32],
+            time,
+            bits: 0x200f_0f0f,
+            nonce: [nonce; 32],
+            solution: vec![0xaa; 32],
+            nodes_collateral: fluxd_primitives::outpoint::OutPoint::null(),
+            block_sig: Vec::new(),
+        };
+        let h0 = mk_pow([0u8; 32], 1_700_000_000, 0);
+        let hash0 = h0.hash();
+        let h1_a = mk_pow(hash0, 1_700_000_120, 1);
+        let hash1_a = h1_a.hash();
+        let h1_b = mk_pow(hash0, 1_700_000_130, 2);
+        let hash1_b = h1_b.hash();
+        let h2_b = mk_pow(hash1_b, 1_700_000_250, 3);
+        let hash2_b = h2_b.hash();
+        let h3_b = mk_pow(hash2_b, 1_700_000_370, 4);
+
+        params.consensus.hash_genesis_block = hash0;
+        params.consensus.checkpoints = vec![fluxd_consensus::params::Checkpoint {
+            height: 0,
+            hash: hash0,
+        }];
+
+        let mut b1 = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[h0, h1_a], &params.consensus, &mut b1, false)
+            .expect("insert A");
+        chainstate.commit_batch(b1).expect("commit A");
+        let mut bb = WriteBatch::new();
+        bb.put(
+            fluxd_storage::Column::Meta,
+            b"best_block".to_vec(),
+            hash1_a.to_vec(),
+        );
+        chainstate.commit_batch(bb).expect("set best_block A1");
+
+        let mut b2 = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(
+                &[h1_b.clone(), h2_b.clone()],
+                &params.consensus,
+                &mut b2,
+                false,
+            )
+            .expect("insert B");
+        chainstate.commit_batch(b2).expect("commit B");
+
+        let write_lock = Mutex::new(());
+        let cursor = Arc::new(Mutex::new(
+            init_header_cursor(&chainstate, &params).expect("cursor"),
+        ));
+        let notify = Notify::new();
+        let rewound = recover_stalled_header_tip(
+            &chainstate,
+            &params,
+            &write_lock,
+            &cursor,
+            &notify,
+            hash1_b,
+            1,
+        )
+        .expect("recover");
+        assert!(rewound);
+        // Branch B must NOT be permanently marked STATUS_FAILED; honest redelivery must still succeed.
+        assert!(!chainstate
+            .header_entry(&hash1_b)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        assert!(!chainstate
+            .header_entry(&hash2_b)
+            .unwrap()
+            .unwrap()
+            .is_failed());
+        let mut redeliver = WriteBatch::new();
+        chainstate
+            .insert_headers_batch_with_pow(&[h1_b, h2_b], &params.consensus, &mut redeliver, false)
+            .expect("redelivery of honest branch B must succeed");
+        chainstate
+            .commit_batch(redeliver)
+            .expect("commit redeliver");
+
+        // Separately, once a header IS legitimately marked STATUS_FAILED, full-header validation
+        // and insertion must both reject any child extending it.
+        let mut fail_wb = WriteBatch::new();
+        chainstate
+            .mark_header_failed(&mut fail_wb, &hash2_b)
+            .expect("mark failed");
+        chainstate.commit_batch(fail_wb).expect("commit fail");
+        let mut child_wb = WriteBatch::new();
+        let child_err = chainstate
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&h3_b),
+                &params.consensus,
+                &mut child_wb,
+                false,
+            )
+            .expect_err("full-header insert must reject child of failed parent");
+        assert!(matches!(
+            child_err,
+            ChainStateError::InvalidHeader("parent header marked invalid")
+        ));
+        let mut pending = HashMap::new();
+        let mut cache = HeaderValidationCache::default();
+        let val_err = chainstate
+            .validate_headers_batch_with_cache(
+                &[h3_b],
+                &params.consensus,
+                &mut pending,
+                false,
+                &mut cache,
+            )
+            .expect_err("full-header validate must reject child of failed parent");
+        assert!(matches!(
+            val_err,
+            ChainStateError::InvalidHeader("parent header marked invalid")
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -518,7 +518,7 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                 }
             };
             let raw = payload.to_vec();
-            let was_requested = requested.remove(&txid);
+            let _ = requested.remove(&txid);
 
             enum PreVerifyDecision {
                 AlreadyPresent,
@@ -558,11 +558,9 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                     return Ok(());
                 }
                 PreVerifyDecision::RecentReject => {
+                    // Never DoS-score state-dependent mempool rejections; pre-verify keeps repeats O(1).
                     let _ = touch_known(known, txid);
                     mempool_metrics.note_relay_reject();
-                    if !was_requested {
-                        misbehavior.record_conflict()?;
-                    }
                     return Ok(());
                 }
                 PreVerifyDecision::Conflict => {
@@ -570,7 +568,6 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                     reject_stats.note_build_error(mempool::MempoolErrorKind::ConflictingInput);
                     reject_stats.maybe_log(peer.addr());
                     mempool_metrics.note_relay_reject();
-                    misbehavior.record_conflict()?;
                     return Ok(());
                 }
                 PreVerifyDecision::Proceed(prevouts) => prevouts,
@@ -731,10 +728,8 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                 };
                 let evicted_txids = match insert_result {
                     Ok(evicted_txids) => evicted_txids,
-                    Err(kind) => {
-                        if kind == mempool::MempoolErrorKind::ConflictingInput {
-                            misbehavior.record_conflict()?;
-                        }
+                    Err(_kind) => {
+                        // Never DoS-score state-dependent mempool conflicts.
                         return Ok(());
                     }
                 };
@@ -1703,7 +1698,57 @@ mod liveness_tests {
         }
         assert!(addr_book.len() <= 1000);
 
-        // 3. Repeated malformed tx payloads score misbehavior and ban/disconnect the outbound peer.
+        // 3. Repeated conflicting transactions (e.g. double-spend races on requested getdata)
+        //    must NEVER IP-ban the honest peer or its /16 netgroup bystanders.
+        let mut honest_misbehavior =
+            crate::p2p_server::InboundMisbehavior::new(attacker_ip, Arc::clone(&peer_book));
+        for i in 0..30u32 {
+            let mut tx = conflict_tx.clone();
+            tx.lock_time = 100 + i;
+            let raw = tx.consensus_encode().expect("encode conflict");
+            let txid = tx.txid().expect("txid");
+            requested.insert(txid);
+            handle_peer_message(
+                &mut peer,
+                &mut limiter,
+                &mut addr_limiter,
+                &mut honest_misbehavior,
+                &mut verify_budget,
+                &verify_limiter,
+                &verify_semaphore,
+                "tx",
+                &raw,
+                &chainstate,
+                &params,
+                &addr_book,
+                &mempool,
+                &mempool_policy,
+                &mempool_metrics,
+                &fee_estimator,
+                &flags,
+                &tx_announce,
+                &mut known,
+                &mut requested,
+                &mut reject_stats,
+                &mut peer_fee_filter,
+                &mut peer_prefers_headers,
+                &mut peer_wants_cmpct_hb,
+                &mut onion_addrs_accepted,
+            )
+            .await
+            .expect("state-dependent mempool conflicts must never disconnect or ban honest peer");
+        }
+        assert!(
+            !peer_book.is_ip_banned(attacker_ip),
+            "honest peer must not be IP-banned for conflicting transactions"
+        );
+        let bystander_same_16: std::net::IpAddr = "198.51.200.200".parse().expect("bystander");
+        assert!(
+            !peer_book.is_ip_banned(bystander_same_16),
+            "bystander in same /16 must not be IP-banned"
+        );
+
+        // 4. Repeated malformed tx payloads score misbehavior and ban/disconnect the outbound peer.
         let mut disconnected = false;
         for _ in 0..5 {
             if handle_peer_message(

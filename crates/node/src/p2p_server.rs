@@ -49,9 +49,6 @@ pub(crate) const PEER_MISBEHAVIOR_BAN_SECS: u64 = 900;
 const INBOUND_MISBEHAVIOR_DECAY_INTERVAL_SECS: u64 =
     crate::peer_book::MISBEHAVIOR_DECAY_INTERVAL_SECS;
 const INBOUND_MISBEHAVIOR_DECAY_POINTS: u32 = crate::peer_book::MISBEHAVIOR_DECAY_POINTS;
-const CONFLICT_BURST_WINDOW_SECS: u64 = 60;
-const CONFLICT_GRACE_PER_WINDOW: u32 = 5;
-const CONFLICT_BURST_PENALTY_POINTS: u32 = 5;
 const MAX_INBOUND_GETDATA: usize = 256;
 const MAX_INBOUND_ADDR: usize = 1000;
 const TX_GETDATA_BATCH: usize = 128;
@@ -372,7 +369,7 @@ impl InboundSlotManager {
         remote_addr: SocketAddr,
         now: Instant,
     ) -> Result<InboundAdmitResult, &'static str> {
-        self.try_admit_with_total(remote_addr, now, 0, self.max_inbound)
+        self.try_admit_with_total(remote_addr, now, 0, self.max_inbound, false)
     }
 
     fn try_admit_with_total(
@@ -381,6 +378,7 @@ impl InboundSlotManager {
         now: Instant,
         total_connections: usize,
         max_total_connections: usize,
+        netgroup_throttled: bool,
     ) -> Result<InboundAdmitResult, &'static str> {
         let ip = canonical_peer_ip(remote_addr.ip());
         let netgroup = peer_netgroup(ip);
@@ -400,8 +398,17 @@ impl InboundSlotManager {
                 return Err("per-IP inbound connection cap reached");
             }
             let ng_count = table.per_netgroup.get(&netgroup).copied().unwrap_or(0);
-            if ng_count >= self.max_per_netgroup {
-                return Err("per-netgroup inbound connection cap reached");
+            let effective_ng_cap = if netgroup_throttled {
+                1
+            } else {
+                self.max_per_netgroup
+            };
+            if ng_count >= effective_ng_cap {
+                return Err(if netgroup_throttled {
+                    "throttled netgroup inbound connection cap reached"
+                } else {
+                    "per-netgroup inbound connection cap reached"
+                });
             }
         }
 
@@ -582,8 +589,6 @@ fn select_eviction_candidate(
 pub(crate) struct InboundMisbehavior {
     score: u32,
     last_decay: Instant,
-    conflict_burst_count: u32,
-    conflict_burst_window: Instant,
     remote_ip: IpAddr,
     peer_book: Arc<crate::peer_book::HeaderPeerBook>,
 }
@@ -594,8 +599,6 @@ impl InboundMisbehavior {
         Self {
             score: 0,
             last_decay: now,
-            conflict_burst_count: 0,
-            conflict_burst_window: now,
             remote_ip: canonical_peer_ip(remote_ip),
             peer_book,
         }
@@ -620,28 +623,6 @@ impl InboundMisbehavior {
 
     pub(crate) fn record(&mut self, points: u32, reason: &str) -> Result<(), String> {
         self.record_at(points, reason, Instant::now())
-    }
-
-    pub(crate) fn record_conflict(&mut self) -> Result<(), String> {
-        self.record_conflict_at(Instant::now())
-    }
-
-    pub(crate) fn record_conflict_at(&mut self, now: Instant) -> Result<(), String> {
-        if now.saturating_duration_since(self.conflict_burst_window)
-            >= Duration::from_secs(CONFLICT_BURST_WINDOW_SECS)
-        {
-            self.conflict_burst_window = now;
-            self.conflict_burst_count = 0;
-        }
-        self.conflict_burst_count = self.conflict_burst_count.saturating_add(1);
-        if self.conflict_burst_count <= CONFLICT_GRACE_PER_WINDOW {
-            return Ok(());
-        }
-        self.record_at(
-            CONFLICT_BURST_PENALTY_POINTS,
-            "excessive conflicting transactions",
-            now,
-        )
     }
 
     pub(crate) fn record_at(
@@ -703,14 +684,14 @@ impl InboundMisbehavior {
             } => {
                 self.score = ip_score;
                 log_warn!(
-                    "Banning peer {} and netgroup for {}s (ip_misbehavior={}, netgroup_misbehavior={}: {})",
+                    "Banning peer {} and throttling netgroup inbound slots for {}s (ip_misbehavior={}, netgroup_misbehavior={}: {})",
                     self.remote_ip,
                     PEER_MISBEHAVIOR_BAN_SECS,
                     ip_score,
                     netgroup_score,
                     reason
                 );
-                Err(format!("inbound peer netgroup banned ({reason})"))
+                Err(format!("inbound peer banned ({reason})"))
             }
         }
     }
@@ -801,11 +782,13 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         };
 
         let total_connections = net_totals.snapshot().connections;
+        let netgroup_throttled = peer_book.is_netgroup_throttled(canonical_ip);
         let admit = match slot_manager.try_admit_with_total(
             remote_addr,
             Instant::now(),
             total_connections,
             max_connections.max(1),
+            netgroup_throttled,
         ) {
             Ok(admit) => admit,
             Err(reason) => {
@@ -1327,6 +1310,9 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 peer,
                 limiter,
                 misbehavior,
+                slot_id,
+                slot_manager,
+                chainstate.as_ref(),
                 mempool.as_ref(),
                 payload,
                 known,
@@ -1411,10 +1397,14 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn handle_inv(
+#[allow(clippy::too_many_arguments)]
+async fn handle_inv<S: KeyValueStore>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
     misbehavior: &mut InboundMisbehavior,
+    slot_id: u64,
+    slot_manager: &InboundSlotManager,
+    chainstate: &ChainState<S>,
     mempool: &Mutex<mempool::Mempool>,
     payload: &[u8],
     known: &mut HashSet<Hash256>,
@@ -1428,11 +1418,28 @@ async fn handle_inv(
         }
     };
     let mut to_request = Vec::new();
+    let mut announced_recent_block = false;
+    let tip_height = chainstate.best_block().ok().flatten().map(|tip| tip.height);
     {
         let guard = mempool
             .lock()
             .map_err(|_| "mempool lock poisoned".to_string())?;
         for vector in vectors {
+            if vector.inv_type == MSG_BLOCK {
+                if !announced_recent_block && touch_known(known, vector.hash) {
+                    if let (Some(best_h), Ok(Some(entry))) =
+                        (tip_height, chainstate.header_entry(&vector.hash))
+                    {
+                        if entry.has_block()
+                            && !entry.is_failed()
+                            && entry.height >= best_h.saturating_sub(12)
+                        {
+                            announced_recent_block = true;
+                        }
+                    }
+                }
+                continue;
+            }
             if vector.inv_type != MSG_TX {
                 continue;
             }
@@ -1453,6 +1460,9 @@ async fn handle_inv(
                 }
             }
         }
+    }
+    if announced_recent_block {
+        slot_manager.note_valid_block(slot_id, Instant::now());
     }
     request_txids_limited(peer, limiter, &to_request).await?;
     Ok(())
@@ -1496,7 +1506,7 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
         }
     };
     let raw = payload.to_vec();
-    let was_requested = requested.remove(&txid);
+    let _ = requested.remove(&txid);
 
     enum PreVerifyDecision {
         AlreadyPresent,
@@ -1535,18 +1545,11 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
             let _ = touch_known(known, txid);
             return Ok(());
         }
-        PreVerifyDecision::RecentReject => {
+        PreVerifyDecision::RecentReject | PreVerifyDecision::Conflict => {
+            // State-dependent mempool conflicts and recent-reject repeats are already filtered
+            // in O(1) before script/Groth16 work; never score/ban honest peers for them.
             let _ = touch_known(known, txid);
             mempool_metrics.note_relay_reject();
-            if !was_requested {
-                misbehavior.record_conflict()?;
-            }
-            return Ok(());
-        }
-        PreVerifyDecision::Conflict => {
-            let _ = touch_known(known, txid);
-            mempool_metrics.note_relay_reject();
-            misbehavior.record_conflict()?;
             return Ok(());
         }
         PreVerifyDecision::Proceed(prevouts) => prevouts,
@@ -1703,10 +1706,8 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
     };
     let evicted_txids = match insert_result {
         Ok(evicted_txids) => evicted_txids,
-        Err(kind) => {
-            if kind == mempool::MempoolErrorKind::ConflictingInput {
-                misbehavior.record_conflict()?;
-            }
+        Err(_kind) => {
+            // Never DoS-score state-dependent insert conflicts; pre-verify already keeps them cheap.
             return Ok(());
         }
     };
@@ -3373,7 +3374,8 @@ mod tests {
     }
 
     #[test]
-    fn inbound_misbehavior_persists_across_reconnects_and_scores_conflict_floods() {
+    fn inbound_misbehavior_persists_across_reconnects_and_throttles_netgroups_without_banning_bystanders(
+    ) {
         let book = Arc::new(crate::peer_book::HeaderPeerBook::default());
         let ip: IpAddr = "198.51.100.77".parse().expect("ip");
         let t0 = Instant::now();
@@ -3389,23 +3391,17 @@ mod tests {
         assert!(conn2.record_at(50, "bad payload 2", t0).is_err());
         assert!(book.is_ip_banned(ip));
 
-        // Conflict flood scoring: first 5 conflicts within 60s are tolerated without penalty,
-        // sustained conflicts then score and eventually ban the spammer.
-        let spammer: IpAddr = "203.0.113.88".parse().expect("spammer");
-        let mut spam_mb = InboundMisbehavior::new(spammer, Arc::clone(&book));
-        for _ in 0..CONFLICT_GRACE_PER_WINDOW {
-            assert!(spam_mb.record_conflict_at(t0).is_ok());
-        }
-        assert_eq!(book.ip_misbehavior_score_at(spammer, t0), 0);
-        let mut banned = false;
-        for _ in 0..30 {
-            if spam_mb.record_conflict_at(t0).is_err() {
-                banned = true;
-                break;
-            }
-        }
-        assert!(banned, "sustained conflict flood must disconnect/ban peer");
-        assert!(book.is_ip_banned(spammer));
+        // Netgroup throttling tightens inbound cap to 1 without banning innocent bystanders.
+        let manager = InboundSlotManager::with_limits(8, 4, 4, 8);
+        let a1: SocketAddr = "203.0.113.10:16125".parse().unwrap();
+        let a2: SocketAddr = "203.0.113.11:16125".parse().unwrap();
+        let _p1 = manager
+            .try_admit_with_total(a1, t0, 0, 8, true)
+            .expect("first peer in throttled netgroup admitted");
+        assert!(
+            manager.try_admit_with_total(a2, t0, 1, 8, true).is_err(),
+            "second peer in throttled netgroup must be refused"
+        );
     }
 
     #[test]

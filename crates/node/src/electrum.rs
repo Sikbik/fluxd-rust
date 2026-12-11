@@ -660,8 +660,8 @@ impl PerIpCostTracker {
         Self::new_with_global(
             capacity,
             refill_per_sec,
-            capacity * 4.0,
-            refill_per_sec * 4.0,
+            capacity * 16.0,
+            refill_per_sec * 16.0,
         )
     }
 
