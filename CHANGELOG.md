@@ -1,11 +1,19 @@
 # Changelog
 
-## [0.1.3] - 2026-12-10 - Wallet Cryptographic Hardening
+## [0.2.0] - 2026-12-10 - Unified HD Seed Wallet and Integrity Protection
 
-Version 0.1.3 hardens wallet key generation, signing side-channel resistance, and passphrase strength checks across transparent, shielded, multisig, and Post Quantum vaults.
+Version 0.2.0 introduces a unified 24-word BIP-39 hierarchical deterministic seed wallet with terminal UI, CLI, and JSON-RPC backup and restore flows, alongside authenticated wallet and sidecar integrity protection and cryptographic hardening.
+
+### Added
+
+- **Unified 24-Word BIP-39 HD Wallet:** Initialize new wallets with a 24-word BIP-39 recovery seed backed by standard PBKDF2-HMAC-SHA512 derivation covering transparent BIP-44 receive and change addresses (`m/44'/19167'/0'/{0,1}/i`), Sapling ZIP-32 spending keys (`m/32'/19167'/0'`), domain-separated Post Quantum Hash Vault seeds, and the local co-signer half of 2-of-2 mobile multisig pairings, while keeping external timelock counter-keys and standalone imported keys clearly separated.
+- **Terminal UI Wallet Encryption, Seed Backup, and Restore Flows:** Show the master seed fingerprint, backup confirmation status, and integrity alerts directly on the Standard Wallet screen with clickable modals and keyboard shortcuts to encrypt, unlock, lock, reveal and verify the 24-word recovery phrase with a two-word challenge, restore a 12- to 24-word phrase with an optional ASCII 25th-word passphrase and live fingerprint preview, and write atomic owner-only `wallet.dat` backups.
+- **HD Wallet RPCs and CLI Commands:** Added `gethdinfo`, `getwalletseed`, `confirmwalletseedbackup`, and `restorewalletseed` JSON-RPC methods, extended `getwalletinfo` with HD metadata, added an optional full master data-key rotation flag on `walletpassphrasechange`, and added `fluxd-rust wallet` (`info`, `seed`, `restore`, `encrypt`, `backup`, `rekey`) commands with safe stdin and file input handling.
 
 ### Fixed
 
+- **Authenticated Wallet Index and Sidecar Downgrade Protection:** Authenticate the encrypted `wallet.dat` security index and encrypted Post Quantum, 2-of-2 multisig, and timelock vault sidecars with DEK-derived HMAC-SHA256 tags, refuse unlock or sidecar loading if tags are altered, stripped, downgraded to plaintext, or mismatched, omit raw secp256k1 public keys for unissued look-ahead keypool entries on encrypted wallets, and reconstruct secret keys missing from a truncated public index during unlock.
+- **Pre-Encryption Seed Rotation and Memory Scrubbing:** Rotate pre-encryption HD seeds, keypool entries, and Sapling keys automatically when running `encryptwallet` while keeping already-issued addresses spendable; enable zeroization inside Argon2 key derivation; disable core dumps at startup on Unix; drop unsealed 2-of-2 multisig state from terminal UI memory on wallet lock and tab switches; gate unencrypted `getpqseed` reveals behind an explicit opt-in; support `--seed-file` with command-line exposure warnings in `fluxd-rust pq recover`; and stop echoing mistyped words in BIP-39 validation errors.
 - **Fail-Closed Wallet Entropy and Zeroization:** Route all transparent key, Sapling seed, Post Quantum seed and preimage, timelock vault, 2-of-2 multisig seed, FluxNode and delegate keypair, wallet encryption key, salt, and nonce draws through checked operating system randomness that rejects entropy errors or degenerate constant-byte outputs, retry rare invalid master scalars cleanly, zeroize temporary secret buffers on every path, and generate Setup Wizard RPC credentials directly from operating system randomness.
 - **Side-Channel Hardened ECDSA Signing:** Randomize the secp256k1 signing context with 256 bits of operating system entropy and blend fresh per-signature operating system randomness into RFC 6979 nonces across wallet spends, signed messages, Post Quantum vaults, timelock vaults, 2-of-2 multisig inputs, air-gapped cold signing, and active FluxNode signing.
 - **Wallet Passphrase Strength Guard:** Reject empty, whitespace-only, shorter than 8-character, or single-repeated-character passphrases in `encryptwallet` and when setting a new passphrase in `walletpassphrasechange` while preserving unlock compatibility for already-encrypted wallets.

@@ -52,6 +52,7 @@ mod db_info;
 pub mod electrum;
 pub mod explorer_ui;
 mod fee_estimator;
+pub mod hd_wallet;
 mod mempool;
 mod p2p;
 mod p2p_server;

@@ -120,6 +120,36 @@ pub fn sign_ecdsa_recoverable_hedged_or_rfc6979(
     }
 }
 
+/// Disables OS core dumps (`RLIMIT_CORE = 0`) so wallet keys and unlocked secrets in memory
+/// cannot be written to disk if the process terminates abnormally.
+pub fn disable_core_dumps() {
+    #[cfg(all(
+        unix,
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    {
+        #[repr(C)]
+        struct Rlimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+        // RLIMIT_CORE is 4 on both Linux (all mainstream 64-bit ABIs) and macOS.
+        const RLIMIT_CORE: i32 = 4;
+        extern "C" {
+            fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+        }
+        let zero = Rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `zero` is a valid `repr(C)` `rlimit` struct matching the platform ABI.
+        unsafe {
+            let _ = setrlimit(RLIMIT_CORE, &zero);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
