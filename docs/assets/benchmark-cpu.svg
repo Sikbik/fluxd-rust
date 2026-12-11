@@ -1,0 +1,283 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 690" width="1200" height="690" role="img" aria-label="fluxd-rust vs C++ fluxd v9.1.0 CPU Utilization and Efficiency Benchmark">
+  <defs>
+    <linearGradient id="canvasBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b0f"/>
+      <stop offset="55%" stop-color="#0a1116"/>
+      <stop offset="100%" stop-color="#081317"/>
+    </linearGradient>
+    <radialGradient id="glowEmerald" cx="88%" cy="6%" r="48%">
+      <stop offset="0%" stop-color="#2eeaa6" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#2eeaa6" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#2eeaa6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="8%" cy="94%" r="44%">
+      <stop offset="0%" stop-color="#a88bfa" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#a88bfa" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="topAccentLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2eeaa6"/>
+      <stop offset="48%" stop-color="#38d6e8"/>
+      <stop offset="100%" stop-color="#a88bfa"/>
+    </linearGradient>
+    <linearGradient id="rustGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#19b885"/>
+      <stop offset="55%" stop-color="#2eeaa6"/>
+      <stop offset="100%" stop-color="#52f6c6"/>
+    </linearGradient>
+    <linearGradient id="rustCyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2eeaa6"/>
+      <stop offset="100%" stop-color="#38d6e8"/>
+    </linearGradient>
+    <linearGradient id="rustArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2eeaa6" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#38d6e8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#2eeaa6" stop-opacity="0.01"/>
+    </linearGradient>
+    <linearGradient id="cppGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#435463"/>
+      <stop offset="100%" stop-color="#6b8091"/>
+    </linearGradient>
+    <linearGradient id="coralGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+    <linearGradient id="cppArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fb7185" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#fb7185" stop-opacity="0.02"/>
+    </linearGradient>
+    <filter id="neonGlow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <style>
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #e8f4f2; letter-spacing: -0.2px; }
+      .sub { font: 500 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; }
+      .k-lbl { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; letter-spacing: 0.9px; }
+      .k-val { font: 800 24px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e8f4f2; }
+      .k-sub { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #52f6c6; }
+      .k-sub-m { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #7c9c9a; }
+      .c-head { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #e8f4f2; }
+      .c-sub { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; }
+      .row-t { font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e8f4f2; }
+      .row-m { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; }
+      .ax { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #6c8c8c; }
+      .tag { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .pill { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .foot { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7c9c9a; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="688" rx="16" fill="url(#canvasBg)" stroke="#1e383a" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1198" height="688" rx="16" fill="url(#glowEmerald)"/>
+  <rect x="1" y="1" width="1198" height="688" rx="16" fill="url(#glowViolet)"/>
+  <rect x="18" y="1" width="1164" height="3" rx="1.5" fill="url(#topAccentLine)"/>
+
+  <g transform="translate(28, 22)">
+    <rect width="34" height="34" rx="9" fill="#0d2621" stroke="#2eeaa6" stroke-opacity="0.55" stroke-width="1.2"/>
+    <polygon points="17,6 27,12 27,22 17,28 7,22 7,12" fill="none" stroke="#2eeaa6" stroke-width="1.8" stroke-linejoin="round"/>
+    <polygon points="17,11.5 22.5,14.7 22.5,20.5 17,23.6 11.5,20.5 11.5,14.7" fill="#2eeaa6" fill-opacity="0.22" stroke="#52f6c6" stroke-width="1.3"/>
+    <circle cx="17" cy="17.5" r="2.2" fill="#52f6c6"/>
+  </g>
+  <text x="74" y="38" class="title">CPU Utilization &amp; Efficiency Benchmark — fluxd-rust vs C++ fluxd v9.1.0</text>
+  <text x="74" y="56" class="sub">Same-machine head-to-head · i7-13700K (16C/24T) · full IBD compute (0 → 3.20M) + live tip /proc trace</text>
+
+  <rect x="936" y="22" width="236" height="30" rx="15" fill="#0c2a22" stroke="#2eeaa6" stroke-opacity="0.55"/>
+  <circle cx="954" cy="37" r="4.5" fill="#2eeaa6" filter="url(#neonGlow)"/>
+  <text x="966" y="41" class="tag" fill="#52f6c6">4.7× LESS TOTAL CPU</text>
+
+  <!-- 4 Hero KPI Cards -->
+  <g transform="translate(28, 76)">
+    <rect width="272" height="84" rx="12" fill="#0c151a" stroke="#1e383a"/>
+    <rect x="0" y="14" width="3" height="56" rx="1.5" fill="#2eeaa6"/>
+    <text x="16" y="24" class="k-lbl">TOTAL IBD COMPUTE COST</text>
+    <text x="16" y="54" class="k-val" fill="#2eeaa6">4.49 h</text>
+    <text x="122" y="53" class="k-sub" fill="#52f6c6">4.7× less CPU</text>
+    <text x="16" y="73" class="k-sub-m">core-hrs · vs 21.22 core-hrs on C++</text>
+  </g>
+  <g transform="translate(318, 76)">
+    <rect width="272" height="84" rx="12" fill="#0c151a" stroke="#1e383a"/>
+    <rect x="0" y="14" width="3" height="56" rx="1.5" fill="#38d6e8"/>
+    <text x="16" y="24" class="k-lbl">PEAK PARALLEL SCALING</text>
+    <text x="16" y="54" class="k-val" fill="#38d6e8">15.0 c</text>
+    <text x="122" y="53" class="k-sub" fill="#7dd3fc">1,504% peak</text>
+    <text x="16" y="73" class="k-sub-m">vs ~1.0 core (97% avg) on C++ fluxd</text>
+  </g>
+  <g transform="translate(608, 76)">
+    <rect width="272" height="84" rx="12" fill="#0c151a" stroke="#1e383a"/>
+    <rect x="0" y="14" width="3" height="56" rx="1.5" fill="#a88bfa"/>
+    <text x="16" y="24" class="k-lbl">STEADY-STATE TIP CPU</text>
+    <text x="16" y="54" class="k-val" fill="#a88bfa">0.18%</text>
+    <text x="112" y="53" class="k-sub" fill="#c4b5fd">1.8×–9.1× less</text>
+    <text x="16" y="73" class="k-sub-m">60s live vs 0.32% C++ (0.73% 41m avg)</text>
+  </g>
+  <g transform="translate(898, 76)">
+    <rect width="274" height="84" rx="12" fill="#0c151a" stroke="#1e383a"/>
+    <rect x="0" y="14" width="3" height="56" rx="1.5" fill="#f8c042"/>
+    <text x="16" y="24" class="k-lbl">2-HOUR UPTIME CPU BURN</text>
+    <text x="16" y="54" class="k-val" fill="#f8c042">23.3 s</text>
+    <text x="120" y="53" class="k-sub" fill="#fde68a">0.31% avg</text>
+    <text x="16" y="73" class="k-sub-m">w/ TUI+Tor · C++ burns 23.1s on boot</text>
+  </g>
+
+  <!-- Left Panel: Active CPU Cores During Full Mainnet Sync -->
+  <rect x="28" y="178" width="562" height="446" rx="12" fill="#0b1216" stroke="#1e383a"/>
+  <text x="46" y="204" class="c-head">Active CPU Cores During Mainnet IBD</text>
+  <text x="572" y="204" text-anchor="end" class="c-sub">50k height bins · 16C/24T host</text>
+
+  <g transform="translate(46, 222)">
+    <rect x="0" y="0" width="14" height="10" rx="3" fill="url(#rustCyanGrad)"/>
+    <text x="20" y="9" class="ax" fill="#e8f4f2">fluxd-rust (5.6c avg · 15.0c pk · 34m 46s)</text>
+    <rect x="314" y="0" width="14" height="10" rx="3" fill="#fb7185"/>
+    <text x="334" y="9" class="ax" fill="#fda4af">C++ fluxd (0.97c avg · 22h 20m)</text>
+  </g>
+
+  <line x1="68" y1="548.0" x2="566" y2="548.0" stroke="#172c2e" stroke-dasharray="3 4"/><text x="60" y="551.5" text-anchor="end" class="ax">0</text><line x1="68" y1="477.0" x2="566" y2="477.0" stroke="#172c2e" stroke-dasharray="3 4"/><text x="60" y="480.5" text-anchor="end" class="ax">4c</text><line x1="68" y1="406.0" x2="566" y2="406.0" stroke="#172c2e" stroke-dasharray="3 4"/><text x="60" y="409.5" text-anchor="end" class="ax">8c</text><line x1="68" y1="335.0" x2="566" y2="335.0" stroke="#172c2e" stroke-dasharray="3 4"/><text x="60" y="338.5" text-anchor="end" class="ax">12c</text><line x1="68" y1="264.0" x2="566" y2="264.0" stroke="#172c2e" stroke-dasharray="3 4"/><text x="60" y="267.5" text-anchor="end" class="ax">16c</text>
+  <line x1="68.0" y1="264" x2="68.0" y2="548" stroke="#142628" stroke-dasharray="2 5"/><text x="68.0" y="564" text-anchor="middle" class="ax">0</text><line x1="192.5" y1="264" x2="192.5" y2="548" stroke="#142628" stroke-dasharray="2 5"/><text x="192.5" y="564" text-anchor="middle" class="ax">0.8M</text><line x1="317.0" y1="264" x2="317.0" y2="548" stroke="#142628" stroke-dasharray="2 5"/><text x="317.0" y="564" text-anchor="middle" class="ax">1.6M</text><line x1="441.5" y1="264" x2="441.5" y2="548" stroke="#142628" stroke-dasharray="2 5"/><text x="441.5" y="564" text-anchor="middle" class="ax">2.4M</text><line x1="566.0" y1="264" x2="566.0" y2="548" stroke="#142628" stroke-dasharray="2 5"/><text x="566.0" y="564" text-anchor="middle" class="ax">3.2M</text>
+
+  <line x1="223.6" y1="264" x2="223.6" y2="548" stroke="#f8c042" stroke-width="1" stroke-dasharray="3 3" opacity="0.45"/>
+  <text x="228.6" y="277" class="pill" fill="#f8c042">FluxNode Heavy</text>
+
+  <line x1="382.4" y1="264" x2="382.4" y2="548" stroke="#a88bfa" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.65"/>
+  <text x="387.4" y="277" class="pill" fill="#c4b5fd">PoN Era (2.02M+)</text>
+
+  <line x1="68" y1="264" x2="68" y2="548" stroke="#234244" stroke-width="1.2"/>
+  <line x1="68" y1="548" x2="566" y2="548" stroke="#234244" stroke-width="1.2"/>
+
+  <path d="M 71.9,548.0 L 71.9,527.1 L 79.7,509.5 L 87.5,474.8 L 95.2,492.4 L 103.0,524.1 L 110.8,523.2 L 118.6,523.4 L 126.4,522.5 L 134.1,524.4 L 141.9,525.3 L 149.7,526.4 L 157.5,506.8 L 165.3,496.4 L 173.0,493.1 L 180.8,498.2 L 188.6,500.5 L 196.4,498.8 L 204.2,426.5 L 212.0,401.1 L 219.7,357.6 L 227.5,349.1 L 235.3,349.1 L 243.1,331.4 L 250.9,334.4 L 258.6,356.3 L 266.4,348.1 L 274.2,332.8 L 282.0,312.3 L 289.8,326.8 L 297.5,321.0 L 305.3,315.6 L 313.1,335.3 L 320.9,309.5 L 328.7,313.1 L 336.5,312.4 L 344.2,338.1 L 352.0,325.9 L 359.8,320.7 L 367.6,336.6 L 375.4,315.6 L 383.1,370.2 L 390.9,434.3 L 398.7,409.1 L 406.5,417.5 L 414.3,398.2 L 422.0,392.9 L 429.8,417.1 L 437.6,412.3 L 445.4,420.4 L 453.2,412.6 L 468.7,408.0 L 476.5,406.0 L 484.3,386.2 L 492.1,413.8 L 499.9,405.0 L 507.6,417.3 L 523.2,422.1 L 531.0,446.7 L 538.8,385.5 L 546.5,432.6 L 554.3,421.3 L 562.1,425.0 L 562.1,548.0 Z" fill="url(#rustArea)"/>
+  <polyline points="71.9,527.1 79.7,509.5 87.5,474.8 95.2,492.4 103.0,524.1 110.8,523.2 118.6,523.4 126.4,522.5 134.1,524.4 141.9,525.3 149.7,526.4 157.5,506.8 165.3,496.4 173.0,493.1 180.8,498.2 188.6,500.5 196.4,498.8 204.2,426.5 212.0,401.1 219.7,357.6 227.5,349.1 235.3,349.1 243.1,331.4 250.9,334.4 258.6,356.3 266.4,348.1 274.2,332.8 282.0,312.3 289.8,326.8 297.5,321.0 305.3,315.6 313.1,335.3 320.9,309.5 328.7,313.1 336.5,312.4 344.2,338.1 352.0,325.9 359.8,320.7 367.6,336.6 375.4,315.6 383.1,370.2 390.9,434.3 398.7,409.1 406.5,417.5 414.3,398.2 422.0,392.9 429.8,417.1 437.6,412.3 445.4,420.4 453.2,412.6 468.7,408.0 476.5,406.0 484.3,386.2 492.1,413.8 499.9,405.0 507.6,417.3 523.2,422.1 531.0,446.7 538.8,385.5 546.5,432.6 554.3,421.3 562.1,425.0" fill="none" stroke="url(#rustCyanGrad)" stroke-width="2.6" stroke-linejoin="round" filter="url(#neonGlow)"/>
+  <circle cx="320.9" cy="309.5" r="4.5" fill="#52f6c6" stroke="#070b0f" stroke-width="1.5" filter="url(#neonGlow)"/>
+
+  <path d="M 71.9,548.0 L 71.9,545.3 L 79.7,530.5 L 87.5,531.0 L 95.2,530.6 L 103.0,529.7 L 110.8,530.3 L 118.6,530.1 L 126.4,530.3 L 134.1,530.3 L 141.9,530.3 L 149.7,530.3 L 157.5,531.1 L 165.3,530.0 L 173.0,529.8 L 180.8,529.8 L 188.6,530.1 L 196.4,529.2 L 204.2,529.7 L 212.0,529.7 L 219.7,529.9 L 227.5,529.9 L 235.3,530.4 L 243.1,530.3 L 250.9,530.3 L 258.6,530.2 L 266.4,530.0 L 274.2,529.9 L 282.0,529.9 L 289.8,529.9 L 297.5,529.8 L 305.3,529.9 L 313.1,529.8 L 320.9,530.0 L 328.7,530.0 L 336.5,529.9 L 344.2,529.9 L 352.0,529.8 L 359.8,529.8 L 367.6,539.1 L 375.4,529.8 L 383.1,530.1 L 390.9,529.4 L 398.7,529.7 L 406.5,529.6 L 414.3,529.1 L 422.0,529.6 L 429.8,529.6 L 437.6,529.6 L 445.4,529.5 L 453.2,529.6 L 461.0,529.2 L 468.7,528.8 L 476.5,528.1 L 484.3,529.5 L 492.1,529.5 L 499.9,529.7 L 507.6,529.6 L 515.4,529.5 L 523.2,529.4 L 531.0,527.4 L 538.8,523.1 L 546.5,529.6 L 554.3,529.5 L 562.1,529.5 L 562.1,548.0 Z" fill="url(#cppArea)"/>
+  <polyline points="71.9,545.3 79.7,530.5 87.5,531.0 95.2,530.6 103.0,529.7 110.8,530.3 118.6,530.1 126.4,530.3 134.1,530.3 141.9,530.3 149.7,530.3 157.5,531.1 165.3,530.0 173.0,529.8 180.8,529.8 188.6,530.1 196.4,529.2 204.2,529.7 212.0,529.7 219.7,529.9 227.5,529.9 235.3,530.4 243.1,530.3 250.9,530.3 258.6,530.2 266.4,530.0 274.2,529.9 282.0,529.9 289.8,529.9 297.5,529.8 305.3,529.9 313.1,529.8 320.9,530.0 328.7,530.0 336.5,529.9 344.2,529.9 352.0,529.8 359.8,529.8 367.6,539.1 375.4,529.8 383.1,530.1 390.9,529.4 398.7,529.7 406.5,529.6 414.3,529.1 422.0,529.6 429.8,529.6 437.6,529.6 445.4,529.5 453.2,529.6 461.0,529.2 468.7,528.8 476.5,528.1 484.3,529.5 492.1,529.5 499.9,529.7 507.6,529.6 515.4,529.5 523.2,529.4 531.0,527.4 538.8,523.1 546.5,529.6 554.3,529.5 562.1,529.5" fill="none" stroke="#fb7185" stroke-width="2.2" stroke-linejoin="round"/>
+
+  <!-- Callout 1: Rust parallel burst (cleanly placed in upper-right open space) -->
+  <g transform="translate(364, 294)">
+    <line x1="0" y1="18" x2="-37.1" y2="15.5" stroke="#2eeaa6" stroke-width="1.2" stroke-dasharray="2 2"/>
+    <rect width="194" height="48" rx="8" fill="#0c2620" stroke="#2eeaa6" stroke-opacity="0.65"/>
+    <text x="11" y="19" class="tag" fill="#52f6c6">Parallel VerifyPool</text>
+    <text x="11" y="35" class="ax" fill="#cbe5e1">12–15 cores · 34m 46s total</text>
+  </g>
+
+  <!-- Callout 2: C++ single-core flatline -->
+  <g transform="translate(274, 466)">
+    <rect width="276" height="46" rx="8" fill="#241219" stroke="#fb7185" stroke-opacity="0.6"/>
+    <text x="11" y="18" class="tag" fill="#fb7185">C++ Single-Core Flatline (~1.0c)</text>
+    <text x="11" y="34" class="ax" fill="#cbd5e1">15 cores idle · burns 21.2 core-h total</text>
+  </g>
+
+  <text x="46" y="605" class="ax">Uses available cores in bursts then drops to 0.18% · C++ grinds 1 core for 22h 20m</text>
+
+  <!-- Right Panel: Era Compute Cost (Top) + Live Steady-State Tip Trace (Bottom) -->
+  <rect x="608" y="178" width="564" height="446" rx="12" fill="#0b1216" stroke="#1e383a"/>
+  <text x="626" y="204" class="c-head">IBD Compute Cost by Era (Core-Minutes)</text>
+  <text x="1154" y="204" text-anchor="end" class="c-sub">Lower is better · CPU × time</text>
+
+  <g transform="translate(626, 222)">
+    <rect x="0" y="0" width="14" height="10" rx="3" fill="url(#rustCyanGrad)"/>
+    <text x="20" y="9" class="ax" fill="#e8f4f2">fluxd-rust (4.49 core-h total)</text>
+    <rect x="260" y="0" width="14" height="10" rx="3" fill="url(#coralGrad)"/>
+    <text x="280" y="9" class="ax" fill="#fda4af">C++ fluxd v9.1.0 (21.22 core-h total)</text>
+  </g>
+
+  <line x1="626" y1="239" x2="1154" y2="239" stroke="#172c2e"/>
+
+    <g transform="translate(626, 248)">
+      <text x="0" y="9" class="row-t">0 → 500k</text>
+      <text x="108" y="9" class="row-m">Equihash (200,9)</text>
+      <rect x="454" y="-3" width="74" height="17" rx="8.5" fill="#281b40" stroke="#a88bfa" stroke-opacity="0.65"/>
+      <text x="491" y="9" text-anchor="middle" class="pill" fill="#c4b5fd">7.9× less</text>
+
+      <rect x="0" y="15" width="8.0" height="8" rx="3" fill="url(#rustCyanGrad)"/>
+      <text x="15.0" y="22.5" class="ax" fill="#52f6c6">9.5 core-m</text>
+
+      <rect x="0" y="26" width="56.3" height="8" rx="3" fill="url(#coralGrad)"/>
+      <text x="63.3" y="33.5" class="ax" fill="#fda4af">74.5 core-m</text>
+    </g>
+    <g transform="translate(626, 289)">
+      <text x="0" y="9" class="row-t">500k → 1.0M</text>
+      <text x="108" y="9" class="row-m">Equihash (125,4)</text>
+      <rect x="454" y="-3" width="74" height="17" rx="8.5" fill="#103229" stroke="#2eeaa6" stroke-opacity="0.65"/>
+      <text x="491" y="9" text-anchor="middle" class="pill" fill="#52f6c6">6.0× less</text>
+
+      <rect x="0" y="15" width="20.3" height="8" rx="3" fill="url(#rustCyanGrad)"/>
+      <text x="27.3" y="22.5" class="ax" fill="#52f6c6">26.9 core-m</text>
+
+      <rect x="0" y="26" width="122.0" height="8" rx="3" fill="url(#coralGrad)"/>
+      <text x="129.0" y="33.5" class="ax" fill="#fda4af">161.5 core-m</text>
+    </g>
+    <g transform="translate(626, 330)">
+      <text x="0" y="9" class="row-t">1.0M → 1.5M</text>
+      <text x="108" y="9" class="row-m">FN Heavy Era I</text>
+      <rect x="454" y="-3" width="74" height="17" rx="8.5" fill="#103229" stroke="#2eeaa6" stroke-opacity="0.65"/>
+      <text x="491" y="9" text-anchor="middle" class="pill" fill="#52f6c6">4.2× less</text>
+
+      <rect x="0" y="15" width="69.7" height="8" rx="3" fill="url(#rustCyanGrad)"/>
+      <text x="76.7" y="22.5" class="ax" fill="#52f6c6">92.2 core-m</text>
+
+      <rect x="0" y="26" width="293.3" height="8" rx="3" fill="url(#coralGrad)"/>
+      <text x="300.3" y="33.5" class="ax" fill="#fda4af">388.2 core-m</text>
+    </g>
+    <g transform="translate(626, 371)">
+      <text x="0" y="9" class="row-t">1.5M → 2.0M</text>
+      <text x="108" y="9" class="row-m">FN Heavy Era II</text>
+      <rect x="454" y="-3" width="74" height="17" rx="8.5" fill="#103229" stroke="#2eeaa6" stroke-opacity="0.65"/>
+      <text x="491" y="9" text-anchor="middle" class="pill" fill="#52f6c6">4.7× less</text>
+
+      <rect x="0" y="15" width="69.6" height="8" rx="3" fill="url(#rustCyanGrad)"/>
+      <text x="76.6" y="22.5" class="ax" fill="#52f6c6">92.1 core-m</text>
+
+      <rect x="0" y="26" width="328.9" height="8" rx="3" fill="url(#coralGrad)"/>
+      <text x="335.9" y="33.5" class="ax" fill="#fda4af">435.3 core-m</text>
+    </g>
+    <g transform="translate(626, 412)">
+      <text x="0" y="9" class="row-t">2.02M → 3.20M</text>
+      <text x="108" y="9" class="row-m">PoN Era</text>
+      <rect x="454" y="-3" width="74" height="17" rx="8.5" fill="#103229" stroke="#2eeaa6" stroke-opacity="0.65"/>
+      <text x="491" y="9" text-anchor="middle" class="pill" fill="#52f6c6">4.4× less</text>
+
+      <rect x="0" y="15" width="34.5" height="8" rx="3" fill="url(#rustCyanGrad)"/>
+      <text x="41.5" y="22.5" class="ax" fill="#52f6c6">45.7 core-m</text>
+
+      <rect x="0" y="26" width="151.9" height="8" rx="3" fill="url(#coralGrad)"/>
+      <text x="158.9" y="33.5" class="ax" fill="#fda4af">201.1 core-m</text>
+    </g>
+
+  <line x1="626" y1="456" x2="1154" y2="456" stroke="#172c2e"/>
+
+  <!-- Bottom Right Section: Live 60s Steady-State Trace + Metrics -->
+  <text x="626" y="476" class="c-head">Steady-State Tip CPU (Simultaneous 60s Live /proc)</text>
+  <text x="1154" y="476" text-anchor="end" class="c-sub">1s cadence · 2 PoN blocks</text>
+
+  <line x1="652" y1="588.0" x2="916" y2="588.0" stroke="#172c2e" stroke-dasharray="2 3"/><text x="646" y="591.0" text-anchor="end" class="ax">0%</text><line x1="652" y1="557.3" x2="916" y2="557.3" stroke="#172c2e" stroke-dasharray="2 3"/><text x="646" y="560.3" text-anchor="end" class="ax">4%</text><line x1="652" y1="526.7" x2="916" y2="526.7" stroke="#172c2e" stroke-dasharray="2 3"/><text x="646" y="529.7" text-anchor="end" class="ax">8%</text><line x1="652" y1="496.0" x2="916" y2="496.0" stroke="#172c2e" stroke-dasharray="2 3"/><text x="646" y="499.0" text-anchor="end" class="ax">12%</text>
+  <text x="652.0" y="602" text-anchor="middle" class="ax">0s</text><text x="737.0" y="602" text-anchor="middle" class="ax">20s</text><text x="826.5" y="602" text-anchor="middle" class="ax">40s</text><text x="916.0" y="602" text-anchor="middle" class="ax">60s</text>
+  <line x1="652" y1="496" x2="652" y2="588" stroke="#234244" stroke-width="1.1"/>
+  <line x1="652" y1="588" x2="916" y2="588" stroke="#234244" stroke-width="1.1"/>
+
+  <path d="M 652.0,588.0 L 652.0,588.0 L 656.5,511.3 L 660.9,588.0 L 665.4,580.3 L 669.9,588.0 L 674.4,588.0 L 678.8,588.0 L 683.3,588.0 L 687.8,588.0 L 692.3,588.0 L 696.7,588.0 L 701.2,588.0 L 705.7,580.3 L 710.2,588.0 L 714.6,588.0 L 719.1,588.0 L 723.6,588.0 L 728.1,588.0 L 732.5,588.0 L 737.0,588.0 L 741.5,588.0 L 746.0,588.0 L 750.4,588.0 L 754.9,588.0 L 759.4,588.0 L 763.9,588.0 L 768.3,580.3 L 772.8,588.0 L 777.3,580.3 L 781.8,588.0 L 786.2,572.7 L 790.7,588.0 L 795.2,580.3 L 799.7,588.0 L 804.1,588.0 L 808.6,588.0 L 813.1,588.0 L 817.6,588.0 L 822.0,588.0 L 826.5,588.0 L 831.0,588.0 L 835.5,588.0 L 839.9,588.0 L 844.4,580.3 L 848.9,588.0 L 853.4,588.0 L 857.8,588.0 L 862.3,588.0 L 866.8,588.0 L 871.3,588.0 L 875.7,588.0 L 880.2,588.0 L 884.7,588.0 L 889.2,588.0 L 893.6,588.0 L 898.1,588.0 L 902.6,588.0 L 907.1,580.3 L 911.5,588.0 L 916.0,588.0 L 916.0,588.0 Z" fill="url(#cppArea)"/>
+  <polyline points="652.0,588.0 656.5,511.3 660.9,588.0 665.4,580.3 669.9,588.0 674.4,588.0 678.8,588.0 683.3,588.0 687.8,588.0 692.3,588.0 696.7,588.0 701.2,588.0 705.7,580.3 710.2,588.0 714.6,588.0 719.1,588.0 723.6,588.0 728.1,588.0 732.5,588.0 737.0,588.0 741.5,588.0 746.0,588.0 750.4,588.0 754.9,588.0 759.4,588.0 763.9,588.0 768.3,580.3 772.8,588.0 777.3,580.3 781.8,588.0 786.2,572.7 790.7,588.0 795.2,580.3 799.7,588.0 804.1,588.0 808.6,588.0 813.1,588.0 817.6,588.0 822.0,588.0 826.5,588.0 831.0,588.0 835.5,588.0 839.9,588.0 844.4,580.3 848.9,588.0 853.4,588.0 857.8,588.0 862.3,588.0 866.8,588.0 871.3,588.0 875.7,588.0 880.2,588.0 884.7,588.0 889.2,588.0 893.6,588.0 898.1,588.0 902.6,588.0 907.1,580.3 911.5,588.0 916.0,588.0" fill="none" stroke="#fb7185" stroke-width="1.9" stroke-linejoin="round"/>
+
+  <path d="M 652.0,588.0 L 652.0,580.3 L 656.5,588.0 L 660.9,565.0 L 665.4,588.0 L 669.9,588.0 L 674.4,588.0 L 678.8,588.0 L 683.3,588.0 L 687.8,588.0 L 692.3,588.0 L 696.7,580.3 L 701.2,588.0 L 705.7,588.0 L 710.2,588.0 L 714.6,588.0 L 719.1,588.0 L 723.6,588.0 L 728.1,588.0 L 732.5,588.0 L 737.0,588.0 L 741.5,588.0 L 746.0,580.3 L 750.4,588.0 L 754.9,588.0 L 759.4,588.0 L 763.9,588.0 L 768.3,588.0 L 772.8,588.0 L 777.3,588.0 L 781.8,588.0 L 786.2,572.7 L 790.7,588.0 L 795.2,588.0 L 799.7,588.0 L 804.1,588.0 L 808.6,580.3 L 813.1,588.0 L 817.6,588.0 L 822.0,588.0 L 826.5,588.0 L 831.0,588.0 L 835.5,588.0 L 839.9,588.0 L 844.4,580.3 L 848.9,588.0 L 853.4,588.0 L 857.8,588.0 L 862.3,588.0 L 866.8,588.0 L 871.3,588.0 L 875.7,588.0 L 880.2,588.0 L 884.7,588.0 L 889.2,588.0 L 893.6,580.3 L 898.1,588.0 L 902.6,588.0 L 907.1,588.0 L 911.5,588.0 L 916.0,588.0 L 916.0,588.0 Z" fill="url(#rustArea)"/>
+  <polyline points="652.0,580.3 656.5,588.0 660.9,565.0 665.4,588.0 669.9,588.0 674.4,588.0 678.8,588.0 683.3,588.0 687.8,588.0 692.3,588.0 696.7,580.3 701.2,588.0 705.7,588.0 710.2,588.0 714.6,588.0 719.1,588.0 723.6,588.0 728.1,588.0 732.5,588.0 737.0,588.0 741.5,588.0 746.0,580.3 750.4,588.0 754.9,588.0 759.4,588.0 763.9,588.0 768.3,588.0 772.8,588.0 777.3,588.0 781.8,588.0 786.2,572.7 790.7,588.0 795.2,588.0 799.7,588.0 804.1,588.0 808.6,580.3 813.1,588.0 817.6,588.0 822.0,588.0 826.5,588.0 831.0,588.0 835.5,588.0 839.9,588.0 844.4,580.3 848.9,588.0 853.4,588.0 857.8,588.0 862.3,588.0 866.8,588.0 871.3,588.0 875.7,588.0 880.2,588.0 884.7,588.0 889.2,588.0 893.6,580.3 898.1,588.0 902.6,588.0 907.1,588.0 911.5,588.0 916.0,588.0" fill="none" stroke="#2eeaa6" stroke-width="2.2" stroke-linejoin="round"/>
+
+  <!-- Summary metrics box next to live trace -->
+  <g transform="translate(932, 488)">
+    <rect width="222" height="122" rx="9" fill="#0d181e" stroke="#1e383a"/>
+    <text x="12" y="19" class="k-lbl" fill="#52f6c6">LIVE TIP SUMMARY</text>
+
+    <text x="12" y="38" class="ax" fill="#e8f4f2">60s Live Mean / Peak</text>
+    <text x="12" y="53" class="tag" fill="#2eeaa6">Rust 0.18% (3% pk)</text>
+    <text x="12" y="66" class="ax" fill="#fda4af">C++  0.32% (10% pk)</text>
+
+    <line x1="12" y1="74" x2="210" y2="74" stroke="#172c2e"/>
+
+    <text x="12" y="88" class="ax" fill="#e8f4f2">41m Settled Post-Sync</text>
+    <text x="12" y="102" class="tag" fill="#52f6c6">Rust 0.08% · 0.1% pk</text>
+    <text x="12" y="115" class="ax" fill="#fda4af">C++  0.73% · 29.2% pk</text>
+  </g>
+
+  <text x="28" y="662" class="foot">Every curve plotted from recorded mainnet telemetry + simultaneous live /proc/&lt;pid&gt;/stat (Rust w/ TUI+Tor+BIP324+Esplora)</text>
+  <text x="1172" y="662" text-anchor="end" class="tag" fill="#2eeaa6">fluxd-rust</text>
+</svg>

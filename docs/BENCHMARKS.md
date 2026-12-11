@@ -39,6 +39,8 @@ Every number in this document was measured live on **Flux Mainnet from Genesis (
 | **Sync Log File Size** | **`352 KiB`** (`fluxd.log`) | **`467 MiB`** (`debug.log`) | **1,350× smaller** |
 | **Steady-State Tip RAM (`VmRSS`)** | **`200 MiB`** *(w/ TUI + Tor v3 + BIP 324 + Esplora)* | **`1,977 MiB`** *(idle at tip, 0.1% CPU)* | **9.9× lower RSS** |
 | **Steady-State Committed (`RSS + Swap`)** | **`214 MiB`** (`200 MiB` RSS + `14 MiB` swap) | **`3,777 MiB`** (`1.93 GiB` RSS + `1.76 GiB` swap) | **17.6× less total memory** |
+| **Total IBD Compute Cost (`0 -> Tip`)** | **`4.49 core-hours`** (`15.0` cores peak) | **`21.22 core-hours`** (`0.97` cores avg) | **4.7× less total CPU** |
+| **Steady-State Tip CPU (Live / Post-Sync)** | **`0.18%`** live 60s (`0.08%` post-sync) | **`0.32%`** live 60s (`0.73%` 41m avg) | **1.8×–9.1× lower CPU** |
 
 ---
 
@@ -68,7 +70,28 @@ The chart above is plotted directly from the recorded telemetry logs. The archit
 
 ---
 
-## 3. Storage, Database & Memory Deep Dive
+## 3. CPU Utilization & Compute Efficiency (IBD + Steady-State Tip)
+
+<div align="center">
+<img src="assets/benchmark-cpu.svg" alt="fluxd-rust vs C++ fluxd v9.1.0 CPU Utilization and Efficiency Benchmark" width="100%"/>
+</div>
+
+`fluxd-rust` is not merely faster because it uses more CPU cores in parallel: integrating `cpu_pct × dt` across the full `0 -> 3.20M` sync shows that `fluxd-rust` completes full verification in **`4.49` CPU core-hours** versus **`21.22` CPU core-hours** on C++ `fluxd v9.1.0` (**4.7× less total compute**). Once synced at tip, simultaneous 1-second `/proc/<pid>/stat` sampling and 41-minute post-sync telemetry show `fluxd-rust` idling at **`0.08%–0.18%`** CPU (including TUI, Tor v3, BIP 324, and Esplora), burning **`23.3s`** total CPU over **2h 03m** of uptime — roughly what C++ `fluxd` burns just to cold-boot (`23.1s`).
+
+| Mainnet Era / Workload | `fluxd-rust` CPU | C++ `fluxd v9.1.0` CPU | Efficiency Advantage |
+| :--- | :---: | :---: | :---: |
+| `0 -> 500,000` (Equihash 200,9) | `9.5 core-min` (`1.65c` avg) | `74.5 core-min` (`0.76c` avg) | **7.8× less CPU** |
+| `500,000 -> 1,000,000` (Equihash 125,4) | `26.9 core-min` (`2.95c` avg) | `161.5 core-min` (`1.02c` avg) | **6.0× less CPU** |
+| `1,000,000 -> 1,500,000` (FluxNode Heavy I) | `92.2 core-min` (`11.9c` avg) | `388.2 core-min` (`1.01c` avg) | **4.2× less CPU** |
+| `1,500,000 -> 2,000,000` (FluxNode Heavy II) | `92.1 core-min` (`12.7c` avg · `15.0c` peak) | `435.3 core-min` (`0.93c` avg) | **4.7× less CPU** |
+| `2,020,000 -> 3,200,000` (PoN Era) | `45.7 core-min` (`7.61c` avg) | `201.1 core-min` (`1.07c` avg) | **4.4× less CPU** |
+| **Total IBD Compute (`0 -> Tip`)** | **`4.49 core-hours`** | **`21.22 core-hours`** | **4.7× less total CPU** |
+| **Live Steady-State Tip (60s `/proc`)** | **`0.18%` mean** (`3.0%` peak) | **`0.32%` mean** (`10.0%` peak) | **1.8× lower mean** |
+| **Settled Post-Sync (41m log, 81 PoN blocks)** | **`0.08%` mean** (`0.1%` peak) | **`0.73%` mean** (`29.2%` peak) | **9.1× lower mean** |
+
+---
+
+## 4. Storage, Database & Memory Deep Dive
 
 <div align="center">
 <img src="assets/benchmark-storage.svg" alt="fluxd-rust vs C++ fluxd Storage and Memory Footprint Deep Dive" width="100%"/>
@@ -98,7 +121,7 @@ We report full Linux `/proc/<pid>/status` figures — including swap — for com
 
 ---
 
-## 4. Exact 1-Zatoshi Consensus Parity Proof
+## 5. Exact 1-Zatoshi Consensus Parity Proof
 
 Both nodes synced independently from block `0` over the live Flux P2P network and were queried simultaneously at block **`3,201,550`**:
 
@@ -111,7 +134,7 @@ Both nodes synced independently from block `0` over the live Flux P2P network an
 
 ---
 
-## 5. Exhaustive Feature & Architecture Comparison (`fluxd-rust` vs C++ `fluxd v9.1.0`)
+## 6. Exhaustive Feature & Architecture Comparison (`fluxd-rust` vs C++ `fluxd v9.1.0`)
 
 | Area | `fluxd-rust` (Pure Rust) | C++ `fluxd v9.1.0` |
 | :--- | :--- | :--- |
