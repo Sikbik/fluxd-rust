@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "base64",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-chainstate"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "fluxd-consensus",
  "fluxd-fluxnode",
@@ -950,11 +950,11 @@ dependencies = [
 
 [[package]]
 name = "fluxd-consensus"
-version = "0.1.0"
+version = "0.1.2"
 
 [[package]]
 name = "fluxd-fluxnode"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "fluxd-consensus",
  "fluxd-primitives",
@@ -963,11 +963,11 @@ dependencies = [
 
 [[package]]
 name = "fluxd-log"
-version = "0.1.0"
+version = "0.1.2"
 
 [[package]]
 name = "fluxd-pon"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "fluxd-consensus",
  "fluxd-pow",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-pow"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "blake2b_simd",
  "fluxd-consensus",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-primitives"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "fluxd-consensus",
  "ripemd 0.1.3",
@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-script"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "blake2b_simd",
  "fluxd-consensus",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-shielded"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-storage"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "fjall",
  "fluxd-log",

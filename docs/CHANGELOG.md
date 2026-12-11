@@ -5,7 +5,7 @@
 ## How Versioning Works
 
 - `VERSION` holds a single `MAJOR.MINOR.PATCH` number (for example `0.2.0`). Keep the project under `1.0.0` until a general 1.0 release.
-- Workspace `Cargo.toml` package versions stay decoupled from `VERSION` when desired so release-note updates do not invalidate Rust build caches unnecessarily.
+- Workspace `[workspace.package].version` in `Cargo.toml` (inherited via `version.workspace = true` across every crate) and workspace package versions in `Cargo.lock` stay synchronized with `VERSION` automatically via `changelog.py bump` and are validated by `changelog.py check` so CLI banners, the TUI, Electrum, and P2P user agents always report the active release version.
 - **Pre-1.0 bumps:**
   - `0.MINOR.0` (minor bump): new user-facing capabilities, CLI commands, RPC surfaces, or major TUI/protocol upgrades.
   - `0.MINOR.PATCH` (patch bump): bug fixes, performance improvements, security hardening, or maintenance updates with no major new features.
@@ -52,7 +52,7 @@ Version 0.2.0 summarizes the release in one or two plain sentences for node oper
 Rules enforced by CI:
 
 - Headings use `## [X.Y.Z] - YYYY-MM-DD - Short Title` with valid ISO dates in non-increasing order and strictly descending SemVer numbers.
-- The top heading version matches `VERSION`.
+- The top heading version matches `VERSION`, `[workspace.package].version` in `Cargo.toml`, every workspace crate version, and workspace package entries in `Cargo.lock`.
 - Every release has a summary paragraph and at least one subsection from `### Added`, `### Updated`, `### Fixed`, `### Removed` (in that order, no duplicates, no empty sections).
 - On pull requests into `development`, CI verifies that `VERSION` is ahead of `main`, only one unreleased section exists above `main`, already-shipped release notes remain identical to `main`, and the top section adds or updates at least one bullet compared to `development`.
 - On pull requests into `main`, CI verifies that the PR comes from `development`, `VERSION` is strictly greater than `main`, only one unreleased section exists above `main`, and shipped release notes remain unchanged.

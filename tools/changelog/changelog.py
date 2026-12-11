@@ -679,6 +679,342 @@ def validate(
     return errors
 
 
+TOML_VERSION_ASSIGN_RE = re.compile(r'^(\s*version\s*=\s*")([^"]*)(".*)$')
+TOML_WORKSPACE_VERSION_RE = re.compile(r"^\s*version\.workspace\s*=\s*true\s*$")
+TOML_INLINE_WORKSPACE_VERSION_RE = re.compile(
+    r"^\s*version\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b[^}]*\}\s*$"
+)
+TOML_NAME_ASSIGN_RE = re.compile(r'^\s*name\s*=\s*"([^"]+)"\s*$')
+TOML_SOURCE_ASSIGN_RE = re.compile(r"^\s*source\s*=")
+
+
+def _strip_toml_comment(line):
+    """Strip a trailing TOML # comment while ignoring # inside quoted strings."""
+    in_double = False
+    in_single = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#":
+                return line[:idx]
+    return line
+
+
+def _resolve_cargo_toml_path(version_file, cargo_toml_arg):
+    """Return (cargo_toml_path_or_None, was_explicit)."""
+    if cargo_toml_arg == "":
+        return None, False
+    if cargo_toml_arg is not None:
+        return cargo_toml_arg, True
+    version_dir = os.path.dirname(version_file) or "."
+    candidate = os.path.join(version_dir, "Cargo.toml")
+    if os.path.exists(candidate):
+        return candidate, False
+    return None, False
+
+
+def parse_workspace_cargo_version(cargo_toml_text):
+    """Extract [workspace.package] version from root Cargo.toml."""
+    if cargo_toml_text is None:
+        return None, "Cargo.toml is missing"
+    in_section = False
+    for line in cargo_toml_text.splitlines():
+        stripped = _strip_toml_comment(line).strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped == "[workspace.package]"
+            continue
+        if in_section:
+            match = TOML_VERSION_ASSIGN_RE.match(stripped)
+            if match:
+                raw = match.group(2).strip()
+                if parse_semver(raw) is None:
+                    return None, "Cargo.toml [workspace.package] version %r is not strict MAJOR.MINOR.PATCH" % raw
+                return raw, None
+    return None, "Cargo.toml is missing [workspace.package] version"
+
+
+def update_workspace_cargo_version(cargo_toml_text, new_version):
+    """Update [workspace.package] version in Cargo.toml, preserving formatting."""
+    if parse_semver(new_version) is None:
+        raise ValueError("Invalid Cargo workspace version %r" % new_version)
+    in_section = False
+    updated = []
+    replaced = False
+    for line in cargo_toml_text.splitlines(keepends=True):
+        ending = ""
+        body = line
+        if body.endswith("\r\n"):
+            ending = "\r\n"
+            body = body[:-2]
+        elif body.endswith("\n"):
+            ending = "\n"
+            body = body[:-1]
+        code = _strip_toml_comment(body)
+        comment = body[len(code) :]
+        stripped = code.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped == "[workspace.package]"
+            updated.append(line)
+            continue
+        if in_section and not replaced:
+            match = TOML_VERSION_ASSIGN_RE.match(code)
+            if match:
+                updated.append(match.group(1) + new_version + match.group(3) + comment + ending)
+                replaced = True
+                continue
+        updated.append(line)
+    if not replaced:
+        raise ValueError("Cargo.toml is missing [workspace.package] version")
+    return "".join(updated)
+
+
+def parse_workspace_members(cargo_toml_text):
+    """Return the list of relative member directories under [workspace].members."""
+    if cargo_toml_text is None:
+        return []
+    in_workspace = False
+    collecting = False
+    buffer = []
+    for line in cargo_toml_text.splitlines():
+        stripped = _strip_toml_comment(line).strip()
+        if not stripped:
+            continue
+        if not collecting and stripped.startswith("[") and stripped.endswith("]"):
+            in_workspace = stripped == "[workspace]"
+            continue
+        if not in_workspace:
+            continue
+        if not collecting:
+            match = re.match(r"^members\s*=\s*\[(.*)$", stripped)
+            if match:
+                rest = match.group(1)
+                if "]" in rest:
+                    buffer.append(rest.split("]", 1)[0])
+                    break
+                buffer.append(rest)
+                collecting = True
+        else:
+            if "]" in stripped:
+                buffer.append(stripped.split("]", 1)[0])
+                break
+            buffer.append(stripped)
+    return re.findall(r'"([^"]+)"', "\n".join(buffer))
+
+
+def parse_member_cargo_package(member_toml_text):
+    """Parse [package] name and version (workspace inheritance or literal) from a crate Cargo.toml."""
+    in_package = False
+    name = None
+    uses_workspace = False
+    literal_version = None
+    for line in (member_toml_text or "").splitlines():
+        stripped = _strip_toml_comment(line).strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_package = stripped == "[package]"
+            continue
+        if not in_package:
+            continue
+        if name is None:
+            name_match = TOML_NAME_ASSIGN_RE.match(stripped)
+            if name_match:
+                name = name_match.group(1)
+                continue
+        if TOML_WORKSPACE_VERSION_RE.match(stripped) or TOML_INLINE_WORKSPACE_VERSION_RE.match(stripped):
+            uses_workspace = True
+            continue
+        ver_match = TOML_VERSION_ASSIGN_RE.match(stripped)
+        if ver_match:
+            literal_version = ver_match.group(2).strip()
+    return name, uses_workspace, literal_version
+
+
+def _iter_cargo_lock_blocks(lock_text):
+    """Split Cargo.lock lines into chunks preserving exact line endings."""
+    lines = lock_text.splitlines(keepends=True)
+    blocks = []
+    current = []
+    for line in lines:
+        stripped = _strip_toml_comment(line).strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if current:
+                blocks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _cargo_lock_block_package_info(block):
+    """If block is a local workspace [[package]] (no source = ...), return (name, version, ver_idx)."""
+    if not block:
+        return None
+    header = _strip_toml_comment(block[0]).strip()
+    if header != "[[package]]":
+        return None
+    name = None
+    version = None
+    ver_idx = None
+    for idx in range(1, len(block)):
+        stripped = _strip_toml_comment(block[idx]).strip()
+        if not stripped:
+            continue
+        if TOML_SOURCE_ASSIGN_RE.match(stripped):
+            return None
+        if name is None:
+            name_match = TOML_NAME_ASSIGN_RE.match(stripped)
+            if name_match:
+                name = name_match.group(1)
+                continue
+        if ver_idx is None:
+            ver_match = TOML_VERSION_ASSIGN_RE.match(stripped)
+            if ver_match:
+                version = ver_match.group(2).strip()
+                ver_idx = idx
+    if name is None or ver_idx is None:
+        return None
+    return name, version, ver_idx
+
+
+def validate_cargo_lock_versions(lock_text, member_names, expected_version):
+    """Verify every workspace member package in Cargo.lock matches expected_version."""
+    if not member_names or lock_text is None:
+        return []
+    wanted = set(member_names)
+    found = {}
+    errors = []
+    for block in _iter_cargo_lock_blocks(lock_text):
+        info = _cargo_lock_block_package_info(block)
+        if info is None:
+            continue
+        name, version, _ = info
+        if name in wanted:
+            found[name] = version
+            if version != expected_version:
+                errors.append(
+                    "Cargo.lock package %r has version %s, expected %s to match VERSION"
+                    % (name, version, expected_version)
+                )
+    missing = sorted(wanted - set(found.keys()))
+    if missing:
+        errors.append(
+            "Cargo.lock is missing workspace package(s): %s" % ", ".join(missing)
+        )
+    return errors
+
+
+def update_cargo_lock_versions(lock_text, member_names, new_version):
+    """Update workspace member package versions in Cargo.lock, preserving formatting."""
+    if parse_semver(new_version) is None:
+        raise ValueError("Invalid Cargo.lock version %r" % new_version)
+    wanted = set(member_names)
+    out = []
+    for block in _iter_cargo_lock_blocks(lock_text):
+        info = _cargo_lock_block_package_info(block)
+        if info is not None and info[0] in wanted:
+            ver_idx = info[2]
+            line = block[ver_idx]
+            ending = ""
+            body = line
+            if body.endswith("\r\n"):
+                ending = "\r\n"
+                body = body[:-2]
+            elif body.endswith("\n"):
+                ending = "\n"
+                body = body[:-1]
+            code = _strip_toml_comment(body)
+            comment = body[len(code) :]
+            match = TOML_VERSION_ASSIGN_RE.match(code)
+            if match:
+                block = list(block)
+                block[ver_idx] = match.group(1) + new_version + match.group(3) + comment + ending
+        out.extend(block)
+    return "".join(out)
+
+
+def _collect_workspace_member_manifests(cargo_toml_path, cargo_toml_text):
+    """Resolve member Cargo.toml paths safely within the workspace root."""
+    workspace_root = os.path.realpath(os.path.dirname(os.path.abspath(cargo_toml_path)))
+    members = []
+    errors = []
+    for rel in parse_workspace_members(cargo_toml_text):
+        if os.path.isabs(rel) or ".." in rel.replace("\\", "/").split("/"):
+            errors.append("Cargo.toml workspace member %r escapes workspace root" % rel)
+            continue
+        member_manifest = os.path.join(workspace_root, rel, "Cargo.toml")
+        resolved = os.path.realpath(member_manifest)
+        if resolved != workspace_root and not resolved.startswith(workspace_root + os.sep):
+            errors.append("Cargo.toml workspace member %r resolves outside workspace root" % rel)
+            continue
+        members.append((rel, member_manifest))
+    return members, errors
+
+
+def validate_cargo_workspace_version(expected_version, cargo_toml_path):
+    """Validate Cargo.toml [workspace.package] version, member crates, and Cargo.lock against VERSION."""
+    cargo_text = read_file_optional(cargo_toml_path)
+    if cargo_text is None:
+        return ["Cargo.toml not found at %s" % cargo_toml_path]
+    errors = []
+    ws_version, ws_err = parse_workspace_cargo_version(cargo_text)
+    if ws_err:
+        errors.append(ws_err)
+    elif ws_version != expected_version:
+        errors.append(
+            "Cargo.toml [workspace.package] version (%s) does not match VERSION (%s)"
+            % (ws_version, expected_version)
+        )
+
+    members, member_path_errors = _collect_workspace_member_manifests(cargo_toml_path, cargo_text)
+    errors.extend(member_path_errors)
+
+    member_names = []
+    for rel, member_manifest in members:
+        member_text = read_file_optional(member_manifest)
+        if member_text is None:
+            errors.append("Workspace member manifest %s/Cargo.toml is missing" % rel)
+            continue
+        pkg_name, uses_workspace, literal_version = parse_member_cargo_package(member_text)
+        if pkg_name:
+            member_names.append(pkg_name)
+        if not uses_workspace:
+            if literal_version is None:
+                errors.append(
+                    "%s/Cargo.toml is missing `version.workspace = true`" % rel
+                )
+            elif literal_version != expected_version:
+                errors.append(
+                    "%s/Cargo.toml pins version %s instead of inheriting workspace version %s (`version.workspace = true`)"
+                    % (rel, literal_version, expected_version)
+                )
+
+    lock_path = os.path.join(os.path.dirname(os.path.abspath(cargo_toml_path)), "Cargo.lock")
+    lock_text = read_file_optional(lock_path)
+    if lock_text is not None:
+        errors.extend(validate_cargo_lock_versions(lock_text, member_names, expected_version))
+
+    return errors
+
+
 def _git_env():
     env = dict(os.environ)
     env["LC_ALL"] = "C"
@@ -1025,6 +1361,12 @@ def cmd_check(args):
         require_entry=args.require_entry,
         main_changelog_text=main_changelog_text,
     )
+    current_version, _, current_version_err = parse_version_file(version_text)
+    cargo_toml_path, _ = _resolve_cargo_toml_path(
+        args.version_file, getattr(args, "cargo_toml", None)
+    )
+    if cargo_toml_path is not None and current_version_err is None:
+        errors.extend(validate_cargo_workspace_version(current_version, cargo_toml_path))
     if errors:
         for error in errors:
             print("::error::%s" % error)
@@ -1244,10 +1586,50 @@ def cmd_bump(args):
             changelog_text, next_version, date_str, args.title, summary=args.summary
         )
 
+    cargo_toml_path, _ = _resolve_cargo_toml_path(
+        args.version_file, getattr(args, "cargo_toml", None)
+    )
+    updated_cargo_toml = None
+    lock_path = None
+    updated_cargo_lock = None
+    if cargo_toml_path is not None:
+        cargo_text = read_file_optional(cargo_toml_path)
+        if cargo_text is None:
+            print("Error: %s does not exist" % cargo_toml_path, file=sys.stderr)
+            return 1
+        try:
+            updated_cargo_toml = update_workspace_cargo_version(cargo_text, next_version)
+        except ValueError as error:
+            print("Error: %s" % error, file=sys.stderr)
+            return 1
+        members, member_errors = _collect_workspace_member_manifests(cargo_toml_path, cargo_text)
+        if member_errors:
+            for error in member_errors:
+                print("Error: %s" % error, file=sys.stderr)
+            return 1
+        member_names = []
+        for _, member_manifest in members:
+            member_text = read_file_optional(member_manifest)
+            if member_text is not None:
+                pkg_name, _, _ = parse_member_cargo_package(member_text)
+                if pkg_name:
+                    member_names.append(pkg_name)
+        candidate_lock = os.path.join(os.path.dirname(os.path.abspath(cargo_toml_path)), "Cargo.lock")
+        lock_text = read_file_optional(candidate_lock)
+        if lock_text is not None and member_names:
+            lock_path = candidate_lock
+            updated_cargo_lock = update_cargo_lock_versions(lock_text, member_names, next_version)
+
     with open(args.version_file, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(next_version + "\n")
     with open(args.changelog_file, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(updated_changelog)
+    if cargo_toml_path is not None and updated_cargo_toml is not None:
+        with open(cargo_toml_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(updated_cargo_toml)
+    if lock_path is not None and updated_cargo_lock is not None:
+        with open(lock_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(updated_cargo_lock)
     if promoted_in_place:
         print(
             "Promoted unreleased %s -> %s in place (%s - %s). Update %s with your new bullets and run "
@@ -1317,6 +1699,11 @@ def build_parser():
     parser = argparse.ArgumentParser(description="Validate, bump, and extract fluxd-rust changelog entries.")
     parser.add_argument("--version-file", default="VERSION", help="Path to VERSION file")
     parser.add_argument("--changelog-file", default="CHANGELOG.md", help="Path to CHANGELOG.md file")
+    parser.add_argument(
+        "--cargo-toml",
+        default=None,
+        help="Path to workspace Cargo.toml to validate and sync (defaults to Cargo.toml next to VERSION when present; pass '' to disable)",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     check = subparsers.add_parser("check", help="Validate VERSION and CHANGELOG.md")

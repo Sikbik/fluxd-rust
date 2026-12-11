@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2] - 2026-12-10 - Synced Release Versioning
+
+Version 0.1.2 aligns all workspace package and binary versions with the active release version and enforces version parity automatically.
+
+### Fixed
+
+- **Binary and Package Version Parity:** Inherit the single release version across every workspace package so `fluxd-rust --version`, `fluxd-cli --version`, the terminal UI splash and status bar, the Electrum server banner, and peer user-agent strings always report the active release version, and keep release tooling validating and synchronizing package versions automatically on every bump.
+
 ## [0.1.1] - 2026-12-10 - Consensus Parity and Security Hardening
 
 Version 0.1.1 hardens consensus parity, shielded signature verification, compact header sync safety, terminal UI privacy protections, wallet encryption and key persistence, transaction funding and signing safety, and Post Quantum and 2-of-2 vault sweep integrity for node operators.

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for tools/changelog/changelog.py."""
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -212,6 +214,98 @@ class ChangelogValidationTests(unittest.TestCase):
                 changelog.git_show_optional("--all", "VERSION", cwd=tmp)
             self.assertEqual(changelog.git_changed_files("--output=" + marker, "HEAD", cwd=tmp), [])
             self.assertFalse(os.path.exists(marker))
+
+    def test_cargo_workspace_version_validation_and_bump_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            version_path = os.path.join(tmp, "VERSION")
+            changelog_path = os.path.join(tmp, "CHANGELOG.md")
+            cargo_path = os.path.join(tmp, "Cargo.toml")
+            lock_path = os.path.join(tmp, "Cargo.lock")
+            member_dir = os.path.join(tmp, "crates", "node")
+            os.makedirs(member_dir, exist_ok=True)
+            member_cargo = os.path.join(member_dir, "Cargo.toml")
+
+            with open(version_path, "w", encoding="utf-8") as handle:
+                handle.write("0.1.0\n")
+            with open(changelog_path, "w", encoding="utf-8") as handle:
+                handle.write(VALID_V1)
+            with open(cargo_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    '[workspace]\nmembers = [\n  "crates/node",\n]\n\n'
+                    '[workspace.package]\nversion = "0.1.0" # synced\nedition = "2021"\n'
+                )
+            with open(member_cargo, "w", encoding="utf-8") as handle:
+                handle.write('[package]\nname = "fluxd"\nversion.workspace = true\n')
+            with open(lock_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    'version = 4\n\n'
+                    '[[package]]\nname = "fluxd"\nversion = "0.1.0"\n\n'
+                    '[[package]]\nname = "fluxd"\nversion = "0.0.1"\n'
+                    'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                )
+
+            # Matching workspace manifests and Cargo.lock pass cleanly.
+            self.assertEqual(changelog.validate_cargo_workspace_version("0.1.0", cargo_path), [])
+
+            # Workspace version drift is rejected.
+            errs_ws = changelog.validate_cargo_workspace_version("0.1.1", cargo_path)
+            self.assertTrue(any("[workspace.package] version (0.1.0) does not match VERSION (0.1.1)" in e for e in errs_ws))
+            self.assertTrue(any("Cargo.lock package 'fluxd' has version 0.1.0, expected 0.1.1" in e for e in errs_ws))
+
+            # Hardcoded stale member crate version is rejected.
+            with open(member_cargo, "w", encoding="utf-8") as handle:
+                handle.write('[package]\nname = "fluxd"\nversion = "0.0.9"\n')
+            errs_member = changelog.validate_cargo_workspace_version("0.1.0", cargo_path)
+            self.assertTrue(any("pins version 0.0.9" in e for e in errs_member))
+
+            # Restore workspace inheritance and run cmd_bump end-to-end.
+            with open(member_cargo, "w", encoding="utf-8") as handle:
+                handle.write('[package]\nname = "fluxd"\nversion.workspace = true\n')
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = changelog.main(
+                    [
+                        "--version-file",
+                        version_path,
+                        "--changelog-file",
+                        changelog_path,
+                        "--cargo-toml",
+                        cargo_path,
+                        "bump",
+                        "patch",
+                        "--title",
+                        "Synced Workspace Version",
+                        "--date",
+                        "2026-12-11",
+                        "--summary",
+                        "Version 0.1.1 keeps binary versions aligned with releases.",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            with open(version_path, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read().strip(), "0.1.1")
+            with open(cargo_path, "r", encoding="utf-8") as handle:
+                updated_cargo = handle.read()
+                self.assertIn('version = "0.1.1" # synced', updated_cargo)
+            with open(lock_path, "r", encoding="utf-8") as handle:
+                updated_lock = handle.read()
+                self.assertIn('name = "fluxd"\nversion = "0.1.1"\n', updated_lock)
+                # External registry package with source = ... must remain untouched.
+                self.assertIn(
+                    'name = "fluxd"\nversion = "0.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"',
+                    updated_lock,
+                )
+            self.assertEqual(changelog.validate_cargo_workspace_version("0.1.1", cargo_path), [])
+
+    def test_cargo_workspace_rejects_escaping_member_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo_path = os.path.join(tmp, "Cargo.toml")
+            with open(cargo_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    '[workspace]\nmembers = ["../outside"]\n\n'
+                    '[workspace.package]\nversion = "0.1.0"\n'
+                )
+            errs = changelog.validate_cargo_workspace_version("0.1.0", cargo_path)
+            self.assertTrue(any("escapes workspace root" in e for e in errs))
 
 
 if __name__ == "__main__":
