@@ -1992,6 +1992,7 @@ enum UiButtonAction {
     WalletOpenUnlock,
     WalletLockNow,
     WalletOpenHdSeed,
+    WalletHdUpgradeLegacy,
     WalletHdSeedReveal,
     WalletHdSeedHide,
     WalletHdSeedStartVerify,
@@ -2681,6 +2682,7 @@ fn execute_ui_click(
         UiButtonAction::WalletOpenUnlock => open_unlock_modal(state),
         UiButtonAction::WalletLockNow => tui_wallet_lock(state, wallet_ops),
         UiButtonAction::WalletOpenHdSeed => open_hd_seed_modal(state),
+        UiButtonAction::WalletHdUpgradeLegacy => tui_hd_upgrade_legacy(state, wallet_ops),
         UiButtonAction::WalletHdSeedReveal => tui_hd_reveal_seed(state, wallet_ops),
         UiButtonAction::WalletHdSeedHide => {
             state.clear_hd_seed_reveal();
@@ -3318,8 +3320,13 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         Some(WalletModal::Encrypt) => submit_wallet_encrypt(state, wallet_ops),
         Some(WalletModal::Unlock) => submit_wallet_unlock(state, wallet_ops),
         Some(WalletModal::HdSeed) => {
+            let is_encrypted = state.wallet_encrypted == Some(true);
+            let is_unlocked =
+                is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
             if state.hd_seed_challenge_indices.is_some() {
                 submit_hd_verify(state, wallet_ops);
+            } else if is_encrypted && is_unlocked && state.wallet_hd_meta.is_none() {
+                tui_hd_upgrade_legacy(state, wallet_ops);
             } else if !state.hd_seed_revealed {
                 tui_hd_reveal_seed(state, wallet_ops);
             }
@@ -5317,6 +5324,89 @@ fn open_hd_seed_modal(state: &mut TuiState) {
     state.wallet_modal = Some(WalletModal::HdSeed);
 }
 
+fn tui_hd_upgrade_legacy(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    // Strict global lock order: pq_vault_lock -> ssp_vault_lock -> wallet.
+    let res = (|| -> Result<
+        (
+            crate::wallet::HdLegacyUpgradeSummary,
+            Option<Zeroizing<String>>,
+            Option<crate::hd_wallet::HdPublicMeta>,
+            crate::rpc::SidecarSeedCoverage,
+            usize,
+        ),
+        String,
+    > {
+        let _pq_lock = crate::pq_vault::pq_vault_lock()
+            .lock()
+            .map_err(|_| "pq vault lock poisoned".to_string())?;
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| "ssp vault lock poisoned".to_string())?;
+        let mut guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        if !guard.is_encrypted() {
+            return Err("Encrypt your wallet first (press E) before upgrading to a 24-word HD seed.".to_string());
+        }
+        let summary = guard
+            .upgrade_legacy_to_hd_seed()
+            .map_err(|e| e.to_string())?;
+        let active_fp = guard.hd_fingerprint_hex();
+        let coverage =
+            crate::rpc::inspect_sidecar_seed_coverage(&guard.data_dir(), active_fp.as_deref());
+        let retired = guard.retired_hd_seed_count();
+        let (words, meta) = if state.privacy_mode {
+            (None, guard.hd_meta().cloned())
+        } else {
+            let (mnemonic, meta) = guard
+                .export_hd_mnemonic(false)
+                .map_err(|e| e.to_string())?;
+            (Some(mnemonic), Some(meta))
+        };
+        Ok((summary, words, meta, coverage, retired))
+    })();
+
+    match res {
+        Ok((summary, words, meta, coverage, retired)) => {
+            state.wallet_hd_meta = meta;
+            state.wallet_sidecar_coverage = Some(coverage);
+            state.wallet_retired_seeds = Some(retired);
+            state.wallet_force_refresh = true;
+            if let Some(mnemonic) = words {
+                state.hd_seed_words = mnemonic;
+                state.hd_seed_revealed = true;
+                state.hd_seed_challenge_indices = None;
+                state.hd_seed_verify_form.clear();
+                state.wallet_status = None;
+                state.toast(
+                    ToastTone::Success,
+                    format!(
+                        "Upgraded to 24-word HD seed ({})! Write down and verify your phrase.",
+                        summary.fingerprint
+                    ),
+                );
+            } else {
+                state.clear_hd_seed_reveal();
+                let msg = format!(
+                    "Upgraded to 24-word HD seed ({}). Press Shift+P to turn off Privacy Mode before revealing.",
+                    summary.fingerprint
+                );
+                state.wallet_status = Some(msg.clone());
+                state.toast(ToastTone::Success, msg);
+            }
+        }
+        Err(err) => {
+            state.clear_hd_seed_reveal();
+            state.wallet_status = Some(format!("Legacy HD upgrade failed: {err}"));
+        }
+    }
+}
+
 fn tui_hd_reveal_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.privacy_mode {
         state.clear_hd_seed_reveal();
@@ -5334,7 +5424,7 @@ fn tui_hd_reveal_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
         Ok(guard) => {
             if !guard.is_encrypted() {
                 state.wallet_status = Some(
-                    "Encrypt your wallet first (press e). Encrypting rotates pre-encryption seeds so your backup stays permanently valid."
+                    "Encrypt your wallet first (press E). Encrypting initializes or rotates pre-encryption seeds so your backup stays permanently valid."
                         .to_string(),
                 );
                 return;
@@ -5454,7 +5544,11 @@ fn submit_wallet_encrypt(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             .lock()
             .map_err(|_| "wallet lock poisoned".to_string())?;
         guard.encryptwallet(&pass).map_err(|e| e.to_string())?;
+        let active_fp = guard.hd_fingerprint_hex();
+        let coverage =
+            crate::rpc::inspect_sidecar_seed_coverage(&guard.data_dir(), active_fp.as_deref());
         state.wallet_hd_meta = guard.hd_meta().cloned();
+        state.wallet_sidecar_coverage = Some(coverage);
         state.wallet_retired_seeds = Some(guard.retired_hd_seed_count());
         Ok(guard.find_unencrypted_pre_restore_backups())
     })();
@@ -18527,7 +18621,7 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
                 let seed_unbacked = state
                     .wallet_hd_meta
                     .as_ref()
-                    .is_some_and(|m| !m.seed_backed_up);
+                    .is_none_or(|m| !m.seed_backed_up);
                 sec_row.pill(
                     state,
                     "24-Word Seed (B)",
@@ -21766,6 +21860,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     } else {
         "BIP-39".to_string()
     };
+    let is_legacy_no_hd = is_encrypted && is_unlocked && state.wallet_hd_meta.is_none();
     let (title, accent) = if !is_encrypted {
         (
             "Encrypt Wallet Before Seed Backup".to_string(),
@@ -21774,6 +21869,11 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     } else if !is_unlocked {
         (
             "Wallet Locked · Unlock to View Recovery Seed".to_string(),
+            theme.warning,
+        )
+    } else if is_legacy_no_hd {
+        (
+            "Legacy Wallet · Upgrade to 24-Word HD Seed".to_string(),
             theme.warning,
         )
     } else if !state.hd_seed_revealed {
@@ -21830,7 +21930,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
         vec![
             (
-                "Encrypt Wallet (e)",
+                "Encrypt Wallet (E)",
                 UiButtonAction::WalletOpenEncrypt,
                 PillTone::Warning,
             ),
@@ -21843,9 +21943,41 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         )));
         vec![
             (
-                "Unlock Wallet (u)",
+                "Unlock Wallet (E)",
                 UiButtonAction::WalletOpenUnlock,
                 PillTone::Primary,
+            ),
+            ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ]
+    } else if is_legacy_no_hd {
+        lines.push(Line::from(Span::styled(
+            "This wallet was created before v0.2.0 and does not have a 24-word HD seed yet.",
+            style_warn(),
+        )));
+        lines.push(Line::raw(""));
+        for text in [
+            "• Generates a fresh 24-word BIP-39 recovery phrase for all future t1 and za addresses.",
+            "• Automatically aligns unused PQ Hash Vault and SSP 2-of-2 sidecars to the same seed.",
+            "• Keeps all existing addresses, balances, and transaction history intact.",
+            "• Pre-existing legacy keys stay standalone (keep wallet.dat or sweep to a new HD address).",
+            "• Writes an automatic owner-only pre-upgrade backup in backups/ before modifying wallet.dat.",
+        ] {
+            lines.push(Line::from(Span::styled(text, style_text())));
+        }
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(status.clone(), style_error())));
+        }
+        vec![
+            (
+                "Generate 24-Word HD Seed (Enter)",
+                UiButtonAction::WalletHdUpgradeLegacy,
+                PillTone::Primary,
+            ),
+            (
+                "Restore Seed (R)",
+                UiButtonAction::WalletOpenHdRestore,
+                PillTone::Normal,
             ),
             ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ]

@@ -44,13 +44,13 @@ pub fn stage_encrypt_ssp_vault_unlocked(
     data_dir: &Path,
     network: Network,
     key: &[u8; 32],
-    rotated_hd_seed: Option<(&str, &[u8; 32], &str)>,
+    rotated_hd_seed: Option<(Option<&str>, &[u8; 32], &str)>,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut state) = SspVaultState::load(data_dir)? else {
         return Ok(None);
     };
     if let Some((old_fp, new_ssp_seed, new_fp)) = rotated_hd_seed {
-        if !state.has_any_pairing_data() && state.hd_fingerprint_hex.as_deref() == Some(old_fp) {
+        if !state.has_any_pairing_data() && state.hd_fingerprint_hex.as_deref() == old_fp {
             let relay_url = state.relay_url.clone();
             let mut rotated = SspVaultState::from_seed(new_ssp_seed, Some(&relay_url))?;
             rotated.hd_fingerprint_hex = Some(new_fp.to_string());
@@ -135,11 +135,14 @@ pub fn reset_empty_ssp_vault_for_hd_restore(
     data_dir: &Path,
     wallet: &crate::wallet::Wallet,
 ) -> Result<(), String> {
-    let Some(existing) = SspVaultState::load(data_dir)? else {
+    let Some(mut existing) = SspVaultState::load(data_dir)? else {
         return Ok(());
     };
     if existing.has_any_pairing_data() {
         return Ok(());
+    }
+    if wallet.is_encrypted() {
+        existing.unseal_with_wallet(wallet)?;
     }
     let Some(hd_seed) = wallet.derive_hd_ssp_seed().map_err(|e| e.to_string())? else {
         return Ok(());
