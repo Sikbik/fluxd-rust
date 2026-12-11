@@ -205,6 +205,7 @@ const RPC_METHODS: &[&str] = &[
     "createpqmultisigvault",
     "spendpqmultisigvault",
     "getpqseed",
+    "alignpqtohd",
     "listpqvaults",
     "recoverpqvaults",
     "createpqinheritancevault",
@@ -2308,6 +2309,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             tx_announce,
         ),
         "getpqseed" => rpc_getpqseed(chainstate, mempool, wallet, params, chain_params),
+        "alignpqtohd" => rpc_alignpqtohd(chainstate, mempool, wallet, params, chain_params),
         "listpqvaults" => rpc_listpqvaults(chainstate, mempool, wallet, params, chain_params),
         "recoverpqvaults" => rpc_recoverpqvaults(chainstate, mempool, wallet, params, chain_params),
         "createpqinheritancevault" => {
@@ -3027,34 +3029,36 @@ pub(crate) fn unlock_wallet_with_sidecar_checks(
         (res, armed)
     };
 
-    // Always arm the relock timer whenever the wallet unlocked in memory, even if follow-up
-    // checks flagged a sidecar warning.
-    if let Some(generation) = armed_generation {
-        let wallet_ref = Arc::clone(wallet);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                tokio::time::sleep(Duration::from_secs(timeout_u64)).await;
-                let mut guard = match wallet_ref.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
-                if guard.unlock_generation() != generation {
-                    return;
-                }
-                let _ = guard.walletlock();
-            });
-        } else {
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(timeout_u64));
-                let mut guard = match wallet_ref.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
-                if guard.unlock_generation() != generation {
-                    return;
-                }
-                let _ = guard.walletlock();
-            });
+    // Always arm the relock timer whenever a positive timeout was requested (`timeout_u64 == 0`
+    // explicitly disables auto-lock until manual lock or process exit).
+    if timeout_u64 > 0 {
+        if let Some(generation) = armed_generation {
+            let wallet_ref = Arc::clone(wallet);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(timeout_u64)).await;
+                    let mut guard = match wallet_ref.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                    if guard.unlock_generation() != generation {
+                        return;
+                    }
+                    let _ = guard.walletlock();
+                });
+            } else {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(timeout_u64));
+                    let mut guard = match wallet_ref.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                    if guard.unlock_generation() != generation {
+                        return;
+                    }
+                    let _ = guard.walletlock();
+                });
+            }
         }
     }
 
@@ -3077,10 +3081,10 @@ fn rpc_walletpassphrase(
     let timeout = params[1]
         .as_i64()
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "timeout must be an integer"))?;
-    if timeout <= 0 {
+    if timeout < 0 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "timeout must be positive",
+            "timeout must be non-negative (0 disables auto-lock)",
         ));
     }
     let timeout_u64 = u64::try_from(timeout)
@@ -4923,33 +4927,12 @@ fn rpc_importprivkey<S: fluxd_storage::KeyValueStore>(
     let mut guard = wallet
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-    guard.import_wif(wif).map_err(map_wallet_error)?;
+    let imported = guard
+        .import_wif_with_details(wif)
+        .map_err(map_wallet_error)?;
     if !label.is_empty() {
-        let (mut secret, compressed) = wif_to_secret_key(wif, guard.network())
-            .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key"))?;
-        let secret_key = match SecretKey::from_slice(&secret) {
-            Ok(key) => {
-                zeroize::Zeroize::zeroize(&mut secret);
-                key
-            }
-            Err(_) => {
-                zeroize::Zeroize::zeroize(&mut secret);
-                return Err(RpcError::new(RPC_INTERNAL_ERROR, "Invalid private key"));
-            }
-        };
-        let pubkey = PublicKey::from_secret_key(crate::crypto_rng::randomized_secp(), &secret_key);
-        let pubkey_bytes = if compressed {
-            pubkey.serialize().to_vec()
-        } else {
-            pubkey.serialize_uncompressed().to_vec()
-        };
-        let key_hash = hash160(&pubkey_bytes);
-        let mut script_pubkey = Vec::with_capacity(25);
-        script_pubkey.extend_from_slice(&[0x76, 0xa9, 0x14]);
-        script_pubkey.extend_from_slice(&key_hash);
-        script_pubkey.extend_from_slice(&[0x88, 0xac]);
         guard
-            .set_label_for_script_pubkey(script_pubkey, label)
+            .set_label_for_script_pubkey(imported.script_pubkey, label)
             .map_err(map_wallet_error)?;
     }
     drop(guard);
@@ -11447,18 +11430,22 @@ fn rpc_zimportkey(
         ));
     }
 
-    let data: Vec<u8> = checked.byte_iter().collect();
-    let extsk: [u8; 169] = data
-        .as_slice()
-        .try_into()
-        .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Invalid spending key"))?;
+    let data = zeroize::Zeroizing::new(checked.byte_iter().collect::<Vec<u8>>());
+    let mut extsk = zeroize::Zeroizing::new([0u8; 169]);
+    if data.len() != 169 {
+        return Err(RpcError::new(
+            RPC_INVALID_ADDRESS_OR_KEY,
+            "Invalid spending key",
+        ));
+    }
+    extsk.copy_from_slice(&data);
 
     let inserted = {
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         let inserted = guard
-            .import_sapling_extsk(extsk)
+            .import_sapling_extsk(*extsk)
             .map_err(|_| RpcError::new(RPC_WALLET_ERROR, "Error adding spending key to wallet"))?;
         if inserted {
             guard.reset_sapling_scan().map_err(|_| {
@@ -14188,6 +14175,139 @@ pub(crate) fn rotate_pq_seed_guarded<S: fluxd_storage::KeyValueStore>(
     store.rotate_new_seed()?;
     store.save_with_wallet(&data_dir, &guard)?;
     Ok((store, bak))
+}
+
+/// Safely aligns `pq_vault.json` onto the active wallet's unified 24-word BIP-39 HD seed,
+/// archiving the previous `pq_vault.json` into a timestamped sealed backup first.
+///
+/// Refuses if any existing PQ vault holds funds (unless `force_if_funded` is explicitly `true`)
+/// or if the node is unsynced while existing vaults are present.
+pub(crate) fn align_pq_vault_to_hd_guarded<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    network: Network,
+    force_if_funded: bool,
+) -> Result<(crate::pq_vault::PqVaultStore, Option<PathBuf>, usize), String> {
+    let _pq_lock = crate::pq_vault::pq_vault_lock()
+        .lock()
+        .map_err(|_| "pq vault lock poisoned".to_string())?;
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| "ssp vault lock poisoned".to_string())?;
+    let (data_dir, active_fp, initial_seed_hex, existing_vaults) = {
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+        if let Some(alert) = guard.integrity_alert() {
+            return Err(format!(
+                "Refusing to align PQ vaults while wallet integrity alert is active: {alert}"
+            ));
+        }
+        let active_fp = guard.hd_fingerprint_hex().ok_or_else(|| {
+            "wallet does not have an HD seed yet; upgrade or restore first".to_string()
+        })?;
+        let data_dir = guard.data_dir();
+        let Some(mut store) = crate::pq_vault::PqVaultStore::load(&data_dir)? else {
+            let hd_pq_seed = guard
+                .derive_hd_pq_master_seed()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "wallet does not have an HD seed".to_string())?;
+            let mut fresh = crate::pq_vault::PqVaultStore::from_seed(hd_pq_seed.as_ref())?;
+            fresh.hd_fingerprint_hex = Some(active_fp);
+            fresh.save_with_wallet(&data_dir, &guard)?;
+            return Ok((fresh, None, 0));
+        };
+        store.unseal_with_wallet(&guard)?;
+        if store.hd_fingerprint_hex.as_deref() == Some(active_fp.as_str()) {
+            return Err(
+                "PQ Hash Vaults are already aligned with your unified 24-word HD seed".to_string(),
+            );
+        }
+        (
+            data_dir,
+            active_fp,
+            store.master_seed_hex.clone(),
+            store.vaults.clone(),
+        )
+    };
+
+    if !existing_vaults.is_empty() && !force_if_funded {
+        check_node_synced_and_tip_fresh(
+            chainstate,
+            network,
+            "align PQ vaults to unified HD seed",
+            " or pass force_if_funded=true after confirming existing PQ vaults hold 0 FLUX.",
+        )
+        .map_err(|err| {
+            format!(
+                "Refusing to align PQ vaults to unified HD seed: {}",
+                err.message
+            )
+        })?;
+        let funded_total = pq_vaults_owned_zat(chainstate, mempool, &existing_vaults, network)?;
+        if funded_total > 0 {
+            return Err(format!(
+                "Refusing to align PQ vaults to unified HD seed while existing PQ vaults hold {} FLUX. Sweep funds to a standard address first.",
+                crate::format_amount(funded_total as i128)
+            ));
+        }
+    }
+
+    let mut guard = wallet
+        .lock()
+        .map_err(|_| "wallet lock poisoned".to_string())?;
+    guard.require_unlocked_mut().map_err(|e| e.to_string())?;
+    let hd_pq_seed = guard
+        .derive_hd_pq_master_seed()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "wallet does not have an HD seed".to_string())?;
+    let store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)?;
+    if store.master_seed_hex != initial_seed_hex {
+        return Err("PQ vault store changed concurrently; retry alignment".to_string());
+    }
+    let archived_count = store.vaults.len();
+    let bak = store.backup_timestamped_with_wallet(&data_dir, &guard)?;
+    let mut fresh = crate::pq_vault::PqVaultStore::from_seed(hd_pq_seed.as_ref())?;
+    fresh.hd_fingerprint_hex = Some(active_fp);
+    fresh.save_with_wallet(&data_dir, &guard)?;
+    Ok((fresh, Some(bak), archived_count))
+}
+
+fn rpc_alignpqtohd<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "alignpqtohd expects 0 or 1 parameter ([force_if_funded: bool])",
+        ));
+    }
+    let force_if_funded = match params.first() {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "force_if_funded must be a boolean")
+        })?,
+    };
+    let (store, backup_path, archived_count) = align_pq_vault_to_hd_guarded(
+        chainstate,
+        mempool,
+        wallet,
+        chain_params.network,
+        force_if_funded,
+    )
+    .map_err(|err| RpcError::new(RPC_WALLET_ERROR, err))?;
+    Ok(json!({
+        "aligned": true,
+        "hdFingerprint": store.hd_fingerprint_hex,
+        "archivedVaultCount": archived_count,
+        "backupFile": backup_path.map(|p| p.display().to_string()),
+    }))
 }
 
 fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
@@ -43970,6 +44090,7 @@ mod hardening_tests {
 
         for forbidden in [
             "getpqseed",
+            "alignpqtohd",
             "getwalletseed",
             "restorewalletseed",
             "confirmwalletseedbackup",
@@ -49905,6 +50026,60 @@ mod hardening_tests {
         );
         let params = fluxd_consensus::params::chain_params(Network::Regtest);
         assert!(rpc_dumpprivkey(&wallet, vec![json!(legacy_addr)], &params).is_ok());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn rpc_alignpqtohd_and_no_autolock_unlock() {
+        let (chainstate, params, data_dir) = setup_regtest_chainstate_standard();
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let wallet = Arc::new(Mutex::new(
+            Wallet::load_or_create(&data_dir, params.network).unwrap(),
+        ));
+        rpc_encryptwallet(&wallet, vec![json!("strong-align-pq-1")]).unwrap();
+
+        // Negative timeout is rejected; timeout = 0 disables auto-lock cleanly.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let neg_err =
+                rpc_walletpassphrase(&wallet, vec![json!("strong-align-pq-1"), json!(-5)])
+                    .unwrap_err();
+            assert_eq!(neg_err.code, RPC_INVALID_PARAMETER);
+            rpc_walletpassphrase(&wallet, vec![json!("strong-align-pq-1"), json!(0)])
+                .expect("unlock with timeout 0");
+        });
+        assert_eq!(
+            wallet.lock().unwrap().unlocked_until(),
+            crate::wallet::WALLET_UNLOCK_NO_TIMEOUT
+        );
+
+        // Seed a separate-seed legacy PQ vault store (0 balance) and confirm gethdinfo sees pq_vault_covered=false.
+        {
+            let guard = wallet.lock().unwrap();
+            let mut separate_pq = crate::pq_vault::PqVaultStore::generate_new().unwrap();
+            let _ = separate_pq
+                .allocate_deterministic_single(params.network, 1)
+                .unwrap();
+            separate_pq.save_with_wallet(&data_dir, &guard).unwrap();
+        }
+        let info_before = rpc_gethdinfo(&wallet, vec![]).expect("gethdinfo before align");
+        assert_eq!(info_before["pq_vault_covered"], json!(false));
+
+        // Guarded alignment succeeds when 0-balance, writes backup, and flips pq_vault_covered to true.
+        let aligned =
+            rpc_alignpqtohd(&chainstate, &mempool, &wallet, vec![], &params).expect("alignpqtohd");
+        assert_eq!(aligned["aligned"], json!(true));
+        assert_eq!(aligned["archivedVaultCount"], json!(1));
+        assert!(aligned["backupFile"].as_str().is_some());
+        let info_after = rpc_gethdinfo(&wallet, vec![]).expect("gethdinfo after align");
+        assert_eq!(info_after["pq_vault_covered"], json!(true));
+
+        // Re-running alignpqtohd when already aligned refuses redundant reset.
+        let already_err = rpc_alignpqtohd(&chainstate, &mempool, &wallet, vec![], &params)
+            .expect_err("alignpqtohd must refuse when already aligned");
+        assert_eq!(already_err.code, RPC_WALLET_ERROR);
+        assert!(already_err.message.contains("already aligned"));
 
         let _ = fs::remove_dir_all(&data_dir);
     }

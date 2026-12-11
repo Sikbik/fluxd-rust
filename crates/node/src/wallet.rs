@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use argon2::{
     Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
 };
+use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32, Hrp};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
@@ -53,6 +54,8 @@ pub const WALLET_FILE_VERSION: u32 = 17;
 const WALLET_FILE_VERSION_V16: u32 = 16;
 pub const MAX_HD_DISCOVERY_LIMIT: u32 = 10_000;
 pub const MAX_KEYPOOL_SIZE: usize = 10_000;
+/// Sentinel `unlocked_until` value representing an unlocked wallet with auto-lock disabled (`timeout = 0`).
+pub const WALLET_UNLOCK_NO_TIMEOUT: u64 = i64::MAX as u64;
 pub const MIN_WALLET_PASSPHRASE_LEN: usize = 8;
 
 const WALLET_DUMP_EPOCH: &str = "1970-01-01T00:00:00Z";
@@ -404,12 +407,141 @@ pub(crate) struct TransparentAddressInfo {
     pub address: String,
     pub label: Option<String>,
     pub is_change: bool,
+    pub is_imported: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct SaplingAddressInfo {
     pub address: String,
     pub is_watchonly: bool,
+    pub is_imported: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportedKeyKind {
+    TransparentWif { compressed: bool },
+    SaplingExtsk,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrivateKeyPreview {
+    pub kind: ImportedKeyKind,
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImportedWifResult {
+    pub address: String,
+    pub script_pubkey: Vec<u8>,
+    pub was_new: bool,
+    pub is_imported_standalone: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImportedSaplingResult {
+    pub address: String,
+    pub was_new: bool,
+    pub is_imported_standalone: bool,
+}
+
+fn sapling_extsk_hrp(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "secret-extended-key-main",
+        Network::Testnet => "secret-extended-key-test",
+        Network::Regtest => "secret-extended-key-regtest",
+    }
+}
+
+fn sapling_address_hrp(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "za",
+        Network::Testnet => "ztestacadia",
+        Network::Regtest => "zregtestsapling",
+    }
+}
+
+fn parse_sapling_extsk_bech32(
+    zkey: &str,
+    network: Network,
+) -> Result<Zeroizing<[u8; 169]>, &'static str> {
+    let checked = CheckedHrpstring::new::<Bech32>(zkey).map_err(|_| "invalid spending key")?;
+    let expected_hrp = sapling_extsk_hrp(network);
+    let hrp = checked.hrp();
+    let actual_hrp = hrp.as_str();
+    if actual_hrp != expected_hrp {
+        if matches!(
+            actual_hrp,
+            "secret-extended-key-main" | "secret-extended-key-test" | "secret-extended-key-regtest"
+        ) {
+            return Err("wrong network Sapling spending key");
+        }
+        return Err("invalid spending key");
+    }
+    let data = Zeroizing::new(checked.byte_iter().collect::<Vec<u8>>());
+    if data.len() != 169 {
+        return Err("invalid spending key");
+    }
+    let mut extsk = Zeroizing::new([0u8; 169]);
+    extsk.copy_from_slice(&data);
+    let _ = ExtendedSpendingKey::from_bytes(&*extsk)
+        .map_err(|_| "invalid sapling spending key encoding")?;
+    Ok(extsk)
+}
+
+/// Validates a transparent WIF or Sapling Bech32 spending key without mutating wallet state,
+/// returning only its key kind and derived public address while zeroizing all secret bytes.
+/// Never echoes any characters from `raw` in error messages.
+pub fn preview_private_key_address(
+    raw: &str,
+    network: Network,
+) -> Result<PrivateKeyPreview, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty private key");
+    }
+    if trimmed.starts_with("secret-extended-key-") {
+        let extsk = parse_sapling_extsk_bech32(trimmed, network)?;
+        let extfvk = sapling_extfvk_from_extsk(&extsk)
+            .map_err(|_| "invalid sapling spending key encoding")?;
+        let extfvk_parsed = sapling_crypto::zip32::ExtendedFullViewingKey::read(extfvk.as_slice())
+            .map_err(|_| "invalid sapling viewing key encoding")?;
+        let (_, addr) = extfvk_parsed.default_address();
+        let hrp =
+            Hrp::parse(sapling_address_hrp(network)).map_err(|_| "invalid sapling address hrp")?;
+        let address = bech32::encode::<Bech32>(hrp, addr.to_bytes().as_slice())
+            .map_err(|_| "failed to encode sapling address")?;
+        return Ok(PrivateKeyPreview {
+            kind: ImportedKeyKind::SaplingExtsk,
+            address,
+        });
+    }
+    match wif_to_secret_key(trimmed, network) {
+        Ok((mut raw_secret, compressed)) => {
+            let secret = Zeroizing::new(raw_secret);
+            raw_secret.zeroize();
+            let key = WalletKey::from_secret(*secret, compressed)
+                .map_err(|_| "invalid secp256k1 private key")?;
+            let address = key
+                .address(network)
+                .map_err(|_| "failed to derive transparent address")?;
+            Ok(PrivateKeyPreview {
+                kind: ImportedKeyKind::TransparentWif { compressed },
+                address,
+            })
+        }
+        Err(_) => {
+            // Distinguish wrong-network WIFs without exposing key material.
+            let other_network = match network {
+                Network::Mainnet => Network::Testnet,
+                Network::Testnet | Network::Regtest => Network::Mainnet,
+            };
+            if let Ok((mut other_secret, _)) = wif_to_secret_key(trimmed, other_network) {
+                other_secret.zeroize();
+                return Err("wrong network WIF private key");
+            }
+            Err("invalid WIF or Sapling spending key")
+        }
+    }
 }
 
 impl Wallet {
@@ -645,8 +777,16 @@ impl Wallet {
         self.integrity_alert = Some(alert);
     }
 
+    pub fn imported_sapling_key_count(&self) -> usize {
+        if self.hd_meta.is_some() {
+            self.sapling_keys.len().saturating_sub(1)
+        } else {
+            0
+        }
+    }
+
     pub fn imported_key_count(&self) -> usize {
-        self.imported_key_hashes.len()
+        self.imported_key_hashes.len() + self.imported_sapling_key_count()
     }
 
     pub fn is_imported_key_hash(&self, key_hash: &[u8; 20]) -> bool {
@@ -1506,7 +1646,10 @@ impl Wallet {
     }
 
     fn lock_if_expired(&mut self) {
-        if !self.is_encrypted() || self.unlocked_until == 0 {
+        if !self.is_encrypted()
+            || self.unlocked_until == 0
+            || self.unlocked_until == WALLET_UNLOCK_NO_TIMEOUT
+        {
             return;
         }
         if current_unix_seconds() >= self.unlocked_until {
@@ -2005,7 +2148,11 @@ impl Wallet {
         self.apply_secrets_blob(&plaintext)?;
         drop(plaintext);
 
-        let unlocked_until = current_unix_seconds().saturating_add(timeout);
+        let unlocked_until = if timeout == 0 {
+            WALLET_UNLOCK_NO_TIMEOUT
+        } else {
+            current_unix_seconds().saturating_add(timeout)
+        };
         self.unlocked_until = unlocked_until;
         self.unlock_generation = self.unlock_generation.saturating_add(1);
         self.integrity_alert = None;
@@ -2774,42 +2921,68 @@ impl Wallet {
             let script_pubkey = key.p2pkh_script_pubkey()?;
             let label = self.address_labels.get(&script_pubkey).cloned();
             let is_change = self.change_key_hashes.contains(&key.key_hash);
+            let is_imported =
+                self.hd_meta.is_some() && self.imported_key_hashes.contains(&key.key_hash);
             out.push(TransparentAddressInfo {
                 address,
                 label,
                 is_change,
+                is_imported,
             });
         }
         Ok(out)
     }
 
     pub(crate) fn sapling_address_infos(&self) -> Result<Vec<SaplingAddressInfo>, WalletError> {
-        let hrp = match self.network {
-            Network::Mainnet => "za",
-            Network::Testnet => "ztestacadia",
-            Network::Regtest => "zregtestsapling",
-        };
-        let hrp =
-            Hrp::parse(hrp).map_err(|_| WalletError::InvalidData("invalid sapling address hrp"))?;
+        let hrp = Hrp::parse(sapling_address_hrp(self.network))
+            .map_err(|_| WalletError::InvalidData("invalid sapling address hrp"))?;
 
-        let mut out = BTreeMap::<String, bool>::new();
-        for bytes in self.sapling_addresses_bytes()? {
-            let encoded = bech32::encode::<Bech32>(hrp, bytes.as_slice())
-                .map_err(|_| WalletError::InvalidData("failed to encode sapling address"))?;
-            out.insert(encoded, false);
+        // Map address -> (is_watchonly, is_imported). Spendable entries always take priority over
+        // watch-only entries if an address ever appeared in both sets.
+        let mut out = BTreeMap::<String, (bool, bool)>::new();
+        for (entry_idx, entry) in self.sapling_keys.iter().enumerate() {
+            let is_imported = self.hd_meta.is_some() && entry_idx > 0;
+            let extfvk =
+                sapling_crypto::zip32::ExtendedFullViewingKey::read(entry.extfvk.as_slice())
+                    .map_err(|_| {
+                        WalletError::InvalidData("invalid sapling viewing key encoding")
+                    })?;
+            let dfvk = extfvk.to_diversifiable_full_viewing_key();
+            let mut index = DiversifierIndex::from([0u8; 11]);
+            let stop = DiversifierIndex::from(entry.next_diversifier_index);
+            while index < stop {
+                let Some((found_index, address)) = dfvk.find_address(index) else {
+                    return Err(WalletError::InvalidData(
+                        "sapling diversifier space exhausted",
+                    ));
+                };
+                if found_index >= stop {
+                    break;
+                }
+                let encoded = bech32::encode::<Bech32>(hrp, address.to_bytes().as_slice())
+                    .map_err(|_| WalletError::InvalidData("failed to encode sapling address"))?;
+                out.insert(encoded, (false, is_imported));
+                index = found_index;
+                index
+                    .increment()
+                    .map_err(|_| WalletError::InvalidData("sapling diversifier index overflow"))?;
+            }
         }
         for bytes in self.sapling_viewing_addresses_bytes()? {
             let encoded = bech32::encode::<Bech32>(hrp, bytes.as_slice())
                 .map_err(|_| WalletError::InvalidData("failed to encode sapling address"))?;
-            out.entry(encoded).or_insert(true);
+            out.entry(encoded).or_insert((true, false));
         }
 
         Ok(out
             .into_iter()
-            .map(|(address, is_watchonly)| SaplingAddressInfo {
-                address,
-                is_watchonly,
-            })
+            .map(
+                |(address, (is_watchonly, is_imported))| SaplingAddressInfo {
+                    address,
+                    is_watchonly,
+                    is_imported,
+                },
+            )
             .collect())
     }
 
@@ -2940,25 +3113,86 @@ impl Wallet {
     }
 
     pub fn import_wif(&mut self, wif: &str) -> Result<(), WalletError> {
+        let _ = self.import_wif_with_details(wif)?;
+        Ok(())
+    }
+
+    pub fn import_wif_with_details(&mut self, wif: &str) -> Result<ImportedWifResult, WalletError> {
         self.require_unlocked()?;
-        let (secret, compressed) = wif_to_secret_key(wif, self.network)
+        if self.integrity_alert.is_some() {
+            return Err(WalletError::InvalidData(
+                "refusing to import private key while wallet integrity alert is active",
+            ));
+        }
+        let (mut raw_secret, compressed) = wif_to_secret_key(wif, self.network)
             .map_err(|_| WalletError::InvalidData("invalid wif"))?;
-        let key = WalletKey::from_secret(secret, compressed)?;
-        if self
+        let secret = Zeroizing::new(raw_secret);
+        raw_secret.zeroize();
+        let key = WalletKey::from_secret(*secret, compressed)?;
+        let imported_hash = key.key_hash;
+        let address = key.address(self.network)?;
+        let script_pubkey = key.p2pkh_script_pubkey()?;
+
+        if let Some(existing_idx) = self
             .keys
             .iter()
-            .any(|existing| existing.key_hash == key.key_hash)
+            .position(|existing| existing.key_hash == imported_hash)
         {
-            return Ok(());
+            // Already owned with secret material intact: idempotent, never alters HD flags.
+            if self.keys[existing_idx].secret.is_some() {
+                let prev_watch = self.watch_scripts.clone();
+                let removed_watch = self.watch_scripts.iter().any(|s| s == &script_pubkey);
+                if removed_watch {
+                    self.watch_scripts.retain(|s| s != &script_pubkey);
+                    if let Err(err) = self.save() {
+                        self.watch_scripts = prev_watch;
+                        return Err(err);
+                    }
+                    self.revision = self.revision.saturating_add(1);
+                }
+                return Ok(ImportedWifResult {
+                    address,
+                    script_pubkey,
+                    was_new: false,
+                    is_imported_standalone: self.imported_key_hashes.contains(&imported_hash),
+                });
+            }
+            // Recover an orphaned transparent key whose secret was missing by restoring it in place.
+            let prev_key = self.keys[existing_idx].clone();
+            let was_orphaned = self.orphaned_transparent_keys.remove(&imported_hash);
+            let added_imported = self.imported_key_hashes.insert(imported_hash);
+            let prev_watch = self.watch_scripts.clone();
+            self.watch_scripts.retain(|s| s != &script_pubkey);
+            self.keys[existing_idx] = key;
+            if let Err(err) = self.save() {
+                self.keys[existing_idx] = prev_key;
+                if was_orphaned {
+                    self.orphaned_transparent_keys.insert(imported_hash);
+                }
+                if added_imported {
+                    self.imported_key_hashes.remove(&imported_hash);
+                }
+                self.watch_scripts = prev_watch;
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+            return Ok(ImportedWifResult {
+                address,
+                script_pubkey,
+                was_new: true,
+                is_imported_standalone: self.imported_key_hashes.contains(&imported_hash),
+            });
         }
+
         let promoted_from_pool = self
             .keypool
             .iter()
-            .position(|entry| entry.key.key_hash == key.key_hash)
+            .position(|entry| entry.key.key_hash == imported_hash)
             .and_then(|pos| self.keypool.remove(pos).map(|entry| (pos, entry)));
-        let imported_hash = key.key_hash;
         let added_imported =
             promoted_from_pool.is_none() && self.imported_key_hashes.insert(imported_hash);
+        let prev_watch = self.watch_scripts.clone();
+        self.watch_scripts.retain(|s| s != &script_pubkey);
         let prev_len = self.keys.len();
         self.keys.push(key);
         if let Err(err) = self.save() {
@@ -2969,10 +3203,16 @@ impl Wallet {
             if let Some((pos, entry)) = promoted_from_pool {
                 self.keypool.insert(pos.min(self.keypool.len()), entry);
             }
+            self.watch_scripts = prev_watch;
             return Err(err);
         }
         self.revision = self.revision.saturating_add(1);
-        Ok(())
+        Ok(ImportedWifResult {
+            address,
+            script_pubkey,
+            was_new: true,
+            is_imported_standalone: self.imported_key_hashes.contains(&imported_hash),
+        })
     }
 
     pub fn import_watch_script_pubkey(
@@ -3691,17 +3931,86 @@ impl Wallet {
         Ok(None)
     }
 
-    pub fn import_sapling_extsk(&mut self, extsk: [u8; 169]) -> Result<bool, WalletError> {
+    pub fn import_sapling_spending_key_str(
+        &mut self,
+        zkey: &str,
+    ) -> Result<ImportedSaplingResult, WalletError> {
         self.require_unlocked()?;
-        let _ = ExtendedSpendingKey::from_bytes(&extsk)
-            .map_err(|_| WalletError::InvalidData("invalid sapling spending key encoding"))?;
+        if self.integrity_alert.is_some() {
+            return Err(WalletError::InvalidData(
+                "refusing to import spending key while wallet integrity alert is active",
+            ));
+        }
+        let extsk =
+            parse_sapling_extsk_bech32(zkey, self.network).map_err(WalletError::InvalidData)?;
         let extfvk = sapling_extfvk_from_extsk(&extsk)?;
+        let extfvk_parsed = sapling_crypto::zip32::ExtendedFullViewingKey::read(extfvk.as_slice())
+            .map_err(|_| WalletError::InvalidData("invalid sapling viewing key encoding"))?;
+        let (_, addr) = extfvk_parsed.default_address();
+        let hrp = Hrp::parse(sapling_address_hrp(self.network))
+            .map_err(|_| WalletError::InvalidData("invalid sapling address hrp"))?;
+        let address = bech32::encode::<Bech32>(hrp, addr.to_bytes().as_slice())
+            .map_err(|_| WalletError::InvalidData("failed to encode sapling address"))?;
+        let was_new = self.import_sapling_extsk(*extsk)?;
+        let is_imported_standalone = self.hd_meta.is_some()
+            && self
+                .sapling_keys
+                .iter()
+                .position(|e| e.extfvk == extfvk)
+                .is_some_and(|idx| idx > 0);
+        Ok(ImportedSaplingResult {
+            address,
+            was_new,
+            is_imported_standalone,
+        })
+    }
 
-        if self.sapling_keys.iter().any(|entry| entry.extfvk == extfvk) {
-            return Ok(false);
+    pub fn import_sapling_extsk(&mut self, mut extsk: [u8; 169]) -> Result<bool, WalletError> {
+        let secret = Zeroizing::new(extsk);
+        extsk.zeroize();
+        self.require_unlocked()?;
+        if self.integrity_alert.is_some() {
+            return Err(WalletError::InvalidData(
+                "refusing to import spending key while wallet integrity alert is active",
+            ));
+        }
+        let _ = ExtendedSpendingKey::from_bytes(&*secret)
+            .map_err(|_| WalletError::InvalidData("invalid sapling spending key encoding"))?;
+        let extfvk = sapling_extfvk_from_extsk(&secret)?;
+
+        if let Some(existing_idx) = self.sapling_keys.iter().position(|e| e.extfvk == extfvk) {
+            if self.sapling_keys[existing_idx].extsk.is_some() {
+                let prev_viewing = self.sapling_viewing_keys.clone();
+                if self.sapling_viewing_keys.iter().any(|v| v.extfvk == extfvk) {
+                    self.sapling_viewing_keys.retain(|v| v.extfvk != extfvk);
+                    if let Err(err) = self.save() {
+                        self.sapling_viewing_keys = prev_viewing;
+                        return Err(err);
+                    }
+                    self.revision = self.revision.saturating_add(1);
+                }
+                return Ok(false);
+            }
+            // Recover an orphaned Sapling key whose spending key was missing.
+            let prev_sapling_keys = self.sapling_keys.clone();
+            let prev_viewing = self.sapling_viewing_keys.clone();
+            let was_orphaned = self.orphaned_sapling_keys.remove(&extfvk);
+            self.sapling_keys[existing_idx].extsk = Some(*secret);
+            self.sapling_viewing_keys.retain(|v| v.extfvk != extfvk);
+            if let Err(err) = self.save() {
+                self.sapling_keys = prev_sapling_keys;
+                self.sapling_viewing_keys = prev_viewing;
+                if was_orphaned {
+                    self.orphaned_sapling_keys.insert(extfvk);
+                }
+                return Err(err);
+            }
+            self.revision = self.revision.saturating_add(1);
+            return Ok(true);
         }
 
         let prev_sapling_keys = self.sapling_keys.clone();
+        let prev_viewing = self.sapling_viewing_keys.clone();
         // Materialize HD Sapling account 0 (`m/32'/19167'/0'`) at index 0 before appending the
         // imported key so locked `z_getnewaddress` continues deriving from the wallet's HD seed
         // rather than the imported key.
@@ -3738,7 +4047,7 @@ impl Wallet {
             .map_err(|_| WalletError::InvalidData("sapling diversifier index overflow"))?;
         let new_entry = SaplingKeyEntry {
             extfvk,
-            extsk: Some(extsk),
+            extsk: Some(*secret),
             next_diversifier_index: *next_index.as_bytes(),
         };
         if import_is_hd_account_zero {
@@ -3746,9 +4055,11 @@ impl Wallet {
         } else {
             self.sapling_keys.push(new_entry);
         }
+        self.sapling_viewing_keys.retain(|v| v.extfvk != extfvk);
 
         if let Err(err) = self.save() {
             self.sapling_keys = prev_sapling_keys;
+            self.sapling_viewing_keys = prev_viewing;
             return Err(err);
         }
         self.revision = self.revision.saturating_add(1);
@@ -8892,5 +9203,165 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn walletpassphrase_zero_disables_autolock_and_manual_lock_scrubs_keys() {
+        let dir = temp_data_dir("fluxd-wallet-no-autolock");
+        fs::create_dir_all(&dir).unwrap();
+        let mut wallet = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        wallet
+            .encryptwallet("strong-no-autolock-pass-1")
+            .expect("encryptwallet");
+
+        // Unlock with timeout = 0 disables auto-lock via sentinel value.
+        wallet
+            .walletpassphrase("strong-no-autolock-pass-1", 0)
+            .expect("unlock with timeout 0");
+        assert_eq!(wallet.unlocked_until(), WALLET_UNLOCK_NO_TIMEOUT);
+        assert!(wallet.require_unlocked_mut().is_ok());
+
+        // lock_if_expired must NOT relock when unlocked_until == WALLET_UNLOCK_NO_TIMEOUT.
+        wallet.lock_if_expired();
+        assert_eq!(wallet.unlocked_until(), WALLET_UNLOCK_NO_TIMEOUT);
+        assert!(wallet.require_unlocked_ref().is_ok());
+
+        // Manual walletlock() still locks immediately and scrubs secrets.
+        wallet.walletlock().expect("walletlock");
+        assert_eq!(wallet.unlocked_until(), 0);
+        assert!(matches!(
+            wallet.require_unlocked_mut(),
+            Err(WalletError::WalletLocked)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_key_import_hardening_hd_preservation_watch_promotion_and_integrity_block() {
+        let dir = temp_data_dir("fluxd-wallet-import-key-hardening");
+        fs::create_dir_all(&dir).unwrap();
+        let mut wallet = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        wallet
+            .encryptwallet("strong-import-key-pass-1")
+            .expect("encryptwallet");
+        wallet
+            .walletpassphrase("strong-import-key-pass-1", 0)
+            .expect("unlock");
+        assert!(wallet.has_hd_seed());
+        let before_next_recv = wallet.hd_meta().unwrap().next_receive_index;
+        let before_next_chg = wallet.hd_meta().unwrap().next_change_index;
+
+        // Generate an external WIF + Sapling spending key from a separate wallet.
+        let ext_dir = temp_data_dir("fluxd-wallet-import-key-ext");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let mut ext_wallet = Wallet::load_or_create(&ext_dir, Network::Regtest).unwrap();
+        let ext_t_addr = ext_wallet.generate_new_address(true).unwrap();
+        let ext_wif = ext_wallet
+            .dump_wif_for_address(&ext_t_addr)
+            .unwrap()
+            .unwrap();
+        let ext_z_bytes = ext_wallet.generate_new_sapling_address_bytes().unwrap();
+        let ext_hrp = Hrp::parse("zregtestsapling").unwrap();
+        let ext_z_addr = bech32::encode::<Bech32>(ext_hrp, ext_z_bytes.as_slice()).unwrap();
+        let ext_extsk = ext_wallet.sapling_keys[0].extsk.unwrap();
+        let ext_zkey_hrp = Hrp::parse("secret-extended-key-regtest").unwrap();
+        let ext_zkey = bech32::encode::<Bech32>(ext_zkey_hrp, ext_extsk.as_slice()).unwrap();
+
+        // 1. Preview helper validates WIF and Sapling keys, catches wrong network, never leaks input.
+        let p_wif = preview_private_key_address(&ext_wif, Network::Regtest).expect("preview wif");
+        assert_eq!(p_wif.address, ext_t_addr);
+        assert_eq!(
+            p_wif.kind,
+            ImportedKeyKind::TransparentWif { compressed: true }
+        );
+        let wrong_net_err = preview_private_key_address(&ext_wif, Network::Mainnet).unwrap_err();
+        assert!(wrong_net_err.contains("wrong network"));
+        assert!(!wrong_net_err.contains(&ext_wif[..6]));
+
+        let p_z = preview_private_key_address(&ext_zkey, Network::Regtest).expect("preview zkey");
+        assert_eq!(p_z.address, ext_z_addr);
+        assert_eq!(p_z.kind, ImportedKeyKind::SaplingExtsk);
+        let wrong_z_err = preview_private_key_address(&ext_zkey, Network::Mainnet).unwrap_err();
+        assert!(wrong_z_err.contains("wrong network"));
+        assert!(!wrong_z_err.contains("secret-extended-key"));
+
+        // 2. Watch-only address is cleanly promoted when its WIF is imported (no duplicate watch).
+        let ext_spk =
+            fluxd_primitives::address_to_script_pubkey(&ext_t_addr, Network::Regtest).expect("spk");
+        wallet
+            .import_watch_script_pubkey(ext_spk.clone())
+            .expect("watch");
+        assert!(wallet.watch_scripts.contains(&ext_spk));
+        let imported_t = wallet
+            .import_wif_with_details(&ext_wif)
+            .expect("import wif");
+        assert!(imported_t.was_new);
+        assert!(imported_t.is_imported_standalone);
+        assert_eq!(imported_t.address, ext_t_addr);
+        assert!(
+            !wallet.watch_scripts.contains(&ext_spk),
+            "importing WIF must promote and remove duplicate watch-only entry"
+        );
+        assert_eq!(wallet.imported_key_count(), 1);
+        let t_infos = wallet.transparent_address_infos().unwrap();
+        let imp_row = t_infos
+            .iter()
+            .find(|r| r.address == ext_t_addr)
+            .expect("imported t row");
+        assert!(imp_row.is_imported);
+
+        // 3. Re-importing same WIF is idempotent.
+        let again = wallet.import_wif_with_details(&ext_wif).expect("re-import");
+        assert!(!again.was_new);
+
+        // 4. HD derivation remains primary: new receive & change addresses still advance HD indices
+        //    and are NOT flagged as imported standalone.
+        let hd_recv = wallet.generate_new_address(true).unwrap();
+        let hd_chg = wallet.generate_new_change_address(true).unwrap();
+        assert!(wallet.hd_meta().unwrap().next_receive_index >= before_next_recv);
+        assert!(wallet.hd_meta().unwrap().next_change_index > before_next_chg);
+        let t_infos_after = wallet.transparent_address_infos().unwrap();
+        assert!(
+            !t_infos_after
+                .iter()
+                .find(|r| r.address == hd_recv)
+                .unwrap()
+                .is_imported
+        );
+        assert!(
+            !t_infos_after
+                .iter()
+                .find(|r| r.address == hd_chg)
+                .unwrap()
+                .is_imported
+        );
+
+        // 5. Importing a standalone Sapling spending key preserves HD account 0 at index 0,
+        //    increments imported_key_count, and flags it in sapling_address_infos.
+        let imported_z = wallet
+            .import_sapling_spending_key_str(&ext_zkey)
+            .expect("import zkey");
+        assert!(imported_z.was_new);
+        assert!(imported_z.is_imported_standalone);
+        assert_eq!(imported_z.address, ext_z_addr);
+        assert_eq!(wallet.imported_sapling_key_count(), 1);
+        assert_eq!(wallet.imported_key_count(), 2);
+        let z_infos = wallet.sapling_address_infos().unwrap();
+        assert!(
+            z_infos
+                .iter()
+                .find(|r| r.address == ext_z_addr)
+                .expect("imported z row")
+                .is_imported
+        );
+
+        // 6. Active integrity alert hard-blocks both WIF and Sapling private key imports.
+        wallet.set_integrity_alert("simulated sidecar tamper".to_string());
+        assert!(wallet.import_wif_with_details(&ext_wif).is_err());
+        assert!(wallet.import_sapling_spending_key_str(&ext_zkey).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&ext_dir);
     }
 }
