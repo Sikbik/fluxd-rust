@@ -217,10 +217,9 @@ impl ActiveFluxnodeIdentity {
     /// Signs a 32-byte PON block header hash with low-S normalized DER ECDSA,
     /// matching C++ `CKey::Sign(blockHash, block.vchBlockSig)`.
     pub fn sign_pon_block_hash(&self, block_hash: &Hash256) -> Result<Vec<u8>, String> {
-        let secp = Secp256k1::signing_only();
         let secret = self.secret_key()?;
         let msg = Message::from_digest(*block_hash);
-        let mut sig = secp.sign_ecdsa(&msg, &secret);
+        let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, &secret)?;
         sig.normalize_s();
         Ok(sig.serialize_der().to_vec())
     }
@@ -228,11 +227,10 @@ impl ActiveFluxnodeIdentity {
     /// Signs a FluxNode operator message using compact recoverable ECDSA,
     /// matching C++ `CObfuScationSigner::SignMessage` / `verify_signed_message`.
     pub fn sign_fluxnode_message(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        let secp = Secp256k1::new();
         let secret = self.secret_key()?;
         let digest = signed_message_hash(message);
         let msg = Message::from_digest(digest);
-        let rec_sig = secp.sign_ecdsa_recoverable(&msg, &secret);
+        let rec_sig = crate::crypto_rng::sign_ecdsa_recoverable_hedged(&msg, &secret)?;
         let (rec_id, compact) = rec_sig.serialize_compact();
         let header = 27u8
             .checked_add(rec_id.to_i32() as u8)

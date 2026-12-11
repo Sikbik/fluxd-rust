@@ -67,7 +67,6 @@ use fluxd_script::interpreter::{
     STANDARD_SCRIPT_VERIFY_FLAGS,
 };
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
-use rand::RngCore;
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -552,25 +551,17 @@ impl Drop for EmergencyRecoveryKit {
 
 /// Generates a fresh CSPRNG secp256k1 secret key and compressed public key.
 pub fn generate_fresh_keypair() -> Result<(SecretKey, [u8; 33]), String> {
-    let secp = Secp256k1::new();
-    let mut raw = [0u8; 32];
-    for _ in 0..32 {
-        rand::rngs::OsRng.fill_bytes(&mut raw);
-        let res = SecretKey::from_slice(&raw);
-        raw.zeroize();
-        if let Ok(sk) = res {
-            let pk = PublicKey::from_secret_key(&secp, &sk).serialize();
-            return Ok((sk, pk));
-        }
-    }
-    Err("failed to generate CSPRNG secp256k1 secret key".to_string())
+    let secp = crate::crypto_rng::randomized_secp();
+    let sk = crate::crypto_rng::generate_secp256k1_secret()?;
+    let pk = PublicKey::from_secret_key(secp, &sk).serialize();
+    Ok((sk, pk))
 }
 
 /// Generates a fresh CSPRNG 256-bit (32-byte) SHA-256 preimage.
 pub fn generate_fresh_preimage() -> [u8; PQ_VAULT_PREIMAGE_LEN] {
-    let mut preimage = [0u8; PQ_VAULT_PREIMAGE_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut preimage);
-    preimage
+    let preimage = crate::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()
+        .expect("OS CSPRNG unavailable while generating PQ timelock preimage");
+    *preimage
 }
 
 /// Deterministic constructor for a PQ Inheritance Vault (`OP_CHECKLOCKTIMEVERIFY`).
@@ -927,7 +918,7 @@ pub fn sign_pq_timelock_input_raw(
     .map_err(|err| format!("failed to compute PQ timelock sighash: {err}"))?;
 
     let msg = Message::from_digest(sighash);
-    let mut sig = secp.sign_ecdsa(&msg, secret_key);
+    let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
     sig.normalize_s();
     let mut sig_bytes = sig.serialize_der().to_vec();
     sig_bytes.push(SIGHASH_ALL as u8);

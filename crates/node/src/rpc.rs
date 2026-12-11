@@ -18329,7 +18329,8 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
 
                 let msg = Message::from_digest_slice(&sighash)
                     .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Invalid sighash digest"))?;
-                let mut sig = secp.sign_ecdsa(&msg, &secret);
+                let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, &secret)
+                    .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
                 sig.normalize_s();
                 let mut sig_bytes = sig.serialize_der().as_ref().to_vec();
                 sig_bytes.push(sighash_type.0 as u8);
@@ -18491,7 +18492,8 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                         let Some(secret) = secret else {
                             continue;
                         };
-                        let mut sig = secp.sign_ecdsa(&msg, &secret);
+                        let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, &secret)
+                            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
                         sig.normalize_s();
                         let mut sig_bytes = sig.serialize_der().as_ref().to_vec();
                         sig_bytes.push(sighash_type.0 as u8);
@@ -18598,7 +18600,8 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
 
                     let msg = Message::from_digest_slice(&sighash)
                         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Invalid sighash digest"))?;
-                    let mut sig = secp.sign_ecdsa(&msg, &secret);
+                    let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, &secret)
+                        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
                     sig.normalize_s();
                     let mut sig_bytes = sig.serialize_der().as_ref().to_vec();
                     sig_bytes.push(sighash_type.0 as u8);
@@ -21349,20 +21352,11 @@ fn rpc_createfluxnodekey(
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
 
-    let mut rng = rand::rngs::OsRng;
-    let mut seed = [0u8; 32];
-    for _ in 0..100 {
-        rng.fill_bytes(&mut seed);
-        if let Ok(secret) = SecretKey::from_slice(&seed) {
-            let wif = secret_key_to_wif(&secret.secret_bytes(), chain_params.network, false);
-            return Ok(Value::String(wif));
-        }
-    }
-
-    Err(RpcError::new(
-        RPC_INTERNAL_ERROR,
-        "failed to generate secret key",
-    ))
+    let secret = crate::crypto_rng::generate_secp256k1_secret()
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let secret_bytes = zeroize::Zeroizing::new(secret.secret_bytes());
+    let wif = secret_key_to_wif(&secret_bytes, chain_params.network, false);
+    Ok(Value::String(wif))
 }
 
 fn rpc_createdelegatekeypair(
@@ -21371,26 +21365,16 @@ fn rpc_createdelegatekeypair(
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
 
-    let secp = Secp256k1::new();
-    let mut rng = rand::rngs::OsRng;
-    let mut seed = [0u8; 32];
-    for _ in 0..100 {
-        rng.fill_bytes(&mut seed);
-        let Ok(secret) = SecretKey::from_slice(&seed) else {
-            continue;
-        };
-        let pubkey = PublicKey::from_secret_key(&secp, &secret);
-        return Ok(json!({
-            "private_key": secret_key_to_wif(&secret.secret_bytes(), chain_params.network, true),
-            "public_key_compressed": hex_bytes(&pubkey.serialize()),
-            "public_key_uncompressed": hex_bytes(&pubkey.serialize_uncompressed()),
-        }));
-    }
-
-    Err(RpcError::new(
-        RPC_INTERNAL_ERROR,
-        "failed to generate secret key",
-    ))
+    let secp = crate::crypto_rng::randomized_secp();
+    let secret = crate::crypto_rng::generate_secp256k1_secret()
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+    let secret_bytes = zeroize::Zeroizing::new(secret.secret_bytes());
+    let pubkey = PublicKey::from_secret_key(secp, &secret);
+    Ok(json!({
+        "private_key": secret_key_to_wif(&secret_bytes, chain_params.network, true),
+        "public_key_compressed": hex_bytes(&pubkey.serialize()),
+        "public_key_uncompressed": hex_bytes(&pubkey.serialize_uncompressed()),
+    }))
 }
 
 fn rpc_gettxoutsetinfo<S: fluxd_storage::KeyValueStore>(
