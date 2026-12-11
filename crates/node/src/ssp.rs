@@ -614,6 +614,21 @@ pub fn sign_btc_message(message: &str, secret: &SecretKey) -> String {
     BASE64_STANDARD.encode(out)
 }
 
+/// Signs `message` with Flux/ZelCash signed-message compact recoverable ECDSA (base64, compressed).
+/// Uses `fluxd_script::message::signed_message_hash` (`\x18Zelcash Signed Message:\n`), matching
+/// Fusion Parallel Asset claim signatures in SSP Wallet.
+pub fn sign_flux_message(message: &str, secret: &SecretKey) -> String {
+    let digest = fluxd_script::message::signed_message_hash(message.as_bytes());
+    let msg = Message::from_digest(digest);
+    let sig = crate::crypto_rng::sign_ecdsa_recoverable_hedged_or_rfc6979(&msg, secret);
+    let (rec_id, compact) = sig.serialize_compact();
+    let header = 27u8 + 4u8 + (rec_id.to_i32() as u8); // compressed key flag (+4)
+    let mut out = [0u8; 65];
+    out[0] = header;
+    out[1..65].copy_from_slice(&compact);
+    BASE64_STANDARD.encode(out)
+}
+
 /// Verifies a base64 Bitcoin signed message against `expected_pubkey` (33-byte compressed).
 pub fn verify_btc_message(
     message: &str,
@@ -1748,6 +1763,7 @@ impl SspVaultState {
         &self,
         network: Network,
     ) -> Result<Vec<SspFluxAddress>, String> {
+        const MAX_SSP_DERIVE_COUNT: u32 = 256;
         if (self.is_paired_identity() && !self.wk_identity_confirmed)
             || !self.flux_address_confirmed
         {
@@ -1758,12 +1774,59 @@ impl SspVaultState {
         };
         let w_xpub = ExtendedPubKey::from_base58(&self.wallet_flux_xpub)?;
         let k_xpub = ExtendedPubKey::from_base58(k_str)?;
-        let count = self.next_receive_index.max(1);
+        let count = self.next_receive_index.clamp(1, MAX_SSP_DERIVE_COUNT);
         let mut out = Vec::with_capacity(count as usize);
         for idx in 0..count {
             out.push(derive_ssp_flux_address(&w_xpub, &k_xpub, 0, idx, network)?);
         }
         Ok(out)
+    }
+
+    /// Derives all allocated Flux 2-of-2 receive (`type=0`) and change (`type=1`) addresses
+    /// (bounded to prevent OOM/overflow from a tampered or corrupted vault file).
+    pub fn derive_flux_all_addresses(
+        &self,
+        network: Network,
+    ) -> Result<Vec<SspFluxAddress>, String> {
+        const MAX_SSP_DERIVE_COUNT: u32 = 256;
+        if (self.is_paired_identity() && !self.wk_identity_confirmed)
+            || !self.flux_address_confirmed
+        {
+            return Ok(Vec::new());
+        }
+        let Some(k_str) = self.key_flux_xpub.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let w_xpub = ExtendedPubKey::from_base58(&self.wallet_flux_xpub)?;
+        let k_xpub = ExtendedPubKey::from_base58(k_str)?;
+        let recv_count = self.next_receive_index.clamp(1, MAX_SSP_DERIVE_COUNT);
+        let chg_count = self.next_change_index.min(MAX_SSP_DERIVE_COUNT);
+        let total = recv_count.saturating_add(chg_count) as usize;
+        let mut out = Vec::with_capacity(total);
+        for idx in 0..recv_count {
+            out.push(derive_ssp_flux_address(&w_xpub, &k_xpub, 0, idx, network)?);
+        }
+        for idx in 0..chg_count {
+            out.push(derive_ssp_flux_address(&w_xpub, &k_xpub, 1, idx, network)?);
+        }
+        Ok(out)
+    }
+
+    /// Derives the SSP external FluxID (`m/48'/0'/0'/2'/11/0` Bitcoin P2PKH address, `1...`)
+    /// directly from the public `wallet_btc_xpub` (works even while the wallet is locked).
+    pub fn external_flux_id(&self) -> Result<String, String> {
+        let btc_xpub = ExtendedPubKey::from_base58(&self.wallet_btc_xpub)?;
+        let pk = btc_xpub.derive_child(11)?.derive_child(0)?.pubkey;
+        Ok(btc_p2pkh_address(&pk))
+    }
+
+    /// Derives the SSP-compatible FluxNode identity key (`m/48'/19167'/0'/0'/12/{address_index}`),
+    /// matching SSP Wallet's `generateNodeIdentityKeypair(xpriv, 12, addressIndex, 'flux')`.
+    pub fn fluxnode_identity_key(
+        &self,
+        address_index: u32,
+    ) -> Result<(SecretKey, [u8; 33]), String> {
+        self.flux_signing_key(12, address_index)
     }
 
     /// Derives the wallet's BTC identity signing key (`m/48'/0'/0'/2'/10/0`) for relay auth.
@@ -2181,5 +2244,38 @@ mod tests {
         assert!(SspVaultState::load_unsealed_with_wallet(&dir, &wallet).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssp_fluxnode_identity_key_external_flux_id_and_flux_message_sig_match_spec() {
+        let state = SspVaultState::from_seed(&[0x33; 32], None).unwrap();
+
+        // External FluxID (`m/48'/0'/0'/2'/11/0` P2PKH BTC address) matches private derivation.
+        let flux_id = state.external_flux_id().expect("external flux id");
+        assert!(flux_id.starts_with('1'));
+        let master = ExtendedPrivKey::from_seed(&[0x33; 32]).unwrap();
+        let priv_ext = master.derive_path("m/48'/0'/0'/2'/11/0").unwrap();
+        assert_eq!(
+            flux_id,
+            btc_p2pkh_address(&priv_ext.public_key_bytes().unwrap())
+        );
+
+        // Node identity key (`m/48'/19167'/0'/0'/12/{idx}`) differs from collateral key `/0/{idx}`.
+        let (node_sk, node_pk) = state.fluxnode_identity_key(0).expect("node key 0");
+        let (coll_sk, coll_pk) = state.flux_signing_key(0, 0).expect("coll key 0");
+        assert_ne!(node_pk, coll_pk);
+        assert_ne!(node_sk.secret_bytes(), coll_sk.secret_bytes());
+        let expected_node = master.derive_path("m/48'/19167'/0'/0'/12/0").unwrap();
+        assert_eq!(node_pk, expected_node.public_key_bytes().unwrap());
+
+        // Flux signed message uses Zelcash Signed Message magic and recovers exact pubkey.
+        let sig_b64 = sign_flux_message("1733900000000claimphrase", &coll_sk);
+        let sig_raw = BASE64_STANDARD.decode(sig_b64).unwrap();
+        let recovered = fluxd_script::message::recover_signed_message_pubkey(
+            &sig_raw,
+            b"1733900000000claimphrase",
+        )
+        .expect("recover flux message");
+        assert_eq!(recovered.as_slice(), coll_pk.as_slice());
     }
 }
