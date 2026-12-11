@@ -49,13 +49,21 @@ All charts and tables below come directly from **same-machine head-to-head Mainn
 | **Embedded State DB (`db/` vs LevelDB)** | **`2.6 GiB`** (Fjall 3.1 LZ4) | **`12.6 GiB`** (`12.0G` FN + `0.6G` UTXO) | **4.8× smaller DB** |
 | **Full Archive Disk Footprint** | **`35.6 GiB`** (100% raw blocks intact) | **`49.3 GiB`** (`+467 MiB` `debug.log`) | **-13.7 GiB (-28%)** |
 | **Steady-State Tip RAM (`VmRSS`)** | **`200 MiB`** *(w/ TUI + Tor + Esplora; `~160 MiB` `--low-ram`)* | **`1,977 MiB`** *(idle @ tip, 0.1% CPU)* | **9.9× lower RSS** |
-| **Total Committed Tip Memory (`RSS + Swap`)** | **`214 MiB`** (`200M` RSS + `14M` swap) | **`3,777 MiB`** (`1.93G` RSS + `1.76G` swap) | **17.6× less memory** |
+| **Steady-State Committed (`RSS + Swap`)** | **`214 MiB`** (`200M` RSS + `14M` swap) | **`3,777 MiB`** (`1.93G` RSS + `1.76G` swap) | **17.6× less memory** |
+| **Total IBD CPU Cost (`0 -> Tip`)** | **`4.49 core-h`** (`15.0` cores peak) | **`21.22 core-h`** (`~1.0` core avg) | **4.7× less total CPU** |
+| **Steady-State Tip CPU** | **`0.18%`** live 60s (`0.08%` post-sync) | **`0.32%`** live 60s (`0.73%` 41m avg) | **1.8×–9.1× lower CPU** |
 | **Tip Hash & Supply Parity (`3,201,550`)** | **`433,239,414.08141937 FLUX`** | **`433,239,414.08141937 FLUX`** | **Exact (0 zat diff)** |
 
 ### Velocity & State DB Growth Across Chain Eras
 
 <div align="center">
 <img src="docs/assets/benchmark-eras.svg" alt="fluxd-rust vs C++ fluxd Block Velocity and State DB Growth Curves" width="100%"/>
+</div>
+
+### CPU Utilization & Efficiency (IBD + Live Tip)
+
+<div align="center">
+<img src="docs/assets/benchmark-cpu.svg" alt="fluxd-rust vs C++ fluxd v9.1.0 CPU Utilization and Efficiency Benchmark" width="100%"/>
 </div>
 
 ### Storage & Memory Footprint
