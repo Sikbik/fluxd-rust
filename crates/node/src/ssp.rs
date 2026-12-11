@@ -1480,6 +1480,79 @@ impl SspVaultState {
         Ok(())
     }
 
+    /// Writes an owner-only timestamped backup (`ssp_vault.json.bak.<ts>`), preserving the
+    /// sealed on-disk bytes when present or sealing with the wallet key when encrypted.
+    pub fn backup_timestamped_with_wallet(
+        &self,
+        data_dir: &Path,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<PathBuf, String> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let live_path = Self::path_for(data_dir);
+        let bytes = if live_path.exists() {
+            fs::read(&live_path)
+                .map_err(|e| format!("failed to read {} for backup: {e}", live_path.display()))?
+        } else if wallet.is_encrypted() {
+            let mut sealed = self.clone();
+            if !sealed.master_seed_hex.starts_with("enc:v1:") {
+                if let Some(ct) = wallet
+                    .seal_external_secret(SSP_VAULT_SEAL_AAD, sealed.master_seed_hex.as_bytes())
+                    .map_err(|e| e.to_string())?
+                {
+                    sealed.master_seed_hex.zeroize();
+                    sealed.master_seed_hex = ct;
+                }
+            }
+            for vault in &mut sealed.pq_vaults {
+                for pre in &mut vault.preimages_hex {
+                    if !pre.starts_with("enc:v1:") {
+                        if let Some(ct) = wallet
+                            .seal_external_secret(SSP_VAULT_SEAL_AAD, pre.as_bytes())
+                            .map_err(|e| e.to_string())?
+                        {
+                            pre.zeroize();
+                            *pre = ct;
+                        }
+                    }
+                }
+            }
+            let payload = sealed.canonical_mac_payload()?;
+            if let Some(mac) = wallet
+                .compute_sidecar_mac(SSP_VAULT_MAC_DOMAIN, &payload)
+                .map_err(|e| e.to_string())?
+            {
+                sealed.integrity_mac_hex = Some(hex_encode(&mac));
+            }
+            serde_json::to_vec_pretty(&sealed)
+                .map_err(|e| format!("failed to serialize sealed ssp vault backup: {e}"))?
+        } else {
+            serde_json::to_vec_pretty(self)
+                .map_err(|e| format!("failed to serialize ssp vault backup: {e}"))?
+        };
+        for suffix in 0u32..1000 {
+            let name = if suffix == 0 {
+                format!("{SSP_VAULT_FILE_NAME}.bak.{ts}")
+            } else {
+                format!("{SSP_VAULT_FILE_NAME}.bak.{ts}.{suffix}")
+            };
+            let path = data_dir.join(name);
+            match crate::wallet::write_private_file_new(&path, &bytes) {
+                Ok(()) => return Ok(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to write SSP vault backup {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate unique timestamped SSP vault backup filename".to_string())
+    }
+
     /// Returns `true` if any remote co-signer xpub/identity or migrated PQ vault is stored (N6).
     pub fn has_any_pairing_data(&self) -> bool {
         self.key_btc_xpub.is_some()
