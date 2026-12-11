@@ -2816,10 +2816,11 @@ mod tests {
 
     #[test]
     fn user_agent_uses_pascal_case_fluxd_rust() {
-        assert_eq!(USER_AGENT, "/FluxdRust:0.1.0/");
+        let expected = format!("/FluxdRust:{}/", env!("CARGO_PKG_VERSION"));
+        assert_eq!(USER_AGENT, expected);
         let payload = build_version_payload(123, true, NODE_NETWORK);
         let info = parse_version(&payload).expect("parse version");
-        assert_eq!(info.user_agent, "/FluxdRust:0.1.0/");
+        assert_eq!(info.user_agent, expected);
     }
 
     #[test]
