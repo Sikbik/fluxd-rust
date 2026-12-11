@@ -13,12 +13,13 @@ use secp256k1::{Message, Secp256k1, SecretKey};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Minimum buffer length at which we enforce the degenerate constant-byte sanity check.
-/// For `N >= 16`, the probability of all bytes being identical from a healthy CSPRNG is
-/// `256 / 256^N <= 2^-120` (and `2^-248` for 32-byte keys/seeds), giving zero false positives
-/// while catching broken or stubbed zero-returning entropy sources immediately.
-const MIN_DEGENERACY_CHECK_LEN: usize = 16;
+/// For `N >= 12` (covering 96-bit AEAD nonces, 128-bit KDF salts, and 256-bit keys/seeds),
+/// the probability of all bytes being identical from a healthy CSPRNG is `256 / 256^N <= 2^-88`
+/// (`2^-120` for 16B salts, `2^-248` for 32B keys/seeds), giving zero false positives while
+/// catching broken or stubbed zero-returning entropy sources immediately.
+const MIN_DEGENERACY_CHECK_LEN: usize = 12;
 
-/// Validates that a CSPRNG buffer is non-degenerate (not all identical bytes for `len >= 16`).
+/// Validates that a CSPRNG buffer is non-degenerate (not all identical bytes for `len >= 12`).
 fn check_non_degenerate(buf: &[u8]) -> Result<(), String> {
     if buf.len() >= MIN_DEGENERACY_CHECK_LEN && buf.iter().all(|&b| b == buf[0]) {
         return Err(format!(
@@ -46,7 +47,7 @@ fn fill_checked_with_rng<R: RngCore + ?Sized>(rng: &mut R, buf: &mut [u8]) -> Re
 }
 
 /// Fills `buf` directly from the OS kernel CSPRNG (`OsRng::try_fill_bytes`) and fails closed
-/// on any OS error or degenerate all-identical-byte output (for buffers of 16+ bytes).
+/// on any OS error or degenerate all-identical-byte output (for buffers of 12+ bytes).
 pub fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     let mut rng = OsRng;
     fill_checked_with_rng(&mut rng, buf)
@@ -168,6 +169,12 @@ mod tests {
             .expect_err("all-FF 16B must fail closed");
         assert!(err_ff.contains("degenerate"));
         assert_eq!(buf_ff, [0u8; 16]);
+
+        let mut buf_nonce = [0x22u8; 12];
+        let err_nonce = fill_checked_with_rng(&mut ConstantRng(0x00), &mut buf_nonce)
+            .expect_err("all-zero 12B AEAD nonce must fail closed");
+        assert!(err_nonce.contains("degenerate"));
+        assert_eq!(buf_nonce, [0u8; 12]);
 
         let mut buf_fail = [0x55u8; 32];
         let err_fail = fill_checked_with_rng(&mut FailingRng, &mut buf_fail)

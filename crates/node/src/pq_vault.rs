@@ -32,7 +32,9 @@ use fluxd_primitives::hash::{hash160, sha256};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_script::interpreter::{verify_script, STANDARD_SCRIPT_VERIFY_FLAGS};
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
-use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+#[cfg(test)]
+use secp256k1::Secp256k1;
+use secp256k1::{Message, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -523,8 +525,8 @@ pub fn sign_pq_multisig_partial(
     }
     let parsed = parse_pq_multisig_redeem_script(redeem_script)
         .ok_or_else(|| "redeem script is not a canonical 2-of-2 PQ multisig vault".to_string())?;
-    let secp = Secp256k1::new();
-    let signer_pk = PublicKey::from_secret_key(&secp, secret_key).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let signer_pk = PublicKey::from_secret_key(secp, secret_key).serialize();
     if signer_pk != parsed.pubkeys[0] && signer_pk != parsed.pubkeys[1] {
         return Err("signing key is not one of the two keys in this 2-of-2 PQ vault".to_string());
     }
@@ -1042,13 +1044,12 @@ impl PqVaultStore {
 
     /// Returns the canonical 24-word BIP-39 mnemonic for this store's 256-bit seed.
     pub fn mnemonic_24(&self) -> Result<Vec<&'static str>, String> {
-        let mut raw = self.master_seed_bytes()?;
-        let arr: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
-            raw.clone()
-                .try_into()
-                .map_err(|_| "PQ master seed is not 32 bytes (256 bits)".to_string())?,
-        );
-        raw.zeroize();
+        let raw = zeroize::Zeroizing::new(self.master_seed_bytes()?);
+        if raw.len() != 32 {
+            return Err("PQ master seed is not 32 bytes (256 bits)".to_string());
+        }
+        let mut arr = zeroize::Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&raw);
         Ok(entropy_to_bip39_24(&arr))
     }
 
@@ -1478,21 +1479,21 @@ impl PqVaultStore {
         hint: Option<&crate::ssp::PqVaultRecord>,
     ) -> Option<SecretKey> {
         let mut seed = self.master_seed_bytes().ok()?;
-        let secp = Secp256k1::new();
+        let secp = crate::crypto_rng::randomized_secp();
         let try_record = |seed: &[u8], rec: &crate::ssp::PqVaultRecord| -> Option<SecretKey> {
             let idx = rec.derivation_index?;
             if rec.kind == "pq_2of2_multisig" {
                 let (_, [sk0, sk1]) = derive_pq_multisig_vault(seed, idx, network).ok()?;
-                if PublicKey::from_secret_key(&secp, &sk0).serialize() == *pubkey_bytes {
+                if PublicKey::from_secret_key(secp, &sk0).serialize() == *pubkey_bytes {
                     return Some(sk0);
                 }
-                if PublicKey::from_secret_key(&secp, &sk1).serialize() == *pubkey_bytes {
+                if PublicKey::from_secret_key(secp, &sk1).serialize() == *pubkey_bytes {
                     return Some(sk1);
                 }
                 None
             } else {
                 let (_, sk) = derive_pq_single_vault(seed, idx, network).ok()?;
-                if PublicKey::from_secret_key(&secp, &sk).serialize() == *pubkey_bytes {
+                if PublicKey::from_secret_key(secp, &sk).serialize() == *pubkey_bytes {
                     Some(sk)
                 } else {
                     None

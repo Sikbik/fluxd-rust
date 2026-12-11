@@ -35,7 +35,9 @@ use fluxd_primitives::transaction::{
 use fluxd_primitives::wif_to_secret_key;
 use fluxd_script::message::{signed_message_hash, verify_signed_message};
 use fluxd_storage::KeyValueStore;
-use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+#[cfg(test)]
+use secp256k1::Secp256k1;
+use secp256k1::{Message, PublicKey, SecretKey};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch, Notify};
 use zeroize::{Zeroize, Zeroizing};
@@ -175,8 +177,8 @@ impl ActiveFluxnodeIdentity {
         let secret_bytes = Zeroizing::new(secret_bytes_raw);
         let secret = SecretKey::from_slice(&*secret_bytes)
             .map_err(|_| "Invalid fluxnodeprivkey scalar.".to_string())?;
-        let secp = Secp256k1::new();
-        let pubkey = PublicKey::from_secret_key(&secp, &secret);
+        let secp = crate::crypto_rng::randomized_secp();
+        let pubkey = PublicKey::from_secret_key(secp, &secret);
         let public_key_bytes = if compressed {
             pubkey.serialize().to_vec()
         } else {

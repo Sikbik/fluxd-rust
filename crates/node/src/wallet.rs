@@ -4058,18 +4058,56 @@ fn generate_unique_key_with_set(
 }
 
 fn validate_new_wallet_passphrase(passphrase: &str) -> Result<(), WalletError> {
-    if passphrase.trim().is_empty() || passphrase.chars().count() < MIN_WALLET_PASSPHRASE_LEN {
+    let non_ws_count = passphrase.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws_count < MIN_WALLET_PASSPHRASE_LEN {
         return Err(WalletError::InvalidData(
-            "wallet passphrase must be at least 8 non-whitespace characters (16+ characters or a random multi-word passphrase strongly recommended)",
+            "wallet passphrase must contain at least 8 non-whitespace characters (16+ characters or a random multi-word passphrase strongly recommended)",
         ));
     }
-    let mut chars = passphrase.chars();
-    if let Some(first) = chars.next() {
-        if chars.all(|c| c == first) {
+    let mut non_ws = passphrase.chars().filter(|c| !c.is_whitespace());
+    if let Some(first) = non_ws.next() {
+        if non_ws.all(|c| c == first) {
             return Err(WalletError::InvalidData(
                 "wallet passphrase must not consist of a single repeated character (use 16+ varied characters or a random multi-word passphrase)",
             ));
         }
+    }
+    let normalized = passphrase.trim().to_ascii_lowercase();
+    const WEAK_COMMON: &[&str] = &[
+        "password",
+        "password1",
+        "password123",
+        "pass1234",
+        "qwerty12",
+        "qwerty123",
+        "qwertyuiop",
+        "letmein1",
+        "admin123",
+        "changeme",
+        "welcome1",
+        "flux1234",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "87654321",
+        "987654321",
+        "0987654321",
+        "abcdefgh",
+    ];
+    let is_ascii_monotonic_run = normalized.is_ascii()
+        && normalized.len() >= MIN_WALLET_PASSPHRASE_LEN
+        && (normalized
+            .as_bytes()
+            .windows(2)
+            .all(|w| w[1] == w[0].wrapping_add(1))
+            || normalized
+                .as_bytes()
+                .windows(2)
+                .all(|w| w[0] == w[1].wrapping_add(1)));
+    if WEAK_COMMON.contains(&normalized.as_str()) || is_ascii_monotonic_run {
+        return Err(WalletError::InvalidData(
+            "wallet passphrase is too predictable (avoid common words or simple sequences; use 16+ varied characters or a random multi-word passphrase)",
+        ));
     }
     Ok(())
 }
@@ -5164,8 +5202,8 @@ mod tests {
 
         let (sk_a, pk_a) = crate::pq_timelock::generate_fresh_keypair().expect("kp a");
         let (sk_b, pk_b) = crate::pq_timelock::generate_fresh_keypair().expect("kp b");
-        let pre_a = crate::pq_timelock::generate_fresh_preimage();
-        let pre_b = crate::pq_timelock::generate_fresh_preimage();
+        let pre_a = *crate::pq_timelock::generate_fresh_preimage().expect("pre a");
+        let pre_b = *crate::pq_timelock::generate_fresh_preimage().expect("pre b");
         let spec = crate::pq_timelock::build_pq_inheritance_vault_with_secrets(
             &pk_a,
             pre_a,
@@ -5571,10 +5609,18 @@ mod tests {
             "",
             "   ",
             "        ",
+            "a       ",
             "short",
             "1234567",
             "aaaaaaaa",
+            "a a a a a a a a",
             "000000000000",
+            "password",
+            "PASSWORD",
+            "12345678",
+            "87654321",
+            "abcdefgh",
+            "qwerty123",
         ] {
             assert!(
                 wallet.encryptwallet(weak).is_err(),

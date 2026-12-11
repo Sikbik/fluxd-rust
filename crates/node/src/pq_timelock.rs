@@ -67,7 +67,9 @@ use fluxd_script::interpreter::{
     STANDARD_SCRIPT_VERIFY_FLAGS,
 };
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
-use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+#[cfg(test)]
+use secp256k1::Secp256k1;
+use secp256k1::{Message, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -557,11 +559,10 @@ pub fn generate_fresh_keypair() -> Result<(SecretKey, [u8; 33]), String> {
     Ok((sk, pk))
 }
 
-/// Generates a fresh CSPRNG 256-bit (32-byte) SHA-256 preimage.
-pub fn generate_fresh_preimage() -> [u8; PQ_VAULT_PREIMAGE_LEN] {
-    let preimage = crate::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()
-        .expect("OS CSPRNG unavailable while generating PQ timelock preimage");
-    *preimage
+/// Generates a fresh CSPRNG 256-bit (32-byte) SHA-256 preimage, failing closed on OS RNG error.
+pub fn generate_fresh_preimage() -> Result<zeroize::Zeroizing<[u8; PQ_VAULT_PREIMAGE_LEN]>, String>
+{
+    crate::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()
 }
 
 /// Deterministic constructor for a PQ Inheritance Vault (`OP_CHECKLOCKTIMEVERIFY`).
@@ -901,8 +902,8 @@ pub fn sign_pq_timelock_input_raw(
             "PQ timelock preimage does not match commit hash for selected branch".to_string(),
         );
     }
-    let secp = Secp256k1::new();
-    let derived_pubkey = PublicKey::from_secret_key(&secp, secret_key).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let derived_pubkey = PublicKey::from_secret_key(secp, secret_key).serialize();
     if derived_pubkey != expected_pubkey {
         return Err("signing key does not match pubkey for selected branch".to_string());
     }
@@ -2401,8 +2402,8 @@ mod tests {
         let mut wallet = Wallet::load_or_create(&dir, Network::Mainnet).unwrap();
         let (owner_sk, owner_pk) = generate_fresh_keypair().unwrap();
         let (heir_sk, heir_pk) = generate_fresh_keypair().unwrap();
-        let owner_pre = generate_fresh_preimage();
-        let heir_pre = generate_fresh_preimage();
+        let owner_pre = *generate_fresh_preimage().expect("owner pre");
+        let heir_pre = *generate_fresh_preimage().expect("heir pre");
         let spec = build_pq_inheritance_vault_with_secrets(
             &owner_pk,
             owner_pre,

@@ -625,8 +625,8 @@ pub fn sign_ssp_flux_partial_input(
     }
     let pubkeys = parse_2of2_redeem_script(redeem_script)
         .ok_or_else(|| "redeem script is not a canonical 2-of-2 multisig".to_string())?;
-    let secp = Secp256k1::new();
-    let signer_pk = PublicKey::from_secret_key(&secp, secret_key).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let signer_pk = PublicKey::from_secret_key(secp, secret_key).serialize();
     let slot = if signer_pk == pubkeys[0] {
         0usize
     } else if signer_pk == pubkeys[1] {

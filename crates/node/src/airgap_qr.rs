@@ -135,9 +135,9 @@ impl ZeroizingSecretKey {
 
     /// Public key bytes honoring the WIF compression flag (33 bytes compressed, 65 uncompressed).
     pub fn pubkey_bytes(&self) -> Result<Vec<u8>, String> {
-        let secp = Secp256k1::signing_only();
+        let secp = crate::crypto_rng::randomized_secp();
         let sk = self.secret_key()?;
-        let pk = PublicKey::from_secret_key(&secp, &sk);
+        let pk = PublicKey::from_secret_key(secp, &sk);
         if self.compressed {
             Ok(pk.serialize().to_vec())
         } else {
@@ -147,9 +147,9 @@ impl ZeroizingSecretKey {
 
     /// Compressed 33-byte secp256k1 public key.
     pub fn compressed_pubkey(&self) -> Result<[u8; 33], String> {
-        let secp = Secp256k1::signing_only();
+        let secp = crate::crypto_rng::randomized_secp();
         let sk = self.secret_key()?;
-        Ok(PublicKey::from_secret_key(&secp, &sk).serialize())
+        Ok(PublicKey::from_secret_key(secp, &sk).serialize())
     }
 }
 

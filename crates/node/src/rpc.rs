@@ -75,7 +75,9 @@ use fluxd_script::sighash::{
 };
 use fluxd_script::standard::{classify_script_pubkey, ScriptType};
 use primitive_types::U256;
-use secp256k1::{ecdsa::RecoverableSignature, Message, PublicKey, Secp256k1, SecretKey};
+#[cfg(test)]
+use secp256k1::Secp256k1;
+use secp256k1::{ecdsa::RecoverableSignature, Message, PublicKey, SecretKey};
 
 use crate::coin_control::{
     classify_collateral, lookup_active_fluxnode, CoinControlStore, CoinControlUtxo,
@@ -2914,7 +2916,10 @@ fn rpc_importwallet<S: fluxd_storage::KeyValueStore>(
                             continue;
                         }
                     };
-                    let pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &secret_key);
+                    let pubkey = PublicKey::from_secret_key(
+                        crate::crypto_rng::randomized_secp(),
+                        &secret_key,
+                    );
                     let pubkey_bytes = if compressed {
                         pubkey.serialize().to_vec()
                     } else {
@@ -4190,11 +4195,19 @@ fn rpc_importprivkey<S: fluxd_storage::KeyValueStore>(
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
     guard.import_wif(wif).map_err(map_wallet_error)?;
     if !label.is_empty() {
-        let (secret, compressed) = wif_to_secret_key(wif, guard.network())
+        let (mut secret, compressed) = wif_to_secret_key(wif, guard.network())
             .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key"))?;
-        let secret_key = SecretKey::from_slice(&secret)
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Invalid private key"))?;
-        let pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &secret_key);
+        let secret_key = match SecretKey::from_slice(&secret) {
+            Ok(key) => {
+                zeroize::Zeroize::zeroize(&mut secret);
+                key
+            }
+            Err(_) => {
+                zeroize::Zeroize::zeroize(&mut secret);
+                return Err(RpcError::new(RPC_INTERNAL_ERROR, "Invalid private key"));
+            }
+        };
+        let pubkey = PublicKey::from_secret_key(crate::crypto_rng::randomized_secp(), &secret_key);
         let pubkey_bytes = if compressed {
             pubkey.serialize().to_vec()
         } else {
@@ -14125,31 +14138,34 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
 
     let (owner_sk, owner_pk) = crate::pq_timelock::generate_fresh_keypair()
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-    let owner_preimage = crate::pq_timelock::generate_fresh_preimage();
+    let owner_preimage = crate::pq_timelock::generate_fresh_preimage()
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
 
     let (heir_pubkey, heir_privkey_wif, heir_commit, heir_preimage, external_heir) =
         match (ext_heir_pubkey, ext_heir_commit) {
             (None, None) => {
                 let (heir_sk, heir_pk) = crate::pq_timelock::generate_fresh_keypair()
                     .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-                let heir_pre = crate::pq_timelock::generate_fresh_preimage();
-                let heir_commit = fluxd_primitives::hash::sha256(&heir_pre);
+                let heir_pre = crate::pq_timelock::generate_fresh_preimage()
+                    .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+                let heir_commit = fluxd_primitives::hash::sha256(heir_pre.as_ref());
                 let heir_wif =
                     crate::pq_timelock::encode_secret_key_wif(&heir_sk, chain_params.network);
-                (heir_pk, Some(heir_wif), heir_commit, Some(heir_pre), false)
+                (heir_pk, Some(heir_wif), heir_commit, Some(*heir_pre), false)
             }
             (Some(heir_pk), Some(heir_commit)) => (heir_pk, None, heir_commit, None, true),
             (Some(heir_pk), None) => {
-                let heir_pre = crate::pq_timelock::generate_fresh_preimage();
-                let heir_commit = fluxd_primitives::hash::sha256(&heir_pre);
-                (heir_pk, None, heir_commit, Some(heir_pre), true)
+                let heir_pre = crate::pq_timelock::generate_fresh_preimage()
+                    .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+                let heir_commit = fluxd_primitives::hash::sha256(heir_pre.as_ref());
+                (heir_pk, None, heir_commit, Some(*heir_pre), true)
             }
             (None, Some(_)) => unreachable!(),
         };
 
     let spec = crate::pq_timelock::build_pq_inheritance_vault_with_secrets(
         &owner_pk,
-        owner_preimage,
+        *owner_preimage,
         &heir_pubkey,
         heir_commit,
         heir_preimage,
@@ -14370,7 +14386,8 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
 
     let (hot_sk, hot_pk) = crate::pq_timelock::generate_fresh_keypair()
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-    let hot_preimage = crate::pq_timelock::generate_fresh_preimage();
+    let hot_preimage = crate::pq_timelock::generate_fresh_preimage()
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
 
     let (
         emergency_pubkey,
@@ -14382,23 +14399,25 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         (None, None) => {
             let (emerg_sk, emerg_pk) = crate::pq_timelock::generate_fresh_keypair()
                 .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-            let emerg_pre = crate::pq_timelock::generate_fresh_preimage();
-            let emerg_commit = fluxd_primitives::hash::sha256(&emerg_pre);
+            let emerg_pre = crate::pq_timelock::generate_fresh_preimage()
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+            let emerg_commit = fluxd_primitives::hash::sha256(emerg_pre.as_ref());
             let emerg_wif =
                 crate::pq_timelock::encode_secret_key_wif(&emerg_sk, chain_params.network);
             (
                 emerg_pk,
                 Some(emerg_wif),
                 emerg_commit,
-                Some(emerg_pre),
+                Some(*emerg_pre),
                 false,
             )
         }
         (Some(emerg_pk), Some(emerg_commit)) => (emerg_pk, None, emerg_commit, None, true),
         (Some(emerg_pk), None) => {
-            let emerg_pre = crate::pq_timelock::generate_fresh_preimage();
-            let emerg_commit = fluxd_primitives::hash::sha256(&emerg_pre);
-            (emerg_pk, None, emerg_commit, Some(emerg_pre), true)
+            let emerg_pre = crate::pq_timelock::generate_fresh_preimage()
+                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
+            let emerg_commit = fluxd_primitives::hash::sha256(emerg_pre.as_ref());
+            (emerg_pk, None, emerg_commit, Some(*emerg_pre), true)
         }
         (None, Some(_)) => unreachable!(),
     };
@@ -14408,7 +14427,7 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         emergency_commit,
         emergency_preimage,
         &hot_pk,
-        hot_preimage,
+        *hot_preimage,
         creation_height,
         delay_blocks,
         chain_params.network,
@@ -18167,7 +18186,7 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
         _ => HashMap::new(),
     };
 
-    let secp = Secp256k1::new();
+    let secp = crate::crypto_rng::randomized_secp();
 
     let given_keys = params.get(2).is_some_and(|value| !value.is_null());
     let mut key_overrides: HashMap<Vec<u8>, (SecretKey, Vec<u8>)> = HashMap::new();
@@ -18188,7 +18207,7 @@ fn rpc_signrawtransaction<S: fluxd_storage::KeyValueStore>(
                 let pubkey_bytes = secret_key_pubkey_bytes(&secret, compressed);
                 let key_hash = hash160(&pubkey_bytes);
                 let script_pubkey = p2pkh_script_pubkey(&key_hash);
-                let pubkey = PublicKey::from_secret_key(&secp, &secret);
+                let pubkey = PublicKey::from_secret_key(secp, &secret);
                 key_overrides_by_pubkey.insert(pubkey.serialize(), secret);
                 key_overrides.insert(script_pubkey, (secret, pubkey_bytes));
             }
@@ -41232,16 +41251,27 @@ fn read_fluxnode_conf(data_dir: &Path) -> Result<Vec<FluxnodeConfEntry>, RpcErro
 }
 
 fn parse_wif_secret_key(wif: &str, network: Network) -> Result<(SecretKey, bool), RpcError> {
-    let (secret, compressed) = wif_to_secret_key(wif, network)
+    let (mut secret, compressed) = wif_to_secret_key(wif, network)
         .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key encoding"))?;
-    let secret = SecretKey::from_slice(&secret)
-        .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key"))?;
+    let secret = match SecretKey::from_slice(&secret) {
+        Ok(key) => {
+            zeroize::Zeroize::zeroize(&mut secret);
+            key
+        }
+        Err(_) => {
+            zeroize::Zeroize::zeroize(&mut secret);
+            return Err(RpcError::new(
+                RPC_INVALID_ADDRESS_OR_KEY,
+                "Invalid private key",
+            ));
+        }
+    };
     Ok((secret, compressed))
 }
 
 fn secret_key_pubkey_bytes(secret: &SecretKey, compressed: bool) -> Vec<u8> {
-    let secp = Secp256k1::new();
-    let pubkey = PublicKey::from_secret_key(&secp, secret);
+    let secp = crate::crypto_rng::randomized_secp();
+    let pubkey = PublicKey::from_secret_key(secp, secret);
     if compressed {
         pubkey.serialize().to_vec()
     } else {
@@ -41257,8 +41287,8 @@ fn sign_compact_message(
     let digest = signed_message_hash(message);
     let msg = Message::from_digest_slice(&digest)
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Invalid message digest"))?;
-    let secp = Secp256k1::new();
-    let sig: RecoverableSignature = secp.sign_ecdsa_recoverable(&msg, secret);
+    let sig: RecoverableSignature = crate::crypto_rng::sign_ecdsa_recoverable_hedged(&msg, secret)
+        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
     let (rec_id, sig_bytes) = sig.serialize_compact();
     let header = 27u8
         .saturating_add(rec_id.to_i32().try_into().unwrap_or(0))
@@ -45170,7 +45200,7 @@ mod hardening_tests {
         let (tx_announce, _rx) = broadcast::channel(16);
 
         let (ext_heir_sk, ext_heir_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
-        let ext_heir_pre = crate::pq_timelock::generate_fresh_preimage();
+        let ext_heir_pre = *crate::pq_timelock::generate_fresh_preimage().expect("heir pre");
         let ext_heir_commit = fluxd_primitives::hash::sha256(&ext_heir_pre);
         let ext_heir_wif = crate::pq_timelock::encode_secret_key_wif(&ext_heir_sk, params.network);
 
