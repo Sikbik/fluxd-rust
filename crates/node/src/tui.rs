@@ -1983,6 +1983,8 @@ enum UiButtonAction {
     WalletNewSapling,
     WalletOpenSend,
     WalletOpenWatch,
+    WalletOpenImportKey,
+    WalletImportKeyToggleAck,
     WalletExpandQr,
     WalletToggleCoinControl,
     WalletToggleAutoLock,
@@ -1996,7 +1998,13 @@ enum UiButtonAction {
     WalletHdSeedReveal,
     WalletHdSeedHide,
     WalletHdSeedStartVerify,
+    WalletAlignPqToHd,
+    WalletConfirmAlignPqToHd,
+    WalletCancelAlignPqToHd,
+    WalletUnlockTimeoutPreset(u64),
     WalletOpenHdRestore,
+    HdRestoreWordCount(u8),
+    HdRestorePickSuggestion(u8),
     WalletOpenBackupFile,
     PqToggleTimelock,
     PqSelectTimelockVault(usize),
@@ -2409,7 +2417,9 @@ enum InputKind {
     Amount,
     Label,
     Seed,
+    SeedWord,
     Passphrase,
+    PrivateKey,
     Hex,
     Confirm,
 }
@@ -2423,7 +2433,9 @@ impl InputKind {
             InputKind::Amount => 24,
             InputKind::Label => 64,
             InputKind::Seed => 400,
+            InputKind::SeedWord => 12,
             InputKind::Passphrase => 256,
+            InputKind::PrivateKey => 320,
             InputKind::Hex => 200_000,
             InputKind::Confirm => 255,
         }
@@ -2434,7 +2446,9 @@ impl InputKind {
             InputKind::Address => ch.is_ascii_alphanumeric(),
             InputKind::Amount => ch.is_ascii_digit() || (ch == '.' && !current.contains('.')),
             InputKind::Seed => ch.is_ascii_alphanumeric() || ch == ' ',
+            InputKind::SeedWord => ch.is_ascii_alphabetic(),
             InputKind::Passphrase => !ch.is_control(),
+            InputKind::PrivateKey => ch.is_ascii_alphanumeric() || ch == '-',
             InputKind::Hex => ch.is_ascii_hexdigit(),
             InputKind::Command | InputKind::Search | InputKind::Label | InputKind::Confirm => {
                 !ch.is_control()
@@ -2459,7 +2473,11 @@ fn input_push_char(kind: InputKind, buf: &mut String, ch: char) -> bool {
     if buf.chars().count() >= kind.max_chars() || !kind.accepts(ch, buf) {
         return false;
     }
-    buf.push(ch);
+    if kind == InputKind::SeedWord {
+        buf.push(ch.to_ascii_lowercase());
+    } else {
+        buf.push(ch);
+    }
     true
 }
 
@@ -2496,6 +2514,8 @@ fn input_paste_checked(kind: InputKind, buf: &mut String, text: &str) -> Result<
     // are never silently converted into trailing spaces.
     let text = if kind == InputKind::Passphrase {
         text.trim_end_matches(&['\r', '\n'][..])
+    } else if kind == InputKind::PrivateKey {
+        text.trim()
     } else {
         text
     };
@@ -2690,8 +2710,37 @@ fn execute_ui_click(
                 Some("24-word wallet seed hidden and scrubbed from view.".to_string());
         }
         UiButtonAction::WalletHdSeedStartVerify => tui_hd_start_verify(state),
+        UiButtonAction::WalletAlignPqToHd => {
+            state.pq_align_confirm = true;
+            state.pq_seed_confirm_rotate = false;
+            state.wallet_status = None;
+        }
+        UiButtonAction::WalletConfirmAlignPqToHd => tui_align_pq_to_hd(state, wallet_ops),
+        UiButtonAction::WalletCancelAlignPqToHd => {
+            state.pq_align_confirm = false;
+            state.wallet_status = None;
+        }
+        UiButtonAction::WalletUnlockTimeoutPreset(secs) => {
+            state.hd_unlock_form.timeout_secs = secs.to_string();
+            state.wallet_status = None;
+        }
         UiButtonAction::WalletOpenHdRestore => open_hd_restore_modal(state),
+        UiButtonAction::HdRestoreWordCount(count) => {
+            state.hd_restore_form.set_word_count(count as usize);
+            state.wallet_status = None;
+        }
+        UiButtonAction::HdRestorePickSuggestion(idx) => {
+            state.hd_restore_form.pick_suggestion(idx as usize);
+            state.wallet_status = None;
+        }
         UiButtonAction::WalletOpenBackupFile => open_backup_file_modal(state),
+        UiButtonAction::WalletOpenImportKey => open_import_key_modal(state),
+        UiButtonAction::WalletImportKeyToggleAck => {
+            state.wallet_import_key_form.acknowledged_backup =
+                !state.wallet_import_key_form.acknowledged_backup;
+            state.wallet_import_key_form.focus = WalletImportKeyField::ConfirmAck;
+            state.wallet_status = None;
+        }
         UiButtonAction::PqToggleTimelock => {
             state.set_screen(Screen::Wallet);
             state.set_wallet_mode(WalletMode::PqVault);
@@ -3123,6 +3172,23 @@ fn open_watch_modal(state: &mut TuiState) {
     state.wallet_import_watch_form = WalletImportWatchForm::default();
 }
 
+fn open_import_key_modal(state: &mut TuiState) {
+    if state.wallet_mode != WalletMode::Standard {
+        state.wallet_status = Some(format!(
+            "Private key import is available in {WALLET_MODE_STANDARD} mode only."
+        ));
+        return;
+    }
+    if state.is_remote {
+        state.wallet_status =
+            Some("Remote attach mode: private keys cannot be imported remotely.".to_string());
+        return;
+    }
+    state.wallet_status = None;
+    state.wallet_import_key_form.clear();
+    state.wallet_modal = Some(WalletModal::ImportKey);
+}
+
 /// Runs the highlighted palette suggestion (or the one at `index` for a click), passing the
 /// second word of the input as its argument (`/log debug`).
 fn run_palette_selection(
@@ -3306,12 +3372,15 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         },
         Some(WalletModal::PqRecover) => submit_pq_recover(state, wallet_ops),
         Some(WalletModal::ImportWatch) => submit_import_watch(state, wallet_ops),
+        Some(WalletModal::ImportKey) => submit_import_key(state, wallet_ops),
         Some(WalletModal::TxSimulate) => submit_tx_simulate(state, wallet_ops),
         Some(WalletModal::ConfirmCollateralUnlock) => {
             tui_wallet_confirm_unlock_collateral(state, wallet_ops);
         }
         Some(WalletModal::PqSeed) => {
-            if !state.pq_seed_revealed {
+            if state.pq_align_confirm {
+                tui_align_pq_to_hd(state, wallet_ops);
+            } else if !state.pq_seed_revealed {
                 tui_pq_reveal_seed(state, wallet_ops);
             } else if state.pq_seed_confirm_rotate {
                 tui_pq_rotate_seed(state, wallet_ops);
@@ -3323,7 +3392,9 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
             let is_encrypted = state.wallet_encrypted == Some(true);
             let is_unlocked =
                 is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
-            if state.hd_seed_challenge_indices.is_some() {
+            if state.pq_align_confirm {
+                tui_align_pq_to_hd(state, wallet_ops);
+            } else if state.hd_seed_challenge_indices.is_some() {
                 submit_hd_verify(state, wallet_ops);
             } else if is_encrypted && is_unlocked && state.wallet_hd_meta.is_none() {
                 tui_hd_upgrade_legacy(state, wallet_ops);
@@ -3381,6 +3452,13 @@ fn modal_cycle_focus(state: &mut TuiState) {
                 WalletImportWatchField::Label => WalletImportWatchField::Address,
             };
         }
+        Some(WalletModal::ImportKey) => {
+            state.wallet_import_key_form.focus = match state.wallet_import_key_form.focus {
+                WalletImportKeyField::Key => WalletImportKeyField::Label,
+                WalletImportKeyField::Label => WalletImportKeyField::ConfirmAck,
+                WalletImportKeyField::ConfirmAck => WalletImportKeyField::Key,
+            };
+        }
         Some(WalletModal::Encrypt) => {
             state.hd_encrypt_form.focus = (state.hd_encrypt_form.focus + 1) % 2;
         }
@@ -3391,12 +3469,9 @@ fn modal_cycle_focus(state: &mut TuiState) {
             state.hd_seed_verify_form.focus = (state.hd_seed_verify_form.focus + 1) % 2;
         }
         Some(WalletModal::HdRestore) => {
-            let fields = if state.hd_restore_form.confirm_overwrite {
-                5
-            } else {
-                4
-            };
-            state.hd_restore_form.focus = (state.hd_restore_form.focus + 1) % fields;
+            let total = state.hd_restore_form.total_fields();
+            state.hd_restore_form.focus =
+                ((state.hd_restore_form.focus as usize + 1) % total) as u8;
         }
         _ => {}
     }
@@ -3424,6 +3499,13 @@ fn modal_focus_field(state: &mut TuiState, index: u8) {
                 WalletImportWatchField::Label
             };
         }
+        Some(WalletModal::ImportKey) => {
+            state.wallet_import_key_form.focus = match index {
+                0 => WalletImportKeyField::Key,
+                1 => WalletImportKeyField::Label,
+                _ => WalletImportKeyField::ConfirmAck,
+            };
+        }
         Some(WalletModal::Encrypt) => {
             state.hd_encrypt_form.focus = index.min(1);
         }
@@ -3434,11 +3516,7 @@ fn modal_focus_field(state: &mut TuiState, index: u8) {
             state.hd_seed_verify_form.focus = index.min(1);
         }
         Some(WalletModal::HdRestore) => {
-            let max_idx = if state.hd_restore_form.confirm_overwrite {
-                4
-            } else {
-                3
-            };
+            let max_idx = state.hd_restore_form.total_fields().saturating_sub(1) as u8;
             state.hd_restore_form.focus = index.min(max_idx);
         }
         _ => {}
@@ -4078,6 +4156,187 @@ fn submit_import_watch(state: &mut TuiState, wallet_ops: Option<&InProcessWallet
     state.wallet_import_watch_form = WalletImportWatchForm::default();
     state.wallet_select_after_refresh = Some(address);
     state.wallet_force_refresh = true;
+}
+
+fn submit_import_key(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    if state.is_remote {
+        state.wallet_import_key_form.clear();
+        state.wallet_status =
+            Some("Remote attach mode: private keys cannot be imported remotely.".to_string());
+        return;
+    }
+    if state.wallet_integrity_alert.is_some() {
+        state.wallet_status = Some(
+            "Wallet integrity alert active: refusing private key import until resolved."
+                .to_string(),
+        );
+        return;
+    }
+    let is_encrypted = state.wallet_encrypted == Some(true);
+    let is_unlocked = is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
+    if is_encrypted && !is_unlocked {
+        state.wallet_status = Some("Wallet is locked. Press E to unlock first.".to_string());
+        return;
+    }
+    let raw_key = Zeroizing::new(state.wallet_import_key_form.key.trim().to_string());
+    if raw_key.is_empty() {
+        state.wallet_status =
+            Some("Paste a WIF or Sapling spending key before importing.".to_string());
+        state.wallet_import_key_form.focus = WalletImportKeyField::Key;
+        return;
+    }
+    let preview =
+        match crate::wallet::preview_private_key_address(&raw_key, ops.chain_params.network) {
+            Ok(preview) => preview,
+            Err(reason) => {
+                state.wallet_status = Some(format!(
+                    "Cannot import: {reason} (network: {:?}).",
+                    ops.chain_params.network
+                ));
+                state.wallet_import_key_form.focus = WalletImportKeyField::Key;
+                return;
+            }
+        };
+    if !state.wallet_import_key_form.acknowledged_backup {
+        state.wallet_status = Some(
+            "Confirm the wallet.dat backup warning first (press Space or click the checkbox)."
+                .to_string(),
+        );
+        state.wallet_import_key_form.focus = WalletImportKeyField::ConfirmAck;
+        return;
+    }
+
+    let label = state.wallet_import_key_form.label.trim().to_string();
+    match preview.kind {
+        crate::wallet::ImportedKeyKind::TransparentWif { .. } => {
+            let imported = match ops.wallet.lock() {
+                Err(_) => {
+                    state.wallet_status = Some("wallet lock poisoned".to_string());
+                    return;
+                }
+                Ok(mut guard) => {
+                    let imported = match guard.import_wif_with_details(&raw_key) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            state.wallet_status = Some(format!("Import failed: {err}"));
+                            return;
+                        }
+                    };
+                    if !label.is_empty() {
+                        if let Err(err) =
+                            guard.set_label_for_script_pubkey(imported.script_pubkey.clone(), label)
+                        {
+                            state.wallet_status =
+                                Some(format!("Key imported, but setting label failed: {err}"));
+                        }
+                    }
+                    imported
+                }
+            };
+            // Best-effort instant historical txid lookup when address index is enabled;
+            // live spendable UTXOs are discovered immediately from chainstate on refresh.
+            let mut indexed_txids = HashSet::new();
+            let mut visitor = |delta: fluxd_chainstate::address_deltas::AddressDeltaEntry| {
+                indexed_txids.insert(delta.txid);
+                Ok(())
+            };
+            let _ = ops
+                .chainstate
+                .for_each_address_delta(&imported.script_pubkey, &mut visitor);
+            if !indexed_txids.is_empty() {
+                if let Ok(mut guard) = ops.wallet.lock() {
+                    let _ = guard.record_txids(indexed_txids);
+                }
+            }
+            let display_addr = if state.privacy_mode {
+                crate::tui_features::mask_address(&imported.address)
+            } else {
+                imported.address.clone()
+            };
+            let msg = if imported.was_new {
+                if imported.is_imported_standalone {
+                    format!(
+                        "Imported standalone key {display_addr} (NOT in 24-word seed; press W to back up wallet.dat)"
+                    )
+                } else {
+                    format!("Imported key {display_addr}")
+                }
+            } else {
+                format!("Key {display_addr} is already in this wallet")
+            };
+            state.wallet_import_key_form.clear();
+            state.wallet_modal = None;
+            state.wallet_status = Some(msg.clone());
+            state.toast(
+                if imported.is_imported_standalone && imported.was_new {
+                    ToastTone::Warning
+                } else {
+                    ToastTone::Success
+                },
+                msg,
+            );
+            state.wallet_select_after_refresh = Some(imported.address);
+            state.wallet_force_refresh = true;
+        }
+        crate::wallet::ImportedKeyKind::SaplingExtsk => {
+            let imported = match ops.wallet.lock() {
+                Err(_) => {
+                    state.wallet_status = Some("wallet lock poisoned".to_string());
+                    return;
+                }
+                Ok(mut guard) => {
+                    let imported = match guard.import_sapling_spending_key_str(&raw_key) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            state.wallet_status = Some(format!("Import failed: {err}"));
+                            return;
+                        }
+                    };
+                    if imported.was_new {
+                        if let Err(err) = guard.reset_sapling_scan() {
+                            state.wallet_status = Some(format!(
+                                "Sapling key imported, but scan reset failed: {err}"
+                            ));
+                        }
+                    }
+                    imported
+                }
+            };
+            let display_addr = if state.privacy_mode {
+                crate::tui_features::mask_address(&imported.address)
+            } else {
+                imported.address.clone()
+            };
+            let msg = if imported.was_new {
+                if imported.is_imported_standalone {
+                    format!(
+                        "Imported standalone Sapling key {display_addr} (NOT in 24-word seed; rescanning — press W to back up wallet.dat)"
+                    )
+                } else {
+                    format!("Imported Sapling key {display_addr} (rescanning)")
+                }
+            } else {
+                format!("Sapling key {display_addr} is already in this wallet")
+            };
+            state.wallet_import_key_form.clear();
+            state.wallet_modal = None;
+            state.wallet_status = Some(msg.clone());
+            state.toast(
+                if imported.is_imported_standalone && imported.was_new {
+                    ToastTone::Warning
+                } else {
+                    ToastTone::Success
+                },
+                msg,
+            );
+            state.wallet_select_after_refresh = Some(imported.address);
+            state.wallet_force_refresh = true;
+        }
+    }
 }
 
 fn setup_backup_wallet(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
@@ -5587,6 +5846,112 @@ fn submit_wallet_encrypt(state: &mut TuiState, wallet_ops: Option<&InProcessWall
     }
 }
 
+const UNLOCK_TIMEOUT_PRESETS: &[(u64, &str)] = &[
+    (300, "5m"),
+    (900, "15m"),
+    (3_600, "1h"),
+    (14_400, "4h"),
+    (86_400, "24h"),
+    (0, "Never (0)"),
+];
+
+fn format_unlock_duration(secs: u64) -> String {
+    if secs == 0 {
+        return "No auto-lock".to_string();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    let rem_s = secs % 60;
+    if secs < 3_600 {
+        return if rem_s == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem_s}s")
+        };
+    }
+    let hours = secs / 3_600;
+    let rem_m = (secs % 3_600) / 60;
+    if secs < 86_400 {
+        return if rem_m == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {rem_m}m")
+        };
+    }
+    let days = secs / 86_400;
+    let rem_h = (secs % 86_400) / 3_600;
+    if rem_h == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d {rem_h}h")
+    }
+}
+
+fn step_unlock_timeout_preset(form: &mut WalletUnlockForm, delta: isize) {
+    let cur = form.timeout_secs.trim().parse::<u64>().ok();
+    let len = UNLOCK_TIMEOUT_PRESETS.len() as isize;
+    let idx = cur
+        .and_then(|v| UNLOCK_TIMEOUT_PRESETS.iter().position(|(s, _)| *s == v))
+        .map(|i| i as isize)
+        .unwrap_or(0);
+    let next = (idx + delta).rem_euclid(len) as usize;
+    form.timeout_secs = UNLOCK_TIMEOUT_PRESETS[next].0.to_string();
+}
+
+fn tui_align_pq_to_hd(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.pq_align_confirm = false;
+        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    match crate::rpc::align_pq_vault_to_hd_guarded(
+        ops.chainstate,
+        ops.mempool,
+        ops.wallet,
+        ops.chain_params.network,
+        false,
+    ) {
+        Ok((store, bak, archived_count)) => {
+            state.pq_vault = Some(store);
+            state.pq_align_confirm = false;
+            state.pq_seed_confirm_rotate = false;
+            state.clamp_pq_selection();
+            state.wallet_force_refresh = true;
+            if let Ok(_pq_lock) = crate::pq_vault::pq_vault_lock().lock() {
+                if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
+                    if let Ok(guard) = ops.wallet.lock() {
+                        let active_fp = guard.hd_fingerprint_hex();
+                        state.wallet_sidecar_coverage =
+                            Some(crate::rpc::inspect_sidecar_seed_coverage(
+                                &guard.data_dir(),
+                                active_fp.as_deref(),
+                            ));
+                    }
+                }
+            }
+            let bak_note = bak
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| format!(" (archived to {n})"))
+                .unwrap_or_default();
+            state.wallet_status = None;
+            state.toast(
+                ToastTone::Success,
+                format!(
+                    "PQ Hash Vaults aligned to 24-word HD seed ({archived_count} empty vault(s) cleared{bak_note})."
+                ),
+            );
+        }
+        Err(err) => {
+            state.pq_align_confirm = false;
+            state.wallet_status = Some(format!("Cannot align PQ vaults: {err}"));
+        }
+    }
+}
+
 fn submit_wallet_unlock(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     let Some(ops) = wallet_ops else {
         state.hd_unlock_form.clear();
@@ -5594,13 +5959,21 @@ fn submit_wallet_unlock(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
         return;
     };
     let pass = Zeroizing::new((*state.hd_unlock_form.passphrase).clone());
-    let timeout = state
-        .hd_unlock_form
-        .timeout_secs
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(300)
-        .clamp(10, 86_400);
+    let raw_timeout = state.hd_unlock_form.timeout_secs.trim();
+    let timeout: u64 = if raw_timeout.is_empty() {
+        300
+    } else {
+        match raw_timeout.parse::<u64>() {
+            Ok(0) => 0,
+            Ok(secs) => secs.clamp(10, 86_400 * 30),
+            Err(_) => {
+                state.wallet_status = Some(
+                    "Timeout must be a whole number of seconds (0 = Never auto-lock).".to_string(),
+                );
+                return;
+            }
+        }
+    };
     if pass.is_empty() {
         state.wallet_status = Some("Enter your wallet passphrase.".to_string());
         return;
@@ -5632,10 +6005,15 @@ fn submit_wallet_unlock(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             state.wallet_force_refresh = true;
             if let Some(alert) = state.wallet_integrity_alert.clone() {
                 state.toast(ToastTone::Error, format!("INTEGRITY ALERT: {alert}"));
+            } else if timeout == 0 {
+                state.toast(
+                    ToastTone::Success,
+                    "Wallet unlocked (auto-lock OFF · press L to lock manually)",
+                );
             } else {
                 state.toast(
                     ToastTone::Success,
-                    format!("Wallet unlocked for {timeout}s"),
+                    format!("Wallet unlocked for {}", format_unlock_duration(timeout)),
                 );
             }
         }
@@ -5662,7 +6040,7 @@ fn submit_hd_restore(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
         state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
         return;
     };
-    let mnemonic = Zeroizing::new(state.hd_restore_form.mnemonic.trim().to_string());
+    let mnemonic = state.hd_restore_form.assembled_mnemonic();
     let passphrase = Zeroizing::new((*state.hd_restore_form.passphrase).clone());
     let birthday: i32 = state
         .hd_restore_form
@@ -5677,8 +6055,15 @@ fn submit_hd_restore(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
         .parse::<u32>()
         .unwrap_or(crate::hd_wallet::DEFAULT_HD_GAP_LIMIT)
         .clamp(1, crate::hd_wallet::MAX_HD_GAP_LIMIT);
-    if mnemonic.is_empty() {
-        state.wallet_status = Some("Paste or type your 12- to 24-word BIP-39 phrase.".to_string());
+    if !state.hd_restore_form.all_words_filled() {
+        let filled = state.hd_restore_form.filled_word_count();
+        let expected = state.hd_restore_form.word_count;
+        if let Some(first_empty) = state.hd_restore_form.first_empty_word_index() {
+            state.hd_restore_form.focus = first_empty as u8;
+        }
+        state.wallet_status = Some(format!(
+            "Fill all {expected} word boxes ({filled}/{expected} entered) or switch word count above."
+        ));
         return;
     }
     if let Err(err) = crate::hd_wallet::HdMasterSeed::from_mnemonic(&mnemonic, &passphrase) {
@@ -5693,7 +6078,7 @@ fn submit_hd_restore(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
     // M4: Require typing RESTORE explicitly before replacing any populated wallet/sidecar state.
     if has_existing_data && state.hd_restore_form.confirm_text.trim() != "RESTORE" {
         state.hd_restore_form.confirm_overwrite = true;
-        state.hd_restore_form.focus = 4;
+        state.hd_restore_form.focus = state.hd_restore_form.confirm_focus();
         state.wallet_status = Some(
             "Wallet already has keys, history, or sidecars. A 0600 pre-restore backup will be saved first; type RESTORE below to confirm."
                 .to_string(),
@@ -6176,9 +6561,11 @@ struct WalletTxRow {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WalletAddressKind {
     TransparentReceive,
+    TransparentImported,
     TransparentChange,
     TransparentWatch,
     Sapling,
+    SaplingImported,
     SaplingWatch,
 }
 
@@ -6186,9 +6573,11 @@ impl WalletAddressKind {
     fn label(self) -> &'static str {
         match self {
             Self::TransparentReceive => "t",
+            Self::TransparentImported => "t·imp",
             Self::TransparentChange => "t·chg",
             Self::TransparentWatch => "t·watch",
             Self::Sapling => "z",
+            Self::SaplingImported => "z·imp",
             Self::SaplingWatch => "z·watch",
         }
     }
@@ -6203,8 +6592,15 @@ impl WalletAddressKind {
     fn is_transparent(self) -> bool {
         matches!(
             self,
-            Self::TransparentReceive | Self::TransparentChange | Self::TransparentWatch
+            Self::TransparentReceive
+                | Self::TransparentImported
+                | Self::TransparentChange
+                | Self::TransparentWatch
         )
+    }
+
+    fn is_imported(self) -> bool {
+        matches!(self, Self::TransparentImported | Self::SaplingImported)
     }
 }
 
@@ -6224,6 +6620,7 @@ enum WalletModal {
     PqSeed,
     PqRecover,
     ImportWatch,
+    ImportKey,
     ConfirmCollateralUnlock,
     TxSimulate,
     Encrypt,
@@ -6305,25 +6702,31 @@ impl WalletHdVerifyForm {
     }
 }
 
+const HD_RESTORE_WORD_COUNTS: [usize; 5] = [24, 12, 15, 18, 21];
+
 struct WalletHdRestoreForm {
-    mnemonic: Zeroizing<String>,
+    word_count: usize,
+    words: Vec<Zeroizing<String>>,
     passphrase: Zeroizing<String>,
     birthday: String,
     gap_limit: String,
     confirm_text: String,
     focus: u8,
+    grid_cols: usize,
     confirm_overwrite: bool,
 }
 
 impl Default for WalletHdRestoreForm {
     fn default() -> Self {
         Self {
-            mnemonic: Zeroizing::new(String::new()),
+            word_count: 24,
+            words: (0..24).map(|_| Zeroizing::new(String::new())).collect(),
             passphrase: Zeroizing::new(String::new()),
             birthday: "0".to_string(),
             gap_limit: crate::hd_wallet::DEFAULT_HD_GAP_LIMIT.to_string(),
             confirm_text: String::new(),
             focus: 0,
+            grid_cols: 4,
             confirm_overwrite: false,
         }
     }
@@ -6331,13 +6734,198 @@ impl Default for WalletHdRestoreForm {
 
 impl WalletHdRestoreForm {
     fn clear(&mut self) {
-        self.mnemonic.zeroize();
+        for word in &mut self.words {
+            word.zeroize();
+        }
+        self.word_count = 24;
         self.passphrase.zeroize();
         self.birthday = "0".to_string();
         self.gap_limit = crate::hd_wallet::DEFAULT_HD_GAP_LIMIT.to_string();
         self.confirm_text.clear();
         self.focus = 0;
         self.confirm_overwrite = false;
+    }
+
+    fn set_word_count(&mut self, count: usize) {
+        if !HD_RESTORE_WORD_COUNTS.contains(&count) {
+            return;
+        }
+        let was_extra = (self.focus as usize) >= self.word_count;
+        let extra_offset = (self.focus as usize).saturating_sub(self.word_count);
+        for word in &mut self.words[count..] {
+            word.zeroize();
+        }
+        self.word_count = count;
+        if was_extra {
+            let max_idx = self.total_fields().saturating_sub(1);
+            self.focus = (count + extra_offset).min(max_idx) as u8;
+        } else if (self.focus as usize) >= count {
+            self.focus = count.saturating_sub(1) as u8;
+        }
+    }
+
+    fn passphrase_focus(&self) -> u8 {
+        self.word_count as u8
+    }
+
+    fn birthday_focus(&self) -> u8 {
+        (self.word_count + 1) as u8
+    }
+
+    fn gap_focus(&self) -> u8 {
+        (self.word_count + 2) as u8
+    }
+
+    fn confirm_focus(&self) -> u8 {
+        (self.word_count + 3) as u8
+    }
+
+    fn total_fields(&self) -> usize {
+        self.word_count + if self.confirm_overwrite { 4 } else { 3 }
+    }
+
+    fn is_word_focus(&self) -> bool {
+        (self.focus as usize) < self.word_count
+    }
+
+    fn filled_word_count(&self) -> usize {
+        self.words[..self.word_count]
+            .iter()
+            .filter(|w| !w.trim().is_empty())
+            .count()
+    }
+
+    fn valid_word_count(&self) -> usize {
+        self.words[..self.word_count]
+            .iter()
+            .filter(|w| crate::pq_vault::is_valid_bip39_word(w))
+            .count()
+    }
+
+    fn all_words_filled(&self) -> bool {
+        self.filled_word_count() == self.word_count
+    }
+
+    fn first_empty_word_index(&self) -> Option<usize> {
+        self.words[..self.word_count]
+            .iter()
+            .position(|w| w.trim().is_empty())
+    }
+
+    fn assembled_mnemonic(&self) -> Zeroizing<String> {
+        let mut out = Zeroizing::new(String::with_capacity(self.word_count * 9));
+        let mut first = true;
+        for w in &self.words[..self.word_count] {
+            let t = w.trim();
+            if !t.is_empty() {
+                if !first {
+                    out.push(' ');
+                }
+                out.push_str(t);
+                first = false;
+            }
+        }
+        out
+    }
+
+    fn current_word_suggestions(&self, max: usize) -> Vec<&'static str> {
+        if !self.is_word_focus() {
+            return Vec::new();
+        }
+        let cur = self.words[self.focus as usize].trim();
+        if cur.is_empty() {
+            return Vec::new();
+        }
+        crate::pq_vault::bip39_word_suggestions(cur, max)
+    }
+
+    fn try_autocomplete_current_word(&mut self) -> bool {
+        if !self.is_word_focus() {
+            return false;
+        }
+        let idx = self.focus as usize;
+        let cur = self.words[idx].trim().to_string();
+        if cur.is_empty() || crate::pq_vault::is_valid_bip39_word(&cur) {
+            return false;
+        }
+        let matches = crate::pq_vault::bip39_word_suggestions(&cur, 2);
+        if matches.len() == 1 {
+            self.words[idx].zeroize();
+            self.words[idx].push_str(matches[0]);
+            return true;
+        }
+        false
+    }
+
+    fn pick_suggestion(&mut self, suggestion_idx: usize) -> bool {
+        if !self.is_word_focus() {
+            return false;
+        }
+        let matches = self.current_word_suggestions(6);
+        let Some(&chosen) = matches.get(suggestion_idx) else {
+            return false;
+        };
+        let idx = self.focus as usize;
+        self.words[idx].zeroize();
+        self.words[idx].push_str(chosen);
+        let total = self.total_fields();
+        self.focus = ((idx + 1) % total) as u8;
+        true
+    }
+
+    fn paste_words(&mut self, text: &str) -> usize {
+        if !self.is_word_focus() {
+            return 0;
+        }
+        let mut tokens: Vec<String> = Vec::new();
+        for raw in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Strip optional leading numbering like `1.`, `01)`, `24:` inside a token.
+            let stripped = trimmed.trim_start_matches(|c: char| {
+                c.is_ascii_digit() || matches!(c, '.' | ')' | ':' | '#' | '-')
+            });
+            let cleaned: String = stripped
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .take(12)
+                .collect();
+            if !cleaned.is_empty() {
+                tokens.push(cleaned);
+            }
+        }
+        if tokens.is_empty() {
+            return 0;
+        }
+        if tokens.len() >= 2 && self.focus == 0 && HD_RESTORE_WORD_COUNTS.contains(&tokens.len()) {
+            self.set_word_count(tokens.len());
+        }
+        let start = self.focus as usize;
+        let mut inserted = 0usize;
+        if tokens.len() == 1 {
+            let slot = &mut self.words[start];
+            let room = 12usize.saturating_sub(slot.chars().count());
+            for ch in tokens[0].chars().take(room) {
+                slot.push(ch);
+                inserted += 1;
+            }
+            return inserted;
+        }
+        for (offset, tok) in tokens.into_iter().enumerate() {
+            let slot_idx = start + offset;
+            if slot_idx >= self.word_count {
+                break;
+            }
+            self.words[slot_idx].zeroize();
+            self.words[slot_idx].push_str(&tok);
+            inserted += 1;
+        }
+        let next_idx = (start + inserted).min(self.word_count);
+        self.focus = next_idx as u8;
+        inserted
     }
 }
 
@@ -6488,6 +7076,31 @@ struct WalletImportWatchForm {
     address: String,
     label: String,
     focus: WalletImportWatchField,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+enum WalletImportKeyField {
+    #[default]
+    Key,
+    Label,
+    ConfirmAck,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WalletImportKeyForm {
+    key: Zeroizing<String>,
+    label: String,
+    acknowledged_backup: bool,
+    focus: WalletImportKeyField,
+}
+
+impl WalletImportKeyForm {
+    fn clear(&mut self) {
+        self.key.zeroize();
+        self.label.clear();
+        self.acknowledged_backup = false;
+        self.focus = WalletImportKeyField::Key;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7603,6 +8216,7 @@ struct TuiState {
     wallet_modal: Option<WalletModal>,
     wallet_send_form: WalletSendForm,
     wallet_import_watch_form: WalletImportWatchForm,
+    wallet_import_key_form: WalletImportKeyForm,
     pq_sweep_form: PqSweepForm,
     /// True only when the most recent rendered frame visibly displayed the full PQ sweep review.
     pq_sweep_review_visible: bool,
@@ -7627,6 +8241,7 @@ struct TuiState {
     pq_recover_seed_input: Zeroizing<String>,
     pq_seed_revealed: bool,
     pq_seed_confirm_rotate: bool,
+    pq_align_confirm: bool,
     wallet_hd_meta: Option<crate::hd_wallet::HdPublicMeta>,
     wallet_imported_keys: Option<usize>,
     wallet_retired_seeds: Option<usize>,
@@ -7770,6 +8385,7 @@ impl TuiState {
             wallet_modal: None,
             wallet_send_form: WalletSendForm::default(),
             wallet_import_watch_form: WalletImportWatchForm::default(),
+            wallet_import_key_form: WalletImportKeyForm::default(),
             pq_sweep_form: PqSweepForm::default(),
             pq_sweep_review_visible: false,
             data_dir: PathBuf::from("."),
@@ -7792,6 +8408,7 @@ impl TuiState {
             pq_recover_seed_input: Zeroizing::new(String::new()),
             pq_seed_revealed: false,
             pq_seed_confirm_rotate: false,
+            pq_align_confirm: false,
             wallet_hd_meta: None,
             wallet_imported_keys: None,
             wallet_retired_seeds: None,
@@ -7919,6 +8536,15 @@ impl TuiState {
                     }
                 })
             }
+            Layer::Wallet(WalletModal::ImportKey) => match self.wallet_import_key_form.focus {
+                WalletImportKeyField::Key => {
+                    Some((InputKind::PrivateKey, &mut *self.wallet_import_key_form.key))
+                }
+                WalletImportKeyField::Label => {
+                    Some((InputKind::Label, &mut self.wallet_import_key_form.label))
+                }
+                WalletImportKeyField::ConfirmAck => None,
+            },
             Layer::Wallet(WalletModal::TxSimulate) => {
                 Some((InputKind::Hex, &mut self.tx_sim_hex_input))
             }
@@ -7940,13 +8566,21 @@ impl TuiState {
                     None
                 }
             }
-            Layer::Wallet(WalletModal::HdRestore) => Some(match self.hd_restore_form.focus {
-                0 => (InputKind::Seed, &mut *self.hd_restore_form.mnemonic),
-                1 => (InputKind::Passphrase, &mut *self.hd_restore_form.passphrase),
-                2 => (InputKind::Amount, &mut self.hd_restore_form.birthday),
-                3 => (InputKind::Amount, &mut self.hd_restore_form.gap_limit),
-                _ => (InputKind::Confirm, &mut self.hd_restore_form.confirm_text),
-            }),
+            Layer::Wallet(WalletModal::HdRestore) => {
+                let focus = self.hd_restore_form.focus as usize;
+                let wc = self.hd_restore_form.word_count;
+                if focus < wc {
+                    Some((InputKind::SeedWord, &mut *self.hd_restore_form.words[focus]))
+                } else if focus == wc {
+                    Some((InputKind::Passphrase, &mut *self.hd_restore_form.passphrase))
+                } else if focus == wc + 1 {
+                    Some((InputKind::Amount, &mut self.hd_restore_form.birthday))
+                } else if focus == wc + 2 {
+                    Some((InputKind::Amount, &mut self.hd_restore_form.gap_limit))
+                } else {
+                    Some((InputKind::Confirm, &mut self.hd_restore_form.confirm_text))
+                }
+            }
             Layer::Wallet(WalletModal::BackupFile) => {
                 Some((InputKind::Label, &mut self.hd_backup_form.filename))
             }
@@ -7975,6 +8609,7 @@ impl TuiState {
             Layer::Wallet(WalletModal::PqSeed) => {
                 self.pq_seed_revealed = false;
                 self.pq_seed_confirm_rotate = false;
+                self.pq_align_confirm = false;
                 self.reseal_pq_vault_if_encrypted();
                 self.wallet_modal = None;
             }
@@ -8009,6 +8644,10 @@ impl TuiState {
             }
             Layer::Wallet(WalletModal::BackupFile) => {
                 self.hd_backup_form.filename.clear();
+                self.wallet_modal = None;
+            }
+            Layer::Wallet(WalletModal::ImportKey) => {
+                self.wallet_import_key_form.clear();
                 self.wallet_modal = None;
             }
             Layer::Wallet(_) => self.wallet_modal = None,
@@ -8423,6 +9062,7 @@ impl TuiState {
         self.hd_seed_words.zeroize();
         self.hd_seed_challenge_indices = None;
         self.hd_seed_verify_form.clear();
+        self.pq_align_confirm = false;
     }
 
     /// Drops any cached PQ and SSP vault stores (zeroizing secrets on drop) and resets seed
@@ -8430,6 +9070,7 @@ impl TuiState {
     fn drop_unsealed_pq_vault(&mut self) {
         self.pq_seed_revealed = false;
         self.pq_seed_confirm_rotate = false;
+        self.pq_align_confirm = false;
         self.pq_vault = None;
         self.ssp_vault = None;
         self.clear_hd_seed_reveal();
@@ -8496,6 +9137,10 @@ impl TuiState {
         if leaving_wallet {
             self.drop_unsealed_pq_vault();
             self.clear_pq_recover_seed_input();
+            self.wallet_import_key_form.clear();
+            if self.wallet_modal == Some(WalletModal::ImportKey) {
+                self.wallet_modal = None;
+            }
         } else if entering_wallet {
             self.wallet_force_refresh = true;
         }
@@ -8511,6 +9156,10 @@ impl TuiState {
         self.ssp_pairing_qr_revealed = false;
         self.pq_seed_revealed = false;
         self.pq_seed_confirm_rotate = false;
+        self.wallet_import_key_form.clear();
+        if self.wallet_modal == Some(WalletModal::ImportKey) {
+            self.wallet_modal = None;
+        }
         if leaving_pq {
             self.reseal_pq_vault_if_encrypted();
         }
@@ -8906,6 +9555,14 @@ impl TuiState {
         if locked {
             if self.hd_seed_revealed || !self.hd_seed_words.is_empty() {
                 self.clear_hd_seed_reveal();
+            }
+            if !self.wallet_import_key_form.key.is_empty()
+                || self.wallet_modal == Some(WalletModal::ImportKey)
+            {
+                self.wallet_import_key_form.clear();
+                if self.wallet_modal == Some(WalletModal::ImportKey) {
+                    self.wallet_modal = None;
+                }
             }
             if self.pq_seed_revealed
                 || self
@@ -10583,11 +11240,14 @@ fn refresh_wallet_details(
             address,
             label,
             is_change,
+            is_imported,
         } in transparent
         {
             addresses.push(WalletAddressRow {
                 kind: if is_change {
                     WalletAddressKind::TransparentChange
+                } else if is_imported {
+                    WalletAddressKind::TransparentImported
                 } else {
                     WalletAddressKind::TransparentReceive
                 },
@@ -10617,11 +11277,14 @@ fn refresh_wallet_details(
         for SaplingAddressInfo {
             address,
             is_watchonly,
+            is_imported,
         } in sapling
         {
             addresses.push(WalletAddressRow {
                 kind: if is_watchonly {
                     WalletAddressKind::SaplingWatch
+                } else if is_imported {
+                    WalletAddressKind::SaplingImported
                 } else {
                     WalletAddressKind::Sapling
                 },
@@ -10695,12 +11358,7 @@ fn refresh_wallet_details(
     }
 
     for row in &mut addresses {
-        if !matches!(
-            row.kind,
-            WalletAddressKind::TransparentReceive
-                | WalletAddressKind::TransparentChange
-                | WalletAddressKind::TransparentWatch
-        ) {
+        if !row.kind.is_transparent() {
             continue;
         }
         if let Ok(script) = address_to_script_pubkey(&row.address, wallet_network) {
@@ -10999,7 +11657,13 @@ fn edit_focused_input(key: KeyEvent, state: &mut TuiState) -> bool {
             true
         }
         KeyCode::Char(_) if ctrl_u => {
-            if kind == InputKind::Seed {
+            if matches!(
+                kind,
+                InputKind::Seed
+                    | InputKind::SeedWord
+                    | InputKind::Passphrase
+                    | InputKind::PrivateKey
+            ) {
                 buf.zeroize();
             } else {
                 buf.clear();
@@ -11026,6 +11690,13 @@ fn edit_focused_input(key: KeyEvent, state: &mut TuiState) -> bool {
 /// field. With no field focused it is dropped; pasted text is never replayed as hotkeys.
 fn handle_paste(text: &str, state: &mut TuiState) -> bool {
     let layer = state.layer();
+    if layer == Layer::Wallet(WalletModal::HdRestore) && state.hd_restore_form.is_word_focus() {
+        let inserted = state.hd_restore_form.paste_words(text);
+        if inserted > 0 {
+            state.wallet_status = None;
+        }
+        return inserted > 0;
+    }
     let result = {
         let Some((kind, buf)) = state.focused_input() else {
             return false;
@@ -11144,9 +11815,15 @@ fn handle_wallet_modal_key(
     }
 
     if modal == WalletModal::PqSeed {
+        let pq_covered = state
+            .wallet_sidecar_coverage
+            .as_ref()
+            .is_none_or(|c| c.pq_covered);
         match key.code {
             KeyCode::Esc => {
-                if state.pq_seed_confirm_rotate {
+                if state.pq_align_confirm {
+                    state.pq_align_confirm = false;
+                } else if state.pq_seed_confirm_rotate {
                     state.pq_seed_confirm_rotate = false;
                 } else {
                     state.close_top_layer();
@@ -11155,12 +11832,24 @@ fn handle_wallet_modal_key(
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                 modal_submit(state, wallet_ops);
             }
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if !pq_covered
+                    && state.wallet_hd_meta.is_some()
+                    && !state.pq_align_confirm
+                    && !state.pq_seed_confirm_rotate =>
+            {
+                state.pq_align_confirm = true;
+                state.wallet_status = None;
+            }
             KeyCode::Char('h') | KeyCode::Char('H') => {
                 state.pq_seed_revealed = false;
                 state.pq_seed_confirm_rotate = false;
+                state.pq_align_confirm = false;
                 state.reseal_pq_vault_if_encrypted();
             }
-            KeyCode::Char('g') | KeyCode::Char('G') if state.pq_seed_revealed => {
+            KeyCode::Char('g') | KeyCode::Char('G')
+                if state.pq_seed_revealed && !state.pq_align_confirm =>
+            {
                 state.pq_seed_confirm_rotate = true;
             }
             _ => {}
@@ -11171,13 +11860,48 @@ fn handle_wallet_modal_key(
     if modal == WalletModal::HdSeed && state.hd_seed_challenge_indices.is_none() {
         let is_encrypted = state.wallet_encrypted == Some(true);
         let is_unlocked = is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
+        let pq_covered = state
+            .wallet_sidecar_coverage
+            .as_ref()
+            .is_none_or(|c| c.pq_covered);
         match key.code {
-            KeyCode::Esc => state.close_top_layer(),
+            KeyCode::Esc => {
+                if state.pq_align_confirm {
+                    state.pq_align_confirm = false;
+                } else {
+                    state.close_top_layer();
+                }
+            }
             KeyCode::Char('e') | KeyCode::Char('E') if !is_encrypted => {
                 open_encrypt_modal(state);
             }
-            KeyCode::Char('u') | KeyCode::Char('U') if is_encrypted && !is_unlocked => {
+            KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Char('u') | KeyCode::Char('U')
+                if is_encrypted && !is_unlocked =>
+            {
                 open_unlock_modal(state);
+            }
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if is_unlocked
+                    && state.wallet_hd_meta.is_some()
+                    && !state.hd_seed_revealed
+                    && !pq_covered
+                    && !state.pq_align_confirm =>
+            {
+                state.pq_align_confirm = true;
+                state.wallet_status = None;
+            }
+            KeyCode::Char('r') | KeyCode::Char('R')
+                if is_unlocked && state.wallet_hd_meta.is_none() =>
+            {
+                open_hd_restore_modal(state);
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') if state.pq_align_confirm => {
+                tui_align_pq_to_hd(state, wallet_ops);
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y')
+                if is_unlocked && state.wallet_hd_meta.is_none() =>
+            {
+                tui_hd_upgrade_legacy(state, wallet_ops);
             }
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y')
                 if is_unlocked && !state.hd_seed_revealed =>
@@ -11191,6 +11915,155 @@ fn handle_wallet_modal_key(
                 state.clear_hd_seed_reveal();
             }
             _ => {}
+        }
+        return;
+    }
+
+    if modal == WalletModal::ImportKey {
+        let is_encrypted = state.wallet_encrypted == Some(true);
+        let is_unlocked = is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
+        if is_encrypted && !is_unlocked {
+            match key.code {
+                KeyCode::Esc => state.close_top_layer(),
+                KeyCode::Char('e')
+                | KeyCode::Char('E')
+                | KeyCode::Char('u')
+                | KeyCode::Char('U') => {
+                    state.wallet_import_key_form.clear();
+                    open_unlock_modal(state);
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => state.close_top_layer(),
+            KeyCode::Tab | KeyCode::Down => modal_cycle_focus(state),
+            KeyCode::BackTab | KeyCode::Up => {
+                state.wallet_import_key_form.focus = match state.wallet_import_key_form.focus {
+                    WalletImportKeyField::Key => WalletImportKeyField::ConfirmAck,
+                    WalletImportKeyField::Label => WalletImportKeyField::Key,
+                    WalletImportKeyField::ConfirmAck => WalletImportKeyField::Label,
+                };
+            }
+            KeyCode::Char(' ')
+                if state.wallet_import_key_form.focus == WalletImportKeyField::ConfirmAck =>
+            {
+                state.wallet_import_key_form.acknowledged_backup =
+                    !state.wallet_import_key_form.acknowledged_backup;
+                state.wallet_status = None;
+            }
+            KeyCode::Enter => {
+                if state.wallet_import_key_form.focus == WalletImportKeyField::ConfirmAck
+                    && !state.wallet_import_key_form.acknowledged_backup
+                {
+                    state.wallet_import_key_form.acknowledged_backup = true;
+                    state.wallet_status = None;
+                } else {
+                    submit_import_key(state, wallet_ops);
+                }
+            }
+            _ => {
+                edit_focused_input(key, state);
+            }
+        }
+        return;
+    }
+
+    if modal == WalletModal::Unlock {
+        match key.code {
+            KeyCode::Esc => state.close_top_layer(),
+            KeyCode::Enter => submit_wallet_unlock(state, wallet_ops),
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                modal_cycle_focus(state);
+            }
+            KeyCode::Left if state.hd_unlock_form.focus == 1 => {
+                step_unlock_timeout_preset(&mut state.hd_unlock_form, -1);
+                state.wallet_status = None;
+            }
+            KeyCode::Right if state.hd_unlock_form.focus == 1 => {
+                step_unlock_timeout_preset(&mut state.hd_unlock_form, 1);
+                state.wallet_status = None;
+            }
+            _ => {
+                edit_focused_input(key, state);
+            }
+        }
+        return;
+    }
+
+    if modal == WalletModal::HdRestore {
+        let total = state.hd_restore_form.total_fields();
+        let wc = state.hd_restore_form.word_count;
+        let cols = state.hd_restore_form.grid_cols.max(1);
+        let focus = state.hd_restore_form.focus as usize;
+        let in_grid = focus < wc;
+        let chord = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => state.close_top_layer(),
+            KeyCode::Tab => {
+                if in_grid {
+                    state.hd_restore_form.try_autocomplete_current_word();
+                }
+                state.hd_restore_form.focus = ((focus + 1) % total) as u8;
+            }
+            KeyCode::BackTab => {
+                state.hd_restore_form.focus = ((focus + total - 1) % total) as u8;
+            }
+            KeyCode::Right if in_grid => {
+                state.hd_restore_form.focus = ((focus + 1) % total) as u8;
+            }
+            KeyCode::Left if in_grid => {
+                state.hd_restore_form.focus = ((focus + total - 1) % total) as u8;
+            }
+            KeyCode::Down => {
+                if in_grid {
+                    if focus + cols < wc {
+                        state.hd_restore_form.focus = (focus + cols) as u8;
+                    } else {
+                        state.hd_restore_form.focus = state.hd_restore_form.passphrase_focus();
+                    }
+                } else {
+                    state.hd_restore_form.focus = ((focus + 1) % total) as u8;
+                }
+            }
+            KeyCode::Up => {
+                if in_grid {
+                    if focus >= cols {
+                        state.hd_restore_form.focus = (focus - cols) as u8;
+                    } else {
+                        state.hd_restore_form.focus = (total - 1) as u8;
+                    }
+                } else if focus == wc {
+                    state.hd_restore_form.focus = wc.saturating_sub(1) as u8;
+                } else {
+                    state.hd_restore_form.focus = focus.saturating_sub(1) as u8;
+                }
+            }
+            KeyCode::Char(' ') if in_grid && !chord => {
+                if !state.hd_restore_form.words[focus].is_empty() {
+                    state.hd_restore_form.try_autocomplete_current_word();
+                    state.hd_restore_form.focus = ((focus + 1) % total) as u8;
+                }
+            }
+            KeyCode::Backspace
+                if in_grid && state.hd_restore_form.words[focus].is_empty() && focus > 0 =>
+            {
+                state.hd_restore_form.focus = (focus - 1) as u8;
+            }
+            KeyCode::Enter => {
+                if in_grid && !state.hd_restore_form.all_words_filled() {
+                    state.hd_restore_form.try_autocomplete_current_word();
+                    state.hd_restore_form.focus = ((focus + 1) % total) as u8;
+                } else {
+                    submit_hd_restore(state, wallet_ops);
+                }
+            }
+            _ => {
+                edit_focused_input(key, state);
+            }
         }
         return;
     }
@@ -11710,6 +12583,11 @@ fn handle_base_key(
                 open_backup_file_modal(state);
             }
         }
+        KeyCode::Char('K') => {
+            if on_wallet && state.wallet_mode == WalletMode::Standard {
+                open_import_key_modal(state);
+            }
+        }
         KeyCode::Char('T') => {
             if on_wallet && state.wallet_mode == WalletMode::Standard {
                 state.wallet_pane = match state.wallet_pane {
@@ -12160,6 +13038,7 @@ fn draw(
         Layer::Wallet(WalletModal::PqSeed) => draw_wallet_pq_seed_modal(frame, state),
         Layer::Wallet(WalletModal::PqRecover) => draw_wallet_pq_recover_modal(frame, state),
         Layer::Wallet(WalletModal::ImportWatch) => draw_wallet_import_watch_modal(frame, state),
+        Layer::Wallet(WalletModal::ImportKey) => draw_wallet_import_key_modal(frame, state),
         Layer::Wallet(WalletModal::ConfirmCollateralUnlock) => {
             draw_wallet_confirm_collateral_unlock_modal(frame, state);
         }
@@ -18396,7 +19275,14 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
         let (badge, badge_style) = match state.wallet_encrypted {
             Some(false) => ("○ Unencrypted".to_string(), style_warn()),
             Some(true) if is_unlocked => (
-                format!("● Unlocked ({}s)", unlocked_until - now),
+                if unlocked_until == crate::wallet::WALLET_UNLOCK_NO_TIMEOUT {
+                    "● Unlocked (No auto-lock)".to_string()
+                } else {
+                    format!(
+                        "● Unlocked ({})",
+                        format_unlock_duration(unlocked_until.saturating_sub(now))
+                    )
+                },
                 style_ok(),
             ),
             Some(true) => ("● Locked".to_string(), style_error()),
@@ -18434,9 +19320,10 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
             } else {
                 ("⚠ Backup Seed", style_warn())
             };
-            let imported_suffix = match state.wallet_imported_keys.unwrap_or(0) {
+            let imported_count = state.wallet_imported_keys.unwrap_or(0);
+            let imported_suffix = match imported_count {
                 0 => String::new(),
-                n => format!(" · {n} imported"),
+                n => format!(" · ⚠ {n} imported (wallet.dat only)"),
             };
             let retired_suffix = match state.wallet_retired_seeds.unwrap_or(0) {
                 0 => String::new(),
@@ -18450,7 +19337,14 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
             let mut spans = vec![
                 Span::styled(format!("BIP-39 HD · fp:{fp_display} · "), style_text()),
                 Span::styled(backup_txt, backup_style),
-                Span::styled(imported_suffix, style_muted()),
+                Span::styled(
+                    imported_suffix,
+                    if imported_count > 0 {
+                        style_warn()
+                    } else {
+                        style_muted()
+                    },
+                ),
             ];
             if !retired_suffix.is_empty() {
                 spans.push(Span::styled(retired_suffix, style_warn()));
@@ -18640,6 +19534,12 @@ fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
                     UiButtonAction::WalletOpenBackupFile,
                     PillTone::Normal,
                 );
+                sec_row.pill(
+                    state,
+                    "Import Key (K)",
+                    UiButtonAction::WalletOpenImportKey,
+                    PillTone::Normal,
+                );
                 stack.push(sec_row.line());
             }
         }
@@ -18797,7 +19697,14 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
         let pad = budget.saturating_sub(text_width(&address) + text_width(&label));
         let line = Line::from(vec![
             Span::styled(if selected { "▸ " } else { "  " }, style_key()),
-            Span::styled(pad_right(row.kind.label(), KIND_W), style_muted()),
+            Span::styled(
+                pad_right(row.kind.label(), KIND_W),
+                if row.kind.is_imported() {
+                    style_warn()
+                } else {
+                    style_muted()
+                },
+            ),
             Span::raw(" "),
             Span::styled(
                 address,
@@ -21472,7 +22379,18 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let theme = th();
     let revealed = state.pq_seed_revealed;
     let confirming = state.pq_seed_confirm_rotate;
-    let (title, accent) = if !revealed {
+    let confirming_align = state.pq_align_confirm;
+    let pq_covered = state
+        .wallet_sidecar_coverage
+        .as_ref()
+        .is_none_or(|c| c.pq_covered);
+    let can_align_pq = !pq_covered && state.wallet_hd_meta.is_some();
+    let (title, accent) = if confirming_align {
+        (
+            "Align PQ Hash Vaults to Unified 24-Word HD Seed",
+            theme.warning,
+        )
+    } else if !revealed {
         (
             "⚠ Post Quantum Vault Sub-Seed · Security Warning",
             theme.danger,
@@ -21499,9 +22417,40 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         raw_vault_path.display().to_string()
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let buttons: Vec<(&str, UiButtonAction, PillTone)>;
+    let mut buttons: Vec<(&str, UiButtonAction, PillTone)>;
 
-    if !revealed {
+    if confirming_align {
+        let existing_count = state.pq_vault.as_ref().map(|s| s.vaults.len()).unwrap_or(0);
+        lines.push(Line::from(Span::styled(
+            "Archive existing 0-balance PQ vaults and align PQ Hash Vaults to your unified 24-word HD seed?",
+            style_warn(),
+        )));
+        lines.push(Line::raw(""));
+        for text in [
+            format!("• Existing PQ vault entries in pq_vault.json: {existing_count}"),
+            "• Refuses automatically if ANY existing PQ vault holds funds (confirmed or unconfirmed).".to_string(),
+            "• Saves a timestamped sealed backup (pq_vault.json.bak.<ts>) before resetting.".to_string(),
+            "• Future PQ vaults will derive directly from your single unified 24-word wallet phrase.".to_string(),
+        ] {
+            lines.push(Line::from(Span::styled(text, style_text())));
+        }
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(status.clone(), style_error())));
+        }
+        buttons = vec![
+            (
+                "Confirm Align PQ (Enter)",
+                UiButtonAction::WalletConfirmAlignPqToHd,
+                PillTone::Primary,
+            ),
+            (
+                "Cancel (Esc)",
+                UiButtonAction::WalletCancelAlignPqToHd,
+                PillTone::Normal,
+            ),
+        ];
+    } else if !revealed {
         lines.push(Line::from(Span::styled(
             "STOP. Read this before revealing your Post Quantum Vault sub-seed (distinct from your unified wallet seed).",
             style_error(),
@@ -21521,18 +22470,27 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             Span::styled(vault_path, style_text()),
         ]));
         lines.push(muted_line("(kept separate from ssp_vault.json)"));
-        buttons = vec![
-            (
-                "I understand, show seed (Enter)",
-                UiButtonAction::PqSeedReveal,
-                PillTone::Danger,
-            ),
-            (
-                "Cancel (Esc)",
-                UiButtonAction::PqSeedClose,
-                PillTone::Normal,
-            ),
-        ];
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(status.clone(), style_error())));
+        }
+        buttons = vec![(
+            "I understand, show seed (Enter)",
+            UiButtonAction::PqSeedReveal,
+            PillTone::Danger,
+        )];
+        if can_align_pq {
+            buttons.push((
+                "Align PQ to HD (a)",
+                UiButtonAction::WalletAlignPqToHd,
+                PillTone::Warning,
+            ));
+        }
+        buttons.push((
+            "Cancel (Esc)",
+            UiButtonAction::PqSeedClose,
+            PillTone::Normal,
+        ));
     } else if confirming {
         let deterministic = state
             .pq_vault
@@ -21638,15 +22596,20 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                     style_faint(),
                 ),
             ]));
-            buttons = vec![
-                (
-                    "New seed (g)",
-                    UiButtonAction::PqSeedPromptRotate,
-                    PillTone::Warning,
-                ),
-                ("Hide (h)", UiButtonAction::PqSeedHide, PillTone::Normal),
-                ("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Active),
-            ];
+            buttons = vec![(
+                "New seed (g)",
+                UiButtonAction::PqSeedPromptRotate,
+                PillTone::Warning,
+            )];
+            if can_align_pq {
+                buttons.push((
+                    "Align PQ to HD (a)",
+                    UiButtonAction::WalletAlignPqToHd,
+                    PillTone::Primary,
+                ));
+            }
+            buttons.push(("Hide (h)", UiButtonAction::PqSeedHide, PillTone::Normal));
+            buttons.push(("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Active));
         }
     } else {
         lines.push(Line::from(Span::styled(
@@ -21727,7 +22690,7 @@ fn draw_wallet_encrypt_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 }
 
 fn draw_wallet_unlock_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let (width, height) = modal_dimensions(frame.area(), 78, 14);
+    let (width, height) = modal_dimensions(frame.area(), 84, 16);
     let inner = begin_modal(
         frame,
         state,
@@ -21743,9 +22706,23 @@ fn draw_wallet_unlock_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let areas = modal_areas(inner);
     let body_w = areas.body.width as usize;
     let pass_mask = "•".repeat(state.hd_unlock_form.passphrase.chars().count());
+    let timeout_val = state.hd_unlock_form.timeout_secs.clone();
+    let parsed_timeout = timeout_val.trim().parse::<u64>().ok();
+    let timeout_hint = match parsed_timeout {
+        Some(0) => "auto-lock OFF (stays unlocked until Lock L or exit)".to_string(),
+        Some(secs) => format!(
+            "= {} (enter 0 to disable auto-lock)",
+            format_unlock_duration(secs)
+        ),
+        None if timeout_val.trim().is_empty() => {
+            "default 5m (enter 0 to disable auto-lock)".to_string()
+        }
+        None => "enter whole seconds (0 = Never auto-lock)".to_string(),
+    };
+
     let mut stack = RowStack::new(areas.body);
     stack.push(modal_note(
-        "Unlocks spending, signing, and seed export temporarily, then auto-locks and scrubs secrets.",
+        "Unlocks spending, signing, and seed export. Pick an auto-lock preset below or enter 0 to stay unlocked until manual Lock (L).",
         body_w,
         style_text(),
     ));
@@ -21759,7 +22736,27 @@ fn draw_wallet_unlock_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         0,
         "enter wallet passphrase",
     );
-    let timeout_val = state.hd_unlock_form.timeout_secs.clone();
+    if let Some(preset_rect) = stack.next_row() {
+        let mut row = PillRow::new(preset_rect);
+        row.text(pad_right("Auto-Lock", FORM_LABEL_W), style_muted());
+        for &(secs, label) in UNLOCK_TIMEOUT_PRESETS {
+            let selected = parsed_timeout == Some(secs);
+            let tone = if selected && secs == 0 {
+                PillTone::Warning
+            } else if selected {
+                PillTone::Active
+            } else {
+                PillTone::Normal
+            };
+            row.pill(
+                state,
+                label,
+                UiButtonAction::WalletUnlockTimeoutPreset(secs),
+                tone,
+            );
+        }
+        stack.push(row.line());
+    }
     push_form_field(
         &mut stack,
         state,
@@ -21767,8 +22764,14 @@ fn draw_wallet_unlock_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         &timeout_val,
         state.hd_unlock_form.focus == 1,
         1,
-        "default 300",
+        &timeout_hint,
     );
+    if parsed_timeout == Some(0) {
+        stack.push(Line::from(Span::styled(
+            "⚠ Auto-lock disabled: decrypted keys stay in memory until you press L (Lock) or exit.",
+            style_warn(),
+        )));
+    }
     stack.render(frame, style_surface());
     draw_modal_status(frame, state, areas.status);
     draw_modal_actions(
@@ -21783,7 +22786,7 @@ fn draw_wallet_unlock_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ),
             ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
-        "Tab switches fields",
+        "Tab switches · Left/Right picks preset · 0 = Never",
     );
 }
 
@@ -21861,6 +22864,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         "BIP-39".to_string()
     };
     let is_legacy_no_hd = is_encrypted && is_unlocked && state.wallet_hd_meta.is_none();
+    let confirming_align_pq = state.pq_align_confirm;
     let (title, accent) = if !is_encrypted {
         (
             "Encrypt Wallet Before Seed Backup".to_string(),
@@ -21869,6 +22873,11 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     } else if !is_unlocked {
         (
             "Wallet Locked · Unlock to View Recovery Seed".to_string(),
+            theme.warning,
+        )
+    } else if confirming_align_pq {
+        (
+            "Align PQ Hash Vaults to Unified 24-Word HD Seed".to_string(),
             theme.warning,
         )
     } else if is_legacy_no_hd {
@@ -21949,6 +22958,35 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ),
             ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ]
+    } else if confirming_align_pq {
+        lines.push(Line::from(Span::styled(
+            "Archive existing 0-balance PQ vaults and align PQ Hash Vaults to your unified 24-word HD seed?",
+            style_warn(),
+        )));
+        lines.push(Line::raw(""));
+        for text in [
+            "• Verifies all existing PQ vaults hold 0 FLUX (refuses automatically if any hold funds).",
+            "• Saves a timestamped sealed backup (pq_vault.json.bak.<ts>) before resetting.",
+            "• Future PQ Hash Vaults will derive directly from this unified 24-word wallet phrase.",
+        ] {
+            lines.push(Line::from(Span::styled(text, style_text())));
+        }
+        if let Some(status) = state.wallet_status.as_ref() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(status.clone(), style_error())));
+        }
+        vec![
+            (
+                "Confirm Align PQ (Enter)",
+                UiButtonAction::WalletConfirmAlignPqToHd,
+                PillTone::Primary,
+            ),
+            (
+                "Cancel (Esc)",
+                UiButtonAction::WalletCancelAlignPqToHd,
+                PillTone::Normal,
+            ),
+        ]
     } else if is_legacy_no_hd {
         lines.push(Line::from(Span::styled(
             "This wallet was created before v0.2.0 and does not have a 24-word HD seed yet.",
@@ -21999,13 +23037,26 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             "• Confirm nobody is watching and screen sharing / recording is off.",
             "• Write the words offline on paper or stamped metal in exact numbered order.",
             covers_line.as_str(),
-            "• Imported standalone keys (if any) still need an encrypted wallet.dat backup.",
         ] {
             lines.push(Line::from(Span::styled(text.to_string(), style_text())));
         }
+        let imported_count = state.wallet_imported_keys.unwrap_or(0);
+        if imported_count > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "⚠ {imported_count} imported standalone key(s) in wallet.dat are NOT covered by this phrase (back up wallet.dat with W)."
+                ),
+                style_warn(),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "• Imported standalone keys (if any) are stored only in wallet.dat and need a separate backup.",
+                style_text(),
+            )));
+        }
         if !pq_covered {
             lines.push(Line::from(Span::styled(
-                "⚠ PQ Hash Vaults currently use a separate sub-seed (not covered by this phrase).",
+                "⚠ PQ Hash Vaults currently use a separate sub-seed (press a or click Align PQ to HD if 0-balance).",
                 style_warn(),
             )));
         }
@@ -22027,14 +23078,20 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(status.clone(), style_error())));
         }
-        vec![
-            (
-                "Show Recovery Seed (Enter)",
-                UiButtonAction::WalletHdSeedReveal,
-                PillTone::Danger,
-            ),
-            ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
-        ]
+        let mut gate_buttons = vec![(
+            "Show Recovery Seed (Enter)",
+            UiButtonAction::WalletHdSeedReveal,
+            PillTone::Danger,
+        )];
+        if !pq_covered {
+            gate_buttons.push((
+                "Align PQ to HD (a)",
+                UiButtonAction::WalletAlignPqToHd,
+                PillTone::Warning,
+            ));
+        }
+        gate_buttons.push(("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal));
+        gate_buttons
     } else {
         let fp = state
             .wallet_hd_meta
@@ -22103,12 +23160,23 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 }
 
 fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let modal_h = if state.hd_restore_form.confirm_overwrite {
-        22
+    let wc = state.hd_restore_form.word_count;
+    let provisional_cols = if frame.area().width >= 88 {
+        4usize
+    } else if frame.area().width >= 66 {
+        3usize
     } else {
-        20
+        2usize
     };
-    let (width, height) = modal_dimensions(frame.area(), 90, modal_h);
+    let grid_rows = wc.div_ceil(provisional_cols);
+    let modal_h = (grid_rows as u16)
+        .saturating_add(if state.hd_restore_form.confirm_overwrite {
+            13
+        } else {
+            12
+        })
+        .clamp(16, 26);
+    let (width, height) = modal_dimensions(frame.area(), 96, modal_h);
     let inner = begin_modal(
         frame,
         state,
@@ -22118,22 +23186,26 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         height,
         false,
     );
-    if inner.width < 24 || inner.height < 4 {
+    if inner.width < 24 || inner.height < 6 {
         return;
     }
     let areas = modal_areas(inner);
-    let body_w = areas.body.width as usize;
-    let mnemonic = Zeroizing::new((*state.hd_restore_form.mnemonic).clone());
-    let words = mnemonic.split_whitespace().count();
-    let display_mnemonic = if state.privacy_mode && !mnemonic.is_empty() {
-        Zeroizing::new("•".repeat(mnemonic.chars().count()))
+    let cols = if areas.body.width >= 78 {
+        4usize
+    } else if areas.body.width >= 56 {
+        3usize
     } else {
-        Zeroizing::new((*mnemonic).clone())
+        2usize
     };
-    let pass_mask = "•".repeat(state.hd_restore_form.passphrase.chars().count());
-    let live_fp = if words >= 12 {
+    state.hd_restore_form.grid_cols = cols;
+    let actual_grid_rows = wc.div_ceil(cols);
+
+    let filled = state.hd_restore_form.filled_word_count();
+    let valid_words = state.hd_restore_form.valid_word_count();
+    let assembled = state.hd_restore_form.assembled_mnemonic();
+    let live_fp = if filled == wc && valid_words == wc {
         crate::hd_wallet::HdMasterSeed::from_mnemonic(
-            mnemonic.trim(),
+            assembled.trim(),
             &state.hd_restore_form.passphrase,
         )
         .ok()
@@ -22148,76 +23220,263 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     };
 
     let mut stack = RowStack::new(areas.body);
-    stack.push(modal_note(
-        "Restores Transparent (BIP-44 with iterative gap discovery), Sapling (ZIP-32), PQ Vault, and SSP keys. Saves a 0600 pre-restore backup first.",
-        body_w,
-        style_text(),
-    ));
-    stack.blank();
-    push_form_field(
-        &mut stack,
-        state,
-        "Seed Phrase",
-        &display_mnemonic,
-        state.hd_restore_form.focus == 0,
-        0,
-        "paste 12/15/18/21/24 words",
-    );
+
+    // Row 1: Clickable word-count selector pills + live checksum/fingerprint summary.
+    if let Some(hdr_rect) = stack.next_row() {
+        let mut row = PillRow::new(hdr_rect);
+        row.text("Words ", style_muted());
+        for count in HD_RESTORE_WORD_COUNTS {
+            let label = format!("{count}");
+            row.pill(
+                state,
+                &label,
+                UiButtonAction::HdRestoreWordCount(count as u8),
+                tone_if(wc == count, PillTone::Active),
+            );
+        }
+        let (summary_text, summary_style) = match live_fp.as_deref() {
+            Some(fp) => (format!(" ✓ Valid {wc}-word · fp:{fp}"), style_ok()),
+            None if filled == wc && valid_words == wc => (
+                " ✗ Checksum mismatch — verify words".to_string(),
+                style_error(),
+            ),
+            None if filled > valid_words => (
+                format!(" {filled}/{wc} ({valid_words} valid BIP-39)"),
+                style_warn(),
+            ),
+            None => (format!(" {filled}/{wc} words"), style_muted()),
+        };
+        row.text(summary_text, summary_style);
+        stack.push(row.line());
+    }
+
+    // Numbered word input box grid (row-major: 01..04 on row 1, 05..08 on row 2, etc.).
+    let active_focus = state.hd_restore_form.focus as usize;
+    let privacy = state.privacy_mode;
+    let col_constraints: Vec<Constraint> = (0..cols)
+        .map(|_| Constraint::Ratio(1, cols as u32))
+        .collect();
+    for r in 0..actual_grid_rows {
+        let Some(row_rect) = stack.next_row() else {
+            break;
+        };
+        let cell_rects = Layout::horizontal(col_constraints.clone()).split(row_rect);
+        let mut line_spans: Vec<Span<'static>> = Vec::with_capacity(cols * 4);
+        for c in 0..cols {
+            let idx = r * cols + c;
+            let cell_rect = cell_rects[c];
+            let cell_w = cell_rect.width as usize;
+            if idx >= wc {
+                line_spans.push(Span::styled(" ".repeat(cell_w), style_surface()));
+                continue;
+            }
+            let focused = active_focus == idx;
+            let raw_word = (*state.hd_restore_form.words[idx]).clone();
+            let trimmed = raw_word.trim();
+            let is_empty = trimmed.is_empty();
+            let is_valid = !is_empty && crate::pq_vault::is_valid_bip39_word(trimmed);
+            let has_prefix_match = !is_empty
+                && (is_valid || !crate::pq_vault::bip39_word_suggestions(trimmed, 1).is_empty());
+
+            // Reserve 3 chars for `01 ` index, 1 char gap at right.
+            let gap = usize::from(c + 1 < cols && cell_w > 10);
+            let box_total = cell_w.saturating_sub(gap);
+            let idx_label = format!("{:>2} ", idx + 1);
+            let inner_w = box_total.saturating_sub(idx_label.len() + 2).max(3);
+            let shown_word = if privacy && !is_empty {
+                "•".repeat(trimmed.chars().count())
+            } else {
+                raw_word
+            };
+            let box_text = if focused {
+                format!(
+                    " {} ",
+                    pad_right(
+                        &input_view(&shown_word, true, inner_w.saturating_sub(1)),
+                        inner_w.saturating_sub(1)
+                    )
+                )
+            } else if is_empty {
+                format!(
+                    " {} ",
+                    pad_right(
+                        &"_".repeat(inner_w.saturating_sub(2).min(9)),
+                        inner_w.saturating_sub(1)
+                    )
+                )
+            } else {
+                let mark = if is_valid { '✓' } else { '!' };
+                let word_room = inner_w.saturating_sub(2);
+                format!(
+                    " {}{} ",
+                    pad_right(&shorten(&shown_word, word_room), word_room),
+                    mark
+                )
+            };
+
+            let idx_style = if focused {
+                fg_bold(th().brand)
+            } else if is_valid {
+                style_ok()
+            } else if !is_empty && !has_prefix_match {
+                style_error()
+            } else {
+                style_muted()
+            };
+            let box_style = if focused {
+                if !is_empty && !has_prefix_match {
+                    field_style(true).fg(th().danger)
+                } else {
+                    field_style(true)
+                }
+            } else if is_valid {
+                field_style(false).fg(th().success)
+            } else if !is_empty {
+                field_style(false).fg(th().danger)
+            } else {
+                field_style(false)
+            };
+
+            let click_rect = Rect {
+                x: cell_rect.x,
+                y: cell_rect.y,
+                width: cell_rect.width.saturating_sub(gap as u16),
+                height: 1,
+            };
+            state.register_button(click_rect, UiButtonAction::ModalFocusField(idx as u8));
+            line_spans.push(Span::styled(idx_label, idx_style));
+            line_spans.push(Span::styled(box_text, box_style));
+            if gap > 0 {
+                line_spans.push(Span::styled(" ", style_surface()));
+            }
+        }
+        stack.push(Line::from(line_spans));
+    }
+
+    // Live BIP-39 autocomplete / helper bar directly under the grid.
+    if let Some(hint_rect) = stack.next_row() {
+        let mut row = PillRow::new(hint_rect);
+        if state.hd_restore_form.is_word_focus() {
+            let cur_word = (*state.hd_restore_form.words[active_focus]).clone();
+            let trimmed = cur_word.trim();
+            if trimmed.is_empty() {
+                row.text(
+                    format!(
+                        "Box {:02}: type word + Tab/Space for next · Backspace on empty goes back · Paste full phrase in box 01",
+                        active_focus + 1
+                    ),
+                    style_muted(),
+                );
+            } else {
+                let suggestions = state.hd_restore_form.current_word_suggestions(5);
+                if suggestions.is_empty() {
+                    row.text(
+                        format!(
+                            "✗ Box {:02}: not in BIP-39 English wordlist — check spelling",
+                            active_focus + 1
+                        ),
+                        style_error(),
+                    );
+                } else if suggestions.len() == 1 && suggestions[0] == trimmed {
+                    row.text(
+                        format!(
+                            "✓ Box {:02}: valid BIP-39 word — press Tab or Space for next box",
+                            active_focus + 1
+                        ),
+                        style_ok(),
+                    );
+                } else {
+                    row.text("Matches ", style_muted());
+                    for (si, word) in suggestions.iter().enumerate() {
+                        row.pill(
+                            state,
+                            word,
+                            UiButtonAction::HdRestorePickSuggestion(si as u8),
+                            if suggestions.len() == 1 {
+                                PillTone::Primary
+                            } else {
+                                PillTone::Normal
+                            },
+                        );
+                    }
+                    if suggestions.len() == 1 {
+                        row.text(" (Tab completes)", style_faint());
+                    }
+                }
+            }
+        } else {
+            row.text(
+                "Saves a 0600 pre-restore backup first · covers t1, Sapling (za), PQ vaults, and SSP",
+                style_muted(),
+            );
+        }
+        stack.push(row.line());
+    }
+
+    // Extra fields below the grid: 25th Word, side-by-side Birthday & Gap Limit, optional Confirm.
+    let pass_mask = "•".repeat(state.hd_restore_form.passphrase.chars().count());
+    let pass_focus = state.hd_restore_form.passphrase_focus();
     push_form_field(
         &mut stack,
         state,
         "25th Word",
         &pass_mask,
-        state.hd_restore_form.focus == 1,
-        1,
-        "optional ASCII BIP-39 passphrase (NOT wallet encryption password)",
+        state.hd_restore_form.focus == pass_focus,
+        pass_focus,
+        "optional BIP-39 passphrase (not wallet password)",
     );
-    let bday_val = state.hd_restore_form.birthday.clone();
-    push_form_field(
-        &mut stack,
-        state,
-        "Birthday",
-        &bday_val,
-        state.hd_restore_form.focus == 2,
-        2,
-        "optional start block height for faster rescan (default 0)",
-    );
-    let gap_val = state.hd_restore_form.gap_limit.clone();
-    push_form_field(
-        &mut stack,
-        state,
-        "Gap Limit",
-        &gap_val,
-        state.hd_restore_form.focus == 3,
-        3,
-        "BIP-44 iterative look-ahead gap (default 20, max 1000)",
-    );
+    let bday_focus = state.hd_restore_form.birthday_focus();
+    let gap_focus = state.hd_restore_form.gap_focus();
+    if let Some(split_rect) = stack.next_row() {
+        let halves = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(split_rect);
+        let bday_focused = state.hd_restore_form.focus == bday_focus;
+        let gap_focused = state.hd_restore_form.focus == gap_focus;
+        let bday_val = state.hd_restore_form.birthday.clone();
+        let gap_val = state.hd_restore_form.gap_limit.clone();
+        let left_w = halves[0].width as usize;
+        let right_w = halves[1].width as usize;
+        let left_field_w = left_w.saturating_sub(FORM_LABEL_W + 2).max(4);
+        let right_label = "Gap Limit   ";
+        let right_field_w = right_w.saturating_sub(right_label.len() + 2).max(4);
+        let bday_box = format!(
+            " {} ",
+            pad_right(
+                &input_view(&bday_val, bday_focused, left_field_w.saturating_sub(2)),
+                left_field_w.saturating_sub(2)
+            )
+        );
+        let gap_box = format!(
+            " {} ",
+            pad_right(
+                &input_view(&gap_val, gap_focused, right_field_w.saturating_sub(2)),
+                right_field_w.saturating_sub(2)
+            )
+        );
+        state.register_button(halves[0], UiButtonAction::ModalFocusField(bday_focus));
+        state.register_button(halves[1], UiButtonAction::ModalFocusField(gap_focus));
+        stack.push(Line::from(vec![
+            Span::styled(pad_right("Birthday", FORM_LABEL_W), style_muted()),
+            Span::styled(bday_box, field_style(bday_focused)),
+            Span::styled("  ", style_surface()),
+            Span::styled(right_label, style_muted()),
+            Span::styled(gap_box, field_style(gap_focused)),
+        ]));
+    }
     if state.hd_restore_form.confirm_overwrite {
+        let confirm_focus = state.hd_restore_form.confirm_focus();
         let confirm_val = state.hd_restore_form.confirm_text.clone();
         push_form_field(
             &mut stack,
             state,
             "Confirm",
             &confirm_val,
-            state.hd_restore_form.focus == 4,
-            4,
+            state.hd_restore_form.focus == confirm_focus,
+            confirm_focus,
             "type RESTORE to replace existing wallet state",
         );
     }
-    stack.push(kv_line(
-        "Preview",
-        FORM_LABEL_W,
-        vec![match live_fp {
-            Some(fp) => Span::styled(
-                format!("{words} words · valid checksum · Master Fingerprint: {fp}"),
-                style_ok(),
-            ),
-            None => Span::styled(
-                format!("{words} word(s) entered (valid 12/15/18/21/24-word BIP-39 required)"),
-                style_muted(),
-            ),
-        }],
-    ));
+
     stack.render(frame, style_surface());
     draw_modal_status(frame, state, areas.status);
     let confirmed_ready = !state.hd_restore_form.confirm_overwrite
@@ -22242,7 +23501,7 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ),
             ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
-        "Tab switches fields · paste supported",
+        "Tab/Space next box · Shift+Tab prev · Arrows · Paste supported",
     );
 }
 
@@ -22455,6 +23714,256 @@ fn draw_wallet_import_watch_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
         "Tab switches field",
+    );
+}
+
+fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let (width, height) = modal_dimensions(frame.area(), 86, 21);
+    let inner = begin_modal(
+        frame,
+        state,
+        "Import Private Key · Standalone (wallet.dat only)",
+        th().warning,
+        width,
+        height,
+        false,
+    );
+    if inner.width < 24 || inner.height < 4 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    if state.is_remote {
+        render_wrapped(
+            frame,
+            areas.body,
+            vec![Line::from(Span::styled(
+                "Remote attach mode: private keys cannot be imported remotely.",
+                style_warn(),
+            ))],
+            style_surface(),
+        );
+        draw_modal_actions(
+            frame,
+            state,
+            areas.actions,
+            &[("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal)],
+            "",
+        );
+        return;
+    }
+    if let Some(alert) = state.wallet_integrity_alert.as_ref() {
+        render_wrapped(
+            frame,
+            areas.body,
+            vec![
+                Line::from(Span::styled(
+                    "⚠ Wallet integrity alert active — private key import is blocked.",
+                    style_error(),
+                )),
+                Line::raw(""),
+                Line::from(Span::styled(alert.clone(), style_warn())),
+            ],
+            style_surface(),
+        );
+        draw_modal_actions(
+            frame,
+            state,
+            areas.actions,
+            &[("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal)],
+            "",
+        );
+        return;
+    }
+    let is_encrypted = state.wallet_encrypted == Some(true);
+    let is_unlocked = is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
+    if is_encrypted && !is_unlocked {
+        render_wrapped(
+            frame,
+            areas.body,
+            vec![
+                Line::from(Span::styled(
+                    "Wallet is locked. Unlock your wallet before importing a private key.",
+                    style_warn(),
+                )),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "Imported keys are encrypted into wallet.dat and are NOT covered by your 24-word recovery seed.",
+                    style_muted(),
+                )),
+            ],
+            style_surface(),
+        );
+        draw_modal_actions(
+            frame,
+            state,
+            areas.actions,
+            &[
+                (
+                    "Unlock (E)",
+                    UiButtonAction::WalletOpenUnlock,
+                    PillTone::Warning,
+                ),
+                ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+            ],
+            "Press E to unlock",
+        );
+        return;
+    }
+
+    let key_len = state.wallet_import_key_form.key.chars().count();
+    let masked_key = if key_len == 0 {
+        String::new()
+    } else {
+        let dots = "•".repeat(key_len.min(36));
+        format!("{dots} ({key_len} chars)")
+    };
+    let preview = if key_len == 0 {
+        None
+    } else {
+        Some(crate::wallet::preview_private_key_address(
+            &state.wallet_import_key_form.key,
+            state.network,
+        ))
+    };
+    let is_sapling_preview = matches!(
+        preview.as_ref(),
+        Some(Ok(p)) if p.kind == crate::wallet::ImportedKeyKind::SaplingExtsk
+    );
+    let key_valid = matches!(preview.as_ref(), Some(Ok(_)));
+    let label_val = state.wallet_import_key_form.label.clone();
+    let ack = state.wallet_import_key_form.acknowledged_backup;
+    let focus = state.wallet_import_key_form.focus;
+
+    let mut stack = RowStack::new(areas.body);
+    stack.push(Line::from(Span::styled(
+        shorten(
+            "⚠ NOT COVERED BY YOUR 24-WORD RECOVERY SEED (stored in wallet.dat only)",
+            body_w,
+        ),
+        style_error(),
+    )));
+    stack.push(modal_note(
+        "Back up wallet.dat (W) right after importing, or sweep funds to a seed-backed receive address. Future addresses & change still derive from your 24-word seed.",
+        body_w,
+        style_warn(),
+    ));
+    if !is_encrypted {
+        stack.push(modal_note(
+            "⚠ Wallet is unencrypted: imported key will be saved unencrypted until you Encrypt Wallet (E).",
+            body_w,
+            style_error(),
+        ));
+    }
+    stack.blank();
+    push_form_field(
+        &mut stack,
+        state,
+        "Private Key",
+        &masked_key,
+        focus == WalletImportKeyField::Key,
+        0,
+        "paste WIF (t-addr) or Sapling spending key (always masked)",
+    );
+    match preview {
+        None => {
+            stack.push(Line::from(Span::styled(
+                shorten(
+                    "Masked on screen · never logged · Ctrl+U wipes input",
+                    body_w,
+                ),
+                style_faint(),
+            )));
+        }
+        Some(Ok(p)) => {
+            let shown_addr = if state.privacy_mode {
+                crate::tui_features::mask_address(&p.address)
+            } else {
+                p.address
+            };
+            let kind_str = match p.kind {
+                crate::wallet::ImportedKeyKind::TransparentWif { compressed: true } => {
+                    format!("Valid {:?} WIF (compressed)", state.network)
+                }
+                crate::wallet::ImportedKeyKind::TransparentWif { compressed: false } => {
+                    format!("Valid {:?} WIF (uncompressed)", state.network)
+                }
+                crate::wallet::ImportedKeyKind::SaplingExtsk => {
+                    format!("Valid {:?} Sapling spending key", state.network)
+                }
+            };
+            stack.push(Line::from(Span::styled(
+                shorten(&format!("✓ {kind_str} -> {shown_addr}"), body_w),
+                style_ok(),
+            )));
+        }
+        Some(Err(reason)) => {
+            stack.push(Line::from(Span::styled(
+                shorten(
+                    &format!("✗ {reason} (network: {:?})", state.network),
+                    body_w,
+                ),
+                style_error(),
+            )));
+        }
+    }
+    push_form_field(
+        &mut stack,
+        state,
+        "Label",
+        &label_val,
+        focus == WalletImportKeyField::Label,
+        1,
+        if is_sapling_preview {
+            "unused for Sapling z-addresses"
+        } else {
+            "optional label for imported t-address"
+        },
+    );
+    stack.blank();
+    if let Some(ack_rect) = stack.next_row() {
+        state.register_button(ack_rect, UiButtonAction::WalletImportKeyToggleAck);
+        let box_mark = if ack { "[✓] " } else { "[ ] " };
+        let ack_text =
+            "I understand this key is NOT covered by my 24-word seed and requires a wallet.dat backup";
+        let (mark_style, text_style) = if focus == WalletImportKeyField::ConfirmAck {
+            (
+                if ack {
+                    field_style(true).fg(th().success)
+                } else {
+                    field_style(true).fg(th().warning)
+                },
+                field_style(true),
+            )
+        } else if ack {
+            (style_ok(), style_text())
+        } else {
+            (style_warn(), style_warn())
+        };
+        stack.push(Line::from(vec![
+            Span::styled(box_mark, mark_style),
+            Span::styled(shorten(ack_text, body_w.saturating_sub(4)), text_style),
+        ]));
+    }
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &[
+            (
+                "Import Key (Enter)",
+                UiButtonAction::ModalSubmit,
+                if key_valid && ack {
+                    PillTone::Warning
+                } else {
+                    PillTone::Normal
+                },
+            ),
+            ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ],
+        "Tab fields · Space confirm · Ctrl+U wipe",
     );
 }
 
@@ -23147,10 +24656,12 @@ fn resample_window_smooth(
 fn wallet_address_kind_sort_key(kind: WalletAddressKind) -> u8 {
     match kind {
         WalletAddressKind::TransparentReceive => 0,
-        WalletAddressKind::TransparentChange => 1,
-        WalletAddressKind::TransparentWatch => 2,
-        WalletAddressKind::Sapling => 3,
-        WalletAddressKind::SaplingWatch => 4,
+        WalletAddressKind::TransparentImported => 1,
+        WalletAddressKind::TransparentChange => 2,
+        WalletAddressKind::TransparentWatch => 3,
+        WalletAddressKind::Sapling => 4,
+        WalletAddressKind::SaplingImported => 5,
+        WalletAddressKind::SaplingWatch => 6,
     }
 }
 
@@ -24643,6 +26154,7 @@ mod tests {
                         WalletModal::PqSeed,
                         WalletModal::PqRecover,
                         WalletModal::ImportWatch,
+                        WalletModal::ImportKey,
                         WalletModal::ConfirmCollateralUnlock,
                         WalletModal::Encrypt,
                         WalletModal::Unlock,
@@ -28252,6 +29764,7 @@ mod tests {
             WalletModal::HdSeed,
             WalletModal::HdRestore,
             WalletModal::BackupFile,
+            WalletModal::ImportKey,
         ] {
             h.state.wallet_modal = Some(modal);
             h.render(100, 30);
@@ -28280,5 +29793,94 @@ mod tests {
             "my-secret-pass".len()
         );
         assert_eq!(pass, "my-secret-pass");
+    }
+
+    #[test]
+    fn tui_v022_seed_grid_unlock_presets_and_import_key_hardening() {
+        let mut h = Harness::new("tui-v022-ux-hardening");
+        h.state.set_screen(Screen::Wallet);
+        h.state.wallet_encrypted = Some(true);
+        h.state.wallet_unlocked_until = Some(crate::wallet::WALLET_UNLOCK_NO_TIMEOUT);
+
+        // 1. Box-grid HdRestore form: paste splits numbered 12-word phrase and updates word_count.
+        let phrase_12 = "1. abandon 2. abandon 3. abandon 4. abandon 5. abandon 6. abandon 7. abandon 8. abandon 9. abandon 10. abandon 11. abandon 12. about";
+        let mut form = WalletHdRestoreForm::default();
+        assert_eq!(form.word_count, 24);
+        assert_eq!(form.paste_words(phrase_12), 12);
+        assert_eq!(form.word_count, 12);
+        assert!(form.all_words_filled());
+        assert_eq!(
+            form.assembled_mnemonic().as_str(),
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        );
+
+        // Unique-prefix BIP-39 autocomplete + Tab navigation inside HdRestore modal.
+        h.state.wallet_modal = Some(WalletModal::HdRestore);
+        h.state.hd_restore_form.clear();
+        for ch in "aband".chars() {
+            h.key(KeyCode::Char(ch));
+        }
+        assert_eq!(h.state.hd_restore_form.words[0].as_str(), "aband");
+        h.key(KeyCode::Tab);
+        assert_eq!(h.state.hd_restore_form.words[0].as_str(), "abandon");
+        assert_eq!(h.state.hd_restore_form.focus, 1);
+        // Empty-box Backspace jumps back to previous word box.
+        h.key(KeyCode::Backspace);
+        assert_eq!(h.state.hd_restore_form.focus, 0);
+        h.render(100, 32);
+        h.render(48, 16);
+        h.state.close_top_layer();
+        assert!(h.state.hd_restore_form.words[0].is_empty());
+
+        // 2. Unlock modal Left/Right preset stepping + Never (0) support + duration formatting.
+        assert_eq!(format_unlock_duration(45), "45s");
+        assert_eq!(format_unlock_duration(300), "5m");
+        assert_eq!(format_unlock_duration(3660), "1h 1m");
+        h.state.wallet_modal = Some(WalletModal::Unlock);
+        h.state.hd_unlock_form.clear();
+        h.state.hd_unlock_form.focus = 1;
+        assert_eq!(h.state.hd_unlock_form.timeout_secs, "300");
+        h.key(KeyCode::Right);
+        assert_eq!(h.state.hd_unlock_form.timeout_secs, "900");
+        for _ in 0..4 {
+            h.key(KeyCode::Right);
+        }
+        assert_eq!(h.state.hd_unlock_form.timeout_secs, "0");
+        h.render(100, 30);
+        h.state.close_top_layer();
+
+        // 3. ImportKey modal ('K'): masked rendering (never leaks secret characters),
+        //    explicit backup-ack gate, Ctrl+U zeroization, and lock-triggered scrubbing.
+        h.key(KeyCode::Char('K'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::ImportKey));
+        let fake_wif = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+        assert!(handle_paste(&format!("  {fake_wif}\r\n"), &mut h.state));
+        assert_eq!(h.state.wallet_import_key_form.key.as_str(), fake_wif);
+        // Render and assert raw private key characters NEVER appear in any terminal cell!
+        let rendered = h.render(100, 30);
+        assert!(
+            !rendered.contains("KwDiBf89") && !rendered.contains("VHnoWn"),
+            "ImportKey modal must NEVER display raw private key characters on screen"
+        );
+        assert!(rendered.contains("NOT COVERED BY YOUR 24-WORD RECOVERY SEED"));
+
+        // Checkbox toggle via Space when focused on ConfirmAck.
+        h.state.wallet_import_key_form.focus = WalletImportKeyField::ConfirmAck;
+        assert!(!h.state.wallet_import_key_form.acknowledged_backup);
+        h.key(KeyCode::Char(' '));
+        assert!(h.state.wallet_import_key_form.acknowledged_backup);
+
+        // Wallet lock immediately scrubs the private key buffer and closes ImportKey modal.
+        h.state.update_wallet(
+            Some(true),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(1000),
+            Some(false),
+        );
+        assert!(h.state.wallet_import_key_form.key.is_empty());
+        assert!(h.state.wallet_modal.is_none());
     }
 }
