@@ -221,6 +221,17 @@ const RPC_METHODS: &[&str] = &[
     "sspsetrelay",
     "sspsend",
     "ssppollaction",
+    "listmanagedfluxnodes",
+    "getmanagedfluxnodesetupinfo",
+    "setupmanagedfluxnode",
+    "deletemanagedfluxnode",
+    "startmanagedfluxnode",
+    "startallmanagedfluxnodes",
+    "listmanagedfluxnodedelegates",
+    "setmanagedfluxnodedelegates",
+    "fusioncheckpa",
+    "fusionclaimpa",
+    "fusionclaimhistory",
     "getrawtransaction",
     "gettransaction",
     "listtransactions",
@@ -2365,6 +2376,47 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             chain_params,
             tx_announce,
         ),
+        "listmanagedfluxnodes" => {
+            rpc_listmanagedfluxnodes(chainstate, mempool, wallet, params, chain_params)
+        }
+        "getmanagedfluxnodesetupinfo" => {
+            rpc_getmanagedfluxnodesetupinfo(chainstate, mempool, wallet, params, chain_params)
+        }
+        "setupmanagedfluxnode" => {
+            rpc_setupmanagedfluxnode(chainstate, wallet, params, chain_params)
+        }
+        "deletemanagedfluxnode" => rpc_deletemanagedfluxnode(wallet, params),
+        "startmanagedfluxnode" => rpc_startmanagedfluxnode(
+            chainstate,
+            wallet,
+            mempool,
+            mempool_policy,
+            mempool_metrics,
+            fee_estimator,
+            mempool_flags,
+            params,
+            chain_params,
+            tx_announce,
+        ),
+        "startallmanagedfluxnodes" => rpc_startallmanagedfluxnodes(
+            chainstate,
+            wallet,
+            mempool,
+            mempool_policy,
+            mempool_metrics,
+            fee_estimator,
+            mempool_flags,
+            params,
+            chain_params,
+            tx_announce,
+        ),
+        "listmanagedfluxnodedelegates" => rpc_listmanagedfluxnodedelegates(wallet, params),
+        "setmanagedfluxnodedelegates" => rpc_setmanagedfluxnodedelegates(wallet, params),
+        "fusioncheckpa" => rpc_fusioncheckpa(chainstate, mempool, wallet, params, chain_params),
+        "fusionclaimpa" => rpc_fusionclaimpa(wallet, params, chain_params),
+        "fusionclaimhistory" => {
+            rpc_fusionclaimhistory(chainstate, mempool, wallet, params, chain_params)
+        }
         "zcrawjoinsplit" => rpc_zcrawjoinsplit(chainstate, params, chain_params, params_dir),
         "zcrawreceive" => rpc_zcrawreceive(chainstate, params, chain_params),
         "zcrawkeygen" => rpc_zcrawkeygen(params, chain_params),
@@ -4560,13 +4612,13 @@ fn map_wallet_error(err: WalletError) -> RpcError {
 }
 
 #[derive(Clone)]
-struct WalletUtxoRow {
-    outpoint: OutPoint,
-    value: i64,
-    script_pubkey: Vec<u8>,
-    height: u32,
-    is_coinbase: bool,
-    confirmations: i32,
+pub(crate) struct WalletUtxoRow {
+    pub(crate) outpoint: OutPoint,
+    pub(crate) value: i64,
+    pub(crate) script_pubkey: Vec<u8>,
+    pub(crate) height: u32,
+    pub(crate) is_coinbase: bool,
+    pub(crate) confirmations: i32,
 }
 
 struct CachedUtxoScanEntry {
@@ -4724,7 +4776,7 @@ pub(crate) fn confirmed_utxos_without_address_index<S: fluxd_storage::KeyValueSt
     Ok(scanned)
 }
 
-fn collect_wallet_utxos<S: fluxd_storage::KeyValueStore>(
+pub(crate) fn collect_wallet_utxos<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
     scripts: &[Vec<u8>],
@@ -18697,6 +18749,754 @@ fn rpc_ssppollaction<S: fluxd_storage::KeyValueStore>(
     }
 }
 
+fn wallet_data_dir_for_rpc(wallet: &Mutex<Wallet>) -> Result<PathBuf, RpcError> {
+    let guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    Ok(guard.data_dir())
+}
+
+fn map_managed_fn_err(err: String) -> RpcError {
+    if err.contains("wallet is locked") || err.contains("passphrase") {
+        RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err)
+    } else if err.contains("not found") || err.contains("invalid") || err.contains("maximum") {
+        RpcError::new(RPC_INVALID_PARAMETER, err)
+    } else {
+        RpcError::new(RPC_WALLET_ERROR, err)
+    }
+}
+
+fn parse_optional_delegate_selection(val: Option<&Value>) -> Result<Option<Vec<String>>, RpcError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let arr = v.as_array().ok_or_else(|| {
+        RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "delegates parameter must be null or an array of delegate names or compressed pubkey hex strings",
+        )
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "each delegates entry must be a string",
+            )
+        })?;
+        out.push(s.to_string());
+    }
+    Ok(Some(out))
+}
+
+fn rpc_listmanagedfluxnodes<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if !params.is_empty() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "listmanagedfluxnodes takes no parameters",
+        ));
+    }
+    let data_dir = wallet_data_dir_for_rpc(wallet)?;
+    let snapshot = crate::fluxnode_manager::discover_managed_fluxnodes(
+        chainstate,
+        mempool,
+        wallet,
+        chain_params,
+        &data_dir,
+    )
+    .map_err(map_managed_fn_err)?;
+    serde_json::to_value(&snapshot).map_err(map_internal)
+}
+
+fn rpc_getmanagedfluxnodesetupinfo<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 2 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "getmanagedfluxnodesetupinfo expects 1 or 2 parameters: [name_or_txid_vout, reveal?]",
+        ));
+    }
+    let target = params[0].as_str().ok_or_else(|| {
+        RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "target must be a node name or txid:vout string",
+        )
+    })?;
+    let reveal = match params.get(1) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "reveal parameter must be a boolean",
+            ));
+        }
+    };
+    let data_dir = wallet_data_dir_for_rpc(wallet)?;
+    if !reveal {
+        // L10: Non-secret metadata only; never unlocks wallet or derives private keys/redeemScript.
+        let meta = crate::fluxnode_manager::inspect_managed_fluxnode_setup_metadata(
+            chainstate,
+            mempool,
+            wallet,
+            chain_params,
+            &data_dir,
+            target,
+        )
+        .map_err(map_managed_fn_err)?;
+        return Ok(json!({
+            "txid": meta.txid,
+            "vout": meta.vout,
+            "name": meta.name,
+            "tier": meta.tier.map(crate::coin_control::CollateralTier::as_str),
+            "address": meta.address,
+            "ownership": meta.ownership,
+            "flux_id": meta.flux_id,
+            "has_custom_node_key": meta.has_custom_node_key,
+            "key_source": meta.key_source,
+            "has_redeem_script": meta.has_redeem_script,
+            "revealed": false,
+            "node_privkey_wif": Value::Null,
+            "node_pubkey_hex": Value::Null,
+            "redeem_script_hex": Value::Null,
+            "flux_conf_lines": [],
+        }));
+    }
+
+    let info = crate::fluxnode_manager::export_managed_fluxnode_setup_info(
+        chainstate,
+        mempool,
+        wallet,
+        chain_params,
+        &data_dir,
+        target,
+    )
+    .map_err(map_managed_fn_err)?;
+    let privkey_line =
+        zeroize::Zeroizing::new(format!("fluxnodeprivkey={}", *info.node_privkey_wif));
+    let flux_conf_lines = ["fluxnode=1", privkey_line.as_str()];
+    let outpoint_line = format!("fluxnodeoutpoint={}", info.txid);
+    let index_line = format!("fluxnodeindex={}", info.vout);
+    Ok(json!({
+        "txid": info.txid,
+        "vout": info.vout,
+        "name": info.name,
+        "tier": info.tier.map(crate::coin_control::CollateralTier::as_str),
+        "address": info.address,
+        "ownership": info.ownership,
+        "flux_id": info.flux_id,
+        "has_custom_node_key": info.key_source == "custom",
+        "has_redeem_script": info.redeem_script_hex.is_some(),
+        "revealed": true,
+        "node_privkey_wif": &*info.node_privkey_wif,
+        "node_pubkey_hex": info.node_pubkey_hex,
+        "key_source": info.key_source,
+        "redeem_script_hex": info.redeem_script_hex.as_deref().map(String::as_str),
+        "flux_conf_lines": [
+            flux_conf_lines[0],
+            flux_conf_lines[1],
+            outpoint_line,
+            index_line,
+        ],
+    }))
+}
+
+fn rpc_setupmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.len() < 3 || params.len() > 5 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "setupmanagedfluxnode expects 3 to 5 parameters: [txid, vout, name, ip?, custom_node_wif?]",
+        ));
+    }
+    let txid_raw = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "txid must be a string"))?;
+    let vout_u64 = params[1]
+        .as_u64()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vout must be an unsigned integer"))?;
+    let vout = u32::try_from(vout_u64)
+        .map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "vout out of u32 range"))?;
+    let name_raw = params[2]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "name must be a string"))?;
+    // L11: Preserve existing saved IP when 4th parameter is omitted or null.
+    let ip_opt: Option<String> = match params.get(3) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(
+            crate::fluxnode_manager::validate_node_ip(s)
+                .map_err(|e| RpcError::new(RPC_INVALID_PARAMETER, e))?,
+        ),
+        Some(_) => {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "ip must be a string or null",
+            ));
+        }
+    };
+    let custom_wif_opt: Option<Option<zeroize::Zeroizing<String>>> = match params.get(4) {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                Some(None)
+            } else {
+                Some(Some(zeroize::Zeroizing::new(s.clone())))
+            }
+        }
+        Some(_) => {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "custom_node_wif must be a string or null",
+            ));
+        }
+    };
+
+    // L5: Parse & validate txid and name strictly BEFORE acquiring ssp_vault_lock or wallet lock.
+    let (tx_hash, norm_txid) = crate::fluxnode_manager::parse_strict_txid_hex(txid_raw)
+        .map_err(|e| RpcError::new(RPC_INVALID_PARAMETER, e))?;
+    let clean_name = crate::fluxnode_manager::validate_node_name(name_raw)
+        .map_err(|e| RpcError::new(RPC_INVALID_PARAMETER, e))?;
+    let utxo_script_pubkey = chainstate
+        .utxo_entry(&OutPoint {
+            hash: tx_hash,
+            index: vout,
+        })
+        .ok()
+        .flatten()
+        .map(|u| u.script_pubkey);
+
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let wallet_guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    if wallet_guard.is_encrypted() {
+        wallet_guard
+            .require_unlocked_ref()
+            .map_err(map_wallet_error)?;
+    }
+    let data_dir = wallet_guard.data_dir();
+    let is_ssp = utxo_script_pubkey.as_deref().is_some_and(|spk| {
+        crate::ssp::SspVaultState::load(&data_dir)
+            .ok()
+            .flatten()
+            .filter(|v| v.is_paired_flux())
+            .and_then(|v| v.derive_flux_all_addresses(chain_params.network).ok())
+            .is_some_and(|addrs| addrs.iter().any(|a| a.script_pubkey.as_slice() == spk))
+    });
+    let hd_fp = wallet_guard.hd_fingerprint_hex();
+    let mut store = crate::fluxnode_manager::FluxnodeManagerStore::load_unsealed_with_wallet(
+        &data_dir,
+        &wallet_guard,
+    )
+    .map_err(map_managed_fn_err)?;
+    let saved = store
+        .upsert_node(
+            &norm_txid,
+            vout,
+            &clean_name,
+            ip_opt.as_deref(),
+            custom_wif_opt,
+            chain_params.network,
+            is_ssp,
+            hd_fp,
+        )
+        .map_err(map_managed_fn_err)?;
+    store
+        .save_with_wallet(&data_dir, &wallet_guard)
+        .map_err(map_managed_fn_err)?;
+    Ok(json!({
+        "txid": saved.txid,
+        "vout": saved.vout,
+        "name": saved.name,
+        "ip": saved.ip,
+        "has_custom_node_key": saved.custom_node_wif.is_some(),
+    }))
+}
+
+fn rpc_deletemanagedfluxnode(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if params.len() != 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "deletemanagedfluxnode expects 1 parameter: [name_or_txid_vout]",
+        ));
+    }
+    let target = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "target must be a string"))?
+        .trim();
+    // L5: Validate target format before taking locks.
+    if target.is_empty() || !target.is_ascii() || target.bytes().any(|b| b.is_ascii_control()) {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "target must be a non-empty printable ASCII node name or txid:vout",
+        ));
+    }
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let wallet_guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    if wallet_guard.is_encrypted() {
+        wallet_guard
+            .require_unlocked_ref()
+            .map_err(map_wallet_error)?;
+    }
+    let data_dir = wallet_guard.data_dir();
+    let mut store = crate::fluxnode_manager::FluxnodeManagerStore::load_unsealed_with_wallet(
+        &data_dir,
+        &wallet_guard,
+    )
+    .map_err(map_managed_fn_err)?;
+    let removed = store
+        .remove_node_by_target(target)
+        .map_err(map_managed_fn_err)?;
+    store
+        .save_with_wallet(&data_dir, &wallet_guard)
+        .map_err(map_managed_fn_err)?;
+    Ok(json!({
+        "deleted": true,
+        "txid": removed.txid,
+        "vout": removed.vout,
+        "name": removed.name,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rpc_startmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    wallet: &Mutex<Wallet>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<Value, RpcError> {
+    if params.is_empty() || params.len() > 2 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "startmanagedfluxnode expects 1 or 2 parameters: [name_or_txid_vout, delegates?]",
+        ));
+    }
+    let target = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "target must be a string"))?;
+    let delegates = parse_optional_delegate_selection(params.get(1))?;
+    let data_dir = wallet_data_dir_for_rpc(wallet)?;
+    let outcome = crate::fluxnode_manager::start_managed_fluxnode(
+        chainstate,
+        wallet,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        mempool_flags,
+        chain_params,
+        tx_announce,
+        &data_dir,
+        target,
+        delegates.as_deref(),
+        true,
+    )
+    .map_err(map_managed_fn_err)?;
+    serde_json::to_value(&outcome).map_err(map_internal)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rpc_startallmanagedfluxnodes<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    wallet: &Mutex<Wallet>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "startallmanagedfluxnodes expects 0 or 1 parameter: [delegates?]",
+        ));
+    }
+    let delegates = parse_optional_delegate_selection(params.first())?;
+    let data_dir = wallet_data_dir_for_rpc(wallet)?;
+    let outcomes = crate::fluxnode_manager::start_all_managed_fluxnodes(
+        chainstate,
+        wallet,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        mempool_flags,
+        chain_params,
+        tx_announce,
+        &data_dir,
+        delegates.as_deref(),
+        false,
+    )
+    .map_err(map_managed_fn_err)?;
+    let started = outcomes.iter().filter(|o| o.started).count();
+    let failed = outcomes.len().saturating_sub(started);
+    Ok(json!({
+        "total": outcomes.len(),
+        "started": started,
+        "failed": failed,
+        "results": outcomes,
+    }))
+}
+
+fn rpc_listmanagedfluxnodedelegates(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if !params.is_empty() {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "listmanagedfluxnodedelegates takes no parameters",
+        ));
+    }
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let data_dir = wallet_data_dir_for_rpc(wallet)?;
+    let store = crate::fluxnode_manager::FluxnodeManagerStore::load_metadata_readonly(&data_dir)
+        .map_err(map_managed_fn_err)?;
+    Ok(json!({
+        "max_delegates": crate::fluxnode_manager::MAX_NAMED_DELEGATES,
+        "delegates": store.delegates,
+    }))
+}
+
+fn rpc_setmanagedfluxnodedelegates(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+) -> Result<Value, RpcError> {
+    if params.len() != 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "setmanagedfluxnodedelegates expects 1 parameter: [[{\"name\": \"...\", \"pubkey\": \"...\"}, ...]]",
+        ));
+    }
+    let arr = params[0].as_array().ok_or_else(|| {
+        RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "delegates must be an array of {name, pubkey} objects",
+        )
+    })?;
+    let mut entries: Vec<(String, String)> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "each delegate entry must be an object with 'name' and 'pubkey'",
+            )
+        })?;
+        let name = obj.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
+            RpcError::new(RPC_INVALID_PARAMETER, "delegate missing 'name' string")
+        })?;
+        let pubkey = obj
+            .get("pubkey")
+            .or_else(|| obj.get("pubkey_hex"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                RpcError::new(RPC_INVALID_PARAMETER, "delegate missing 'pubkey' string")
+            })?;
+        entries.push((name.to_string(), pubkey.to_string()));
+    }
+    let _ssp_lock = crate::ssp::ssp_vault_lock()
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+    let wallet_guard = wallet
+        .lock()
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+    if wallet_guard.is_encrypted() {
+        wallet_guard
+            .require_unlocked_ref()
+            .map_err(map_wallet_error)?;
+    }
+    let data_dir = wallet_guard.data_dir();
+    let mut store = crate::fluxnode_manager::FluxnodeManagerStore::load_unsealed_with_wallet(
+        &data_dir,
+        &wallet_guard,
+    )
+    .map_err(map_managed_fn_err)?;
+    let saved = store.set_delegates(entries).map_err(map_managed_fn_err)?;
+    store
+        .save_with_wallet(&data_dir, &wallet_guard)
+        .map_err(map_managed_fn_err)?;
+    Ok(json!({
+        "max_delegates": crate::fluxnode_manager::MAX_NAMED_DELEGATES,
+        "delegates": saved,
+    }))
+}
+
+fn rpc_fusioncheckpa_with_url<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    base_url: &str,
+    proxy_cfg: crate::fusion::FusionProxyConfig,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "fusioncheckpa expects 0 or 1 parameter: [address?]",
+        ));
+    }
+    let data_dir = wallet_data_dir_for_rpc(wallet)?;
+    // M7: Resolve paired SSP FluxID and paired SSP addresses so `fluxid` header is ONLY ever
+    // attached when querying a paired SSP `t3...` address (never Standard `t1...` addresses).
+    let (ssp_flux_id, ssp_addresses): (Option<String>, HashSet<String>) = {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+        match crate::ssp::SspVaultState::load(&data_dir).ok().flatten() {
+            Some(v) if v.is_paired_flux() => {
+                let fid = v.external_flux_id().ok();
+                let addrs = v
+                    .derive_flux_all_addresses(chain_params.network)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| a.address)
+                    .collect();
+                (fid, addrs)
+            }
+            _ => (None, HashSet::new()),
+        }
+    };
+
+    if let Some(addr_val) = params.first().filter(|v| !v.is_null()) {
+        let addr = addr_val
+            .as_str()
+            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?;
+        let fid_for_addr = if ssp_addresses.contains(addr.trim()) {
+            ssp_flux_id.as_deref()
+        } else {
+            None
+        };
+        let quote = crate::fusion::check_pa_available(
+            addr,
+            fid_for_addr,
+            chain_params.network,
+            base_url,
+            proxy_cfg,
+        )
+        .map_err(|e| RpcError::new(RPC_WALLET_ERROR, e))?;
+        return serde_json::to_value(&quote).map_err(map_internal);
+    }
+
+    let snapshot = crate::fluxnode_manager::discover_managed_fluxnodes(
+        chainstate,
+        mempool,
+        wallet,
+        chain_params,
+        &data_dir,
+    )
+    .map_err(map_managed_fn_err)?;
+    // L15: Never probe unrelated non-collateral wallet addresses when no collaterals exist.
+    if snapshot.claimable_addresses.is_empty() {
+        return Ok(json!({
+            "fusion_api": base_url,
+            "via_tor_or_proxy": proxy_cfg.proxy.is_some(),
+            "quotes": [],
+            "errors": [],
+            "total_claim_zat": 0,
+            "total_fee_zat": 0,
+            "total_reward_zat": 0,
+        }));
+    }
+
+    let mut quotes = Vec::with_capacity(snapshot.claimable_addresses.len());
+    let mut errors: Vec<Value> = Vec::new();
+    let mut total_claim_zat = 0i64;
+    let mut total_fee_zat = 0i64;
+    let mut total_reward_zat = 0i64;
+    let mut via_proxy = false;
+    for candidate in &snapshot.claimable_addresses {
+        let fid_for_addr = if matches!(
+            candidate.ownership,
+            crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
+        ) {
+            ssp_flux_id.as_deref()
+        } else {
+            None
+        };
+        // M6: Capture per-address errors instead of aborting the entire batch on one timeout.
+        match crate::fusion::check_pa_available(
+            &candidate.address,
+            fid_for_addr,
+            chain_params.network,
+            base_url,
+            proxy_cfg,
+        ) {
+            Ok(q) => {
+                total_claim_zat = total_claim_zat.saturating_add(q.total_claim_zat);
+                total_fee_zat = total_fee_zat.saturating_add(q.total_fee_zat);
+                total_reward_zat = total_reward_zat.saturating_add(q.total_reward_zat);
+                via_proxy |= q.via_tor_or_proxy;
+                quotes.push(q);
+            }
+            Err(err) => {
+                errors.push(json!({
+                    "address": candidate.address,
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "fusion_api": base_url,
+        "via_tor_or_proxy": via_proxy,
+        "quotes": quotes,
+        "errors": errors,
+        "total_claim_zat": total_claim_zat,
+        "total_fee_zat": total_fee_zat,
+        "total_reward_zat": total_reward_zat,
+    }))
+}
+
+fn rpc_fusioncheckpa<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    let base_url = crate::configured_fusion_api_url();
+    let proxy_cfg = crate::fusion::FusionProxyConfig::from_runtime();
+    rpc_fusioncheckpa_with_url(
+        chainstate,
+        mempool,
+        wallet,
+        params,
+        chain_params,
+        &base_url,
+        proxy_cfg,
+    )
+}
+
+fn rpc_fusionclaimpa_with_url(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+    base_url: &str,
+    proxy_cfg: crate::fusion::FusionProxyConfig,
+) -> Result<Value, RpcError> {
+    if params.len() != 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "fusionclaimpa expects 1 parameter: [address]",
+        ));
+    }
+    let addr = params[0]
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?;
+    let data_dir = wallet_data_dir_for_rpc(wallet)?;
+    let res = crate::fusion::claim_pa_native_flux(
+        wallet,
+        &data_dir,
+        addr,
+        chain_params.network,
+        base_url,
+        proxy_cfg,
+    )
+    .map_err(map_managed_fn_err)?;
+    serde_json::to_value(&res).map_err(map_internal)
+}
+
+fn rpc_fusionclaimpa(
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    let base_url = crate::configured_fusion_api_url();
+    let proxy_cfg = crate::fusion::FusionProxyConfig::from_runtime();
+    rpc_fusionclaimpa_with_url(wallet, params, chain_params, &base_url, proxy_cfg)
+}
+
+fn rpc_fusionclaimhistory<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    params: Vec<Value>,
+    chain_params: &ChainParams,
+) -> Result<Value, RpcError> {
+    if params.len() > 1 {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "fusionclaimhistory expects 0 or 1 parameter: [address?]",
+        ));
+    }
+    let data_dir = wallet_data_dir_for_rpc(wallet)?;
+    let address = if let Some(addr_val) = params.first().filter(|v| !v.is_null()) {
+        addr_val
+            .as_str()
+            .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?
+            .to_string()
+    } else {
+        let snapshot = crate::fluxnode_manager::discover_managed_fluxnodes(
+            chainstate,
+            mempool,
+            wallet,
+            chain_params,
+            &data_dir,
+        )
+        .map_err(map_managed_fn_err)?;
+        if let Some(first) = snapshot.claimable_addresses.first() {
+            first.address.clone()
+        } else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "no collateral address discovered; pass an explicit address",
+            ));
+        }
+    };
+    let base_url = crate::configured_fusion_api_url();
+    let proxy_cfg = crate::fusion::FusionProxyConfig::from_runtime();
+    let (entries, via_proxy) =
+        crate::fusion::fetch_claimed_history(&address, chain_params.network, &base_url, proxy_cfg)
+            .map_err(|e| RpcError::new(RPC_WALLET_ERROR, e))?;
+    Ok(json!({
+        "address": address,
+        "via_tor_or_proxy": via_proxy,
+        "claims": entries,
+    }))
+}
+
 fn rpc_verifymessage(params: Vec<Value>, chain_params: &ChainParams) -> Result<Value, RpcError> {
     if params.len() != 3 {
         return Err(RpcError::new(
@@ -22339,7 +23139,7 @@ pub(crate) fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
     Ok(txid)
 }
 
-fn rpc_sendrawtransaction<S: fluxd_storage::KeyValueStore>(
+pub(crate) fn rpc_sendrawtransaction<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
     mempool_policy: &MempoolPolicy,
@@ -25102,7 +25902,7 @@ fn rpc_listfluxnodeconf<S: fluxd_storage::KeyValueStore>(
         let txhash_hex = hash256_to_hex(&entry.collateral.hash);
 
         let mut obj = serde_json::Map::new();
-        obj.insert("alias".to_string(), Value::String(entry.alias));
+        obj.insert("alias".to_string(), Value::String(entry.alias.clone()));
         obj.insert("status".to_string(), Value::String(status.to_string()));
         obj.insert(
             "collateral".to_string(),
@@ -25113,8 +25913,11 @@ fn rpc_listfluxnodeconf<S: fluxd_storage::KeyValueStore>(
             "outputIndex".to_string(),
             Value::Number((entry.collateral.index as i64).into()),
         );
-        obj.insert("privateKey".to_string(), Value::String(entry.privkey));
-        obj.insert("address".to_string(), Value::String(entry.address));
+        obj.insert(
+            "privateKey".to_string(),
+            Value::String(entry.privkey.clone()),
+        );
+        obj.insert("address".to_string(), Value::String(entry.address.clone()));
 
         obj.insert("ip".to_string(), Value::String(ip));
         obj.insert("network".to_string(), Value::String(network));
@@ -25248,7 +26051,7 @@ fn rpc_getfluxnodeoutputs<S: fluxd_storage::KeyValueStore>(
     Ok(Value::Array(out))
 }
 
-fn mempool_contains_fluxnode_outpoint(mempool: &Mempool, outpoint: &OutPoint) -> bool {
+pub(crate) fn mempool_contains_fluxnode_outpoint(mempool: &Mempool, outpoint: &OutPoint) -> bool {
     mempool.entries().any(|entry| {
         let Some(fluxnode) = entry.tx.fluxnode.as_ref() else {
             return false;
@@ -25265,7 +26068,7 @@ fn mempool_contains_fluxnode_outpoint(mempool: &Mempool, outpoint: &OutPoint) ->
     })
 }
 
-fn fluxnode_start_blocked_reason(
+pub(crate) fn fluxnode_start_blocked_reason(
     _best_height: i32,
     record: &FluxnodeRecord,
     _expiration: i32,
@@ -25496,7 +26299,7 @@ fn resolve_fluxnode_collateral_secret_and_redeem_script<S: fluxd_storage::KeyVal
     }
 }
 
-fn build_fluxnode_start_tx<S: fluxd_storage::KeyValueStore>(
+pub(crate) fn build_fluxnode_start_tx<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     entry: &FluxnodeConfEntry,
     chain_params: &ChainParams,
@@ -42557,14 +43360,40 @@ fn fluxnode_network_info(address: &str) -> (String, String) {
     (host.to_string(), network.to_string())
 }
 
-#[derive(Clone, Debug)]
-struct FluxnodeConfEntry {
-    alias: String,
-    address: String,
-    privkey: String,
-    collateral: OutPoint,
-    collateral_privkey: Option<String>,
-    redeem_script: Option<String>,
+#[derive(Clone)]
+pub(crate) struct FluxnodeConfEntry {
+    pub(crate) alias: String,
+    pub(crate) address: String,
+    pub(crate) privkey: String,
+    pub(crate) collateral: OutPoint,
+    pub(crate) collateral_privkey: Option<String>,
+    pub(crate) redeem_script: Option<String>,
+}
+
+impl std::fmt::Debug for FluxnodeConfEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FluxnodeConfEntry")
+            .field("alias", &self.alias)
+            .field("address", &self.address)
+            .field("privkey", &"<redacted>")
+            .field("collateral", &self.collateral)
+            .field("has_collateral_privkey", &self.collateral_privkey.is_some())
+            .field("has_redeem_script", &self.redeem_script.is_some())
+            .finish()
+    }
+}
+
+impl Drop for FluxnodeConfEntry {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.privkey.zeroize();
+        if let Some(pk) = self.collateral_privkey.as_mut() {
+            pk.zeroize();
+        }
+        if let Some(rs) = self.redeem_script.as_mut() {
+            rs.zeroize();
+        }
+    }
 }
 
 fn read_fluxnode_conf(data_dir: &Path) -> Result<Vec<FluxnodeConfEntry>, RpcError> {
@@ -44347,6 +45176,15 @@ mod hardening_tests {
             "createpqclawbackvault",
             "spendpqtimelockvault",
             "sspsend",
+            "getmanagedfluxnodesetupinfo",
+            "setupmanagedfluxnode",
+            "deletemanagedfluxnode",
+            "startmanagedfluxnode",
+            "startallmanagedfluxnodes",
+            "setmanagedfluxnodedelegates",
+            "fusioncheckpa",
+            "fusionclaimpa",
+            "fusionclaimhistory",
             "stop",
             "setban",
             "addnode",
@@ -50387,5 +51225,408 @@ mod hardening_tests {
         let err_81 = encode_op_return_script(&[b'x'; 81], 80).unwrap_err();
         assert_eq!(err_81.code, RPC_INVALID_PARAMETER);
         assert!(err_81.message.contains("81 bytes"));
+    }
+
+    #[test]
+    fn managed_fluxnodes_discover_setup_delegates_start_p2pkh_and_ssp_p2sh_e2e() {
+        let (chainstate, mut params, data_dir) = setup_regtest_chainstate_standard();
+        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let mempool_policy = MempoolPolicy::standard(1_000, true);
+        let mempool_metrics = MempoolMetrics::default();
+        let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
+        let mempool_flags = ValidationFlags::default();
+        let (tx_announce, _rx) = broadcast::channel(16);
+
+        let mut w = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        let std_addr = w.generate_new_address(true).expect("t1 addr");
+        let std_spk = address_to_script_pubkey(&std_addr, Network::Regtest).unwrap();
+
+        // Create and pair an SSP 2-of-2 vault (`t3...`) in the same wallet data_dir.
+        let mut ssp = crate::ssp::SspVaultState::from_seed(&[0x19; 32], None).unwrap();
+        let phone = crate::ssp::SspVaultState::from_seed(&[0x29; 32], None).unwrap();
+        ssp.pair_btc_key_xpub(&phone.wallet_btc_xpub).unwrap();
+        let ssp_addr0 = ssp
+            .pair_flux_key_xpub(&phone.wallet_flux_xpub, Network::Regtest)
+            .unwrap();
+        ssp.save_with_wallet(&data_dir, &w).unwrap();
+        let wallet = Mutex::new(w);
+
+        // Insert mature Cumulus (1,000 FLUX) P2PKH collateral, Nimbus (12,500 FLUX) SSP P2SH
+        // collateral, AND a wallet-native P2SH multisig Cumulus collateral (M3) using non-palindromic
+        // txids so byte-order regressions would be caught.
+        let mut std_txid = [0u8; 32];
+        let mut ssp_txid = [0u8; 32];
+        let mut p2sh_txid = [0u8; 32];
+        for i in 0..32u8 {
+            std_txid[i as usize] = 0x10u8.wrapping_add(i);
+            ssp_txid[i as usize] = 0x50u8.wrapping_add(i);
+            p2sh_txid[i as usize] = 0x90u8.wrapping_add(i);
+        }
+        let std_op = OutPoint {
+            hash: std_txid,
+            index: 0,
+        };
+        let ssp_op = OutPoint {
+            hash: ssp_txid,
+            index: 1,
+        };
+        let p2sh_op = OutPoint {
+            hash: p2sh_txid,
+            index: 2,
+        };
+
+        // Add a wallet-native 2-of-2 P2SH multisig address (M3).
+        let (p2sh_spk, p2sh_redeem) = {
+            let mut wg = wallet.lock().unwrap();
+            let k1 = wg.generate_new_address(true).unwrap();
+            let k1_spk = address_to_script_pubkey(&k1, Network::Regtest).unwrap();
+            let (_sk1, pk1_bytes) = wg.signing_key_for_script_pubkey(&k1_spk).unwrap().unwrap();
+            let ext_sk = SecretKey::from_slice(&[0x73; 32]).unwrap();
+            let pk2_bytes =
+                PublicKey::from_secret_key(crate::crypto_rng::randomized_secp(), &ext_sk)
+                    .serialize()
+                    .to_vec();
+            let mut rs = Vec::new();
+            rs.push(0x52); // OP_2
+            rs.push(pk1_bytes.len() as u8);
+            rs.extend_from_slice(&pk1_bytes);
+            rs.push(pk2_bytes.len() as u8);
+            rs.extend_from_slice(&pk2_bytes);
+            rs.push(0x52); // OP_2
+            rs.push(0xae); // OP_CHECKMULTISIG
+            wg.import_redeem_script(rs.clone())
+                .expect("import p2sh multisig");
+            let sh = fluxd_primitives::hash::hash160(&rs);
+            let mut spk = vec![0xa9, 0x14];
+            spk.extend_from_slice(&sh);
+            spk.push(0x87);
+            (spk, rs)
+        };
+        {
+            use fluxd_storage::KeyValueStore;
+            let genesis_tip = chainstate.best_block().unwrap().unwrap();
+            let mut tip_hdr = chainstate.header_entry(&genesis_tip.hash).unwrap().unwrap();
+            tip_hdr.height = 150;
+            let fake_tip_hash = [0x11; 32];
+            let index = fluxd_chainstate::index::ChainIndex::new(Arc::new(
+                fluxd_storage::memory::MemoryStore::new(),
+            ));
+            let mut batch = fluxd_storage::WriteBatch::new();
+            batch.put(
+                fluxd_storage::Column::Utxo,
+                fluxd_chainstate::utxo::OutPointKey::new(&std_op).as_bytes(),
+                fluxd_chainstate::utxo::UtxoEntry {
+                    value: crate::coin_control::CUMULUS_COLLATERAL_ZAT,
+                    script_pubkey: std_spk,
+                    height: 1,
+                    is_coinbase: false,
+                }
+                .encode(),
+            );
+            batch.put(
+                fluxd_storage::Column::Utxo,
+                fluxd_chainstate::utxo::OutPointKey::new(&ssp_op).as_bytes(),
+                fluxd_chainstate::utxo::UtxoEntry {
+                    value: crate::coin_control::NIMBUS_COLLATERAL_ZAT,
+                    script_pubkey: ssp_addr0.script_pubkey.clone(),
+                    height: 1,
+                    is_coinbase: false,
+                }
+                .encode(),
+            );
+            batch.put(
+                fluxd_storage::Column::Utxo,
+                fluxd_chainstate::utxo::OutPointKey::new(&p2sh_op).as_bytes(),
+                fluxd_chainstate::utxo::UtxoEntry {
+                    value: crate::coin_control::CUMULUS_COLLATERAL_ZAT,
+                    script_pubkey: p2sh_spk,
+                    height: 1,
+                    is_coinbase: false,
+                }
+                .encode(),
+            );
+            index.put_header(&mut batch, &fake_tip_hash, &tip_hdr);
+            index.set_best_block(&mut batch, &fake_tip_hash);
+            chainstate.store().write_batch(&batch).expect("seed utxos");
+        }
+
+        // 1. Initial discovery sees Standard P2PKH, wallet P2SH multisig (M3), and SSP P2SH collaterals.
+        let list0 = rpc_listmanagedfluxnodes(&chainstate, &mempool, &wallet, vec![], &params)
+            .expect("list0");
+        let nodes0 = list0["nodes"].as_array().unwrap();
+        assert_eq!(nodes0.len(), 3);
+        assert!(nodes0
+            .iter()
+            .all(|n| n["status"]["state"].as_str() == Some("unassigned")));
+        assert!(nodes0
+            .iter()
+            .any(|n| n["ownership"]["kind"].as_str() == Some("standard_p2sh")));
+        assert_eq!(list0["claimable_addresses"].as_array().unwrap().len(), 3);
+
+        // 2. Setup all 3 nodes inside wallet store (no fluxnode.conf!).
+        let std_txid_hex = hash256_to_hex(&std_txid);
+        let ssp_txid_hex = hash256_to_hex(&ssp_txid);
+        let p2sh_txid_hex = hash256_to_hex(&p2sh_txid);
+        rpc_setupmanagedfluxnode(
+            &chainstate,
+            &wallet,
+            vec![
+                json!(std_txid_hex),
+                json!(0),
+                json!("Cumulus-Std"),
+                json!("1.2.3.4"),
+            ],
+            &params,
+        )
+        .expect("setup std");
+        // Verify L11: omitting `ip` (4th param) preserves saved IP.
+        let re_setup = rpc_setupmanagedfluxnode(
+            &chainstate,
+            &wallet,
+            vec![json!(std_txid_hex), json!(0), json!("Cumulus-Std")],
+            &params,
+        )
+        .expect("preserve ip");
+        assert_eq!(re_setup["ip"].as_str(), Some("1.2.3.4"));
+        rpc_setupmanagedfluxnode(
+            &chainstate,
+            &wallet,
+            vec![
+                json!(ssp_txid_hex),
+                json!(1),
+                json!("Nimbus-SSP"),
+                json!("5.6.7.8"),
+            ],
+            &params,
+        )
+        .expect("setup ssp");
+        rpc_setupmanagedfluxnode(
+            &chainstate,
+            &wallet,
+            vec![
+                json!(p2sh_txid_hex),
+                json!(2),
+                json!("Cumulus-P2SH"),
+                json!("9.10.11.12"),
+            ],
+            &params,
+        )
+        .expect("setup p2sh");
+
+        // 3. Configure 1 named starting delegate.
+        let del_sk = SecretKey::from_slice(&[0x61; 32]).unwrap();
+        let del_pk = hex_bytes(
+            &PublicKey::from_secret_key(crate::crypto_rng::randomized_secp(), &del_sk).serialize(),
+        );
+        rpc_setmanagedfluxnodedelegates(
+            &wallet,
+            vec![json!([{ "name": "OpsBot", "pubkey": del_pk }])],
+        )
+        .expect("set delegates");
+        let dels = rpc_listmanagedfluxnodedelegates(&wallet, vec![]).expect("list delegates");
+        assert_eq!(dels["delegates"].as_array().unwrap().len(), 1);
+
+        // 4. Discovery now marks all 3 nodes `offline` and `can_start == true`.
+        let list1 = rpc_listmanagedfluxnodes(&chainstate, &mempool, &wallet, vec![], &params)
+            .expect("list1");
+        let nodes1 = list1["nodes"].as_array().unwrap();
+        assert!(nodes1
+            .iter()
+            .all(|n| n["status"]["state"].as_str() == Some("offline")
+                && n["can_start"].as_bool() == Some(true)));
+
+        // 5. L10: Default `getmanagedfluxnodesetupinfo` (reveal=false) returns metadata ONLY (no WIF/redeemScript).
+        let redacted_std = rpc_getmanagedfluxnodesetupinfo(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("Cumulus-Std")],
+            &params,
+        )
+        .expect("redacted std");
+        assert_eq!(redacted_std["revealed"].as_bool(), Some(false));
+        assert!(redacted_std["node_privkey_wif"].is_null());
+        assert!(redacted_std["flux_id"].is_null());
+
+        // Explicit reveal=true returns deterministic HD key for Standard, P2SH redeemScript for
+        // wallet-native multisig (M3), and SSP BIP-48 key + redeemScript + FluxID for SSP (M5).
+        let info_std = rpc_getmanagedfluxnodesetupinfo(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("Cumulus-Std"), json!(true)],
+            &params,
+        )
+        .expect("info std");
+        assert_eq!(info_std["revealed"].as_bool(), Some(true));
+        assert_eq!(info_std["key_source"].as_str(), Some("hd-seed"));
+        assert!(info_std["redeem_script_hex"].is_null());
+        assert!(info_std["flux_id"].is_null());
+
+        let info_p2sh = rpc_getmanagedfluxnodesetupinfo(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("Cumulus-P2SH"), json!(true)],
+            &params,
+        )
+        .expect("info p2sh");
+        assert_eq!(
+            info_p2sh["redeem_script_hex"].as_str(),
+            Some(hex_bytes(&p2sh_redeem).as_str())
+        );
+        assert!(info_p2sh["flux_id"].is_null());
+
+        let info_ssp = rpc_getmanagedfluxnodesetupinfo(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("Nimbus-SSP"), json!(true)],
+            &params,
+        )
+        .expect("info ssp");
+        assert_eq!(info_ssp["key_source"].as_str(), Some("ssp-bip48"));
+        assert!(info_ssp["flux_id"].as_str().is_some());
+        assert_eq!(
+            info_ssp["redeem_script_hex"].as_str(),
+            Some(hex_bytes(&ssp_addr0.redeem_script).as_str())
+        );
+
+        // 6. M1: Starting a single node with explicit empty delegate list `[]` emits a v6 START tx
+        // carrying `FluxnodeDelegates::UPDATE` with 0 keys (revoking any on-chain delegates).
+        let revoke_start = rpc_startmanagedfluxnode(
+            &chainstate,
+            &wallet,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            vec![json!("Cumulus-P2SH"), json!([])],
+            &params,
+            &tx_announce,
+        )
+        .expect("start p2sh with empty delegates");
+        assert_eq!(revoke_start["started"].as_bool(), Some(true));
+        assert_eq!(revoke_start["delegates_used"].as_array().unwrap().len(), 0);
+        {
+            let start_txid_hex = revoke_start["start_txid"].as_str().unwrap();
+            let start_txid = hash256_from_hex(start_txid_hex).unwrap();
+            let mp = mempool.lock().unwrap();
+            let tx = &mp.get(&start_txid).expect("p2sh start tx in mempool").tx;
+            let Some(fluxd_primitives::transaction::FluxnodeTx::V6(
+                fluxd_primitives::transaction::FluxnodeTxV6::Start(start_payload),
+            )) = tx.fluxnode.as_ref()
+            else {
+                panic!("expected v6 FluxNode START transaction in mempool");
+            };
+            assert!(
+                start_payload.using_delegates,
+                "M1: explicit empty delegate selection must set using_delegates=true"
+            );
+            let del_payload = start_payload
+                .delegates
+                .as_ref()
+                .expect("M1: must include FluxnodeDelegates::UPDATE payload");
+            assert_eq!(
+                del_payload.kind,
+                fluxd_primitives::transaction::FluxnodeDelegates::UPDATE
+            );
+            assert!(del_payload.delegate_starting_keys.is_empty());
+        }
+
+        // 7. Start All broadcasts remaining 2 nodes (Standard P2PKH & SSP P2SH) with OpsBot delegate!
+        let start_all = rpc_startallmanagedfluxnodes(
+            &chainstate,
+            &wallet,
+            &mempool,
+            &mempool_policy,
+            &mempool_metrics,
+            &fee_estimator,
+            &mempool_flags,
+            vec![],
+            &params,
+            &tx_announce,
+        )
+        .expect("start all");
+        assert_eq!(start_all["total"].as_u64(), Some(2));
+        assert_eq!(start_all["started"].as_u64(), Some(2));
+        assert_eq!(start_all["failed"].as_u64(), Some(0));
+
+        // 8. After broadcast, all 3 nodes show `starting` and cannot be double-started.
+        let list2 = rpc_listmanagedfluxnodes(&chainstate, &mempool, &wallet, vec![], &params)
+            .expect("list2");
+        for node in list2["nodes"].as_array().unwrap() {
+            assert_eq!(node["status"]["state"].as_str(), Some("starting"));
+            assert_eq!(node["can_start"].as_bool(), Some(false));
+        }
+
+        // 9. L5: Non-ASCII txid must return InvalidParameter without poisoning locks.
+        assert!(rpc_setupmanagedfluxnode(
+            &chainstate,
+            &wallet,
+            vec![json!("é0"), json!(0), json!("BadTx")],
+            &params,
+        )
+        .is_err());
+
+        // 10. Delete removes saved metadata cleanly without touching UTXOs.
+        let del_res =
+            rpc_deletemanagedfluxnode(&wallet, vec![json!("Cumulus-Std")]).expect("delete");
+        assert_eq!(del_res["deleted"].as_bool(), Some(true));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn managed_fluxnodes_syncing_status_and_no_collateral_fusion_check_m8_l15() {
+        let (chainstate, params, data_dir) = setup_regtest_chainstate_standard();
+        let mempool = Mutex::new(Mempool::new(1024 * 1024));
+        let mut w = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        let _ = w.generate_new_address(true).unwrap();
+        let wallet = Mutex::new(w);
+
+        let mut missing_txid = [0u8; 32];
+        for i in 0..32u8 {
+            missing_txid[i as usize] = 0x20u8.wrapping_add(i);
+        }
+        let missing_hex = hash256_to_hex(&missing_txid);
+        rpc_setupmanagedfluxnode(
+            &chainstate,
+            &wallet,
+            vec![json!(missing_hex), json!(0), json!("Syncing-Node")],
+            &params,
+        )
+        .expect("save node");
+
+        // At height 0 (IBD/reindex), missing saved node must be reported as `syncing`, NOT `spent` (M8).
+        let list_syncing =
+            rpc_listmanagedfluxnodes(&chainstate, &mempool, &wallet, vec![], &params).unwrap();
+        assert_eq!(list_syncing["chain_syncing"].as_bool(), Some(true));
+        assert_eq!(
+            list_syncing["nodes"][0]["status"]["state"].as_str(),
+            Some("syncing")
+        );
+
+        // L15: No-argument `fusioncheckpa` with zero collateral addresses must return empty quotes
+        // immediately without contacting any Fusion server!
+        let check = rpc_fusioncheckpa_with_url(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![],
+            &params,
+            "http://127.0.0.1:1",
+            crate::fusion::FusionProxyConfig {
+                proxy: None,
+                require_rfc1929_tor: false,
+            },
+        )
+        .expect("empty fusion check without network");
+        assert_eq!(check["quotes"].as_array().unwrap().len(), 0);
+        assert_eq!(check["errors"].as_array().unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

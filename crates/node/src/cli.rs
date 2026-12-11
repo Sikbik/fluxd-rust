@@ -35,6 +35,8 @@ use crate::{
 pub const LOG_FILE_NAME: &str = "fluxd.log";
 const RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longer RPC read timeout for outbound Fusion API calls (multi-address checks and 2-step claims over Tor).
+const RPC_FUSION_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RPC_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -132,6 +134,16 @@ pub enum SimpleCommand {
         args: Vec<String>,
     },
     Wallet {
+        opts: ClientOpts,
+        subcommand: String,
+        args: Vec<String>,
+    },
+    Nodes {
+        opts: ClientOpts,
+        subcommand: String,
+        args: Vec<String>,
+    },
+    Fusion {
         opts: ClientOpts,
         subcommand: String,
         args: Vec<String>,
@@ -296,6 +308,14 @@ pub fn short_usage() -> String {
         format!(
             "  {}  Show FluxNode tier counts (Cumulus / Nimbus / Stratus)",
             col("fluxnodes")
+        ),
+        format!(
+            "  {}  Manage wallet FluxNodes (list | setup | info | start | start-all | delegates)",
+            col("nodes [subcmd]")
+        ),
+        format!(
+            "  {}  Check & claim Fusion Parallel Asset rewards (check | claim | history)",
+            col("fusion [subcmd]")
         ),
         format!(
             "  {}  View node logs (add -f to follow, -n <lines>)",
@@ -463,6 +483,8 @@ fn is_secret_bearing_rpc_method(method: &str) -> bool {
             | "restorewalletseed"
             | "recoverpqvaults"
             | "spendpqtimelockvault"
+            | "getmanagedfluxnodesetupinfo"
+            | "setupmanagedfluxnode"
             | "importmulti"
     )
 }
@@ -616,7 +638,12 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
             )
         },
     )?;
-    let _ = stream.set_read_timeout(Some(RPC_IO_TIMEOUT));
+    let io_timeout = if method.starts_with("fusion") {
+        RPC_FUSION_IO_TIMEOUT
+    } else {
+        RPC_IO_TIMEOUT
+    };
+    let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(RPC_IO_TIMEOUT));
 
     let body = serde_json::to_string(&json!({
@@ -1015,6 +1042,40 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
                 args: rest,
             }))
         }
+        "nodes" => {
+            let (opts, positional) = parse_rpc_args(&args[1..])?;
+            let subcommand = positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "list".to_string());
+            let rest = if positional.len() > 1 {
+                positional[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(SimpleCommand::Nodes {
+                opts,
+                subcommand,
+                args: rest,
+            }))
+        }
+        "fusion" => {
+            let (opts, positional) = parse_rpc_args(&args[1..])?;
+            let subcommand = positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "check".to_string());
+            let rest = if positional.len() > 1 {
+                positional[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(Some(SimpleCommand::Fusion {
+                opts,
+                subcommand,
+                args: rest,
+            }))
+        }
         "tx" => {
             let (opts, positional) = parse_rpc_args(&args[1..])?;
             let subcommand = positional
@@ -1293,6 +1354,16 @@ pub fn run_simple_command(cmd: SimpleCommand) -> Result<(), String> {
             subcommand,
             args,
         } => run_wallet_cli(&opts, &subcommand, &args),
+        SimpleCommand::Nodes {
+            opts,
+            subcommand,
+            args,
+        } => run_nodes_cli(&opts, &subcommand, &args),
+        SimpleCommand::Fusion {
+            opts,
+            subcommand,
+            args,
+        } => run_fusion_cli(&opts, &subcommand, &args),
         SimpleCommand::Tx {
             opts,
             subcommand,
@@ -4844,6 +4915,987 @@ pub(crate) fn run_tx_simulate_to_string(
     }
 }
 
+fn nodes_usage() -> &'static str {
+    "Wallet-Integrated FluxNode Control (no external fluxnode.conf required)\n\n\
+Usage:\n\
+  fluxd-rust nodes [list]                                       Discover and list wallet FluxNodes\n\
+  fluxd-rust nodes setup <txid> <vout> <name> [--ip <ip>] [--key <wif> | --clear-key]\n\
+                                                                Save node metadata inside wallet store\n\
+  fluxd-rust nodes info <name|txid:vout> [--reveal]             Show VPS setup sheet (masked by default)\n\
+  fluxd-rust nodes start <name|txid:vout> [--delegates <all|none|a,b>]\n\
+                                                                Start a single wallet FluxNode\n\
+  fluxd-rust nodes start-all [--delegates <all|none|a,b>]       Start all configured offline FluxNodes\n\
+  fluxd-rust nodes delete <name|txid:vout>                      Remove saved node metadata\n\
+  fluxd-rust nodes delegates [list]                             List saved starting delegates (max 4)\n\
+  fluxd-rust nodes delegates add <name> <compressed_pubkey_hex> Add a named starting delegate\n\
+  fluxd-rust nodes delegates remove <name|pubkey_hex>           Remove a saved starting delegate\n"
+}
+
+fn fusion_usage() -> &'static str {
+    "Fusion Parallel Asset (PA) Native-FLUX Claims (on-demand, Tor-compatible)\n\n\
+Usage:\n\
+  fluxd-rust fusion [check] [address]                           Check claimable native FLUX PA rewards\n\
+  fluxd-rust fusion claim [address] [--yes]                     Claim Parallel Asset rewards to native FLUX\n\
+  fluxd-rust fusion history [address]                           Show recent claimed PA payouts\n"
+}
+
+fn parse_delegates_flag(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        Value::Null
+    } else if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+        Value::Array(Vec::new())
+    } else {
+        Value::Array(
+            trimmed
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .collect(),
+        )
+    }
+}
+
+fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
+    let sub = subcommand.to_ascii_lowercase();
+    if matches!(sub.as_str(), "help" | "--help" | "-h") {
+        println!("{}", nodes_usage());
+        return Ok(());
+    }
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let mut json_out = opts.json;
+    let filtered_args: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            if a.as_str() == "--json" {
+                json_out = true;
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+
+    match sub.as_str() {
+        "list" | "ls" | "status" => {
+            let val = rpc_call(&endpoint, "listmanagedfluxnodes", Value::Array(Vec::new()))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let snap: crate::fluxnode_manager::ManagedFluxnodesSnapshot =
+                serde_json::from_value(val)
+                    .map_err(|e| format!("failed parsing listmanagedfluxnodes: {e}"))?;
+            println!(
+                "{}  {}",
+                bold(&cyan("Managed FluxNodes")),
+                dim(&format!(
+                    "(height {} · delegates {}/{})",
+                    snap.best_height,
+                    snap.delegates.len(),
+                    crate::fluxnode_manager::MAX_NAMED_DELEGATES
+                ))
+            );
+            if snap.nodes.is_empty() {
+                println!(
+                    "  {}",
+                    dim("No FluxNode collaterals (1,000 / 12,500 / 40,000 FLUX) detected in Standard or SSP 2-of-2 wallets.")
+                );
+                return Ok(());
+            }
+            println!(
+                "  {:<16} {:<8} {:<7} {:<16} {:<18} {}",
+                dim("NAME"),
+                dim("TIER"),
+                dim("WALLET"),
+                dim("IP"),
+                dim("STATUS"),
+                dim("COLLATERAL")
+            );
+            let mut startable = 0usize;
+            for node in &snap.nodes {
+                if node.can_start {
+                    startable += 1;
+                }
+                let st_label = node.status.label();
+                let st_styled = match node.status {
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Confirmed
+                    | crate::fluxnode_manager::ManagedFluxnodeStatus::Started => green(&st_label),
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Starting
+                    | crate::fluxnode_manager::ManagedFluxnodeStatus::Immature { .. }
+                    | crate::fluxnode_manager::ManagedFluxnodeStatus::Syncing => yellow(&st_label),
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Offline
+                    | crate::fluxnode_manager::ManagedFluxnodeStatus::Dos { .. }
+                    | crate::fluxnode_manager::ManagedFluxnodeStatus::Spent => red(&st_label),
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Unassigned => dim(&st_label),
+                };
+                let short_op = if node.txid.len() >= 12 {
+                    format!(
+                        "{}..{}:{}",
+                        &node.txid[..6],
+                        &node.txid[node.txid.len() - 6..],
+                        node.vout
+                    )
+                } else {
+                    node.outpoint_str()
+                };
+                let ip_disp = if node.ip.is_empty() { "-" } else { &node.ip };
+                println!(
+                    "  {:<16} {:<8} {:<7} {:<16} {:<18} {}",
+                    crate::p2p::sanitize_terminal_text(node.display_name()),
+                    node.tier_label(),
+                    node.ownership.compact_badge(),
+                    crate::p2p::sanitize_terminal_text(ip_disp),
+                    st_styled,
+                    short_op
+                );
+            }
+            if startable > 0 {
+                println!(
+                    "\n  {} {} node(s) ready to start -> run {}",
+                    green("●"),
+                    startable,
+                    cyan("fluxd-rust nodes start-all")
+                );
+            }
+            Ok(())
+        }
+        "setup" | "edit" => {
+            let mut pos = Vec::new();
+            let mut ip: Option<String> = None;
+            let mut custom_key: Option<Option<String>> = None;
+            let mut i = 0;
+            while i < filtered_args.len() {
+                match filtered_args[i].as_str() {
+                    "--ip" => {
+                        i += 1;
+                        ip = Some(
+                            filtered_args
+                                .get(i)
+                                .ok_or_else(|| "missing value for --ip".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--key" => {
+                        i += 1;
+                        eprintln!(
+                            "Warning: passing --key on the command line may expose it in process listings and shell history; prefer the TUI Setup modal or deterministic HD/SSP keys."
+                        );
+                        let wif = filtered_args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --key".to_string())?
+                            .clone();
+                        custom_key = Some(Some(wif));
+                    }
+                    "--clear-key" => {
+                        custom_key = Some(None);
+                    }
+                    other => pos.push(other.to_string()),
+                }
+                i += 1;
+            }
+            if pos.len() != 3 {
+                return Err(
+                    "usage: fluxd-rust nodes setup <txid> <vout> <name> [--ip <ip>] [--key <wif> | --clear-key]"
+                        .to_string(),
+                );
+            }
+            let vout: u64 = pos[1]
+                .parse()
+                .map_err(|_| format!("invalid vout '{}'", pos[1]))?;
+            let mut params = vec![
+                Value::String(pos[0].clone()),
+                json!(vout),
+                Value::String(pos[2].clone()),
+                match ip {
+                    Some(v) => Value::String(v),
+                    None => Value::Null,
+                },
+            ];
+            if let Some(opt_key) = custom_key {
+                params.push(match opt_key {
+                    Some(k) => Value::String(k),
+                    None => Value::Null,
+                });
+            }
+            let res = rpc_call(&endpoint, "setupmanagedfluxnode", Value::Array(params))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                );
+            } else {
+                let saved_name = crate::p2p::sanitize_terminal_text(
+                    res.get("name").and_then(|v| v.as_str()).unwrap_or(&pos[2]),
+                );
+                let saved_txid = crate::p2p::sanitize_terminal_text(
+                    res.get("txid").and_then(|v| v.as_str()).unwrap_or(&pos[0]),
+                );
+                println!(
+                    "{} Saved FluxNode '{}' ({}:{}) inside wallet store.",
+                    green("✓"),
+                    saved_name,
+                    saved_txid,
+                    vout
+                );
+            }
+            Ok(())
+        }
+        "info" => {
+            let mut reveal = false;
+            let mut target: Option<String> = None;
+            for a in &filtered_args {
+                if a == "--reveal" {
+                    reveal = true;
+                } else if target.is_none() {
+                    target = Some(a.clone());
+                }
+            }
+            let Some(t) = target else {
+                return Err("usage: fluxd-rust nodes info <name|txid:vout> [--reveal]".to_string());
+            };
+            // L10: Pass `reveal` flag to the daemon so secrets are never derived or sent over RPC
+            // unless `--reveal` was explicitly requested.
+            let res = rpc_call(
+                &endpoint,
+                "getmanagedfluxnodesetupinfo",
+                Value::Array(vec![Value::String(t), Value::Bool(reveal)]),
+            )?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                );
+                return Ok(());
+            }
+            println!("{}", bold(&cyan("FluxNode VPS Setup Info")));
+            println!(
+                "  Name:          {}",
+                crate::p2p::sanitize_terminal_text(
+                    res.get("name").and_then(|v| v.as_str()).unwrap_or("---")
+                )
+            );
+            println!(
+                "  Tier:          {}",
+                crate::p2p::sanitize_terminal_text(
+                    res.get("tier")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                )
+            );
+            println!(
+                "  Collateral TX: {}",
+                crate::p2p::sanitize_terminal_text(
+                    res.get("txid").and_then(|v| v.as_str()).unwrap_or("")
+                )
+            );
+            println!(
+                "  Output Index:  {}",
+                res.get("vout").and_then(|v| v.as_u64()).unwrap_or(0)
+            );
+            println!(
+                "  Address:       {}",
+                crate::p2p::sanitize_terminal_text(
+                    res.get("address").and_then(|v| v.as_str()).unwrap_or("")
+                )
+            );
+            if let Some(fid) = res.get("flux_id").and_then(|v| v.as_str()) {
+                println!(
+                    "  FluxID (SSP):  {}",
+                    crate::p2p::sanitize_terminal_text(fid)
+                );
+            }
+            println!(
+                "  Key Source:    {}",
+                crate::p2p::sanitize_terminal_text(
+                    res.get("key_source").and_then(|v| v.as_str()).unwrap_or("")
+                )
+            );
+            if reveal {
+                println!(
+                    "  Node PrivKey:  {}",
+                    yellow(
+                        res.get("node_privkey_wif")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                    )
+                );
+                if let Some(rs) = res.get("redeem_script_hex").and_then(|v| v.as_str()) {
+                    println!("  RedeemScript:  {}", yellow(rs));
+                }
+            } else {
+                println!(
+                    "  Node PrivKey:  {}",
+                    dim("<not fetched — re-run with --reveal to unlock & display WIF>")
+                );
+                if res
+                    .get("has_redeem_script")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    println!(
+                        "  RedeemScript:  {}",
+                        dim("<not fetched — re-run with --reveal to display P2SH redeemScript>")
+                    );
+                }
+            }
+            Ok(())
+        }
+        "start" => {
+            let mut target: Option<String> = None;
+            let mut delegates_param: Option<Value> = None;
+            let mut i = 0;
+            while i < filtered_args.len() {
+                if filtered_args[i] == "--delegates" {
+                    i += 1;
+                    let raw = filtered_args
+                        .get(i)
+                        .ok_or_else(|| "missing value for --delegates".to_string())?;
+                    delegates_param = Some(parse_delegates_flag(raw));
+                } else if target.is_none() {
+                    target = Some(filtered_args[i].clone());
+                }
+                i += 1;
+            }
+            let Some(t) = target else {
+                return Err(
+                    "usage: fluxd-rust nodes start <name|txid:vout> [--delegates <all|none|a,b>]"
+                        .to_string(),
+                );
+            };
+            let mut params = vec![Value::String(t)];
+            if let Some(del) = delegates_param {
+                params.push(del);
+            }
+            let res = rpc_call(&endpoint, "startmanagedfluxnode", Value::Array(params))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                );
+                return Ok(());
+            }
+            let ok = res
+                .get("started")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let name = crate::p2p::sanitize_terminal_text(
+                res.get("name").and_then(|v| v.as_str()).unwrap_or("node"),
+            );
+            if ok {
+                let txid = crate::p2p::sanitize_terminal_text(
+                    res.get("start_txid").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+                println!(
+                    "{} Started FluxNode '{}' -> txid {}",
+                    green("✓"),
+                    name,
+                    cyan(&txid)
+                );
+                Ok(())
+            } else {
+                let err = crate::p2p::sanitize_terminal_text(
+                    res.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("failed to start"),
+                );
+                Err(format!("Could not start FluxNode '{name}': {err}"))
+            }
+        }
+        "start-all" | "startall" => {
+            let mut delegates_param: Option<Value> = None;
+            let mut i = 0;
+            while i < filtered_args.len() {
+                if filtered_args[i] == "--delegates" {
+                    i += 1;
+                    let raw = filtered_args
+                        .get(i)
+                        .ok_or_else(|| "missing value for --delegates".to_string())?;
+                    delegates_param = Some(parse_delegates_flag(raw));
+                }
+                i += 1;
+            }
+            let params = delegates_param.map(|d| vec![d]).unwrap_or_default();
+            let res = rpc_call(&endpoint, "startallmanagedfluxnodes", Value::Array(params))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                );
+                return Ok(());
+            }
+            let total = res.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            let started = res.get("started").and_then(|v| v.as_u64()).unwrap_or(0);
+            let failed = res.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+            if total == 0 {
+                println!("{}", dim("No offline configured FluxNodes ready to start."));
+                return Ok(());
+            }
+            println!(
+                "{} Started {started}/{total} FluxNode(s) (failed: {failed})",
+                if failed == 0 {
+                    green("✓")
+                } else {
+                    yellow("!")
+                }
+            );
+            if let Some(arr) = res.get("results").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let name = crate::p2p::sanitize_terminal_text(
+                        item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                    if item
+                        .get("started")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        let txid = crate::p2p::sanitize_terminal_text(
+                            item.get("start_txid")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                        );
+                        println!("  {} {:<16} {}", green("✓"), name, cyan(&txid));
+                    } else {
+                        let err = crate::p2p::sanitize_terminal_text(
+                            item.get("error").and_then(|v| v.as_str()).unwrap_or(""),
+                        );
+                        println!("  {} {:<16} {}", red("✗"), name, err);
+                    }
+                }
+            }
+            Ok(())
+        }
+        "delete" | "rm" | "remove" => {
+            let Some(t) = filtered_args.first() else {
+                return Err("usage: fluxd-rust nodes delete <name|txid:vout>".to_string());
+            };
+            let res = rpc_call(
+                &endpoint,
+                "deletemanagedfluxnode",
+                Value::Array(vec![Value::String(t.clone())]),
+            )?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                );
+            } else {
+                println!(
+                    "{} Removed saved FluxNode '{}' (collateral funds untouched).",
+                    green("✓"),
+                    crate::p2p::sanitize_terminal_text(
+                        res.get("name").and_then(|v| v.as_str()).unwrap_or(t)
+                    )
+                );
+            }
+            Ok(())
+        }
+        "delegates" | "delegate" => {
+            let action = filtered_args
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "list".to_string());
+            let current = rpc_call(
+                &endpoint,
+                "listmanagedfluxnodedelegates",
+                Value::Array(Vec::new()),
+            )?;
+            let mut delegates: Vec<crate::fluxnode_manager::NamedDelegate> = current
+                .get("delegates")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+
+            match action.as_str() {
+                "list" | "ls" => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&current)
+                                .unwrap_or_else(|_| current.to_string())
+                        );
+                        return Ok(());
+                    }
+                    println!(
+                        "{}  {}",
+                        bold(&cyan("FluxNode Starting Delegates")),
+                        dim(&format!(
+                            "({}/{})",
+                            delegates.len(),
+                            crate::fluxnode_manager::MAX_NAMED_DELEGATES
+                        ))
+                    );
+                    if delegates.is_empty() {
+                        println!(
+                            "  {}",
+                            dim("No delegates saved. Add one with: fluxd-rust nodes delegates add <name> <compressed_pubkey_hex>")
+                        );
+                    } else {
+                        for d in &delegates {
+                            let clean_name = crate::p2p::sanitize_terminal_text(&d.name);
+                            let clean_pk = crate::p2p::sanitize_terminal_text(&d.pubkey_hex);
+                            println!("  {:<24} {}", bold(&clean_name), clean_pk);
+                        }
+                    }
+                    Ok(())
+                }
+                "add" => {
+                    if filtered_args.len() != 3 {
+                        return Err(
+                            "usage: fluxd-rust nodes delegates add <name> <compressed_pubkey_hex>"
+                                .to_string(),
+                        );
+                    }
+                    let validated = crate::fluxnode_manager::validate_named_delegate(
+                        &filtered_args[1],
+                        &filtered_args[2],
+                    )?;
+                    delegates.push(validated.clone());
+                    let payload: Vec<Value> = delegates
+                        .iter()
+                        .map(|d| json!({ "name": d.name, "pubkey": d.pubkey_hex }))
+                        .collect();
+                    let res = rpc_call(
+                        &endpoint,
+                        "setmanagedfluxnodedelegates",
+                        Value::Array(vec![Value::Array(payload)]),
+                    )?;
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                        );
+                    } else {
+                        println!(
+                            "{} Added delegate '{}' ({}).",
+                            green("✓"),
+                            validated.name,
+                            validated.pubkey_hex
+                        );
+                    }
+                    Ok(())
+                }
+                "remove" | "rm" | "delete" => {
+                    let Some(target) = filtered_args.get(1) else {
+                        return Err("usage: fluxd-rust nodes delegates remove <name|pubkey_hex>"
+                            .to_string());
+                    };
+                    let before = delegates.len();
+                    delegates.retain(|d| {
+                        !d.name.eq_ignore_ascii_case(target)
+                            && !d.pubkey_hex.eq_ignore_ascii_case(target)
+                    });
+                    if delegates.len() == before {
+                        return Err(format!("delegate '{target}' not found"));
+                    }
+                    let payload: Vec<Value> = delegates
+                        .iter()
+                        .map(|d| json!({ "name": d.name, "pubkey": d.pubkey_hex }))
+                        .collect();
+                    let res = rpc_call(
+                        &endpoint,
+                        "setmanagedfluxnodedelegates",
+                        Value::Array(vec![Value::Array(payload)]),
+                    )?;
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                        );
+                    } else {
+                        println!("{} Removed delegate '{target}'.", green("✓"));
+                    }
+                    Ok(())
+                }
+                _ => Err(nodes_usage().to_string()),
+            }
+        }
+        _ => Err(format!(
+            "unknown nodes subcommand '{subcommand}'\n\n{}",
+            nodes_usage()
+        )),
+    }
+}
+
+fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
+    let sub = subcommand.to_ascii_lowercase();
+    if matches!(sub.as_str(), "help" | "--help" | "-h") {
+        println!("{}", fusion_usage());
+        return Ok(());
+    }
+    let endpoint = resolve_rpc_endpoint(opts)?;
+    let mut json_out = opts.json;
+    let filtered_args: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            if a.as_str() == "--json" {
+                json_out = true;
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+
+    match sub.as_str() {
+        "check" | "status" => {
+            let params = filtered_args
+                .first()
+                .map(|a| vec![Value::String(a.clone())])
+                .unwrap_or_default();
+            let res = rpc_call(&endpoint, "fusioncheckpa", Value::Array(params))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                );
+                return Ok(());
+            }
+            println!("{}", bold(&cyan("Fusion Parallel Asset (PA) Rewards")));
+            if let Some(quotes) = res.get("quotes").and_then(|v| v.as_array()) {
+                let via = res
+                    .get("via_tor_or_proxy")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if via {
+                    println!("  Route: {}", green("Tor / SOCKS5 proxy"));
+                }
+                if quotes.is_empty()
+                    && res
+                        .get("errors")
+                        .and_then(|v| v.as_array())
+                        .is_none_or(|e| e.is_empty())
+                {
+                    println!("  {}", dim("No collateral addresses discovered to check."));
+                    return Ok(());
+                }
+                for q in quotes {
+                    let addr = crate::p2p::sanitize_terminal_text(
+                        q.get("address").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                    let claim = q
+                        .get("total_claim_flux")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let fee = q
+                        .get("total_fee_flux")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let net = q
+                        .get("total_reward_flux")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    println!(
+                        "  {}  Gross {:.4}  Fee {:.4}  Net {} FLUX",
+                        addr,
+                        claim,
+                        fee,
+                        if net > 0.0 {
+                            green(&format!("{net:.4}"))
+                        } else {
+                            dim("0.0000")
+                        }
+                    );
+                }
+                if let Some(errs) = res.get("errors").and_then(|v| v.as_array()) {
+                    for e in errs {
+                        let addr = crate::p2p::sanitize_terminal_text(
+                            e.get("address").and_then(|v| v.as_str()).unwrap_or(""),
+                        );
+                        let msg = crate::p2p::sanitize_terminal_text(
+                            e.get("error").and_then(|v| v.as_str()).unwrap_or("error"),
+                        );
+                        println!("  {} {}  {}", red("✗"), addr, msg);
+                    }
+                }
+                let total_net = res
+                    .get("total_reward_zat")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                println!(
+                    "\n  Total Claimable Net: {} FLUX",
+                    if total_net > 0 {
+                        green(&crate::format_amount(total_net as i128))
+                    } else {
+                        dim("0.00000000")
+                    }
+                );
+            } else {
+                let addr = crate::p2p::sanitize_terminal_text(
+                    res.get("address").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+                let claim = res
+                    .get("total_claim_flux")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let fee = res
+                    .get("total_fee_flux")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let net = res
+                    .get("total_reward_flux")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let via = res
+                    .get("via_tor_or_proxy")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if via {
+                    println!("  Route:   {}", green("Tor / SOCKS5 proxy"));
+                }
+                println!("  Address: {addr}");
+                println!("  Gross:   {claim:.4} FLUX");
+                println!("  Fee:     {fee:.4} FLUX");
+                println!(
+                    "  Net:     {} FLUX",
+                    if net > 0.0 {
+                        green(&format!("{net:.4}"))
+                    } else {
+                        dim("0.0000")
+                    }
+                );
+            }
+            Ok(())
+        }
+        "claim" => {
+            let mut yes = false;
+            let mut explicit_addr: Option<String> = None;
+            for a in &filtered_args {
+                if a == "--yes" || a == "-y" {
+                    yes = true;
+                } else if explicit_addr.is_none() {
+                    explicit_addr = Some(a.clone());
+                }
+            }
+            // U3: When no explicit address is passed, inspect/claim ALL discovered collateral addresses.
+            let targets: Vec<String> = if let Some(a) = explicit_addr.clone() {
+                vec![a]
+            } else {
+                let snap = rpc_call(&endpoint, "listmanagedfluxnodes", Value::Array(Vec::new()))?;
+                let addrs: Vec<String> = snap
+                    .get("claimable_addresses")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| {
+                        c.get("address")
+                            .and_then(|s| s.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(
+                        "no collateral address discovered; pass an explicit address: fluxd-rust fusion claim <address>"
+                            .to_string(),
+                    );
+                }
+                addrs
+            };
+
+            let mut claimable: Vec<(String, f64, f64, Value)> = Vec::new();
+            let mut check_errors: Vec<(String, String)> = Vec::new();
+            for addr in &targets {
+                match rpc_call(
+                    &endpoint,
+                    "fusioncheckpa",
+                    Value::Array(vec![Value::String(addr.clone())]),
+                ) {
+                    Ok(quote) => {
+                        let net = quote
+                            .get("total_reward_flux")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        let fee = quote
+                            .get("total_fee_flux")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        if net > 0.0 {
+                            claimable.push((addr.clone(), fee, net, quote));
+                        }
+                    }
+                    Err(err) => check_errors.push((addr.clone(), err)),
+                }
+            }
+
+            if claimable.is_empty() {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "claimed": [],
+                            "errors": check_errors.iter().map(|(a, e)| json!({"address": a, "error": e})).collect::<Vec<_>>(),
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    for (a, e) in &check_errors {
+                        println!(
+                            "  {} {}  {}",
+                            red("✗"),
+                            crate::p2p::sanitize_terminal_text(a),
+                            crate::p2p::sanitize_terminal_text(e)
+                        );
+                    }
+                    println!(
+                        "{}",
+                        dim("No claimable Parallel Asset rewards across checked address(es).")
+                    );
+                }
+                return Ok(());
+            }
+
+            if !yes {
+                println!("{}", bold(&cyan("Fusion Parallel Asset Claim Preview")));
+                let mut total_net = 0.0;
+                for (addr, fee, net, _) in &claimable {
+                    total_net += *net;
+                    println!(
+                        "  {}  Fee {:.4}  Receive {} FLUX (native FLUX)",
+                        crate::p2p::sanitize_terminal_text(addr),
+                        fee,
+                        green(&format!("{net:.4}"))
+                    );
+                }
+                for (a, e) in &check_errors {
+                    println!(
+                        "  {} {}  {}",
+                        red("✗"),
+                        crate::p2p::sanitize_terminal_text(a),
+                        crate::p2p::sanitize_terminal_text(e)
+                    );
+                }
+                if claimable.len() > 1 {
+                    println!(
+                        "\n  Total Receive: {} FLUX across {} addresses",
+                        green(&format!("{total_net:.4}")),
+                        claimable.len()
+                    );
+                }
+                let cmd_hint = match explicit_addr {
+                    Some(a) => format!("fluxd-rust fusion claim {a} --yes"),
+                    None => "fluxd-rust fusion claim --yes".to_string(),
+                };
+                println!(
+                    "\n  Re-run with {} to submit Fusion claim(s).",
+                    cyan(&cmd_hint)
+                );
+                return Ok(());
+            }
+
+            let mut results: Vec<Value> = Vec::new();
+            let mut claim_errors: Vec<Value> = check_errors
+                .into_iter()
+                .map(|(a, e)| json!({"address": a, "error": e}))
+                .collect();
+            for (addr, _, _, _) in &claimable {
+                match rpc_call(
+                    &endpoint,
+                    "fusionclaimpa",
+                    Value::Array(vec![Value::String(addr.clone())]),
+                ) {
+                    Ok(res) => {
+                        if !json_out {
+                            let txid = crate::p2p::sanitize_terminal_text(
+                                res.get("txid").and_then(|v| v.as_str()).unwrap_or(""),
+                            );
+                            println!(
+                                "{} Fusion PA claim submitted for {} -> txid {}",
+                                green("✓"),
+                                crate::p2p::sanitize_terminal_text(addr),
+                                cyan(&txid)
+                            );
+                        }
+                        results.push(res);
+                    }
+                    Err(err) => {
+                        if !json_out {
+                            println!(
+                                "{} Fusion PA claim failed for {}: {}",
+                                red("✗"),
+                                crate::p2p::sanitize_terminal_text(addr),
+                                crate::p2p::sanitize_terminal_text(&err)
+                            );
+                        }
+                        claim_errors.push(json!({"address": addr, "error": err}));
+                    }
+                }
+            }
+            if json_out {
+                let out = if targets.len() == 1 && results.len() == 1 && claim_errors.is_empty() {
+                    results.into_iter().next().unwrap()
+                } else {
+                    json!({
+                        "results": results,
+                        "errors": claim_errors,
+                    })
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
+                );
+            }
+            Ok(())
+        }
+        "history" => {
+            let params = filtered_args
+                .first()
+                .map(|a| vec![Value::String(a.clone())])
+                .unwrap_or_default();
+            let res = rpc_call(&endpoint, "fusionclaimhistory", Value::Array(params))?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
+                );
+                return Ok(());
+            }
+            let addr = crate::p2p::sanitize_terminal_text(
+                res.get("address").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+            println!("{}  {}", bold(&cyan("Fusion PA Claim History")), dim(&addr));
+            let claims = res
+                .get("claims")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if claims.is_empty() {
+                println!("  {}", dim("No claimed Parallel Asset payouts found."));
+                return Ok(());
+            }
+            for item in claims {
+                let chain = crate::p2p::sanitize_terminal_text(
+                    item.get("chain").and_then(|v| v.as_str()).unwrap_or("flux"),
+                );
+                let amt = item
+                    .get("amount_flux")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let status = crate::p2p::sanitize_terminal_text(
+                    item.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+                let txid = crate::p2p::sanitize_terminal_text(
+                    item.get("txid").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+                println!(
+                    "  {:<10} {:>10.4} FLUX  {:<10} {}",
+                    chain, amt, status, txid
+                );
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "unknown fusion subcommand '{subcommand}'\n\n{}",
+            fusion_usage()
+        )),
+    }
+}
+
 fn run_tx_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
     match subcommand.to_ascii_lowercase().as_str() {
         "simulate" | "sim" | "dry-run" => {
@@ -5622,7 +6674,7 @@ fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(
 }
 
 fn render_completions(shell: &str) -> Result<String, String> {
-    let cmds = "start lite tui status stop peers balance ssp pq tx cold fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
+    let cmds = "start lite tui status stop peers balance ssp pq wallet nodes fusion tx cold fluxnodes logs setup doctor rpc snapshot reindex resync db-info db-integrity completions install-service help version";
     match shell.to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_fluxd_rust_completions() {{
@@ -5651,6 +6703,8 @@ _fluxd_rust() {
         'balance:Show wallet balance'
         'ssp:Manage 2-of-2 mobile multisig (SSP-compatible)'
         'pq:Manage Post Quantum Hash Vaults'
+        'nodes:Manage wallet FluxNodes and delegates'
+        'fusion:Check and claim Fusion Parallel Asset rewards'
         'tx:Dry-run raw transactions through consensus VM'
         'cold:Air-gapped offline QR cold signer'
         'fluxnodes:Show FluxNode counts'
@@ -5683,6 +6737,8 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                     "wallet",
                     "Manage HD seed wallet (info, seed, restore, encrypt, backup, rekey)",
                 ),
+                ("nodes", "Manage wallet FluxNodes and delegates"),
+                ("fusion", "Check and claim Fusion Parallel Asset rewards"),
                 ("tx", "Dry-run raw transactions through consensus VM"),
                 ("cold", "Air-gapped offline QR cold signer"),
                 ("fluxnodes", "Show FluxNode counts"),
@@ -6824,5 +7880,47 @@ mod tests {
         }
         assert!(is_secret_bearing_rpc_method("getwalletseed"));
         assert!(is_secret_bearing_rpc_method("restorewalletseed"));
+        assert!(is_secret_bearing_rpc_method("getmanagedfluxnodesetupinfo"));
+        assert!(is_secret_bearing_rpc_method("setupmanagedfluxnode"));
+
+        let nodes_cmd = try_parse_simple_command(&[
+            "nodes".to_string(),
+            "start-all".to_string(),
+            "--delegates".to_string(),
+            "all".to_string(),
+        ])
+        .expect("parse nodes start-all")
+        .expect("SimpleCommand::Nodes");
+        match nodes_cmd {
+            SimpleCommand::Nodes {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "start-all");
+                assert_eq!(args, vec!["--delegates", "all"]);
+            }
+            _ => panic!("expected SimpleCommand::Nodes"),
+        }
+
+        let fusion_cmd = try_parse_simple_command(&[
+            "fusion".to_string(),
+            "claim".to_string(),
+            "t1abc".to_string(),
+            "--yes".to_string(),
+        ])
+        .expect("parse fusion claim")
+        .expect("SimpleCommand::Fusion");
+        match fusion_cmd {
+            SimpleCommand::Fusion {
+                subcommand, args, ..
+            } => {
+                assert_eq!(subcommand, "claim");
+                assert_eq!(args, vec!["t1abc", "--yes"]);
+            }
+            _ => panic!("expected SimpleCommand::Fusion"),
+        }
+
+        let bash = render_completions("bash").unwrap();
+        assert!(bash.contains("nodes"));
+        assert!(bash.contains("fusion"));
     }
 }

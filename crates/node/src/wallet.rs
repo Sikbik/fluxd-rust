@@ -372,6 +372,19 @@ pub struct RetiredHdSeedInfo {
     pub has_passphrase: bool,
 }
 
+/// Outcome of deriving a deterministic FluxNode identity key from the wallet's active or retired
+/// unified HD seed matching an optional pinned seed fingerprint.
+pub enum HdFluxnodeKeyLookup {
+    Found {
+        key: Zeroizing<[u8; 32]>,
+        retired: bool,
+    },
+    NoHdSeed,
+    FingerprintMismatch {
+        expected: String,
+    },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HdRestoreSummary {
     pub fingerprint: String,
@@ -931,6 +944,63 @@ impl Wallet {
         Ok(self.hd_seed.as_ref().map(HdMasterSeed::derive_ssp_seed))
     }
 
+    /// Derives a deterministic FluxNode identity private key (`fluxnodeprivkey`) bound to
+    /// `(txid, vout)` from the unified HD seed matching `expected_fingerprint_hex` (checking
+    /// the active HD seed first and then `retired_hd_seeds` so `encryptwallet` seed rotation
+    /// never silently changes a deployed Standard node's identity key).
+    ///
+    /// When `expected_fingerprint_hex` is `Some(fp)` and neither the active nor any retired HD
+    /// seed matches `fp`, returns `Ok(HdFluxnodeKeyLookup::FingerprintMismatch)` so callers
+    /// refuse to start with a mismatched key instead of silently sending a wrong pubkey.
+    pub fn derive_hd_fluxnode_identity_key_for_fingerprint(
+        &self,
+        expected_fingerprint_hex: Option<&str>,
+        txid: &fluxd_consensus::Hash256,
+        vout: u32,
+    ) -> Result<HdFluxnodeKeyLookup, WalletError> {
+        if self.is_encrypted() {
+            self.require_unlocked_ref()?;
+        }
+        if let Some(expected_fp) = expected_fingerprint_hex.filter(|s| !s.is_empty()) {
+            if let Some(seed) = self.hd_seed.as_ref() {
+                if seed.fingerprint_hex().eq_ignore_ascii_case(expected_fp) {
+                    let key = seed.derive_fluxnode_identity_key(txid, vout).map_err(|_| {
+                        WalletError::InvalidData("HD FluxNode identity key derivation failed")
+                    })?;
+                    return Ok(HdFluxnodeKeyLookup::Found {
+                        key,
+                        retired: false,
+                    });
+                }
+            }
+            for retired in &self.retired_hd_seeds {
+                if retired.fingerprint_hex().eq_ignore_ascii_case(expected_fp) {
+                    let key = retired
+                        .derive_fluxnode_identity_key(txid, vout)
+                        .map_err(|_| {
+                            WalletError::InvalidData("HD FluxNode identity key derivation failed")
+                        })?;
+                    return Ok(HdFluxnodeKeyLookup::Found { key, retired: true });
+                }
+            }
+            return Ok(HdFluxnodeKeyLookup::FingerprintMismatch {
+                expected: expected_fp.to_ascii_lowercase(),
+            });
+        }
+        match self.hd_seed.as_ref() {
+            Some(seed) => {
+                let key = seed.derive_fluxnode_identity_key(txid, vout).map_err(|_| {
+                    WalletError::InvalidData("HD FluxNode identity key derivation failed")
+                })?;
+                Ok(HdFluxnodeKeyLookup::Found {
+                    key,
+                    retired: false,
+                })
+            }
+            None => Ok(HdFluxnodeKeyLookup::NoHdSeed),
+        }
+    }
+
     /// Derives a probe range `[start_index, start_index + count)` of compressed P2PKH key hashes
     /// from the active HD seed without mutating `self.keys` or writing to disk (NEW-2).
     pub fn derive_hd_probe_hashes(
@@ -1085,6 +1155,7 @@ impl Wallet {
             "ssp_vault.json",
             "pq_timelock_vaults.json",
             "coin_control.json",
+            "fluxnodes.json",
         ];
         let existing_sidecars: Vec<(&str, PathBuf)> = sidecar_names
             .iter()
@@ -1744,7 +1815,8 @@ impl Wallet {
                 let pre_enc_used = !self.keys.is_empty()
                     || !self.sapling_keys.is_empty()
                     || crate::pq_vault::has_populated_vaults(&data_dir)
-                    || crate::ssp::has_populated_state(&data_dir);
+                    || crate::ssp::has_populated_state(&data_dir)
+                    || crate::fluxnode_manager::has_populated_nodes(&data_dir);
                 if pre_enc_used
                     && !staged_retired
                         .iter()
@@ -2000,6 +2072,22 @@ impl Wallet {
             })? {
                 staged_files.push(staged_ssp);
             }
+            let rotated_old_hd_fp = rotated_hd_info
+                .as_ref()
+                .and_then(|(old_fp, _, _, _)| old_fp.as_deref());
+            if let Some(staged_fn) = crate::fluxnode_manager::stage_encrypt_fluxnode_store_unlocked(
+                &data_dir,
+                self.network,
+                &dek,
+                rotated_old_hd_fp,
+            )
+            .map_err(|err| {
+                WalletError::Io(std::io::Error::other(format!(
+                    "failed to encrypt managed fluxnodes store: {err}"
+                )))
+            })? {
+                staged_files.push(staged_fn);
+            }
 
             let wallet_bytes = self.encode_wallet_file_bytes(
                 Some(&new_encrypted),
@@ -2100,6 +2188,14 @@ impl Wallet {
             } else if is_sidecar_backup && name.ends_with("-ssp_vault.json") {
                 if let Ok(Some(state)) = crate::ssp::SspVaultState::load_from_path(&path) {
                     if state.has_unsealed_secrets() {
+                        found.push(name);
+                    }
+                }
+            } else if is_sidecar_backup && name.ends_with("-fluxnodes.json") {
+                if let Ok(Some(store)) =
+                    crate::fluxnode_manager::FluxnodeManagerStore::load_from_path(&path)
+                {
+                    if store.has_unsealed_secrets() {
                         found.push(name);
                     }
                 }
@@ -2238,6 +2334,22 @@ impl Wallet {
             })? {
                 staged_files.push(staged_ssp);
             }
+            if let Some(staged_fn) =
+                crate::fluxnode_manager::stage_reencrypt_fluxnode_store_unlocked(
+                    &data_dir,
+                    self.network,
+                    dek,
+                    dek,
+                    false,
+                )
+                .map_err(|err| {
+                    WalletError::Io(std::io::Error::other(format!(
+                        "failed to upgrade managed fluxnodes sidecar: {err}"
+                    )))
+                })?
+            {
+                staged_files.push(staged_fn);
+            }
 
             let enc_base = self
                 .encrypted_secrets
@@ -2323,6 +2435,14 @@ impl Wallet {
         if let Err(err) =
             crate::pq_timelock::verify_sealed_pq_timelock_with_key(&data_dir, self.network, dek)
         {
+            log_error!("SECURITY ALERT: {err}");
+            alerts.push(err);
+        }
+        if let Err(err) = crate::fluxnode_manager::verify_sealed_fluxnode_store_with_key(
+            &data_dir,
+            self.network,
+            dek,
+        ) {
             log_error!("SECURITY ALERT: {err}");
             alerts.push(err);
         }
@@ -2538,6 +2658,23 @@ impl Wallet {
             )))
         })? {
             staged_files.push(staged_ssp);
+        }
+        if let Some(staged_fn) = crate::fluxnode_manager::stage_reencrypt_fluxnode_store_unlocked(
+            &data_dir,
+            self.network,
+            &old_key,
+            &new_dek,
+            require_sealed,
+        )
+        .map_err(|err| {
+            if require_sealed {
+                self.integrity_alert = Some(format!("fluxnodes.json rekey check failed: {err}"));
+            }
+            WalletError::Io(std::io::Error::other(format!(
+                "failed to re-encrypt managed fluxnodes store: {err}"
+            )))
+        })? {
+            staged_files.push(staged_fn);
         }
 
         let wallet_bytes = self.encode_wallet_file_bytes(
@@ -3080,6 +3217,41 @@ impl Wallet {
     pub fn redeem_script_for_p2sh_script_pubkey(&self, script_pubkey: &[u8]) -> Option<Vec<u8>> {
         let script_hash = p2sh_hash_from_script_pubkey(script_pubkey)?;
         self.redeem_scripts.get(&script_hash).cloned()
+    }
+
+    /// Returns `true` when `script_pubkey` is a wallet-tracked P2SH multisig script for which
+    /// this wallet holds at least one signing key (works even when the wallet is locked).
+    pub fn has_multisig_fluxnode_signer(&self, script_pubkey: &[u8]) -> bool {
+        let Some(redeem_script) = self.redeem_script_for_p2sh_script_pubkey(script_pubkey) else {
+            return false;
+        };
+        let Some((_required, pubkeys)) = parse_multisig_redeem_script_with_required(&redeem_script)
+        else {
+            return false;
+        };
+        pubkeys.iter().any(|pk| self.has_pubkey(pk))
+    }
+
+    /// Resolves `(signing_secret_key, compressed_pubkey_bytes, redeem_script)` for a wallet-owned
+    /// P2SH multisig `script_pubkey`. Requires unlocked wallet when encrypted.
+    pub fn signing_key_and_redeem_script_for_p2sh_multisig(
+        &self,
+        script_pubkey: &[u8],
+    ) -> Result<Option<(SecretKey, Vec<u8>, Vec<u8>)>, WalletError> {
+        self.require_unlocked_ref()?;
+        let Some(redeem_script) = self.redeem_script_for_p2sh_script_pubkey(script_pubkey) else {
+            return Ok(None);
+        };
+        let Some((_required, pubkeys)) = parse_multisig_redeem_script_with_required(&redeem_script)
+        else {
+            return Ok(None);
+        };
+        for pk in pubkeys {
+            if let Some(sk) = self.signing_key_for_pubkey(&pk)? {
+                return Ok(Some((sk, pk.serialize().to_vec(), redeem_script)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn signing_key_for_pubkey(

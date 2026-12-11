@@ -93,6 +93,10 @@ pub fn hash256_from_hex(input: &str) -> Result<Hash256, HexError> {
         hex.to_string()
     };
 
+    if !hex_owned.is_ascii() {
+        return Err(HexError::InvalidHex);
+    }
+
     if hex_owned.len() > 64 {
         return Err(HexError::InvalidLength);
     }

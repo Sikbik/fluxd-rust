@@ -112,6 +112,7 @@ const SSP_PUBLIC_RELAY_HOST: &str = "relay.sspwallet.io";
 const WALLET_MODE_STANDARD: &str = "Standard (t/z)";
 const WALLET_MODE_SSP: &str = "2-of-2 Mobile Multisig (SSP-Compatible)";
 const WALLET_MODE_PQ: &str = "Post Quantum Hash Vaults";
+const WALLET_MODE_FLUXNODES: &str = "FluxNodes & PA";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Screen {
@@ -170,28 +171,32 @@ enum WalletMode {
     Standard,
     SspMultisig,
     PqVault,
+    FluxNodes,
 }
 
 impl WalletMode {
-    const ALL: [WalletMode; 3] = [
+    const ALL: [WalletMode; 4] = [
         WalletMode::Standard,
         WalletMode::SspMultisig,
         WalletMode::PqVault,
+        WalletMode::FluxNodes,
     ];
 
     fn next(self) -> Self {
         match self {
             WalletMode::Standard => WalletMode::SspMultisig,
             WalletMode::SspMultisig => WalletMode::PqVault,
-            WalletMode::PqVault => WalletMode::Standard,
+            WalletMode::PqVault => WalletMode::FluxNodes,
+            WalletMode::FluxNodes => WalletMode::Standard,
         }
     }
 
     fn prev(self) -> Self {
         match self {
-            WalletMode::Standard => WalletMode::PqVault,
+            WalletMode::Standard => WalletMode::FluxNodes,
             WalletMode::SspMultisig => WalletMode::Standard,
             WalletMode::PqVault => WalletMode::SspMultisig,
+            WalletMode::FluxNodes => WalletMode::PqVault,
         }
     }
 
@@ -201,6 +206,7 @@ impl WalletMode {
             WalletMode::Standard => WALLET_MODE_STANDARD,
             WalletMode::SspMultisig => WALLET_MODE_SSP,
             WalletMode::PqVault => WALLET_MODE_PQ,
+            WalletMode::FluxNodes => WALLET_MODE_FLUXNODES,
         }
     }
 
@@ -208,8 +214,9 @@ impl WalletMode {
     fn short_label(self) -> &'static str {
         match self {
             WalletMode::Standard => "Standard",
-            WalletMode::SspMultisig => "2-of-2 Multisig",
-            WalletMode::PqVault => "PQ Hash Vaults",
+            WalletMode::SspMultisig => "2-of-2",
+            WalletMode::PqVault => "PQ Vaults",
+            WalletMode::FluxNodes => "Nodes & PA",
         }
     }
 }
@@ -842,6 +849,7 @@ enum CommandAction {
     WalletToggleCoinControl,
     WalletOpenTxSimulate,
     WalletTogglePqTimelock,
+    WalletOpenFluxNodes,
     OpenLocalExplorer,
     LogsClear,
     LogsPause,
@@ -956,6 +964,14 @@ const COMMANDS: &[CommandSpec] = &[
         category: "Wallet",
         quick: false,
         action: CommandAction::WalletTogglePqTimelock,
+    },
+    CommandSpec {
+        command: "/nodes",
+        aliases: &["/pa", "/fusion", "/fluxnodes"],
+        description: "Manage wallet FluxNodes, delegates & Fusion PA claims",
+        category: "Wallet",
+        quick: true,
+        action: CommandAction::WalletOpenFluxNodes,
     },
     CommandSpec {
         command: "/explorer",
@@ -2042,6 +2058,24 @@ enum UiButtonAction {
     PqToggleShowArchived,
     /// Position inside the currently visible Post Quantum Hash Vault list.
     PqSelectVault(usize),
+    /// Wallet-integrated FluxNode & Fusion PA actions.
+    FluxnodeSelect(usize),
+    FluxnodeRefresh,
+    FluxnodeOpenSetup,
+    FluxnodeOpenStart,
+    FluxnodeOpenStartAll,
+    FluxnodeOpenDelegates,
+    FluxnodeOpenInfo,
+    FluxnodeDelete,
+    FluxnodeToggleDelegate(usize),
+    FluxnodeRemoveDelegate(usize),
+    FluxnodeInfoToggleReveal,
+    FluxnodeInfoCopyKey,
+    FluxnodeInfoCopyRedeem,
+    FluxnodeCheckPa,
+    FluxnodeOpenFusionClaim,
+    FluxnodeNextPaAddr,
+    FluxnodeSubmitFusionClaim,
     /// Close whichever modal layer is on top.
     ModalClose,
     /// Primary action of the active form modal (same as `Enter`).
@@ -2091,6 +2125,7 @@ enum ScrollTarget {
     WalletUtxos,
     SspAddresses,
     PqVaults,
+    FluxNodes,
     SetupDataSets,
     Palette,
     Help,
@@ -2899,6 +2934,61 @@ fn execute_ui_click(
                 }
             }
         }
+        UiButtonAction::FluxnodeSelect(index) => {
+            if let Some(node) = state.managed_fluxnodes.nodes.get(index) {
+                state.managed_fluxnode_selected = index;
+                let txid = node.txid.clone();
+                let outpoint = node.outpoint_str();
+                if link_click {
+                    explorer_feedback(state, &explorer_tx_url(&txid));
+                } else {
+                    copy_feedback(state, &outpoint, "Collateral OutPoint");
+                }
+            }
+        }
+        UiButtonAction::FluxnodeRefresh => {
+            tui_fluxnode_refresh(state, wallet_ops);
+            state.toast(ToastTone::Info, "Refreshed managed FluxNodes");
+        }
+        UiButtonAction::FluxnodeOpenSetup => open_fluxnode_setup_modal(state),
+        UiButtonAction::FluxnodeOpenStart => open_fluxnode_start_modal(state, false),
+        UiButtonAction::FluxnodeOpenStartAll => open_fluxnode_start_modal(state, true),
+        UiButtonAction::FluxnodeOpenDelegates => open_fluxnode_delegates_modal(state),
+        UiButtonAction::FluxnodeOpenInfo => open_fluxnode_info_modal(state, wallet_ops),
+        UiButtonAction::FluxnodeDelete => open_fluxnode_delete_confirm(state),
+        UiButtonAction::FluxnodeToggleDelegate(idx) => {
+            if let Some(flag) = state.fluxnode_start_form.selected_delegates.get_mut(idx) {
+                *flag = !*flag;
+                state.fluxnode_start_form.cursor = idx;
+            }
+        }
+        UiButtonAction::FluxnodeRemoveDelegate(idx) => {
+            if state.fluxnode_delegates_form.confirm_remove_idx == Some(idx) {
+                state.fluxnode_delegates_form.confirm_remove_idx = None;
+                tui_fluxnode_remove_delegate(state, wallet_ops, idx);
+            } else {
+                state.fluxnode_delegates_form.selected = idx;
+                state.fluxnode_delegates_form.focus = 2;
+                state.fluxnode_delegates_form.confirm_remove_idx = Some(idx);
+                state.toast(
+                    ToastTone::Warning,
+                    "Click Remove again or press Delete/y to confirm removing delegate (Esc cancels)",
+                );
+            }
+        }
+        UiButtonAction::FluxnodeInfoToggleReveal => {
+            tui_fluxnode_info_toggle_reveal(state);
+        }
+        UiButtonAction::FluxnodeInfoCopyKey => {
+            tui_fluxnode_info_copy_key(state);
+        }
+        UiButtonAction::FluxnodeInfoCopyRedeem => {
+            tui_fluxnode_info_copy_redeem(state);
+        }
+        UiButtonAction::FluxnodeCheckPa => spawn_fusion_pa_check(state),
+        UiButtonAction::FluxnodeOpenFusionClaim => open_fusion_claim_modal(state),
+        UiButtonAction::FluxnodeNextPaAddr => tui_fusion_cycle_address(state),
+        UiButtonAction::FluxnodeSubmitFusionClaim => spawn_fusion_pa_claim(state, wallet_ops),
         UiButtonAction::ModalClose => state.close_top_layer(),
         UiButtonAction::ModalSubmit => modal_submit(state, wallet_ops),
         UiButtonAction::ModalToggleOption => modal_toggle_option(state),
@@ -3321,6 +3411,10 @@ fn run_command(
                 WalletMode::Standard => open_send_modal(state),
                 WalletMode::SspMultisig => tui_ssp_open_send_modal(state),
                 WalletMode::PqVault => tui_pq_open_sweep_modal(state),
+                WalletMode::FluxNodes => {
+                    state.set_wallet_mode(WalletMode::Standard);
+                    open_send_modal(state);
+                }
             }
         }
         CommandAction::WalletWatch => {
@@ -3368,6 +3462,11 @@ fn run_command(
                 tip,
                 unix_seconds(),
             );
+        }
+        CommandAction::WalletOpenFluxNodes => {
+            state.set_screen(Screen::Wallet);
+            state.set_wallet_mode(WalletMode::FluxNodes);
+            tui_fluxnode_refresh(state, wallet_ops);
         }
         CommandAction::OpenLocalExplorer => open_local_explorer_feedback(state),
         CommandAction::Hint(message) => state.toast(ToastTone::Info, message),
@@ -3432,6 +3531,12 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         }
         Some(WalletModal::HdRestore) => submit_hd_restore(state, wallet_ops),
         Some(WalletModal::BackupFile) => submit_wallet_backup(state, wallet_ops),
+        Some(WalletModal::FluxnodeSetup) => submit_fluxnode_setup(state, wallet_ops),
+        Some(WalletModal::FluxnodeStart) => submit_fluxnode_start(state, wallet_ops),
+        Some(WalletModal::FluxnodeDelegates) => submit_fluxnode_delegate_add(state, wallet_ops),
+        Some(WalletModal::FluxnodeInfo) => tui_fluxnode_info_toggle_reveal(state),
+        Some(WalletModal::FluxnodeDeleteConfirm) => confirm_fluxnode_delete(state, wallet_ops),
+        Some(WalletModal::FusionClaim) => spawn_fusion_pa_claim(state, wallet_ops),
         None => {}
     }
 }
@@ -3459,6 +3564,13 @@ fn modal_toggle_option(state: &mut TuiState) {
         Some(WalletModal::PqSweep) if state.pq_sweep_form.stage == PqSweepStage::Edit => {
             let max = state.pq_sweep_form.max_sweep_zat();
             state.pq_sweep_form.amount = crate::format_amount(max as i128);
+        }
+        Some(WalletModal::FluxnodeSetup) if state.fluxnode_setup_form.has_existing_custom_key => {
+            state.fluxnode_setup_form.clear_custom_key =
+                !state.fluxnode_setup_form.clear_custom_key;
+            if state.fluxnode_setup_form.clear_custom_key {
+                state.fluxnode_setup_form.custom_key.zeroize();
+            }
         }
         _ => {}
     }
@@ -3507,6 +3619,22 @@ fn modal_cycle_focus(state: &mut TuiState) {
             let total = state.hd_restore_form.total_fields();
             state.hd_restore_form.focus =
                 ((state.hd_restore_form.focus as usize + 1) % total) as u8;
+        }
+        Some(WalletModal::FluxnodeSetup) => {
+            state.fluxnode_setup_form.focus = (state.fluxnode_setup_form.focus + 1) % 3;
+        }
+        Some(WalletModal::FluxnodeDelegates) => {
+            state.fluxnode_delegates_form.confirm_remove_idx = None;
+            let has_delegates = !state.managed_fluxnodes.delegates.is_empty();
+            let at_max = state.managed_fluxnodes.delegates.len()
+                >= crate::fluxnode_manager::MAX_NAMED_DELEGATES;
+            state.fluxnode_delegates_form.focus = if at_max {
+                2
+            } else if has_delegates {
+                (state.fluxnode_delegates_form.focus + 1) % 3
+            } else {
+                (state.fluxnode_delegates_form.focus + 1) % 2
+            };
         }
         _ => {}
     }
@@ -3560,6 +3688,13 @@ fn modal_focus_field(state: &mut TuiState, index: u8) {
         Some(WalletModal::HdRestore) => {
             let max_idx = state.hd_restore_form.total_fields().saturating_sub(1) as u8;
             state.hd_restore_form.focus = index.min(max_idx);
+        }
+        Some(WalletModal::FluxnodeSetup) => {
+            state.fluxnode_setup_form.focus = index.min(2);
+        }
+        Some(WalletModal::FluxnodeDelegates) => {
+            state.fluxnode_delegates_form.confirm_remove_idx = None;
+            state.fluxnode_delegates_form.focus = index.min(2);
         }
         _ => {}
     }
@@ -5019,6 +5154,752 @@ fn drain_ssp_async_events(
         }
     }
     changed
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wallet-Integrated FluxNode Control & Fusion Parallel Asset (PA) Handlers
+// ---------------------------------------------------------------------------------------------
+
+fn drain_fusion_async_events(state: &mut TuiState) -> bool {
+    let mut changed = false;
+    while let Ok(evt) = state.fusion_rx.try_recv() {
+        changed = true;
+        state.fusion_pa_inflight = false;
+        let current_addr = state.active_fusion_pa_address().map(|(a, _, _)| a);
+        match evt {
+            FusionAsyncEvent::QuoteLoaded { address, quote } => {
+                // L2: Drop stale quote if user cycled to another address while request was in flight.
+                if current_addr.as_deref() != Some(address.as_str()) {
+                    continue;
+                }
+                let net_str = format!("{:.4}", quote.total_reward_flux);
+                state.fusion_pa_error = None;
+                state.fusion_pa_quote = Some(quote);
+                if state.privacy_mode {
+                    state.toast(
+                        ToastTone::Success,
+                        "Fusion PA checked (amounts hidden in Privacy Mode)",
+                    );
+                } else {
+                    state.toast(
+                        ToastTone::Success,
+                        format!("Fusion PA checked: {net_str} FLUX claimable"),
+                    );
+                }
+            }
+            FusionAsyncEvent::QuoteFailed { address, error } => {
+                if current_addr.as_deref() != Some(address.as_str()) {
+                    continue;
+                }
+                let clean = crate::p2p::sanitize_terminal_text(&error);
+                state.fusion_pa_error = Some(clean.clone());
+                state.toast(ToastTone::Error, format!("Fusion check failed: {clean}"));
+            }
+            FusionAsyncEvent::ClaimSucceeded { address, result } => {
+                let txid = crate::p2p::sanitize_terminal_text(&result.txid);
+                if current_addr.as_deref() == Some(address.as_str()) {
+                    state.fusion_pa_error = None;
+                    state.fusion_last_claim_txid = Some(txid.clone());
+                    state.fusion_pa_quote = None;
+                }
+                state.wallet_force_refresh = true;
+                if state.privacy_mode {
+                    state.toast(
+                        ToastTone::Success,
+                        "✓ Fusion PA claimed (txid hidden in Privacy Mode)",
+                    );
+                } else {
+                    state.toast(
+                        ToastTone::Success,
+                        format!("✓ Fusion PA claimed! txid: {txid}"),
+                    );
+                }
+            }
+            FusionAsyncEvent::ClaimFailed { address, error } => {
+                let clean = crate::p2p::sanitize_terminal_text(&error);
+                if current_addr.as_deref() == Some(address.as_str()) {
+                    state.fusion_pa_error = Some(clean.clone());
+                }
+                state.toast(ToastTone::Error, format!("Fusion claim failed: {clean}"));
+            }
+        }
+    }
+    changed
+}
+
+fn tui_fluxnode_refresh(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.wallet_force_refresh = true;
+        return;
+    };
+    match crate::fluxnode_manager::discover_managed_fluxnodes(
+        ops.chainstate,
+        ops.mempool,
+        ops.wallet.as_ref(),
+        ops.chain_params,
+        &state.data_dir,
+    ) {
+        Ok(snap) => {
+            state.managed_fluxnodes = snap;
+            state.fluxnode_move_selection(0);
+            if !state.managed_fluxnodes.claimable_addresses.is_empty() {
+                state.fusion_pa_addr_index %= state.managed_fluxnodes.claimable_addresses.len();
+            } else {
+                state.fusion_pa_addr_index = 0;
+            }
+        }
+        Err(err) => {
+            state.toast(ToastTone::Error, format!("FluxNode refresh failed: {err}"));
+        }
+    }
+}
+
+fn ensure_wallet_unlocked_for_fluxnode_op(state: &mut TuiState) -> bool {
+    if state.is_remote {
+        state.toast(
+            ToastTone::Warning,
+            "Remote attach mode: wallet FluxNode actions are unavailable.",
+        );
+        return false;
+    }
+    let is_encrypted = state.wallet_encrypted == Some(true);
+    let is_unlocked = is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
+    if is_encrypted && !is_unlocked {
+        open_unlock_modal(state);
+        state.toast(
+            ToastTone::Warning,
+            "Wallet is locked — unlock first to modify or sign FluxNode actions.",
+        );
+        return false;
+    }
+    true
+}
+
+fn open_fluxnode_setup_modal(state: &mut TuiState) {
+    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+        return;
+    }
+    let Some(node) = state.selected_managed_fluxnode().cloned() else {
+        state.toast(
+            ToastTone::Warning,
+            "No FluxNode collateral selected. Send 1,000 / 12,500 / 40,000 FLUX to your wallet first.",
+        );
+        return;
+    };
+    state.fluxnode_setup_form.clear();
+    state.fluxnode_setup_form.txid = node.txid;
+    state.fluxnode_setup_form.vout = node.vout;
+    state.fluxnode_setup_form.name = node.name.unwrap_or_default();
+    state.fluxnode_setup_form.ip = node.ip;
+    state.fluxnode_setup_form.is_ssp = matches!(
+        node.ownership,
+        crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
+    );
+    state.fluxnode_setup_form.has_existing_custom_key = node.has_custom_node_key;
+    state.fluxnode_setup_form.clear_custom_key = false;
+    state.fluxnode_setup_form.focus = 0;
+    state.wallet_status = None;
+    state.wallet_modal = Some(WalletModal::FluxnodeSetup);
+}
+
+fn submit_fluxnode_setup(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.toast(ToastTone::Warning, wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    let txid = state.fluxnode_setup_form.txid.clone();
+    let vout = state.fluxnode_setup_form.vout;
+    let name = state.fluxnode_setup_form.name.clone();
+    let ip = state.fluxnode_setup_form.ip.clone();
+    let is_ssp = state.fluxnode_setup_form.is_ssp;
+    let clear_custom = state.fluxnode_setup_form.clear_custom_key;
+    let raw_wif = Zeroizing::new(state.fluxnode_setup_form.custom_key.trim().to_string());
+    let wif_opt = if clear_custom {
+        Some(None)
+    } else if raw_wif.is_empty() {
+        None
+    } else {
+        Some(Some(raw_wif))
+    };
+
+    let res = (|| -> Result<String, String> {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| "ssp vault lock poisoned".to_string())?;
+        let wallet_guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        if wallet_guard.is_encrypted() {
+            wallet_guard
+                .require_unlocked_ref()
+                .map_err(|e| e.to_string())?;
+        }
+        let hd_fp = wallet_guard.hd_fingerprint_hex();
+        let mut store = crate::fluxnode_manager::FluxnodeManagerStore::load_unsealed_with_wallet(
+            &state.data_dir,
+            &wallet_guard,
+        )?;
+        let saved = store.upsert_node(
+            &txid,
+            vout,
+            &name,
+            Some(&ip),
+            wif_opt,
+            ops.chain_params.network,
+            is_ssp,
+            hd_fp,
+        )?;
+        store.save_with_wallet(&state.data_dir, &wallet_guard)?;
+        Ok(saved.name.clone())
+    })();
+
+    match res {
+        Ok(saved_name) => {
+            state.fluxnode_setup_form.clear();
+            state.wallet_modal = None;
+            tui_fluxnode_refresh(state, wallet_ops);
+            state.toast(
+                ToastTone::Success,
+                format!("✓ Saved FluxNode '{saved_name}' inside wallet store"),
+            );
+        }
+        Err(err) => {
+            state.toast(ToastTone::Error, err);
+        }
+    }
+}
+
+fn open_fluxnode_start_modal(state: &mut TuiState, start_all: bool) {
+    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+        return;
+    }
+    let delegates_len = state.managed_fluxnodes.delegates.len();
+    if start_all {
+        let ready = state
+            .managed_fluxnodes
+            .nodes
+            .iter()
+            .filter(|n| n.can_start && n.name.is_some())
+            .count();
+        if ready == 0 {
+            state.toast(
+                ToastTone::Warning,
+                "No configured offline FluxNodes are ready to start.",
+            );
+            return;
+        }
+        state.fluxnode_start_form = FluxnodeStartForm {
+            start_all: true,
+            target_txid: String::new(),
+            target_vout: 0,
+            target_name: format!("All Offline Nodes ({ready})"),
+            selected_delegates: vec![true; delegates_len],
+            cursor: 0,
+        };
+        state.wallet_modal = Some(WalletModal::FluxnodeStart);
+        return;
+    }
+
+    let Some(node) = state.selected_managed_fluxnode().cloned() else {
+        state.toast(ToastTone::Warning, "No FluxNode selected.");
+        return;
+    };
+    if let Some(reason) = node.start_blocked_reason.as_ref() {
+        state.toast(ToastTone::Warning, reason.clone());
+        return;
+    }
+    state.fluxnode_start_form = FluxnodeStartForm {
+        start_all: false,
+        target_txid: node.txid.clone(),
+        target_vout: node.vout,
+        target_name: node.display_name().to_string(),
+        selected_delegates: vec![true; delegates_len],
+        cursor: 0,
+    };
+    state.wallet_modal = Some(WalletModal::FluxnodeStart);
+}
+
+fn submit_fluxnode_start(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.toast(ToastTone::Warning, wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    let selected_names: Vec<String> = state
+        .managed_fluxnodes
+        .delegates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            state
+                .fluxnode_start_form
+                .selected_delegates
+                .get(*i)
+                .copied()
+                .unwrap_or(false)
+        })
+        .map(|(_, d)| d.name.clone())
+        .collect();
+
+    if state.fluxnode_start_form.start_all {
+        match crate::fluxnode_manager::start_all_managed_fluxnodes(
+            ops.chainstate,
+            ops.wallet.as_ref(),
+            ops.mempool,
+            ops.mempool_policy,
+            ops.mempool_metrics,
+            ops.fee_estimator,
+            ops.mempool_flags,
+            ops.chain_params,
+            ops.tx_announce,
+            &state.data_dir,
+            Some(&selected_names),
+            false,
+        ) {
+            Ok(outcomes) => {
+                let ok_count = outcomes.iter().filter(|o| o.started).count();
+                let fail_count = outcomes.len().saturating_sub(ok_count);
+                state.wallet_modal = None;
+                tui_fluxnode_refresh(state, wallet_ops);
+                if fail_count == 0 {
+                    state.toast(
+                        ToastTone::Success,
+                        format!("✓ Broadcast START for {ok_count} FluxNode(s)"),
+                    );
+                } else {
+                    state.toast(
+                        ToastTone::Warning,
+                        format!("Started {ok_count} FluxNode(s), {fail_count} failed"),
+                    );
+                }
+            }
+            Err(err) => state.toast(ToastTone::Error, err),
+        }
+        return;
+    }
+
+    let target = format!(
+        "{}:{}",
+        state.fluxnode_start_form.target_txid, state.fluxnode_start_form.target_vout
+    );
+    match crate::fluxnode_manager::start_managed_fluxnode(
+        ops.chainstate,
+        ops.wallet.as_ref(),
+        ops.mempool,
+        ops.mempool_policy,
+        ops.mempool_metrics,
+        ops.fee_estimator,
+        ops.mempool_flags,
+        ops.chain_params,
+        ops.tx_announce,
+        &state.data_dir,
+        &target,
+        Some(&selected_names),
+        false,
+    ) {
+        Ok(outcome) if outcome.started => {
+            let txid = outcome.start_txid.unwrap_or_default();
+            state.wallet_modal = None;
+            tui_fluxnode_refresh(state, wallet_ops);
+            state.toast(
+                ToastTone::Success,
+                format!("✓ Started '{}' -> {txid}", outcome.name),
+            );
+        }
+        Ok(outcome) => {
+            let msg = outcome
+                .error
+                .unwrap_or_else(|| "FluxNode START failed".to_string());
+            state.toast(ToastTone::Error, msg);
+        }
+        Err(err) => state.toast(ToastTone::Error, err),
+    }
+}
+
+fn open_fluxnode_delegates_modal(state: &mut TuiState) {
+    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+        return;
+    }
+    state.fluxnode_delegates_form.clear_inputs();
+    state.fluxnode_delegates_form.selected = 0;
+    if state.managed_fluxnodes.delegates.len() >= crate::fluxnode_manager::MAX_NAMED_DELEGATES {
+        state.fluxnode_delegates_form.focus = 2;
+    }
+    state.wallet_modal = Some(WalletModal::FluxnodeDelegates);
+}
+
+fn submit_fluxnode_delegate_add(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    let Some(ops) = wallet_ops else {
+        state.toast(ToastTone::Warning, wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    let name = state.fluxnode_delegates_form.name.clone();
+    let pubkey = state.fluxnode_delegates_form.pubkey.clone();
+    let res = (|| -> Result<String, String> {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| "ssp vault lock poisoned".to_string())?;
+        let wallet_guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        if wallet_guard.is_encrypted() {
+            wallet_guard
+                .require_unlocked_ref()
+                .map_err(|e| e.to_string())?;
+        }
+        let mut store = crate::fluxnode_manager::FluxnodeManagerStore::load_unsealed_with_wallet(
+            &state.data_dir,
+            &wallet_guard,
+        )?;
+        let added = store.add_delegate(&name, &pubkey)?;
+        store.save_with_wallet(&state.data_dir, &wallet_guard)?;
+        Ok(added.name)
+    })();
+    match res {
+        Ok(added_name) => {
+            state.fluxnode_delegates_form.clear_inputs();
+            tui_fluxnode_refresh(state, wallet_ops);
+            state.toast(
+                ToastTone::Success,
+                format!("✓ Added starting delegate '{added_name}'"),
+            );
+        }
+        Err(err) => state.toast(ToastTone::Error, err),
+    }
+}
+
+fn tui_fluxnode_remove_delegate(
+    state: &mut TuiState,
+    wallet_ops: Option<&InProcessWalletOps<'_>>,
+    idx: usize,
+) {
+    let Some(ops) = wallet_ops else {
+        state.toast(ToastTone::Warning, wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    let Some(target) = state
+        .managed_fluxnodes
+        .delegates
+        .get(idx)
+        .map(|d| d.name.clone())
+    else {
+        return;
+    };
+    let res = (|| -> Result<String, String> {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| "ssp vault lock poisoned".to_string())?;
+        let wallet_guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        if wallet_guard.is_encrypted() {
+            wallet_guard
+                .require_unlocked_ref()
+                .map_err(|e| e.to_string())?;
+        }
+        let mut store = crate::fluxnode_manager::FluxnodeManagerStore::load_unsealed_with_wallet(
+            &state.data_dir,
+            &wallet_guard,
+        )?;
+        let removed = store.remove_delegate(&target)?;
+        store.save_with_wallet(&state.data_dir, &wallet_guard)?;
+        Ok(removed.name.clone())
+    })();
+    match res {
+        Ok(removed) => {
+            tui_fluxnode_refresh(state, wallet_ops);
+            state.toast(ToastTone::Info, format!("Removed delegate '{removed}'"));
+        }
+        Err(err) => state.toast(ToastTone::Error, err),
+    }
+}
+
+fn open_fluxnode_info_modal(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+        return;
+    }
+    let Some(ops) = wallet_ops else {
+        state.toast(ToastTone::Warning, wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    let Some(node) = state.selected_managed_fluxnode().cloned() else {
+        state.toast(ToastTone::Warning, "No FluxNode selected.");
+        return;
+    };
+    let target = node.outpoint_str();
+    match crate::fluxnode_manager::export_managed_fluxnode_setup_info(
+        ops.chainstate,
+        ops.mempool,
+        ops.wallet.as_ref(),
+        ops.chain_params,
+        &state.data_dir,
+        &target,
+    ) {
+        Ok(info) => {
+            state.fluxnode_info_state.info = Some(info);
+            state.fluxnode_info_state.revealed = false;
+            state.wallet_modal = Some(WalletModal::FluxnodeInfo);
+        }
+        Err(err) => state.toast(ToastTone::Error, err),
+    }
+}
+
+fn tui_fluxnode_info_toggle_reveal(state: &mut TuiState) {
+    if state.fluxnode_info_state.info.is_none() {
+        return;
+    }
+    if state.privacy_mode && !state.fluxnode_info_state.revealed {
+        state.toast(
+            ToastTone::Warning,
+            "Privacy Mode is ON — press Shift+P to disable before revealing VPS secrets",
+        );
+        return;
+    }
+    state.fluxnode_info_state.revealed = !state.fluxnode_info_state.revealed;
+}
+
+fn tui_fluxnode_info_copy_key(state: &mut TuiState) {
+    let Some(info) = state.fluxnode_info_state.info.as_ref() else {
+        return;
+    };
+    if !state.fluxnode_info_state.revealed {
+        state.toast(
+            ToastTone::Warning,
+            "Reveal secrets (v) first before copying Node PrivKey",
+        );
+        return;
+    }
+    let key = (*info.node_privkey_wif).clone();
+    copy_feedback(state, &key, "Node PrivKey (WIF)");
+}
+
+fn tui_fluxnode_info_copy_redeem(state: &mut TuiState) {
+    let Some(info) = state.fluxnode_info_state.info.as_ref() else {
+        return;
+    };
+    if !state.fluxnode_info_state.revealed {
+        state.toast(
+            ToastTone::Warning,
+            "Reveal secrets (v) first before copying RedeemScript",
+        );
+        return;
+    }
+    if let Some(rs) = info.redeem_script_hex.as_ref() {
+        let hex_val = (**rs).clone();
+        copy_feedback(state, &hex_val, "P2SH RedeemScript");
+    }
+}
+
+fn open_fluxnode_delete_confirm(state: &mut TuiState) {
+    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+        return;
+    }
+    let Some(node) = state.selected_managed_fluxnode().cloned() else {
+        state.toast(ToastTone::Warning, "No FluxNode selected.");
+        return;
+    };
+    let Some(name) = node.name.clone().filter(|n| !n.is_empty()) else {
+        state.toast(
+            ToastTone::Info,
+            "Unassigned collateral has no saved metadata to remove.",
+        );
+        return;
+    };
+    state.fluxnode_delete_confirm = Some(FluxnodeDeleteConfirmState {
+        txid: node.txid,
+        vout: node.vout,
+        name,
+        has_custom_node_key: node.has_custom_node_key,
+    });
+    state.wallet_modal = Some(WalletModal::FluxnodeDeleteConfirm);
+}
+
+fn confirm_fluxnode_delete(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+        return;
+    }
+    let Some(ops) = wallet_ops else {
+        state.toast(ToastTone::Warning, wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    let Some(pending) = state.fluxnode_delete_confirm.clone() else {
+        state.wallet_modal = None;
+        return;
+    };
+    let target = format!("{}:{}", pending.txid, pending.vout);
+    let res = (|| -> Result<String, String> {
+        let _ssp_lock = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| "ssp vault lock poisoned".to_string())?;
+        let wallet_guard = ops
+            .wallet
+            .lock()
+            .map_err(|_| "wallet lock poisoned".to_string())?;
+        if wallet_guard.is_encrypted() {
+            wallet_guard
+                .require_unlocked_ref()
+                .map_err(|e| e.to_string())?;
+        }
+        let mut store = crate::fluxnode_manager::FluxnodeManagerStore::load_unsealed_with_wallet(
+            &state.data_dir,
+            &wallet_guard,
+        )?;
+        let removed = store.remove_node_by_target(&target)?;
+        store.save_with_wallet(&state.data_dir, &wallet_guard)?;
+        Ok(removed.name.clone())
+    })();
+    state.fluxnode_delete_confirm = None;
+    state.wallet_modal = None;
+    match res {
+        Ok(removed) => {
+            tui_fluxnode_refresh(state, wallet_ops);
+            state.toast(
+                ToastTone::Info,
+                format!("Removed saved FluxNode '{removed}' (collateral untouched)"),
+            );
+        }
+        Err(err) => state.toast(ToastTone::Error, err),
+    }
+}
+
+fn tui_fusion_cycle_address(state: &mut TuiState) {
+    let count = state.managed_fluxnodes.claimable_addresses.len();
+    if count <= 1 {
+        return;
+    }
+    state.fusion_pa_addr_index = (state.fusion_pa_addr_index + 1) % count;
+    state.fusion_pa_quote = None;
+    state.fusion_pa_error = None;
+    state.fusion_last_claim_txid = None;
+}
+
+fn spawn_fusion_pa_check(state: &mut TuiState) {
+    if state.fusion_pa_inflight {
+        return;
+    }
+    let Some((addr, _label, is_ssp)) = state.active_fusion_pa_address() else {
+        state.toast(
+            ToastTone::Warning,
+            "No transparent Standard (t1) or SSP (t3) address found to check.",
+        );
+        return;
+    };
+    // M5/M7: Attach SSP `fluxid` header ONLY when checking a paired SSP `t3...` address.
+    let flux_id = if is_ssp {
+        state
+            .ssp_vault
+            .as_ref()
+            .filter(|v| v.is_paired_flux())
+            .and_then(|v| v.external_flux_id().ok())
+    } else {
+        None
+    };
+    let network = state.network;
+    let base_url = crate::configured_fusion_api_url();
+    let proxy_cfg = crate::fusion::FusionProxyConfig::from_runtime();
+    let tx = state.fusion_tx.clone();
+    state.fusion_pa_inflight = true;
+    state.fusion_pa_error = None;
+    std::thread::spawn(move || {
+        let evt = match crate::fusion::check_pa_available(
+            &addr,
+            flux_id.as_deref(),
+            network,
+            &base_url,
+            proxy_cfg,
+        ) {
+            Ok(quote) => FusionAsyncEvent::QuoteLoaded {
+                address: addr,
+                quote,
+            },
+            Err(error) => FusionAsyncEvent::QuoteFailed {
+                address: addr,
+                error,
+            },
+        };
+        let _ = tx.send(evt);
+    });
+}
+
+fn open_fusion_claim_modal(state: &mut TuiState) {
+    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+        return;
+    }
+    let Some((addr, _, _)) = state.active_fusion_pa_address() else {
+        state.toast(
+            ToastTone::Warning,
+            "No claimable Standard (t1) or SSP (t3) address found.",
+        );
+        return;
+    };
+    state.wallet_modal = Some(WalletModal::FusionClaim);
+    let has_matching_quote = state
+        .fusion_pa_quote
+        .as_ref()
+        .is_some_and(|q| q.address == addr);
+    if !has_matching_quote && !state.fusion_pa_inflight {
+        state.fusion_pa_quote = None;
+        spawn_fusion_pa_check(state);
+    }
+}
+
+fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if state.fusion_pa_inflight {
+        return;
+    }
+    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+        return;
+    }
+    let Some(ops) = wallet_ops else {
+        state.toast(ToastTone::Warning, wallet_ops_unavailable(state.is_remote));
+        return;
+    };
+    let Some((addr, _label, _is_ssp)) = state.active_fusion_pa_address() else {
+        state.toast(ToastTone::Warning, "No claimable address selected.");
+        return;
+    };
+    // L2: Require a fresh, matching, claimable quote for the active address before submitting.
+    let quote_ready = state
+        .fusion_pa_quote
+        .as_ref()
+        .is_some_and(|q| q.address == addr && q.is_claimable());
+    if !quote_ready {
+        state.toast(
+            ToastTone::Warning,
+            "No claimable PA balance loaded for this address — press 'r' to check Fusion first.",
+        );
+        return;
+    }
+    let wallet_arc = Arc::clone(ops.wallet);
+    let data_dir = state.data_dir.clone();
+    let network = state.network;
+    let base_url = crate::configured_fusion_api_url();
+    let proxy_cfg = crate::fusion::FusionProxyConfig::from_runtime();
+    let tx = state.fusion_tx.clone();
+    state.fusion_pa_inflight = true;
+    state.fusion_pa_error = None;
+    std::thread::spawn(move || {
+        let evt = match crate::fusion::claim_pa_native_flux(
+            wallet_arc.as_ref(),
+            &data_dir,
+            &addr,
+            network,
+            &base_url,
+            proxy_cfg,
+        ) {
+            Ok(result) => FusionAsyncEvent::ClaimSucceeded {
+                address: addr,
+                result,
+            },
+            Err(error) => FusionAsyncEvent::ClaimFailed {
+                address: addr,
+                error,
+            },
+        };
+        let _ = tx.send(evt);
+    });
 }
 
 fn tui_ssp_confirm_fingerprint(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
@@ -6751,6 +7632,123 @@ enum WalletModal {
     HdSeed,
     HdRestore,
     BackupFile,
+    FluxnodeSetup,
+    FluxnodeStart,
+    FluxnodeDelegates,
+    FluxnodeInfo,
+    FluxnodeDeleteConfirm,
+    FusionClaim,
+}
+
+struct FluxnodeSetupForm {
+    txid: String,
+    vout: u32,
+    name: String,
+    ip: String,
+    custom_key: Zeroizing<String>,
+    is_ssp: bool,
+    has_existing_custom_key: bool,
+    clear_custom_key: bool,
+    focus: u8,
+}
+
+impl Default for FluxnodeSetupForm {
+    fn default() -> Self {
+        Self {
+            txid: String::new(),
+            vout: 0,
+            name: String::new(),
+            ip: String::new(),
+            custom_key: Zeroizing::new(String::new()),
+            is_ssp: false,
+            has_existing_custom_key: false,
+            clear_custom_key: false,
+            focus: 0,
+        }
+    }
+}
+
+impl FluxnodeSetupForm {
+    fn clear(&mut self) {
+        self.txid.clear();
+        self.vout = 0;
+        self.name.clear();
+        self.ip.clear();
+        self.custom_key.zeroize();
+        self.is_ssp = false;
+        self.has_existing_custom_key = false;
+        self.clear_custom_key = false;
+        self.focus = 0;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FluxnodeStartForm {
+    start_all: bool,
+    target_txid: String,
+    target_vout: u32,
+    target_name: String,
+    selected_delegates: Vec<bool>,
+    cursor: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FluxnodeDelegatesForm {
+    name: String,
+    pubkey: String,
+    /// `0` = Name field, `1` = PubKey field, `2` = Saved Delegates list.
+    focus: u8,
+    selected: usize,
+    confirm_remove_idx: Option<usize>,
+}
+
+impl FluxnodeDelegatesForm {
+    fn clear_inputs(&mut self) {
+        self.name.clear();
+        self.pubkey.clear();
+        self.focus = 0;
+        self.confirm_remove_idx = None;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FluxnodeDeleteConfirmState {
+    txid: String,
+    vout: u32,
+    name: String,
+    has_custom_node_key: bool,
+}
+
+#[derive(Default)]
+struct FluxnodeInfoState {
+    info: Option<crate::fluxnode_manager::ManagedFluxnodeSetupInfo>,
+    revealed: bool,
+}
+
+impl FluxnodeInfoState {
+    fn clear(&mut self) {
+        self.info = None;
+        self.revealed = false;
+    }
+}
+
+enum FusionAsyncEvent {
+    QuoteLoaded {
+        address: String,
+        quote: crate::fusion::FusionPaQuote,
+    },
+    QuoteFailed {
+        address: String,
+        error: String,
+    },
+    ClaimSucceeded {
+        address: String,
+        result: crate::fusion::FusionClaimResult,
+    },
+    ClaimFailed {
+        address: String,
+        error: String,
+    },
 }
 
 struct WalletEncryptForm {
@@ -8359,6 +9357,20 @@ struct TuiState {
     ssp_last_auto_poll: Option<Instant>,
     ssp_tx: crossbeam_channel::Sender<SspAsyncEvent>,
     ssp_rx: crossbeam_channel::Receiver<SspAsyncEvent>,
+    managed_fluxnodes: crate::fluxnode_manager::ManagedFluxnodesSnapshot,
+    managed_fluxnode_selected: usize,
+    fluxnode_setup_form: FluxnodeSetupForm,
+    fluxnode_start_form: FluxnodeStartForm,
+    fluxnode_delegates_form: FluxnodeDelegatesForm,
+    fluxnode_info_state: FluxnodeInfoState,
+    fluxnode_delete_confirm: Option<FluxnodeDeleteConfirmState>,
+    fusion_pa_addr_index: usize,
+    fusion_pa_quote: Option<crate::fusion::FusionPaQuote>,
+    fusion_pa_inflight: bool,
+    fusion_pa_error: Option<String>,
+    fusion_last_claim_txid: Option<String>,
+    fusion_tx: crossbeam_channel::Sender<FusionAsyncEvent>,
+    fusion_rx: crossbeam_channel::Receiver<FusionAsyncEvent>,
     pq_vault: Option<crate::pq_vault::PqVaultStore>,
     pq_selected: usize,
     pq_show_archived: bool,
@@ -8432,6 +9444,7 @@ struct TuiState {
 impl TuiState {
     fn new() -> Self {
         let (ssp_tx, ssp_rx) = crossbeam_channel::unbounded();
+        let (fusion_tx, fusion_rx) = crossbeam_channel::unbounded();
         let (tor_probe_tx, tor_probe_rx) = crossbeam_channel::unbounded();
         Self {
             screen: Screen::Monitor,
@@ -8527,6 +9540,20 @@ impl TuiState {
             ssp_last_auto_poll: None,
             ssp_tx,
             ssp_rx,
+            managed_fluxnodes: crate::fluxnode_manager::ManagedFluxnodesSnapshot::default(),
+            managed_fluxnode_selected: 0,
+            fluxnode_setup_form: FluxnodeSetupForm::default(),
+            fluxnode_start_form: FluxnodeStartForm::default(),
+            fluxnode_delegates_form: FluxnodeDelegatesForm::default(),
+            fluxnode_info_state: FluxnodeInfoState::default(),
+            fluxnode_delete_confirm: None,
+            fusion_pa_addr_index: 0,
+            fusion_pa_quote: None,
+            fusion_pa_inflight: false,
+            fusion_pa_error: None,
+            fusion_last_claim_txid: None,
+            fusion_tx,
+            fusion_rx,
             pq_vault: None,
             pq_selected: 0,
             pq_show_archived: false,
@@ -8716,9 +9743,30 @@ impl TuiState {
             Layer::Wallet(WalletModal::BackupFile) => {
                 Some((InputKind::Label, &mut self.hd_backup_form.filename))
             }
+            Layer::Wallet(WalletModal::FluxnodeSetup) => {
+                Some(match self.fluxnode_setup_form.focus {
+                    0 => (InputKind::Label, &mut self.fluxnode_setup_form.name),
+                    1 => (InputKind::Label, &mut self.fluxnode_setup_form.ip),
+                    _ => (
+                        InputKind::PrivateKey,
+                        &mut *self.fluxnode_setup_form.custom_key,
+                    ),
+                })
+            }
+            Layer::Wallet(WalletModal::FluxnodeDelegates) => {
+                match self.fluxnode_delegates_form.focus {
+                    0 => Some((InputKind::Label, &mut self.fluxnode_delegates_form.name)),
+                    1 => Some((InputKind::Hex, &mut self.fluxnode_delegates_form.pubkey)),
+                    _ => None,
+                }
+            }
             Layer::Wallet(WalletModal::PqSeed)
             | Layer::Wallet(WalletModal::SspSeed)
             | Layer::Wallet(WalletModal::ConfirmCollateralUnlock)
+            | Layer::Wallet(WalletModal::FluxnodeStart)
+            | Layer::Wallet(WalletModal::FluxnodeInfo)
+            | Layer::Wallet(WalletModal::FluxnodeDeleteConfirm)
+            | Layer::Wallet(WalletModal::FusionClaim)
             | Layer::Qr
             | Layer::Help => None,
             Layer::Setup => self
@@ -8787,6 +9835,22 @@ impl TuiState {
                 self.wallet_import_key_form.clear();
                 self.wallet_modal = None;
             }
+            Layer::Wallet(WalletModal::FluxnodeSetup) => {
+                self.fluxnode_setup_form.clear();
+                self.wallet_modal = None;
+            }
+            Layer::Wallet(WalletModal::FluxnodeInfo) => {
+                self.fluxnode_info_state.clear();
+                self.wallet_modal = None;
+            }
+            Layer::Wallet(WalletModal::FluxnodeDelegates) => {
+                self.fluxnode_delegates_form.clear_inputs();
+                self.wallet_modal = None;
+            }
+            Layer::Wallet(WalletModal::FluxnodeDeleteConfirm) => {
+                self.fluxnode_delete_confirm = None;
+                self.wallet_modal = None;
+            }
             Layer::Wallet(_) => self.wallet_modal = None,
             Layer::Qr => self.close_qr_popup(),
             Layer::Setup => {
@@ -8846,6 +9910,7 @@ impl TuiState {
             self.ssp_pairing_qr_revealed = false;
             self.pq_seed_revealed = false;
             self.pq_seed_confirm_rotate = false;
+            self.fluxnode_info_state.revealed = false;
             self.clear_hd_seed_reveal();
             if let Some(setup) = self.setup.as_mut() {
                 setup.show_pass = false;
@@ -9277,7 +10342,14 @@ impl TuiState {
             self.drop_unsealed_pq_vault();
             self.clear_pq_recover_seed_input();
             self.wallet_import_key_form.clear();
-            if self.wallet_modal == Some(WalletModal::ImportKey) {
+            self.fluxnode_setup_form.clear();
+            self.fluxnode_info_state.clear();
+            if matches!(
+                self.wallet_modal,
+                Some(
+                    WalletModal::ImportKey | WalletModal::FluxnodeSetup | WalletModal::FluxnodeInfo
+                )
+            ) {
                 self.wallet_modal = None;
             }
         } else if entering_wallet {
@@ -9296,8 +10368,16 @@ impl TuiState {
         self.pq_seed_revealed = false;
         self.pq_seed_confirm_rotate = false;
         self.wallet_import_key_form.clear();
-        if self.wallet_modal == Some(WalletModal::ImportKey) {
+        self.fluxnode_setup_form.clear();
+        self.fluxnode_info_state.clear();
+        if matches!(
+            self.wallet_modal,
+            Some(WalletModal::ImportKey | WalletModal::FluxnodeSetup | WalletModal::FluxnodeInfo)
+        ) {
             self.wallet_modal = None;
+        }
+        if mode == WalletMode::FluxNodes {
+            self.wallet_force_refresh = true;
         }
         if leaving_pq {
             self.reseal_pq_vault_if_encrypted();
@@ -9489,6 +10569,12 @@ impl TuiState {
                     rec.address.clone(),
                 ))
             }
+            WalletMode::FluxNodes => self
+                .managed_fluxnodes
+                .nodes
+                .get(self.managed_fluxnode_selected)
+                .filter(|n| !n.address.is_empty())
+                .map(|n| (format!("FluxNode {}", n.display_name()), n.address.clone())),
         }
     }
 
@@ -9700,6 +10786,22 @@ impl TuiState {
             {
                 self.wallet_import_key_form.clear();
                 if self.wallet_modal == Some(WalletModal::ImportKey) {
+                    self.wallet_modal = None;
+                }
+            }
+            if !self.fluxnode_setup_form.custom_key.is_empty()
+                || self.fluxnode_info_state.info.is_some()
+                || matches!(
+                    self.wallet_modal,
+                    Some(WalletModal::FluxnodeSetup | WalletModal::FluxnodeInfo)
+                )
+            {
+                self.fluxnode_setup_form.clear();
+                self.fluxnode_info_state.clear();
+                if matches!(
+                    self.wallet_modal,
+                    Some(WalletModal::FluxnodeSetup | WalletModal::FluxnodeInfo)
+                ) {
                     self.wallet_modal = None;
                 }
             }
@@ -9942,7 +11044,49 @@ impl TuiState {
             },
             WalletMode::SspMultisig => self.ssp_move_selection(delta),
             WalletMode::PqVault => self.pq_move_selection(delta),
+            WalletMode::FluxNodes => self.fluxnode_move_selection(delta),
         }
+    }
+
+    fn fluxnode_move_selection(&mut self, delta: isize) {
+        let len = self.managed_fluxnodes.nodes.len();
+        if len == 0 {
+            self.managed_fluxnode_selected = 0;
+            return;
+        }
+        let max = (len - 1) as isize;
+        self.managed_fluxnode_selected =
+            (self.managed_fluxnode_selected as isize + delta).clamp(0, max) as usize;
+    }
+
+    fn selected_managed_fluxnode(&self) -> Option<&crate::fluxnode_manager::DiscoveredFluxnode> {
+        self.managed_fluxnodes
+            .nodes
+            .get(self.managed_fluxnode_selected)
+    }
+
+    /// Returns `(address, label, is_ssp_multisig)` for the currently selected Fusion PA address.
+    fn active_fusion_pa_address(&self) -> Option<(String, String, bool)> {
+        let candidates = &self.managed_fluxnodes.claimable_addresses;
+        if !candidates.is_empty() {
+            let idx = self.fusion_pa_addr_index % candidates.len();
+            let c = &candidates[idx];
+            let is_ssp = matches!(
+                c.ownership,
+                crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
+            );
+            return Some((c.address.clone(), c.label.clone(), is_ssp));
+        }
+        // Fallback: first spendable transparent receive address in standard wallet.
+        self.wallet_addresses
+            .iter()
+            .find(|row| {
+                matches!(
+                    row.kind,
+                    WalletAddressKind::TransparentReceive | WalletAddressKind::TransparentImported
+                )
+            })
+            .map(|row| (row.address.clone(), "Standard (t1)".to_string(), false))
     }
 
     fn update_wallet_addresses(&mut self, addresses: Vec<WalletAddressRow>) {
@@ -10452,6 +11596,10 @@ pub fn run_tui(
             state.sync_status_toasts();
             needs_redraw = true;
         }
+        if drain_fusion_async_events(&mut state) {
+            state.sync_status_toasts();
+            needs_redraw = true;
+        }
         // Background relay polling: never blocks the TUI event loop.
         if !state.is_remote && !state.ssp_poll_inflight {
             let poll_due = |interval: Duration| {
@@ -10631,7 +11779,9 @@ pub fn run_tui(
             {
                 let keeping_revealed_seed = (state.wallet_modal == Some(WalletModal::PqSeed)
                     && state.pq_seed_revealed)
-                    || (state.wallet_modal == Some(WalletModal::HdSeed) && state.hd_seed_revealed);
+                    || (state.wallet_modal == Some(WalletModal::HdSeed) && state.hd_seed_revealed)
+                    || (state.wallet_modal == Some(WalletModal::FluxnodeInfo)
+                        && state.fluxnode_info_state.revealed);
                 if keeping_revealed_seed {
                     // Revalidate wallet unlock while seed modal is open: if the wallet
                     // relocked, immediately hide the seed and drop/re-seal PQ & SSP stores.
@@ -10645,6 +11795,10 @@ pub fn run_tui(
                         state.clear_hd_seed_reveal();
                         state.reseal_pq_vault_on_lock();
                         state.reseal_ssp_vault_on_lock();
+                        state.fluxnode_info_state.clear();
+                        if state.wallet_modal == Some(WalletModal::FluxnodeInfo) {
+                            state.wallet_modal = None;
+                        }
                     }
                 } else {
                     state.reload_ssp_vault();
@@ -10673,6 +11827,18 @@ pub fn run_tui(
                         state.pq_timelock_selected = state
                             .pq_timelock_selected
                             .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
+                    }
+                    if state.wallet_mode == WalletMode::FluxNodes {
+                        if let Ok(snap) = crate::fluxnode_manager::discover_managed_fluxnodes(
+                            runtime.chainstate.as_ref(),
+                            runtime.mempool.as_ref(),
+                            runtime.wallet.as_ref(),
+                            chain_params.as_ref(),
+                            &state.data_dir,
+                        ) {
+                            state.managed_fluxnodes = snap;
+                            state.fluxnode_move_selection(0);
+                        }
                     }
                     match refresh_wallet_details(
                         runtime.chainstate.as_ref(),
@@ -12167,6 +13333,175 @@ fn handle_wallet_modal_key(
         return;
     }
 
+    if modal == WalletModal::FluxnodeSetup {
+        if is_ctrl_char(&key, 'f') && state.fluxnode_setup_form.has_existing_custom_key {
+            modal_toggle_option(state);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => state.close_top_layer(),
+            KeyCode::Tab | KeyCode::Down => modal_cycle_focus(state),
+            KeyCode::BackTab | KeyCode::Up => {
+                state.fluxnode_setup_form.focus = (state.fluxnode_setup_form.focus + 2) % 3;
+            }
+            KeyCode::Enter => submit_fluxnode_setup(state, wallet_ops),
+            _ => {
+                let prev_len = state.fluxnode_setup_form.custom_key.len();
+                edit_focused_input(key, state);
+                if state.fluxnode_setup_form.focus == 2
+                    && state.fluxnode_setup_form.custom_key.len() != prev_len
+                    && !state.fluxnode_setup_form.custom_key.is_empty()
+                {
+                    state.fluxnode_setup_form.clear_custom_key = false;
+                }
+            }
+        }
+        return;
+    }
+
+    if modal == WalletModal::FluxnodeStart {
+        let len = state.fluxnode_start_form.selected_delegates.len();
+        match key.code {
+            KeyCode::Esc => state.close_top_layer(),
+            KeyCode::Up if len > 0 => {
+                state.fluxnode_start_form.cursor =
+                    state.fluxnode_start_form.cursor.saturating_sub(1);
+            }
+            KeyCode::Down if len > 0 => {
+                state.fluxnode_start_form.cursor =
+                    (state.fluxnode_start_form.cursor + 1).min(len - 1);
+            }
+            KeyCode::Char(' ') if len > 0 => {
+                let idx = state.fluxnode_start_form.cursor.min(len - 1);
+                state.fluxnode_start_form.selected_delegates[idx] =
+                    !state.fluxnode_start_form.selected_delegates[idx];
+            }
+            KeyCode::Enter => submit_fluxnode_start(state, wallet_ops),
+            _ => {}
+        }
+        return;
+    }
+
+    if modal == WalletModal::FluxnodeDelegates {
+        let len = state.managed_fluxnodes.delegates.len();
+        let focus = state.fluxnode_delegates_form.focus;
+        match key.code {
+            KeyCode::Esc => {
+                if state.fluxnode_delegates_form.confirm_remove_idx.is_some() {
+                    state.fluxnode_delegates_form.confirm_remove_idx = None;
+                } else {
+                    state.close_top_layer();
+                }
+            }
+            KeyCode::Tab => modal_cycle_focus(state),
+            KeyCode::BackTab => {
+                state.fluxnode_delegates_form.confirm_remove_idx = None;
+                let at_max = len >= crate::fluxnode_manager::MAX_NAMED_DELEGATES;
+                state.fluxnode_delegates_form.focus = if at_max {
+                    2
+                } else if len > 0 {
+                    (focus + 2) % 3
+                } else {
+                    (focus + 1) % 2
+                };
+            }
+            KeyCode::Up if len > 0 => {
+                state.fluxnode_delegates_form.confirm_remove_idx = None;
+                state.fluxnode_delegates_form.selected =
+                    state.fluxnode_delegates_form.selected.saturating_sub(1);
+            }
+            KeyCode::Down if len > 0 => {
+                state.fluxnode_delegates_form.confirm_remove_idx = None;
+                state.fluxnode_delegates_form.selected =
+                    (state.fluxnode_delegates_form.selected + 1).min(len - 1);
+            }
+            // M4: Only honor Delete when the saved delegates list has focus (focus == 2),
+            // never while editing Name or PubKey text inputs, and require confirmation.
+            KeyCode::Delete if focus == 2 && len > 0 => {
+                let idx = state.fluxnode_delegates_form.selected.min(len - 1);
+                if state.fluxnode_delegates_form.confirm_remove_idx == Some(idx) {
+                    state.fluxnode_delegates_form.confirm_remove_idx = None;
+                    tui_fluxnode_remove_delegate(state, wallet_ops, idx);
+                } else {
+                    state.fluxnode_delegates_form.confirm_remove_idx = Some(idx);
+                    state.toast(
+                        ToastTone::Warning,
+                        "Press Delete or y again to confirm removing delegate (Esc cancels)",
+                    );
+                }
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y')
+                if focus == 2 && state.fluxnode_delegates_form.confirm_remove_idx.is_some() =>
+            {
+                if let Some(idx) = state.fluxnode_delegates_form.confirm_remove_idx.take() {
+                    tui_fluxnode_remove_delegate(state, wallet_ops, idx);
+                }
+            }
+            KeyCode::Enter => {
+                if focus == 2 {
+                    if let Some(idx) = state.fluxnode_delegates_form.confirm_remove_idx.take() {
+                        tui_fluxnode_remove_delegate(state, wallet_ops, idx);
+                    }
+                } else {
+                    submit_fluxnode_delegate_add(state, wallet_ops);
+                }
+            }
+            _ if focus < 2 => {
+                edit_focused_input(key, state);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if modal == WalletModal::FluxnodeInfo {
+        match key.code {
+            KeyCode::Esc => state.close_top_layer(),
+            KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Enter => {
+                tui_fluxnode_info_toggle_reveal(state);
+            }
+            KeyCode::Char('c') => {
+                if let Some(info) = state.fluxnode_info_state.info.as_ref() {
+                    let payload = format!("{}:{}", info.txid, info.vout);
+                    copy_feedback(state, &payload, "Collateral OutPoint");
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                tui_fluxnode_info_copy_key(state);
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                tui_fluxnode_info_copy_redeem(state);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if modal == WalletModal::FluxnodeDeleteConfirm {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => state.close_top_layer(),
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                confirm_fluxnode_delete(state, wallet_ops);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if modal == WalletModal::FusionClaim {
+        match key.code {
+            KeyCode::Esc => state.close_top_layer(),
+            KeyCode::Char('r') | KeyCode::Char('R') => spawn_fusion_pa_check(state),
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                tui_fusion_cycle_address(state);
+                spawn_fusion_pa_check(state);
+            }
+            KeyCode::Enter => spawn_fusion_pa_claim(state, wallet_ops),
+            _ => {}
+        }
+        return;
+    }
+
     if modal == WalletModal::Unlock {
         match key.code {
             KeyCode::Esc => state.close_top_layer(),
@@ -12549,6 +13884,9 @@ fn handle_base_key(
             {
                 open_send_modal(state);
             }
+            Screen::Wallet if state.wallet_mode == WalletMode::FluxNodes => {
+                open_fluxnode_start_modal(state, false);
+            }
             _ => {}
         },
         KeyCode::Char('A') => {
@@ -12557,6 +13895,8 @@ fn handle_base_key(
                 && state.wallet_coin_control_open
             {
                 tui_wallet_toggle_auto_lock(state, wallet_ops);
+            } else if on_wallet && state.wallet_mode == WalletMode::FluxNodes {
+                open_fluxnode_start_modal(state, true);
             }
         }
         KeyCode::Char('C') => {
@@ -12567,6 +13907,8 @@ fn handle_base_key(
             {
                 state.wallet_selected_inputs.clear();
                 state.toast(ToastTone::Info, "Cleared selected UTXOs");
+            } else if on_wallet && state.wallet_mode == WalletMode::FluxNodes {
+                open_fusion_claim_modal(state);
             }
         }
         KeyCode::Tab | KeyCode::Right => state.cycle_screen(),
@@ -12607,6 +13949,11 @@ fn handle_base_key(
                         let txid = stats::hash256_to_hex(&entry.txid);
                         copy_feedback(state, &txid, "Txid");
                     }
+                } else if state.wallet_mode == WalletMode::FluxNodes {
+                    if let Some(node) = state.selected_managed_fluxnode() {
+                        let op = node.outpoint_str();
+                        copy_feedback(state, &op, "Collateral OutPoint");
+                    }
                 } else if let Some((label, payload)) = state.active_wallet_qr_payload() {
                     copy_feedback(state, &payload, &label);
                 }
@@ -12618,7 +13965,32 @@ fn handle_base_key(
         KeyCode::Char('r') => {
             if on_wallet && state.wallet_mode == WalletMode::SspMultisig {
                 tui_ssp_toggle_relay(state, wallet_ops);
+            } else if on_wallet && state.wallet_mode == WalletMode::FluxNodes {
+                tui_fluxnode_refresh(state, wallet_ops);
+                state.toast(ToastTone::Info, "Refreshed managed FluxNodes");
             }
+        }
+        KeyCode::Char('e') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
+            open_fluxnode_setup_modal(state);
+        }
+        // L1: Non-colliding uppercase hotkeys so global lowercase `p` (Peers), `d` (Db),
+        // `v` (FluxNode), and `x` (Send) are never shadowed on Wallet -> Nodes & PA.
+        KeyCode::Char('D') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
+            open_fluxnode_delegates_modal(state);
+        }
+        KeyCode::Char('F') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
+            spawn_fusion_pa_check(state);
+        }
+        KeyCode::Char('V') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
+            open_fluxnode_info_modal(state, wallet_ops);
+        }
+        KeyCode::Char('X') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
+            open_fluxnode_delete_confirm(state);
+        }
+        KeyCode::Char('g') if state.screen == Screen::Fluxnode => {
+            state.set_screen(Screen::Wallet);
+            state.set_wallet_mode(WalletMode::FluxNodes);
+            tui_fluxnode_refresh(state, wallet_ops);
         }
         KeyCode::Char('v') if on_wallet && state.wallet_mode == WalletMode::SspMultisig => {
             state.toggle_ssp_pairing_qr_revealed();
@@ -12703,12 +14075,18 @@ fn handle_base_key(
                     WalletMode::Standard => open_send_modal(state),
                     WalletMode::SspMultisig => tui_ssp_open_send_modal(state),
                     WalletMode::PqVault => tui_pq_open_sweep_modal(state),
+                    WalletMode::FluxNodes => {}
                 }
             }
         }
         KeyCode::Char('z') | KeyCode::Delete => {
             if on_wallet && state.wallet_mode == WalletMode::PqVault {
                 tui_pq_toggle_archive(state, wallet_ops);
+            } else if on_wallet
+                && state.wallet_mode == WalletMode::FluxNodes
+                && matches!(key.code, KeyCode::Delete)
+            {
+                open_fluxnode_delete_confirm(state);
             }
         }
         KeyCode::Char('u') => {
@@ -12716,7 +14094,7 @@ fn handle_base_key(
                 match state.wallet_mode {
                     WalletMode::Standard => state.toggle_wallet_coin_control(),
                     WalletMode::PqVault => toggle_pq_show_archived(state),
-                    WalletMode::SspMultisig => {}
+                    WalletMode::SspMultisig | WalletMode::FluxNodes => {}
                 }
             }
         }
@@ -12732,6 +14110,7 @@ fn handle_base_key(
                     WalletMode::Standard => tui_wallet_new_transparent(state, wallet_ops)?,
                     WalletMode::SspMultisig => tui_ssp_init_or_new_addr(state, wallet_ops),
                     WalletMode::PqVault => tui_pq_create_single(state, wallet_ops),
+                    WalletMode::FluxNodes => tui_fusion_cycle_address(state),
                 }
             }
         }
@@ -12741,6 +14120,7 @@ fn handle_base_key(
                     WalletMode::Standard => tui_wallet_new_sapling(state, wallet_ops)?,
                     WalletMode::SspMultisig => tui_ssp_poll_relay(state, wallet_ops),
                     WalletMode::PqVault => tui_pq_create_multisig(state, wallet_ops),
+                    WalletMode::FluxNodes => {}
                 }
             }
         }
@@ -12749,7 +14129,7 @@ fn handle_base_key(
                 match state.wallet_mode {
                     WalletMode::PqVault => tui_pq_open_recover_modal(state),
                     WalletMode::Standard => open_hd_restore_modal(state),
-                    WalletMode::SspMultisig => {}
+                    WalletMode::SspMultisig | WalletMode::FluxNodes => {}
                 }
             }
         }
@@ -12776,6 +14156,7 @@ fn handle_base_key(
                     WalletMode::Standard => open_hd_seed_modal(state),
                     WalletMode::SspMultisig => open_ssp_seed_modal(state),
                     WalletMode::PqVault => tui_pq_open_seed_modal(state, wallet_ops),
+                    WalletMode::FluxNodes => {}
                 }
             }
         }
@@ -12879,6 +14260,7 @@ fn action_supports_link(action: UiButtonAction) -> bool {
             | UiButtonAction::WalletSelectUtxo(_)
             | UiButtonAction::SspSelectAddress(_)
             | UiButtonAction::PqSelectVault(_)
+            | UiButtonAction::FluxnodeSelect(_)
             | UiButtonAction::PoolSelect(_)
             | UiButtonAction::QrCopy
     )
@@ -12907,6 +14289,7 @@ fn apply_scroll(state: &mut TuiState, target: ScrollTarget, up: bool) {
         ScrollTarget::WalletUtxos => state.wallet_utxo_move_selection(step),
         ScrollTarget::SspAddresses => state.ssp_move_selection(step),
         ScrollTarget::PqVaults => state.pq_move_selection(step),
+        ScrollTarget::FluxNodes => state.fluxnode_move_selection(step),
         ScrollTarget::SetupDataSets => {
             if let Some(setup) = state.setup.as_mut() {
                 setup.move_data_set(step as i32);
@@ -13252,6 +14635,16 @@ fn draw(
         Layer::Wallet(WalletModal::HdSeed) => draw_wallet_hd_seed_modal(frame, state),
         Layer::Wallet(WalletModal::HdRestore) => draw_wallet_hd_restore_modal(frame, state),
         Layer::Wallet(WalletModal::BackupFile) => draw_wallet_backup_file_modal(frame, state),
+        Layer::Wallet(WalletModal::FluxnodeSetup) => draw_wallet_fluxnode_setup_modal(frame, state),
+        Layer::Wallet(WalletModal::FluxnodeStart) => draw_wallet_fluxnode_start_modal(frame, state),
+        Layer::Wallet(WalletModal::FluxnodeDelegates) => {
+            draw_wallet_fluxnode_delegates_modal(frame, state)
+        }
+        Layer::Wallet(WalletModal::FluxnodeInfo) => draw_wallet_fluxnode_info_modal(frame, state),
+        Layer::Wallet(WalletModal::FluxnodeDeleteConfirm) => {
+            draw_wallet_fluxnode_delete_confirm_modal(frame, state)
+        }
+        Layer::Wallet(WalletModal::FusionClaim) => draw_wallet_fusion_claim_modal(frame, state),
     }
 
     // Suppress floating toasts while the QR popup is open so they never cover the QR quiet zone.
@@ -14490,6 +15883,17 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("v", "Show/hide pairing QR (2-of-2)"),
             ("S  R", "Seed / recover (PQ)"),
             ("z  u", "Archive / show archived"),
+        ],
+    ),
+    (
+        "Nodes & PA",
+        &[
+            ("e", "Setup / edit node"),
+            ("S  A", "Start / Start All"),
+            ("D  V", "Delegates / VPS info"),
+            ("X Del", "Remove saved node"),
+            ("F  C", "Check / Claim PA"),
+            ("n  r", "Next PA addr / refresh"),
         ],
     ),
     (
@@ -19426,6 +20830,7 @@ fn draw_wallet(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         WalletMode::Standard => draw_wallet_standard(frame, state, body),
         WalletMode::SspMultisig => draw_wallet_ssp(frame, state, body),
         WalletMode::PqVault => draw_wallet_pq(frame, state, body),
+        WalletMode::FluxNodes => draw_wallet_fluxnodes(frame, state, body),
     }
 }
 
@@ -19446,6 +20851,7 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) 
             (true, WalletMode::PqVault) => PillTone::Violet,
             (true, WalletMode::Standard) => PillTone::Primary,
             (true, WalletMode::SspMultisig) => PillTone::Active,
+            (true, WalletMode::FluxNodes) => PillTone::Success,
         };
         row.pill(state, label, UiButtonAction::WalletSetMode(mode), tone);
     }
@@ -24546,6 +25952,1382 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
         "Tab fields · Space confirm · Ctrl+U wipe",
+    );
+}
+
+// --- FluxNodes & Fusion Parallel Asset (PA) Wallet Subtab & Modals ----------------------------
+
+fn fluxnode_status_style(status: &crate::fluxnode_manager::ManagedFluxnodeStatus) -> Style {
+    match status {
+        crate::fluxnode_manager::ManagedFluxnodeStatus::Confirmed
+        | crate::fluxnode_manager::ManagedFluxnodeStatus::Started => style_ok(),
+        crate::fluxnode_manager::ManagedFluxnodeStatus::Starting
+        | crate::fluxnode_manager::ManagedFluxnodeStatus::Immature { .. }
+        | crate::fluxnode_manager::ManagedFluxnodeStatus::Syncing => style_warn(),
+        crate::fluxnode_manager::ManagedFluxnodeStatus::Offline
+        | crate::fluxnode_manager::ManagedFluxnodeStatus::Dos { .. }
+        | crate::fluxnode_manager::ManagedFluxnodeStatus::Spent => style_error(),
+        crate::fluxnode_manager::ManagedFluxnodeStatus::Unassigned => style_muted(),
+    }
+}
+
+/// Pushes a `label: value` row into `stack`, wrapping long strings across continuation lines
+/// instead of truncating them (used for full txids, WIFs, and 142-hex P2SH redeem scripts, L4).
+fn push_wrapped_kv(
+    stack: &mut RowStack,
+    label: &str,
+    label_w: usize,
+    value: &str,
+    body_w: usize,
+    style: Style,
+) {
+    let val_w = body_w.saturating_sub(label_w).max(8);
+    let chars: Vec<char> = value.chars().collect();
+    if chars.is_empty() {
+        stack.push(kv_line(label, label_w, vec![Span::styled("-", style)]));
+        return;
+    }
+    for (idx, chunk) in chars.chunks(val_w).enumerate() {
+        let piece: String = chunk.iter().collect();
+        if idx == 0 {
+            stack.push(kv_line(label, label_w, vec![Span::styled(piece, style)]));
+        } else {
+            stack.push(kv_line("", label_w, vec![Span::styled(piece, style)]));
+        }
+    }
+}
+
+fn draw_wallet_fluxnodes(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
+    let theme = th();
+    if area.width < 30 || area.height < 10 {
+        render_lines(
+            frame,
+            area,
+            vec![Line::from(Span::styled(
+                "Terminal too small for Nodes & PA (min 30x10)",
+                style_muted(),
+            ))],
+            style_panel(),
+        );
+        return;
+    }
+
+    let pa_height: u16 = if area.height >= 24 { 5 } else { 4 };
+    let detail_height: u16 = if area.height >= 22 { 4 } else { 0 };
+    let [pa_area, nodes_area, detail_area] = Layout::vertical([
+        Constraint::Length(pa_height),
+        Constraint::Min(6),
+        Constraint::Length(detail_height),
+    ])
+    .areas(area);
+
+    // 1. Top Panel: Fusion Parallel Assets (PA) — on-demand, Tor/SOCKS5-compatible.
+    let route_badge = if state.privacy_mode_active() {
+        "via Tor/SOCKS5 · on-demand"
+    } else {
+        "HTTPS · on-demand"
+    };
+    let pa_title = format!("Fusion Parallel Assets (PA) · {route_badge}");
+    let pa_block = panel_block_accent(&pa_title, theme.brand);
+    let pa_inner = pa_block.inner(pa_area);
+    frame.render_widget(pa_block, pa_area);
+    if pa_inner.width >= 24 && pa_inner.height > 0 {
+        let w = pa_inner.width as usize;
+        let mut stack = RowStack::new(pa_inner);
+        let active_pa = state.active_fusion_pa_address();
+        let addr_count = state.managed_fluxnodes.claimable_addresses.len();
+        let addr_line = match active_pa.as_ref() {
+            Some((addr, label, _is_ssp)) => {
+                let shown_addr = if state.privacy_mode {
+                    crate::tui_features::mask_address(addr)
+                } else {
+                    addr.clone()
+                };
+                let idx_suffix = if addr_count > 1 {
+                    format!(
+                        " ({}/{})",
+                        (state.fusion_pa_addr_index % addr_count) + 1,
+                        addr_count
+                    )
+                } else {
+                    String::new()
+                };
+                Line::from(vec![
+                    Span::styled("Address  ", style_muted()),
+                    Span::styled(
+                        shorten(
+                            &format!("{shown_addr} [{label}]{idx_suffix}"),
+                            w.saturating_sub(9),
+                        ),
+                        style_text(),
+                    ),
+                ])
+            }
+            None => Line::from(Span::styled(
+                shorten(
+                    "No Standard (t1) or SSP (t3) collateral address detected yet.",
+                    w,
+                ),
+                style_muted(),
+            )),
+        };
+        stack.push(addr_line);
+
+        let status_line = if state.fusion_pa_inflight {
+            Line::from(Span::styled("◐ Contacting Fusion API...", style_warn()))
+        } else if let Some(err) = state.fusion_pa_error.as_ref() {
+            Line::from(Span::styled(shorten(&format!("✗ {err}"), w), style_error()))
+        } else if let Some(txid) = state.fusion_last_claim_txid.as_ref() {
+            let shown_txid = if state.privacy_mode {
+                "•••••••••••• (privacy mode)".to_string()
+            } else {
+                shorten(txid, w.saturating_sub(29))
+            };
+            Line::from(vec![
+                Span::styled("✓ Claimed native FLUX · txid ", style_ok()),
+                Span::styled(shown_txid, style_accent()),
+            ])
+        } else if let Some(q) = state.fusion_pa_quote.as_ref() {
+            if state.privacy_mode {
+                Line::from(vec![
+                    Span::styled("Claimable  ", style_muted()),
+                    Span::styled(crate::tui_features::MASKED_FLUX, style_ok()),
+                    Span::styled(" (privacy mode active)", style_faint()),
+                ])
+            } else {
+                let net_style = if q.is_claimable() {
+                    fg_bold(theme.success)
+                } else {
+                    style_muted()
+                };
+                Line::from(vec![
+                    Span::styled("Gross ", style_muted()),
+                    Span::styled(format!("{:.4}", q.total_claim_flux), style_text()),
+                    Span::styled("  ·  Fee ", style_muted()),
+                    Span::styled(format!("{:.4}", q.total_fee_flux), style_warn()),
+                    Span::styled("  ·  Net Native FLUX ", style_muted()),
+                    Span::styled(format!("{:.4} FLUX", q.total_reward_flux), net_style),
+                ])
+            }
+        } else {
+            Line::from(Span::styled(
+                shorten(
+                    "Zero background polling. Press 'F' to check claimable Parallel Asset rewards.",
+                    w,
+                ),
+                style_faint(),
+            ))
+        };
+        stack.push(status_line);
+
+        if let Some(rect) = stack.next_row() {
+            let claim_ready = state
+                .fusion_pa_quote
+                .as_ref()
+                .is_some_and(crate::fusion::FusionPaQuote::is_claimable);
+            let mut row = PillRow::new(rect);
+            row.pill(
+                state,
+                "Check PA (F)",
+                UiButtonAction::FluxnodeCheckPa,
+                PillTone::Active,
+            );
+            row.pill(
+                state,
+                "Claim PA (C)",
+                UiButtonAction::FluxnodeOpenFusionClaim,
+                if claim_ready {
+                    PillTone::Success
+                } else {
+                    PillTone::Normal
+                },
+            );
+            if addr_count > 1 {
+                row.pill(
+                    state,
+                    "Next Addr (n)",
+                    UiButtonAction::FluxnodeNextPaAddr,
+                    PillTone::Normal,
+                );
+            }
+            stack.push(row.line());
+        }
+        stack.render(frame, style_panel());
+    }
+
+    // 2. Middle Panel: My FluxNodes (wallet-integrated, no external fluxnode.conf).
+    let startable_count = state
+        .managed_fluxnodes
+        .nodes
+        .iter()
+        .filter(|n| n.can_start && n.name.is_some())
+        .count();
+    let del_count = state.managed_fluxnodes.delegates.len();
+    let nodes_title = format!(
+        "My FluxNodes ({}) · Wallet Store (no fluxnode.conf)",
+        state.managed_fluxnodes.nodes.len()
+    );
+    let nodes_block = panel_block_accent(&nodes_title, theme.success);
+    let nodes_inner = nodes_block.inner(nodes_area);
+    frame.render_widget(nodes_block, nodes_area);
+    if nodes_inner.width >= 24 && nodes_inner.height >= 2 {
+        // U1: Wrap toolbar onto 2 rows below 94 columns so Start, VPS Info, Delete, and Refresh
+        // remain visible and clickable even on an 80-column terminal.
+        let two_row_toolbar = nodes_inner.width < 94 && nodes_inner.height >= 4;
+        let toolbar_h = if two_row_toolbar { 2 } else { 1 };
+        let [toolbar_area, list_area] =
+            Layout::vertical([Constraint::Length(toolbar_h), Constraint::Min(1)])
+                .areas(nodes_inner);
+        let selected_node = state.selected_managed_fluxnode().cloned();
+        let selected_can_start = selected_node.as_ref().is_some_and(|n| n.can_start);
+        let selected_is_named = selected_node.as_ref().is_some_and(|n| n.name.is_some());
+
+        let start_all_lbl = if startable_count > 0 {
+            format!("Start All ({startable_count}) (A)")
+        } else {
+            "Start All (A)".to_string()
+        };
+        let del_lbl = format!(
+            "Delegates {del_count}/{} (D)",
+            crate::fluxnode_manager::MAX_NAMED_DELEGATES
+        );
+        let start_all_tone = if startable_count > 0 {
+            PillTone::Success
+        } else {
+            PillTone::Normal
+        };
+        let setup_tone = if selected_node.is_some() && !selected_is_named {
+            PillTone::Primary
+        } else {
+            PillTone::Normal
+        };
+        let start_tone = if selected_can_start {
+            PillTone::Success
+        } else {
+            PillTone::Normal
+        };
+
+        if two_row_toolbar {
+            let [tb_row1, tb_row2] =
+                Layout::vertical([Constraint::Length(1), Constraint::Length(1)])
+                    .areas(toolbar_area);
+            let mut row1 = PillRow::new(tb_row1);
+            row1.pill(
+                state,
+                &start_all_lbl,
+                UiButtonAction::FluxnodeOpenStartAll,
+                start_all_tone,
+            );
+            row1.pill(
+                state,
+                &del_lbl,
+                UiButtonAction::FluxnodeOpenDelegates,
+                PillTone::Normal,
+            );
+            row1.pill(
+                state,
+                "Setup (e)",
+                UiButtonAction::FluxnodeOpenSetup,
+                setup_tone,
+            );
+            row1.pill(
+                state,
+                "Start (S)",
+                UiButtonAction::FluxnodeOpenStart,
+                start_tone,
+            );
+            frame.render_widget(Paragraph::new(row1.line()).style(style_panel()), tb_row1);
+
+            let mut row2 = PillRow::new(tb_row2);
+            row2.pill(
+                state,
+                "VPS Info (V)",
+                UiButtonAction::FluxnodeOpenInfo,
+                PillTone::Normal,
+            );
+            row2.pill(
+                state,
+                "Delete (X)",
+                UiButtonAction::FluxnodeDelete,
+                PillTone::Normal,
+            );
+            row2.pill(
+                state,
+                "Refresh (r)",
+                UiButtonAction::FluxnodeRefresh,
+                PillTone::Normal,
+            );
+            frame.render_widget(Paragraph::new(row2.line()).style(style_panel()), tb_row2);
+        } else {
+            let mut row = PillRow::new(toolbar_area);
+            row.pill(
+                state,
+                &start_all_lbl,
+                UiButtonAction::FluxnodeOpenStartAll,
+                start_all_tone,
+            );
+            row.pill(
+                state,
+                &del_lbl,
+                UiButtonAction::FluxnodeOpenDelegates,
+                PillTone::Normal,
+            );
+            row.pill(
+                state,
+                "Setup (e)",
+                UiButtonAction::FluxnodeOpenSetup,
+                setup_tone,
+            );
+            row.pill(
+                state,
+                "Start (S)",
+                UiButtonAction::FluxnodeOpenStart,
+                start_tone,
+            );
+            row.pill(
+                state,
+                "VPS Info (V)",
+                UiButtonAction::FluxnodeOpenInfo,
+                PillTone::Normal,
+            );
+            row.pill(
+                state,
+                "Delete (X)",
+                UiButtonAction::FluxnodeDelete,
+                PillTone::Normal,
+            );
+            row.pill(
+                state,
+                "Refresh (r)",
+                UiButtonAction::FluxnodeRefresh,
+                PillTone::Normal,
+            );
+            frame.render_widget(
+                Paragraph::new(row.line()).style(style_panel()),
+                toolbar_area,
+            );
+        }
+
+        state.hit.push_scroll(list_area, ScrollTarget::FluxNodes);
+        state.wallet_view_rows = list_area.height.saturating_sub(1).max(1) as usize;
+
+        if state.managed_fluxnodes.nodes.is_empty() {
+            let lw = list_area.width as usize;
+            let empty_lines = vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    shorten(
+                        "No FluxNode collaterals (1,000 / 12,500 / 40,000 FLUX) detected yet.",
+                        lw,
+                    ),
+                    style_text(),
+                )),
+                Line::from(Span::styled(
+                    shorten(
+                        "Send a tier collateral to any Standard (t1) or SSP 2-of-2 (t3) address — it will appear here automatically.",
+                        lw,
+                    ),
+                    style_muted(),
+                )),
+                Line::from(Span::styled(
+                    shorten(
+                        "No external fluxnode.conf needed: name nodes, configure up to 4 delegates, start nodes, and claim PA right here.",
+                        lw,
+                    ),
+                    style_faint(),
+                )),
+            ];
+            render_lines(frame, list_area, empty_lines, style_panel());
+        } else {
+            let lw = list_area.width as usize;
+            let show_ip = lw >= 78;
+            let show_coll = lw >= 96;
+            let mut stack = RowStack::new(list_area);
+            let mut hdr = format!("{:<16} {:<8} {:<6} ", "NAME", "TIER", "WALLET");
+            if show_ip {
+                hdr.push_str(&format!("{:<16} ", "IP"));
+            }
+            hdr.push_str(&format!("{:<16}", "STATUS"));
+            if show_coll {
+                hdr.push_str(" COLLATERAL");
+            }
+            stack.push(Line::from(Span::styled(shorten(&hdr, lw), style_faint())));
+
+            let total = state.managed_fluxnodes.nodes.len();
+            let visible_rows = list_area.height.saturating_sub(1) as usize;
+            let sel = state.managed_fluxnode_selected.min(total.saturating_sub(1));
+            let offset = if visible_rows == 0 || sel < visible_rows {
+                0
+            } else {
+                sel + 1 - visible_rows
+            };
+            let nodes_snapshot = state.managed_fluxnodes.nodes.clone();
+            for (idx, node) in nodes_snapshot
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(visible_rows)
+            {
+                let Some(row_rect) = stack.next_row() else {
+                    break;
+                };
+                state.register_button(row_rect, UiButtonAction::FluxnodeSelect(idx));
+                let is_sel = idx == sel;
+                let base_style = if is_sel {
+                    style_selected()
+                } else {
+                    style_text()
+                };
+                let marker = if is_sel { "▸ " } else { "  " };
+                let name_s = shorten(node.display_name(), 14);
+                let tier_s = node.tier_label();
+                let wal_s = node.ownership.compact_badge();
+                let ip_raw = if state.privacy_mode && !node.ip.is_empty() {
+                    "•••.•••.•••.•••".to_string()
+                } else if node.ip.is_empty() {
+                    "-".to_string()
+                } else {
+                    node.ip.clone()
+                };
+                let status_s = node.status.label();
+                let st_style = if is_sel {
+                    fluxnode_status_style(&node.status).bg(theme.select)
+                } else {
+                    fluxnode_status_style(&node.status)
+                };
+                let mut spans = vec![Span::styled(
+                    format!("{marker}{name_s:<14} {tier_s:<8} {wal_s:<6} "),
+                    base_style,
+                )];
+                if show_ip {
+                    let ip_pad = shorten(&ip_raw, 15);
+                    spans.push(Span::styled(format!("{ip_pad:<16} "), base_style));
+                }
+                let st_short = shorten(&status_s, 16);
+                spans.push(Span::styled(format!("{st_short:<16}"), st_style));
+                if show_coll {
+                    let coll_disp = if state.privacy_mode {
+                        format!(" ••••••••:{}", node.vout)
+                    } else if node.txid.len() >= 12 {
+                        format!(
+                            " {}..{}:{}",
+                            &node.txid[..6],
+                            &node.txid[node.txid.len() - 6..],
+                            node.vout
+                        )
+                    } else {
+                        format!(" {}", node.outpoint_str())
+                    };
+                    spans.push(Span::styled(
+                        coll_disp,
+                        if is_sel { base_style } else { style_muted() },
+                    ));
+                }
+                stack.push(Line::from(spans));
+            }
+            stack.render(frame, style_panel());
+        }
+    }
+
+    // 3. Bottom Detail & Next-Step Guidance Strip.
+    if detail_area.height >= 3 {
+        let det_block = panel_block("Selected FluxNode");
+        let det_inner = det_block.inner(detail_area);
+        frame.render_widget(det_block, detail_area);
+        if det_inner.width >= 20 && det_inner.height > 0 {
+            let dw = det_inner.width as usize;
+            let lines = if let Some(node) = state.selected_managed_fluxnode() {
+                let op = if state.privacy_mode {
+                    format!("••••••••:{}", node.vout)
+                } else {
+                    node.outpoint_str()
+                };
+                let addr = if state.privacy_mode && !node.address.is_empty() {
+                    crate::tui_features::mask_address(&node.address)
+                } else if node.address.is_empty() {
+                    "-".to_string()
+                } else {
+                    node.address.clone()
+                };
+                let key_mode = if node.has_custom_node_key {
+                    "custom WIF (sealed)"
+                } else if matches!(
+                    node.ownership,
+                    crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
+                ) {
+                    "auto SSP BIP-48"
+                } else if node.deterministic_key_supported {
+                    "auto HD seed"
+                } else {
+                    "custom WIF needed"
+                };
+                let hint = match &node.status {
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Unassigned => {
+                        "Next: press 'e' (Setup) to name this collateral — no fluxnode.conf needed."
+                            .to_string()
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Offline if node.can_start => {
+                        "Ready to start! Press 'S' to start this node or 'A' to Start All."
+                            .to_string()
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Immature { confirmations } => {
+                        format!(
+                            "Waiting for collateral maturity ({confirmations}/{} confirmations) before starting.",
+                            crate::fluxnode_manager::COLLATERAL_MIN_CONFIRMATIONS
+                        )
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Confirmed => {
+                        let dels = node.on_chain_delegates_count.unwrap_or(0);
+                        let paid = node
+                            .last_paid_height
+                            .map(|h| format!("last paid #{h}"))
+                            .unwrap_or_else(|| "awaiting first payout".to_string());
+                        format!(
+                            "Active & CONFIRMED ({paid} · {dels} on-chain delegate(s)). Press 'V' for VPS info."
+                        )
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Started => {
+                        "STARTED on-chain — waiting for VPS daemon to confirm.".to_string()
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Starting => {
+                        "START broadcast recently — allow up to 20 minutes to confirm.".to_string()
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Dos { blocks_remaining } => {
+                        format!(
+                            "In DoS protection (~{blocks_remaining} blocks remaining) before restart."
+                        )
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Syncing => {
+                        "Chain is still syncing — collateral status will update automatically once synced."
+                            .to_string()
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Spent => {
+                        "Collateral UTXO was spent. Press 'X' to remove this entry (asks to confirm)."
+                            .to_string()
+                    }
+                    crate::fluxnode_manager::ManagedFluxnodeStatus::Offline => node
+                        .start_blocked_reason
+                        .clone()
+                        .unwrap_or_else(|| "Node cannot be started right now.".to_string()),
+                };
+                vec![
+                    Line::from(Span::styled(
+                        shorten(
+                            &format!(
+                                "OutPoint: {op} · Confs: {} · Owner: {addr} · Key: {key_mode}",
+                                node.confirmations
+                            ),
+                            dw,
+                        ),
+                        style_text(),
+                    )),
+                    Line::from(Span::styled(shorten(&hint, dw), style_muted())),
+                ]
+            } else {
+                vec![Line::from(Span::styled(
+                    shorten(
+                        "Shortcuts: [F] Check PA · [C] Claim PA · [e] Setup · [S] Start · [A] Start All · [D] Delegates · [V] VPS Info · [X] Delete",
+                        dw,
+                    ),
+                    style_muted(),
+                ))]
+            };
+            render_lines(frame, det_inner, lines, style_panel());
+        }
+    }
+}
+
+fn draw_wallet_fluxnode_setup_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let has_existing_key = state.fluxnode_setup_form.has_existing_custom_key;
+    let clear_key = state.fluxnode_setup_form.clear_custom_key;
+    let (width, height) =
+        modal_dimensions(frame.area(), 86, if has_existing_key { 19 } else { 17 });
+    let inner = begin_modal(
+        frame,
+        state,
+        "Setup Managed FluxNode (stored in wallet)",
+        th().success,
+        width,
+        height,
+        false,
+    );
+    if inner.width < 24 || inner.height < 4 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    let outpoint = if state.privacy_mode {
+        format!("••••••••••••:{}", state.fluxnode_setup_form.vout)
+    } else {
+        format!(
+            "{}:{}",
+            state.fluxnode_setup_form.txid, state.fluxnode_setup_form.vout
+        )
+    };
+    let name_val = state.fluxnode_setup_form.name.clone();
+    let ip_val = if state.privacy_mode && !state.fluxnode_setup_form.ip.is_empty() {
+        "•••.•••.•••.•••".to_string()
+    } else {
+        state.fluxnode_setup_form.ip.clone()
+    };
+    let key_len = state.fluxnode_setup_form.custom_key.chars().count();
+    let masked_key = if clear_key {
+        "<will clear saved custom key -> deterministic seed>".to_string()
+    } else if key_len == 0 {
+        String::new()
+    } else {
+        format!("{} ({key_len} chars)", "•".repeat(key_len.min(44)))
+    };
+    let focus = state.fluxnode_setup_form.focus;
+
+    let mut stack = RowStack::new(areas.body);
+    stack.push(kv_line(
+        "Collateral",
+        FORM_LABEL_W,
+        vec![Span::styled(
+            shorten(&outpoint, body_w.saturating_sub(FORM_LABEL_W)),
+            style_muted(),
+        )],
+    ));
+    stack.blank();
+    push_form_field(&mut stack, state, "Node Name", &name_val, focus == 0, 0, "");
+    push_form_field(
+        &mut stack,
+        state,
+        "VPS IP",
+        &ip_val,
+        focus == 1,
+        1,
+        "(optional)",
+    );
+    push_form_field(
+        &mut stack,
+        state,
+        "Custom Key",
+        &masked_key,
+        focus == 2,
+        2,
+        "",
+    );
+    if has_existing_key {
+        if let Some(rect) = stack.next_row() {
+            let mut row = PillRow::new(rect);
+            let lbl = if clear_key {
+                "[✓] Clear saved custom key (Ctrl+F)"
+            } else {
+                "[ ] Clear saved custom key -> revert to seed (Ctrl+F)"
+            };
+            row.pill(
+                state,
+                lbl,
+                UiButtonAction::ModalToggleOption,
+                if clear_key {
+                    PillTone::Warning
+                } else {
+                    PillTone::Normal
+                },
+            );
+            stack.push(row.line());
+        }
+    }
+    stack.push(modal_note(
+        "Leave Custom Key blank for automatic deterministic key from your wallet seed (recommended).",
+        body_w,
+        style_muted(),
+    ));
+    stack.push(modal_note(
+        "Only paste an existing WIF if migrating a running VPS. Sealed with wallet encryption.",
+        body_w,
+        style_faint(),
+    ));
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    let hint = if has_existing_key {
+        "Tab fields · Ctrl+F clear key · Ctrl+U wipe field"
+    } else {
+        "Tab fields · Ctrl+U wipe field"
+    };
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &[
+            (
+                "Save Node (Enter)",
+                UiButtonAction::ModalSubmit,
+                PillTone::Success,
+            ),
+            ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ],
+        hint,
+    );
+}
+
+fn draw_wallet_fluxnode_start_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let (width, height) = modal_dimensions(frame.area(), 84, 18);
+    let title = if state.fluxnode_start_form.start_all {
+        "Start All Offline FluxNodes"
+    } else {
+        "Start Managed FluxNode"
+    };
+    let inner = begin_modal(frame, state, title, th().success, width, height, false);
+    if inner.width < 24 || inner.height < 4 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    let target_name = state.fluxnode_start_form.target_name.clone();
+    let start_all = state.fluxnode_start_form.start_all;
+    let delegates = state.managed_fluxnodes.delegates.clone();
+    let selected_flags = state.fluxnode_start_form.selected_delegates.clone();
+    let cursor = state.fluxnode_start_form.cursor;
+    let pon_active = state.managed_fluxnodes.pon_active;
+
+    let mut stack = RowStack::new(areas.body);
+    stack.push(kv_line(
+        "Target",
+        10,
+        vec![Span::styled(
+            shorten(&target_name, body_w.saturating_sub(10)),
+            fg_bold(th().success),
+        )],
+    ));
+    if !start_all {
+        let op = if state.privacy_mode {
+            format!("••••••••••••:{}", state.fluxnode_start_form.target_vout)
+        } else {
+            format!(
+                "{}:{}",
+                state.fluxnode_start_form.target_txid, state.fluxnode_start_form.target_vout
+            )
+        };
+        stack.push(kv_line(
+            "OutPoint",
+            10,
+            vec![Span::styled(
+                shorten(&op, body_w.saturating_sub(10)),
+                style_muted(),
+            )],
+        ));
+    }
+    stack.push(modal_note(
+        "Broadcasts a zero-fee v6 FluxNode START transaction directly from this node (t1, P2SH multisig, and SSP 2-of-2 collaterals sign locally).",
+        body_w,
+        style_muted(),
+    ));
+    stack.blank();
+    stack.push(Line::from(Span::styled(
+        if pon_active {
+            "Starting Delegates to authorize (Space / click to toggle; uncheck all to revoke):"
+        } else {
+            "Saved Delegates (will activate once PoN upgrade is active):"
+        },
+        style_text(),
+    )));
+    if delegates.is_empty() {
+        stack.push(modal_note(
+            "No saved delegates configured. Starting without delegates (press 'D' on Nodes screen to add up to 4).",
+            body_w,
+            style_faint(),
+        ));
+    } else {
+        for (idx, del) in delegates.iter().enumerate() {
+            let checked = selected_flags.get(idx).copied().unwrap_or(false);
+            let focused = idx == cursor;
+            let mark = if checked { "[✓] " } else { "[ ] " };
+            let pk_short = if del.pubkey_hex.is_ascii() && del.pubkey_hex.len() >= 16 {
+                format!(
+                    "{}..{}",
+                    &del.pubkey_hex[..10],
+                    &del.pubkey_hex[del.pubkey_hex.len() - 6..]
+                )
+            } else {
+                del.pubkey_hex.clone()
+            };
+            if let Some(rect) = stack.next_row() {
+                state.register_button(rect, UiButtonAction::FluxnodeToggleDelegate(idx));
+                let st = if focused {
+                    field_style(true)
+                } else if checked {
+                    style_ok()
+                } else {
+                    style_muted()
+                };
+                stack.push(Line::from(Span::styled(
+                    shorten(&format!("{mark}{} ({pk_short})", del.name), body_w),
+                    st,
+                )));
+            }
+        }
+    }
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &[
+            (
+                "Broadcast START (Enter)",
+                UiButtonAction::ModalSubmit,
+                PillTone::Success,
+            ),
+            ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ],
+        "Up/Down select · Space toggle delegate",
+    );
+}
+
+fn draw_wallet_fluxnode_delegates_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let (width, height) = modal_dimensions(frame.area(), 90, 21);
+    let inner = begin_modal(
+        frame,
+        state,
+        "Configure FluxNode Starting Delegates (max 4)",
+        th().brand,
+        width,
+        height,
+        false,
+    );
+    if inner.width < 24 || inner.height < 6 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    let delegates = state.managed_fluxnodes.delegates.clone();
+    let sel = state.fluxnode_delegates_form.selected;
+    let name_val = state.fluxnode_delegates_form.name.clone();
+    let pk_val = state.fluxnode_delegates_form.pubkey.clone();
+    let focus = state.fluxnode_delegates_form.focus;
+    let confirm_idx = state.fluxnode_delegates_form.confirm_remove_idx;
+
+    let mut stack = RowStack::new(areas.body);
+    stack.push(modal_note(
+        "Delegates are compressed secp256k1 public keys (66 hex chars) authorized to restart your nodes without holding collateral keys.",
+        body_w,
+        style_muted(),
+    ));
+    stack.blank();
+    if delegates.is_empty() {
+        stack.push(modal_note("No delegates saved yet.", body_w, style_faint()));
+    } else {
+        stack.push(Line::from(Span::styled(
+            if focus == 2 {
+                "Saved Delegates [LIST FOCUSED — Up/Down select, Del removes]:"
+            } else {
+                "Saved Delegates (Tab to focus list for keyboard remove):"
+            },
+            if focus == 2 {
+                style_accent()
+            } else {
+                style_muted()
+            },
+        )));
+        for (idx, d) in delegates.iter().enumerate() {
+            if let Some(rect) = stack.next_row() {
+                let mut row = PillRow::new(rect);
+                let is_sel = idx == sel;
+                let marker = if is_sel && focus == 2 {
+                    "▸ "
+                } else if is_sel {
+                    "· "
+                } else {
+                    "  "
+                };
+                let is_armed = confirm_idx == Some(idx);
+                let pill_lbl = if is_armed { "Confirm?" } else { "Remove" };
+                let label_txt = shorten(
+                    &format!("{marker}{:<16} {}", d.name, d.pubkey_hex),
+                    body_w.saturating_sub(16),
+                );
+                row.text(
+                    &label_txt,
+                    if is_sel && focus == 2 {
+                        style_selected()
+                    } else {
+                        style_text()
+                    },
+                );
+                row.pill(
+                    state,
+                    pill_lbl,
+                    UiButtonAction::FluxnodeRemoveDelegate(idx),
+                    if is_armed {
+                        PillTone::Warning
+                    } else {
+                        PillTone::Danger
+                    },
+                );
+                stack.push(row.line());
+            }
+        }
+    }
+    stack.blank();
+    if delegates.len() < crate::fluxnode_manager::MAX_NAMED_DELEGATES {
+        push_form_field(
+            &mut stack,
+            state,
+            "Name",
+            &name_val,
+            focus == 0,
+            0,
+            "(max 24 chars)",
+        );
+        push_form_field(&mut stack, state, "PubKey", &pk_val, focus == 1, 1, "");
+        stack.push(modal_note(
+            "Paste 66-character compressed secp256k1 public key hex (starts with 02 or 03).",
+            body_w,
+            style_faint(),
+        ));
+    } else {
+        stack.push(modal_note(
+            "Maximum of 4 delegates reached. Remove one above to add a different delegate.",
+            body_w,
+            style_warn(),
+        ));
+    }
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &[
+            (
+                "Add Delegate (Enter)",
+                UiButtonAction::ModalSubmit,
+                PillTone::Primary,
+            ),
+            ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ],
+        "Tab cycles inputs/list · Del (when list focused) removes",
+    );
+}
+
+fn draw_wallet_fluxnode_delete_confirm_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let (width, height) = modal_dimensions(frame.area(), 80, 14);
+    let inner = begin_modal(
+        frame,
+        state,
+        "Confirm Remove Saved FluxNode",
+        th().danger,
+        width,
+        height,
+        false,
+    );
+    if inner.width < 24 || inner.height < 4 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    let mut stack = RowStack::new(areas.body);
+    if let Some(pending) = state.fluxnode_delete_confirm.as_ref() {
+        let op = if state.privacy_mode {
+            format!("••••••••••••:{}", pending.vout)
+        } else {
+            format!("{}:{}", pending.txid, pending.vout)
+        };
+        stack.push(kv_line(
+            "Node Name",
+            12,
+            vec![Span::styled(
+                shorten(&pending.name, body_w.saturating_sub(12)),
+                fg_bold(th().warning),
+            )],
+        ));
+        stack.push(kv_line(
+            "OutPoint",
+            12,
+            vec![Span::styled(
+                shorten(&op, body_w.saturating_sub(12)),
+                style_muted(),
+            )],
+        ));
+        stack.blank();
+        if pending.has_custom_node_key {
+            stack.push(modal_note(
+                "WARNING: This node has a sealed custom private key override. Removing it permanently deletes that saved custom key from fluxnodes.json!",
+                body_w,
+                style_error(),
+            ));
+        } else {
+            stack.push(modal_note(
+                "Removes this saved name and IP metadata from fluxnodes.json. Your collateral FLUX UTXO is NOT spent or touched.",
+                body_w,
+                style_text(),
+            ));
+        }
+    }
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &[
+            (
+                "Confirm Remove (y)",
+                UiButtonAction::ModalSubmit,
+                PillTone::Danger,
+            ),
+            ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ],
+        "y / Enter confirms · Esc / n cancels",
+    );
+}
+
+fn draw_wallet_fluxnode_info_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let (width, height) = modal_dimensions(frame.area(), 94, 24);
+    let inner = begin_modal(
+        frame,
+        state,
+        "FluxNode VPS Setup Info · Sensitive Keys Masked by Default",
+        th().warning,
+        width,
+        height,
+        false,
+    );
+    if inner.width < 24 || inner.height < 6 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    let revealed = state.fluxnode_info_state.revealed && !state.privacy_mode;
+    let info_opt = state.fluxnode_info_state.info.clone();
+    let has_redeem = info_opt
+        .as_ref()
+        .is_some_and(|i| i.redeem_script_hex.is_some());
+
+    let mut stack = RowStack::new(areas.body);
+    if let Some(info) = info_opt {
+        let lbl = 15usize;
+        let val_w = body_w.saturating_sub(lbl);
+        stack.push(kv_line(
+            "Node Name",
+            lbl,
+            vec![Span::styled(
+                shorten(info.name.as_deref().unwrap_or("---"), val_w),
+                style_text(),
+            )],
+        ));
+        let txid_disp = if state.privacy_mode {
+            "•••••••••••••••••••• (hidden in Privacy Mode)".to_string()
+        } else {
+            info.txid.clone()
+        };
+        push_wrapped_kv(
+            &mut stack,
+            "Collateral TX",
+            lbl,
+            &txid_disp,
+            body_w,
+            style_accent(),
+        );
+        stack.push(kv_line(
+            "Output Index",
+            lbl,
+            vec![Span::styled(info.vout.to_string(), style_text())],
+        ));
+        let addr_disp = if state.privacy_mode {
+            format!(
+                "{} ({})",
+                crate::tui_features::mask_address(&info.address),
+                info.ownership.short_label()
+            )
+        } else {
+            format!("{} ({})", info.address, info.ownership.short_label())
+        };
+        stack.push(kv_line(
+            "Owner Address",
+            lbl,
+            vec![Span::styled(shorten(&addr_disp, val_w), style_muted())],
+        ));
+        if let Some(fid) = info.flux_id.as_deref() {
+            let fid_disp = if state.privacy_mode {
+                crate::tui_features::mask_address(fid)
+            } else {
+                fid.to_string()
+            };
+            stack.push(kv_line(
+                "FluxID (SSP)",
+                lbl,
+                vec![Span::styled(shorten(&fid_disp, val_w), style_text())],
+            ));
+        }
+        stack.push(kv_line(
+            "Key Source",
+            lbl,
+            vec![Span::styled(info.key_source, style_muted())],
+        ));
+        stack.blank();
+        if revealed {
+            push_wrapped_kv(
+                &mut stack,
+                "Node PrivKey",
+                lbl,
+                &info.node_privkey_wif,
+                body_w,
+                style_warn(),
+            );
+        } else {
+            let mask_note = if state.privacy_mode {
+                "•••••••••••••••••••• (disable Privacy Mode Shift+P to reveal)"
+            } else {
+                "•••••••••••••••••••••••••••••••••••••••• (press v to reveal)"
+            };
+            stack.push(kv_line(
+                "Node PrivKey",
+                lbl,
+                vec![Span::styled(shorten(mask_note, val_w), style_faint())],
+            ));
+        }
+        if let Some(rs) = info.redeem_script_hex.as_ref() {
+            if revealed {
+                push_wrapped_kv(&mut stack, "RedeemScript", lbl, rs, body_w, style_warn());
+            } else {
+                stack.push(kv_line(
+                    "RedeemScript",
+                    lbl,
+                    vec![Span::styled(
+                        shorten(
+                            "•••••••••••••••••••••••••••••••••••••••• (press v to reveal)",
+                            val_w,
+                        ),
+                        style_faint(),
+                    )],
+                ));
+            }
+        }
+        stack.blank();
+        stack.push(modal_note(
+            "Paste these values into FluxOS / Multitoolbox on your VPS. Secrets are zeroized automatically on close or wallet lock.",
+            body_w,
+            style_faint(),
+        ));
+    } else {
+        stack.push(modal_note(
+            "No VPS setup info loaded.",
+            body_w,
+            style_muted(),
+        ));
+    }
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    let toggle_lbl = if revealed {
+        "Hide Secrets (v)"
+    } else {
+        "Reveal Secrets (v)"
+    };
+    let mut actions: Vec<(&str, UiButtonAction, PillTone)> = vec![(
+        toggle_lbl,
+        UiButtonAction::FluxnodeInfoToggleReveal,
+        if revealed {
+            PillTone::Normal
+        } else {
+            PillTone::Warning
+        },
+    )];
+    if revealed {
+        actions.push((
+            "Copy Key (k)",
+            UiButtonAction::FluxnodeInfoCopyKey,
+            PillTone::Active,
+        ));
+        if has_redeem {
+            actions.push((
+                "Copy Script (r)",
+                UiButtonAction::FluxnodeInfoCopyRedeem,
+                PillTone::Active,
+            ));
+        }
+    }
+    actions.push(("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal));
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &actions,
+        if revealed {
+            "c copy txid:vout · k copy key · r copy redeemScript"
+        } else {
+            "c copies txid:vout · v reveals secrets"
+        },
+    );
+}
+
+fn draw_wallet_fusion_claim_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
+    let (width, height) = modal_dimensions(frame.area(), 84, 17);
+    let inner = begin_modal(
+        frame,
+        state,
+        "Claim Fusion Parallel Assets (PA -> Native FLUX)",
+        th().brand,
+        width,
+        height,
+        false,
+    );
+    if inner.width < 24 || inner.height < 6 {
+        return;
+    }
+    let areas = modal_areas(inner);
+    let body_w = areas.body.width as usize;
+    let active_pa = state.active_fusion_pa_address();
+    let configured_url = crate::configured_fusion_api_url();
+    let route = if state.privacy_mode_active() {
+        format!("Tor / SOCKS5 -> {configured_url}")
+    } else {
+        format!("Direct HTTPS ({configured_url})")
+    };
+
+    let mut stack = RowStack::new(areas.body);
+    let active_addr_str = active_pa.as_ref().map(|(a, _, _)| a.clone());
+    if let Some((addr, label, _is_ssp)) = active_pa {
+        let shown = if state.privacy_mode {
+            crate::tui_features::mask_address(&addr)
+        } else {
+            addr
+        };
+        stack.push(kv_line(
+            "Address",
+            12,
+            vec![Span::styled(
+                shorten(&format!("{shown} [{label}]"), body_w.saturating_sub(12)),
+                style_text(),
+            )],
+        ));
+    }
+    stack.push(kv_line(
+        "Route",
+        12,
+        vec![Span::styled(
+            shorten(&route, body_w.saturating_sub(12)),
+            style_muted(),
+        )],
+    ));
+    stack.blank();
+
+    let mut can_claim = false;
+    if state.fusion_pa_inflight {
+        stack.push(Line::from(Span::styled(
+            "◐ Contacting Fusion API...",
+            style_warn(),
+        )));
+    } else if let Some(txid) = state.fusion_last_claim_txid.as_ref() {
+        stack.push(Line::from(Span::styled(
+            "✓ Native FLUX Parallel Asset claim submitted!",
+            style_ok(),
+        )));
+        let shown_txid = if state.privacy_mode {
+            "•••••••••••• (hidden in Privacy Mode)".to_string()
+        } else {
+            shorten(txid, body_w.saturating_sub(12))
+        };
+        stack.push(kv_line(
+            "Claim TxID",
+            12,
+            vec![Span::styled(shown_txid, style_accent())],
+        ));
+    } else if let Some(err) = state.fusion_pa_error.as_ref() {
+        stack.push(modal_note(&format!("✗ {err}"), body_w, style_error()));
+    } else if let Some(q) = state
+        .fusion_pa_quote
+        .as_ref()
+        .filter(|q| active_addr_str.as_deref() == Some(q.address.as_str()))
+    {
+        can_claim = q.is_claimable();
+        if state.privacy_mode {
+            stack.push(kv_line(
+                "Gross PA",
+                12,
+                vec![Span::styled(crate::tui_features::MASKED_FLUX, style_text())],
+            ));
+            stack.push(kv_line(
+                "Fusion Fee",
+                12,
+                vec![Span::styled(crate::tui_features::MASKED_FLUX, style_warn())],
+            ));
+            stack.push(kv_line(
+                "You Receive",
+                12,
+                vec![Span::styled(
+                    format!("{} (privacy mode)", crate::tui_features::MASKED_FLUX),
+                    if can_claim {
+                        fg_bold(th().success)
+                    } else {
+                        style_muted()
+                    },
+                )],
+            ));
+        } else {
+            stack.push(kv_line(
+                "Gross PA",
+                12,
+                vec![Span::styled(
+                    format!("{:.4} FLUX", q.total_claim_flux),
+                    style_text(),
+                )],
+            ));
+            stack.push(kv_line(
+                "Fusion Fee",
+                12,
+                vec![Span::styled(
+                    format!(
+                        "{:.4} FLUX (mining {:.4} + swap {:.4})",
+                        q.total_fee_flux, q.total_mining_fees_flux, q.total_swap_fees_flux
+                    ),
+                    style_warn(),
+                )],
+            ));
+            stack.push(kv_line(
+                "You Receive",
+                12,
+                vec![Span::styled(
+                    format!("{:.4} native FLUX", q.total_reward_flux),
+                    if can_claim {
+                        fg_bold(th().success)
+                    } else {
+                        style_muted()
+                    },
+                )],
+            ));
+        }
+    } else {
+        stack.push(modal_note(
+            "Press 'r' to refresh claimable Parallel Asset rewards from Fusion.",
+            body_w,
+            style_muted(),
+        ));
+    }
+    stack.blank();
+    stack.push(modal_note(
+        "Signs a one-time Fusion message phrase locally (no FLUX spent from your wallet). Native FLUX arrives at this address.",
+        body_w,
+        style_faint(),
+    ));
+    stack.render(frame, style_surface());
+    draw_modal_status(frame, state, areas.status);
+    draw_modal_actions(
+        frame,
+        state,
+        areas.actions,
+        &[
+            (
+                "Claim Native FLUX (Enter)",
+                UiButtonAction::FluxnodeSubmitFusionClaim,
+                if can_claim && !state.fusion_pa_inflight {
+                    PillTone::Success
+                } else {
+                    PillTone::Normal
+                },
+            ),
+            (
+                "Refresh (r)",
+                UiButtonAction::FluxnodeCheckPa,
+                PillTone::Normal,
+            ),
+            ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
+        ],
+        "n cycles address",
     );
 }
 
@@ -30559,5 +33341,266 @@ mod tests {
         h.key(KeyCode::Tab);
         assert_eq!(h.state.wallet_send_form.focus, WalletSendField::To);
         h.state.close_top_layer();
+    }
+
+    #[test]
+    fn tui_v030_wallet_fluxnodes_fusion_pa_privacy_and_secret_masking() {
+        let mut h = Harness::new("v030-fluxnodes-pa");
+        populate(&mut h.state, 0);
+        h.state.set_screen(Screen::Wallet);
+        h.state.set_wallet_mode(WalletMode::FluxNodes);
+        h.state.wallet_encrypted = Some(false);
+
+        let txid1 = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".to_string();
+        let txid2 = "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40".to_string();
+        h.state.managed_fluxnodes = crate::fluxnode_manager::ManagedFluxnodesSnapshot {
+            best_height: 2_200_000,
+            chain_syncing: false,
+            pon_active: true,
+            p2sh_nodes_active: true,
+            nodes: vec![
+                crate::fluxnode_manager::DiscoveredFluxnode {
+                    txid: txid1.clone(),
+                    vout: 0,
+                    name: Some("Cumulus-Home".to_string()),
+                    tier: Some(crate::coin_control::CollateralTier::Cumulus),
+                    amount_zat: crate::coin_control::CUMULUS_COLLATERAL_ZAT,
+                    confirmations: 500,
+                    address: "t1TestStandardAddr11111111111111111".to_string(),
+                    ownership: crate::fluxnode_manager::FluxnodeOwnershipKind::StandardP2pkh,
+                    ip: "203.0.113.42".to_string(),
+                    status: crate::fluxnode_manager::ManagedFluxnodeStatus::Confirmed,
+                    can_start: false,
+                    start_blocked_reason: Some("already confirmed".to_string()),
+                    has_custom_node_key: false,
+                    deterministic_key_supported: true,
+                    start_height: Some(2_199_000),
+                    confirmed_height: Some(2_199_010),
+                    last_confirmed_height: Some(2_199_900),
+                    last_paid_height: Some(2_199_800),
+                    on_chain_delegates_count: Some(1),
+                    last_start_ts: None,
+                },
+                crate::fluxnode_manager::DiscoveredFluxnode {
+                    txid: txid2.clone(),
+                    vout: 1,
+                    name: Some("Nimbus-SSP".to_string()),
+                    tier: Some(crate::coin_control::CollateralTier::Nimbus),
+                    amount_zat: crate::coin_control::NIMBUS_COLLATERAL_ZAT,
+                    confirmations: 250,
+                    address: "t3TestSspMultisigAddr22222222222222".to_string(),
+                    ownership: crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig {
+                        type_index: 0,
+                        address_index: 0,
+                    },
+                    ip: String::new(),
+                    status: crate::fluxnode_manager::ManagedFluxnodeStatus::Offline,
+                    can_start: true,
+                    start_blocked_reason: None,
+                    has_custom_node_key: false,
+                    deterministic_key_supported: true,
+                    start_height: None,
+                    confirmed_height: None,
+                    last_confirmed_height: None,
+                    last_paid_height: None,
+                    on_chain_delegates_count: None,
+                    last_start_ts: None,
+                },
+            ],
+            delegates: vec![crate::fluxnode_manager::NamedDelegate {
+                name: "PrimaryVPS".to_string(),
+                pubkey_hex: "02".to_string() + &"11".repeat(32),
+            }],
+            claimable_addresses: vec![crate::fluxnode_manager::ClaimableAddressCandidate {
+                address: "t3TestSspMultisigAddr22222222222222".to_string(),
+                ownership: crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig {
+                    type_index: 0,
+                    address_index: 0,
+                },
+                node_count: 1,
+                label: "SSP · Nimbus-SSP".to_string(),
+            }],
+        };
+        h.state.fusion_pa_quote = Some(crate::fusion::FusionPaQuote {
+            address: "t3TestSspMultisigAddr22222222222222".to_string(),
+            total_claim_flux: 25.5,
+            total_mining_fees_flux: 0.2,
+            total_swap_fees_flux: 0.8,
+            total_fee_flux: 1.0,
+            total_reward_flux: 24.5,
+            total_claim_zat: 2_550_000_000,
+            total_fee_zat: 100_000_000,
+            total_reward_zat: 2_450_000_000,
+            via_tor_or_proxy: true,
+        });
+
+        // 1. Main view renders cleanly across 80x24 and 120x32; U1 2-row toolbar keeps all actions visible at 80 cols.
+        let wide = h.render(120, 32);
+        assert!(wide.contains("Fusion Parallel Assets (PA)"));
+        assert!(wide.contains("24.5000 FLUX"));
+        assert!(wide.contains("Cumulus-Home"));
+        assert!(wide.contains("Nimbus-SSP"));
+        assert!(wide.contains("CONFIRMED"));
+        assert!(wide.contains("OFFLINE"));
+        assert!(wide.contains("Start All (1) (A)"));
+        let compact = h.render(80, 24);
+        assert!(compact.contains("My FluxNodes (2)"));
+        assert!(compact.contains("Cumulus-Home"));
+        assert!(compact.contains("VPS Info (V)"));
+        assert!(compact.contains("Delete (X)"));
+        assert!(compact.contains("Refresh (r)"));
+
+        // L1: Global navigation hotkeys (`p`, `d`, `v`) must NOT be shadowed on Nodes & PA!
+        h.key(KeyCode::Char('p'));
+        assert_eq!(h.state.screen, Screen::Peers);
+        h.state.set_screen(Screen::Wallet);
+        h.state.set_wallet_mode(WalletMode::FluxNodes);
+        h.key(KeyCode::Char('d'));
+        assert_eq!(h.state.screen, Screen::Db);
+        h.state.set_screen(Screen::Wallet);
+        h.state.set_wallet_mode(WalletMode::FluxNodes);
+
+        // 2. Privacy Mode masks IP, collateral txid, owner address, and Fusion claimable amount.
+        h.state.set_privacy_mode(true);
+        let priv_text = h.render(120, 32);
+        assert!(!priv_text.contains("203.0.113.42"));
+        assert!(!priv_text.contains("24.5000 FLUX"));
+        assert!(!priv_text.contains("t1TestStandardAddr11111111111111111"));
+        h.state.set_privacy_mode(false);
+
+        // 3. M4: Pressing `X` opens confirmation modal instead of deleting immediately; `x` does nothing.
+        h.key(KeyCode::Char('x'));
+        assert!(h.state.wallet_modal.is_none());
+        h.key(KeyCode::Char('X'));
+        assert_eq!(
+            h.state.wallet_modal,
+            Some(WalletModal::FluxnodeDeleteConfirm)
+        );
+        let del_confirm_txt = h.render(100, 28);
+        assert!(del_confirm_txt.contains("Confirm Remove Saved FluxNode"));
+        h.key(KeyCode::Esc);
+        assert!(h.state.wallet_modal.is_none());
+
+        // 4. Setup modal masks Custom Key, hides outpoint in privacy mode (L3), and clears on Esc.
+        h.key(KeyCode::Char('e'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::FluxnodeSetup));
+        h.state.fluxnode_setup_form.custom_key =
+            Zeroizing::new("L1SecretWifKeyTest12345".to_string());
+        let setup_txt = h.render(100, 28);
+        assert!(setup_txt.contains("Setup Managed FluxNode"));
+        assert!(!setup_txt.contains("L1SecretWifKeyTest12345"));
+        h.state.set_privacy_mode(true);
+        let setup_priv = h.render(100, 28);
+        assert!(!setup_priv.contains(&txid1));
+        h.state.set_privacy_mode(false);
+        h.key(KeyCode::Esc);
+        assert!(h.state.wallet_modal.is_none());
+        assert!(h.state.fluxnode_setup_form.custom_key.is_empty());
+
+        // 5. Start All modal displays delegate checkbox and toggles via Space.
+        h.key(KeyCode::Char('A'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::FluxnodeStart));
+        assert_eq!(h.state.fluxnode_start_form.selected_delegates, vec![true]);
+        let start_txt = h.render(100, 28);
+        assert!(start_txt.contains("[✓] PrimaryVPS"));
+        h.key(KeyCode::Char(' '));
+        assert_eq!(h.state.fluxnode_start_form.selected_delegates, vec![false]);
+        h.key(KeyCode::Esc);
+
+        // 6. Delegates modal opens on 'D' and ignores Delete while typing in Name/PubKey (M4).
+        h.key(KeyCode::Char('D'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::FluxnodeDelegates));
+        assert_eq!(h.state.fluxnode_delegates_form.focus, 0);
+        h.key(KeyCode::Delete);
+        assert!(h.state.fluxnode_delegates_form.confirm_remove_idx.is_none());
+        let del_txt = h.render(100, 28);
+        assert!(del_txt.contains("PrimaryVPS"));
+        h.key(KeyCode::Esc);
+
+        // 7. VPS Info modal masks secrets by default, wraps full 142-hex redeemScript on reveal (L4),
+        // hides secrets on set_privacy_mode(true) (L3), and zeroizes on Esc.
+        let full_redeem = "5221".to_string() + &"ab".repeat(33) + "21" + &"cd".repeat(33) + "52ae";
+        assert_eq!(full_redeem.len(), 142);
+        h.state.fluxnode_info_state = FluxnodeInfoState {
+            info: Some(crate::fluxnode_manager::ManagedFluxnodeSetupInfo {
+                txid: txid2.clone(),
+                vout: 1,
+                name: Some("Nimbus-SSP".to_string()),
+                tier: Some(crate::coin_control::CollateralTier::Nimbus),
+                address: "t3TestSspMultisigAddr22222222222222".to_string(),
+                ownership: crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig {
+                    type_index: 0,
+                    address_index: 0,
+                },
+                flux_id: Some("1FluxIdExample123456".to_string()),
+                node_privkey_wif: Zeroizing::new("L5SuperSecretNodeWif999".to_string()),
+                node_pubkey_hex: "02".to_string() + &"22".repeat(32),
+                key_source: "ssp-bip48",
+                redeem_script_hex: Some(Zeroizing::new(full_redeem.clone())),
+            }),
+            revealed: false,
+        };
+        h.state.wallet_modal = Some(WalletModal::FluxnodeInfo);
+        let masked_info = h.render(100, 28);
+        assert!(!masked_info.contains("L5SuperSecretNodeWif999"));
+        assert!(!masked_info.contains("5221abab"));
+        h.key(KeyCode::Char('v'));
+        let revealed_info = h.render(100, 28);
+        assert!(revealed_info.contains("L5SuperSecretNodeWif999"));
+        assert!(revealed_info.contains("5221abab"));
+        assert!(
+            revealed_info.contains("cd52ae"),
+            "L4: 142-hex redeemScript must wrap cleanly without truncating the tail"
+        );
+        // L3: Enabling privacy mode immediately clears revealed secrets and masks txid/address/FluxID.
+        h.state.set_privacy_mode(true);
+        assert!(!h.state.fluxnode_info_state.revealed);
+        let priv_info = h.render(100, 28);
+        assert!(!priv_info.contains("L5SuperSecretNodeWif999"));
+        assert!(!priv_info.contains(&txid2));
+        assert!(!priv_info.contains("1FluxIdExample123456"));
+        h.state.set_privacy_mode(false);
+        h.key(KeyCode::Esc);
+        assert!(h.state.fluxnode_info_state.info.is_none());
+        assert!(!h.state.fluxnode_info_state.revealed);
+
+        // 8. Fusion Claim modal displays Gross, Fee, Net Native FLUX, masks in Privacy Mode (L3),
+        // and drops stale quotes for mismatched addresses (L2).
+        h.key(KeyCode::Char('C'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::FusionClaim));
+        let claim_txt = h.render(100, 28);
+        assert!(claim_txt.contains("25.5000 FLUX"));
+        assert!(claim_txt.contains("24.5000 native FLUX"));
+        h.state.set_privacy_mode(true);
+        let claim_priv = h.render(100, 28);
+        assert!(!claim_priv.contains("25.5000 FLUX"));
+        assert!(!claim_priv.contains("24.5000 native FLUX"));
+        h.state.set_privacy_mode(false);
+        // L2: Inject a stale QuoteLoaded for a different address and ensure it is dropped.
+        let _ = h.state.fusion_tx.send(FusionAsyncEvent::QuoteLoaded {
+            address: "t1SomeOtherAddress9999999999999999".to_string(),
+            quote: crate::fusion::FusionPaQuote {
+                address: "t1SomeOtherAddress9999999999999999".to_string(),
+                total_claim_flux: 999.0,
+                total_mining_fees_flux: 0.0,
+                total_swap_fees_flux: 0.0,
+                total_fee_flux: 0.0,
+                total_reward_flux: 999.0,
+                total_claim_zat: 99_900_000_000,
+                total_fee_zat: 0,
+                total_reward_zat: 99_900_000_000,
+                via_tor_or_proxy: false,
+            },
+        });
+        drain_fusion_async_events(&mut h.state);
+        assert_eq!(
+            h.state
+                .fusion_pa_quote
+                .as_ref()
+                .map(|q| q.total_reward_flux),
+            Some(24.5),
+            "L2: stale quote for another address must be discarded"
+        );
+        h.key(KeyCode::Esc);
     }
 }
