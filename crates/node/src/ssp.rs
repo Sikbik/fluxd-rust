@@ -24,7 +24,6 @@ use fluxd_primitives::hash::{hash160, sha256, sha256d};
 use fluxd_primitives::transaction::Transaction;
 use fluxd_script::interpreter::{verify_script, STANDARD_SCRIPT_VERIFY_FLAGS};
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
-use rand::RngCore;
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 use secp256k1::{Message, PublicKey, Scalar, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
@@ -246,9 +245,9 @@ impl ExtendedPrivKey {
     }
 
     pub fn public_key_bytes(&self) -> Result<[u8; 33], String> {
-        let secp = Secp256k1::new();
+        let secp = crate::crypto_rng::randomized_secp();
         let sk = self.secret_key()?;
-        Ok(PublicKey::from_secret_key(&secp, &sk).serialize())
+        Ok(PublicKey::from_secret_key(secp, &sk).serialize())
     }
 
     pub fn to_xpub(&self) -> Result<ExtendedPubKey, String> {
@@ -262,9 +261,9 @@ impl ExtendedPrivKey {
     }
 
     pub fn derive_child(&self, index: u32) -> Result<Self, String> {
-        let secp = Secp256k1::new();
+        let secp = crate::crypto_rng::randomized_secp();
         let parent_sk = self.secret_key()?;
-        let parent_pk = PublicKey::from_secret_key(&secp, &parent_sk).serialize();
+        let parent_pk = PublicKey::from_secret_key(secp, &parent_sk).serialize();
         let fp = hash160(&parent_pk);
 
         let mut data = [0u8; 37];
@@ -528,10 +527,9 @@ pub fn btc_message_hash(message: &str) -> Hash256 {
 /// Signs `message` with standard Bitcoin signed-message compact recoverable ECDSA (base64).
 /// Matches `ssp-wallet/src/lib/relayAuth.ts::signMessage` (`chain = 'btc'`, compressed).
 pub fn sign_btc_message(message: &str, secret: &SecretKey) -> String {
-    let secp = Secp256k1::new();
     let digest = btc_message_hash(message);
     let msg = Message::from_digest(digest);
-    let sig = secp.sign_ecdsa_recoverable(&msg, secret);
+    let sig = crate::crypto_rng::sign_ecdsa_recoverable_hedged_or_rfc6979(&msg, secret);
     let (rec_id, compact) = sig.serialize_compact();
     let header = 27u8 + 4u8 + (rec_id.to_i32() as u8); // compressed key flag (+4)
     let mut out = [0u8; 65];
@@ -627,8 +625,8 @@ pub fn sign_ssp_flux_partial_input(
     }
     let pubkeys = parse_2of2_redeem_script(redeem_script)
         .ok_or_else(|| "redeem script is not a canonical 2-of-2 multisig".to_string())?;
-    let secp = Secp256k1::new();
-    let signer_pk = PublicKey::from_secret_key(&secp, secret_key).serialize();
+    let secp = crate::crypto_rng::randomized_secp();
+    let signer_pk = PublicKey::from_secret_key(secp, secret_key).serialize();
     let slot = if signer_pk == pubkeys[0] {
         0usize
     } else if signer_pk == pubkeys[1] {
@@ -647,7 +645,7 @@ pub fn sign_ssp_flux_partial_input(
     )
     .map_err(|e| format!("failed to compute SSP sighash: {e}"))?;
     let msg = Message::from_digest(sighash);
-    let mut sig = secp.sign_ecdsa(&msg, secret_key);
+    let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
     sig.normalize_s();
     let mut sig_bytes = sig.serialize_der().to_vec();
     sig_bytes.push(SIGHASH_ALL as u8);
@@ -927,11 +925,13 @@ fn is_zero_u32(v: &u32) -> bool {
 
 impl SspVaultState {
     pub fn generate_new(relay_url: Option<&str>) -> Result<Self, String> {
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
-        let state = Self::from_seed(&seed, relay_url);
-        seed.zeroize();
-        state
+        for _ in 0..32 {
+            let seed = crate::crypto_rng::random_array::<32>()?;
+            if let Ok(state) = Self::from_seed(seed.as_ref(), relay_url) {
+                return Ok(state);
+            }
+        }
+        Err("failed to generate valid BIP32 master seed from OS CSPRNG".to_string())
     }
 
     pub fn from_seed(seed: &[u8], relay_url: Option<&str>) -> Result<Self, String> {

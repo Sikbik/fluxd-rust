@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.3] - 2026-12-10 - Wallet Cryptographic Hardening
+
+Version 0.1.3 hardens wallet key generation, signing side-channel resistance, and passphrase strength checks across transparent, shielded, multisig, and Post Quantum vaults.
+
+### Fixed
+
+- **Fail-Closed Wallet Entropy and Zeroization:** Route all transparent key, Sapling seed, Post Quantum seed and preimage, timelock vault, 2-of-2 multisig seed, FluxNode and delegate keypair, wallet encryption key, salt, and nonce draws through checked operating system randomness that rejects entropy errors or degenerate constant-byte outputs, retry rare invalid master scalars cleanly, zeroize temporary secret buffers on every path, and generate Setup Wizard RPC credentials directly from operating system randomness.
+- **Side-Channel Hardened ECDSA Signing:** Randomize the secp256k1 signing context with 256 bits of operating system entropy and blend fresh per-signature operating system randomness into RFC 6979 nonces across wallet spends, signed messages, Post Quantum vaults, timelock vaults, 2-of-2 multisig inputs, air-gapped cold signing, and active FluxNode signing.
+- **Wallet Passphrase Strength Guard:** Reject empty, whitespace-only, shorter than 8-character, or single-repeated-character passphrases in `encryptwallet` and when setting a new passphrase in `walletpassphrasechange` while preserving unlock compatibility for already-encrypted wallets.
+
 ## [0.1.2] - 2026-12-10 - Synced Release Versioning
 
 Version 0.1.2 aligns all workspace package and binary versions with the active release version and enforces version parity automatically.

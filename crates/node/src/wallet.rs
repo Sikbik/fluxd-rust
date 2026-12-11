@@ -3,7 +3,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{
@@ -13,7 +12,6 @@ use bech32::{Bech32, Hrp};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use fluxd_chainstate::state::ChainState;
-use rand::RngCore;
 use sapling_crypto::keys::{NullifierDerivingKey, PreparedIncomingViewingKey};
 use sapling_crypto::note::{ExtractedNoteCommitment, Rseed};
 use sapling_crypto::note_encryption::{
@@ -49,6 +47,7 @@ pub const WALLET_FILE_NAME: &str = "wallet.dat";
 
 pub const WALLET_FILE_VERSION: u32 = 16;
 pub const MAX_KEYPOOL_SIZE: usize = 10_000;
+pub const MIN_WALLET_PASSPHRASE_LEN: usize = 8;
 
 const WALLET_DUMP_EPOCH: &str = "1970-01-01T00:00:00Z";
 const DEFAULT_KEYPOOL_SIZE: usize = 100;
@@ -559,7 +558,8 @@ impl Wallet {
         plaintext: &[u8],
     ) -> Result<String, WalletError> {
         let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        crate::crypto_rng::fill_os_random(&mut nonce)
+            .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
         let cipher = ChaCha20Poly1305::new_from_slice(key)
             .map_err(|_| WalletError::InvalidData("invalid wallet encryption key"))?;
         let mut aad = Vec::with_capacity(aad_label.len() + 16);
@@ -702,14 +702,16 @@ impl Wallet {
         if self.is_encrypted() {
             return Err(WalletError::WalletAlreadyEncrypted);
         }
+        validate_new_wallet_passphrase(passphrase)?;
         let secrets = Zeroizing::new(self.encode_secrets_blob()?);
 
         let (kdf, kek) = new_wallet_kdf(passphrase)?;
-        let mut dek = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(&mut *dek);
+        let dek = crate::crypto_rng::random_array::<32>()
+            .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
         let wrapped_dek = wrap_wallet_dek(self.network, &kek, &dek)?;
         let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        crate::crypto_rng::fill_os_random(&mut nonce)
+            .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
         let ciphertext = encrypt_wallet_secrets(self.network, &dek, &nonce, &secrets)?;
         let new_encrypted = WalletEncryptedSecrets {
             kdf,
@@ -831,6 +833,7 @@ impl Wallet {
         if !self.is_encrypted() {
             return Err(WalletError::WalletNotEncrypted);
         }
+        validate_new_wallet_passphrase(new_passphrase)?;
         self.lock_if_expired();
         let prev = self
             .encrypted_secrets
@@ -879,11 +882,12 @@ impl Wallet {
         )?);
 
         let (new_kdf, new_kek) = new_wallet_kdf(new_passphrase)?;
-        let mut new_dek = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(&mut *new_dek);
+        let new_dek = crate::crypto_rng::random_array::<32>()
+            .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
         let new_wrapped = wrap_wallet_dek(self.network, &new_kek, &new_dek)?;
         let mut new_nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
-        rand::rngs::OsRng.fill_bytes(&mut new_nonce);
+        crate::crypto_rng::fill_os_random(&mut new_nonce)
+            .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
         let new_ciphertext =
             encrypt_wallet_secrets(self.network, &new_dek, &new_nonce, &plaintext)?;
         drop(plaintext);
@@ -1984,15 +1988,14 @@ impl Wallet {
         let mut added_key = false;
         if self.sapling_keys.is_empty() {
             self.require_unlocked()?;
-            let mut rng = rand::rngs::OsRng;
-            let mut seed = Zeroizing::new([0u8; 32]);
-            rng.fill_bytes(&mut *seed);
+            let seed = crate::crypto_rng::random_array::<32>()
+                .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
             let extsk = ExtendedSpendingKey::master(&*seed);
-            let extsk_bytes = extsk.to_bytes();
+            let extsk_bytes = Zeroizing::new(extsk.to_bytes());
             let extfvk = sapling_extfvk_from_extsk(&extsk_bytes)?;
             self.sapling_keys.push(SaplingKeyEntry {
                 extfvk,
-                extsk: Some(extsk_bytes),
+                extsk: Some(*extsk_bytes),
                 next_diversifier_index: [0u8; 11],
             });
             added_key = true;
@@ -2473,7 +2476,8 @@ impl Wallet {
             let digest = signed_message_hash(message);
             let msg = Message::from_digest_slice(&digest)
                 .map_err(|_| WalletError::InvalidData("invalid message digest"))?;
-            let sig = secp().sign_ecdsa_recoverable(&msg, &secret);
+            let sig = crate::crypto_rng::sign_ecdsa_recoverable_hedged(&msg, &secret)
+                .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
             let (rec_id, bytes) = sig.serialize_compact();
             let mut out = [0u8; 65];
             let header = 27u8
@@ -3551,7 +3555,8 @@ impl Wallet {
             if let Some(key) = self.unlocked_key.as_ref() {
                 let plaintext = Zeroizing::new(self.encode_secrets_blob()?);
                 let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
-                rand::rngs::OsRng.fill_bytes(&mut nonce);
+                crate::crypto_rng::fill_os_random(&mut nonce)
+                    .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
                 let ciphertext = encrypt_wallet_secrets(self.network, key, &nonce, &plaintext)?;
                 drop(plaintext);
                 pending_encrypted = Some((nonce, ciphertext.clone()));
@@ -4036,10 +4041,9 @@ fn generate_unique_key_with_set(
     compressed: bool,
     existing_hashes: &mut HashSet<[u8; 20]>,
 ) -> Result<WalletKey, WalletError> {
-    let mut rng = rand::rngs::OsRng;
-    let mut seed = Zeroizing::new([0u8; 32]);
     for _ in 0..100 {
-        rng.fill_bytes(&mut *seed);
+        let seed = crate::crypto_rng::random_array::<32>()
+            .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
         let key = match WalletKey::from_secret(*seed, compressed) {
             Ok(key) => key,
             Err(WalletError::InvalidSecretKey) => continue,
@@ -4051,6 +4055,61 @@ fn generate_unique_key_with_set(
         return Ok(key);
     }
     Err(WalletError::InvalidData("failed to generate secret key"))
+}
+
+fn validate_new_wallet_passphrase(passphrase: &str) -> Result<(), WalletError> {
+    let non_ws_count = passphrase.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws_count < MIN_WALLET_PASSPHRASE_LEN {
+        return Err(WalletError::InvalidData(
+            "wallet passphrase must contain at least 8 non-whitespace characters (16+ characters or a random multi-word passphrase strongly recommended)",
+        ));
+    }
+    let mut non_ws = passphrase.chars().filter(|c| !c.is_whitespace());
+    if let Some(first) = non_ws.next() {
+        if non_ws.all(|c| c == first) {
+            return Err(WalletError::InvalidData(
+                "wallet passphrase must not consist of a single repeated character (use 16+ varied characters or a random multi-word passphrase)",
+            ));
+        }
+    }
+    let normalized = passphrase.trim().to_ascii_lowercase();
+    const WEAK_COMMON: &[&str] = &[
+        "password",
+        "password1",
+        "password123",
+        "pass1234",
+        "qwerty12",
+        "qwerty123",
+        "qwertyuiop",
+        "letmein1",
+        "admin123",
+        "changeme",
+        "welcome1",
+        "flux1234",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "87654321",
+        "987654321",
+        "0987654321",
+        "abcdefgh",
+    ];
+    let is_ascii_monotonic_run = normalized.is_ascii()
+        && normalized.len() >= MIN_WALLET_PASSPHRASE_LEN
+        && (normalized
+            .as_bytes()
+            .windows(2)
+            .all(|w| w[1] == w[0].wrapping_add(1))
+            || normalized
+                .as_bytes()
+                .windows(2)
+                .all(|w| w[0] == w[1].wrapping_add(1)));
+    if WEAK_COMMON.contains(&normalized.as_str()) || is_ascii_monotonic_run {
+        return Err(WalletError::InvalidData(
+            "wallet passphrase is too predictable (avoid common words or simple sequences; use 16+ varied characters or a random multi-word passphrase)",
+        ));
+    }
+    Ok(())
 }
 
 fn wallet_secrets_aad(network: Network) -> Vec<u8> {
@@ -4111,7 +4170,8 @@ fn new_wallet_kdf(passphrase: &str) -> Result<(WalletKdfParams, Zeroizing<[u8; 3
     const PAR: u32 = 1;
 
     let mut salt = [0u8; WALLET_ENCRYPTION_SALT_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
+    crate::crypto_rng::fill_os_random(&mut salt)
+        .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
     let kdf = WalletKdfParams {
         mem_kib: MEM_KIB,
         iters: ITERS,
@@ -4128,7 +4188,8 @@ fn wrap_wallet_dek(
     dek: &[u8; 32],
 ) -> Result<WrappedDek, WalletError> {
     let mut nonce = [0u8; WALLET_ENCRYPTION_NONCE_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    crate::crypto_rng::fill_os_random(&mut nonce)
+        .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
     let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(kek));
     let aad = wallet_dek_wrap_aad(network);
     let ciphertext = cipher
@@ -4403,7 +4464,7 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::i
         .unwrap_or("secret");
     let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut rand_tag = [0u8; 4];
-    rand::rngs::OsRng.fill_bytes(&mut rand_tag);
+    crate::crypto_rng::fill_os_random(&mut rand_tag).map_err(std::io::Error::other)?;
     let tmp = path.with_file_name(format!(
         "{file_name}.tmp.{}.{:02x}{:02x}{:02x}{:02x}.{seq}",
         std::process::id(),
@@ -4475,7 +4536,7 @@ impl StagedPrivateFile {
             .unwrap_or("secret");
         let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut rand_tag = [0u8; 4];
-        rand::rngs::OsRng.fill_bytes(&mut rand_tag);
+        crate::crypto_rng::fill_os_random(&mut rand_tag).map_err(std::io::Error::other)?;
         let tmp = target.with_file_name(format!(
             "{file_name}.stage.{}.{:02x}{:02x}{:02x}{:02x}.{seq}",
             std::process::id(),
@@ -4617,13 +4678,13 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
 }
 
 fn secp() -> &'static Secp256k1<secp256k1::All> {
-    static SECP: OnceLock<Secp256k1<secp256k1::All>> = OnceLock::new();
-    SECP.get_or_init(Secp256k1::new)
+    crate::crypto_rng::randomized_secp()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::RngCore;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_data_dir(prefix: &str) -> PathBuf {
@@ -4878,8 +4939,8 @@ mod tests {
 
         let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
         wallet.refill_keypool(4).expect("refill keypool");
-        wallet.encryptwallet("pass").expect("encrypt");
-        wallet.walletpassphrase("pass", 60).expect("unlock");
+        wallet.encryptwallet("pass-1234").expect("encrypt");
+        wallet.walletpassphrase("pass-1234", 60).expect("unlock");
         // Simulate an already-expired unlock window right before reserving from keypool.
         wallet.unlocked_until = 1;
 
@@ -5141,8 +5202,8 @@ mod tests {
 
         let (sk_a, pk_a) = crate::pq_timelock::generate_fresh_keypair().expect("kp a");
         let (sk_b, pk_b) = crate::pq_timelock::generate_fresh_keypair().expect("kp b");
-        let pre_a = crate::pq_timelock::generate_fresh_preimage();
-        let pre_b = crate::pq_timelock::generate_fresh_preimage();
+        let pre_a = *crate::pq_timelock::generate_fresh_preimage().expect("pre a");
+        let pre_b = *crate::pq_timelock::generate_fresh_preimage().expect("pre b");
         let spec = crate::pq_timelock::build_pq_inheritance_vault_with_secrets(
             &pk_a,
             pre_a,
@@ -5534,6 +5595,60 @@ mod tests {
                 .is_some(),
             "issued address must have a live private key"
         );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn wallet_encrypt_and_passphrase_change_reject_weak_passphrases() {
+        let data_dir = temp_data_dir("fluxd-wallet-weak-pass-test");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let mut wallet = Wallet::load_or_create(&data_dir, Network::Regtest).expect("wallet");
+        for weak in [
+            "",
+            "   ",
+            "        ",
+            "a       ",
+            "short",
+            "1234567",
+            "aaaaaaaa",
+            "a a a a a a a a",
+            "000000000000",
+            "password",
+            "PASSWORD",
+            "12345678",
+            "87654321",
+            "abcdefgh",
+            "qwerty123",
+        ] {
+            assert!(
+                wallet.encryptwallet(weak).is_err(),
+                "encryptwallet must reject weak passphrase {weak:?}"
+            );
+            assert!(!wallet.is_encrypted());
+        }
+
+        wallet
+            .encryptwallet("correct-horse-battery-staple")
+            .expect("strong passphrase succeeds");
+        for weak in ["", "        ", "1234567", "bbbbbbbb"] {
+            assert!(
+                wallet
+                    .walletpassphrasechange("correct-horse-battery-staple", weak)
+                    .is_err(),
+                "walletpassphrasechange must reject weak new passphrase {weak:?}"
+            );
+        }
+        wallet
+            .walletpassphrasechange(
+                "correct-horse-battery-staple",
+                "second-strong-passphrase-2026",
+            )
+            .expect("strong passphrase rotation succeeds");
+        wallet
+            .walletpassphrase("second-strong-passphrase-2026", 60)
+            .expect("unlock with rotated strong passphrase");
 
         let _ = fs::remove_dir_all(&data_dir);
     }

@@ -6541,7 +6541,7 @@ impl SetupWizard {
     }
 
     fn regenerate_auth(&mut self) {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rngs::OsRng;
         let user_suffix: String = (&mut rng)
             .sample_iter(&Alphanumeric)
             .take(6)

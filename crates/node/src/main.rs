@@ -46,6 +46,7 @@ pub mod bip324;
 pub mod bip324_transport;
 mod cli;
 pub mod coin_control;
+pub mod crypto_rng;
 mod dashboard;
 mod db_info;
 pub mod electrum;
