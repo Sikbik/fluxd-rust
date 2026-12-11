@@ -3499,27 +3499,28 @@ impl Wallet {
         // Materialize HD Sapling account 0 (`m/32'/19167'/0'`) at index 0 before appending the
         // imported key so locked `z_getnewaddress` continues deriving from the wallet's HD seed
         // rather than the imported key.
+        let mut import_is_hd_account_zero = false;
         if let Some(seed) = self.hd_seed.as_ref() {
             let hd_extsk = seed
                 .derive_sapling_extsk(0)
                 .map_err(|_| WalletError::InvalidData("HD Sapling ZIP-32 derivation failed"))?;
             let hd_extfvk = sapling_extfvk_from_extsk(&hd_extsk)?;
-            if hd_extfvk != extfvk {
-                if let Some(pos) = self.sapling_keys.iter().position(|e| e.extfvk == hd_extfvk) {
-                    if pos != 0 {
-                        let entry = self.sapling_keys.remove(pos);
-                        self.sapling_keys.insert(0, entry);
-                    }
-                } else {
-                    self.sapling_keys.insert(
-                        0,
-                        SaplingKeyEntry {
-                            extfvk: hd_extfvk,
-                            extsk: Some(*hd_extsk),
-                            next_diversifier_index: [0u8; 11],
-                        },
-                    );
+            if hd_extfvk == extfvk {
+                import_is_hd_account_zero = true;
+            } else if let Some(pos) = self.sapling_keys.iter().position(|e| e.extfvk == hd_extfvk) {
+                if pos != 0 {
+                    let entry = self.sapling_keys.remove(pos);
+                    self.sapling_keys.insert(0, entry);
                 }
+            } else {
+                self.sapling_keys.insert(
+                    0,
+                    SaplingKeyEntry {
+                        extfvk: hd_extfvk,
+                        extsk: Some(*hd_extsk),
+                        next_diversifier_index: [0u8; 11],
+                    },
+                );
             }
         }
         let extfvk_parsed = sapling_crypto::zip32::ExtendedFullViewingKey::read(extfvk.as_slice())
@@ -3529,11 +3530,16 @@ impl Wallet {
         next_index
             .increment()
             .map_err(|_| WalletError::InvalidData("sapling diversifier index overflow"))?;
-        self.sapling_keys.push(SaplingKeyEntry {
+        let new_entry = SaplingKeyEntry {
             extfvk,
             extsk: Some(extsk),
             next_diversifier_index: *next_index.as_bytes(),
-        });
+        };
+        if import_is_hd_account_zero {
+            self.sapling_keys.insert(0, new_entry);
+        } else {
+            self.sapling_keys.push(new_entry);
+        }
 
         if let Err(err) = self.save() {
             self.sapling_keys = prev_sapling_keys;
@@ -8350,10 +8356,21 @@ mod tests {
         for _ in 0..50 {
             let _ = w.generate_new_address(true).unwrap();
         }
+        let expected_cap = 64
+            + (w.keys.len() + w.keypool.len()) * 33
+            + w.sapling_keys.len() * 169
+            + w.hd_seed.as_ref().map_or(0, |s| 80 + s.entropy.len())
+            + w.retired_hd_seeds
+                .iter()
+                .map(|s| 80 + s.entropy.len())
+                .sum::<usize>()
+            + w.keys.len() * 20
+            + 9;
         let blob = w.encode_secrets_blob(true).expect("encode_secrets_blob");
-        assert!(
-            blob.len() <= blob.capacity(),
-            "encode_secrets_blob must fit inside preallocated buffer without reallocating"
+        assert_eq!(
+            blob.capacity(),
+            expected_cap,
+            "encode_secrets_blob must keep its exact preallocated capacity without reallocating"
         );
 
         // Finding 3: On an encrypted HD wallet with zero prior Sapling keys, `import_sapling_extsk`

@@ -1206,6 +1206,14 @@ impl SspVaultState {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
+        #[derive(Deserialize)]
+        struct ConfirmationFlags {
+            #[serde(default)]
+            wk_identity_confirmed: Option<bool>,
+            #[serde(default)]
+            flux_address_confirmed: Option<bool>,
+        }
+
         if !path.exists() {
             return Ok(None);
         }
@@ -1213,21 +1221,15 @@ impl SspVaultState {
             fs::read_to_string(path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?,
         );
-        let raw_val: serde_json::Value =
+        let flags: ConfirmationFlags =
             serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
-        let has_confirmed_field = raw_val
-            .as_object()
-            .is_some_and(|obj| obj.contains_key("wk_identity_confirmed"));
-        let has_flux_confirmed_field = raw_val
-            .as_object()
-            .is_some_and(|obj| obj.contains_key("flux_address_confirmed"));
-        let mut state: Self = serde_json::from_value(raw_val)
-            .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        let mut state: Self =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         // Preserve already-completed Flux pairings saved prior to explicit TOFU confirmation.
-        if !has_confirmed_field && state.key_flux_xpub.is_some() {
+        if flags.wk_identity_confirmed.is_none() && state.key_flux_xpub.is_some() {
             state.wk_identity_confirmed = true;
         }
-        if !has_flux_confirmed_field && state.key_flux_xpub.is_some() {
+        if flags.flux_address_confirmed.is_none() && state.key_flux_xpub.is_some() {
             state.flux_address_confirmed = true;
         }
         Ok(Some(state))

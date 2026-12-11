@@ -1268,8 +1268,10 @@ impl PqVaultStore {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let raw = zeroize::Zeroizing::new(
+            fs::read_to_string(path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?,
+        );
         let state: Self =
             serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
         Ok(Some(state))
