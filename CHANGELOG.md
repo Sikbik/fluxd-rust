@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.2] - 2026-12-11 - PQ HD Alignment, Seed Grid Restore, and Private Key Import UX
+
+Version 0.2.2 adds guarded one-click alignment of empty legacy Post Quantum vaults to the unified 24-word HD seed, upgrades the terminal UI seed restore modal to a numbered word-box grid with Tab navigation and BIP-39 suggestions, adds clickable unlock timeout presets with a no-auto-lock option, and adds a masked terminal UI private key import flow with explicit `wallet.dat` backup warnings and hardened secret zeroization.
+
+### Added
+
+- **Guarded PQ Vault Alignment to Unified HD Seed:** Added `alignpqtohd`, `fluxd-rust pq align-hd`, and an in-app `Align PQ to HD (a)` action in the terminal UI `24-Word Seed (B)` and Post Quantum seed modals that verifies all existing PQ vaults hold 0 FLUX, writes a sealed timestamped backup first, and resets `pq_vault.json` onto the wallet's unified 24-word HD seed.
+- **No-Auto-Lock Wallet Unlock Option and Timeout Presets:** Updated `walletpassphrase` and the terminal UI unlock modal to accept `0` seconds to keep the wallet unlocked until manually locked (`L` or `walletlock`) or process exit, alongside clickable and arrow-adjustable timeout presets (`5m`, `15m`, `1h`, `4h`, `24h`, `Never (0)`) and readable remaining-time labels on the wallet status badge.
+- **Masked Private Key Import with Seed Non-Coverage Warnings:** Added an `Import Key (K)` modal in the Standard Wallet terminal UI supporting transparent WIF and Sapling spending keys with masked input, live network and address validation, mandatory acknowledgment that imported keys are stored only in `wallet.dat` rather than derived from the 24-word recovery seed, distinct `t·imp` and `z·imp` address badges, immediate secret scrubbing on close or lock, integrity-alert import blocking, watch-only to spendable promotion, and hardened zeroization across `importprivkey` and `z_importkey`.
+
+### Updated
+
+- **Numbered Word-Box Grid for Seed Phrase Restore:** Replaced the single-line seed input in the terminal UI `Restore Seed (R)` modal with clickable numbered word boxes (`12`, `15`, `18`, `21`, or `24` words) supporting `Tab`, `Shift+Tab`, `Space`, arrow keys, empty-box `Backspace`, full-phrase multi-word paste, live BIP-39 word validation and unique-prefix autocomplete suggestions, and live checksum and fingerprint previews.
+
 ## [0.2.1] - 2026-12-11 - Legacy Wallet HD Seed Upgrade
 
 Version 0.2.1 adds non-destructive legacy wallet upgrades to a unified 24-word BIP-39 HD seed across the terminal UI, CLI, JSON-RPC, and wallet encryption flow.

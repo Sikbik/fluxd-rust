@@ -4161,9 +4161,56 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             "createpqmultisigvault",
             args.iter().take(2).map(|s| json!(s)).collect(),
         ),
+        "align-hd" => {
+            let mut force_if_funded = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--force-if-funded" => force_if_funded = true,
+                    other => {
+                        return Err(format!(
+                            "unknown option '{other}' (expected: fluxd-rust pq align-hd [--force-if-funded])"
+                        ));
+                    }
+                }
+            }
+            let val = rpc_call(
+                &endpoint,
+                "alignpqtohd",
+                Value::Array(vec![json!(force_if_funded)]),
+            )?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+                );
+                return Ok(());
+            }
+            let fp = val
+                .get("hdFingerprint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let archived = val
+                .get("archivedVaultCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            println!(
+                "{}",
+                green(&format!(
+                    "Post-Quantum Hash Vaults aligned to unified 24-word HD seed (fingerprint {fp})."
+                ))
+            );
+            println!("  Archived old PQ vaults: {archived}");
+            if let Some(bak) = val.get("backupFile").and_then(|v| v.as_str()) {
+                println!(
+                    "  Previous store backup:  {}",
+                    crate::p2p::sanitize_terminal_text(bak)
+                );
+            }
+            return Ok(());
+        }
         other => {
             return Err(format!(
-                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | list [--all] | balance | seed [--new] | recover [seed | --stdin] | inheritance-new --locktime <n> | clawback-new --delay-blocks <n> | timelock-list | timelock-spend <addr> <branch> <dest> | alarms)"
+                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | list [--all] | balance | seed [--new] | align-hd | recover [seed | --stdin] | inheritance-new --locktime <n> | clawback-new --delay-blocks <n> | timelock-list | timelock-spend <addr> <branch> <dest> | alarms)"
             ));
         }
     };

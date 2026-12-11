@@ -647,6 +647,41 @@ pub fn bip39_english_raw() -> &'static str {
     BIP39_ENGLISH_RAW
 }
 
+/// Returns `true` if `word` (trimmed, ASCII lowercase) is in the canonical 2,048-word BIP-39
+/// English wordlist.
+pub fn is_valid_bip39_word(word: &str) -> bool {
+    let lowered = word.trim().to_ascii_lowercase();
+    if lowered.is_empty() || !lowered.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    bip39_wordlist().binary_search(&lowered.as_str()).is_ok()
+}
+
+/// Returns up to `max` canonical BIP-39 English words starting with `prefix` (case-insensitive).
+pub fn bip39_word_suggestions(prefix: &str, max: usize) -> Vec<&'static str> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let lowered = prefix.trim().to_ascii_lowercase();
+    if lowered.is_empty() || !lowered.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    let wordlist = bip39_wordlist();
+    let start = wordlist.partition_point(|&w| w < lowered.as_str());
+    let mut out = Vec::with_capacity(max.min(8));
+    for &word in &wordlist[start..] {
+        if word.starts_with(lowered.as_str()) {
+            out.push(word);
+            if out.len() >= max {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Encodes 16/20/24/28/32-byte (128..=256-bit) entropy into its canonical 12..=24-word BIP-39 English mnemonic.
 pub fn entropy_to_bip39(entropy: &[u8]) -> Result<Vec<&'static str>, String> {
     let (word_count, checksum_bits) = match entropy.len() {
@@ -2325,5 +2360,25 @@ mod tests {
         assert!(PqVaultStore::load_or_create_with_wallet(&dir, &wallet).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bip39_word_lookup_and_prefix_suggestions() {
+        assert!(is_valid_bip39_word("abandon"));
+        assert!(is_valid_bip39_word("ABANDON"));
+        assert!(is_valid_bip39_word("  zoo "));
+        assert!(!is_valid_bip39_word(""));
+        assert!(!is_valid_bip39_word("notabipword"));
+
+        // Exact unique prefix match returns a single word.
+        assert_eq!(bip39_word_suggestions("aband", 5), vec!["abandon"]);
+        // Case-insensitive & capped to max count.
+        let a_words = bip39_word_suggestions("AB", 3);
+        assert_eq!(a_words.len(), 3);
+        assert_eq!(a_words[0], "abandon");
+        assert!(a_words.iter().all(|w| w.starts_with("ab")));
+        // Empty or unknown prefix returns empty suggestions.
+        assert!(bip39_word_suggestions("", 5).is_empty());
+        assert!(bip39_word_suggestions("zzzzz", 5).is_empty());
     }
 }
