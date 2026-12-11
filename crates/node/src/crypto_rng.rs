@@ -120,6 +120,51 @@ pub fn sign_ecdsa_recoverable_hedged_or_rfc6979(
     }
 }
 
+/// Disables OS core dumps (`RLIMIT_CORE = 0`, plus `PR_SET_DUMPABLE = 0` on Linux) so wallet
+/// keys and unlocked secrets in memory cannot be written to disk or piped to crash handlers.
+pub fn disable_core_dumps() {
+    #[cfg(all(
+        unix,
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    {
+        #[repr(C)]
+        struct Rlimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+        // RLIMIT_CORE is 4 on both Linux (all mainstream 64-bit ABIs) and macOS.
+        const RLIMIT_CORE: i32 = 4;
+        extern "C" {
+            fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+        }
+        let zero = Rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `zero` is a valid `repr(C)` `rlimit` struct matching the platform ABI.
+        let rc = unsafe { setrlimit(RLIMIT_CORE, &zero) };
+        if rc != 0 {
+            log_warn!("disable_core_dumps: setrlimit(RLIMIT_CORE, 0) failed (rc={rc})");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // PR_SET_DUMPABLE = 4 on Linux prevents core dumps even when kernel.core_pattern pipes
+        // to an external crash collector (e.g. systemd-coredump) and blocks non-root ptrace.
+        const PR_SET_DUMPABLE: i32 = 4;
+        extern "C" {
+            fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+        }
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` takes only integer flags with no pointers.
+        let rc = unsafe { prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if rc != 0 {
+            log_warn!("disable_core_dumps: prctl(PR_SET_DUMPABLE, 0) failed (rc={rc})");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
