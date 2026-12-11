@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0] - 2026-12-11 - Terminal Navigation and Wallet Dashboard
+
+Version 0.4.0 makes the terminal easier to navigate on laptops and wide displays. Wallet actions now sit beside the balances, addresses and recovery information they affect.
+
+### Updated
+
+- The startup screen shows the Flux logo and current startup step. Press any key to skip it.
+- Local Foot terminals draw the logo, charts, meters and navigation icons in pixels. Throughput charts show the full range of recent peaks. Other terminals keep the character graphics.
+- Slimmer block charts highlight the newest sample. The wallet emphasizes significant digits and keeps all eight decimal places visible.
+- The tab bar keeps all eight names visible at 80 columns. The command palette lists the same destinations in tab order, with shortcuts and a count of matching commands.
+- Monitor shows sync progress and throughput while catching up. Near the tip it shows block intervals, transaction counts and, on wide screens, recent blocks beside live activity.
+- The Standard wallet groups payments, address management and recovery separately. Mobile multisig and hash vaults now show setup instructions before the first key or vault exists.
+- Press `g` on FluxNode to manage wallet collateral, delegates and Fusion rewards. The selected node shows its next step, and the rewards panel keeps the check and claim controls visible at 80 by 24.
+
+### Fixed
+
+- Selecting a visible wallet row keeps it under the pointer. Resizing the terminal avoids a second clear.
+- The Send form shows the public memo warning and byte count together. Privacy Mode also masks the source balance.
+- The command palette keeps an unmatched search open for corrections. In the local node, `/quit` asks for confirmation before shutdown.
+
 ## [0.3.0] - 2026-12-11 - Wallet FluxNode Control and Fusion Parallel Asset Claims
 
 Version 0.3.0 adds SSP-style wallet-integrated FluxNode control and on-demand Fusion Parallel Asset native FLUX claiming across the terminal UI, JSON-RPC, and CLI, removing the need to maintain external `fluxnode.conf` files.

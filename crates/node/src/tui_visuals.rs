@@ -10,7 +10,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
+use ratatui::widgets::{Block, Padding, Paragraph};
 use ratatui::Frame;
 
 const H_PARTIALS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
@@ -389,7 +389,20 @@ pub(crate) struct GradientBarItem {
     pub outlier: bool,
 }
 
-/// High-craft vertical bar chart using 1/8th vertical sub-blocks (`▁▂▃▄▅▆▇█`),
+// Each measurement needs three cells plus a separating space. Keep sampling, sizing
+// and painting on the same stride, including when the last badge has three digits.
+const BAR_W: usize = 3;
+pub(crate) fn bar_capacity(width: u16) -> usize {
+    ((usize::from(width) + 1) / (BAR_W + 1)).max(1)
+}
+
+/// Keep the two ink columns centered under the same height suffix in both renderers.
+pub(crate) fn bar_columns(index: usize) -> std::ops::Range<usize> {
+    let end = index * (BAR_W + 1) + BAR_W;
+    end - 2..end
+}
+
+/// Vertical bar chart using 1/8th vertical sub-blocks (`▁▂▃▄▅▆▇█`),
 /// smooth bottom-to-top emerald/mint or emerald/violet gradient shading, optional outlier
 /// amber highlighting, crisp value badges, and an optional dashed horizontal target guide.
 pub(crate) fn render_gradient_bars(
@@ -407,171 +420,106 @@ pub(crate) fn render_gradient_bars(
     surface_bg: Color,
     mono: bool,
     map_rgb: fn(u8, u8, u8) -> Color,
-) {
+) -> Rect {
     if area.width < 4 || area.height < 3 || items.is_empty() {
-        return;
+        return Rect::default();
     }
 
-    const BAR_W: usize = 2;
-    const GAP_W: usize = 1;
-    let stride = BAR_W + GAP_W;
-    let capacity = ((area.width as usize + GAP_W) / stride).max(1);
+    let capacity = bar_capacity(area.width);
     let shown = &items[items.len().saturating_sub(capacity)..];
     let max_val = max_value.max(1) as f64;
 
-    // Reserve 1 bottom row for x labels and 1 top row for crisp numeric value badges when tall enough.
-    let show_badges = area.height >= 4;
-    let plot_rows = (area.height as usize).saturating_sub(1 + usize::from(show_badges));
-    if plot_rows == 0 {
-        return;
-    }
-    let plot_eighths = plot_rows * 8;
-    let sub_rows = (plot_rows * 2).max(1);
-    let target_row = target_value.and_then(|tv| {
-        let ratio = (tv as f64 / max_val).clamp(0.0, 1.0);
-        let row_from_bottom = ((ratio * plot_rows as f64).round() as usize).saturating_sub(1);
-        if row_from_bottom < plot_rows {
-            Some(plot_rows - 1 - row_from_bottom)
-        } else {
-            None
-        }
-    });
-
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(area.height as usize);
-
-    // Optional top numeric badge row (uses full 3-cell stride so 2- and 3-digit values stay crisp).
-    if show_badges {
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(shown.len());
-        for (idx, item) in shown.iter().enumerate() {
-            let short: String = item.badge.chars().take(3).collect();
-            let is_last = idx + 1 == shown.len();
-            let txt = if is_last {
-                format!("{short:^2}")
-            } else if short.chars().count() >= 3 {
-                short
-            } else {
-                format!("{short:>2} ")
-            };
-            let style = if mono {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else if item.outlier {
-                Style::default()
-                    .fg(map_rgb(
-                        outlier_high_rgb.0,
-                        outlier_high_rgb.1,
-                        outlier_high_rgb.2,
-                    ))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(text_color)
-            };
-            spans.push(Span::styled(txt, style));
-        }
-        lines.push(Line::from(spans));
-    }
-
-    // Plot rows (top-to-bottom), using dual-row `▀` truecolor shading on full cells for
-    // 2x vertical gradient smoothness with zero striping.
-    for row in 0..plot_rows {
-        let row_from_bottom = plot_rows - 1 - row;
-        let row_base_eighths = row_from_bottom * 8;
-        let bot_t = if sub_rows > 1 {
-            (row_from_bottom * 2) as f64 / (sub_rows - 1) as f64
-        } else {
-            1.0
-        };
-        let top_t = if sub_rows > 1 {
-            (row_from_bottom * 2 + 1) as f64 / (sub_rows - 1) as f64
-        } else {
-            1.0
-        };
-        let is_target_row = target_row == Some(row);
-
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(shown.len() * 2);
-        for (idx, item) in shown.iter().enumerate() {
-            if idx > 0 {
-                let gap = if is_target_row { "·" } else { " " };
-                spans.push(Span::styled(
-                    gap,
-                    if mono {
-                        Style::default().add_modifier(Modifier::DIM)
-                    } else {
-                        Style::default().fg(faint_color)
-                    },
-                ));
-            }
-            let ratio = (item.value as f64 / max_val).clamp(0.0, 1.0);
-            let total_e = if item.value == 0 {
-                0
-            } else {
-                ((ratio * plot_eighths as f64).round() as usize).clamp(1, plot_eighths)
-            };
-            let cell_e = total_e.saturating_sub(row_base_eighths).min(8);
-            if cell_e == 0 {
-                let empty = if is_target_row { "··" } else { "  " };
-                spans.push(Span::styled(
-                    empty,
-                    if mono {
-                        Style::default().add_modifier(Modifier::DIM)
-                    } else {
-                        Style::default().fg(faint_color)
-                    },
-                ));
-            } else if mono {
-                spans.push(Span::raw(V_PARTIALS[cell_e].repeat(BAR_W)));
-            } else {
-                let (lo, hi) = if item.outlier {
-                    (outlier_low_rgb, outlier_high_rgb)
-                } else {
-                    (low_rgb, high_rgb)
-                };
-                if cell_e == 8 {
-                    let top_col = lerp_color(lo, hi, top_t, map_rgb);
-                    let bot_col = lerp_color(lo, hi, bot_t, map_rgb);
-                    spans.push(Span::styled(
-                        "▀".repeat(BAR_W),
-                        Style::default().fg(top_col).bg(bot_col),
-                    ));
-                } else {
-                    let mid_t = bot_t + (top_t - bot_t) * (cell_e as f64 / 8.0);
-                    let color = lerp_color(lo, hi, mid_t, map_rgb);
-                    spans.push(Span::styled(
-                        V_PARTIALS[cell_e].repeat(BAR_W),
-                        Style::default().fg(color).bg(surface_bg),
-                    ));
-                }
-            }
-        }
-        lines.push(Line::from(spans));
-    }
-
-    // Bottom X label row (2-char suffix aligned directly under each sleek 2-wide pillar).
-    let mut lbl_spans: Vec<Span<'static>> = Vec::with_capacity(shown.len());
-    for (idx, item) in shown.iter().enumerate() {
-        let short: String = item.label.chars().take(2).collect();
-        let is_last = idx + 1 == shown.len();
-        let lbl = if is_last {
-            format!("{short:>2}")
-        } else {
-            format!("{short:>2} ")
-        };
-        lbl_spans.push(Span::styled(
-            lbl,
-            if mono {
-                Style::default().add_modifier(Modifier::DIM)
-            } else {
-                Style::default().fg(faint_color)
-            },
-        ));
-    }
-    lines.push(Line::from(lbl_spans));
-
-    let bg_style = if mono {
-        Style::default()
+    let badge_row = area.height >= 4;
+    let plot_h = area.height - 1 - u16::from(badge_row);
+    let plot_y = area.y + u16::from(badge_row);
+    let used = (shown.len() * (BAR_W + 1) - 1) as u16;
+    let start = area.x + (area.width - used) / 2;
+    let label_y = area.bottom() - 1;
+    let subdued = if mono {
+        Style::default().add_modifier(Modifier::DIM)
     } else {
-        Style::default().bg(surface_bg)
+        Style::default().fg(faint_color)
     };
-    frame.render_widget(Paragraph::new(lines).style(bg_style), area);
+
+    // A single dotted time reference. Nothing is drawn above the tallest
+    // observation or outside the plot when data is sparse.
+    if let Some(goal) = target_value.filter(|&goal| goal <= max_value && goal > 0) {
+        let height = (goal as f64 / max_val * f64::from(plot_h)).round() as u16;
+        let y = label_y - height.clamp(1, plot_h);
+        for x in (start..start + used).step_by(2) {
+            frame.buffer_mut()[(x, y)]
+                .set_symbol("·")
+                .set_style(subdued);
+        }
+    }
+
+    for (idx, item) in shown.iter().enumerate() {
+        let x = start + (idx * (BAR_W + 1)) as u16;
+        let newest = idx + 1 == shown.len();
+        let (lo, hi) = if item.outlier {
+            (outlier_low_rgb, outlier_high_rgb)
+        } else {
+            (low_rgb, high_rgb)
+        };
+        let peak = if mono {
+            Color::Reset
+        } else {
+            map_rgb(hi.0, hi.1, hi.2)
+        };
+        let emphasis = Style::default().fg(peak).add_modifier(Modifier::BOLD);
+        let badge = if newest || item.outlier {
+            emphasis
+        } else {
+            Style::default().fg(text_color)
+        };
+        let buf = frame.buffer_mut();
+        if badge_row {
+            buf.set_stringn(x, area.y, format!("{:>3}", item.badge), BAR_W, badge);
+        }
+        buf.set_stringn(
+            x,
+            label_y,
+            format!("{:>3}", item.label),
+            BAR_W,
+            if newest { emphasis } else { subdued },
+        );
+        if item.value == 0 {
+            continue;
+        }
+        // Two ink columns under a three-digit measurement. Keep the center
+        // line aligned to the two-digit height suffix. A fine bright cap
+        // separates the exact value from the quieter fill below it.
+        let ratio = (item.value as f64 / max_val).min(1.);
+        let eighths = ((ratio * f64::from(plot_h) * 8.).round() as usize).max(1);
+        let dark = (lo.0 / 2, lo.1 / 2, lo.2 / 2);
+        let fill = |e: usize| lerp_color(dark, hi, 0.76 * e as f64 / eighths as f64, map_rgb);
+        for row in 0..eighths.div_ceil(8) {
+            let y = plot_y + plot_h - row as u16 - 1;
+            let left = eighths - row * 8;
+            let (symbol, style) = if mono {
+                // A bar replaces the guide, including its dim attribute.
+                (
+                    V_PARTIALS[left.min(8)],
+                    Style::default().remove_modifier(Modifier::DIM),
+                )
+            } else if left < 8 {
+                (V_PARTIALS[left], Style::default().fg(peak).bg(surface_bg))
+            } else if left == 8 {
+                ("▔", Style::default().fg(peak).bg(fill(row * 8 + 4)))
+            } else {
+                (
+                    "▀",
+                    Style::default().fg(fill(row * 8 + 6)).bg(fill(row * 8 + 2)),
+                )
+            };
+            for column in bar_columns(idx) {
+                buf[(start + column as u16, y)]
+                    .set_symbol(symbol)
+                    .set_style(style);
+            }
+        }
+    }
+    Rect::new(start, plot_y, used, plot_h)
 }
 
 /// Renders one elevated obsidian KPI tile whose border lights up on mouse hover.
@@ -582,7 +530,7 @@ pub(crate) fn render_kpi_tile(
     hero_value: String,
     secondary: Line<'static>,
     accent: Color,
-    border: Color,
+    muted: Color,
     surface: Color,
     hovered_surface: Color,
     text_color: Color,
@@ -593,54 +541,33 @@ pub(crate) fn render_kpi_tile(
         return;
     }
     let bg = if hovered { hovered_surface } else { surface };
-    let border_col = if hovered { accent } else { border };
+    // The last row is the gutter, so neighboring tiles never touch the charts.
+    let area = Rect::new(area.x, area.y, area.width, 3);
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(if mono {
-            if hovered {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().add_modifier(Modifier::DIM)
-            }
-        } else {
-            Style::default().fg(border_col).bg(bg)
-        })
-        .padding(Padding::horizontal(1))
-        .style(if mono {
-            Style::default()
-        } else {
-            Style::default().fg(text_color).bg(bg)
-        })
-        .title(Line::from(vec![
-            Span::styled(
-                if hovered { " ◆ " } else { " ▍" },
-                if mono {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(accent).bg(bg)
-                },
-            ),
-            Span::styled(
-                format!("{title} "),
-                if mono {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                        .fg(if hovered { accent } else { text_color })
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD)
-                },
-            ),
-        ]));
-
+        .padding(Padding::horizontal(2))
+        .style(Style::default().fg(text_color).bg(bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
-    let mut lines = Vec::with_capacity(2);
+    let mut lines = Vec::with_capacity(3);
+    let title_style = if mono {
+        Style::default().add_modifier(if hovered {
+            Modifier::REVERSED
+        } else {
+            Modifier::UNDERLINED
+        })
+    } else {
+        Style::default().fg(if hovered { accent } else { muted })
+    };
+    let pad = usize::from(inner.width).saturating_sub(Span::raw(title).width() + 1);
+    lines.push(Line::from(vec![
+        Span::styled(title.to_owned(), title_style),
+        Span::raw(" ".repeat(pad)),
+        Span::styled("↗", title_style),
+    ]));
     lines.push(Line::from(Span::styled(
         hero_value,
         if mono {
@@ -649,7 +576,7 @@ pub(crate) fn render_kpi_tile(
             Style::default().fg(accent).add_modifier(Modifier::BOLD)
         },
     )));
-    if inner.height >= 2 {
+    if inner.height >= 3 {
         lines.push(secondary);
     }
 
@@ -659,9 +586,16 @@ pub(crate) fn render_kpi_tile(
         Style::default().fg(text_color).bg(bg)
     };
     frame.render_widget(Paragraph::new(lines).style(body_style), inner);
+    if hovered && !mono {
+        let stripe = Rect::new(area.x, area.y, 1, 3);
+        frame.render_widget(
+            Paragraph::new("▏\n▏\n▏").style(Style::default().fg(accent)),
+            stripe,
+        );
+    }
 }
 
-fn resample_linear(values: &[f64], target_len: usize) -> Vec<f64> {
+pub(crate) fn resample_linear(values: &[f64], target_len: usize) -> Vec<f64> {
     if target_len == 0 {
         return Vec::new();
     }
@@ -807,30 +741,43 @@ mod tests {
         ];
         let backend = TestBackend::new(30, 8);
         let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal
-            .draw(|f| {
-                render_gradient_bars(
-                    f,
-                    Rect::new(0, 0, 30, 8),
-                    &items,
-                    100,
-                    Some(30),
-                    (16, 132, 98),
-                    (78, 248, 194),
-                    (180, 120, 22),
-                    (251, 191, 36),
-                    Color::Rgb(232, 244, 242),
-                    Color::Rgb(68, 96, 98),
-                    Color::Rgb(11, 18, 22),
-                    false,
-                    Color::Rgb,
-                );
-            })
-            .expect("draw gradient bars");
-        let buf = terminal.backend().buffer();
-        let text: String = (0..8)
-            .flat_map(|y| (0..30).map(move |x| buf[(x, y)].symbol()))
-            .collect();
-        assert!(text.contains("81") && text.contains("82") && text.contains("83"));
+        for mono in [false, true] {
+            terminal
+                .draw(|f| {
+                    render_gradient_bars(
+                        f,
+                        Rect::new(0, 0, 30, 8),
+                        &items,
+                        100,
+                        Some(30),
+                        (16, 132, 98),
+                        (78, 248, 194),
+                        (180, 120, 22),
+                        (251, 191, 36),
+                        Color::Rgb(232, 244, 242),
+                        Color::Rgb(68, 96, 98),
+                        Color::Rgb(11, 18, 22),
+                        mono,
+                        Color::Rgb,
+                    );
+                })
+                .expect("draw gradient bars");
+            let buf = terminal.backend().buffer();
+            let text: String = (0..8)
+                .flat_map(|y| (0..30).map(move |x| buf[(x, y)].symbol()))
+                .collect();
+            assert!(text.contains("81") && text.contains("82") && text.contains("83"));
+            if mono {
+                assert!(buf
+                    .content
+                    .iter()
+                    .any(|c| c.symbol() == "·" && c.modifier.contains(Modifier::DIM)));
+                assert!(buf
+                    .content
+                    .iter()
+                    .filter(|c| c.symbol() == "█")
+                    .all(|c| !c.modifier.contains(Modifier::DIM)));
+            }
+        }
     }
 }
