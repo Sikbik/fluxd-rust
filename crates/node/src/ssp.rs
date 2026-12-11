@@ -754,6 +754,114 @@ impl Drop for PqVaultRecord {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SspPendingTxProposal {
+    /// Expected spent outpoints `(display_txid_hex, vout)` in exact input order.
+    pub inputs: Vec<(String, u32)>,
+    /// Expected outputs `(value_zat, script_pubkey_hex)` in exact output order.
+    pub outputs: Vec<(i64, String)>,
+    pub version: i32,
+    pub f_overwintered: bool,
+    pub version_group_id: u32,
+    pub lock_time: u32,
+    pub expiry_height: u32,
+    pub created_at: u64,
+}
+
+impl SspPendingTxProposal {
+    pub fn from_transaction(tx: &Transaction, created_at: u64) -> Self {
+        let inputs = tx
+            .vin
+            .iter()
+            .map(|vin| {
+                (
+                    crate::stats::hash256_to_hex(&vin.prevout.hash),
+                    vin.prevout.index,
+                )
+            })
+            .collect();
+        let outputs = tx
+            .vout
+            .iter()
+            .map(|vout| (vout.value, hex_encode(&vout.script_pubkey)))
+            .collect();
+        Self {
+            inputs,
+            outputs,
+            version: tx.version,
+            f_overwintered: tx.f_overwintered,
+            version_group_id: tx.version_group_id,
+            lock_time: tx.lock_time,
+            expiry_height: tx.expiry_height,
+            created_at,
+        }
+    }
+
+    /// Verifies that a relay-returned signed raw transaction matches the exact locally built
+    /// inputs, outputs, and header parameters of this pending proposal before broadcast.
+    pub fn verify_signed_raw_tx(&self, raw_tx: &[u8]) -> Result<Transaction, String> {
+        let tx = Transaction::consensus_decode(raw_tx)
+            .map_err(|err| format!("relay returned invalid signed transaction bytes: {err:?}"))?;
+        if tx.version != self.version
+            || tx.f_overwintered != self.f_overwintered
+            || tx.version_group_id != self.version_group_id
+            || tx.lock_time != self.lock_time
+            || tx.expiry_height != self.expiry_height
+        {
+            return Err(
+                "relay signed transaction header fields do not match pending local proposal"
+                    .to_string(),
+            );
+        }
+        if tx.value_balance != 0
+            || !tx.shielded_spends.is_empty()
+            || !tx.shielded_outputs.is_empty()
+            || !tx.join_splits.is_empty()
+            || tx.fluxnode.is_some()
+        {
+            return Err(
+                "relay signed transaction contains unexpected shielded or fluxnode fields"
+                    .to_string(),
+            );
+        }
+        if tx.vin.len() != self.inputs.len() {
+            return Err(format!(
+                "relay signed transaction input count ({}) does not match pending local proposal ({})",
+                tx.vin.len(),
+                self.inputs.len()
+            ));
+        }
+        for (idx, (vin, (exp_txid, exp_vout))) in tx.vin.iter().zip(self.inputs.iter()).enumerate()
+        {
+            let got_txid = crate::stats::hash256_to_hex(&vin.prevout.hash);
+            if !got_txid.eq_ignore_ascii_case(exp_txid) || vin.prevout.index != *exp_vout {
+                return Err(format!(
+                    "relay signed transaction input #{idx} ({got_txid}:{}) does not match pending local proposal ({exp_txid}:{exp_vout})",
+                    vin.prevout.index
+                ));
+            }
+        }
+        if tx.vout.len() != self.outputs.len() {
+            return Err(format!(
+                "relay signed transaction output count ({}) does not match pending local proposal ({})",
+                tx.vout.len(),
+                self.outputs.len()
+            ));
+        }
+        for (idx, (vout, (exp_value, exp_spk))) in
+            tx.vout.iter().zip(self.outputs.iter()).enumerate()
+        {
+            let got_spk = hex_encode(&vout.script_pubkey);
+            if vout.value != *exp_value || !got_spk.eq_ignore_ascii_case(exp_spk) {
+                return Err(format!(
+                    "relay signed transaction output #{idx} does not match pending local proposal (value or destination script mismatch)"
+                ));
+            }
+        }
+        Ok(tx)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SspVaultState {
     /// Hex-encoded 32-byte master seed for BIP 48 SSP derivation.
@@ -779,6 +887,14 @@ pub struct SspVaultState {
     /// confirmed after initial relay TOFU pairing).
     #[serde(default)]
     pub wk_identity_confirmed: bool,
+    /// Whether the operator has verified the derived Flux 2-of-2 address #0 out-of-band against
+    /// SSP Key (true for manual xpub pairing or explicitly confirmed relay Pass-2 pairing; false
+    /// until confirmed after Pass-2 relay Flux sync).
+    #[serde(default)]
+    pub flux_address_confirmed: bool,
+    /// Locally constructed pending SSP transaction proposal awaiting relay cosign approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_tx_proposal: Option<SspPendingTxProposal>,
     /// Next Flux receive address index (`m/48'/19167'/0'/0'/0/{idx}`).
     pub next_receive_index: u32,
     /// Next Flux change address index (`m/48'/19167'/0'/0'/1/{idx}`).
@@ -843,6 +959,8 @@ impl SspVaultState {
             wk_identity: None,
             wk_witness_script_hex: None,
             wk_identity_confirmed: false,
+            flux_address_confirmed: false,
+            pending_tx_proposal: None,
             next_receive_index: 1,
             next_change_index: 0,
             next_pq_single_index: 0,
@@ -875,11 +993,17 @@ impl SspVaultState {
         let has_confirmed_field = raw_val
             .as_object()
             .is_some_and(|obj| obj.contains_key("wk_identity_confirmed"));
+        let has_flux_confirmed_field = raw_val
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("flux_address_confirmed"));
         let mut state: Self = serde_json::from_value(raw_val)
             .map_err(|e| format!("invalid {}: {e}", path.display()))?;
         // Preserve already-completed Flux pairings saved prior to explicit TOFU confirmation.
         if !has_confirmed_field && state.key_flux_xpub.is_some() {
             state.wk_identity_confirmed = true;
+        }
+        if !has_flux_confirmed_field && state.key_flux_xpub.is_some() {
+            state.flux_address_confirmed = true;
         }
         Ok(Some(state))
     }
@@ -1083,8 +1207,20 @@ impl SspVaultState {
         self.is_paired_identity() && self.wk_identity_confirmed
     }
 
+    pub fn is_flux_address_confirmed(&self) -> bool {
+        self.key_flux_xpub.is_some() && self.flux_address_confirmed
+    }
+
+    pub fn is_awaiting_flux_confirmation(&self) -> bool {
+        self.key_flux_xpub.is_some()
+            && !self.flux_address_confirmed
+            && (!self.is_paired_identity() || self.wk_identity_confirmed)
+    }
+
     pub fn is_paired_flux(&self) -> bool {
-        self.key_flux_xpub.is_some() && (!self.is_paired_identity() || self.wk_identity_confirmed)
+        self.key_flux_xpub.is_some()
+            && self.flux_address_confirmed
+            && (!self.is_paired_identity() || self.wk_identity_confirmed)
     }
 
     /// QR payload for SSP Key mobile app initial identity pairing (`btc:<wallet_btc_xpub>`).
@@ -1154,11 +1290,26 @@ impl SspVaultState {
         self.wk_identity = None;
         self.wk_witness_script_hex = None;
         self.wk_identity_confirmed = false;
+        self.flux_address_confirmed = false;
         Ok(())
     }
 
-    /// Records the mobile SSP Key's Flux `xpub` and returns address #0 (`t3...`).
+    /// Records a directly provided/verified mobile SSP Key Flux `xpub`, marks it confirmed, and
+    /// returns address #0 (`t3...`).
     pub fn pair_flux_key_xpub(
+        &mut self,
+        key_flux_xpub_str: &str,
+        network: Network,
+    ) -> Result<SspFluxAddress, String> {
+        let addr0 = self.pair_flux_key_xpub_tofu(key_flux_xpub_str, network)?;
+        self.flux_address_confirmed = true;
+        Ok(addr0)
+    }
+
+    /// Records a relay-learned mobile SSP Key Flux `xpub` (TOFU) without marking it confirmed;
+    /// the operator must verify Flux 2-of-2 address #0 against SSP Key before receiving or
+    /// spending funds.
+    pub fn pair_flux_key_xpub_tofu(
         &mut self,
         key_flux_xpub_str: &str,
         network: Network,
@@ -1167,19 +1318,76 @@ impl SspVaultState {
         let k_xpub = ExtendedPubKey::from_base58(key_flux_xpub_str)?;
         let addr0 = derive_ssp_flux_address(&w_xpub, &k_xpub, 0, 0, network)?;
         self.key_flux_xpub = Some(k_xpub.to_base58());
+        self.flux_address_confirmed = false;
         if self.next_receive_index == 0 {
             self.next_receive_index = 1;
         }
         Ok(addr0)
     }
 
+    /// Derives Flux 2-of-2 address #0 whenever `key_flux_xpub` is present (including while
+    /// awaiting operator confirmation after Pass-2 relay sync).
+    pub fn pending_flux_address_0(
+        &self,
+        network: Network,
+    ) -> Result<Option<SspFluxAddress>, String> {
+        let Some(k_str) = self.key_flux_xpub.as_deref() else {
+            return Ok(None);
+        };
+        let w_xpub = ExtendedPubKey::from_base58(&self.wallet_flux_xpub)?;
+        let k_xpub = ExtendedPubKey::from_base58(k_str)?;
+        derive_ssp_flux_address(&w_xpub, &k_xpub, 0, 0, network).map(Some)
+    }
+
+    /// Marks the currently paired Flux 2-of-2 address #0 as verified by the operator.
+    /// If `expected_address` is supplied, requires exact match before confirming.
+    pub fn confirm_flux_address(
+        &mut self,
+        expected_address: Option<&str>,
+        network: Network,
+    ) -> Result<SspFluxAddress, String> {
+        let Some(addr0) = self.pending_flux_address_0(network)? else {
+            return Err("SSP Flux cosigner is not paired yet".to_string());
+        };
+        if let Some(expected) = expected_address.map(str::trim).filter(|s| !s.is_empty()) {
+            if expected != addr0.address {
+                return Err(format!(
+                    "SSP Flux address #0 mismatch (expected {}, got {expected})",
+                    addr0.address
+                ));
+            }
+        }
+        self.flux_address_confirmed = true;
+        Ok(addr0)
+    }
+
+    /// Rejects and clears an unconfirmed relay Flux Pass-2 pairing without clearing the already
+    /// confirmed BTC identity pairing. Refuses to wipe an already-confirmed Flux pairing.
+    pub fn reject_unconfirmed_flux_pairing(&mut self) -> Result<(), String> {
+        if self.key_flux_xpub.is_none() {
+            return Err("no pending SSP Flux pairing to reject".to_string());
+        }
+        if self.flux_address_confirmed {
+            return Err(
+                "SSP Flux address is already confirmed; refusing to clear confirmed pairing"
+                    .to_string(),
+            );
+        }
+        self.key_flux_xpub = None;
+        self.flux_address_confirmed = false;
+        Ok(())
+    }
+
     /// Derives all currently allocated Flux 2-of-2 receive addresses (`0..next_receive_index`).
-    /// Returns empty until `wk_identity_confirmed` is verified when a BTC identity is paired.
+    /// Returns empty until both `wk_identity_confirmed` (when BTC identity is paired) and
+    /// `flux_address_confirmed` are verified.
     pub fn derive_flux_receive_addresses(
         &self,
         network: Network,
     ) -> Result<Vec<SspFluxAddress>, String> {
-        if self.is_paired_identity() && !self.wk_identity_confirmed {
+        if (self.is_paired_identity() && !self.wk_identity_confirmed)
+            || !self.flux_address_confirmed
+        {
             return Ok(Vec::new());
         }
         let Some(k_str) = self.key_flux_xpub.as_deref() else {
@@ -1489,5 +1697,66 @@ mod tests {
         assert_eq!(state.master_seed_hex, orig_seed);
         assert_eq!(state.pq_vaults[0].preimages_hex, vec![pre1]);
         assert_eq!(state.pq_vaults[1].preimages_hex, vec![pre2, pre3]);
+    }
+
+    #[test]
+    fn ssp_pending_proposal_verifies_exact_tx_and_rejects_relay_substitution() {
+        let mut tx = Transaction {
+            f_overwintered: true,
+            version: 4,
+            version_group_id: SAPLING_VERSION_GROUP_ID,
+            vin: vec![TxIn {
+                prevout: OutPoint {
+                    hash: [0x12; 32],
+                    index: 1,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+            }],
+            vout: vec![TxOut {
+                value: 50_000_000,
+                script_pubkey: vec![0x76, 0xa9, 0x14, 1, 2, 3],
+            }],
+            lock_time: 0,
+            expiry_height: 2_050_000,
+            value_balance: 0,
+            shielded_spends: Vec::new(),
+            shielded_outputs: Vec::new(),
+            join_splits: Vec::new(),
+            join_split_pub_key: [0u8; 32],
+            join_split_sig: [0u8; 64],
+            binding_sig: [0u8; 64],
+            fluxnode: None,
+        };
+        let proposal = SspPendingTxProposal::from_transaction(&tx, 1_750_000_000);
+
+        // Adding scriptSig (completing cosignature) keeps inputs & outputs identical -> passes!
+        tx.vin[0].script_sig = vec![0x00, 0x01, 0xaa];
+        let signed_bytes = tx.consensus_encode().unwrap();
+        assert!(proposal.verify_signed_raw_tx(&signed_bytes).is_ok());
+
+        // Substituting destination scriptPubKey MUST be rejected (C-L16).
+        let mut bad_dest = tx.clone();
+        bad_dest.vout[0].script_pubkey = vec![0x76, 0xa9, 0x14, 9, 9, 9];
+        assert!(proposal
+            .verify_signed_raw_tx(&bad_dest.consensus_encode().unwrap())
+            .is_err());
+
+        // Modifying output amount MUST be rejected.
+        let mut bad_val = tx.clone();
+        bad_val.vout[0].value -= 1;
+        assert!(proposal
+            .verify_signed_raw_tx(&bad_val.consensus_encode().unwrap())
+            .is_err());
+
+        // Injecting an extra input or output MUST be rejected.
+        let mut extra_out = tx.clone();
+        extra_out.vout.push(TxOut {
+            value: 1_000,
+            script_pubkey: vec![0x6a],
+        });
+        assert!(proposal
+            .verify_signed_raw_tx(&extra_out.consensus_encode().unwrap())
+            .is_err());
     }
 }

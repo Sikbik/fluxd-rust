@@ -6,8 +6,8 @@
 //!   and optionally standalone (`--esplora-addr`)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use fluxd_chainstate::state::ChainState;
@@ -60,9 +60,14 @@ const MAX_PENDING_SUBSCRIPTION_TXS: usize = 256;
 const MAX_PENDING_SUBSCRIPTION_BLOCKS: usize = 32;
 
 pub const MAX_BLOCK_HEADERS_COUNT: usize = 2016;
+pub const MAX_BLOCK_HEADERS_RAW_BYTES: usize = 256 * 1024;
+pub const MAX_ELECTRUM_BATCH_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_HEADER_CP_HEIGHT: i32 = 100_000;
 pub const HEADER_CP_CACHE_MAX_ENTRIES: usize = 16;
 pub const HEADER_CP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CONCURRENT_CP_TREE_BUILDS: usize = 2;
+const HEADER_CP_BUILD_BUDGET_MAX: f64 = 400_000.0;
+const HEADER_CP_BUILD_BUDGET_REFILL_PER_SEC: f64 = 100_000.0;
 const TOUCHED_SCRIPTHASH_CACHE_CAPACITY: usize = 64;
 
 pub const MAX_ESPLORA_HEADER_BYTES: usize = 8192;
@@ -72,6 +77,8 @@ pub const MAX_ESPLORA_CONNS_PER_IP: usize = 16;
 pub const ESPLORA_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_ESPLORA_ADDRESS_CONFIRMED_TXS: usize = 25;
 pub const MAX_ESPLORA_ADDRESS_MEMPOOL_TXS: usize = 50;
+pub const MAX_ESPLORA_TX_BLOCK_READS: usize = 16;
+pub const MAX_ESPLORA_ADDRESS_TXS_BLOCK_READS: usize = 32;
 const MAX_FEE_HISTOGRAM_BINS: usize = 64;
 const MAX_PREVOUT_LOOKUPS_PER_TX: usize = 256;
 
@@ -144,23 +151,127 @@ impl CachedHeaderMerkleTree {
     }
 }
 
-#[derive(Default)]
+struct InFlightCpBuild {
+    result: Mutex<Option<Result<Arc<CachedHeaderMerkleTree>, String>>>,
+    done_cv: Condvar,
+}
+
+impl InFlightCpBuild {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, res: Result<Arc<CachedHeaderMerkleTree>, String>) {
+        if let Ok(mut guard) = self.result.lock() {
+            if guard.is_none() {
+                *guard = Some(res);
+                self.done_cv.notify_all();
+            }
+        }
+    }
+
+    fn wait(&self) -> Result<Arc<CachedHeaderMerkleTree>, String> {
+        let mut guard = self
+            .result
+            .lock()
+            .map_err(|_| "header checkpoint in-flight lock poisoned".to_string())?;
+        while guard.is_none() {
+            guard = self
+                .done_cv
+                .wait(guard)
+                .map_err(|_| "header checkpoint in-flight wait poisoned".to_string())?;
+        }
+        guard
+            .clone()
+            .unwrap_or_else(|| Err("header checkpoint build missing result".to_string()))
+    }
+}
+
 struct HeaderCheckpointCacheInner {
     entries: HashMap<(i32, Hash256), (u64, Arc<CachedHeaderMerkleTree>)>,
+    in_flight: HashMap<(i32, Hash256), Arc<InFlightCpBuild>>,
+    active_builds: usize,
+    build_budget: CostBucket,
     total_bytes: usize,
     clock: u64,
     #[cfg(test)]
     hits: u64,
     #[cfg(test)]
     misses: u64,
+    #[cfg(test)]
+    builds: u64,
+}
+
+impl Default for HeaderCheckpointCacheInner {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+            active_builds: 0,
+            build_budget: CostBucket::new_at(
+                HEADER_CP_BUILD_BUDGET_MAX,
+                HEADER_CP_BUILD_BUDGET_REFILL_PER_SEC,
+                Instant::now(),
+            ),
+            total_bytes: 0,
+            clock: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            builds: 0,
+        }
+    }
+}
+
+enum CpCacheLookup {
+    Hit(Arc<CachedHeaderMerkleTree>),
+    Wait(Arc<InFlightCpBuild>),
+    Build(Arc<InFlightCpBuild>),
+}
+
+struct CpBuildGuard<'a> {
+    cache: &'a HeaderCheckpointCache,
+    key: (i32, Hash256),
+    flight: Arc<InFlightCpBuild>,
+    completed: bool,
+}
+
+impl<'a> CpBuildGuard<'a> {
+    fn finish(mut self, res: Result<Arc<CachedHeaderMerkleTree>, String>) {
+        self.flight.complete(res);
+        self.completed = true;
+    }
+}
+
+impl Drop for CpBuildGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.flight
+                .complete(Err("header checkpoint build aborted".to_string()));
+        }
+        if let Ok(mut guard) = self.cache.inner.lock() {
+            guard.in_flight.remove(&self.key);
+            guard.active_builds = guard.active_builds.saturating_sub(1);
+            self.cache.slot_cv.notify_all();
+        }
+    }
 }
 
 /// Bounded LRU cache for Electrum `cp_height` header merkle trees, keyed by
 /// `(cp_height, tip_hash)` so tip changes and reorgs invalidate stale entries automatically.
+/// Deduplicates concurrent builds of the same key (single-flight) and bounds concurrent and
+/// sustained uncached tree builds so cycling `cp_height` cannot thrash the cache or blocking pool.
 pub struct HeaderCheckpointCache {
     max_entries: usize,
     max_bytes: usize,
+    max_concurrent_builds: usize,
     inner: Mutex<HeaderCheckpointCacheInner>,
+    slot_cv: Condvar,
 }
 
 impl Default for HeaderCheckpointCache {
@@ -171,13 +282,40 @@ impl Default for HeaderCheckpointCache {
 
 impl HeaderCheckpointCache {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self::new_with_limits(
+            max_entries,
+            max_bytes,
+            MAX_CONCURRENT_CP_TREE_BUILDS,
+            HEADER_CP_BUILD_BUDGET_MAX,
+            HEADER_CP_BUILD_BUDGET_REFILL_PER_SEC,
+        )
+    }
+
+    pub(crate) fn new_with_limits(
+        max_entries: usize,
+        max_bytes: usize,
+        max_concurrent_builds: usize,
+        build_budget_max: f64,
+        build_budget_refill_per_sec: f64,
+    ) -> Self {
+        let inner = HeaderCheckpointCacheInner {
+            build_budget: CostBucket::new_at(
+                build_budget_max,
+                build_budget_refill_per_sec,
+                Instant::now(),
+            ),
+            ..Default::default()
+        };
         Self {
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(32),
-            inner: Mutex::new(HeaderCheckpointCacheInner::default()),
+            max_concurrent_builds: max_concurrent_builds.max(1),
+            inner: Mutex::new(inner),
+            slot_cv: Condvar::new(),
         }
     }
 
+    #[cfg(test)]
     fn get(&self, cp_height: i32, tip_hash: Hash256) -> Option<Arc<CachedHeaderMerkleTree>> {
         let mut guard = self.inner.lock().ok()?;
         let key = (cp_height, tip_hash);
@@ -198,6 +336,59 @@ impl HeaderCheckpointCache {
             guard.misses = guard.misses.saturating_add(1);
         }
         None
+    }
+
+    fn acquire_or_wait(
+        &self,
+        cp_height: i32,
+        tip_hash: Hash256,
+    ) -> Result<CpCacheLookup, QueryError> {
+        let key = (cp_height, tip_hash);
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| QueryError::Internal("header cp cache lock poisoned".to_string()))?;
+        loop {
+            if guard.entries.contains_key(&key) {
+                guard.clock = guard.clock.saturating_add(1);
+                let tick = guard.clock;
+                #[cfg(test)]
+                {
+                    guard.hits = guard.hits.saturating_add(1);
+                }
+                if let Some((last_used, tree)) = guard.entries.get_mut(&key) {
+                    *last_used = tick;
+                    return Ok(CpCacheLookup::Hit(Arc::clone(tree)));
+                }
+            }
+            if let Some(existing) = guard.in_flight.get(&key) {
+                return Ok(CpCacheLookup::Wait(Arc::clone(existing)));
+            }
+            if guard.active_builds < self.max_concurrent_builds {
+                let build_cost = (cp_height.max(0) as f64) + 1.0;
+                if !guard
+                    .build_budget
+                    .try_consume_at(build_cost, Instant::now())
+                {
+                    return Err(QueryError::LimitExceeded(
+                        "header checkpoint proof rate limit exceeded; retry shortly".to_string(),
+                    ));
+                }
+                #[cfg(test)]
+                {
+                    guard.misses = guard.misses.saturating_add(1);
+                    guard.builds = guard.builds.saturating_add(1);
+                }
+                let flight = Arc::new(InFlightCpBuild::new());
+                guard.active_builds += 1;
+                guard.in_flight.insert(key, Arc::clone(&flight));
+                return Ok(CpCacheLookup::Build(flight));
+            }
+            guard = self
+                .slot_cv
+                .wait(guard)
+                .map_err(|_| QueryError::Internal("header cp slot wait poisoned".to_string()))?;
+        }
     }
 
     fn insert(&self, cp_height: i32, tip_hash: Hash256, tree: Arc<CachedHeaderMerkleTree>) {
@@ -236,6 +427,12 @@ impl HeaderCheckpointCache {
     fn stats(&self) -> (u64, u64, usize) {
         let guard = self.inner.lock().expect("header cp cache lock");
         (guard.hits, guard.misses, guard.entries.len())
+    }
+
+    #[cfg(test)]
+    fn build_count(&self) -> u64 {
+        let guard = self.inner.lock().expect("header cp cache lock");
+        guard.builds
     }
 }
 
@@ -330,6 +527,25 @@ pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Maps client IPs into rate-limit / connection-cap bucket keys:
+/// - IPv4 and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) -> exact IPv4 address
+/// - IPv6 loopback (`::1`) -> exact `::1`
+/// - Remote IPv6 -> `/64` prefix (`a:b:c:d::`) so a single `/64` allocation cannot
+///   evade per-IP connection caps or token buckets by rotating interface IDs.
+pub(crate) fn rate_limit_ip_key(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                IpAddr::V6(v6)
+            } else {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
 pub(crate) struct PerIpConnTracker {
     max_per_ip: usize,
     counts: Mutex<HashMap<IpAddr, usize>>,
@@ -351,18 +567,15 @@ pub(crate) struct PerIpConnPermit {
 
 impl PerIpConnPermit {
     pub(crate) fn try_acquire(tracker: Arc<PerIpConnTracker>, ip: IpAddr) -> Option<Self> {
-        let canonical = canonical_ip(ip);
+        let key = rate_limit_ip_key(ip);
         let mut guard = tracker.counts.lock().ok()?;
-        let count = guard.entry(canonical).or_insert(0);
+        let count = guard.entry(key).or_insert(0);
         if *count >= tracker.max_per_ip {
             return None;
         }
         *count += 1;
         drop(guard);
-        Some(Self {
-            ip: canonical,
-            tracker,
-        })
+        Some(Self { ip: key, tracker })
     }
 }
 
@@ -421,47 +634,107 @@ impl CostBucket {
             false
         }
     }
+
+    fn debit_at(&mut self, cost: f64, now: Instant) {
+        if cost <= 0.0 {
+            return;
+        }
+        self.refill_at(now);
+        self.tokens = (self.tokens - cost).max(-self.capacity);
+    }
+}
+
+struct PerIpCostState {
+    global: CostBucket,
+    buckets: HashMap<IpAddr, CostBucket>,
 }
 
 pub(crate) struct PerIpCostTracker {
     capacity: f64,
     refill_per_sec: f64,
-    buckets: Mutex<HashMap<IpAddr, CostBucket>>,
+    state: Mutex<PerIpCostState>,
 }
 
 impl PerIpCostTracker {
     pub(crate) fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self::new_with_global(
+            capacity,
+            refill_per_sec,
+            capacity * 4.0,
+            refill_per_sec * 4.0,
+        )
+    }
+
+    pub(crate) fn new_with_global(
+        capacity: f64,
+        refill_per_sec: f64,
+        global_capacity: f64,
+        global_refill_per_sec: f64,
+    ) -> Self {
         Self {
             capacity,
             refill_per_sec,
-            buckets: Mutex::new(HashMap::new()),
+            state: Mutex::new(PerIpCostState {
+                global: CostBucket::new_at(global_capacity, global_refill_per_sec, Instant::now()),
+                buckets: HashMap::new(),
+            }),
         }
     }
 
     pub(crate) fn try_consume_at(&self, ip: IpAddr, cost: f64, now: Instant) -> bool {
-        let canonical = canonical_ip(ip);
-        let Ok(mut guard) = self.buckets.lock() else {
+        let key = rate_limit_ip_key(ip);
+        let Ok(mut guard) = self.state.lock() else {
             return false;
         };
-        if !guard.contains_key(&canonical) && guard.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
-            guard.retain(|_, bucket| {
+        if !guard.global.can_afford_at(cost, now) {
+            return false;
+        }
+        if !guard.buckets.contains_key(&key) && guard.buckets.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
+            guard.buckets.retain(|_, bucket| {
                 now.saturating_duration_since(bucket.last_refill)
                     < Duration::from_secs(RATE_LIMIT_IDLE_EVICT_SECS)
             });
-            if guard.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
+            if guard.buckets.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
                 if let Some(oldest_ip) = guard
+                    .buckets
                     .iter()
                     .min_by_key(|(_, bucket)| bucket.last_refill)
                     .map(|(k, _)| *k)
                 {
-                    guard.remove(&oldest_ip);
+                    guard.buckets.remove(&oldest_ip);
                 }
             }
         }
+        let capacity = self.capacity;
+        let refill_per_sec = self.refill_per_sec;
         let bucket = guard
-            .entry(canonical)
-            .or_insert_with(|| CostBucket::new_at(self.capacity, self.refill_per_sec, now));
-        bucket.try_consume_at(cost, now)
+            .buckets
+            .entry(key)
+            .or_insert_with(|| CostBucket::new_at(capacity, refill_per_sec, now));
+        if !bucket.can_afford_at(cost, now) {
+            return false;
+        }
+        let _ = bucket.try_consume_at(cost, now);
+        let _ = guard.global.try_consume_at(cost, now);
+        true
+    }
+
+    pub(crate) fn debit_at(&self, ip: IpAddr, cost: f64, now: Instant) {
+        if cost <= 0.0 {
+            return;
+        }
+        let key = rate_limit_ip_key(ip);
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        guard.global.debit_at(cost, now);
+        let capacity = self.capacity;
+        let refill_per_sec = self.refill_per_sec;
+        let bucket = guard
+            .buckets
+            .entry(key)
+            .or_insert_with(|| CostBucket::new_at(capacity, refill_per_sec, now));
+        bucket.debit_at(cost, now);
     }
 }
 
@@ -481,6 +754,37 @@ fn consume_request_cost(
     conn_bucket.try_consume_at(cost, now)
 }
 
+fn response_byte_cost(response_bytes: usize) -> f64 {
+    if response_bytes <= 4096 {
+        0.0
+    } else {
+        ((response_bytes - 4096) as f64) / 8192.0
+    }
+}
+
+fn charge_response_byte_cost(
+    conn_bucket: &mut CostBucket,
+    ip_tracker: &PerIpCostTracker,
+    client_ip: IpAddr,
+    response_bytes: usize,
+) {
+    let extra = response_byte_cost(response_bytes);
+    if extra > 0.0 {
+        let now = Instant::now();
+        conn_bucket.debit_at(extra, now);
+        ip_tracker.debit_at(client_ip, extra, now);
+    }
+}
+
+fn cp_height_extra_cost(cp_height: i64) -> f64 {
+    if cp_height <= 0 {
+        0.0
+    } else {
+        let bounded = cp_height.min(i64::from(MAX_HEADER_CP_HEIGHT));
+        10.0 + ((bounded as f64) / 2000.0).ceil()
+    }
+}
+
 fn electrum_method_cost(method: &str, params: &[Value]) -> f64 {
     match method {
         "server.ping"
@@ -492,9 +796,9 @@ fn electrum_method_cost(method: &str, params: &[Value]) -> f64 {
         | "blockchain.scripthash.unsubscribe" => 1.0,
         "blockchain.headers.subscribe" | "blockchain.estimatefee" => 2.0,
         "blockchain.block.header" => {
-            let has_cp = params.get(1).and_then(Value::as_i64).is_some_and(|v| v > 0);
-            if has_cp {
-                10.0
+            let cp = params.get(1).and_then(Value::as_i64).unwrap_or(0);
+            if cp > 0 {
+                2.0 + cp_height_extra_cost(cp)
             } else {
                 2.0
             }
@@ -505,13 +809,9 @@ fn electrum_method_cost(method: &str, params: &[Value]) -> f64 {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 .min(MAX_BLOCK_HEADERS_COUNT as u64);
-            let has_cp = params.get(2).and_then(Value::as_i64).is_some_and(|v| v > 0);
+            let cp = params.get(2).and_then(Value::as_i64).unwrap_or(0);
             let base = 3.0 + (count as f64 / 200.0).ceil();
-            if has_cp {
-                base + 10.0
-            } else {
-                base
-            }
+            base + cp_height_extra_cost(cp)
         }
         "blockchain.transaction.get" => {
             let verbose = params.get(1).and_then(Value::as_bool).unwrap_or(false);
@@ -537,9 +837,11 @@ pub(crate) fn esplora_route_cost(method: &str, path: &str) -> f64 {
         return 10.0;
     }
     if (path.contains("/address/") || path.contains("/scripthash/")) && path.contains("/txs") {
-        15.0
+        25.0
     } else if path.contains("/address/") || path.contains("/scripthash/") {
         5.0
+    } else if path.contains("/tx/") && !path.ends_with("/hex") && !path.ends_with("/status") {
+        8.0
     } else if path.contains("/tx/") || path.contains("/block/") || path.contains("/mempool") {
         3.0
     } else {
@@ -1397,6 +1699,7 @@ fn broadcast_raw_tx_hex<S: KeyValueStore>(
         ctx.chain_params.as_ref(),
         &ctx.tx_announce,
         true,
+        true,
         raw,
     ) {
         Ok(txid) => {
@@ -1427,35 +1730,55 @@ fn build_header_checkpoint_proof<S: KeyValueStore>(
             "cp_height {cp_height} exceeds server limit of {MAX_HEADER_CP_HEIGHT}"
         )));
     }
-    let tree = if let Some(cached) = ctx.header_cp_cache.get(cp_height, tip_hash) {
-        cached
-    } else {
-        let count = usize::try_from(cp_height + 1)
-            .map_err(|_| QueryError::InvalidParams("invalid cp_height".to_string()))?;
-        let mut hashes = Vec::with_capacity(count);
-        for h in 0..=cp_height {
-            let hash = ctx
-                .chainstate
-                .height_hash(h)
-                .map_err(|err| QueryError::Internal(err.to_string()))?
-                .ok_or_else(|| {
-                    QueryError::NotFound(format!("header hash missing at height {h}"))
-                })?;
-            hashes.push(hash);
+    let tree = match ctx.header_cp_cache.acquire_or_wait(cp_height, tip_hash)? {
+        CpCacheLookup::Hit(cached) => cached,
+        CpCacheLookup::Wait(flight) => flight.wait().map_err(QueryError::Internal)?,
+        CpCacheLookup::Build(flight) => {
+            let guard = CpBuildGuard {
+                cache: ctx.header_cp_cache.as_ref(),
+                key: (cp_height, tip_hash),
+                flight,
+                completed: false,
+            };
+            let build_res: Result<Arc<CachedHeaderMerkleTree>, QueryError> = (|| {
+                let count = usize::try_from(cp_height + 1)
+                    .map_err(|_| QueryError::InvalidParams("invalid cp_height".to_string()))?;
+                let mut hashes = Vec::with_capacity(count);
+                for h in 0..=cp_height {
+                    let hash = ctx
+                        .chainstate
+                        .height_hash(h)
+                        .map_err(|err| QueryError::Internal(err.to_string()))?
+                        .ok_or_else(|| {
+                            QueryError::NotFound(format!("header hash missing at height {h}"))
+                        })?;
+                    hashes.push(hash);
+                }
+                let built = Arc::new(CachedHeaderMerkleTree::build(&hashes));
+                // Only cache if active tip did not change while reading height hashes.
+                if ctx
+                    .chainstate
+                    .best_block()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|tip| tip.hash == tip_hash)
+                {
+                    ctx.header_cp_cache
+                        .insert(cp_height, tip_hash, Arc::clone(&built));
+                }
+                Ok(built)
+            })();
+            match build_res {
+                Ok(built) => {
+                    guard.finish(Ok(Arc::clone(&built)));
+                    built
+                }
+                Err(err) => {
+                    guard.finish(Err(err.to_electrum_error().1));
+                    return Err(err);
+                }
+            }
         }
-        let built = Arc::new(CachedHeaderMerkleTree::build(&hashes));
-        // Only cache if active tip did not change while reading height hashes.
-        if ctx
-            .chainstate
-            .best_block()
-            .ok()
-            .flatten()
-            .is_some_and(|tip| tip.hash == tip_hash)
-        {
-            ctx.header_cp_cache
-                .insert(cp_height, tip_hash, Arc::clone(&built));
-        }
-        built
     };
     let (branch, root) = tree
         .branch_and_root(target_height as usize)
@@ -1901,13 +2224,24 @@ async fn read_line_bounded(
     }
 }
 
-async fn write_json_line(stream: &mut TcpStream, payload: &Value) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec(payload).map_err(|err| err.to_string())?;
-    bytes.push(b'\n');
-    tokio::time::timeout(ELECTRUM_WRITE_TIMEOUT, stream.write_all(&bytes))
+async fn write_bytes_timed(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+    tokio::time::timeout(ELECTRUM_WRITE_TIMEOUT, stream.write_all(bytes))
         .await
         .map_err(|_| "electrum write timed out".to_string())?
         .map_err(|err| err.to_string())
+}
+
+async fn write_json_line(stream: &mut TcpStream, payload: &Value) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(payload).map_err(|err| err.to_string())?;
+    bytes.push(b'\n');
+    write_bytes_timed(stream, &bytes).await
+}
+
+fn looks_like_http_request_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    ["GET ", "POST ", "PUT ", "HEAD ", "OPTIONS ", "DELETE "]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
 }
 
 async fn handle_electrum_connection<S: KeyValueStore + Send + Sync + 'static>(
@@ -1931,6 +2265,7 @@ async fn handle_electrum_connection<S: KeyValueStore + Send + Sync + 'static>(
     let mut block_rx = ctx.block_announce.subscribe();
     let mut tx_rx = ctx.tx_announce.subscribe();
     let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+    let mut first_line = true;
 
     loop {
         tokio::select! {
@@ -2006,7 +2341,16 @@ async fn handle_electrum_connection<S: KeyValueStore + Send + Sync + 'static>(
                         if line.trim().is_empty() {
                             continue;
                         }
-                        if let Some(response) = process_electrum_line(
+                        if first_line {
+                            first_line = false;
+                            if looks_like_http_request_line(&line) {
+                                // Cross-protocol protection: immediately close TCP connections
+                                // whose first line looks like an HTTP request (e.g. browser fetch).
+                                break;
+                            }
+                        }
+                        process_and_write_electrum_line(
+                            &mut stream,
                             &line,
                             &ctx,
                             &mut session,
@@ -2014,10 +2358,7 @@ async fn handle_electrum_connection<S: KeyValueStore + Send + Sync + 'static>(
                             ip_cost_tracker.as_ref(),
                             client_ip,
                         )
-                        .await
-                        {
-                            write_json_line(&mut stream, &response).await?;
-                        }
+                        .await?;
                     }
                 }
             }
@@ -2140,71 +2481,119 @@ async fn flush_subscription_updates<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn process_electrum_line<S: KeyValueStore + Send + Sync + 'static>(
+async fn process_and_write_electrum_line<S: KeyValueStore + Send + Sync + 'static>(
+    stream: &mut TcpStream,
     line: &str,
     ctx: &Arc<ElectrumContext<S>>,
     session: &mut ElectrumSessionState,
     conn_cost_bucket: &mut CostBucket,
     ip_cost_tracker: &PerIpCostTracker,
     client_ip: IpAddr,
-) -> Option<Value> {
+) -> Result<(), String> {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(val) => val,
         Err(_) => {
             if !consume_request_cost(conn_cost_bucket, ip_cost_tracker, client_ip, 1.0) {
-                return Some(jsonrpc_error(
+                let err = jsonrpc_error(
                     Value::Null,
                     ELECTRUM_SERVER_ERROR,
                     "rate limit exceeded; slow down requests",
-                ));
+                );
+                return write_json_line(stream, &err).await;
             }
-            return Some(jsonrpc_error(
-                Value::Null,
-                JSONRPC_PARSE_ERROR,
-                "invalid JSON",
-            ));
+            let err = jsonrpc_error(Value::Null, JSONRPC_PARSE_ERROR, "invalid JSON");
+            return write_json_line(stream, &err).await;
         }
     };
 
     match parsed {
         Value::Array(items) => {
             if items.is_empty() {
-                return Some(jsonrpc_error(
-                    Value::Null,
-                    JSONRPC_INVALID_REQUEST,
-                    "empty batch request",
-                ));
+                let err =
+                    jsonrpc_error(Value::Null, JSONRPC_INVALID_REQUEST, "empty batch request");
+                return write_json_line(stream, &err).await;
             }
             if items.len() > MAX_ELECTRUM_BATCH_SIZE {
-                return Some(jsonrpc_error(
+                let err = jsonrpc_error(
                     Value::Null,
                     JSONRPC_INVALID_REQUEST,
                     format!("batch size exceeds limit of {MAX_ELECTRUM_BATCH_SIZE}"),
-                ));
+                );
+                return write_json_line(stream, &err).await;
             }
-            let mut responses = Vec::with_capacity(items.len());
+            // Stream batch responses incrementally with a hard total batch byte cap so large
+            // batches cannot buffer multi-megabyte JSON arrays in memory.
+            let mut written_any = false;
+            let mut total_batch_bytes: usize = 2; // '[' and "]\n"
+            let mut batch_cap_hit = false;
+
             for item in items {
-                if let Some(resp) = dispatch_electrum_object(
-                    item,
-                    ctx,
-                    session,
-                    conn_cost_bucket,
-                    ip_cost_tracker,
-                    client_ip,
-                )
-                .await
-                {
-                    responses.push(resp);
+                let item_id = item.as_object().and_then(|obj| obj.get("id").cloned());
+                let resp_opt = if batch_cap_hit {
+                    item_id.map(|id| {
+                        jsonrpc_error(
+                            id,
+                            ELECTRUM_SERVER_ERROR,
+                            "batch response exceeds server byte limit",
+                        )
+                    })
+                } else {
+                    dispatch_electrum_object(
+                        item,
+                        ctx,
+                        session,
+                        conn_cost_bucket,
+                        ip_cost_tracker,
+                        client_ip,
+                    )
+                    .await
+                };
+
+                let Some(resp) = resp_opt else {
+                    continue;
+                };
+                let mut item_bytes = serde_json::to_vec(&resp).map_err(|err| err.to_string())?;
+                if !batch_cap_hit {
+                    charge_response_byte_cost(
+                        conn_cost_bucket,
+                        ip_cost_tracker,
+                        client_ip,
+                        item_bytes.len(),
+                    );
                 }
+                let sep_len = usize::from(written_any);
+                if !batch_cap_hit
+                    && total_batch_bytes
+                        .saturating_add(sep_len)
+                        .saturating_add(item_bytes.len())
+                        > MAX_ELECTRUM_BATCH_RESPONSE_BYTES
+                {
+                    batch_cap_hit = true;
+                    let cap_err = jsonrpc_error(
+                        resp.get("id").cloned().unwrap_or(Value::Null),
+                        ELECTRUM_SERVER_ERROR,
+                        "batch response exceeds server byte limit",
+                    );
+                    item_bytes = serde_json::to_vec(&cap_err).map_err(|err| err.to_string())?;
+                }
+                if !written_any {
+                    write_bytes_timed(stream, b"[").await?;
+                    written_any = true;
+                } else {
+                    write_bytes_timed(stream, b",").await?;
+                }
+                write_bytes_timed(stream, &item_bytes).await?;
+                total_batch_bytes = total_batch_bytes
+                    .saturating_add(sep_len)
+                    .saturating_add(item_bytes.len());
             }
-            if responses.is_empty() {
-                None
-            } else {
-                Some(Value::Array(responses))
+            if written_any {
+                write_bytes_timed(stream, b"]\n").await?;
             }
+            Ok(())
         }
         Value::Object(_) => {
-            dispatch_electrum_object(
+            if let Some(resp) = dispatch_electrum_object(
                 parsed,
                 ctx,
                 session,
@@ -2213,12 +2602,27 @@ async fn process_electrum_line<S: KeyValueStore + Send + Sync + 'static>(
                 client_ip,
             )
             .await
+            {
+                let mut bytes = serde_json::to_vec(&resp).map_err(|err| err.to_string())?;
+                charge_response_byte_cost(
+                    conn_cost_bucket,
+                    ip_cost_tracker,
+                    client_ip,
+                    bytes.len(),
+                );
+                bytes.push(b'\n');
+                write_bytes_timed(stream, &bytes).await?;
+            }
+            Ok(())
         }
-        _ => Some(jsonrpc_error(
-            Value::Null,
-            JSONRPC_INVALID_REQUEST,
-            "request must be a JSON object or batch array",
-        )),
+        _ => {
+            let err = jsonrpc_error(
+                Value::Null,
+                JSONRPC_INVALID_REQUEST,
+                "request must be a JSON object or batch array",
+            );
+            write_json_line(stream, &err).await
+        }
     }
 }
 
@@ -2629,6 +3033,12 @@ fn execute_electrum_method<S: KeyValueStore>(
                 else {
                     break;
                 };
+                if actual_count > 0
+                    && concat_bytes.len().saturating_add(header_bytes.len())
+                        > MAX_BLOCK_HEADERS_RAW_BYTES
+                {
+                    break;
+                }
                 concat_bytes.extend_from_slice(&header_bytes);
                 actual_count += 1;
             }
@@ -3033,6 +3443,9 @@ fn esplora_status_json(
 fn format_esplora_tx<S: KeyValueStore>(
     ctx: &ElectrumContext<S>,
     resolved: &ResolvedTx,
+    block_cache: &mut HashMap<[u8; 16], Block>,
+    block_reads_remaining: &mut usize,
+    block_reads_done: &mut usize,
 ) -> Result<Value, QueryError> {
     let tx = &resolved.tx;
     let txid = tx
@@ -3040,7 +3453,6 @@ fn format_esplora_tx<S: KeyValueStore>(
         .map_err(|err| QueryError::Internal(err.to_string()))?;
     let network = ctx.chain_params.network;
 
-    let mut block_cache: HashMap<[u8; 16], Block> = HashMap::new();
     let mut vin = Vec::with_capacity(tx.vin.len());
     let mut total_transparent_in = 0i64;
     let mut all_prevouts_resolved = true;
@@ -3062,7 +3474,13 @@ fn format_esplora_tx<S: KeyValueStore>(
         }
 
         let prevout_data: Option<(Vec<u8>, i64)> = if vin_idx < MAX_PREVOUT_LOOKUPS_PER_TX {
-            resolve_input_prevout(ctx, &input.prevout, &mut block_cache)
+            resolve_input_prevout(
+                ctx,
+                &input.prevout,
+                block_cache,
+                block_reads_remaining,
+                block_reads_done,
+            )
         } else {
             None
         };
@@ -3146,6 +3564,8 @@ fn resolve_input_prevout<S: KeyValueStore>(
     ctx: &ElectrumContext<S>,
     outpoint: &OutPoint,
     block_cache: &mut HashMap<[u8; 16], Block>,
+    block_reads_remaining: &mut usize,
+    block_reads_done: &mut usize,
 ) -> Option<(Vec<u8>, i64)> {
     if let Ok(Some(entry)) = ctx.chainstate.utxo_entry(outpoint) {
         return Some((entry.script_pubkey, entry.value));
@@ -3161,6 +3581,11 @@ fn resolve_input_prevout<S: KeyValueStore>(
     let location = ctx.chainstate.tx_location(&outpoint.hash).ok()??;
     let cache_key = location.block.encode();
     if let std::collections::hash_map::Entry::Vacant(slot) = block_cache.entry(cache_key) {
+        if *block_reads_remaining == 0 {
+            return None;
+        }
+        *block_reads_remaining -= 1;
+        *block_reads_done = block_reads_done.saturating_add(1);
         let bytes = ctx.chainstate.read_block(location.block).ok()?;
         let block = Block::consensus_decode(&bytes).ok()?;
         slot.insert(block);
@@ -3224,6 +3649,7 @@ fn format_esplora_utxos<S: KeyValueStore>(
 fn format_esplora_address_txs<S: KeyValueStore>(
     ctx: &ElectrumContext<S>,
     scripthash: &[u8; 32],
+    block_reads_done: &mut usize,
 ) -> Result<Value, QueryError> {
     require_address_index(ctx.chainstate.as_ref())?;
 
@@ -3232,6 +3658,8 @@ fn format_esplora_address_txs<S: KeyValueStore>(
         scan_mempool_for_scripthash(ctx.mempool.as_ref(), scripthash, &confirmed_utxos)?;
 
     let mut out = Vec::new();
+    let mut shared_block_cache: HashMap<[u8; 16], Block> = HashMap::new();
+    let mut block_reads_remaining = MAX_ESPLORA_ADDRESS_TXS_BLOCK_READS;
 
     // Unconfirmed mempool transactions first (most recent first, capped).
     let mut mp_txs = mempool_view.mempool_txs;
@@ -3253,7 +3681,13 @@ fn format_esplora_address_txs<S: KeyValueStore>(
             })
         };
         if let Some(resolved) = resolved {
-            out.push(format_esplora_tx(ctx, &resolved)?);
+            out.push(format_esplora_tx(
+                ctx,
+                &resolved,
+                &mut shared_block_cache,
+                &mut block_reads_remaining,
+                block_reads_done,
+            )?);
         }
     }
 
@@ -3296,10 +3730,12 @@ fn format_esplora_address_txs<S: KeyValueStore>(
     }
     scan_res.map_err(|err| QueryError::Internal(err.to_string()))?;
 
-    let mut block_cache: HashMap<i32, (Hash256, Block)> = HashMap::new();
+    let mut height_to_loc: HashMap<i32, (Hash256, [u8; 16])> = HashMap::new();
     for (height_u32, tx_index, _txid) in recent_confirmed.into_iter().rev() {
         let height = height_u32 as i32;
-        if let std::collections::hash_map::Entry::Vacant(slot) = block_cache.entry(height) {
+        let (block_hash, loc_key) = if let Some(&cached) = height_to_loc.get(&height) {
+            cached
+        } else {
             let Some(block_hash) = ctx
                 .chainstate
                 .height_hash(height)
@@ -3314,34 +3750,54 @@ fn format_esplora_address_txs<S: KeyValueStore>(
             else {
                 continue;
             };
-            let block_bytes = ctx
-                .chainstate
-                .read_block(loc)
-                .map_err(|err| QueryError::Internal(err.to_string()))?;
-            let block = Block::consensus_decode(&block_bytes)
-                .map_err(|err| QueryError::Internal(format!("block decode failed: {err}")))?;
-            slot.insert((block_hash, block));
-        }
+            let loc_key = loc.encode();
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                shared_block_cache.entry(loc_key)
+            {
+                if block_reads_remaining == 0 {
+                    break;
+                }
+                block_reads_remaining -= 1;
+                *block_reads_done = block_reads_done.saturating_add(1);
+                let block_bytes = ctx
+                    .chainstate
+                    .read_block(loc)
+                    .map_err(|err| QueryError::Internal(err.to_string()))?;
+                let block = Block::consensus_decode(&block_bytes)
+                    .map_err(|err| QueryError::Internal(format!("block decode failed: {err}")))?;
+                slot.insert(block);
+            }
+            height_to_loc.insert(height, (block_hash, loc_key));
+            (block_hash, loc_key)
+        };
 
-        let Some((block_hash, block)) = block_cache.get(&height) else {
-            continue;
+        let resolved = {
+            let Some(block) = shared_block_cache.get(&loc_key) else {
+                continue;
+            };
+            let Some(tx) = block.transactions.get(tx_index as usize) else {
+                continue;
+            };
+            let raw = tx
+                .consensus_encode()
+                .map_err(|err| QueryError::Internal(err.to_string()))?;
+            ResolvedTx {
+                tx: tx.clone(),
+                raw,
+                confirmed: true,
+                block_height: Some(height),
+                block_hash: Some(block_hash),
+                block_time: Some(block.header.time),
+                mempool_fee: None,
+            }
         };
-        let Some(tx) = block.transactions.get(tx_index as usize) else {
-            continue;
-        };
-        let raw = tx
-            .consensus_encode()
-            .map_err(|err| QueryError::Internal(err.to_string()))?;
-        let resolved = ResolvedTx {
-            tx: tx.clone(),
-            raw,
-            confirmed: true,
-            block_height: Some(height),
-            block_hash: Some(*block_hash),
-            block_time: Some(block.header.time),
-            mempool_fee: None,
-        };
-        out.push(format_esplora_tx(ctx, &resolved)?);
+        out.push(format_esplora_tx(
+            ctx,
+            &resolved,
+            &mut shared_block_cache,
+            &mut block_reads_remaining,
+            block_reads_done,
+        )?);
     }
 
     Ok(Value::Array(out))
@@ -3367,13 +3823,23 @@ pub fn handle_esplora_route<S: KeyValueStore>(
     body: &[u8],
     ctx: &ElectrumContext<S>,
 ) -> EsploraResponse {
+    handle_esplora_route_with_work(method, sub_path, body, ctx).0
+}
+
+pub(crate) fn handle_esplora_route_with_work<S: KeyValueStore>(
+    method: &str,
+    sub_path: &str,
+    body: &[u8],
+    ctx: &ElectrumContext<S>,
+) -> (EsploraResponse, usize) {
     let normalized = sub_path.trim_end_matches('/');
     let segments: Vec<&str> = normalized
         .split('/')
         .filter(|seg| !seg.is_empty())
         .collect();
+    let mut block_reads_done = 0usize;
 
-    match (method, segments.as_slice()) {
+    let resp = match (method, segments.as_slice()) {
         ("GET", ["blocks", "tip", "height"]) => match ctx.chainstate.best_block() {
             Ok(Some(tip)) => EsploraResponse::ok_text(tip.height.to_string()),
             Ok(None) => EsploraResponse::not_found("no tip block"),
@@ -3386,10 +3852,10 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         },
         ("GET", ["block-height", height_str]) => {
             let Ok(height) = height_str.parse::<i32>() else {
-                return EsploraResponse::bad_request("invalid block height");
+                return (EsploraResponse::bad_request("invalid block height"), 0);
             };
             if height < 0 {
-                return EsploraResponse::bad_request("invalid block height");
+                return (EsploraResponse::bad_request("invalid block height"), 0);
             }
             match ctx.chainstate.height_hash(height) {
                 Ok(Some(hash)) => EsploraResponse::ok_text(hash256_to_hex(&hash)),
@@ -3400,8 +3866,9 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["block", hash_hex]) => {
             let hash = match parse_strict_hash256(hash_hex) {
                 Ok(h) => h,
-                Err(_) => return EsploraResponse::bad_request("invalid block hash"),
+                Err(_) => return (EsploraResponse::bad_request("invalid block hash"), 0),
             };
+            block_reads_done = 1;
             match build_esplora_block_json(ctx, &hash) {
                 Ok(val) => EsploraResponse::ok_json(&val),
                 Err(err) => err.to_esplora_response(),
@@ -3410,9 +3877,22 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["tx", txid_hex]) => {
             let txid = match parse_strict_hash256(txid_hex) {
                 Ok(h) => h,
-                Err(_) => return EsploraResponse::bad_request("invalid txid"),
+                Err(_) => return (EsploraResponse::bad_request("invalid txid"), 0),
             };
-            match lookup_transaction(ctx, &txid).and_then(|res| format_esplora_tx(ctx, &res)) {
+            let mut block_cache: HashMap<[u8; 16], Block> = HashMap::new();
+            let mut remaining = MAX_ESPLORA_TX_BLOCK_READS;
+            match lookup_transaction(ctx, &txid).and_then(|res| {
+                if res.confirmed {
+                    block_reads_done = block_reads_done.saturating_add(1);
+                }
+                format_esplora_tx(
+                    ctx,
+                    &res,
+                    &mut block_cache,
+                    &mut remaining,
+                    &mut block_reads_done,
+                )
+            }) {
                 Ok(val) => EsploraResponse::ok_json(&val),
                 Err(err) => err.to_esplora_response(),
             }
@@ -3420,31 +3900,44 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["tx", txid_hex, "hex"]) => {
             let txid = match parse_strict_hash256(txid_hex) {
                 Ok(h) => h,
-                Err(_) => return EsploraResponse::bad_request("invalid txid"),
+                Err(_) => return (EsploraResponse::bad_request("invalid txid"), 0),
             };
             match lookup_transaction(ctx, &txid) {
-                Ok(resolved) => EsploraResponse::ok_text(encode_hex(&resolved.raw)),
+                Ok(resolved) => {
+                    if resolved.confirmed {
+                        block_reads_done = 1;
+                    }
+                    EsploraResponse::ok_text(encode_hex(&resolved.raw))
+                }
                 Err(err) => err.to_esplora_response(),
             }
         }
         ("GET", ["tx", txid_hex, "status"]) => {
             let txid = match parse_strict_hash256(txid_hex) {
                 Ok(h) => h,
-                Err(_) => return EsploraResponse::bad_request("invalid txid"),
+                Err(_) => return (EsploraResponse::bad_request("invalid txid"), 0),
             };
             match lookup_transaction(ctx, &txid) {
-                Ok(resolved) => EsploraResponse::ok_json(&esplora_status_json(
-                    resolved.confirmed,
-                    resolved.block_height,
-                    resolved.block_hash,
-                    resolved.block_time,
-                )),
+                Ok(resolved) => {
+                    if resolved.confirmed {
+                        block_reads_done = 1;
+                    }
+                    EsploraResponse::ok_json(&esplora_status_json(
+                        resolved.confirmed,
+                        resolved.block_height,
+                        resolved.block_hash,
+                        resolved.block_time,
+                    ))
+                }
                 Err(err) => err.to_esplora_response(),
             }
         }
         ("POST", ["tx"]) => {
             let Ok(raw_hex) = std::str::from_utf8(body) else {
-                return EsploraResponse::bad_request("request body must be UTF-8 hex");
+                return (
+                    EsploraResponse::bad_request("request body must be UTF-8 hex"),
+                    0,
+                );
             };
             match broadcast_raw_tx_hex(ctx, raw_hex) {
                 Ok(txid) => EsploraResponse::ok_text(hash256_to_hex(&txid)),
@@ -3454,7 +3947,7 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["address", address]) => {
             let script = match address_to_script_pubkey(address, ctx.chain_params.network) {
                 Ok(s) => s,
-                Err(_) => return EsploraResponse::bad_request("invalid address"),
+                Err(_) => return (EsploraResponse::bad_request("invalid address"), 0),
             };
             let sh = scripthash_from_script_pubkey(&script);
             match query_scripthash_stats(ctx, &sh) {
@@ -3469,7 +3962,7 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["address", address, "utxo"]) => {
             let script = match address_to_script_pubkey(address, ctx.chain_params.network) {
                 Ok(s) => s,
-                Err(_) => return EsploraResponse::bad_request("invalid address"),
+                Err(_) => return (EsploraResponse::bad_request("invalid address"), 0),
             };
             let sh = scripthash_from_script_pubkey(&script);
             match format_esplora_utxos(ctx, &sh) {
@@ -3480,10 +3973,10 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["address", address, "txs"]) => {
             let script = match address_to_script_pubkey(address, ctx.chain_params.network) {
                 Ok(s) => s,
-                Err(_) => return EsploraResponse::bad_request("invalid address"),
+                Err(_) => return (EsploraResponse::bad_request("invalid address"), 0),
             };
             let sh = scripthash_from_script_pubkey(&script);
-            match format_esplora_address_txs(ctx, &sh) {
+            match format_esplora_address_txs(ctx, &sh, &mut block_reads_done) {
                 Ok(val) => EsploraResponse::ok_json(&val),
                 Err(err) => err.to_esplora_response(),
             }
@@ -3491,7 +3984,7 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["scripthash", sh_hex]) => {
             let sh = match parse_electrum_scripthash(sh_hex) {
                 Ok(h) => h,
-                Err(_) => return EsploraResponse::bad_request("invalid scripthash"),
+                Err(_) => return (EsploraResponse::bad_request("invalid scripthash"), 0),
             };
             match query_scripthash_stats(ctx, &sh) {
                 Ok((chain_stats, mempool_stats)) => EsploraResponse::ok_json(&json!({
@@ -3505,7 +3998,7 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["scripthash", sh_hex, "utxo"]) => {
             let sh = match parse_electrum_scripthash(sh_hex) {
                 Ok(h) => h,
-                Err(_) => return EsploraResponse::bad_request("invalid scripthash"),
+                Err(_) => return (EsploraResponse::bad_request("invalid scripthash"), 0),
             };
             match format_esplora_utxos(ctx, &sh) {
                 Ok(val) => EsploraResponse::ok_json(&val),
@@ -3515,16 +4008,19 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         ("GET", ["scripthash", sh_hex, "txs"]) => {
             let sh = match parse_electrum_scripthash(sh_hex) {
                 Ok(h) => h,
-                Err(_) => return EsploraResponse::bad_request("invalid scripthash"),
+                Err(_) => return (EsploraResponse::bad_request("invalid scripthash"), 0),
             };
-            match format_esplora_address_txs(ctx, &sh) {
+            match format_esplora_address_txs(ctx, &sh, &mut block_reads_done) {
                 Ok(val) => EsploraResponse::ok_json(&val),
                 Err(err) => err.to_esplora_response(),
             }
         }
         ("GET", ["fee-estimates"]) => {
             let Ok(guard) = ctx.fee_estimator.lock() else {
-                return EsploraResponse::internal_error("fee estimator lock poisoned");
+                return (
+                    EsploraResponse::internal_error("fee estimator lock poisoned"),
+                    0,
+                );
             };
             let mut map = serde_json::Map::new();
             for target in [1u32, 2, 3, 4, 5, 6, 10, 12, 20, 25] {
@@ -3537,7 +4033,7 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         }
         ("GET", ["mempool"]) => {
             let Ok(guard) = ctx.mempool.lock() else {
-                return EsploraResponse::internal_error("mempool lock poisoned");
+                return (EsploraResponse::internal_error("mempool lock poisoned"), 0);
             };
             let count = guard.size();
             let vsize = guard.bytes();
@@ -3557,7 +4053,8 @@ pub fn handle_esplora_route<S: KeyValueStore>(
         }
         (_, ["tx"]) => EsploraResponse::method_not_allowed("method not allowed"),
         _ => EsploraResponse::not_found("esplora endpoint not found"),
-    }
+    };
+    (resp, block_reads_done)
 }
 
 fn build_esplora_block_json<S: KeyValueStore>(
@@ -3741,6 +4238,24 @@ async fn handle_esplora_http_connection<S: KeyValueStore + Send + Sync + 'static
         return Ok(());
     }
 
+    if parsed.method.eq_ignore_ascii_case("POST") {
+        if let Err((status, message)) = validate_esplora_post_csrf(
+            parsed.origin.as_deref(),
+            parsed.sec_fetch_site.as_deref(),
+            parsed.host.as_deref(),
+            bound_addr,
+        ) {
+            let bytes = format_http_response(&EsploraResponse {
+                status,
+                content_type: "text/plain; charset=utf-8",
+                body: message.to_string(),
+            });
+            let _ = tokio::time::timeout(ESPLORA_IO_TIMEOUT, stream.write_all(&bytes)).await;
+            let _ = tokio::time::timeout(ESPLORA_IO_TIMEOUT, stream.shutdown()).await;
+            return Ok(());
+        }
+    }
+
     let stripped = if parsed.path == "/esplora" || parsed.path == "/api" {
         "/".to_string()
     } else if let Some(rest) = parsed.path.strip_prefix("/esplora/") {
@@ -3761,11 +4276,19 @@ async fn handle_esplora_http_connection<S: KeyValueStore + Send + Sync + 'static
     }
     let method = parsed.method;
     let body = parsed.body;
-    let resp = tokio::task::spawn_blocking(move || {
-        handle_esplora_route(&method, &stripped, &body, ctx.as_ref())
+    let (resp, block_reads) = tokio::task::spawn_blocking(move || {
+        handle_esplora_route_with_work(&method, &stripped, &body, ctx.as_ref())
     })
     .await
-    .unwrap_or_else(|err| EsploraResponse::internal_error(format!("esplora task failed: {err}")));
+    .unwrap_or_else(|err| {
+        (
+            EsploraResponse::internal_error(format!("esplora task failed: {err}")),
+            0,
+        )
+    });
+    if block_reads > 0 {
+        ip_cost_tracker.debit_at(client_ip, (block_reads as f64) * 2.0, Instant::now());
+    }
 
     let bytes = format_http_response(&resp);
     tokio::time::timeout(ESPLORA_IO_TIMEOUT, stream.write_all(&bytes))
@@ -3776,11 +4299,47 @@ async fn handle_esplora_http_connection<S: KeyValueStore + Send + Sync + 'static
     Ok(())
 }
 
+pub(crate) fn validate_esplora_post_csrf(
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    host: Option<&str>,
+    bound_addr: SocketAddr,
+) -> Result<(), (&'static str, &'static str)> {
+    if let Some(site) = sec_fetch_site {
+        if site.trim().eq_ignore_ascii_case("cross-site") {
+            return Err(("403 Forbidden", "cross-site request rejected"));
+        }
+    }
+    if let Some(raw_origin) = origin {
+        let trimmed = raw_origin.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+            return Err(("403 Forbidden", "cross-site origin rejected"));
+        }
+        let authority = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .filter(|a| !a.is_empty())
+            .ok_or(("403 Forbidden", "invalid Origin header"))?;
+        if crate::dashboard::validate_dashboard_host_header(Some(authority), bound_addr).is_err() {
+            return Err(("403 Forbidden", "cross-site origin rejected"));
+        }
+        if let Some(host_val) = host {
+            if !authority.eq_ignore_ascii_case(host_val.trim()) {
+                return Err(("403 Forbidden", "cross-origin request rejected"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct ParsedHttpRequest {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) query: Option<String>,
     pub(crate) host: Option<String>,
+    pub(crate) origin: Option<String>,
+    pub(crate) sec_fetch_site: Option<String>,
     pub(crate) attach_token: Option<zeroize::Zeroizing<String>>,
     pub(crate) body: Vec<u8>,
 }
@@ -3851,6 +4410,8 @@ pub(crate) async fn read_http_request_bounded(
     };
 
     let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
     let mut attach_token: Option<zeroize::Zeroizing<String>> = None;
     let mut content_length: Option<usize> = None;
     for line in lines {
@@ -3863,6 +4424,10 @@ pub(crate) async fn read_http_request_bounded(
             let val = v.trim();
             if key.eq_ignore_ascii_case("host") {
                 host = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("x-fluxd-attach-token") {
                 attach_token = Some(zeroize::Zeroizing::new(val.to_string()));
             } else if key.eq_ignore_ascii_case("content-length") {
@@ -3931,6 +4496,8 @@ pub(crate) async fn read_http_request_bounded(
         path,
         query,
         host,
+        origin,
+        sec_fetch_site,
         attach_token,
         body,
     }))
@@ -3942,7 +4509,9 @@ fn format_http_response(resp: &EsploraResponse) -> Vec<u8> {
     header.push_str(resp.status);
     header.push_str("\r\nContent-Type: ");
     header.push_str(resp.content_type);
-    header.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ");
+    header.push_str(
+        "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
+    );
     header.push_str(&resp.body.len().to_string());
     header.push_str("\r\n\r\n");
     let mut bytes = header.into_bytes();
@@ -5768,5 +6337,250 @@ mod tests {
         assert_eq!(tiny_cache.stats().2, 2);
         assert!(tiny_cache.get(4, [1u8; 32]).is_some());
         assert!(tiny_cache.get(4, [2u8; 32]).is_none());
+    }
+
+    #[test]
+    fn electrum_h4_m18_m19_dl8_dl9_dl10_hardening_guards() {
+        // 1. M18: IPv6 /64 bucketing for per-IP connections & costs + global cost budget.
+        let v6_a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1::ffff".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
+        assert_eq!(rate_limit_ip_key(v6_a), rate_limit_ip_key(v6_b));
+        assert_ne!(rate_limit_ip_key(v6_a), rate_limit_ip_key(v6_other));
+
+        let conn_tracker = Arc::new(PerIpConnTracker::new(2));
+        let g1 = PerIpConnPermit::try_acquire(Arc::clone(&conn_tracker), v6_a).expect("slot 1");
+        let g2 = PerIpConnPermit::try_acquire(Arc::clone(&conn_tracker), v6_b).expect("slot 2");
+        assert!(
+            PerIpConnPermit::try_acquire(Arc::clone(&conn_tracker), v6_b).is_none(),
+            "same IPv6 /64 must share connection cap"
+        );
+        let g3 = PerIpConnPermit::try_acquire(Arc::clone(&conn_tracker), v6_other)
+            .expect("distinct /64 unaffected");
+        drop((g1, g2, g3));
+
+        let cost_tracker = PerIpCostTracker::new_with_global(100.0, 10.0, 120.0, 10.0);
+        let now = Instant::now();
+        assert!(cost_tracker.try_consume_at(v6_a, 60.0, now));
+        assert!(
+            !cost_tracker.try_consume_at(v6_b, 50.0, now),
+            "same IPv6 /64 must share per-IP cost bucket"
+        );
+        // Global budget (120) blocks another /64 from consuming 70 when 60 was already spent.
+        assert!(
+            !cost_tracker.try_consume_at(v6_other, 70.0, now),
+            "global cost budget must bound total spend across distinct clients"
+        );
+        assert!(cost_tracker.try_consume_at(v6_other, 50.0, now));
+
+        // 2. H4 & M19: Proportional cp_height pricing and response byte cost accounting.
+        let base_cost = electrum_method_cost("blockchain.block.header", &[json!(10), json!(0)]);
+        let cp_cost = electrum_method_cost("blockchain.block.header", &[json!(10), json!(500_000)]);
+        assert!(
+            cp_cost > base_cost + 50.0,
+            "cp_height must increase request cost proportionally"
+        );
+        let small_batch_cost =
+            electrum_method_cost("blockchain.block.headers", &[json!(0), json!(10), json!(0)]);
+        let big_cp_headers_cost = electrum_method_cost(
+            "blockchain.block.headers",
+            &[json!(0), json!(10), json!(200_000)],
+        );
+        assert!(big_cp_headers_cost > small_batch_cost + 15.0);
+
+        // Byte-proportional post-response cost debit drains bucket without panicking.
+        // 256 KiB costs (262144 - 4096) / 8192 = 31.5 tokens from the 100.0 bucket.
+        let byte_tracker = PerIpCostTracker::new(100.0, 1.0);
+        let mut conn_bucket = CostBucket::new_at(100.0, 1.0, Instant::now());
+        let ip4: IpAddr = "198.51.100.7".parse().unwrap();
+        charge_response_byte_cost(&mut conn_bucket, &byte_tracker, ip4, 256 * 1024);
+        assert!(
+            !byte_tracker.try_consume_at(ip4, 75.0, Instant::now()),
+            "large response byte debit must reduce remaining token budget"
+        );
+        assert!(
+            byte_tracker.try_consume_at(ip4, 60.0, Instant::now()),
+            "remaining budget after debit should still satisfy smaller requests"
+        );
+
+        // 3. M19: Single-flight checkpoint tree build deduplicates concurrent identical misses.
+        let sf_cache = HeaderCheckpointCache::new(8, 1024 * 1024);
+        let tip = [0x42u8; 32];
+        let flight = match sf_cache.acquire_or_wait(100, tip).expect("first build") {
+            CpCacheLookup::Build(f) => f,
+            _ => panic!("expected Build"),
+        };
+        assert_eq!(sf_cache.build_count(), 1);
+        let waiter = match sf_cache
+            .acquire_or_wait(100, tip)
+            .expect("concurrent waiter")
+        {
+            CpCacheLookup::Wait(w) => w,
+            _ => panic!("expected Wait for in-flight identical cp_height"),
+        };
+        assert_eq!(
+            sf_cache.build_count(),
+            1,
+            "concurrent identical cp_height must single-flight instead of duplicating build"
+        );
+        let tree = Arc::new(CachedHeaderMerkleTree::build(&[[0x11u8; 32]; 4]));
+        sf_cache.insert(100, tip, Arc::clone(&tree));
+        let guard = CpBuildGuard {
+            cache: &sf_cache,
+            key: (100, tip),
+            flight,
+            completed: false,
+        };
+        guard.finish(Ok(Arc::clone(&tree)));
+        let awaited = waiter.wait().expect("waiter receives shared tree");
+        assert_eq!(awaited.levels.last(), tree.levels.last());
+
+        // 4. D-L9 & D-L10: Esplora POST CSRF checks, nosniff header, and Electrum HTTP prefix rejection.
+        let bound: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert!(validate_esplora_post_csrf(None, None, None, bound).is_ok());
+        assert!(validate_esplora_post_csrf(
+            Some("https://evil.example"),
+            None,
+            Some("127.0.0.1:8080"),
+            bound
+        )
+        .is_err());
+        assert!(validate_esplora_post_csrf(
+            None,
+            Some("cross-site"),
+            Some("127.0.0.1:8080"),
+            bound
+        )
+        .is_err());
+        assert!(validate_esplora_post_csrf(
+            Some("http://127.0.0.1:8080"),
+            Some("same-origin"),
+            Some("127.0.0.1:8080"),
+            bound
+        )
+        .is_ok());
+
+        let http_resp = format_http_response(&EsploraResponse::ok_text("ok"));
+        let resp_str = String::from_utf8_lossy(&http_resp);
+        assert!(
+            resp_str.contains("X-Content-Type-Options: nosniff"),
+            "standalone Esplora responses must include X-Content-Type-Options: nosniff"
+        );
+
+        assert!(looks_like_http_request_line("GET / HTTP/1.1"));
+        assert!(looks_like_http_request_line("POST /tx HTTP/1.1"));
+        assert!(looks_like_http_request_line("OPTIONS / HTTP/1.1"));
+        assert!(!looks_like_http_request_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"server.ping","params":[]}"#
+        ));
+
+        // 5. D-L8: Esplora expensive routes carry elevated cost.
+        assert!(esplora_route_cost("GET", "/tx/deadbeef") >= 8.0);
+        assert!(esplora_route_cost("GET", "/address/t1abc/txs") >= 25.0);
+    }
+
+    #[test]
+    fn electrum_headers_response_byte_cap_and_streaming_batch_limit() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let fixture = build_regtest_fixture(ChainStateOptions::full());
+        let tip = fixture.ctx.chainstate.best_block().unwrap().unwrap();
+        let total_headers = (tip.height + 1) as u64;
+
+        // H4: `blockchain.block.headers` returns clean capped JSON respecting MAX_BLOCK_HEADERS_RAW_BYTES.
+        let mut session = ElectrumSessionState::default();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "blockchain.block.headers",
+            "params": [0, 2016]
+        });
+        let mut conn_bucket = CostBucket::new_at(500.0, 100.0, Instant::now());
+        let ip_tracker = PerIpCostTracker::new(500.0, 100.0);
+        let client_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let resp = rt
+            .block_on(dispatch_electrum_object(
+                req,
+                &fixture.ctx,
+                &mut session,
+                &mut conn_bucket,
+                &ip_tracker,
+                client_ip,
+            ))
+            .expect("headers response");
+        let res = &resp["result"];
+        let hex_len = res["hex"].as_str().unwrap().len();
+        assert!(hex_len <= MAX_BLOCK_HEADERS_RAW_BYTES * 2);
+        let returned = res["count"].as_u64().unwrap();
+        assert!(returned >= 1 && returned <= total_headers);
+
+        // Verify Electrum TCP handler closes immediately on an HTTP request line (D-L9),
+        // and streams batch responses over a real loopback TCP socket (H4).
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (_tx, shutdown_rx) = watch::channel(false);
+            let ctx = Arc::clone(&fixture.ctx);
+            let cost_tracker = Arc::new(PerIpCostTracker::new(500.0, 100.0));
+            let srv = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                let _ = handle_electrum_connection(
+                    stream,
+                    peer.ip(),
+                    ctx,
+                    Duration::from_secs(5),
+                    Duration::from_millis(50),
+                    cost_tracker,
+                    shutdown_rx,
+                )
+                .await;
+            });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            srv.await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert!(
+                reply.is_empty(),
+                "Electrum TCP connection must close immediately without replying to HTTP requests"
+            );
+
+            // Also verify a streaming batch JSON-RPC request returns a valid JSON array.
+            let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr2 = listener2.local_addr().unwrap();
+            let (tx2, shutdown_rx2) = watch::channel(false);
+            let ctx2 = Arc::clone(&fixture.ctx);
+            let cost_tracker2 = Arc::new(PerIpCostTracker::new(500.0, 100.0));
+            let srv2 = tokio::spawn(async move {
+                let (stream, peer) = listener2.accept().await.unwrap();
+                let _ = handle_electrum_connection(
+                    stream,
+                    peer.ip(),
+                    ctx2,
+                    Duration::from_secs(5),
+                    Duration::from_millis(50),
+                    cost_tracker2,
+                    shutdown_rx2,
+                )
+                .await;
+            });
+            let mut client2 = TcpStream::connect(addr2).await.unwrap();
+            client2
+                .write_all(
+                    b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.ping\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server.ping\",\"params\":[]}]\n",
+                )
+                .await
+                .unwrap();
+            let _ = client2.shutdown().await;
+            srv2.await.unwrap();
+            drop(tx2);
+            let mut batch_reply = Vec::new();
+            client2.read_to_end(&mut batch_reply).await.unwrap();
+            let parsed: Value = serde_json::from_slice(&batch_reply).expect("valid batch json");
+            assert_eq!(parsed.as_array().map(|a| a.len()), Some(2));
+        });
     }
 }

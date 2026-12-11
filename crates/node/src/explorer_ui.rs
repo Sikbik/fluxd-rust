@@ -36,8 +36,9 @@ use crate::rpc;
 use crate::stats::hash256_to_hex;
 
 /// Strict Content-Security-Policy for the built-in local explorer UI.
-/// Blocks all external scripts, stylesheets, fonts, frames, and outbound network fetches.
-pub const EXPLORER_CSP_HEADER: &str = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'";
+/// Blocks all external scripts, stylesheets, fonts, frames, form submissions, and outbound fetches,
+/// allowing only the single hashed inline script block verified by unit tests.
+pub const EXPLORER_CSP_HEADER: &str = "default-src 'self'; script-src 'sha256-JwwSiPf2YjgQW9Ju7evBh1GT7MXNUFWBNH5pn+7y2kw='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 pub const DEFAULT_RECENT_BLOCKS_LIMIT: usize = 20;
 pub const MAX_RECENT_BLOCKS_LIMIT: usize = 50;
@@ -46,6 +47,7 @@ pub const MAX_SEARCH_QUERY_BYTES: usize = 128;
 pub const MAX_BLOCK_DETAIL_TXS: usize = 50;
 pub const MAX_TX_DETAIL_IO: usize = 100;
 pub const MAX_TX_PREVOUT_LOOKUPS: usize = 64;
+pub const MAX_TX_SEARCH_BLOCK_READS: usize = 16;
 pub const MAX_SEARCH_ADDRESS_UTXOS: usize = 50;
 pub const MAX_SEARCH_ADDRESS_TXS: usize = 25;
 
@@ -620,7 +622,30 @@ pub fn build_mempool_histogram(mempool: &Mempool) -> MempoolHistogramView {
     let mut total_fee_zat = 0i64;
     let mut min_rate: Option<f64> = None;
     let mut max_rate: f64 = 0.0;
-    let mut rows: Vec<MempoolRecentTxView> = Vec::with_capacity(mempool.size());
+
+    #[derive(Clone, Copy)]
+    struct RecentCandidate {
+        time: u64,
+        fee_rate_sat_vb: f64,
+        txid: Hash256,
+        size_bytes: usize,
+        fee_zat: i64,
+        inputs: usize,
+        outputs: usize,
+        is_fluxnode: bool,
+        is_shielded: bool,
+    }
+
+    fn compare_recent_desc(a: &RecentCandidate, b: &RecentCandidate) -> std::cmp::Ordering {
+        b.time
+            .cmp(&a.time)
+            .then_with(|| b.fee_rate_sat_vb.total_cmp(&a.fee_rate_sat_vb))
+            .then_with(|| a.txid.iter().rev().cmp(b.txid.iter().rev()))
+    }
+
+    // Keep only the top MAX_MEMPOOL_RECENT_TXS rows in sorted order (bounded O(K) memory and work)
+    // instead of materializing and sorting hex strings for the entire mempool.
+    let mut top_candidates: Vec<RecentCandidate> = Vec::with_capacity(MAX_MEMPOOL_RECENT_TXS + 1);
 
     for entry in mempool.entries() {
         let size_bytes = entry.size();
@@ -660,17 +685,30 @@ pub fn build_mempool_histogram(mempool: &Mempool) -> MempoolHistogramView {
             .total_bytes
             .saturating_add(size_bytes as u64);
 
-        rows.push(MempoolRecentTxView {
-            txid: hash256_to_hex(&entry.txid),
+        let candidate = RecentCandidate {
+            time: entry.time,
+            fee_rate_sat_vb: round2(rate),
+            txid: entry.txid,
             size_bytes,
             fee_zat,
-            fee_rate_sat_vb: round2(rate),
             inputs: entry.tx.vin.len(),
             outputs: entry.tx.vout.len(),
-            time: entry.time,
             is_fluxnode: entry.tx.fluxnode.is_some(),
             is_shielded: is_tx_shielded(&entry.tx),
-        });
+        };
+        if top_candidates.len() < MAX_MEMPOOL_RECENT_TXS
+            || top_candidates
+                .last()
+                .is_some_and(|worst| compare_recent_desc(&candidate, worst).is_lt())
+        {
+            let pos = top_candidates
+                .binary_search_by(|existing| compare_recent_desc(existing, &candidate))
+                .unwrap_or_else(|idx| idx);
+            top_candidates.insert(pos, candidate);
+            if top_candidates.len() > MAX_MEMPOOL_RECENT_TXS {
+                top_candidates.pop();
+            }
+        }
     }
 
     if let Some(last) = buckets.last_mut() {
@@ -679,13 +717,20 @@ pub fn build_mempool_histogram(mempool: &Mempool) -> MempoolHistogramView {
         }
     }
 
-    rows.sort_by(|a, b| {
-        b.time
-            .cmp(&a.time)
-            .then_with(|| b.fee_rate_sat_vb.total_cmp(&a.fee_rate_sat_vb))
-            .then_with(|| a.txid.cmp(&b.txid))
-    });
-    rows.truncate(MAX_MEMPOOL_RECENT_TXS);
+    let rows: Vec<MempoolRecentTxView> = top_candidates
+        .into_iter()
+        .map(|cand| MempoolRecentTxView {
+            txid: hash256_to_hex(&cand.txid),
+            size_bytes: cand.size_bytes,
+            fee_zat: cand.fee_zat,
+            fee_rate_sat_vb: cand.fee_rate_sat_vb,
+            inputs: cand.inputs,
+            outputs: cand.outputs,
+            time: cand.time,
+            is_fluxnode: cand.is_fluxnode,
+            is_shielded: cand.is_shielded,
+        })
+        .collect();
 
     MempoolHistogramView {
         tx_count: mempool.size(),
@@ -878,10 +923,13 @@ fn resolve_prevout_for_search<S: KeyValueStore>(
     }
     let loc = chainstate.tx_location(&outpoint.hash).ok()??;
     let key = loc.block.encode();
-    if let std::collections::hash_map::Entry::Vacant(slot) = block_cache.entry(key) {
+    if !block_cache.contains_key(&key) {
+        if block_cache.len() >= MAX_TX_SEARCH_BLOCK_READS {
+            return None;
+        }
         let bytes = chainstate.read_block(loc.block).ok()?;
         let block = Block::consensus_decode(&bytes).ok()?;
-        slot.insert(block);
+        block_cache.insert(key, block);
     }
     let block = block_cache.get(&key)?;
     let prev_tx = block.transactions.get(loc.index as usize)?;
@@ -3936,5 +3984,58 @@ mod tests {
         assert_eq!(status.total_collateral_flux, 40_000);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_csp_matches_inline_script_sha256_and_enforces_strict_directives() {
+        use base64::Engine;
+        use fluxd_primitives::hash::sha256;
+
+        // Extract the single inline <script>...</script> block from EXPLORER_HTML and verify
+        // EXPLORER_CSP_HEADER pins its exact SHA-256 digest instead of 'unsafe-inline' (D-L10).
+        let open = EXPLORER_HTML
+            .find("<script>")
+            .expect("EXPLORER_HTML must contain an inline <script> block");
+        let after_open = open + "<script>".len();
+        let close = EXPLORER_HTML[after_open..]
+            .find("</script>")
+            .expect("EXPLORER_HTML must close <script>");
+        assert!(
+            !EXPLORER_HTML[after_open + close + "</script>".len()..].contains("<script"),
+            "EXPLORER_HTML must contain only a single inline <script> block"
+        );
+        let script_body = &EXPLORER_HTML[after_open..after_open + close];
+        let digest = sha256(script_body.as_bytes());
+        let expected_hash_token = format!(
+            "'sha256-{}'",
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        );
+
+        assert!(
+            EXPLORER_CSP_HEADER.contains(&expected_hash_token),
+            "EXPLORER_CSP_HEADER must contain exact inline script hash {expected_hash_token}, got: {EXPLORER_CSP_HEADER}"
+        );
+        assert!(
+            EXPLORER_CSP_HEADER.contains("frame-ancestors 'none'"),
+            "CSP must include frame-ancestors 'none'"
+        );
+        assert!(
+            EXPLORER_CSP_HEADER.contains("base-uri 'none'"),
+            "CSP must include base-uri 'none'"
+        );
+        assert!(
+            EXPLORER_CSP_HEADER.contains("form-action 'none'"),
+            "CSP must include form-action 'none'"
+        );
+        // Verify script-src does NOT permit 'unsafe-inline'.
+        let script_src = EXPLORER_CSP_HEADER
+            .split(';')
+            .map(str::trim)
+            .find(|part| part.starts_with("script-src "))
+            .expect("CSP must declare script-src");
+        assert!(
+            !script_src.contains("'unsafe-inline'"),
+            "script-src must not allow 'unsafe-inline': {script_src}"
+        );
     }
 }
