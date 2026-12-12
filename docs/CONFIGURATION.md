@@ -56,7 +56,12 @@ networks.
 - `--conf PATH`
   - Config file path (default: `<data-dir>/flux.conf`).
 - `--db-info`, `--db-info-keys`, `--db-integrity`
-  - Print JSON diagnostics and exit.
+  - Print JSON diagnostics and exit. Stop the node first and use an existing Fjall data directory.
+    These commands and the offline scans leave peer files, pending reindex requests, schema markers
+    and unpublished flatfile tails in place. A tail mismatch makes `--db-integrity` exit nonzero.
+    Normal startup can repair a tail. The directory lock and Fjall journal recovery still apply,
+    so use a copy when preserving the files byte for byte.
+  - Run reindex, resync and snapshot operations separately from inspection.
   - `--db-integrity` checks up to 288 recent local blocks and enabled transaction, spent and address indexes.
     Read `verifychain.checked_blocks`, `skipped_indexes` and `history_boundary` in the JSON output to see what was covered.
     Use the same index flags as the running node.

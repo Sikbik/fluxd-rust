@@ -67,6 +67,7 @@ pub mod electrum;
 #[cfg(feature = "operator")]
 pub mod explorer_ui;
 mod fee_estimator;
+mod offline;
 pub use fluxd_p2p::{flux_v2, flux_v2_transport};
 #[cfg(feature = "operator")]
 pub mod fluxnode_manager;
@@ -2772,17 +2773,8 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         timestamps: config.log_timestamps,
     });
 
-    let spawn_tui = config.tui
-        && !config.db_info
-        && !config.db_info_keys
-        && !config.db_integrity
-        && config.snapshot_action.is_none()
-        && !config.scan_flatfiles
-        && !config.scan_supply
-        && !config.scan_fluxnodes
-        && config.debug_fluxnode_payee_script.is_none()
-        && config.debug_fluxnode_payout_height.is_none()
-        && config.debug_fluxnode_payee_candidates.is_none();
+    let inspect = offline::requested(&config);
+    let spawn_tui = config.tui && !inspect && config.snapshot_action.is_none();
 
     if spawn_tui || config.dashboard_addr.is_some() {
         logging::enable_capture(4096);
@@ -2816,7 +2808,11 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     let blocks_path = data_dir.join("blocks");
     let reindex_flag_path = data_dir.join(REINDEX_REQUEST_FILE_NAME);
 
-    fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
+    if inspect {
+        offline::check_request(&config, &db_path, &blocks_path)?;
+    } else {
+        fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
+    }
     let _data_dir_lock = lock_data_dir(data_dir)?;
     regtest::check_directory(data_dir, config.regtest_pon)?;
 
@@ -2931,7 +2927,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         let _ = fs::remove_file(data_dir.join(MEMPOOL_FILE_NAME));
         let _ = fs::remove_file(data_dir.join(FEE_ESTIMATES_FILE_NAME));
         let _ = fs::remove_file(&reindex_flag_path);
-    } else if config.reindex || reindex_flag_path.exists() {
+    } else if !inspect && (config.reindex || reindex_flag_path.exists()) {
         validate_reindex_allowed(config.node_mode, &blocks_path, &db_path)?;
         reindex_from_flatfiles = blocks_path.exists();
         log_info!(
@@ -2956,18 +2952,8 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
-    let is_offline_tool = config.db_integrity
-        || config.scan_flatfiles
-        || config.scan_supply
-        || config.scan_fluxnodes
-        || config.debug_fluxnode_payee_script.is_some()
-        || config.debug_fluxnode_payout_height.is_some()
-        || config.debug_fluxnode_payee_candidates.is_some();
     let open_store_start = Instant::now();
     let selected = secondary_indexes::selected(&config);
-    if !selected.is_empty() && (is_offline_tool || config.db_info) {
-        return Err("Run selective reindex separately from read-only inspection commands".into());
-    }
     let store = secondary_indexes::open_for_rebuild(&config, &db_path, &selected)?;
     log_info!(
         "Startup: opened store in {}ms",
@@ -2977,8 +2963,13 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
 
     let chainstate_options = chainstate_options_for(&config);
     let schema_start = Instant::now();
-    let db_schema_version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
-    ensure_secondary_index_versions(store.as_ref(), chainstate_options)?;
+    let db_schema_version = if inspect {
+        offline::read_schema(&store, chainstate_options)?
+    } else {
+        let version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
+        ensure_secondary_index_versions(store.as_ref(), chainstate_options)?;
+        version
+    };
     fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
         .map_err(|err| err.to_string())?;
     let assumeutxo_mismatch = Arc::new(AtomicBool::new(false));
@@ -3017,9 +3008,12 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.utxo_cache_entries,
         chainstate_options,
     ));
+    if inspect {
+        return offline::run(&config, &chainstate, &params, &blocks_path);
+    }
     configure_durability(&chainstate, shutdown_tx.clone());
 
-    if !reindex_from_flatfiles && !config.db_info {
+    if !reindex_from_flatfiles {
         let recovered = chainstate
             .recover_flatfiles_on_startup()
             .map_err(|err| format!("flatfile startup verification failed: {err}"))?;
@@ -3032,14 +3026,12 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
-    if !config.db_info && !is_offline_tool && db_schema_version == LEGACY_DB_SCHEMA_VERSION {
+    if db_schema_version == LEGACY_DB_SCHEMA_VERSION {
         upgrade_db_schema(store.as_ref())?;
     }
-    if !config.db_info
-        && !is_offline_tool
-        && chainstate
-            .migrate_genesis_utxo()
-            .map_err(|e| e.to_string())?
+    if chainstate
+        .migrate_genesis_utxo()
+        .map_err(|e| e.to_string())?
     {
         chainstate.sync().map_err(|e| e.to_string())?;
         log_info!("Removed legacy zero-value genesis coin from the UTXO set");
@@ -3238,19 +3230,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
-    if config.db_info {
-        let info = db_info::collect_db_info(
-            chainstate.as_ref(),
-            store.as_ref(),
-            data_dir,
-            backend,
-            true,
-            config.db_info_keys,
-        )?;
-        let json = serde_json::to_string_pretty(&info).map_err(|err| err.to_string())?;
-        println!("{json}");
-        return Ok(());
-    }
     let header_peer_book = Arc::new(HeaderPeerBook::default());
     let addr_book = Arc::new(AddrBook::default());
     let added_nodes = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -3286,9 +3265,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         Err(err) => log_warn!("failed to load anchor peers: {err}"),
     }
 
-    let active_proxy: Option<SocketAddr> = if is_offline_tool {
-        None
-    } else if let Some(proxy_addr) = config.proxy {
+    let active_proxy: Option<SocketAddr> = if let Some(proxy_addr) = config.proxy {
         let probe_ok = if config.tor {
             socks5::probe_tor_socks5_proxy(proxy_addr, Duration::from_secs(3)).await
         } else {
@@ -3335,7 +3312,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     };
 
     let onion_book_opt: Option<(Arc<tor_control::OnionAddrBook>, PathBuf)> =
-        if !is_offline_tool && active_proxy.is_some() {
+        if active_proxy.is_some() {
             let onion_book = Arc::new(tor_control::OnionAddrBook::default());
             let onion_peers_path = data_dir.join(tor_control::ONION_PEERS_FILE_NAME);
             match onion_book.load_file(&onion_peers_path) {
@@ -3360,7 +3337,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
             None
         };
 
-    if !is_offline_tool && !config.addnode_nodes.is_empty() {
+    if !config.addnode_nodes.is_empty() {
         if let Ok(mut guard) = added_nodes.lock() {
             guard.extend(config.addnode_nodes.iter().cloned());
         }
@@ -3418,95 +3395,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.network,
         config.backend
     );
-
-    if config.db_integrity {
-        const CHECKLEVEL: u32 = 5;
-        const NUMBLOCKS: u32 = 288;
-
-        let verify = crate::verify_chain::verify_chain(chainstate.as_ref(), CHECKLEVEL, NUMBLOCKS);
-        let verify_json = match verify.as_ref() {
-            Ok(report) => serde_json::json!({
-                "ok": true,
-                "checklevel": CHECKLEVEL,
-                "numblocks": NUMBLOCKS,
-                "checked_blocks": report.checked_blocks,
-                "skipped_indexes": report.skipped_indexes,
-                "history_boundary": report.history_boundary,
-            }),
-            Err(err) => serde_json::json!({
-                "ok": false,
-                "checklevel": CHECKLEVEL,
-                "numblocks": NUMBLOCKS,
-                "error": err,
-            }),
-        };
-
-        let mut info = db_info::collect_db_info(
-            chainstate.as_ref(),
-            store.as_ref(),
-            data_dir,
-            backend,
-            false,
-            false,
-        )?;
-        if let Some(obj) = info.as_object_mut() {
-            obj.insert("verifychain".to_string(), verify_json);
-        } else {
-            info = serde_json::json!({
-                "verifychain": verify_json,
-                "db_info": info,
-            });
-        }
-        let output = serde_json::to_string_pretty(&info).map_err(|err| err.to_string())?;
-        println!("{output}");
-
-        let flatfiles_ok = info
-            .as_object()
-            .and_then(|obj| obj.get("integrity"))
-            .and_then(|value| value.get("ok"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if verify.is_err() || !flatfiles_ok {
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
-    if config.scan_flatfiles {
-        scan_flatfiles(chainstate.as_ref(), &blocks_path)?;
-        return Ok(());
-    }
-
-    if config.scan_supply {
-        scan_supply(chainstate.as_ref(), params.as_ref())?;
-        return Ok(());
-    }
-
-    if config.scan_fluxnodes {
-        scan_fluxnodes(chainstate.as_ref())?;
-        return Ok(());
-    }
-
-    if let Some(script) = config.debug_fluxnode_payee_script.as_deref() {
-        debug_find_fluxnode_payee_script(chainstate.as_ref(), script)?;
-        return Ok(());
-    }
-
-    if let Some(height) = config.debug_fluxnode_payout_height {
-        debug_print_expected_fluxnode_payouts(chainstate.as_ref(), params.as_ref(), height)?;
-        return Ok(());
-    }
-
-    if let Some(args) = config.debug_fluxnode_payee_candidates {
-        debug_print_fluxnode_payee_candidates(
-            chainstate.as_ref(),
-            params.as_ref(),
-            args.tier,
-            args.height,
-            args.limit,
-        )?;
-        return Ok(());
-    }
 
     let zmq_privacy_mode = config.tor || active_proxy.is_some();
     if let Some(publisher) = zmq::ZmqPublisher::start_with_privacy(
@@ -4756,740 +4644,6 @@ fn sync_on_shutdown<S: KeyValueStore>(
         .map_err(|err| format!("failed to sync chainstate on shutdown: {err}"))
 }
 
-fn scan_supply<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
-) -> Result<(), String> {
-    let best = chainstate.best_block().map_err(|err| err.to_string())?;
-    let Some(best) = best else {
-        println!("No blocks found in the local database.");
-        return Ok(());
-    };
-    if best.height < 0 {
-        println!("No blocks found in the local database.");
-        return Ok(());
-    }
-
-    let mut total_coinbase: i128 = 0;
-    let mut total_expected: i128 = 0;
-    let mut last_progress = Instant::now();
-
-    for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block location for height {height}"))?;
-        let bytes = chainstate
-            .read_block(location)
-            .map_err(|err| err.to_string())?;
-        let block = Block::consensus_decode(&bytes).map_err(|err| err.to_string())?;
-        let coinbase = block
-            .transactions
-            .first()
-            .ok_or_else(|| format!("missing coinbase at height {height}"))?;
-        let coinbase_value = tx_value_out_for_supply(coinbase)?;
-        total_coinbase += coinbase_value as i128;
-
-        let expected = block_subsidy(height, &params.consensus) as i128
-            + exchange_fund_amount(height, &params.funding) as i128
-            + foundation_fund_amount(height, &params.funding) as i128
-            + swap_pool_amount(height as i64, &params.swap_pool) as i128;
-        total_expected += expected;
-
-        if height > 0 && height % 100_000 == 0 {
-            println!(
-                "Scanned height {} (elapsed {:?})",
-                height,
-                last_progress.elapsed()
-            );
-            last_progress = Instant::now();
-        }
-    }
-
-    let delta = total_coinbase - total_expected;
-    println!("Supply scan complete at height {}", best.height);
-    println!(
-        "Total coinbase out: {} ({})",
-        total_coinbase,
-        format_amount(total_coinbase)
-    );
-    println!(
-        "Expected subsidy+funds: {} ({})",
-        total_expected,
-        format_amount(total_expected)
-    );
-    println!(
-        "Coinbase minus expected: {} ({})",
-        delta,
-        format_amount(delta)
-    );
-    Ok(())
-}
-
-fn scan_fluxnodes<S: KeyValueStore>(chainstate: &ChainState<S>) -> Result<(), String> {
-    let records = chainstate
-        .fluxnode_records()
-        .map_err(|err| err.to_string())?;
-    if records.is_empty() {
-        println!("No fluxnode records found in the local database.");
-        return Ok(());
-    }
-
-    let mut total = 0usize;
-    let mut confirmed_total = 0usize;
-    let mut tier_total = [0usize; 3];
-    let mut tier_confirmed = [0usize; 3];
-    let mut collateral_value_zero = 0usize;
-
-    let mut min_start: Option<u32> = None;
-    let mut max_start: Option<u32> = None;
-    let mut min_confirmed: Option<u32> = None;
-    let mut max_confirmed: Option<u32> = None;
-    let mut min_last_confirmed: Option<u32> = None;
-    let mut max_last_confirmed: Option<u32> = None;
-    let mut min_last_paid: Option<u32> = None;
-    let mut max_last_paid: Option<u32> = None;
-
-    for record in &records {
-        total += 1;
-        if record.collateral_value == 0 {
-            collateral_value_zero += 1;
-        }
-        if (1..=3).contains(&record.tier) {
-            tier_total[(record.tier - 1) as usize] += 1;
-        }
-
-        min_start = Some(min_start.map_or(record.start_height, |v| v.min(record.start_height)));
-        max_start = Some(max_start.map_or(record.start_height, |v| v.max(record.start_height)));
-        min_last_confirmed = Some(
-            min_last_confirmed.map_or(record.last_confirmed_height, |v| {
-                v.min(record.last_confirmed_height)
-            }),
-        );
-        max_last_confirmed = Some(
-            max_last_confirmed.map_or(record.last_confirmed_height, |v| {
-                v.max(record.last_confirmed_height)
-            }),
-        );
-        min_last_paid =
-            Some(min_last_paid.map_or(record.last_paid_height, |v| v.min(record.last_paid_height)));
-        max_last_paid =
-            Some(max_last_paid.map_or(record.last_paid_height, |v| v.max(record.last_paid_height)));
-
-        if record.confirmed_height > 0 {
-            confirmed_total += 1;
-            if (1..=3).contains(&record.tier) {
-                tier_confirmed[(record.tier - 1) as usize] += 1;
-            }
-            min_confirmed = Some(
-                min_confirmed.map_or(record.confirmed_height, |v| v.min(record.confirmed_height)),
-            );
-            max_confirmed = Some(
-                max_confirmed.map_or(record.confirmed_height, |v| v.max(record.confirmed_height)),
-            );
-        }
-    }
-
-    println!("Fluxnode DB scan complete");
-    println!("Total records: {total}");
-    println!("Confirmed records: {confirmed_total}");
-    println!(
-        "Tier totals: cumulus={} nimbus={} stratus={}",
-        tier_total[0], tier_total[1], tier_total[2]
-    );
-    println!(
-        "Tier confirmed: cumulus={} nimbus={} stratus={}",
-        tier_confirmed[0], tier_confirmed[1], tier_confirmed[2]
-    );
-    println!("Records with collateral_value=0: {collateral_value_zero}");
-    if let (Some(min), Some(max)) = (min_start, max_start) {
-        println!("start_height range: {min}..{max}");
-    }
-    if let (Some(min), Some(max)) = (min_confirmed, max_confirmed) {
-        println!("confirmed_height range: {min}..{max}");
-    }
-    if let (Some(min), Some(max)) = (min_last_confirmed, max_last_confirmed) {
-        println!("last_confirmed_height range: {min}..{max}");
-    }
-    if let (Some(min), Some(max)) = (min_last_paid, max_last_paid) {
-        println!("last_paid_height range: {min}..{max}");
-    }
-    Ok(())
-}
-
-fn debug_find_fluxnode_payee_script<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    target_script: &[u8],
-) -> Result<(), String> {
-    let records = chainstate
-        .fluxnode_records()
-        .map_err(|err| err.to_string())?;
-    if records.is_empty() {
-        println!("No fluxnode records found in the local database.");
-        return Ok(());
-    }
-
-    let mut matches = 0usize;
-    for record in &records {
-        let utxo = chainstate
-            .utxo_entry(&record.collateral)
-            .map_err(|err| err.to_string())?;
-
-        let operator_pubkey = chainstate
-            .fluxnode_key(record.operator_pubkey)
-            .map_err(|err| err.to_string())?
-            .unwrap_or_default();
-
-        let mut candidate_scripts = Vec::new();
-        if let Some(key) = record.p2sh_script {
-            if let Some(redeem_script) = chainstate
-                .fluxnode_key(key)
-                .map_err(|err| err.to_string())?
-            {
-                let script_hash = fluxd_primitives::hash::hash160(&redeem_script);
-                let mut script = Vec::with_capacity(23);
-                script.extend_from_slice(&[0xa9, 0x14]);
-                script.extend_from_slice(&script_hash);
-                script.push(0x87);
-                candidate_scripts.push(("p2sh(redeem_script)", script));
-            }
-        }
-        if let Some(key) = record.collateral_pubkey {
-            if let Some(collateral_pubkey) = chainstate
-                .fluxnode_key(key)
-                .map_err(|err| err.to_string())?
-            {
-                let pubkey_hash = fluxd_primitives::hash::hash160(&collateral_pubkey);
-                let mut script = Vec::with_capacity(25);
-                script.extend_from_slice(&[0x76, 0xa9, 0x14]);
-                script.extend_from_slice(&pubkey_hash);
-                script.extend_from_slice(&[0x88, 0xac]);
-                candidate_scripts.push(("p2pkh(collateral_pubkey)", script));
-            }
-        }
-        if let Some(utxo) = utxo.as_ref() {
-            candidate_scripts.push(("collateral_utxo_script", utxo.script_pubkey.clone()));
-        }
-
-        let found = candidate_scripts
-            .iter()
-            .any(|(_, script)| script.as_slice() == target_script);
-        if !found {
-            continue;
-        }
-
-        matches += 1;
-        println!(
-            "Match {matches}: {}",
-            outpoint_to_string(&record.collateral)
-        );
-        println!(
-            "  tier={} confirmed_height={} last_confirmed_height={} last_paid_height={} collateral_value={}",
-            record.tier,
-            record.confirmed_height,
-            record.last_confirmed_height,
-            record.last_paid_height,
-            record.collateral_value,
-        );
-        println!(
-            "  operator_pubkey_hash160={}",
-            hex_encode(&fluxd_primitives::hash::hash160(&operator_pubkey))
-        );
-        if let Some(utxo) = utxo {
-            println!(
-                "  utxo: value={} script={}",
-                utxo.value,
-                hex_encode(&utxo.script_pubkey)
-            );
-        } else {
-            println!("  utxo: missing");
-        }
-        for (label, script) in candidate_scripts {
-            let is_match = script.as_slice() == target_script;
-            if is_match {
-                println!("  script[{label}]=MATCH {}", hex_encode(&script));
-            } else {
-                println!("  script[{label}]={}", hex_encode(&script));
-            }
-        }
-    }
-
-    if matches == 0 {
-        println!(
-            "No fluxnode records matched script {}",
-            hex_encode(target_script)
-        );
-    } else {
-        println!("Total matches: {matches}");
-    }
-
-    Ok(())
-}
-
-fn debug_print_expected_fluxnode_payouts<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
-    height: i32,
-) -> Result<(), String> {
-    let payouts = chainstate
-        .deterministic_fluxnode_payouts(height, params)
-        .map_err(|err| err.to_string())?;
-    if payouts.is_empty() {
-        println!("No deterministic fluxnode payouts at height {height}");
-        return Ok(());
-    }
-
-    let records = chainstate
-        .fluxnode_records()
-        .map_err(|err| err.to_string())?;
-    let mut record_by_outpoint = HashMap::new();
-    for record in records {
-        record_by_outpoint.insert(outpoint_to_string(&record.collateral), record);
-    }
-
-    let block_value = fluxd_consensus::block_subsidy(height, &params.consensus);
-    println!("Expected fluxnode payouts at height {height} (block_value={block_value})");
-    for (tier, outpoint, script_pubkey, amount) in payouts {
-        let key = outpoint_to_string(&outpoint);
-        println!(
-            "- tier={} outpoint={} amount={} script={}",
-            tier,
-            key,
-            amount,
-            hex_encode(&script_pubkey)
-        );
-        if let Some(record) = record_by_outpoint.get(&key) {
-            println!(
-                "  record: tier={} confirmed_height={} last_confirmed_height={} last_paid_height={} p2sh_script={} collateral_pubkey={}",
-                record.tier,
-                record.confirmed_height,
-                record.last_confirmed_height,
-                record.last_paid_height,
-                record.p2sh_script.is_some(),
-                record.collateral_pubkey.is_some()
-            );
-        } else {
-            println!("  record: missing");
-        }
-    }
-
-    Ok(())
-}
-
-fn debug_print_fluxnode_payee_candidates<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
-    tier: u8,
-    height: i32,
-    limit: usize,
-) -> Result<(), String> {
-    if !(1..=3).contains(&tier) {
-        return Err(format!("invalid tier {tier} (expected 1..=3)"));
-    }
-    if height <= 0 {
-        return Err(format!("invalid height {height} (expected > 0)"));
-    }
-    if limit == 0 {
-        return Err("limit must be > 0".to_string());
-    }
-
-    let pay_height = height.saturating_sub(1);
-    let pay_height_u32 =
-        u32::try_from(pay_height).map_err(|_| "height out of range".to_string())?;
-    let expiration = {
-        use fluxd_consensus::constants::{
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4,
-        };
-
-        let upgrades = &params.consensus.upgrades;
-        let count = if network_upgrade_active(pay_height, upgrades, UpgradeIndex::Pon) {
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4
-        } else if network_upgrade_active(pay_height, upgrades, UpgradeIndex::Halving) {
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3
-        } else if network_upgrade_active(pay_height, upgrades, UpgradeIndex::Flux) {
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2
-        } else {
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1
-        };
-        u32::try_from(count).unwrap_or_default()
-    };
-    let expire_height_for_last_confirmed = |last_confirmed_height: u32| -> u32 {
-        use fluxd_consensus::constants::{
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4,
-        };
-
-        let expiration_for_height = |height: u32| -> u32 {
-            let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
-            let upgrades = &params.consensus.upgrades;
-            let count = if network_upgrade_active(height_i32, upgrades, UpgradeIndex::Pon) {
-                FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4
-            } else if network_upgrade_active(height_i32, upgrades, UpgradeIndex::Halving) {
-                FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3
-            } else if network_upgrade_active(height_i32, upgrades, UpgradeIndex::Flux) {
-                FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2
-            } else {
-                FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1
-            };
-            u32::try_from(count).unwrap_or_default()
-        };
-
-        let mut expiration = expiration_for_height(last_confirmed_height);
-        let mut expire_height = last_confirmed_height
-            .saturating_add(expiration)
-            .saturating_add(1);
-        loop {
-            let next_expiration = expiration_for_height(expire_height);
-            if next_expiration == expiration {
-                break;
-            }
-            expiration = next_expiration;
-            expire_height = last_confirmed_height
-                .saturating_add(expiration)
-                .saturating_add(1);
-        }
-        expire_height
-    };
-
-    let mut candidates: Vec<FluxnodeRecord> = chainstate
-        .fluxnode_records()
-        .map_err(|err| err.to_string())?
-        .into_iter()
-        .filter(|record| record.tier == tier && record.confirmed_height > 0)
-        .collect();
-
-    candidates.sort_by(|a, b| {
-        let a_has_last_paid = a.last_paid_height > 0;
-        let b_has_last_paid = b.last_paid_height > 0;
-        let a_comparator_height = if a_has_last_paid {
-            a.last_paid_height
-        } else {
-            a.confirmed_height
-        };
-        let b_comparator_height = if b_has_last_paid {
-            b.last_paid_height
-        } else {
-            b.confirmed_height
-        };
-        a_comparator_height
-            .cmp(&b_comparator_height)
-            .then_with(|| a_has_last_paid.cmp(&b_has_last_paid))
-            .then_with(|| a.collateral.hash.cmp(&b.collateral.hash))
-            .then_with(|| a.collateral.index.cmp(&b.collateral.index))
-    });
-
-    println!(
-        "Fluxnode payee candidates tier={tier} height={height} (pay_height={pay_height} expiration={expiration})",
-    );
-    println!("Candidates scanned: {}", candidates.len());
-
-    #[derive(Clone)]
-    struct EligibleCandidate {
-        idx: usize,
-        outpoint: OutPoint,
-        comparator_height: u32,
-        has_last_paid: bool,
-        confirmed_height: u32,
-        last_confirmed_height: u32,
-        last_paid_height: u32,
-        collateral_value: i64,
-        script: Vec<u8>,
-        utxo_value: i64,
-        utxo_script: Vec<u8>,
-        is_p2sh: bool,
-    }
-
-    let mut eligible: Vec<EligibleCandidate> = Vec::new();
-    for (idx, record) in candidates.iter().enumerate() {
-        let expired =
-            pay_height_u32 >= expire_height_for_last_confirmed(record.last_confirmed_height);
-        if expired {
-            continue;
-        }
-        let Some(utxo) = chainstate
-            .utxo_entry(&record.collateral)
-            .map_err(|err| err.to_string())?
-        else {
-            continue;
-        };
-        if !fluxd_consensus::fluxnode_collateral_matches_tier(
-            pay_height,
-            utxo.value,
-            tier,
-            &params.fluxnode,
-        ) {
-            continue;
-        }
-
-        let (script, is_p2sh) = if let Some(key) = record.p2sh_script {
-            let redeem_script = chainstate
-                .fluxnode_key(key)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| "missing fluxnode redeem script".to_string())?;
-            let script_hash = fluxd_primitives::hash::hash160(&redeem_script);
-            let mut script = Vec::with_capacity(23);
-            script.extend_from_slice(&[0xa9, 0x14]);
-            script.extend_from_slice(&script_hash);
-            script.push(0x87);
-            (script, true)
-        } else {
-            let collateral_key = record
-                .collateral_pubkey
-                .ok_or_else(|| "missing fluxnode collateral pubkey key".to_string())?;
-            let pubkey_bytes = chainstate
-                .fluxnode_key(collateral_key)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| "missing fluxnode collateral pubkey bytes".to_string())?;
-            let is_p2sh_signing_key = params.fluxnode.p2sh_public_keys.iter().any(|key| {
-                parse_hex_bytes(key.key)
-                    .as_ref()
-                    .is_some_and(|expected| expected.as_slice() == pubkey_bytes.as_slice())
-            });
-            if is_p2sh_signing_key {
-                (utxo.script_pubkey.clone(), true)
-            } else {
-                let pubkey_hash = fluxd_primitives::hash::hash160(&pubkey_bytes);
-                let mut script = Vec::with_capacity(25);
-                script.extend_from_slice(&[0x76, 0xa9, 0x14]);
-                script.extend_from_slice(&pubkey_hash);
-                script.extend_from_slice(&[0x88, 0xac]);
-                (script, false)
-            }
-        };
-
-        let has_last_paid = record.last_paid_height > 0;
-        let comparator_height = if has_last_paid {
-            record.last_paid_height
-        } else {
-            record.confirmed_height
-        };
-        eligible.push(EligibleCandidate {
-            idx,
-            outpoint: record.collateral.clone(),
-            comparator_height,
-            has_last_paid,
-            confirmed_height: record.confirmed_height,
-            last_confirmed_height: record.last_confirmed_height,
-            last_paid_height: record.last_paid_height,
-            collateral_value: record.collateral_value,
-            script,
-            utxo_value: utxo.value,
-            utxo_script: utxo.script_pubkey.clone(),
-            is_p2sh,
-        });
-        if eligible.len() >= 10 {
-            break;
-        }
-    }
-
-    for (idx, record) in candidates.iter().enumerate().take(limit) {
-        let has_last_paid = record.last_paid_height > 0;
-        let comparator_height = if has_last_paid {
-            record.last_paid_height
-        } else {
-            record.confirmed_height
-        };
-        let outpoint_str = outpoint_to_string(&record.collateral);
-
-        let expired =
-            pay_height_u32 >= expire_height_for_last_confirmed(record.last_confirmed_height);
-        let utxo = chainstate
-            .utxo_entry(&record.collateral)
-            .map_err(|err| err.to_string())?;
-        let collateral_matches = utxo.as_ref().is_some_and(|utxo| {
-            fluxd_consensus::fluxnode_collateral_matches_tier(
-                pay_height,
-                utxo.value,
-                tier,
-                &params.fluxnode,
-            )
-        });
-
-        let mut status = Vec::new();
-        if eligible.first().map(|entry| entry.idx) == Some(idx) {
-            status.push("WINNER");
-        }
-        if expired {
-            status.push("expired");
-        }
-        if utxo.is_none() {
-            status.push("missing_utxo");
-        }
-        if !collateral_matches {
-            status.push("collateral_mismatch");
-        }
-        let status = if status.is_empty() {
-            "ok".to_string()
-        } else {
-            status.join(",")
-        };
-
-        println!(
-            "#{idx:>5} outpoint={outpoint_str} comparator_height={comparator_height} has_last_paid={has_last_paid} confirmed_height={} last_confirmed_height={} last_paid_height={} collateral_value={} [{status}]",
-            record.confirmed_height,
-            record.last_confirmed_height,
-            record.last_paid_height,
-            record.collateral_value,
-        );
-
-        if let Some(utxo) = utxo {
-            println!(
-                "      utxo: value={} script={}",
-                utxo.value,
-                hex_encode(&utxo.script_pubkey)
-            );
-        } else {
-            println!("      utxo: missing");
-        }
-    }
-
-    if eligible.is_empty() {
-        println!("Selected payee: none (no eligible candidates)");
-        return Ok(());
-    }
-    println!("Eligible candidates (first {}):", eligible.len());
-    for entry in &eligible {
-        println!(
-            "- idx={} outpoint={} comparator_height={} has_last_paid={} confirmed_height={} last_confirmed_height={} last_paid_height={} collateral_value={} script={} utxo_value={} utxo_script={} p2sh={}",
-            entry.idx,
-            outpoint_to_string(&entry.outpoint),
-            entry.comparator_height,
-            entry.has_last_paid,
-            entry.confirmed_height,
-            entry.last_confirmed_height,
-            entry.last_paid_height,
-            entry.collateral_value,
-            hex_encode(&entry.script),
-            entry.utxo_value,
-            hex_encode(&entry.utxo_script),
-            entry.is_p2sh,
-        );
-    }
-
-    Ok(())
-}
-
-fn scan_flatfiles<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    blocks_path: &std::path::Path,
-) -> Result<(), String> {
-    let best = chainstate.best_block().map_err(|err| err.to_string())?;
-    let Some(best) = best else {
-        println!("No blocks found in the local database.");
-        return Ok(());
-    };
-    if best.height < 0 {
-        println!("No blocks found in the local database.");
-        return Ok(());
-    }
-
-    let mut last_progress = Instant::now();
-    for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block location for height {height}"))?;
-        match read_flatfile_len(blocks_path, location.file_id, location.offset) {
-            Ok(stored_len) => {
-                if stored_len != location.len {
-                    return Err(format!(
-                        "flatfile length mismatch at height {height} hash {}: expected {} got {} (file data{:05}.dat offset {})",
-                        hash256_to_hex(&hash),
-                        location.len,
-                        stored_len,
-                        location.file_id,
-                        location.offset
-                    ));
-                }
-            }
-            Err(err) => {
-                return Err(format!(
-                    "flatfile read failed at height {height} hash {} (file data{:05}.dat offset {}): {err}",
-                    hash256_to_hex(&hash),
-                    location.file_id,
-                    location.offset
-                ));
-            }
-        }
-
-        if height > 0 && height % 100_000 == 0 {
-            println!(
-                "Scanned height {} (elapsed {:?})",
-                height,
-                last_progress.elapsed()
-            );
-            last_progress = Instant::now();
-        }
-    }
-
-    println!("Flatfile scan complete at height {}", best.height);
-    Ok(())
-}
-
-fn read_flatfile_len(
-    blocks_path: &std::path::Path,
-    file_id: u32,
-    offset: u64,
-) -> Result<u32, String> {
-    let path = blocks_path.join(format!("data{file_id:05}.dat"));
-    let mut file = File::open(&path).map_err(|err| err.to_string())?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|err| err.to_string())?;
-    let mut len_bytes = [0u8; 4];
-    file.read_exact(&mut len_bytes)
-        .map_err(|err| err.to_string())?;
-    Ok(u32::from_le_bytes(len_bytes))
-}
-
-fn tx_value_out_for_supply(tx: &Transaction) -> Result<i64, String> {
-    let mut total = 0i64;
-    for output in &tx.vout {
-        if output.value < 0 || output.value > MAX_MONEY {
-            return Err("coinbase output value out of range".to_string());
-        }
-        total = total
-            .checked_add(output.value)
-            .ok_or_else(|| "coinbase output value out of range".to_string())?;
-        if !money_range(total) {
-            return Err("coinbase output value out of range".to_string());
-        }
-    }
-
-    if tx.value_balance <= 0 {
-        let balance = -tx.value_balance;
-        total = total
-            .checked_add(balance)
-            .ok_or_else(|| "coinbase output value out of range".to_string())?;
-        if !money_range(balance) || !money_range(total) {
-            return Err("coinbase output value out of range".to_string());
-        }
-    }
-
-    for joinsplit in &tx.join_splits {
-        total = total
-            .checked_add(joinsplit.vpub_old)
-            .ok_or_else(|| "coinbase output value out of range".to_string())?;
-        if !money_range(joinsplit.vpub_old) || !money_range(total) {
-            return Err("coinbase output value out of range".to_string());
-        }
-    }
-
-    Ok(total)
-}
-
 fn format_amount(amount: i128) -> String {
     let sign = if amount < 0 { "-" } else { "" };
     let abs = amount.abs();
@@ -5499,6 +4653,7 @@ fn format_amount(amount: i128) -> String {
 }
 
 // Reindexing a snapshot's partial block history would discard the imported base.
+
 fn mark_snapshot_pruned(data_dir: &Path, height: i32) -> Result<(), String> {
     let marker = data_dir.join("blocks").join(".pruned");
     if marker.is_file() {

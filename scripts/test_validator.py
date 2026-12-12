@@ -66,12 +66,48 @@ def sync_validator(case, height, tip, txouts, peer=None, total_zat=0):
         case.assertEqual(summary["height"], height)
         case.assertEqual(summary["block_hash"], tip)
         case.assertEqual(summary["utxo_records"], txouts)
+    # Inspection must report an unpublished flatfile tail without repairing it,
+    # firing a pending reindex or consuming the next startup's peer files.
+    sentinels = {}
+    for name in ("anchors.dat", "peers.dat", "banlist.dat", "reindex.flag"):
+        path = data / name
+        sentinels[path] = b"offline inspection fixture"
+        path.write_bytes(sentinels[path])
+    block_file = sorted((data / "blocks").glob("data*.dat"))[-1]
+    with block_file.open("ab") as stream:
+        stream.write(b"unpublished tail")
+    sentinels[block_file] = block_file.read_bytes()
+    for options in (["--db-info"], ["--db-integrity"], ["--scan-flatfiles"],
+                    ["--db-info", "--reindex"], ["--db-integrity", "--resync"]):
+        result = subprocess.run([validator_bin(), *options, *common], env=case.env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+        if len(options) > 1:
+            case.assertNotEqual(result.returncode, 0, options)
+        elif options[0] == "--scan-flatfiles":
+            case.assertEqual(result.returncode, 0, result.stderr[-1000:])
+        else:
+            case.assertEqual(result.returncode, int(options[0] == "--db-integrity"),
+                             result.stderr[-1000:])
+            report = json.loads(result.stdout)
+            case.assertEqual(report["chain"]["best_block_hash"], tip)
+            case.assertFalse(report["integrity"]["ok"])
+            case.assertIn("blocks bytes", str(report["integrity"]["issues"]))
+        for path, content in sentinels.items():
+            case.assertTrue(path.is_file(), (options, path))
+            case.assertEqual(path.read_bytes(), content, (options, path))
     assert_no_services(case, data)
 
 
 class ValidatorTests(RegtestCase):
     def test_genesis_and_offline_tools(self):
         sync_validator(self, 0, REGTEST_GENESIS, 0)
+
+    def test_offline_inspection_requires_an_existing_database(self):
+        data = self.root / "missing"
+        result = subprocess.run([validator_bin(), "--regtest", "--data-dir", data, "--db-info"],
+                                env=self.env, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(data.exists())
 
     def test_disabled_services_are_rejected_before_startup(self):
         data = self.root / "unused"
