@@ -20,8 +20,8 @@ fn wallet_with_ssp() -> (Harness, String, String, String) {
             .save_with_wallet(&h.data_dir, &env.wallet.lock().unwrap())
             .unwrap();
     }
-    let details = refresh_wallet_details(&env.chainstate, &env.mempool, &env.wallet, None).unwrap();
-    h.state.update_wallet_addresses(details.addresses);
+    wallet_refresh::WalletRefresh::default().start(&mut h.state, &env.to_tui_init());
+    assert_eq!(h.state.wallet_detail_error, None);
     h.state.set_screen(Screen::Wallet);
     h.state.set_wallet_mode(WalletMode::FluxNodes);
     h.key(KeyCode::Char('r'));

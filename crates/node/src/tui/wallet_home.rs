@@ -365,7 +365,16 @@ pub(super) fn draw(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             Layout::vertical([Constraint::Length(rows), Constraint::Min(0)]).areas(summary);
         (a, b)
     };
-    let block = panel_block("Balances");
+    let block = panel_block(
+        if !state.is_remote
+            && state.wallet_transparent.is_none()
+            && state.wallet_detail_error.is_none()
+        {
+            "Balances · Checking..."
+        } else {
+            "Balances"
+        },
+    );
     let inner = block.inner(funds);
     frame.render_widget(block, funds);
     if !state.is_remote && inner.height > 0 {

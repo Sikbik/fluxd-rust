@@ -2666,6 +2666,11 @@ impl Wallet {
             .unwrap_or(0)
     }
 
+    /// Changes when the wallet's addresses, notes, history or coin controls change.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn tx_count(&self) -> usize {
         self.tx_history.len()
     }

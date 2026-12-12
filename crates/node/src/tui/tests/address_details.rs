@@ -18,8 +18,8 @@ fn wallet(locked: bool) -> (Harness, String, Zeroizing<String>) {
     h.state.wallet_unlocked_until = Some(guard.unlocked_until());
     h.state.wallet_hd_meta = guard.hd_meta().cloned();
     drop(guard);
-    let details = refresh_wallet_details(&env.chainstate, &env.mempool, &env.wallet, None).unwrap();
-    h.state.update_wallet_addresses(details.addresses);
+    wallet_refresh::WalletRefresh::default().start(&mut h.state, &env.to_tui_init());
+    assert_eq!(h.state.wallet_detail_error, None);
     h.state.set_screen(Screen::Wallet);
     h.state.wallet_selected_address = h
         .state
@@ -144,8 +144,8 @@ fn imported_key_round_trips_and_resizing_hides_it() {
         .unwrap()
         .import_wif_with_details(&key)
         .unwrap();
-    let details = refresh_wallet_details(&env.chainstate, &env.mempool, &env.wallet, None).unwrap();
-    h.state.update_wallet_addresses(details.addresses);
+    wallet_refresh::WalletRefresh::default().start(&mut h.state, &env.to_tui_init());
+    assert_eq!(h.state.wallet_detail_error, None);
     h.state.wallet_selected_address = h
         .state
         .wallet_addresses
@@ -219,7 +219,6 @@ fn export_for_sapling_warns_about_scope_and_renders_complete_wrapped_key() {
         .unwrap()
         .generate_new_sapling_address_bytes()
         .unwrap();
-    let details = refresh_wallet_details(&env.chainstate, &env.mempool, &env.wallet, None).unwrap();
     let address = bech32::encode::<Bech32>(Hrp::parse("za").unwrap(), &addr).unwrap();
     let secret = Zeroizing::new(
         env.wallet
@@ -233,7 +232,8 @@ fn export_for_sapling_warns_about_scope_and_renders_complete_wrapped_key() {
         bech32::encode::<Bech32>(Hrp::parse("secret-extended-key-main").unwrap(), &*secret)
             .unwrap(),
     );
-    h.state.update_wallet_addresses(details.addresses);
+    wallet_refresh::WalletRefresh::default().start(&mut h.state, &env.to_tui_init());
+    assert_eq!(h.state.wallet_detail_error, None);
     h.state.wallet_selected_address = h
         .state
         .wallet_addresses

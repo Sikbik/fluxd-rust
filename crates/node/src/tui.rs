@@ -6,6 +6,7 @@ mod navigation;
 mod overview;
 mod telemetry;
 mod wallet_home;
+mod wallet_refresh;
 
 use graphics::{row as plot_row, Plots};
 use std::cell::Cell as StdCell;
@@ -3770,6 +3771,10 @@ fn submit_wallet_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
 
     let selected_inputs = if state.wallet_selected_inputs.is_empty() {
         None
+    } else if state.wallet_transparent.is_none() {
+        state.wallet_status =
+            Some("Wait for the selected inputs to be checked before sending.".into());
+        return;
     } else {
         Some(
             state
@@ -10446,9 +10451,7 @@ impl TuiState {
         ) {
             self.wallet_modal = None;
         }
-        if mode == WalletMode::FluxNodes {
-            self.wallet_force_refresh = true;
-        }
+        self.wallet_force_refresh = true;
         if leaving_pq {
             self.reseal_pq_vault_if_encrypted();
         }
@@ -11185,9 +11188,16 @@ impl TuiState {
     }
 
     fn update_wallet_addresses(&mut self, addresses: Vec<WalletAddressRow>) {
+        // Keep the receive QR on the same address when importing or sorting
+        // rows. An explicit selection after creation takes precedence.
+        let selection = self.wallet_select_after_refresh.take().or_else(|| {
+            self.wallet_addresses
+                .get(self.wallet_selected_address)
+                .map(|row| row.address.clone())
+        });
         self.wallet_addresses = addresses;
 
-        if let Some(target) = self.wallet_select_after_refresh.take() {
+        if let Some(target) = selection {
             if let Some(found) = self
                 .wallet_addresses
                 .iter()
@@ -11658,6 +11668,7 @@ pub fn run_tui(
     set_mouse_capture(state.mouse_capture)?;
     let mut next_sample = Instant::now();
     let mut next_wallet_refresh = Instant::now();
+    let mut wallet_refresh = wallet_refresh::WalletRefresh::default();
     let mut next_tier_refresh = Instant::now();
     let mut next_splash_frame = Instant::now();
     let mut graphics = graphics::Renderer::detect();
@@ -11675,6 +11686,7 @@ pub fn run_tui(
             match init_rx.try_recv() {
                 Ok(init) => {
                     runtime = Some(init);
+                    state.wallet_force_refresh = state.screen == Screen::Wallet;
                     state.startup_status = Some("Loading shielded params...".to_string());
                     needs_redraw = true;
                 }
@@ -11886,182 +11898,138 @@ pub fn run_tui(
                 };
                 state.update_logs(logging::capture_snapshot(limit));
             }
-            if matches!(state.screen, Screen::Wallet)
-                && (now >= next_wallet_refresh || state.wallet_force_refresh)
-            {
-                let keeping_revealed_seed = (state.wallet_modal == Some(WalletModal::PqSeed)
-                    && state.pq_seed_revealed)
-                    || (state.wallet_modal == Some(WalletModal::HdSeed) && state.hd_seed_revealed)
-                    || (state.wallet_modal == Some(WalletModal::FluxnodeInfo)
-                        && state.fluxnode_info_state.revealed);
-                if keeping_revealed_seed {
-                    // Revalidate wallet unlock while seed modal is open: if the wallet
-                    // relocked, immediately hide the seed and drop/re-seal PQ & SSP stores.
-                    let still_unlocked = runtime.as_ref().is_some_and(|rt| {
-                        rt.wallet
-                            .lock()
-                            .ok()
-                            .is_some_and(|g| g.require_unlocked_ref().is_ok())
-                    });
-                    if !still_unlocked {
-                        state.clear_hd_seed_reveal();
-                        state.reseal_pq_vault_on_lock();
-                        state.reseal_ssp_vault_on_lock();
-                        state.fluxnode_info_state.clear();
-                        if state.wallet_modal == Some(WalletModal::FluxnodeInfo) {
-                            state.wallet_modal = None;
-                        }
-                    }
-                } else {
-                    state.reload_ssp_vault();
-                    if state.wallet_encrypted == Some(true)
-                        && state.wallet_unlocked_until.unwrap_or(0) <= unix_seconds()
-                        && state
-                            .pq_vault
-                            .as_ref()
-                            .is_some_and(|store| !store.is_sealed())
-                    {
-                        state.reseal_pq_vault_on_lock();
-                    }
-                }
-                let tip_height = state
-                    .last_snapshot
-                    .as_ref()
-                    .map(|snap| snap.best_block_height);
-                if let Some(runtime) = runtime.as_ref() {
-                    if state.wallet_mode == WalletMode::PqVault && state.pq_timelock_open {
-                        state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                            runtime.chainstate.as_ref(),
-                            runtime.mempool.as_ref(),
-                            runtime.wallet.as_ref(),
-                            tip_height.unwrap_or(0),
-                            unix_seconds(),
-                        );
-                        state.pq_timelock_selected = state
-                            .pq_timelock_selected
-                            .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
-                    } else if let Err(err) = crate::rpc::reconcile_pq_timelock_pending_spends(
-                        runtime.chainstate.as_ref(),
-                        runtime.mempool.as_ref(),
-                        runtime.wallet.as_ref(),
-                        state.network,
-                    ) {
-                        state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
-                            error: Some(err),
-                            ..Default::default()
-                        };
-                    }
-                    match crate::rpc::reconcile_pq_vault_pending_spends(
-                        runtime.chainstate.as_ref(),
-                        runtime.mempool.as_ref(),
-                        runtime.wallet.as_ref(),
-                        state.network,
-                    ) {
-                        Ok(true) => state.reload_ssp_vault(),
-                        Ok(false) => {}
-                        Err(err) => {
-                            state.pq_vault = None;
-                            state.wallet_status = Some(format!("Vault verification failed. {err}"));
-                        }
-                    }
-                    state.recheck_vault_qr();
-                    match refresh_wallet_details(
-                        runtime.chainstate.as_ref(),
-                        runtime.mempool.as_ref(),
-                        runtime.wallet.as_ref(),
-                        tip_height,
-                    ) {
-                        Ok(details) => {
-                            state.wallet_transparent = Some(details.transparent_owned);
-                            state.wallet_transparent_watchonly =
-                                Some(details.transparent_watchonly);
-                            state.wallet_sapling_spendable = Some(details.sapling_spendable);
-                            state.wallet_sapling_watchonly = Some(details.sapling_watchonly);
-                            state.wallet_sapling_scan_height = Some(details.sapling_scan_height);
-                            state.wallet_sapling_note_count = Some(details.sapling_note_count);
-                            state.update_wallet_addresses(details.addresses);
-                            state.wallet_recent_txs = details.recent_txs;
-                            state.wallet_tx_move_selection(0);
-                            state.wallet_pending_ops = details.pending_ops;
-                            state.wallet_utxos = details.utxos;
-                            state.wallet_auto_lock_collaterals = details.auto_lock_collaterals;
-                            state.wallet_utxo_health = details.utxo_health;
-                            state.wallet_utxo_move_selection(0);
-                            let valid_keys: BTreeSet<OutPointKey> = state
-                                .wallet_utxos
-                                .iter()
-                                .filter(|row| {
-                                    row.lock_reason.is_none()
-                                        && row.spendable_keys
-                                        && (!row.is_coinbase
-                                            || row.confirmations >= COINBASE_MATURITY)
-                                })
-                                .map(|row| OutPointKey::from_outpoint(&row.outpoint))
-                                .collect();
-                            state
-                                .wallet_selected_inputs
-                                .retain(|key| valid_keys.contains(key));
-                            state.wallet_detail_error = None;
-                            state.ssp_balance_zat = state.ssp_vault.as_ref().and_then(|v| {
-                                if v.is_paired_flux() {
-                                    crate::rpc::ssp_spendable_balance(
-                                        runtime.chainstate.as_ref(),
-                                        runtime.mempool.as_ref(),
-                                        v,
-                                        state.network,
-                                    )
-                                    .ok()
-                                } else {
-                                    None
-                                }
-                            });
-                            state.pq_balances = state
-                                .pq_vault
-                                .as_ref()
-                                .and_then(|v| {
-                                    crate::rpc::pq_vault_balances(
-                                        runtime.chainstate.as_ref(),
-                                        runtime.mempool.as_ref(),
-                                        &v.vaults,
-                                        state.network,
-                                    )
-                                    .ok()
-                                })
-                                .unwrap_or_default();
-                        }
-                        Err(err) => {
-                            state.wallet_transparent = None;
-                            state.wallet_transparent_watchonly = None;
-                            state.wallet_sapling_spendable = None;
-                            state.wallet_sapling_watchonly = None;
-                            state.wallet_sapling_scan_height = None;
-                            state.wallet_sapling_note_count = None;
-                            state.wallet_addresses.clear();
-                            state.wallet_recent_txs.clear();
-                            state.wallet_pending_ops.clear();
-                            state.wallet_utxos.clear();
-                            state.wallet_utxo_health = UtxoHealthReport::default();
-                            state.wallet_detail_error = Some(err);
-                        }
-                    }
-                    if state.wallet_mode == WalletMode::FluxNodes {
-                        if let Ok(snap) = crate::fluxnode_manager::discover_managed_fluxnodes(
-                            runtime.chainstate.as_ref(),
-                            runtime.mempool.as_ref(),
-                            runtime.wallet.as_ref(),
-                            chain_params.as_ref(),
-                            &state.data_dir,
-                        ) {
-                            state.update_managed_fluxnodes(snap);
-                        }
-                    }
-                } else {
-                    state.wallet_detail_error = Some(wallet_ops_unavailable(state.is_remote));
-                }
-                state.wallet_force_refresh = false;
-                next_wallet_refresh = now + WALLET_REFRESH_INTERVAL;
-            }
             next_sample = now + SAMPLE_INTERVAL;
+        }
+
+        if let Some(runtime) = runtime.as_ref() {
+            needs_redraw |= wallet_refresh.poll(&mut state, &runtime.chainstate, &runtime.wallet);
+        }
+        if matches!(state.screen, Screen::Wallet)
+            && (state.wallet_force_refresh || now >= next_wallet_refresh)
+        {
+            let keeping_revealed_seed = (state.wallet_modal == Some(WalletModal::PqSeed)
+                && state.pq_seed_revealed)
+                || (state.wallet_modal == Some(WalletModal::HdSeed) && state.hd_seed_revealed)
+                || (state.wallet_modal == Some(WalletModal::FluxnodeInfo)
+                    && state.fluxnode_info_state.revealed);
+            if keeping_revealed_seed {
+                // Revalidate wallet unlock while seed modal is open: if the wallet
+                // relocked, immediately hide the seed and drop/re-seal PQ & SSP stores.
+                let still_unlocked = runtime.as_ref().is_some_and(|rt| {
+                    rt.wallet
+                        .lock()
+                        .ok()
+                        .is_some_and(|g| g.require_unlocked_ref().is_ok())
+                });
+                if !still_unlocked {
+                    state.clear_hd_seed_reveal();
+                    state.reseal_pq_vault_on_lock();
+                    state.reseal_ssp_vault_on_lock();
+                    state.fluxnode_info_state.clear();
+                    if state.wallet_modal == Some(WalletModal::FluxnodeInfo) {
+                        state.wallet_modal = None;
+                    }
+                }
+            } else {
+                state.reload_ssp_vault();
+                if state.wallet_encrypted == Some(true)
+                    && state.wallet_unlocked_until.unwrap_or(0) <= unix_seconds()
+                    && state
+                        .pq_vault
+                        .as_ref()
+                        .is_some_and(|store| !store.is_sealed())
+                {
+                    state.reseal_pq_vault_on_lock();
+                }
+            }
+            let tip_height = state
+                .last_snapshot
+                .as_ref()
+                .map(|snap| snap.best_block_height);
+            if let Some(runtime) = runtime.as_ref() {
+                if state.wallet_mode == WalletMode::PqVault && state.pq_timelock_open {
+                    state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
+                        runtime.chainstate.as_ref(),
+                        runtime.mempool.as_ref(),
+                        runtime.wallet.as_ref(),
+                        tip_height.unwrap_or(0),
+                        unix_seconds(),
+                    );
+                    state.pq_timelock_selected = state
+                        .pq_timelock_selected
+                        .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
+                } else if let Err(err) = crate::rpc::reconcile_pq_timelock_pending_spends(
+                    runtime.chainstate.as_ref(),
+                    runtime.mempool.as_ref(),
+                    runtime.wallet.as_ref(),
+                    state.network,
+                ) {
+                    state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
+                        error: Some(err),
+                        ..Default::default()
+                    };
+                }
+                match crate::rpc::reconcile_pq_vault_pending_spends(
+                    runtime.chainstate.as_ref(),
+                    runtime.mempool.as_ref(),
+                    runtime.wallet.as_ref(),
+                    state.network,
+                ) {
+                    Ok(true) => state.reload_ssp_vault(),
+                    Ok(false) => {}
+                    Err(err) => {
+                        state.pq_vault = None;
+                        state.wallet_status = Some(format!("Vault verification failed. {err}"));
+                    }
+                }
+                state.recheck_vault_qr();
+                wallet_refresh.start(&mut state, runtime);
+                if state.wallet_mode == WalletMode::SspMultisig {
+                    state.ssp_balance_zat = state.ssp_vault.as_ref().and_then(|v| {
+                        if v.is_paired_flux() {
+                            crate::rpc::ssp_spendable_balance(
+                                runtime.chainstate.as_ref(),
+                                runtime.mempool.as_ref(),
+                                v,
+                                state.network,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        }
+                    });
+                } else if state.wallet_mode == WalletMode::PqVault {
+                    state.pq_balances = state
+                        .pq_vault
+                        .as_ref()
+                        .and_then(|v| {
+                            crate::rpc::pq_vault_balances(
+                                runtime.chainstate.as_ref(),
+                                runtime.mempool.as_ref(),
+                                &v.vaults,
+                                state.network,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_default();
+                }
+                if state.wallet_mode == WalletMode::FluxNodes {
+                    if let Ok(snap) = crate::fluxnode_manager::discover_managed_fluxnodes(
+                        runtime.chainstate.as_ref(),
+                        runtime.mempool.as_ref(),
+                        runtime.wallet.as_ref(),
+                        chain_params.as_ref(),
+                        &state.data_dir,
+                    ) {
+                        state.update_managed_fluxnodes(snap);
+                    }
+                }
+            } else {
+                state.wallet_detail_error = Some(wallet_ops_unavailable(state.is_remote));
+            }
+            state.wallet_force_refresh = false;
+            next_wallet_refresh = Instant::now() + WALLET_REFRESH_INTERVAL;
+            needs_redraw = true;
         }
 
         if needs_redraw {
@@ -12076,7 +12044,10 @@ pub fn run_tui(
             needs_redraw = false;
         }
 
-        let poll_timeout = next_poll_timeout(&state, next_sample, next_splash_frame);
+        let mut poll_timeout = next_poll_timeout(&state, next_sample, next_splash_frame);
+        if state.screen == Screen::Wallet && wallet_refresh.pending() {
+            poll_timeout = poll_timeout.min(Duration::from_millis(30));
+        }
         if event::poll(poll_timeout).map_err(|err| err.to_string())? {
             let event = event::read().map_err(|err| err.to_string())?;
             let wallet_ops = wallet_ops_for(
@@ -12499,449 +12470,6 @@ fn fetch_remote_body(endpoint: &str, path: &str) -> Result<String, String> {
     }
 
     decode_http_response_body(&response_bytes)
-}
-
-struct WalletDetails {
-    transparent_owned: WalletBalanceBucket,
-    transparent_watchonly: WalletBalanceBucket,
-    sapling_spendable: i64,
-    sapling_watchonly: i64,
-    sapling_scan_height: i32,
-    sapling_note_count: usize,
-    addresses: Vec<WalletAddressRow>,
-    recent_txs: Vec<WalletTxRow>,
-    pending_ops: Vec<crate::rpc::AsyncOpSnapshot>,
-    utxos: Vec<WalletUtxoDisplayRow>,
-    auto_lock_collaterals: bool,
-    utxo_health: UtxoHealthReport,
-}
-
-fn refresh_wallet_details(
-    chainstate: &ChainState<Store>,
-    mempool: &Mutex<Mempool>,
-    wallet: &Mutex<Wallet>,
-    tip_height: Option<i32>,
-) -> Result<WalletDetails, String> {
-    let (
-        scripts,
-        watch_script_set,
-        wallet_network,
-        sapling_scan_height,
-        sapling_note_count,
-        sapling_notes,
-        mut addresses,
-        coin_control,
-    ) = {
-        let guard = wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?;
-        let scripts = guard
-            .all_script_pubkeys_including_watchonly()
-            .map_err(|err| err.to_string())?;
-        let mut watch_scripts = HashSet::new();
-        for script in &scripts {
-            if guard.script_pubkey_is_watchonly(script) {
-                watch_scripts.insert(script.clone());
-            }
-        }
-
-        let sapling_scan_height = guard.sapling_scan_height();
-        let sapling_note_count = guard.sapling_note_count();
-        let wallet_network = guard.network();
-        let coin_control = guard.coin_control().clone();
-        let mut sapling_notes = Vec::new();
-        if guard.has_sapling_keys() {
-            for note in guard.sapling_note_map().values() {
-                let is_mine = guard
-                    .sapling_address_is_mine(&note.address)
-                    .map_err(|err| err.to_string())?;
-                let ownership = if is_mine {
-                    Some(SaplingNoteOwnership::Spendable)
-                } else if guard
-                    .sapling_address_is_watchonly(&note.address)
-                    .map_err(|err| err.to_string())?
-                {
-                    Some(SaplingNoteOwnership::WatchOnly)
-                } else {
-                    None
-                };
-                let Some(ownership) = ownership else {
-                    continue;
-                };
-                sapling_notes.push(SaplingNoteSummary {
-                    ownership,
-                    value: note.value,
-                    height: note.height,
-                    nullifier: note.nullifier,
-                });
-            }
-        }
-
-        let mut addresses = Vec::new();
-        let transparent = guard
-            .transparent_address_infos()
-            .map_err(|err| err.to_string())?;
-        for TransparentAddressInfo {
-            address,
-            label,
-            is_change,
-            is_imported,
-        } in transparent
-        {
-            addresses.push(WalletAddressRow {
-                kind: if is_change {
-                    WalletAddressKind::TransparentChange
-                } else if is_imported {
-                    WalletAddressKind::TransparentImported
-                } else {
-                    WalletAddressKind::TransparentReceive
-                },
-                address,
-                label,
-                transparent_balance: None,
-            });
-        }
-        for script_pubkey in &watch_scripts {
-            let Some(address) = script_pubkey_to_address(script_pubkey, wallet_network) else {
-                continue;
-            };
-            let label = guard
-                .label_for_script_pubkey(script_pubkey)
-                .map(str::to_owned)
-                .filter(|value| !value.is_empty());
-            addresses.push(WalletAddressRow {
-                kind: WalletAddressKind::TransparentWatch,
-                address,
-                label,
-                transparent_balance: None,
-            });
-        }
-        let sapling = guard
-            .sapling_address_infos()
-            .map_err(|err| err.to_string())?;
-        for SaplingAddressInfo {
-            address,
-            is_watchonly,
-            is_imported,
-        } in sapling
-        {
-            addresses.push(WalletAddressRow {
-                kind: if is_watchonly {
-                    WalletAddressKind::SaplingWatch
-                } else if is_imported {
-                    WalletAddressKind::SaplingImported
-                } else {
-                    WalletAddressKind::Sapling
-                },
-                address,
-                label: None,
-                transparent_balance: None,
-            });
-        }
-        addresses.sort_by(|a, b| {
-            wallet_address_kind_sort_key(a.kind)
-                .cmp(&wallet_address_kind_sort_key(b.kind))
-                .then_with(|| a.address.cmp(&b.address))
-        });
-
-        (
-            scripts,
-            watch_scripts,
-            wallet_network,
-            sapling_scan_height,
-            sapling_note_count,
-            sapling_notes,
-            addresses,
-            coin_control,
-        )
-    };
-
-    let utxos = collect_wallet_utxos(chainstate, mempool, &scripts, true)?;
-    let mut owned = WalletBalanceBucket::default();
-    let mut watch = WalletBalanceBucket::default();
-    let mut balances_by_script: BTreeMap<Vec<u8>, WalletBalanceBucket> = BTreeMap::new();
-    for utxo in &utxos {
-        let bucket = if watch_script_set.contains(&utxo.script_pubkey) {
-            &mut watch
-        } else {
-            &mut owned
-        };
-        let per_script_bucket = balances_by_script
-            .entry(utxo.script_pubkey.clone())
-            .or_default();
-
-        if utxo.confirmations == 0 {
-            bucket.unconfirmed = bucket
-                .unconfirmed
-                .checked_add(utxo.value)
-                .ok_or_else(|| "wallet balance overflow".to_string())?;
-            per_script_bucket.unconfirmed = per_script_bucket
-                .unconfirmed
-                .checked_add(utxo.value)
-                .ok_or_else(|| "wallet balance overflow".to_string())?;
-            continue;
-        }
-        if utxo.is_coinbase && utxo.confirmations < COINBASE_MATURITY {
-            bucket.immature = bucket
-                .immature
-                .checked_add(utxo.value)
-                .ok_or_else(|| "wallet balance overflow".to_string())?;
-            per_script_bucket.immature = per_script_bucket
-                .immature
-                .checked_add(utxo.value)
-                .ok_or_else(|| "wallet balance overflow".to_string())?;
-            continue;
-        }
-        bucket.confirmed = bucket
-            .confirmed
-            .checked_add(utxo.value)
-            .ok_or_else(|| "wallet balance overflow".to_string())?;
-        per_script_bucket.confirmed = per_script_bucket
-            .confirmed
-            .checked_add(utxo.value)
-            .ok_or_else(|| "wallet balance overflow".to_string())?;
-    }
-
-    for row in &mut addresses {
-        if !row.kind.is_transparent() {
-            continue;
-        }
-        if let Ok(script) = address_to_script_pubkey(&row.address, wallet_network) {
-            row.transparent_balance = balances_by_script.get(&script).cloned();
-        }
-    }
-
-    if !utxos.is_empty() {
-        let txids = utxos
-            .iter()
-            .map(|utxo| utxo.outpoint.hash)
-            .collect::<HashSet<_>>();
-        if let Ok(mut guard) = wallet.lock() {
-            let _ = guard.record_txids(txids);
-        }
-    }
-    let recent_txs = wallet
-        .lock()
-        .map_err(|_| "wallet lock poisoned".to_string())?
-        .recent_transactions(WALLET_RECENT_TXS)
-        .into_iter()
-        .map(|(txid, received_at)| WalletTxRow { txid, received_at })
-        .collect::<Vec<_>>();
-
-    let best_height = tip_height
-        .or_else(|| chainstate.best_block().ok().flatten().map(|tip| tip.height))
-        .unwrap_or(0);
-    let mut sapling_spendable = 0i64;
-    let mut sapling_watchonly = 0i64;
-    let mut chain_spend_status: Vec<(SaplingNoteSummary, bool)> =
-        Vec::with_capacity(sapling_notes.len());
-    for note in sapling_notes {
-        let confirmations = best_height.saturating_sub(note.height).saturating_add(1);
-        if confirmations < 1 {
-            continue;
-        }
-        let spent = chainstate
-            .sapling_nullifier_spent(&note.nullifier)
-            .map_err(|err| err.to_string())?;
-        chain_spend_status.push((note, spent));
-    }
-    let mempool_guard = mempool
-        .lock()
-        .map_err(|_| "mempool lock poisoned".to_string())?;
-    for (note, spent_in_chain) in chain_spend_status {
-        if spent_in_chain {
-            continue;
-        }
-        if mempool_guard
-            .sapling_nullifier_spender(&note.nullifier)
-            .is_some()
-        {
-            continue;
-        }
-        match note.ownership {
-            SaplingNoteOwnership::Spendable => {
-                sapling_spendable = sapling_spendable
-                    .checked_add(note.value)
-                    .ok_or_else(|| "wallet balance overflow".to_string())?;
-            }
-            SaplingNoteOwnership::WatchOnly => {
-                sapling_watchonly = sapling_watchonly
-                    .checked_add(note.value)
-                    .ok_or_else(|| "wallet balance overflow".to_string())?;
-            }
-        }
-    }
-
-    let mut cc_utxos = Vec::with_capacity(utxos.len());
-    let mut display_utxos = Vec::with_capacity(utxos.len());
-    for utxo in &utxos {
-        let spendable_keys = !watch_script_set.contains(&utxo.script_pubkey);
-        let active_fluxnode: Option<ActiveFluxNodeInfo> =
-            lookup_active_fluxnode(chainstate, &utxo.outpoint).map_err(|err| err.to_string())?;
-        let collateral_kind = classify_collateral(utxo.value, active_fluxnode);
-        let lock_reason =
-            coin_control.is_locked_with_info(&utxo.outpoint, utxo.value, |_| active_fluxnode);
-        let address = script_pubkey_to_address(&utxo.script_pubkey, wallet_network)
-            .unwrap_or_else(|| "unknown".to_string());
-        cc_utxos.push(CoinControlUtxo {
-            outpoint: utxo.outpoint.clone(),
-            value: utxo.value,
-            confirmations: utxo.confirmations,
-            is_coinbase: utxo.is_coinbase,
-            address: Some(address.clone()),
-            spendable_keys,
-            active_fluxnode,
-        });
-        display_utxos.push(WalletUtxoDisplayRow {
-            outpoint: utxo.outpoint.clone(),
-            address,
-            value_zat: utxo.value,
-            confirmations: utxo.confirmations,
-            is_coinbase: utxo.is_coinbase,
-            spendable_keys,
-            collateral_kind,
-            lock_reason,
-        });
-    }
-    display_utxos.sort_by(|a, b| {
-        b.collateral_kind
-            .is_some()
-            .cmp(&a.collateral_kind.is_some())
-            .then_with(|| b.lock_reason.is_some().cmp(&a.lock_reason.is_some()))
-            .then_with(|| b.value_zat.cmp(&a.value_zat))
-            .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
-            .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
-    });
-    let utxo_health = coin_control.analyze_fragmentation(&cc_utxos);
-
-    let pending_ops = crate::rpc::tui_async_ops_snapshot(WALLET_PENDING_OPS);
-
-    Ok(WalletDetails {
-        transparent_owned: owned,
-        transparent_watchonly: watch,
-        sapling_spendable,
-        sapling_watchonly,
-        sapling_scan_height,
-        sapling_note_count,
-        addresses,
-        recent_txs,
-        pending_ops,
-        utxos: display_utxos,
-        auto_lock_collaterals: coin_control.auto_lock_collaterals,
-        utxo_health,
-    })
-}
-
-#[derive(Clone)]
-struct WalletUtxoRow {
-    outpoint: OutPoint,
-    value: i64,
-    script_pubkey: Vec<u8>,
-    is_coinbase: bool,
-    confirmations: i32,
-}
-
-fn collect_wallet_utxos(
-    chainstate: &ChainState<Store>,
-    mempool: &Mutex<Mempool>,
-    scripts: &[Vec<u8>],
-    include_mempool_outputs: bool,
-) -> Result<Vec<WalletUtxoRow>, String> {
-    if scripts.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let tip = chainstate.best_block().map_err(|err| err.to_string())?;
-    let best_height = tip.as_ref().map(|t| t.height).unwrap_or(0);
-
-    let mut seen: HashSet<OutPoint> = HashSet::new();
-    let mut out = Vec::new();
-    if chainstate.index_ready(SecondaryIndex::Address) {
-        for script_pubkey in scripts {
-            let outpoints = chainstate
-                .address_outpoints(script_pubkey)
-                .map_err(|err| err.to_string())?;
-            for outpoint in outpoints {
-                if !seen.insert(outpoint.clone()) {
-                    continue;
-                }
-                let entry = chainstate
-                    .utxo_entry(&outpoint)
-                    .map_err(|err| err.to_string())?
-                    .ok_or_else(|| "missing utxo entry".to_string())?;
-                let height_i32 = i32::try_from(entry.height).unwrap_or(0);
-                let confirmations = if best_height >= height_i32 {
-                    best_height.saturating_sub(height_i32).saturating_add(1)
-                } else {
-                    0
-                };
-                out.push(WalletUtxoRow {
-                    outpoint,
-                    value: entry.value,
-                    script_pubkey: entry.script_pubkey,
-                    is_coinbase: entry.is_coinbase,
-                    confirmations,
-                });
-            }
-        }
-    } else {
-        for (outpoint, entry) in
-            crate::rpc::confirmed_utxos_without_address_index(chainstate, scripts, tip)?
-        {
-            if !seen.insert(outpoint.clone()) {
-                continue;
-            }
-            let height_i32 = i32::try_from(entry.height).unwrap_or(0);
-            let confirmations = if best_height >= height_i32 {
-                best_height.saturating_sub(height_i32).saturating_add(1)
-            } else {
-                0
-            };
-            out.push(WalletUtxoRow {
-                outpoint,
-                value: entry.value,
-                script_pubkey: entry.script_pubkey,
-                is_coinbase: entry.is_coinbase,
-                confirmations,
-            });
-        }
-    }
-
-    let mempool_guard = mempool
-        .lock()
-        .map_err(|_| "mempool lock poisoned".to_string())?;
-    out.retain(|row| !mempool_guard.is_spent(&row.outpoint));
-
-    if include_mempool_outputs {
-        for entry in mempool_guard.entries() {
-            for (output_index, output) in entry.tx.vout.iter().enumerate() {
-                if !scripts
-                    .iter()
-                    .any(|script| script.as_slice() == output.script_pubkey.as_slice())
-                {
-                    continue;
-                }
-                let outpoint = OutPoint {
-                    hash: entry.txid,
-                    index: output_index as u32,
-                };
-                if mempool_guard.is_spent(&outpoint) {
-                    continue;
-                }
-                if !seen.insert(outpoint.clone()) {
-                    continue;
-                }
-                out.push(WalletUtxoRow {
-                    outpoint,
-                    value: output.value,
-                    script_pubkey: output.script_pubkey.clone(),
-                    is_coinbase: false,
-                    confirmations: 0,
-                });
-            }
-        }
-    }
-    Ok(out)
 }
 
 struct InProcessWalletOps<'a> {
@@ -20085,7 +19613,10 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             .as_ref()
             .map(WalletBalanceBucket::total)
             .unwrap_or(0);
-        let balance = if row.kind.is_transparent() && (total != 0 || selected) {
+        let balance = if row.kind.is_transparent()
+            && state.wallet_transparent.is_some()
+            && (total != 0 || selected)
+        {
             if state.privacy_mode {
                 crate::tui_features::MASKED_FLUX.to_string()
             } else {
@@ -20440,6 +19971,16 @@ fn draw_wallet_coin_control(frame: Frame<'_, '_>, state: &mut TuiState, area: Re
                 "Remote attach mode: coin control stays on the node.",
             )],
         );
+        return;
+    }
+
+    if state.wallet_transparent.is_none() && state.wallet_utxos.is_empty() {
+        let text = if state.wallet_detail_error.is_some() {
+            "Wallet balances unavailable."
+        } else {
+            "Checking wallet balances..."
+        };
+        panel_message(frame, inner, vec![muted_line(text)]);
         return;
     }
 
@@ -26657,6 +26198,7 @@ mod tests {
     mod address_details;
     mod fusion_addresses;
     mod layout;
+    mod wallet_loading;
     use super::*;
     use ratatui::backend::TestBackend;
     use std::sync::atomic::AtomicUsize;
