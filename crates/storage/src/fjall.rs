@@ -719,29 +719,51 @@ mod tests {
             };
             if legacy {
                 let db = Database::builder(&dir).open().unwrap();
-                db.keyspace(Column::Utxo.as_str(), KeyspaceCreateOptions::default)
-                    .unwrap()
-                    .insert([1; 36], b"coin")
+                let ks = db
+                    .keyspace(Column::Utxo.as_str(), KeyspaceCreateOptions::default)
                     .unwrap();
+                ks.insert([1; 36], b"coin").unwrap();
+                ks.rotate_memtable_and_wait().unwrap();
                 db.persist(PersistMode::SyncAll).unwrap();
             } else {
                 let store = FjallStore::open(&dir).unwrap();
                 store.put(Column::Utxo, &[1; 36], b"coin").unwrap();
+                store
+                    .keyspace(Column::Utxo)
+                    .unwrap()
+                    .rotate_memtable_and_wait()
+                    .unwrap();
             }
 
-            let store = FjallStore::open(&dir).unwrap();
-            let ks = store.keyspace(Column::Utxo).unwrap();
-            assert_eq!(
-                ks.config.filter_block_pinning_policy,
-                expected.filter_block_pinning_policy
-            );
-            assert_eq!(
-                ks.config.index_block_pinning_policy,
-                expected.index_block_pinning_policy
-            );
-            assert_eq!(store.get(Column::Utxo, &[1; 36]).unwrap().unwrap(), b"coin");
-            assert_eq!(store.get(Column::Utxo, &[2; 36]).unwrap(), None);
-            drop(store);
+            // Exercise real tables on disk, including one created after upgrading.
+            // Legacy pinning depends on the table level, which compaction can change.
+            for upgraded in [false, true] {
+                let store = FjallStore::open(&dir).unwrap();
+                let ks = store.keyspace(Column::Utxo).unwrap();
+                assert_eq!(
+                    ks.config.filter_block_pinning_policy,
+                    expected.filter_block_pinning_policy
+                );
+                assert_eq!(
+                    ks.config.index_block_pinning_policy,
+                    expected.index_block_pinning_policy
+                );
+                assert!(ks.tree.table_count() > 0);
+                assert!(ks.tree.filter_size() > 0);
+                if !legacy {
+                    assert!(ks.tree.pinned_filter_size() > 0);
+                    assert!(ks.tree.pinned_block_index_size() > 0);
+                }
+                assert_eq!(store.get(Column::Utxo, &[1; 36]).unwrap().unwrap(), b"coin");
+                assert_eq!(
+                    store.get(Column::Utxo, &[2; 36]).unwrap(),
+                    upgraded.then(|| b"later".to_vec())
+                );
+                if !upgraded {
+                    store.put(Column::Utxo, &[2; 36], b"later").unwrap();
+                    ks.rotate_memtable_and_wait().unwrap();
+                }
+            }
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
