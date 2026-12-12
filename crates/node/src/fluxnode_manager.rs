@@ -9,9 +9,8 @@
 //!   and actively registered deterministic FluxNodes.
 //! - Live local on-chain status computed directly from `ChainState` and `Mempool`
 //!   (zero third-party API dependency, identical behavior under `--tor`).
-//! - Deterministic FluxNode identity keys (`fluxnodeprivkey`) derived from the
-//!   SSP BIP-48 chain (`m/48'/19167'/0'/0'/12/{idx}`) or unified 24-word HD seed,
-//!   with optional sealed custom WIF override for migrating existing VPS nodes.
+//! - Separate operator keys in the wallet's custom key slot, with explicit
+//!   SSP compatibility and deterministic identities for Standard nodes.
 //! - Up to 4 named starting delegates with compressed secp256k1 pubkey validation,
 //!   single-node `Start` and batch `Start All` v6 transactions (P2PKH & P2SH).
 //! - Encrypted sidecar sealing (`enc:v1:...`) and DEK-bound HMAC-SHA256 integrity
@@ -20,6 +19,10 @@
 //! Locking invariant: every disk read-modify-write or wallet interaction obeys
 //! the strict global lock order `pq_vault_lock -> ssp_vault_lock -> wallet`
 //! using `crate::ssp::ssp_vault_lock()`.
+
+mod operator_key;
+use operator_key::KeyEdit;
+pub(crate) use operator_key::{key_advice, NodeKeyUpdate};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -568,6 +571,34 @@ impl FluxnodeManagerStore {
         is_ssp: bool,
         hd_seed_fingerprint: Option<String>,
     ) -> Result<ManagedFluxnodeRecord, String> {
+        let change = match custom_node_wif {
+            None => NodeKeyUpdate::Keep,
+            Some(None) => NodeKeyUpdate::Clear,
+            Some(Some(raw)) => NodeKeyUpdate::Import(raw),
+        };
+        self.configure_node(
+            txid,
+            vout,
+            name,
+            ip,
+            change,
+            network,
+            is_ssp,
+            hd_seed_fingerprint,
+        )
+    }
+
+    pub(crate) fn configure_node(
+        &mut self,
+        txid: &str,
+        vout: u32,
+        name: &str,
+        ip: Option<&str>,
+        key_update: NodeKeyUpdate,
+        network: Network,
+        is_ssp: bool,
+        hd_seed_fingerprint: Option<String>,
+    ) -> Result<ManagedFluxnodeRecord, String> {
         let (_hash, norm_txid) = parse_strict_txid_hex(txid)?;
         let clean_name = validate_node_name(name)?;
         let clean_ip = match ip {
@@ -583,34 +614,8 @@ impl FluxnodeManagerStore {
             return Err(format!("another FluxNode is already named '{clean_name}'"));
         }
 
-        let validated_wif: Option<Option<Zeroizing<String>>> = match custom_node_wif {
-            None => None,
-            Some(None) => Some(None),
-            Some(Some(raw_wif)) => {
-                let trimmed = raw_wif.trim();
-                if trimmed.is_empty() {
-                    Some(None)
-                } else {
-                    let (mut sk_bytes, _) = wif_to_secret_key(trimmed, network).map_err(|_| {
-                        "invalid custom FluxNode private key (expected valid WIF for active network)"
-                            .to_string()
-                    })?;
-                    let check = SecretKey::from_slice(&sk_bytes);
-                    sk_bytes.zeroize();
-                    match check {
-                        Ok(mut sk) => {
-                            sk.non_secure_erase();
-                            Some(Some(Zeroizing::new(trimmed.to_string())))
-                        }
-                        Err(_) => {
-                            return Err(
-                                "custom FluxNode private key scalar out of range".to_string()
-                            );
-                        }
-                    }
-                }
-            }
-        };
+        let key_edit =
+            key_update.resolve(self.find_by_outpoint(&norm_txid, vout), network, is_ssp)?;
 
         if let Some(existing) = self
             .nodes
@@ -627,7 +632,7 @@ impl FluxnodeManagerStore {
             } else if existing.hd_seed_fingerprint.is_none() {
                 existing.hd_seed_fingerprint = hd_seed_fingerprint.clone();
             }
-            if let Some(next_wif) = validated_wif {
+            if let KeyEdit::Set(next_wif) = key_edit {
                 let clearing_custom = next_wif.is_none() && existing.custom_node_wif.is_some();
                 if let Some(old) = existing.custom_node_wif.as_mut() {
                     old.zeroize();
@@ -652,7 +657,10 @@ impl FluxnodeManagerStore {
             vout,
             name: clean_name,
             ip: clean_ip.unwrap_or_default(),
-            custom_node_wif: validated_wif.flatten().map(|w| (*w).clone()),
+            custom_node_wif: match key_edit {
+                KeyEdit::Set(Some(key)) => Some((*key).clone()),
+                _ => None,
+            },
             last_start_ts: None,
             hd_seed_fingerprint: if is_ssp { None } else { hd_seed_fingerprint },
             is_ssp,
@@ -1218,7 +1226,7 @@ pub fn discover_managed_fluxnodes<S: KeyValueStore>(
                         type_index: ssp.type_index,
                         address_index: ssp.address_index,
                     },
-                    true,
+                    saved.is_some_and(|node| node.is_ssp),
                 )
             } else {
                 let addr = script_pubkey_to_address(&utxo.script_pubkey, chain_params.network)
@@ -1313,7 +1321,13 @@ pub fn discover_managed_fluxnodes<S: KeyValueStore>(
                 utxo.confirmations.max(0)
             ))
         } else if !has_custom_node_key && !deterministic_key_supported {
-            Some("Legacy wallet has no HD seed; set a custom FluxNode key in Setup or upgrade to HD seed".to_string())
+            Some(
+                if matches!(ownership, FluxnodeOwnershipKind::SspMultisig { .. }) {
+                    operator_key::CHOOSE.to_string()
+                } else {
+                    "Legacy wallet has no HD seed; set a custom FluxNode key in Setup or upgrade to HD seed".to_string()
+                },
+            )
         } else {
             None
         };
@@ -1585,6 +1599,11 @@ fn resolve_node_identity_unlocked(
             "custom",
         )
     } else if let Some(addr_idx) = ssp_addr_index {
+        // An unassigned collateral, or one saved before ownership was
+        // known, must not implicitly opt into the compatibility scheme.
+        if !saved.is_some_and(|node| node.is_ssp) {
+            return Err(operator_key::CHOOSE.into());
+        }
         let vault = ssp_vault.expect("ssp vault present");
         let (mut sk, pk) = vault.fluxnode_identity_key(addr_idx)?;
         let mut sk_bytes = sk.secret_bytes();
@@ -1709,7 +1728,11 @@ pub fn inspect_managed_fluxnode_setup_metadata<S: KeyValueStore>(
     let key_source = if node.has_custom_node_key {
         "custom"
     } else if matches!(node.ownership, FluxnodeOwnershipKind::SspMultisig { .. }) {
-        "ssp-bip48"
+        if node.deterministic_key_supported {
+            "ssp-bip48"
+        } else {
+            "unconfigured-ssp"
+        }
     } else if node.deterministic_key_supported {
         "hd-seed"
     } else {
@@ -2260,6 +2283,73 @@ mod tests {
         assert!(StartDelegates::Replace(&[" ".into()])
             .resolve_update(&saved, true, false)
             .is_err());
+    }
+
+    #[test]
+    fn ssp_separate_operator_key_is_sealed_and_preserved_across_edits() {
+        let dir = temp_test_dir("ssp-operator");
+        let mut wallet = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
+        wallet.encryptwallet("test-passphrase-1234").unwrap();
+        wallet.walletpassphrase("test-passphrase-1234", 60).unwrap();
+        let txid = sample_non_palindromic_txid(0x20);
+        let mut store = FluxnodeManagerStore::default();
+        for change in [NodeKeyUpdate::Keep, NodeKeyUpdate::Clear] {
+            assert!(store
+                .configure_node(&txid, 1, "SSP", None, change, Network::Regtest, true, None)
+                .is_err());
+            assert!(store.nodes.is_empty());
+        }
+        let saved = store
+            .configure_node(
+                &txid,
+                1,
+                "SSP",
+                None,
+                NodeKeyUpdate::Generate,
+                Network::Regtest,
+                true,
+                None,
+            )
+            .unwrap();
+        let key = saved.custom_node_wif.as_deref().unwrap();
+        assert!(!key.is_empty());
+        store.save_with_wallet(&dir, &wallet).unwrap();
+        let disk = FluxnodeManagerStore::load(&dir).unwrap().unwrap();
+        assert!(disk.is_sealed());
+        assert!(disk.nodes[0]
+            .custom_node_wif
+            .as_deref()
+            .unwrap()
+            .starts_with("enc:v1:"));
+        let mut reloaded = FluxnodeManagerStore::load_unsealed_with_wallet(&dir, &wallet).unwrap();
+        let edited = reloaded
+            .upsert_node(
+                &txid,
+                1,
+                "Updated",
+                None,
+                None,
+                Network::Regtest,
+                true,
+                None,
+            )
+            .unwrap();
+        assert!(edited.custom_node_wif.as_deref() == Some(key));
+        assert!(reloaded
+            .configure_node(
+                &txid,
+                1,
+                "Retry",
+                None,
+                NodeKeyUpdate::Generate,
+                Network::Regtest,
+                true,
+                None
+            )
+            .is_err());
+        assert!(reloaded.nodes[0].custom_node_wif.as_deref() == Some(key));
+        assert_eq!(reloaded.nodes[0].name, "Updated");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

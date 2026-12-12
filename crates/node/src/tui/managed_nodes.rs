@@ -39,10 +39,12 @@ pub(super) fn draw(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 
 fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
     let theme = th();
-    let route_badge = if state.privacy_mode_active() {
-        "via Tor/SOCKS5 · on-demand"
-    } else {
-        "HTTPS · on-demand"
+    let custom = crate::fusion::is_custom_api(&crate::configured_fusion_api_url());
+    let route_badge = match (custom, state.privacy_mode_active()) {
+        (true, true) => "custom server via Tor/SOCKS5 · on-demand",
+        (true, false) => "custom server · on-demand",
+        (false, true) => "via Tor/SOCKS5 · on-demand",
+        (false, false) => "HTTPS · on-demand",
     };
     let pa_title = format!("Fusion Parallel Assets (PA) · {route_badge}");
     let pa_block = panel_block_accent(&pa_title, theme.brand);
@@ -398,12 +400,16 @@ fn selected(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         sanitize_terminal_text(&node.address)
     };
     let key_mode = if node.has_custom_node_key {
-        "custom WIF (sealed)"
+        "custom operator key"
     } else if matches!(
         node.ownership,
         crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
     ) {
-        "auto SSP BIP-48"
+        if node.deterministic_key_supported {
+            "SSP-compatible key"
+        } else {
+            "choose key in Setup"
+        }
     } else if node.deterministic_key_supported {
         "auto HD seed"
     } else {

@@ -18252,6 +18252,7 @@ fn rpc_getmanagedfluxnodesetupinfo<S: fluxd_storage::KeyValueStore>(
             "flux_id": meta.flux_id,
             "has_custom_node_key": meta.has_custom_node_key,
             "key_source": meta.key_source,
+            "key_advice": crate::fluxnode_manager::key_advice(meta.key_source),
             "has_redeem_script": meta.has_redeem_script,
             "revealed": false,
             "node_privkey_wif": Value::Null,
@@ -18289,6 +18290,7 @@ fn rpc_getmanagedfluxnodesetupinfo<S: fluxd_storage::KeyValueStore>(
         "node_privkey_wif": &*info.node_privkey_wif,
         "node_pubkey_hex": info.node_pubkey_hex,
         "key_source": info.key_source,
+        "key_advice": crate::fluxnode_manager::key_advice(info.key_source),
         "redeem_script_hex": info.redeem_script_hex.as_deref().map(String::as_str),
         "flux_conf_lines": [
             flux_conf_lines[0],
@@ -18308,7 +18310,7 @@ fn rpc_setupmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
     if params.len() < 3 || params.len() > 5 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "setupmanagedfluxnode expects 3 to 5 parameters: [txid, vout, name, ip?, custom_node_wif?]",
+            "setupmanagedfluxnode expects [txid, vout, name, ip?, key_option?]",
         ));
     }
     let txid_raw = params[0]
@@ -18336,21 +18338,24 @@ fn rpc_setupmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
             ));
         }
     };
-    let custom_wif_opt: Option<Option<zeroize::Zeroizing<String>>> = match params.get(4) {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(Value::String(s)) => {
-            if s.trim().is_empty() {
-                Some(None)
-            } else {
-                Some(Some(zeroize::Zeroizing::new(s.clone())))
-            }
+    use crate::fluxnode_manager::NodeKeyUpdate;
+    let key_update = match params.get(4) {
+        None => NodeKeyUpdate::Keep,
+        Some(Value::Null) => NodeKeyUpdate::Clear,
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "Empty operator key. Omit the option to keep the saved key or use null to clear it.",
+            ));
         }
+        Some(Value::String(s)) => NodeKeyUpdate::Import(zeroize::Zeroizing::new(s.clone())),
+        Some(choice) if choice == &json!({"source":"generate"}) => NodeKeyUpdate::Generate,
+        Some(choice) if choice == &json!({"source":"ssp-bip48"}) => NodeKeyUpdate::SspCompatible,
         Some(_) => {
             return Err(RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "custom_node_wif must be a string or null",
-            ));
+                "Expected a custom WIF, null, or an object with source generate or ssp-bip48",
+            ))
         }
     };
 
@@ -18364,8 +18369,7 @@ fn rpc_setupmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
             hash: tx_hash,
             index: vout,
         })
-        .ok()
-        .flatten()
+        .map_err(map_internal)?
         .map(|u| u.script_pubkey);
 
     let _ssp_lock = crate::ssp::ssp_vault_lock()
@@ -18395,12 +18399,12 @@ fn rpc_setupmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
     )
     .map_err(map_managed_fn_err)?;
     let saved = store
-        .upsert_node(
+        .configure_node(
             &norm_txid,
             vout,
             &clean_name,
             ip_opt.as_deref(),
-            custom_wif_opt,
+            key_update,
             chain_params.network,
             is_ssp,
             hd_fp,
@@ -18409,7 +18413,18 @@ fn rpc_setupmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
     store
         .save_with_wallet(&data_dir, &wallet_guard)
         .map_err(map_managed_fn_err)?;
+    let source = if saved.custom_node_wif.is_some() {
+        "custom"
+    } else if saved.is_ssp {
+        "ssp-bip48"
+    } else if saved.hd_seed_fingerprint.is_some() {
+        "hd-seed"
+    } else {
+        "unconfigured"
+    };
     Ok(json!({
+        "key_source": source,
+        "key_advice": crate::fluxnode_manager::key_advice(source),
         "txid": saved.txid,
         "vout": saved.vout,
         "name": saved.name,
@@ -50100,6 +50115,18 @@ mod hardening_tests {
         )
         .expect("preserve ip");
         assert_eq!(re_setup["ip"].as_str(), Some("1.2.3.4"));
+        // A first SSP setup needs a deliberate identity choice. Existing
+        // deployments can explicitly keep the compatible identity.
+        let missing_choice = rpc_setupmanagedfluxnode(
+            &chainstate,
+            &wallet,
+            vec![json!(ssp_txid_hex), json!(1), json!("Nimbus-SSP")],
+            &params,
+        )
+        .unwrap_err();
+        assert!(missing_choice
+            .message()
+            .contains("Choose an SSP operator key"));
         rpc_setupmanagedfluxnode(
             &chainstate,
             &wallet,
@@ -50108,6 +50135,7 @@ mod hardening_tests {
                 json!(1),
                 json!("Nimbus-SSP"),
                 json!("5.6.7.8"),
+                json!({"source":"ssp-bip48"}),
             ],
             &params,
         )
@@ -50290,6 +50318,59 @@ mod hardening_tests {
             rpc_deletemanagedfluxnode(&wallet, vec![json!("Cumulus-Std")]).expect("delete");
         assert_eq!(del_res["deleted"].as_bool(), Some(true));
 
+        // An unrelated edit must never rotate an existing identity.
+        let setup = |key: Option<Value>| {
+            let mut args = vec![
+                json!(ssp_txid_hex),
+                json!(1),
+                json!("Nimbus-SSP"),
+                Value::Null,
+            ];
+            if let Some(key) = key {
+                args.push(key);
+            }
+            rpc_setupmanagedfluxnode(&chainstate, &wallet, args, &params)
+        };
+        let read_info = |show: bool| {
+            rpc_getmanagedfluxnodesetupinfo(
+                &chainstate,
+                &mempool,
+                &wallet,
+                vec![json!("Nimbus-SSP"), json!(show)],
+                &params,
+            )
+            .unwrap()
+        };
+        assert_eq!(setup(None).unwrap()["key_source"], "ssp-bip48");
+        assert_eq!(
+            read_info(true)["node_pubkey_hex"],
+            info_ssp["node_pubkey_hex"]
+        );
+        assert_eq!(
+            read_info(false)["key_advice"],
+            crate::fluxnode_manager::key_advice("ssp-bip48").unwrap()
+        );
+        let generated = setup(Some(json!({"source":"generate"}))).unwrap();
+        assert_eq!(generated["key_source"], "custom");
+        assert!(generated.get("node_privkey_wif").is_none());
+        assert!(read_info(false)["node_privkey_wif"].is_null());
+        let separate = read_info(true);
+        assert_ne!(separate["node_pubkey_hex"], info_ssp["node_pubkey_hex"]);
+        assert_eq!(separate["address"], info_ssp["address"]);
+        assert!(setup(Some(json!({"source":"generate"}))).is_err());
+        assert!(setup(Some(json!({"source":"ssp-bip48"}))).is_err());
+        assert!(setup(Some(json!({"source":"generate","unknown":1}))).is_err());
+        assert!(setup(Some(json!("   "))).is_err());
+        assert_eq!(setup(None).unwrap()["key_source"], "custom");
+        assert_eq!(
+            read_info(true)["node_pubkey_hex"],
+            separate["node_pubkey_hex"]
+        );
+        assert_eq!(setup(Some(Value::Null)).unwrap()["key_source"], "ssp-bip48");
+        assert_eq!(
+            read_info(true)["node_pubkey_hex"],
+            info_ssp["node_pubkey_hex"]
+        );
         let _ = fs::remove_dir_all(&data_dir);
     }
 

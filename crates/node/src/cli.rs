@@ -4851,12 +4851,12 @@ fn nodes_usage() -> &'static str {
     "Wallet-Integrated FluxNode Control (no external fluxnode.conf required)\n\n\
 Usage:\n\
   fluxd-rust nodes [list]                                       Discover and list wallet FluxNodes\n\
-  fluxd-rust nodes setup <txid> <vout> <name> [--ip <ip>] [--key <wif> | --clear-key]\n\
-                                                                Save node metadata inside wallet store\n\
+  fluxd-rust nodes setup <txid> <vout> <name> [--ip <ip>] [--generate-key | --use-ssp-key | --key <wif> | --clear-key]\n\
+                                                                Use --generate-key for a new SSP node or --use-ssp-key for compatibility\n\
   fluxd-rust nodes info <name|txid:vout> [--reveal]             Show VPS setup sheet (masked by default)\n\
   fluxd-rust nodes start <name|txid:vout> [--delegates <all|none|a,b>]\n\
                                                                 Start a single wallet FluxNode\n\
-  fluxd-rust nodes start-all [--delegates <all|none|a,b>]       Start all configured offline FluxNodes\n\
+  fluxd-rust nodes start-all [--delegates <all|none|a,b>]       Start all configured offline FluxNodes. The none option revokes existing delegates.\n\
   fluxd-rust nodes delete <name|txid:vout>                      Remove saved node metadata\n\
   fluxd-rust nodes delegates [list]                             List saved starting delegates (max 4)\n\
   fluxd-rust nodes delegates add <name> <compressed_pubkey_hex> Add a named starting delegate\n\
@@ -4867,26 +4867,28 @@ fn fusion_usage() -> &'static str {
     "Fusion Parallel Asset (PA) Native-FLUX Claims (on-demand, Tor-compatible)\n\n\
 Usage:\n\
   fluxd-rust fusion [check] [address]                           Check claimable native FLUX PA rewards\n\
-  fluxd-rust fusion claim [address] [--yes] [--expect-api URL]      Confirm a trusted custom Fusion server by URL\n\
+  fluxd-rust fusion claim [address] [--yes] [--expect-api URL]      Review rewards. Add --yes to sign and --expect-api URL for a trusted custom server.\n\
   fluxd-rust fusion history [address]                           Show recent claimed PA payouts\n"
 }
 
-fn parse_delegates_flag(raw: &str) -> Value {
+fn parse_delegates_flag(raw: &str) -> Result<Value, String> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("all") {
-        Value::Null
-    } else if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
-        Value::Array(Vec::new())
-    } else {
-        Value::Array(
-            trimmed
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| Value::String(s.to_string()))
-                .collect(),
-        )
+        return Ok(Value::Null);
     }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let mut items = Vec::new();
+    for name in trimmed.split(',').map(str::trim) {
+        if name.is_empty() {
+            return Err(
+                "Empty delegate name. Use --delegates none only to revoke all delegates.".into(),
+            );
+        }
+        items.push(Value::String(name.to_owned()));
+    }
+    Ok(Value::Array(items))
 }
 
 fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
@@ -5000,7 +5002,7 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
         "setup" | "edit" => {
             let mut pos = Vec::new();
             let mut ip: Option<String> = None;
-            let mut custom_key: Option<Option<String>> = None;
+            let mut key_option: Option<Value> = None;
             let mut i = 0;
             while i < filtered_args.len() {
                 match filtered_args[i].as_str() {
@@ -5013,19 +5015,31 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
                                 .clone(),
                         );
                     }
+                    "--key" | "--clear-key" | "--generate-key" | "--use-ssp-key"
+                        if key_option.is_some() =>
+                    {
+                        return Err("Choose only one FluxNode operator key option".into());
+                    }
+                    "--generate-key" => key_option = Some(json!({"source":"generate"})),
+                    "--use-ssp-key" => key_option = Some(json!({"source":"ssp-bip48"})),
                     "--key" => {
                         i += 1;
                         eprintln!(
-                            "Warning: passing --key on the command line may expose it in process listings and shell history; prefer the TUI Setup modal or deterministic HD/SSP keys."
+                            "Warning: --key can appear in process lists and shell history. Use TUI Setup to import a key or --generate-key for a new node."
                         );
                         let wif = filtered_args
                             .get(i)
                             .ok_or_else(|| "missing value for --key".to_string())?
                             .clone();
-                        custom_key = Some(Some(wif));
+                        if wif.trim().is_empty() {
+                            return Err(
+                                "Empty operator key. Use --clear-key to remove a saved key.".into(),
+                            );
+                        }
+                        key_option = Some(Value::String(wif));
                     }
                     "--clear-key" => {
-                        custom_key = Some(None);
+                        key_option = Some(Value::Null);
                     }
                     other => pos.push(other.to_string()),
                 }
@@ -5033,7 +5047,7 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
             }
             if pos.len() != 3 {
                 return Err(
-                    "usage: fluxd-rust nodes setup <txid> <vout> <name> [--ip <ip>] [--key <wif> | --clear-key]"
+                    "usage: fluxd-rust nodes setup <txid> <vout> <name> [--ip <ip>] [--generate-key | --use-ssp-key | --key <wif> | --clear-key]"
                         .to_string(),
                 );
             }
@@ -5049,11 +5063,8 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
                     None => Value::Null,
                 },
             ];
-            if let Some(opt_key) = custom_key {
-                params.push(match opt_key {
-                    Some(k) => Value::String(k),
-                    None => Value::Null,
-                });
+            if let Some(option) = key_option {
+                params.push(option);
             }
             let res = rpc_call(&endpoint, "setupmanagedfluxnode", Value::Array(params))?;
             if json_out {
@@ -5062,6 +5073,9 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
                     serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string())
                 );
             } else {
+                if let Some(advice) = res["key_advice"].as_str() {
+                    eprintln!("{}", crate::p2p::sanitize_terminal_text(advice));
+                }
                 let saved_name = crate::p2p::sanitize_terminal_text(
                     res.get("name").and_then(|v| v.as_str()).unwrap_or(&pos[2]),
                 );
@@ -5148,6 +5162,9 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
                     res.get("key_source").and_then(|v| v.as_str()).unwrap_or("")
                 )
             );
+            if let Some(advice) = res["key_advice"].as_str() {
+                eprintln!("{}", crate::p2p::sanitize_terminal_text(advice));
+            }
             if reveal {
                 println!(
                     "  Node PrivKey:  {}",
@@ -5188,7 +5205,10 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
                     let raw = filtered_args
                         .get(i)
                         .ok_or_else(|| "missing value for --delegates".to_string())?;
-                    delegates_param = Some(parse_delegates_flag(raw));
+                    if delegates_param.is_some() {
+                        return Err("Specify --delegates once.".into());
+                    }
+                    delegates_param = Some(parse_delegates_flag(raw)?);
                 } else if target.is_none() {
                     target = Some(filtered_args[i].clone());
                 }
@@ -5248,7 +5268,10 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
                     let raw = filtered_args
                         .get(i)
                         .ok_or_else(|| "missing value for --delegates".to_string())?;
-                    delegates_param = Some(parse_delegates_flag(raw));
+                    if delegates_param.is_some() {
+                        return Err("Specify --delegates once.".into());
+                    }
+                    delegates_param = Some(parse_delegates_flag(raw)?);
                 }
                 i += 1;
             }
@@ -7794,6 +7817,19 @@ mod tests {
         assert!(!safe_json.contains('\u{202E}'));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_explicit_none_requests_revocation_from_the_cli() {
+        assert!(parse_delegates_flag("all").unwrap().is_null());
+        assert_eq!(parse_delegates_flag(" none ").unwrap(), json!([]));
+        assert_eq!(
+            parse_delegates_flag("Alice, Bob").unwrap(),
+            json!(["Alice", "Bob"])
+        );
+        for arg in ["", " ", ",", ", ,", "Alice,", ",Bob"] {
+            assert!(parse_delegates_flag(arg).is_err());
+        }
     }
 
     #[test]

@@ -5364,13 +5364,19 @@ fn submit_fluxnode_setup(state: &mut TuiState, wallet_ops: Option<&InProcessWall
     let is_ssp = state.fluxnode_setup_form.is_ssp;
     let clear_custom = state.fluxnode_setup_form.clear_custom_key;
     let raw_wif = Zeroizing::new(state.fluxnode_setup_form.custom_key.trim().to_string());
-    let wif_opt = if clear_custom {
-        Some(None)
-    } else if raw_wif.is_empty() {
-        None
+    use crate::fluxnode_manager::NodeKeyUpdate;
+    let key_update = if clear_custom {
+        NodeKeyUpdate::Clear
+    } else if !raw_wif.is_empty() {
+        NodeKeyUpdate::Import(raw_wif)
     } else {
-        Some(Some(raw_wif))
+        match state.fluxnode_setup_form.ssp_choice {
+            SspSetupChoice::Generate => NodeKeyUpdate::Generate,
+            SspSetupChoice::Compatible => NodeKeyUpdate::SspCompatible,
+            SspSetupChoice::Unchanged => NodeKeyUpdate::Keep,
+        }
     };
+    let generating = matches!(key_update, NodeKeyUpdate::Generate);
 
     let res = (|| -> Result<String, String> {
         let _ssp_lock = crate::ssp::ssp_vault_lock()
@@ -5390,12 +5396,12 @@ fn submit_fluxnode_setup(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             &state.data_dir,
             &wallet_guard,
         )?;
-        let saved = store.upsert_node(
+        let saved = store.configure_node(
             &txid,
             vout,
             &name,
             Some(&ip),
-            wif_opt,
+            key_update,
             ops.chain_params.network,
             is_ssp,
             hd_fp,
@@ -5409,10 +5415,17 @@ fn submit_fluxnode_setup(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             state.fluxnode_setup_form.clear();
             state.wallet_modal = None;
             tui_fluxnode_refresh(state, wallet_ops);
-            state.toast(
-                ToastTone::Success,
-                format!("✓ Saved FluxNode '{saved_name}' inside wallet store"),
-            );
+            if generating {
+                state.toast(
+                    ToastTone::Warning,
+                    "New operator key saved. Back up the bundle and update the VPS before START.",
+                );
+            } else {
+                state.toast(
+                    ToastTone::Success,
+                    format!("✓ Saved FluxNode '{saved_name}' inside wallet store"),
+                );
+            }
         }
         Err(err) => {
             state.toast(ToastTone::Error, err);
@@ -7536,6 +7549,14 @@ enum WalletModal {
     FusionClaim,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SspSetupChoice {
+    #[default]
+    Unchanged,
+    Generate,
+    Compatible,
+}
+
 struct FluxnodeSetupForm {
     txid: String,
     vout: u32,
@@ -7543,6 +7564,7 @@ struct FluxnodeSetupForm {
     ip: String,
     custom_key: Zeroizing<String>,
     is_ssp: bool,
+    ssp_choice: SspSetupChoice,
     has_existing_custom_key: bool,
     clear_custom_key: bool,
     focus: u8,
@@ -7557,6 +7579,7 @@ impl Default for FluxnodeSetupForm {
             ip: String::new(),
             custom_key: Zeroizing::new(String::new()),
             is_ssp: false,
+            ssp_choice: SspSetupChoice::Unchanged,
             has_existing_custom_key: false,
             clear_custom_key: false,
             focus: 0,
@@ -7572,6 +7595,7 @@ impl FluxnodeSetupForm {
         self.ip.clear();
         self.custom_key.zeroize();
         self.is_ssp = false;
+        self.ssp_choice = SspSetupChoice::Unchanged;
         self.has_existing_custom_key = false;
         self.clear_custom_key = false;
         self.focus = 0;
@@ -12763,6 +12787,27 @@ fn handle_wallet_modal_key(
     }
 
     if modal == WalletModal::FluxnodeSetup {
+        let form = &mut state.fluxnode_setup_form;
+        if form.is_ssp
+            && !form.has_existing_custom_key
+            && (is_ctrl_char(&key, 'g') || is_ctrl_char(&key, 'l'))
+        {
+            if !form.custom_key.is_empty() {
+                state.toast(ToastTone::Warning, "Clear the Custom Key field first.");
+                return;
+            }
+            let choice = if is_ctrl_char(&key, 'g') {
+                SspSetupChoice::Generate
+            } else {
+                SspSetupChoice::Compatible
+            };
+            form.ssp_choice = if form.ssp_choice == choice {
+                SspSetupChoice::Unchanged
+            } else {
+                choice
+            };
+            return;
+        }
         if is_ctrl_char(&key, 'f') && state.fluxnode_setup_form.has_existing_custom_key {
             modal_toggle_option(state);
             return;
@@ -12782,6 +12827,7 @@ fn handle_wallet_modal_key(
                     && !state.fluxnode_setup_form.custom_key.is_empty()
                 {
                     state.fluxnode_setup_form.clear_custom_key = false;
+                    state.fluxnode_setup_form.ssp_choice = SspSetupChoice::Unchanged;
                 }
             }
         }
@@ -24402,8 +24448,18 @@ fn push_wrapped_kv(
 fn draw_wallet_fluxnode_setup_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let has_existing_key = state.fluxnode_setup_form.has_existing_custom_key;
     let clear_key = state.fluxnode_setup_form.clear_custom_key;
-    let (width, height) =
-        modal_dimensions(frame.area(), 86, if has_existing_key { 19 } else { 17 });
+    let ssp = state.fluxnode_setup_form.is_ssp;
+    let (width, height) = modal_dimensions(
+        frame.area(),
+        88,
+        if ssp {
+            21
+        } else if has_existing_key {
+            19
+        } else {
+            17
+        },
+    );
     let inner = begin_modal(
         frame,
         state,
@@ -24436,7 +24492,12 @@ fn draw_wallet_fluxnode_setup_modal(frame: Frame<'_, '_>, state: &mut TuiState) 
     let masked_key = if clear_key {
         "<will clear saved custom key -> deterministic seed>".to_string()
     } else if key_len == 0 {
-        String::new()
+        match state.fluxnode_setup_form.ssp_choice {
+            SspSetupChoice::Generate => "Generate separate key on Save".to_string(),
+            SspSetupChoice::Compatible => "Use SSP-compatible key".to_string(),
+            _ if has_existing_key => "Keep saved key".to_string(),
+            _ => String::new(),
+        }
     } else {
         format!("{} ({key_len} chars)", "•".repeat(key_len.min(44)))
     };
@@ -24492,13 +24553,38 @@ fn draw_wallet_fluxnode_setup_modal(frame: Frame<'_, '_>, state: &mut TuiState) 
             stack.push(row.line());
         }
     }
+    if ssp {
+        if !has_existing_key {
+            stack.push(modal_note(
+                "Ctrl+G  Generate a separate key for a new VPS (recommended)",
+                body_w,
+                style_accent(),
+            ));
+            stack.push(modal_note(
+                "Ctrl+L  Use the SSP-compatible key for an existing VPS",
+                body_w,
+                style_muted(),
+            ));
+        }
+        stack.push(modal_note(
+            "SSP-compatible keys share wallet key material.",
+            body_w,
+            style_warn(),
+        ));
+        stack.push(modal_note(
+            "If you change the key, update the VPS before START.",
+            body_w,
+            style_warn(),
+        ));
+    } else if !has_existing_key {
+        stack.push(modal_note(
+            "Leave Custom Key blank to use your wallet seed.",
+            body_w,
+            style_muted(),
+        ));
+    }
     stack.push(modal_note(
-        "Leave Custom Key blank for automatic deterministic key from your wallet seed (recommended).",
-        body_w,
-        style_muted(),
-    ));
-    stack.push(modal_note(
-        "Only paste an existing WIF if migrating a running VPS. Sealed with wallet encryption.",
+        "Custom keys need a wallet bundle backup. Encrypt the wallet first.",
         body_w,
         style_faint(),
     ));
@@ -24806,7 +24892,21 @@ fn draw_wallet_fluxnode_info_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             lbl,
             vec![Span::styled(info.key_source, style_muted())],
         ));
-        stack.blank();
+        if info.key_source == "ssp-bip48" {
+            stack.push(modal_note(
+                "SSP-compatible key. Treat this VPS like a wallet device.",
+                body_w,
+                style_warn(),
+            ));
+        } else if info.key_source == "custom" {
+            stack.push(modal_note(
+                "Use a wallet bundle backup to keep this operator key.",
+                body_w,
+                style_warn(),
+            ));
+        } else {
+            stack.blank();
+        }
         if revealed {
             push_wrapped_kv(
                 &mut stack,
@@ -31208,6 +31308,23 @@ mod tests {
         h.key(KeyCode::Esc);
         assert!(h.state.wallet_modal.is_none());
         assert!(h.state.fluxnode_setup_form.custom_key.is_empty());
+
+        h.state.managed_fluxnode_selected = 1;
+        h.key(KeyCode::Char('e'));
+        assert!(h.state.fluxnode_setup_form.is_ssp);
+        let choices = h.render(80, 24);
+        assert!(
+            choices.contains("Ctrl+G") && choices.contains("Ctrl+L"),
+            "{choices}"
+        );
+        h.key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(h.render(80, 24).contains("Generate separate key on Save"));
+        assert!(h.state.fluxnode_setup_form.custom_key.is_empty());
+        h.key_mod(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert!(h.render(80, 24).contains("Use SSP-compatible key"));
+        h.key(KeyCode::Esc);
+        assert!(h.state.fluxnode_setup_form.ssp_choice == SspSetupChoice::Unchanged);
+        h.state.managed_fluxnode_selected = 0;
 
         // 5. Start All modal displays delegate checkbox and toggles via Space.
         h.key(KeyCode::Char('A'));
