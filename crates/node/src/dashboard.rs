@@ -911,26 +911,17 @@ fn build_response_with_headers(
     body: &str,
     extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
-    let mut response = String::new();
-    response.push_str("HTTP/1.1 ");
-    response.push_str(status);
-    response.push_str("\r\nContent-Type: ");
-    response.push_str(content_type);
-    response.push_str(
-        "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY",
-    );
-    for (name, value) in extra_headers {
-        response.push_str("\r\n");
-        response.push_str(name);
-        response.push_str(": ");
-        response.push_str(value);
-    }
-    response.push_str("\r\nConnection: close\r\nContent-Length: ");
-    response.push_str(&body.len().to_string());
-    response.push_str("\r\n\r\n");
-    let mut bytes = response.into_bytes();
-    bytes.extend_from_slice(body.as_bytes());
-    bytes
+    let headers = [
+        ("Content-Type", content_type),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+    ];
+    crate::http_server::response(
+        status,
+        headers.into_iter().chain(extra_headers.iter().copied()),
+        body,
+    )
 }
 
 #[cfg(test)]

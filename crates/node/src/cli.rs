@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
 use fluxd_consensus::params::Network;
 use fluxd_shielded::default_params_dir;
 use serde_json::{json, Value};
@@ -658,51 +656,33 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
     }))
     .map_err(|err| format!("failed to encode RPC request: {err}"))?;
 
-    let mut req = format!(
-        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        endpoint.addr,
-        body.len()
+    let req = crate::http_client::rpc_post(
+        "/",
+        &endpoint.addr.to_string(),
+        &body,
+        endpoint.auth.as_ref(),
     );
-    if let Some((user, pass)) = &endpoint.auth {
-        let mut creds = format!("{user}:{pass}");
-        let mut encoded = BASE64_STANDARD.encode(&creds);
-        creds.zeroize();
-        req.push_str(&format!("Authorization: Basic {encoded}\r\n"));
-        encoded.zeroize();
-    }
-    req.push_str("\r\n");
-    req.push_str(&body);
-
     let write_res = stream.write_all(req.as_bytes());
-    req.zeroize();
+    drop(req);
     write_res.map_err(|err| format!("failed to send RPC request to {}: {err}", endpoint.addr))?;
 
-    let mut raw_resp = Vec::new();
-    (&mut stream)
-        .take((MAX_RPC_RESPONSE_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut raw_resp)
-        .map_err(|err| format!("failed to read RPC response from {}: {err}", endpoint.addr))?;
-    if raw_resp.len() > MAX_RPC_RESPONSE_BYTES {
-        return Err(format!(
-            "RPC response from {} exceeded maximum allowed size ({} MiB)",
-            endpoint.addr,
-            MAX_RPC_RESPONSE_BYTES / (1024 * 1024)
-        ));
-    }
-
-    let split_pos = raw_resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "invalid HTTP response from Flux node RPC".to_string())?;
-    let header_str = String::from_utf8_lossy(&raw_resp[..split_pos]);
-    let status_line = header_str.lines().next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body_bytes = &raw_resp[split_pos + 4..];
-
+    let raw_resp = crate::http_client::read_to_end_capped(&mut stream, MAX_RPC_RESPONSE_BYTES)
+        .map_err(|err| match err {
+            crate::http_client::ResponseError::TooLarge { .. } => format!(
+                "RPC response from {} exceeded maximum allowed size ({} MiB)",
+                endpoint.addr,
+                MAX_RPC_RESPONSE_BYTES / (1024 * 1024)
+            ),
+            other => format!(
+                "failed to read RPC response from {}: {other}",
+                endpoint.addr
+            ),
+        })?;
+    let mut reader = raw_resp.as_slice();
+    let limits = crate::http_client::ResponseLimits::uniform(MAX_RPC_RESPONSE_BYTES);
+    let head = crate::http_client::read_head(&mut reader, limits)
+        .map_err(|_| "invalid HTTP response from Flux node RPC".to_string())?;
+    let status_code = head.status_code;
     if status_code == 401 {
         return Err(format!(
             "RPC authentication failed for {}.\n  Checked cookie: {}\n  Tip: Pass --data-dir <path> or --rpc-user/--rpc-pass if using a non-default directory.",
@@ -711,15 +691,7 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
         ));
     }
 
-    let decoded_body = if header_str
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        decode_chunked_body(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-
+    let decoded_body = head.read_body(&mut reader).map_err(|err| err.to_string())?;
     let parsed: Value = serde_json::from_slice(&decoded_body)
         .map_err(|err| format!("unexpected RPC response (HTTP {status_code}): {err}"))?;
 
@@ -735,29 +707,6 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
     }
 
     Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
-}
-
-fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
-        let len_str = String::from_utf8_lossy(&input[..pos]);
-        let size_hex = len_str.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "invalid chunked HTTP encoding".to_string())?;
-        input = &input[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        if input.len() < size {
-            return Err("truncated chunked HTTP response".to_string());
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size..];
-        if input.starts_with(b"\r\n") {
-            input = &input[2..];
-        }
-    }
-    Ok(out)
 }
 
 /// Parses everyday client/utility subcommands (`status`, `stop`, `peers`, `balance`,
@@ -1994,7 +1943,7 @@ fn run_doctor(
     if let Some(proxy_raw) = configured_proxy {
         match proxy_raw.trim().parse::<SocketAddr>() {
             Ok(proxy_addr) => {
-                if probe_socks5_sync(proxy_addr, Duration::from_millis(400)) {
+                if crate::socks5::probe_socks5_blocking(proxy_addr, Duration::from_millis(400)) {
                     println!(
                         "  {} Tor / SOCKS5 proxy: {} reachable (configured in flux.conf)",
                         green("[OK]"),
@@ -2019,10 +1968,10 @@ fn run_doctor(
             }
         }
     } else {
-        let detected = [9050u16, 9150u16]
+        let detected = crate::socks5::DEFAULT_TOR_SOCKS_PORTS
             .into_iter()
             .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
-            .find(|&addr| probe_socks5_sync(addr, Duration::from_millis(250)));
+            .find(|&addr| crate::socks5::probe_socks5_blocking(addr, Duration::from_millis(250)));
         if let Some(addr) = detected {
             println!(
                 "  {} Tor SOCKS5 proxy detected at {} ({})",
@@ -2165,19 +2114,6 @@ fn run_setup(
         println!("\nNext step: {}", bold("fluxd-rust start"));
     }
     Ok(())
-}
-
-fn probe_socks5_sync(addr: SocketAddr, timeout: Duration) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
-        return false;
-    }
-    let mut reply = [0u8; 2];
-    stream.read_exact(&mut reply).is_ok() && reply == [0x05, 0x00]
 }
 
 fn read_tail_lines(path: &Path, max_lines: usize) -> Result<Vec<String>, String> {

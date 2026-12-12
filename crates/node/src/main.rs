@@ -58,6 +58,8 @@ pub mod fusion;
 pub mod hd_wallet;
 #[cfg(test)]
 mod historical_validation;
+mod http_client;
+mod http_server;
 mod mempool;
 mod p2p;
 mod p2p_server;

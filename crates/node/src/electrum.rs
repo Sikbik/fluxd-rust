@@ -4354,58 +4354,39 @@ pub(crate) async fn read_http_request_bounded(
     max_body_bytes: usize,
     timeout: Duration,
 ) -> Result<HttpReadOutcome, String> {
-    let mut buffer = Vec::with_capacity(1024);
+    use crate::http_server::{self, BodyError, HeadError};
+
     let mut chunk = [0u8; 2048];
     let deadline = tokio::time::Instant::now() + timeout;
-
-    let header_end = loop {
-        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            if pos > max_header_bytes {
-                return Ok(HttpReadOutcome::Error(EsploraResponse {
-                    status: "431 Request Header Fields Too Large",
-                    content_type: "text/plain; charset=utf-8",
-                    body: "headers too large".to_string(),
-                }));
-            }
-            break pos;
-        }
-        if buffer.len() >= max_header_bytes + 4 {
+    // Esplora's header limit excludes the terminating CRLF CRLF.
+    let head = match http_server::read_head(
+        stream,
+        deadline,
+        max_header_bytes.saturating_add(4),
+        &mut chunk,
+    )
+    .await
+    {
+        Ok(head) => head,
+        Err(HeadError::TooLarge) => {
             return Ok(HttpReadOutcome::Error(EsploraResponse {
                 status: "431 Request Header Fields Too Large",
                 content_type: "text/plain; charset=utf-8",
                 body: "headers too large".to_string(),
             }));
         }
-        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .map_err(|_| "http read timed out".to_string())?
-            .map_err(|err| err.to_string())?;
-        if read == 0 {
-            if buffer.is_empty() {
-                return Ok(HttpReadOutcome::Empty);
-            }
+        Err(HeadError::Empty) => return Ok(HttpReadOutcome::Empty),
+        Err(HeadError::Incomplete) => {
             return Ok(HttpReadOutcome::Error(EsploraResponse::bad_request(
                 "incomplete HTTP request",
             )));
         }
-        let max_initial_buf = max_header_bytes
-            .saturating_add(4)
-            .saturating_add(max_body_bytes.min(chunk.len()));
-        let allowed = max_initial_buf.saturating_sub(buffer.len());
-        buffer.extend_from_slice(&chunk[..read.min(allowed)]);
+        Err(HeadError::Timeout) => return Err("http read timed out".to_string()),
+        Err(HeadError::Io(err)) => return Err(err.to_string()),
     };
-
-    let header_bytes = &buffer[..header_end];
-    let header_text = String::from_utf8_lossy(header_bytes);
+    let header_text = String::from_utf8_lossy(head.headers());
     let mut lines = header_text.lines();
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let raw_path = parts.next().unwrap_or("/");
-    let (path, query) = match raw_path.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(q.to_string())),
-        None => (raw_path.to_string(), None),
-    };
+    let (method, path, query) = http_server::request_line(lines.next().unwrap_or_default());
 
     let mut host: Option<String> = None;
     let mut origin: Option<String> = None;
@@ -4441,58 +4422,45 @@ pub(crate) async fn read_http_request_bounded(
         }
     }
 
-    let body_start = header_end + 4;
-    let mut body = Vec::new();
-    if let Some(expected_len) = content_length {
-        if expected_len > max_body_bytes {
-            return Ok(HttpReadOutcome::Error(EsploraResponse {
-                status: "413 Payload Too Large",
-                content_type: "text/plain; charset=utf-8",
-                body: format!("request body exceeds {max_body_bytes} byte limit"),
-            }));
-        }
-        body.reserve(expected_len);
-        let already = &buffer[body_start..];
-        let take = already.len().min(expected_len);
-        body.extend_from_slice(&already[..take]);
-
-        while body.len() < expected_len {
-            let remaining = expected_len - body.len();
-            let to_read = remaining.min(chunk.len());
-            let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk[..to_read]))
-                .await
-                .map_err(|_| "http body read timed out".to_string())?
-                .map_err(|err| err.to_string())?;
-            if read == 0 {
-                return Ok(HttpReadOutcome::Error(EsploraResponse::bad_request(
-                    "truncated HTTP request body",
-                )));
+    let length = match content_length {
+        Some(len) => len,
+        None if method.eq_ignore_ascii_case("POST") => {
+            if head.buffered_body().is_empty() {
+                return Ok(HttpReadOutcome::Error(EsploraResponse {
+                    status: "411 Length Required",
+                    content_type: "text/plain; charset=utf-8",
+                    body: "Content-Length header is required".to_string(),
+                }));
             }
-            body.extend_from_slice(&chunk[..read]);
+            head.buffered_body().len()
         }
-    } else if method.eq_ignore_ascii_case("POST") {
-        let already = &buffer[body_start..];
-        if already.len() > max_body_bytes {
+        None => 0,
+    };
+    let body = match head
+        .read_body(stream, deadline, length, max_body_bytes, &mut chunk)
+        .await
+    {
+        Ok(body) => body,
+        Err(BodyError::TooLarge) => {
             return Ok(HttpReadOutcome::Error(EsploraResponse {
                 status: "413 Payload Too Large",
                 content_type: "text/plain; charset=utf-8",
                 body: format!("request body exceeds {max_body_bytes} byte limit"),
             }));
         }
-        if already.is_empty() {
-            return Ok(HttpReadOutcome::Error(EsploraResponse {
-                status: "411 Length Required",
-                content_type: "text/plain; charset=utf-8",
-                body: "Content-Length header is required".to_string(),
-            }));
+        Err(BodyError::Truncated) => {
+            return Ok(HttpReadOutcome::Error(EsploraResponse::bad_request(
+                "truncated HTTP request body",
+            )));
         }
-        body.extend_from_slice(already);
-    }
+        Err(BodyError::Timeout) => return Err("http body read timed out".to_string()),
+        Err(BodyError::Io(err)) => return Err(err.to_string()),
+    };
 
     Ok(HttpReadOutcome::Request(ParsedHttpRequest {
-        method,
-        path,
-        query,
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.map(str::to_string),
         host,
         origin,
         sec_fetch_site,
@@ -4502,19 +4470,15 @@ pub(crate) async fn read_http_request_bounded(
 }
 
 fn format_http_response(resp: &EsploraResponse) -> Vec<u8> {
-    let mut header = String::new();
-    header.push_str("HTTP/1.1 ");
-    header.push_str(resp.status);
-    header.push_str("\r\nContent-Type: ");
-    header.push_str(resp.content_type);
-    header.push_str(
-        "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
-    );
-    header.push_str(&resp.body.len().to_string());
-    header.push_str("\r\n\r\n");
-    let mut bytes = header.into_bytes();
-    bytes.extend_from_slice(resp.body.as_bytes());
-    bytes
+    crate::http_server::response(
+        resp.status,
+        [
+            ("Content-Type", resp.content_type),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ],
+        &resp.body,
+    )
 }
 
 #[cfg(test)]

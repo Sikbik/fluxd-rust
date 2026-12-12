@@ -8413,25 +8413,11 @@ fn data_dir_in_use(dir: &Path) -> Result<bool, String> {
     }
 }
 
-/// Blocking RFC 1928 no-auth greeting against `addr`.
-fn probe_socks5_blocking(addr: std::net::SocketAddr, timeout: Duration) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
-        return false;
-    }
-    let mut reply = [0u8; 2];
-    stream.read_exact(&mut reply).is_ok() && reply == [0x05, 0x00]
-}
-
 /// Looks for a local Tor SOCKS5 proxy on the default ports (`9050`, then `9150`).
 fn probe_local_tor(timeout: Duration) -> TorProbe {
     for port in crate::socks5::DEFAULT_TOR_SOCKS_PORTS {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        if probe_socks5_blocking(addr, timeout) {
+        if crate::socks5::probe_socks5_blocking(addr, timeout) {
             return TorProbe::Reachable(addr.to_string());
         }
     }
@@ -12430,96 +12416,18 @@ fn parse_remote_host_port(endpoint: &str) -> Result<(String, u16), String> {
 }
 
 fn decode_http_response_body(raw: &[u8]) -> Result<String, String> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "invalid http response".to_string())?;
-    let head = std::str::from_utf8(&raw[..split])
-        .map_err(|_| "remote response headers not valid utf-8".to_string())?;
-    let body_bytes = &raw[split + 4..];
-
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or_default();
-    if status_line.split_whitespace().nth(1) != Some("200") {
-        return Err(format!("remote returned '{status_line}'"));
+    let mut reader = raw;
+    let limits = crate::http_client::ResponseLimits::uniform(REMOTE_MAX_RESPONSE_BYTES);
+    let head = crate::http_client::read_head(&mut reader, limits).map_err(|err| err.to_string())?;
+    if head.status_code != 200 {
+        return Err(format!("remote returned HTTP {}", head.status_code));
     }
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                let parsed = value
-                    .parse::<usize>()
-                    .map_err(|_| "invalid Content-Length header".to_string())?;
-                if parsed > REMOTE_MAX_RESPONSE_BYTES {
-                    return Err("remote response too large".to_string());
-                }
-                if let Some(prev) = content_length {
-                    if prev != parsed {
-                        return Err("conflicting Content-Length headers".to_string());
-                    }
-                }
-                content_length = Some(parsed);
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && value
-                    .split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
-            {
-                is_chunked = true;
-            }
+    let decoded = head.read_body(&mut reader).map_err(|err| match err {
+        crate::http_client::ResponseError::TooLarge { .. } => {
+            "remote response too large".to_string()
         }
-    }
-
-    let decoded: Vec<u8> = if is_chunked {
-        let mut out = Vec::new();
-        let mut pos = 0usize;
-        let mut saw_terminator = false;
-        while pos < body_bytes.len() {
-            let Some(crlf_rel) = body_bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
-                return Err("truncated chunked response header".to_string());
-            };
-            let size_line = std::str::from_utf8(&body_bytes[pos..pos + crlf_rel])
-                .map_err(|_| "invalid chunk size encoding".to_string())?;
-            let size_hex = size_line.split(';').next().unwrap_or("").trim();
-            let chunk_len = usize::from_str_radix(size_hex, 16)
-                .map_err(|_| "invalid chunk size".to_string())?;
-            pos += crlf_rel + 2;
-            if chunk_len == 0 {
-                if !body_bytes[pos..].starts_with(b"\r\n") {
-                    return Err("truncated chunked response trailer".to_string());
-                }
-                saw_terminator = true;
-                break;
-            }
-            if out.len().saturating_add(chunk_len) > REMOTE_MAX_RESPONSE_BYTES {
-                return Err("remote response too large".to_string());
-            }
-            if pos.saturating_add(chunk_len).saturating_add(2) > body_bytes.len() {
-                return Err("truncated chunked response body".to_string());
-            }
-            out.extend_from_slice(&body_bytes[pos..pos + chunk_len]);
-            pos += chunk_len;
-            if &body_bytes[pos..pos + 2] != b"\r\n" {
-                return Err("malformed chunked response delimiter".to_string());
-            }
-            pos += 2;
-        }
-        if !saw_terminator {
-            return Err("truncated chunked response (missing final chunk)".to_string());
-        }
-        out
-    } else if let Some(expected) = content_length {
-        if body_bytes.len() < expected {
-            return Err("truncated remote response (premature EOF)".to_string());
-        }
-        body_bytes[..expected].to_vec()
-    } else {
-        body_bytes.to_vec()
-    };
-
+        other => other.to_string(),
+    })?;
     String::from_utf8(decoded).map_err(|_| "remote response not valid utf-8".to_string())
 }
 

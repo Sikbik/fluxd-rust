@@ -21,10 +21,10 @@ use sapling_crypto::{
     PaymentAddress,
 };
 use serde_json::{json, Number, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, Semaphore};
-use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
+use tokio::time::{timeout, Instant as TokioInstant};
 use transparent::address::TransparentAddress;
 use zcash_note_encryption::{EphemeralKeyBytes, ShieldedOutput, ENC_CIPHERTEXT_SIZE};
 use zcash_primitives::transaction::builder::{BuildConfig, Builder as ZcashTxBuilder};
@@ -42717,53 +42717,24 @@ async fn read_http_request_guarded(
     auth_limiter: Option<&RpcAuthRateLimiter>,
     mut preauth_permit: Option<crate::electrum::PerIpConnPermit>,
 ) -> Result<HttpRequest, RpcHttpReadError> {
-    let header_deadline = TokioInstant::now() + header_timeout;
-    let mut buffer = Vec::new();
-    let mut temp = [0u8; 4096];
-    let mut header_end = None;
-    loop {
-        if let Some(pos) = find_header_end(&buffer) {
-            if pos > MAX_HTTP_HEADER_BYTES {
-                return Err(RpcHttpReadError::Io("http headers too large".to_string()));
-            }
-            header_end = Some(pos);
-            break;
-        }
-        if buffer.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err(RpcHttpReadError::Io("http headers too large".to_string()));
-        }
-        let read = timeout_at(header_deadline, stream.read(&mut temp))
-            .await
-            .map_err(|_| RpcHttpReadError::Io("rpc read timed out".to_string()))?
-            .map_err(|err| RpcHttpReadError::Io(err.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        let allowed = MAX_HTTP_HEADER_BYTES
-            .saturating_add(4096)
-            .saturating_sub(buffer.len());
-        if read > allowed {
-            return Err(RpcHttpReadError::Io("http headers too large".to_string()));
-        }
-        buffer.extend_from_slice(&temp[..read]);
-    }
+    use crate::http_server::{self, BodyError, HeadError};
 
-    let header_end =
-        header_end.ok_or_else(|| RpcHttpReadError::Io("invalid http request".to_string()))?;
-    let header_bytes = &buffer[..header_end];
+    let header_deadline = TokioInstant::now() + header_timeout;
+    let mut temp = [0u8; 4096];
+    let head = http_server::read_head(stream, header_deadline, MAX_HTTP_HEADER_BYTES, &mut temp)
+        .await
+        .map_err(|err| {
+            RpcHttpReadError::Io(match err {
+                HeadError::Empty | HeadError::Incomplete => "invalid http request".to_string(),
+                HeadError::TooLarge => "http headers too large".to_string(),
+                HeadError::Timeout => "rpc read timed out".to_string(),
+                HeadError::Io(err) => err.to_string(),
+            })
+        })?;
     let mut headers = HashMap::new();
-    let mut lines = header_bytes.split(|byte| *byte == b'\n');
-    let request_line = lines
-        .next()
-        .ok_or_else(|| RpcHttpReadError::Io("invalid http request".to_string()))?;
-    let request_line = String::from_utf8_lossy(request_line);
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let raw_path = parts.next().unwrap_or("/");
-    let (path, query) = match raw_path.split_once('?') {
-        Some((path, query)) => (path.to_string(), Some(query.to_string())),
-        None => (raw_path.to_string(), None),
-    };
+    let mut lines = head.headers().split(|byte| *byte == b'\n');
+    let request_line = String::from_utf8_lossy(lines.next().unwrap_or_default());
+    let (method, path, query) = http_server::request_line(&request_line);
 
     for line in lines {
         let line = String::from_utf8_lossy(line).trim().to_string();
@@ -42781,7 +42752,7 @@ async fn read_http_request_guarded(
     // Reject cross-site requests, DNS-rebinding Host headers, and browser-form Content-Types
     // BEFORE checking credentials or reading up to MAX_REQUEST_BYTES of request body.
     if let Some(bound) = bound_addr {
-        if let Err((status, body)) = validate_rpc_http_security(&method, &path, &headers, bound) {
+        if let Err((status, body)) = validate_rpc_http_security(method, path, &headers, bound) {
             return Err(RpcHttpReadError::HttpError {
                 status,
                 body,
@@ -42820,46 +42791,37 @@ async fn read_http_request_guarded(
     }
 
     let body_deadline = TokioInstant::now() + body_timeout;
-    let mut body = buffer[header_end..].to_vec();
     let content_length = match headers.get("content-length") {
         Some(raw) => raw
             .parse::<usize>()
             .map_err(|_| RpcHttpReadError::Io("invalid content-length".to_string()))?,
-        None => body.len(),
+        None => head.buffered_body().len(),
     };
-    if content_length > MAX_REQUEST_BYTES {
-        return Err(RpcHttpReadError::Io("request too large".to_string()));
-    }
-    while body.len() < content_length {
-        let remaining = content_length - body.len();
-        let to_read = remaining.min(temp.len());
-        let read = timeout_at(body_deadline, stream.read(&mut temp[..to_read]))
-            .await
-            .map_err(|_| RpcHttpReadError::Io("rpc read timed out".to_string()))?
-            .map_err(|err| RpcHttpReadError::Io(err.to_string()))?;
-        if read == 0 {
-            return Err(RpcHttpReadError::Io(
-                "unexpected eof reading request body".to_string(),
-            ));
-        }
-        body.extend_from_slice(&temp[..read]);
-    }
-    body.truncate(content_length);
+    let body = head
+        .read_body(
+            stream,
+            body_deadline,
+            content_length,
+            MAX_REQUEST_BYTES,
+            &mut temp,
+        )
+        .await
+        .map_err(|err| {
+            RpcHttpReadError::Io(match err {
+                BodyError::TooLarge => "request too large".to_string(),
+                BodyError::Truncated => "unexpected eof reading request body".to_string(),
+                BodyError::Timeout => "rpc read timed out".to_string(),
+                BodyError::Io(err) => err.to_string(),
+            })
+        })?;
 
     Ok(HttpRequest {
-        method,
-        path,
-        query,
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.map(str::to_string),
         headers,
         body,
     })
-}
-
-fn find_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|pos| pos + 4)
 }
 
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -42891,30 +42853,19 @@ impl RpcAuth {
 }
 
 fn build_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
-    let mut response = String::new();
-    response.push_str("HTTP/1.1 ");
-    response.push_str(status);
-    response.push_str("\r\nContent-Type: ");
-    response.push_str(content_type);
-    response.push_str("\r\nContent-Length: ");
-    response.push_str(&body.len().to_string());
-    response.push_str("\r\nConnection: close\r\n\r\n");
-    response.push_str(body);
-    response.into_bytes()
+    crate::http_server::response(status, [("Content-Type", content_type)], body)
 }
 
 fn build_unauthorized() -> Vec<u8> {
-    let body = "unauthorized";
-    let mut response = String::new();
-    response.push_str("HTTP/1.1 401 Unauthorized\r\n");
-    response.push_str(&format!(
-        "WWW-Authenticate: Basic realm=\"{RPC_REALM}\"\r\n"
-    ));
-    response.push_str("Content-Type: text/plain\r\n");
-    response.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    response.push_str("Connection: close\r\n\r\n");
-    response.push_str(body);
-    response.into_bytes()
+    let challenge = format!("Basic realm=\"{RPC_REALM}\"");
+    crate::http_server::response(
+        "401 Unauthorized",
+        [
+            ("WWW-Authenticate", challenge.as_str()),
+            ("Content-Type", "text/plain"),
+        ],
+        "unauthorized",
+    )
 }
 
 fn build_forbidden() -> Vec<u8> {
@@ -42922,16 +42873,13 @@ fn build_forbidden() -> Vec<u8> {
 }
 
 fn build_too_many_requests(retry_after_secs: Option<u64>, body: &str) -> Vec<u8> {
-    let mut response = String::new();
-    response.push_str("HTTP/1.1 429 Too Many Requests\r\n");
-    if let Some(secs) = retry_after_secs {
-        response.push_str(&format!("Retry-After: {secs}\r\n"));
-    }
-    response.push_str("Content-Type: text/plain\r\n");
-    response.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    response.push_str("Connection: close\r\n\r\n");
-    response.push_str(body);
-    response.into_bytes()
+    let retry_after = retry_after_secs.map(|secs| secs.to_string());
+    let headers = retry_after
+        .as_deref()
+        .map(|secs| ("Retry-After", secs))
+        .into_iter()
+        .chain([("Content-Type", "text/plain")]);
+    crate::http_server::response("429 Too Many Requests", headers, body)
 }
 
 fn build_service_unavailable() -> Vec<u8> {

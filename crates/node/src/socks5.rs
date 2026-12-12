@@ -1,10 +1,10 @@
-//! Pure-Rust RFC 1928 / RFC 1929 SOCKS5 client for Tor / `.onion` v3 and proxied P2P connections.
+//! Pure-Rust RFC 1928 / RFC 1929 SOCKS5 client for proxied P2P and Fusion connections.
 //!
-//! Uses only workspace-standard `tokio` and `rand` (for per-connection RFC 1929 Tor stream isolation).
 //! Hostname connections always use `ATYP=0x03` so `.onion` v3 and DNS names
 //! resolve exclusively inside Tor / the SOCKS5 proxy with zero local DNS leaks.
 
 use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 
@@ -12,6 +12,7 @@ use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{timeout_at, Duration, Instant};
+use zeroize::Zeroizing;
 
 /// RFC 1929 stream isolation enforcement mode during SOCKS5 method negotiation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,97 +68,40 @@ fn reply_code_description(rep: u8) -> &'static str {
     }
 }
 
-fn encode_hex_8(bytes: [u8; 8]) -> [u8; 16] {
+impl StreamIsolationMode {
+    fn greeting(self) -> &'static [u8] {
+        match self {
+            Self::RequireRfc1929 => &[SOCKS5_VERSION, 1, AUTH_USER_PASS],
+            Self::PreferRfc1929WithWarning => &[SOCKS5_VERSION, 2, AUTH_NO_AUTH, AUTH_USER_PASS],
+            Self::Disabled => &[SOCKS5_VERSION, 1, AUTH_NO_AUTH],
+        }
+    }
+}
+
+type AuthRequest = Zeroizing<[u8; 35]>;
+
+fn isolation_credentials() -> AuthRequest {
+    // Fresh independent 64-bit username and password, each encoded as 16 hex digits.
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 16];
-    for (i, b) in bytes.into_iter().enumerate() {
-        out[i * 2] = HEX[(b >> 4) as usize];
-        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    let mut entropy = Zeroizing::new([0u8; 16]);
+    rand::rngs::OsRng.fill_bytes(&mut *entropy);
+    let mut req = Zeroizing::new([0u8; 35]);
+    req[0] = RFC1929_VERSION;
+    req[1] = 16;
+    req[18] = 16;
+    for (i, &byte) in entropy.iter().enumerate() {
+        let offset = 2 + 2 * i + usize::from(i >= 8);
+        req[offset] = HEX[(byte >> 4) as usize];
+        req[offset + 1] = HEX[(byte & 0x0f) as usize];
     }
-    out
+    req
 }
 
-async fn perform_rfc1929_stream_isolation_auth(
-    stream: &mut TcpStream,
-    proxy: SocketAddr,
-) -> Result<(), String> {
-    let mut entropy = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut entropy);
-    let mut user_raw = [0u8; 8];
-    let mut pass_raw = [0u8; 8];
-    user_raw.copy_from_slice(&entropy[..8]);
-    pass_raw.copy_from_slice(&entropy[8..]);
-    let user = encode_hex_8(user_raw);
-    let pass = encode_hex_8(pass_raw);
-
-    let mut auth_req = [0u8; 1 + 1 + 16 + 1 + 16];
-    auth_req[0] = RFC1929_VERSION;
-    auth_req[1] = user.len() as u8;
-    auth_req[2..18].copy_from_slice(&user);
-    auth_req[18] = pass.len() as u8;
-    auth_req[19..35].copy_from_slice(&pass);
-
-    stream
-        .write_all(&auth_req)
-        .await
-        .map_err(|err| format!("SOCKS5 proxy {proxy} RFC 1929 auth write failed: {err}"))?;
-
-    let mut auth_resp = [0u8; 2];
-    stream
-        .read_exact(&mut auth_resp)
-        .await
-        .map_err(|err| format!("SOCKS5 proxy {proxy} RFC 1929 auth read failed: {err}"))?;
-
-    if auth_resp[0] != RFC1929_VERSION {
-        return Err(format!(
-            "SOCKS5 proxy {proxy} returned invalid RFC 1929 auth version 0x{:02x}",
-            auth_resp[0]
-        ));
-    }
-    if auth_resp[1] != 0x00 {
-        return Err(format!(
-            "SOCKS5 proxy {proxy} rejected RFC 1929 stream-isolation auth (status 0x{:02x})",
-            auth_resp[1]
-        ));
-    }
-    Ok(())
-}
-
-async fn perform_greeting(
-    stream: &mut TcpStream,
+fn auth_request(
     proxy: SocketAddr,
     isolation: StreamIsolationMode,
-) -> Result<(), String> {
-    match isolation {
-        StreamIsolationMode::RequireRfc1929 => {
-            let greeting = [SOCKS5_VERSION, 0x01, AUTH_USER_PASS];
-            stream
-                .write_all(&greeting)
-                .await
-                .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
-        }
-        StreamIsolationMode::PreferRfc1929WithWarning => {
-            let greeting = [SOCKS5_VERSION, 0x02, AUTH_NO_AUTH, AUTH_USER_PASS];
-            stream
-                .write_all(&greeting)
-                .await
-                .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
-        }
-        StreamIsolationMode::Disabled => {
-            let greeting = [SOCKS5_VERSION, 0x01, AUTH_NO_AUTH];
-            stream
-                .write_all(&greeting)
-                .await
-                .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
-        }
-    }
-
-    let mut resp = [0u8; 2];
-    stream
-        .read_exact(&mut resp)
-        .await
-        .map_err(|err| format!("SOCKS5 proxy {proxy} greeting read failed: {err}"))?;
-
+    resp: [u8; 2],
+) -> Result<Option<AuthRequest>, String> {
     if resp[0] != SOCKS5_VERSION {
         return Err(format!(
             "SOCKS5 proxy {proxy} returned invalid protocol version 0x{:02x}",
@@ -171,9 +115,9 @@ async fn perform_greeting(
             )),
             StreamIsolationMode::PreferRfc1929WithWarning => {
                 warn_no_auth_fallback_once(proxy);
-                Ok(())
+                Ok(None)
             }
-            StreamIsolationMode::Disabled => Ok(()),
+            StreamIsolationMode::Disabled => Ok(None),
         },
         AUTH_USER_PASS
             if matches!(
@@ -181,7 +125,7 @@ async fn perform_greeting(
                 StreamIsolationMode::RequireRfc1929 | StreamIsolationMode::PreferRfc1929WithWarning
             ) =>
         {
-            perform_rfc1929_stream_isolation_auth(stream, proxy).await
+            Ok(Some(isolation_credentials()))
         }
         AUTH_NO_ACCEPTABLE => {
             if isolation == StreamIsolationMode::RequireRfc1929 {
@@ -200,16 +144,29 @@ async fn perform_greeting(
     }
 }
 
-async fn read_connect_reply(
-    stream: &mut TcpStream,
+fn check_auth_reply(proxy: SocketAddr, auth_resp: [u8; 2]) -> Result<(), String> {
+    if auth_resp[0] != RFC1929_VERSION {
+        return Err(format!(
+            "SOCKS5 proxy {proxy} returned invalid RFC 1929 auth version 0x{:02x}",
+            auth_resp[0]
+        ));
+    }
+    if auth_resp[1] != 0x00 {
+        return Err(format!(
+            "SOCKS5 proxy {proxy} rejected RFC 1929 stream-isolation auth (status 0x{:02x})",
+            auth_resp[1]
+        ));
+    }
+    Ok(())
+}
+
+/// Return the number of BND.ADDR + BND.PORT bytes to drain, or None for a
+/// domain whose length byte must be read next. Do not consume application data.
+fn bind_len(
     proxy: SocketAddr,
     target_desc: &str,
-) -> Result<(), String> {
-    let mut header = [0u8; 4];
-    stream.read_exact(&mut header).await.map_err(|err| {
-        format!("SOCKS5 proxy {proxy} reply read failed for {target_desc}: {err}")
-    })?;
-
+    header: [u8; 4],
+) -> Result<Option<usize>, String> {
     if header[0] != SOCKS5_VERSION {
         return Err(format!(
             "SOCKS5 proxy {proxy} returned invalid reply version 0x{:02x}",
@@ -230,36 +187,194 @@ async fn read_connect_reply(
         ));
     }
 
-    // Drain variable-length BND.ADDR + 2-byte BND.PORT per RFC 1928 section 6.
-    let mut drain = [0u8; 257];
-    let drain_len = match header[3] {
-        ATYP_IPV4 => 4 + 2,
-        ATYP_IPV6 => 16 + 2,
-        ATYP_DOMAIN => {
-            let mut len_byte = [0u8; 1];
-            stream.read_exact(&mut len_byte).await.map_err(|err| {
-                format!("SOCKS5 proxy {proxy} reply domain length read failed: {err}")
-            })?;
-            if len_byte[0] == 0 {
-                return Err(format!(
-                    "SOCKS5 proxy {proxy} returned empty domain in ATYP=0x03 reply"
-                ));
-            }
-            usize::from(len_byte[0]) + 2
-        }
-        other => {
-            return Err(format!(
-                "SOCKS5 proxy {proxy} returned invalid reply address type 0x{other:02x}"
-            ));
+    match header[3] {
+        ATYP_IPV4 => Ok(Some(4 + 2)),
+        ATYP_IPV6 => Ok(Some(16 + 2)),
+        ATYP_DOMAIN => Ok(None),
+        other => Err(format!(
+            "SOCKS5 proxy {proxy} returned invalid reply address type 0x{other:02x}"
+        )),
+    }
+}
+
+fn domain_bind_len(proxy: SocketAddr, len: u8) -> Result<usize, String> {
+    if len == 0 {
+        return Err(format!(
+            "SOCKS5 proxy {proxy} returned empty domain in ATYP=0x03 reply"
+        ));
+    }
+    Ok(usize::from(len) + 2)
+}
+
+/// Both transports send the same ATYP=0x03 request. The destination is never
+/// passed to an OS resolver, including when it is an onion service.
+fn host_request(host: &str, port: u16) -> Result<Vec<u8>, String> {
+    if host.is_empty() {
+        return Err("SOCKS5 target hostname must not be empty".to_string());
+    }
+    if host.len() > 255 {
+        return Err(format!(
+            "SOCKS5 target hostname length {} exceeds RFC 1928 maximum of 255 bytes",
+            host.len()
+        ));
+    }
+    if !host.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("SOCKS5 target hostname must be printable ASCII".to_string());
+    }
+
+    let mut req = Vec::with_capacity(7 + host.len());
+    req.extend_from_slice(&[
+        SOCKS5_VERSION,
+        CMD_CONNECT,
+        RSV_ZERO,
+        ATYP_DOMAIN,
+        host.len() as u8,
+    ]);
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(&port.to_be_bytes());
+    Ok(req)
+}
+
+async fn perform_greeting(
+    stream: &mut TcpStream,
+    proxy: SocketAddr,
+    isolation: StreamIsolationMode,
+) -> Result<(), String> {
+    let mut reply = [0u8; 2];
+    stream
+        .write_all(isolation.greeting())
+        .await
+        .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+    stream
+        .read_exact(&mut reply)
+        .await
+        .map_err(|err| format!("SOCKS5 proxy {proxy} greeting read failed: {err}"))?;
+    if let Some(auth) = auth_request(proxy, isolation, reply)? {
+        stream
+            .write_all(&auth[..])
+            .await
+            .map_err(|err| format!("SOCKS5 proxy {proxy} RFC 1929 auth write failed: {err}"))?;
+        stream
+            .read_exact(&mut reply)
+            .await
+            .map_err(|err| format!("SOCKS5 proxy {proxy} RFC 1929 auth read failed: {err}"))?;
+        check_auth_reply(proxy, reply)?;
+    }
+    Ok(())
+}
+
+fn perform_greeting_blocking(
+    stream: &mut (impl Read + Write),
+    proxy: SocketAddr,
+    isolation: StreamIsolationMode,
+) -> Result<(), String> {
+    let mut reply = [0u8; 2];
+    stream
+        .write_all(isolation.greeting())
+        .map_err(|err| format!("SOCKS5 proxy {proxy} greeting write failed: {err}"))?;
+    stream
+        .read_exact(&mut reply)
+        .map_err(|err| format!("SOCKS5 proxy {proxy} greeting read failed: {err}"))?;
+    if let Some(auth) = auth_request(proxy, isolation, reply)? {
+        stream
+            .write_all(&auth[..])
+            .map_err(|err| format!("SOCKS5 proxy {proxy} RFC 1929 auth write failed: {err}"))?;
+        stream
+            .read_exact(&mut reply)
+            .map_err(|err| format!("SOCKS5 proxy {proxy} RFC 1929 auth read failed: {err}"))?;
+        check_auth_reply(proxy, reply)?;
+    }
+    Ok(())
+}
+
+/// Negotiate on the caller's deadline-enforcing stream. Only the caller opens
+/// the proxy socket, so its deadline also covers the subsequent TLS exchange.
+pub(crate) fn connect_host_blocking(
+    stream: &mut (impl Read + Write),
+    proxy: SocketAddr,
+    host: &str,
+    port: u16,
+    isolation: StreamIsolationMode,
+) -> Result<(), String> {
+    let req = host_request(host, port)?;
+    perform_greeting_blocking(stream, proxy, isolation)?;
+    stream
+        .write_all(&req)
+        .map_err(|err| format!("SOCKS5 CONNECT write failed: {err}"))?;
+    let mut header = [0u8; 4];
+    stream
+        .read_exact(&mut header)
+        .map_err(|err| format!("SOCKS5 CONNECT reply read failed: {err}"))?;
+    let len = match bind_len(proxy, &format!("{host}:{port}"), header)? {
+        Some(len) => len,
+        None => {
+            let mut byte = [0u8; 1];
+            stream
+                .read_exact(&mut byte)
+                .map_err(|err| format!("SOCKS5 domain bind len read failed: {err}"))?;
+            domain_bind_len(proxy, byte[0])?
         }
     };
-
+    let mut drain = [0u8; 257];
     stream
-        .read_exact(&mut drain[..drain_len])
-        .await
-        .map_err(|err| format!("SOCKS5 proxy {proxy} reply bind address read failed: {err}"))?;
+        .read_exact(&mut drain[..len])
+        .map_err(|err| format!("SOCKS5 proxy {proxy} reply bind address read failed: {err}"))
+}
 
-    Ok(())
+/// Blocking no-auth liveness check for the setup wizard and CLI doctor.
+pub(crate) fn probe_socks5_blocking(proxy: SocketAddr, timeout: Duration) -> bool {
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&proxy, timeout) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return false;
+    }
+    perform_greeting_blocking(&mut stream, proxy, StreamIsolationMode::Disabled).is_ok()
+}
+
+async fn connect(
+    proxy: SocketAddr,
+    timeout: Duration,
+    isolation: StreamIsolationMode,
+    target_desc: &str,
+    request: &[u8],
+) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + timeout;
+    let fut = async {
+        let mut stream = TcpStream::connect(proxy)
+            .await
+            .map_err(|err| format!("failed to connect to SOCKS5 proxy {proxy}: {err}"))?;
+        let _ = stream.set_nodelay(true);
+        perform_greeting(&mut stream, proxy, isolation).await?;
+        stream.write_all(request).await.map_err(|err| {
+            format!("SOCKS5 proxy {proxy} CONNECT write failed for {target_desc}: {err}")
+        })?;
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await.map_err(|err| {
+            format!("SOCKS5 proxy {proxy} reply read failed for {target_desc}: {err}")
+        })?;
+        let len = match bind_len(proxy, target_desc, header)? {
+            Some(len) => len,
+            None => {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).await.map_err(|err| {
+                    format!("SOCKS5 proxy {proxy} reply domain length read failed: {err}")
+                })?;
+                domain_bind_len(proxy, byte[0])?
+            }
+        };
+        let mut drain = [0u8; 257];
+        stream
+            .read_exact(&mut drain[..len])
+            .await
+            .map_err(|err| format!("SOCKS5 proxy {proxy} reply bind address read failed: {err}"))?;
+        Ok(stream)
+    };
+    timeout_at(deadline, fut)
+        .await
+        .map_err(|_| format!("SOCKS5 connect via {proxy} to {target_desc} timed out"))?
 }
 
 /// Connects to an IPv4 or IPv6 `target` through an RFC 1928 SOCKS5 proxy using generic proxy
@@ -287,47 +402,33 @@ pub async fn connect_via_socks5_addr_with_isolation(
     timeout: Duration,
     isolation: StreamIsolationMode,
 ) -> Result<TcpStream, String> {
-    let deadline = Instant::now() + timeout;
-    let target_desc = target.to_string();
-
-    let fut = async {
-        let mut stream = TcpStream::connect(proxy)
-            .await
-            .map_err(|err| format!("failed to connect to SOCKS5 proxy {proxy}: {err}"))?;
-        let _ = stream.set_nodelay(true);
-
-        perform_greeting(&mut stream, proxy, isolation).await?;
-
-        let mut req = [0u8; 22];
-        req[0] = SOCKS5_VERSION;
-        req[1] = CMD_CONNECT;
-        req[2] = RSV_ZERO;
-        let req_len = match target.ip() {
-            IpAddr::V4(ip4) => {
-                req[3] = ATYP_IPV4;
-                req[4..8].copy_from_slice(&ip4.octets());
-                req[8..10].copy_from_slice(&target.port().to_be_bytes());
-                10
-            }
-            IpAddr::V6(ip6) => {
-                req[3] = ATYP_IPV6;
-                req[4..20].copy_from_slice(&ip6.octets());
-                req[20..22].copy_from_slice(&target.port().to_be_bytes());
-                22
-            }
-        };
-
-        stream.write_all(&req[..req_len]).await.map_err(|err| {
-            format!("SOCKS5 proxy {proxy} CONNECT write failed for {target_desc}: {err}")
-        })?;
-
-        read_connect_reply(&mut stream, proxy, &target_desc).await?;
-        Ok(stream)
+    let mut req = [0u8; 22];
+    req[0] = SOCKS5_VERSION;
+    req[1] = CMD_CONNECT;
+    req[2] = RSV_ZERO;
+    let req_len = match target.ip() {
+        IpAddr::V4(ip4) => {
+            req[3] = ATYP_IPV4;
+            req[4..8].copy_from_slice(&ip4.octets());
+            req[8..10].copy_from_slice(&target.port().to_be_bytes());
+            10
+        }
+        IpAddr::V6(ip6) => {
+            req[3] = ATYP_IPV6;
+            req[4..20].copy_from_slice(&ip6.octets());
+            req[20..22].copy_from_slice(&target.port().to_be_bytes());
+            22
+        }
     };
 
-    timeout_at(deadline, fut)
-        .await
-        .map_err(|_| format!("SOCKS5 connect via {proxy} to {target_desc} timed out"))?
+    connect(
+        proxy,
+        timeout,
+        isolation,
+        &target.to_string(),
+        &req[..req_len],
+    )
+    .await
 }
 
 /// Connects to a hostname or `.onion` v3 service through an RFC 1928 SOCKS5 proxy
@@ -358,80 +459,33 @@ pub async fn connect_via_socks5_host_with_isolation(
     timeout: Duration,
     isolation: StreamIsolationMode,
 ) -> Result<TcpStream, String> {
-    if host.is_empty() {
-        return Err("SOCKS5 target hostname must not be empty".to_string());
-    }
-    if host.len() > 255 {
-        return Err(format!(
-            "SOCKS5 target hostname length {} exceeds RFC 1928 maximum of 255 bytes",
-            host.len()
-        ));
-    }
-    if !host.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("SOCKS5 target hostname must be printable ASCII".to_string());
-    }
-
-    let deadline = Instant::now() + timeout;
-    let target_desc = format!("{host}:{port}");
-
-    let fut = async {
-        let mut stream = TcpStream::connect(proxy)
-            .await
-            .map_err(|err| format!("failed to connect to SOCKS5 proxy {proxy}: {err}"))?;
-        let _ = stream.set_nodelay(true);
-
-        perform_greeting(&mut stream, proxy, isolation).await?;
-
-        let host_bytes = host.as_bytes();
-        let mut req = [0u8; 4 + 1 + 255 + 2];
-        req[0] = SOCKS5_VERSION;
-        req[1] = CMD_CONNECT;
-        req[2] = RSV_ZERO;
-        req[3] = ATYP_DOMAIN;
-        req[4] = host_bytes.len() as u8;
-        req[5..5 + host_bytes.len()].copy_from_slice(host_bytes);
-        let port_offset = 5 + host_bytes.len();
-        req[port_offset..port_offset + 2].copy_from_slice(&port.to_be_bytes());
-
-        stream
-            .write_all(&req[..port_offset + 2])
-            .await
-            .map_err(|err| {
-                format!("SOCKS5 proxy {proxy} CONNECT write failed for {target_desc}: {err}")
-            })?;
-
-        read_connect_reply(&mut stream, proxy, &target_desc).await?;
-        Ok(stream)
-    };
-
-    timeout_at(deadline, fut)
-        .await
-        .map_err(|_| format!("SOCKS5 connect via {proxy} to {target_desc} timed out"))?
+    let request = host_request(host, port)?;
+    connect(
+        proxy,
+        timeout,
+        isolation,
+        &format!("{host}:{port}"),
+        &request,
+    )
+    .await
 }
 
 /// Probes whether a reachable RFC 1928 SOCKS5 proxy accepting no-auth is listening at `proxy`.
 pub async fn probe_socks5_proxy(proxy: SocketAddr, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    let fut = async {
-        let mut stream = TcpStream::connect(proxy).await.ok()?;
-        let _ = stream.set_nodelay(true);
-        perform_greeting(&mut stream, proxy, StreamIsolationMode::Disabled)
-            .await
-            .ok()?;
-        Some(())
-    };
-    matches!(timeout_at(deadline, fut).await, Ok(Some(())))
+    probe(proxy, timeout, StreamIsolationMode::Disabled).await
 }
 
 /// Probes whether a Tor SOCKS5 proxy supporting RFC 1929 stream isolation is listening at `proxy`.
 pub async fn probe_tor_socks5_proxy(proxy: SocketAddr, timeout: Duration) -> bool {
+    probe(proxy, timeout, StreamIsolationMode::RequireRfc1929).await
+}
+
+async fn probe(proxy: SocketAddr, timeout: Duration, isolation: StreamIsolationMode) -> bool {
     let deadline = Instant::now() + timeout;
     let fut = async {
         let mut stream = TcpStream::connect(proxy).await.ok()?;
         let _ = stream.set_nodelay(true);
-        perform_greeting(&mut stream, proxy, StreamIsolationMode::RequireRfc1929)
-            .await
-            .ok()?;
+        perform_greeting(&mut stream, proxy, isolation).await.ok()?;
         Some(())
     };
     matches!(timeout_at(deadline, fut).await, Ok(Some(())))
@@ -475,6 +529,58 @@ mod tests {
     use super::*;
     use std::net::Ipv6Addr;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn blocking_connect_keeps_remote_dns_isolation_and_exact_bind_boundary() {
+        struct MockSocket {
+            replies: &'static [u8],
+            sent: Vec<u8>,
+        }
+        impl Read for MockSocket {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                Read::read(&mut self.replies, buf)
+            }
+        }
+        impl Write for MockSocket {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Write::write(&mut self.sent, buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let proxy = SocketAddr::from(([127, 0, 0, 1], 9050));
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut socket = MockSocket {
+                replies: b"\x05\x02\x01\x00\x05\x00\x00\x03\x03abc\x23\x5aTLS",
+                sent: Vec::new(),
+            };
+            connect_host_blocking(
+                &mut socket,
+                proxy,
+                "example.invalid",
+                443,
+                StreamIsolationMode::RequireRfc1929,
+            )
+            .unwrap();
+            assert_eq!(&socket.sent[..3], &[5, 1, 2]);
+            let auth = &socket.sent[3..38];
+            assert_eq!(&auth[..2], &[1, 16]);
+            assert_eq!(auth[18], 16);
+            assert!(auth[2..18]
+                .iter()
+                .chain(&auth[19..])
+                .all(u8::is_ascii_hexdigit));
+            assert_ne!(previous.as_deref(), Some(auth));
+            previous = Some(auth.to_vec());
+            assert_eq!(
+                &socket.sent[38..],
+                b"\x05\x01\x00\x03\x0fexample.invalid\x01\xbb"
+            );
+            assert_eq!(socket.replies, b"TLS");
+        }
+    }
 
     #[derive(Debug, Eq, PartialEq)]
     enum CapturedTarget {

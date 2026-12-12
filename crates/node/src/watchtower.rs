@@ -1357,58 +1357,14 @@ fn send_http_post_direct(
         .and_then(|()| stream.flush())
         .map_err(|err| format!("webhook POST to {redacted_url} failed: {err}"))?;
 
-    // Read status line + bounded response bytes.
-    let mut resp_buf = Vec::new();
-    let mut chunk = [0u8; 1024];
+    // Only the status matters. Keep the best-effort drain under the same total cap.
     let max_read = MAX_WEBHOOK_STATUS_LINE_BYTES
         .saturating_add(MAX_WEBHOOK_RESPONSE_HEADERS_BYTES)
         .saturating_add(MAX_WEBHOOK_RESPONSE_BYTES);
-    let mut total_read = 0usize;
-    let mut status_line_end: Option<usize> = None;
-    while total_read < max_read {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                total_read = total_read.saturating_add(n);
-                if status_line_end.is_none() {
-                    let take = n.min(MAX_WEBHOOK_STATUS_LINE_BYTES.saturating_sub(resp_buf.len()));
-                    resp_buf.extend_from_slice(&chunk[..take]);
-                    if let Some(pos) = resp_buf.windows(2).position(|w| w == b"\r\n") {
-                        status_line_end = Some(pos);
-                    } else if resp_buf.len() >= MAX_WEBHOOK_STATUS_LINE_BYTES {
-                        return Err(format!(
-                            "webhook POST to {redacted_url} failed: HTTP status line exceeded limit"
-                        ));
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                if status_line_end.is_some() {
-                    break;
-                }
-                return Err(format!("webhook POST to {redacted_url} failed: {err}"));
-            }
-        }
-    }
-
-    let line_end = status_line_end.ok_or_else(|| {
-        format!("webhook POST to {redacted_url} failed: missing HTTP status line")
-    })?;
-    let status_line = std::str::from_utf8(&resp_buf[..line_end]).map_err(|_| {
-        format!("webhook POST to {redacted_url} failed: invalid UTF-8 HTTP status line")
-    })?;
-    let mut parts = status_line.split_whitespace();
-    let http_ver = parts.next().unwrap_or("");
-    let status_code_str = parts.next().unwrap_or("");
-    if !http_ver.starts_with("HTTP/1.") {
-        return Err(format!(
-            "webhook POST to {redacted_url} failed: invalid HTTP status line"
-        ));
-    }
-    let status: u16 = status_code_str
-        .parse()
-        .map_err(|_| format!("webhook POST to {redacted_url} failed: invalid HTTP status code"))?;
+    let mut reader = std::io::BufReader::new(stream.take(max_read as u64));
+    let status = crate::http_client::read_status(&mut reader, MAX_WEBHOOK_STATUS_LINE_BYTES, true)
+        .map_err(|err| format!("webhook POST to {redacted_url} failed: {err}"))?;
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
     if (200..=299).contains(&status) {
         Ok(status)
     } else {

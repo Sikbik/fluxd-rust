@@ -7,6 +7,8 @@
 //! stdlib `TcpStream` HTTP/1.1 transport (with a redirect-disabled `minreq`
 //! fallback for `https://` URLs).
 
+mod http_client;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -21,6 +23,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde_json::{json, Value};
 use zeroize::Zeroize;
+
+use http_client::{trim_crlf, ResponseError, ResponseLimits};
 
 const MAINNET_RPC_PORT: u16 = 16_124;
 const TESTNET_RPC_PORT: u16 = 26_124;
@@ -1111,355 +1115,35 @@ enum HttpTransportError {
     Protocol { message: String },
 }
 
-enum LineReadError {
-    TooLong,
-    UnexpectedEof,
-    Io(io::Error),
-}
-
-fn read_line_bounded<R: BufRead>(
-    reader: &mut R,
-    max_len: usize,
-) -> Result<Option<Vec<u8>>, LineReadError> {
-    let mut out = Vec::new();
-    loop {
-        let avail = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(LineReadError::Io(err)),
-        };
-        if avail.is_empty() {
-            return if out.is_empty() {
-                Ok(None)
-            } else {
-                Err(LineReadError::UnexpectedEof)
-            };
-        }
-        let nl_pos = avail.iter().position(|&b| b == b'\n');
-        let take = nl_pos.map_or(avail.len(), |idx| idx + 1);
-        if out.len().saturating_add(take) > max_len {
-            return Err(LineReadError::TooLong);
-        }
-        out.extend_from_slice(&avail[..take]);
-        reader.consume(take);
-        if nl_pos.is_some() {
-            return Ok(Some(out));
+impl From<ResponseError> for HttpTransportError {
+    fn from(error: ResponseError) -> Self {
+        match error {
+            ResponseError::Io(message) => Self::PostSend { message },
+            ResponseError::Protocol(reason) => Self::Protocol {
+                message: format!("error: {reason}"),
+            },
+            ResponseError::TooLarge { limit, .. } => Self::Protocol {
+                message: format!("error: RPC response exceeded {limit}-byte size limit"),
+            },
         }
     }
-}
-
-fn read_exact_bounded<R: Read>(
-    reader: &mut R,
-    dst: &mut Vec<u8>,
-    mut remaining: usize,
-) -> Result<(), io::Error> {
-    let mut buf = [0u8; 16 * 1024];
-    while remaining > 0 {
-        let to_read = remaining.min(buf.len());
-        match reader.read(&mut buf[..to_read]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "server closed connection before full HTTP body was received",
-                ));
-            }
-            Ok(n) => {
-                dst.extend_from_slice(&buf[..n]);
-                remaining -= n;
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-enum ReadCappedError {
-    TooLarge,
-    Io(io::Error),
-}
-
-fn read_to_end_capped<R: Read>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ReadCappedError> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(out),
-            Ok(n) => {
-                if out.len().saturating_add(n) > max_bytes {
-                    return Err(ReadCappedError::TooLarge);
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(ReadCappedError::Io(err)),
-        }
-    }
-}
-
-fn trim_crlf(line: &[u8]) -> &[u8] {
-    let without_lf = line.strip_suffix(b"\n").unwrap_or(line);
-    without_lf.strip_suffix(b"\r").unwrap_or(without_lf)
-}
-
-fn read_chunked_body<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, HttpTransportError> {
-    let mut body = Vec::new();
-    loop {
-        let size_line = match read_line_bounded(reader, MAX_HTTP_CHUNK_LINE_BYTES) {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(LineReadError::UnexpectedEof) => {
-                return Err(HttpTransportError::PostSend {
-                    message: "unexpected EOF while reading chunked HTTP response".to_string(),
-                });
-            }
-            Err(LineReadError::Io(err)) => {
-                return Err(HttpTransportError::PostSend {
-                    message: format!("I/O error while reading chunked HTTP response: {err}"),
-                });
-            }
-            Err(LineReadError::TooLong) => {
-                return Err(HttpTransportError::Protocol {
-                    message: "error: HTTP chunk size header exceeded limit".to_string(),
-                });
-            }
-        };
-        let size_str = std::str::from_utf8(trim_crlf(&size_line)).map_err(|_| {
-            HttpTransportError::Protocol {
-                message: "error: invalid UTF-8 in HTTP chunk size".to_string(),
-            }
-        })?;
-        let hex_part = size_str.split(';').next().unwrap_or("").trim();
-        if hex_part.is_empty() {
-            return Err(HttpTransportError::Protocol {
-                message: "error: empty HTTP chunk size".to_string(),
-            });
-        }
-        let chunk_size =
-            usize::from_str_radix(hex_part, 16).map_err(|_| HttpTransportError::Protocol {
-                message: format!("error: invalid HTTP chunk size '{hex_part}'"),
-            })?;
-
-        if chunk_size == 0 {
-            let mut trailer_bytes = 0usize;
-            loop {
-                let trailer = match read_line_bounded(reader, MAX_HTTP_HEADER_BYTES) {
-                    Ok(Some(line)) => line,
-                    Ok(None) | Err(LineReadError::UnexpectedEof) => {
-                        return Err(HttpTransportError::PostSend {
-                            message: "unexpected EOF while reading HTTP chunk trailers".to_string(),
-                        });
-                    }
-                    Err(LineReadError::Io(err)) => {
-                        return Err(HttpTransportError::PostSend {
-                            message: format!("I/O error while reading HTTP chunk trailers: {err}"),
-                        });
-                    }
-                    Err(LineReadError::TooLong) => {
-                        return Err(HttpTransportError::Protocol {
-                            message: "error: HTTP chunk trailers exceeded header limit".to_string(),
-                        });
-                    }
-                };
-                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
-                if trailer_bytes > MAX_HTTP_HEADER_BYTES {
-                    return Err(HttpTransportError::Protocol {
-                        message: "error: HTTP chunk trailers exceeded header limit".to_string(),
-                    });
-                }
-                if trim_crlf(&trailer).is_empty() {
-                    break;
-                }
-            }
-            return Ok(body);
-        }
-
-        if body
-            .len()
-            .checked_add(chunk_size)
-            .is_none_or(|total| total > max_bytes)
-        {
-            return Err(HttpTransportError::Protocol {
-                message: format!("error: RPC response exceeded {max_bytes}-byte size limit"),
-            });
-        }
-
-        read_exact_bounded(reader, &mut body, chunk_size).map_err(|err| {
-            HttpTransportError::PostSend {
-                message: format!("connection error while reading HTTP chunk data: {err}"),
-            }
-        })?;
-
-        let trailing = match read_line_bounded(reader, 2) {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(LineReadError::UnexpectedEof) => {
-                return Err(HttpTransportError::PostSend {
-                    message: "unexpected EOF after HTTP chunk data".to_string(),
-                });
-            }
-            Err(LineReadError::Io(err)) => {
-                return Err(HttpTransportError::PostSend {
-                    message: format!("I/O error after HTTP chunk data: {err}"),
-                });
-            }
-            Err(LineReadError::TooLong) => {
-                return Err(HttpTransportError::Protocol {
-                    message: "error: malformed HTTP chunk delimiter".to_string(),
-                });
-            }
-        };
-        if !trim_crlf(&trailing).is_empty() {
-            return Err(HttpTransportError::Protocol {
-                message: "error: missing CRLF after HTTP chunk data".to_string(),
-            });
-        }
-    }
-}
-
-fn parse_http_status_line(line: &[u8]) -> Result<u16, HttpTransportError> {
-    let text = std::str::from_utf8(trim_crlf(line)).map_err(|_| HttpTransportError::Protocol {
-        message: "error: invalid UTF-8 in HTTP status line".to_string(),
-    })?;
-    let mut parts = text.split_ascii_whitespace();
-    let Some(version) = parts.next() else {
-        return Err(HttpTransportError::Protocol {
-            message: "error: empty HTTP status line".to_string(),
-        });
-    };
-    if !version.starts_with("HTTP/1.") {
-        return Err(HttpTransportError::Protocol {
-            message: format!(
-                "error: invalid HTTP version in response status line: {}",
-                truncate_str_preview(text, MAX_ERROR_PREVIEW_CHARS)
-            ),
-        });
-    }
-    let Some(code_str) = parts.next() else {
-        return Err(HttpTransportError::Protocol {
-            message: "error: missing HTTP status code".to_string(),
-        });
-    };
-    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(HttpTransportError::Protocol {
-            message: format!("error: invalid HTTP status code '{code_str}'"),
-        });
-    }
-    code_str
-        .parse::<u16>()
-        .map_err(|_| HttpTransportError::Protocol {
-            message: format!("error: invalid HTTP status code '{code_str}'"),
-        })
 }
 
 fn read_http_response<R: BufRead>(
     reader: &mut R,
     max_body_bytes: usize,
 ) -> Result<HttpResponse, HttpTransportError> {
+    let limits = ResponseLimits {
+        status_line: MAX_HTTP_STATUS_LINE_BYTES,
+        headers: MAX_HTTP_HEADER_BYTES,
+        chunk_line: MAX_HTTP_CHUNK_LINE_BYTES,
+        require_crlf: false,
+        ..ResponseLimits::uniform(max_body_bytes)
+    };
     let mut informational_count = 0usize;
     loop {
-        let status_line = match read_line_bounded(reader, MAX_HTTP_STATUS_LINE_BYTES) {
-            Ok(Some(line)) => line,
-            Ok(None) | Err(LineReadError::UnexpectedEof) => {
-                return Err(HttpTransportError::PostSend {
-                    message: "server closed connection before sending HTTP response".to_string(),
-                });
-            }
-            Err(LineReadError::Io(err)) => {
-                return Err(HttpTransportError::PostSend {
-                    message: format!("I/O error while reading HTTP status line: {err}"),
-                });
-            }
-            Err(LineReadError::TooLong) => {
-                return Err(HttpTransportError::Protocol {
-                    message: "error: HTTP status line exceeded limit".to_string(),
-                });
-            }
-        };
-        let status_code = parse_http_status_line(&status_line)?;
-
-        let mut total_header_bytes = 0usize;
-        let mut content_length: Option<usize> = None;
-        let mut is_chunked = false;
-        let mut unsupported_te = false;
-
-        loop {
-            let line = match read_line_bounded(reader, MAX_HTTP_HEADER_BYTES) {
-                Ok(Some(line)) => line,
-                Ok(None) | Err(LineReadError::UnexpectedEof) => {
-                    return Err(HttpTransportError::PostSend {
-                        message: "unexpected EOF while reading HTTP response headers".to_string(),
-                    });
-                }
-                Err(LineReadError::Io(err)) => {
-                    return Err(HttpTransportError::PostSend {
-                        message: format!("I/O error while reading HTTP response headers: {err}"),
-                    });
-                }
-                Err(LineReadError::TooLong) => {
-                    return Err(HttpTransportError::Protocol {
-                        message: "error: HTTP response headers exceeded size limit".to_string(),
-                    });
-                }
-            };
-            total_header_bytes = total_header_bytes.saturating_add(line.len());
-            if total_header_bytes > MAX_HTTP_HEADER_BYTES {
-                return Err(HttpTransportError::Protocol {
-                    message: "error: HTTP response headers exceeded size limit".to_string(),
-                });
-            }
-            let trimmed = trim_crlf(&line);
-            if trimmed.is_empty() {
-                break;
-            }
-            let header_str =
-                std::str::from_utf8(trimmed).map_err(|_| HttpTransportError::Protocol {
-                    message: "error: invalid UTF-8 in HTTP response header".to_string(),
-                })?;
-            let Some((name, value)) = header_str.split_once(':') else {
-                return Err(HttpTransportError::Protocol {
-                    message: "error: malformed HTTP response header".to_string(),
-                });
-            };
-            let name = name.trim();
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(HttpTransportError::Protocol {
-                        message: format!("error: invalid Content-Length header '{value}'"),
-                    });
-                }
-                let parsed_len =
-                    value
-                        .parse::<usize>()
-                        .map_err(|_| HttpTransportError::Protocol {
-                            message: format!("error: invalid Content-Length header '{value}'"),
-                        })?;
-                if let Some(prev) = content_length {
-                    if prev != parsed_len {
-                        return Err(HttpTransportError::Protocol {
-                            message: "error: conflicting Content-Length headers in HTTP response"
-                                .to_string(),
-                        });
-                    }
-                } else {
-                    content_length = Some(parsed_len);
-                }
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                    if token.eq_ignore_ascii_case("chunked") {
-                        is_chunked = true;
-                    } else if !token.eq_ignore_ascii_case("identity") {
-                        unsupported_te = true;
-                    }
-                }
-            }
-        }
-
+        let head = http_client::read_head(reader, limits)?;
+        let status_code = head.status_code;
         if (100..=199).contains(&status_code) {
             informational_count += 1;
             if informational_count > 4 {
@@ -1470,48 +1154,12 @@ fn read_http_response<R: BufRead>(
             continue;
         }
 
-        // Never follow redirects and never waste time/memory buffering a redirect body.
-        if (300..=399).contains(&status_code) || status_code == 204 {
-            return Ok(HttpResponse {
-                status_code,
-                body: Vec::new(),
-            });
-        }
-
-        let body = if is_chunked {
-            read_chunked_body(reader, max_body_bytes)?
-        } else if unsupported_te {
-            return Err(HttpTransportError::Protocol {
-                message: "error: unsupported Transfer-Encoding in RPC HTTP response".to_string(),
-            });
-        } else if let Some(len) = content_length {
-            if len > max_body_bytes {
-                return Err(HttpTransportError::Protocol {
-                    message: format!(
-                        "error: RPC response exceeded {max_body_bytes}-byte size limit"
-                    ),
-                });
-            }
-            let mut body = Vec::new();
-            read_exact_bounded(reader, &mut body, len).map_err(|err| {
-                HttpTransportError::PostSend {
-                    message: format!("connection error while reading HTTP response body: {err}"),
-                }
-            })?;
-            body
+        // Never follow redirects or buffer their bodies.
+        let body = if (300..=399).contains(&status_code) || status_code == 204 {
+            Vec::new()
         } else {
-            read_to_end_capped(reader, max_body_bytes).map_err(|err| match err {
-                ReadCappedError::TooLarge => HttpTransportError::Protocol {
-                    message: format!(
-                        "error: RPC response exceeded {max_body_bytes}-byte size limit"
-                    ),
-                },
-                ReadCappedError::Io(io_err) => HttpTransportError::PostSend {
-                    message: format!("connection error while reading HTTP response body: {io_err}"),
-                },
-            })?
+            head.read_body(reader)?
         };
-
         return Ok(HttpResponse { status_code, body });
     }
 }
@@ -1595,32 +1243,11 @@ fn send_http_post_tcp(
             retryable: false,
         })?;
 
-    let mut raw_req = format!(
-        "POST {} HTTP/1.1\r\n\
-         Host: {}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n",
-        parsed.path,
-        parsed.host_header(),
-        body.len()
-    );
-    if let Some((user, pass)) = auth {
-        let mut creds = format!("{user}:{pass}");
-        let mut encoded = BASE64_STANDARD.encode(&creds);
-        creds.zeroize();
-        raw_req.push_str("Authorization: Basic ");
-        raw_req.push_str(&encoded);
-        encoded.zeroize();
-        raw_req.push_str("\r\n");
-    }
-    raw_req.push_str("\r\n");
-    raw_req.push_str(body);
-
+    let raw_req = http_client::rpc_post(&parsed.path, &parsed.host_header(), body, auth);
     let write_res = stream
         .write_all(raw_req.as_bytes())
         .and_then(|()| stream.flush());
-    raw_req.zeroize();
+    drop(raw_req);
     write_res.map_err(|err| HttpTransportError::PostSend {
         message: format!("failed to write RPC request to {url}: {err}"),
     })?;
@@ -1686,15 +1313,7 @@ fn send_https_post_minreq(
         });
     }
 
-    let body = read_to_end_capped(&mut resp, max_body_bytes).map_err(|err| match err {
-        ReadCappedError::TooLarge => HttpTransportError::Protocol {
-            message: format!("error: RPC response exceeded {max_body_bytes}-byte size limit"),
-        },
-        ReadCappedError::Io(io_err) => HttpTransportError::PostSend {
-            message: format!("connection error while reading HTTP response body: {io_err}"),
-        },
-    })?;
-
+    let body = http_client::read_to_end_capped(&mut resp, max_body_bytes)?;
     Ok(HttpResponse { status_code, body })
 }
 
@@ -3169,6 +2788,31 @@ mod tests {
             "expected truncated error diagnostic, got len={}",
             err_non_json.len()
         );
+    }
+
+    #[test]
+    fn http_transport_bounds_interim_replies_and_classifies_short_reads() {
+        let interim = "HTTP/1.1 100 Continue\r\n\r\n";
+        let final_reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let four = format!("{}{final_reply}", interim.repeat(4));
+        let response = read_http_response(&mut four.as_bytes(), 2).unwrap();
+        assert_eq!(response.body, b"{}");
+        let five = format!("{interim}{four}");
+        assert!(matches!(
+            read_http_response(&mut five.as_bytes(), 2),
+            Err(HttpTransportError::Protocol { .. })
+        ));
+        let short = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{";
+        assert!(matches!(
+            read_http_response(&mut &short[..], 2),
+            Err(HttpTransportError::PostSend { .. })
+        ));
+        let mut redirect = &b"HTTP/1.1 302 Found\r\nContent-Length: 500\r\n\r\nextra"[..];
+        assert_eq!(
+            read_http_response(&mut redirect, 2).unwrap().status_code,
+            302
+        );
+        assert_eq!(redirect, b"extra");
     }
 
     #[test]
