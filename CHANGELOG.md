@@ -15,7 +15,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 - gettxout works without a transaction index. An older coin whose origin was already pruned reports a null transaction version.
 - The node checks the full sequence of compact mainnet headers before saving them and keeps recent rollback data even when headers are far ahead of blocks.
 - Historical shielded transactions keep their proof and signature checks during initial sync. The default checkpoint shortcut applies only to transparent scripts.
-- Minting stops if the node cannot read or save its slot record. Check the node log and getmininginfo before restarting the minter.
+- Minting stops if the node cannot read or save its slot record. The terminal, getmininginfo and node metrics show the halt. Check the slot record and storage before restarting.
 - The node saves block and undo data before publishing database changes. Storage failures now reach the shutdown status.
 - UTXO totals and the new UTXO commitment come from one consistent view. The node removes the legacy zero-value genesis output on upgrade.
 - Command parsing tests use temporary data directories so local node settings cannot affect the results.

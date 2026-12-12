@@ -8150,7 +8150,8 @@ fn rpc_decoderawblock(params: Vec<Value>) -> Result<Value, RpcError> {
 
 fn rpc_getgenerate(params: Vec<Value>) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
-    let generating = crate::active_fluxnode().is_some_and(|id| id.pon_minter_enabled);
+    let generating = crate::active_fluxnode()
+        .is_some_and(|id| id.pon_minter_enabled && !id.is_pon_minter_halted());
     Ok(Value::Bool(generating))
 }
 
@@ -8669,15 +8670,25 @@ fn rpc_getblockchaininfo<S: fluxd_storage::KeyValueStore>(
         None => 0.0,
     };
     let block_time = match best_block_hash {
-        Some(hash) => chainstate.header_entry(&hash).map_err(map_internal)?
-            .map(|entry| i64::from(entry.time)).unwrap_or(0),
+        Some(hash) => chainstate
+            .header_entry(&hash)
+            .map_err(map_internal)?
+            .map(|entry| i64::from(entry.time))
+            .unwrap_or(0),
         None => 0,
     };
-    let initial_download = best_block.as_ref().is_none_or(|tip| !tip.meets_minimum_work(&chain_params.consensus))
-        || crate::tx_relay::should_defer_tx_relay(
-            chain_params.network, best_header_height, best_block_height, block_time,
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64,
-        );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let initial_download = crate::sync_gate::Activity::Relay {
+        tip_age: now.saturating_sub(block_time),
+    }
+    .waiting(
+        &chain_params.consensus,
+        best_block.as_ref(),
+        best_header_height,
+    );
     let chainwork = best_block
         .as_ref()
         .map(|tip| hex_bytes(&tip.chainwork))
@@ -14155,9 +14166,6 @@ fn check_node_synced_and_tip_fresh<S: fluxd_storage::KeyValueStore>(
     operation: &str,
     override_hint: &str,
 ) -> Result<(i32, i32, i64), RpcError> {
-    const MAX_SAFE_SYNC_GAP_BLOCKS: i32 = 6;
-    const MAX_SAFE_TIP_AGE_SECS: i64 = 2 * 60 * 60;
-
     let best_block_tip = chainstate.best_block().map_err(map_internal)?;
     let best_block_height = best_block_tip.as_ref().map(|tip| tip.height).unwrap_or(0);
     let best_block_time = best_block_tip
@@ -14176,14 +14184,16 @@ fn check_node_synced_and_tip_fresh<S: fluxd_storage::KeyValueStore>(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let tip_age_secs = now_unix.saturating_sub(best_block_time);
-    let non_regtest_stale = network != Network::Regtest
-        && (best_block_height <= 0
-            || best_header_height <= 0
-            || best_block_time <= 0
-            || tip_age_secs > MAX_SAFE_TIP_AGE_SECS
-            || best_block_tip.as_ref().is_none_or(|tip|
-                !tip.meets_minimum_work(&fluxd_consensus::consensus_params(network))));
-    if non_regtest_stale || header_gap > MAX_SAFE_SYNC_GAP_BLOCKS {
+    let activity = crate::sync_gate::Activity::Wallet {
+        tip_age: tip_age_secs,
+    };
+    if (network != Network::Regtest && best_block_time <= 0)
+        || activity.waiting(
+            &fluxd_consensus::consensus_params(network),
+            best_block_tip.as_ref(),
+            best_header_height,
+        )
+    {
         return Err(RpcError::new(
             RPC_CLIENT_IN_INITIAL_DOWNLOAD,
             format!(
@@ -23334,11 +23344,13 @@ fn rpc_gettxout<S: fluxd_storage::KeyValueStore>(
     let index = params[1]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vout must be an unsigned 32-bit integer"))?;
-    let outpoint = fluxd_primitives::outpoint::OutPoint {
-        hash: txid,
-        index,
-    };
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "vout must be an unsigned 32-bit integer",
+            )
+        })?;
+    let outpoint = fluxd_primitives::outpoint::OutPoint { hash: txid, index };
     let include_mempool = if params.len() > 2 {
         parse_verbose_flag(&params[2])?
     } else {
@@ -24603,9 +24615,7 @@ fn rpc_getblocktemplate<S: fluxd_storage::KeyValueStore>(
         })?;
 
     let best = chainstate.best_block().map_err(map_internal)?;
-    if chain_params.consensus.minimum_chain_work != [0; 32]
-        && best.as_ref().is_none_or(|tip| !tip.meets_minimum_work(&chain_params.consensus))
-    {
+    if crate::sync_gate::Activity::Template.waiting(&chain_params.consensus, best.as_ref(), 0) {
         return Err(RpcError::new(
             RPC_CLIENT_IN_INITIAL_DOWNLOAD,
             "Active chain has insufficient work for a block template",
@@ -25115,6 +25125,7 @@ fn rpc_getmininginfo<S: fluxd_storage::KeyValueStore>(
         "chain": network_name(chain_params.network),
         "ponminter": crate::active_fluxnode().is_some_and(|id| id.is_pon_minter_running()),
         "ponminter_halted": crate::active_fluxnode().is_some_and(|id| id.is_pon_minter_halted()),
+        "ponminter_halt_reason": crate::active_fluxnode().and_then(|id| id.pon_minter_halt_reason()),
     }))
 }
 
@@ -30355,7 +30366,9 @@ mod tests {
         regtest_chain_with_options(fluxd_chainstate::state::ChainStateOptions::full())
     }
 
-    fn regtest_chain_with_options(options: fluxd_chainstate::state::ChainStateOptions) -> (
+    fn regtest_chain_with_options(
+        options: fluxd_chainstate::state::ChainStateOptions,
+    ) -> (
         ChainState<MemoryStore>,
         fluxd_consensus::params::ChainParams,
         PathBuf,
@@ -30367,7 +30380,8 @@ mod tests {
         let undo =
             FlatFileStore::new_with_prefix(&blocks_dir, "undo", 10_000_000).expect("flatfiles");
         let store = Arc::new(MemoryStore::new());
-        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(store, blocks, undo, 128, options);
+        let chainstate =
+            ChainState::new_with_utxo_cache_capacity_and_options(store, blocks, undo, 128, options);
 
         let params = chain_params(Network::Regtest);
         let flags = ValidationFlags::default();
@@ -30581,7 +30595,9 @@ mod tests {
         funded_regtest_chain_with_options(fluxd_chainstate::state::ChainStateOptions::full())
     }
 
-    fn funded_regtest_chain_with_options(options: fluxd_chainstate::state::ChainStateOptions) -> (
+    fn funded_regtest_chain_with_options(
+        options: fluxd_chainstate::state::ChainStateOptions,
+    ) -> (
         ChainState<MemoryStore>,
         fluxd_consensus::params::ChainParams,
         PathBuf,
@@ -31996,16 +32012,33 @@ mod tests {
 
         for flag in ["", "--lite", "--fluxnode", "--explorer"] {
             let dir = tempfile::tempdir().unwrap();
-            let mut args = vec!["start", "--regtest", "--data-dir", dir.path().to_str().unwrap()];
-            if !flag.is_empty() { args.push(flag); }
-            let crate::CliAction::Run(config) = crate::parse_args_from(args.into_iter().map(String::from), false).unwrap() else {
+            let mut args = vec![
+                "start",
+                "--regtest",
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+            ];
+            if !flag.is_empty() {
+                args.push(flag);
+            }
+            let crate::CliAction::Run(config) =
+                crate::parse_args_from(args.into_iter().map(String::from), false).unwrap()
+            else {
                 panic!("unexpected startup action");
             };
             let options = crate::chainstate_options_for(&config);
-            let (chain, params, _data, _address, txid, index) = funded_regtest_chain_with_options(options);
+            let (chain, params, _data, _address, txid, index) =
+                funded_regtest_chain_with_options(options);
             let pool = Mutex::new(Mempool::new(0));
-            let query = |hash, vout| rpc_gettxout(&chain, &pool, vec![json!(hash256_to_hex(&hash)), vout, json!(false)], &params);
-            let outpoint = OutPoint {hash: txid, index};
+            let query = |hash, vout| {
+                rpc_gettxout(
+                    &chain,
+                    &pool,
+                    vec![json!(hash256_to_hex(&hash)), vout, json!(false)],
+                    &params,
+                )
+            };
+            let outpoint = OutPoint { hash: txid, index };
             let mut entry = chain.utxo_entry(&outpoint).unwrap().unwrap();
             assert_eq!(entry.tx_version, Some(1), "{flag}");
             let result = query(txid, json!(index)).unwrap();
@@ -32014,7 +32047,10 @@ mod tests {
             assert_eq!(result["coinbase"], true);
             assert!(query(txid, json!(1u64 << 32)).is_err());
             assert!(query(txid, json!(-1)).is_err());
-            assert_eq!(query(fluxd_chainstate::state::GENESIS_COINBASE_TXID, json!(0)).unwrap(), Value::Null);
+            assert_eq!(
+                query(fluxd_chainstate::state::GENESIS_COINBASE_TXID, json!(0)).unwrap(),
+                Value::Null
+            );
             // A legacy coin can recover its version from an available block,
             // independently of the optional transaction index.
             let key = outpoint_key_bytes(&outpoint);

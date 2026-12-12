@@ -41,65 +41,29 @@ const PEER_LIVENESS_TICK: Duration = Duration::from_secs(15);
 const TX_REBROADCAST_INTERVAL: Duration = Duration::from_secs(60);
 const TX_REBROADCAST_MIN_AGE_SECS: u64 = 60;
 const TX_REBROADCAST_BATCH: usize = 256;
-const TX_RELAY_IBD_MAX_HEADER_GAP: i32 = 100;
-const TX_RELAY_IBD_MAX_TIP_AGE_SECS: i64 = 24 * 60 * 60;
 const TX_RELAY_IBD_POLL_SECS: u64 = 5;
-
-pub(crate) fn should_defer_tx_relay(
-    network: fluxd_consensus::params::Network,
-    best_header_height: i32,
-    best_block_height: i32,
-    best_block_time: i64,
-    now_secs: i64,
-) -> bool {
-    if matches!(network, fluxd_consensus::params::Network::Regtest) {
-        return false;
-    }
-    if best_block_height <= 0 {
-        return true;
-    }
-    if best_header_height.saturating_sub(best_block_height) > TX_RELAY_IBD_MAX_HEADER_GAP {
-        return true;
-    }
-    now_secs.saturating_sub(best_block_time) > TX_RELAY_IBD_MAX_TIP_AGE_SECS
-}
 
 fn chainstate_in_ibd_for_tx_relay<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     params: &ChainParams,
 ) -> bool {
-    let best_header_height = chainstate
-        .best_header()
-        .ok()
-        .flatten()
-        .map(|tip| tip.height)
-        .unwrap_or(0);
-    let (best_block_height, best_block_time) = match chainstate.best_block().ok().flatten() {
-        Some(tip) => {
-            if !tip.meets_minimum_work(&params.consensus) {
-                return true;
-            }
-            let block_time = chainstate
-                .header_entry(&tip.hash)
-                .ok()
-                .flatten()
-                .map(|entry| i64::from(entry.time))
-                .unwrap_or(0);
-            (tip.height, block_time)
-        }
-        None => (0, 0),
+    let Ok(Some(tip)) = chainstate.best_block() else {
+        return true;
+    };
+    let Ok(Some(headers)) = chainstate.best_header() else {
+        return true;
+    };
+    let Ok(Some(header)) = chainstate.header_entry(&tip.hash) else {
+        return true;
     };
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    should_defer_tx_relay(
-        params.consensus.network,
-        best_header_height,
-        best_block_height,
-        best_block_time,
-        now_secs,
-    )
+    crate::sync_gate::Activity::Relay {
+        tip_age: now_secs.saturating_sub(i64::from(header.time)),
+    }
+    .waiting(&params.consensus, Some(&tip), headers.height)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -131,10 +95,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + Send + Sync + 'static>(
             && chainstate_in_ibd_for_tx_relay(chainstate.as_ref(), params.as_ref())
         {
             if !logged_ibd_defer {
-                log_info!(
-                    "Deferring mempool tx relay until chain sync is within {} blocks of tip",
-                    TX_RELAY_IBD_MAX_HEADER_GAP
-                );
+                log_info!("Deferring mempool tx relay until the active chain meets the work, age and header gap requirements");
                 logged_ibd_defer = true;
             }
             tokio::time::sleep(Duration::from_secs(TX_RELAY_IBD_POLL_SECS)).await;
@@ -1435,6 +1396,18 @@ mod liveness_tests {
     fn tx_relay_defers_during_mainnet_ibd_and_enables_near_tip_or_regtest() {
         use fluxd_consensus::params::Network;
 
+        let should_defer_tx_relay = |network, headers, height, time, now: i64| {
+            let params = fluxd_consensus::consensus_params(network);
+            let tip = fluxd_chainstate::index::ChainTip {
+                height,
+                hash: [1; 32],
+                chainwork: [255; 32],
+            };
+            crate::sync_gate::Activity::Relay {
+                tip_age: now.saturating_sub(time),
+            }
+            .waiting(&params, Some(&tip), headers)
+        };
         let now = 1_796_857_000i64;
         // Regtest never defers tx relay.
         assert!(!should_defer_tx_relay(Network::Regtest, 10_000, 0, 0, now));

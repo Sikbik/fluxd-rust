@@ -55,6 +55,8 @@ mod fee_estimator;
 pub mod fluxnode_manager;
 pub mod fusion;
 pub mod hd_wallet;
+#[cfg(test)]
+mod historical_validation;
 mod mempool;
 mod p2p;
 mod p2p_server;
@@ -70,6 +72,7 @@ mod splash;
 pub mod ssp;
 pub mod ssp_relay;
 mod stats;
+mod sync_gate;
 mod tor_control;
 mod tui;
 mod tui_features;
@@ -10699,6 +10702,7 @@ fn spawn_status_logger<S: KeyValueStore + Send + Sync + 'static>(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         let mut last: Option<stats::StatsSnapshot> = None;
+        let mut last_minter_alert = Instant::now();
         loop {
             ticker.tick().await;
             match snapshot_stats(
@@ -10715,6 +10719,12 @@ fn spawn_status_logger<S: KeyValueStore + Send + Sync + 'static>(
                 Some(mempool_metrics.as_ref()),
             ) {
                 Ok(stats) => {
+                    if let Some(reason) = &stats.ponminter_halt_reason {
+                        if last_minter_alert.elapsed() >= Duration::from_secs(600) {
+                            log_error!("PONMinter remains halted ({reason}). Check the slot record and storage before restarting.");
+                            last_minter_alert = Instant::now();
+                        }
+                    }
                     let header_hash = short_hash(stats.best_header_hash.as_ref());
                     let block_hash = short_hash(stats.best_block_hash.as_ref());
                     let (headers_per_sec, blocks_per_sec) = rates_from_last(&stats, last.as_ref());
@@ -18369,6 +18379,33 @@ mod tests {
         let connect_metrics = ConnectMetrics::default();
         let write_lock = Mutex::new(());
         let header_cursor = Arc::new(Mutex::new(HeaderCursor::default()));
+
+        // A missing verifier must fail before draining the pending batch,
+        // even when the entire batch is eligible for the script shortcut.
+        let mut missing = flags.clone();
+        missing.check_shielded = true;
+        missing.shielded_params = None;
+        missing.assume_valid_checkpoints = true;
+        let err = connect_pending(
+            &chainstate,
+            &mempool,
+            &fee_estimator,
+            &params,
+            &missing,
+            &metrics,
+            &verify_settings,
+            &verify_pool,
+            &connect_metrics,
+            &write_lock,
+            &header_cursor,
+            &mut pending,
+            &mut received,
+        )
+        .unwrap_err();
+        assert!(err.contains("shielded verification requires"));
+        assert_eq!(received.len(), 12);
+        assert_eq!(pending.len(), 12);
+        assert_eq!(chainstate.best_block().unwrap().unwrap().height, 0);
 
         connect_pending(
             &chainstate,

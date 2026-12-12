@@ -331,8 +331,20 @@ fn draw_operator(frame: Frame<'_, '_>, state: &mut TuiState, fn_rect: Rect) {
             label_w,
             vec![
                 Span::styled(
-                    if running { "RUNNING" } else { "STANDBY" },
-                    if running { style_ok() } else { style_warn() },
+                    if active.is_pon_minter_halted() {
+                        "HALTED"
+                    } else if running {
+                        "RUNNING"
+                    } else {
+                        "STANDBY"
+                    },
+                    if active.is_pon_minter_halted() {
+                        style_error()
+                    } else if running {
+                        style_ok()
+                    } else {
+                        style_warn()
+                    },
                 ),
                 Span::styled(
                     format!(" · {} minted", active.pon_blocks_minted()),

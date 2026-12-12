@@ -98,7 +98,7 @@ fn load_persisted_pon_slot(path: &Path, collateral: &OutPoint) -> Result<SlotGua
         .eq_ignore_ascii_case(&hash256_to_hex(&collateral.hash))
         || state.collateral_index != collateral.index
     {
-        return Err("slot state belongs to a different collateral".into());
+        return Err("slot state belongs to a different collateral. Confirm the configured collateral before archiving its old slot record".into());
     }
     let minted = match (state.last_minted_slot, state.last_minted_hash.as_deref()) {
         (None, None) => None,
@@ -113,10 +113,10 @@ fn load_persisted_pon_slot(path: &Path, collateral: &OutPoint) -> Result<SlotGua
     Ok((Some(state.last_attempted_slot), minted))
 }
 
-fn halt_minter(identity: &ActiveFluxnodeIdentity, path: &Path, err: &str) {
-    identity.halt_pon_minter();
+fn halt_minter(identity: &ActiveFluxnodeIdentity, path: &Path, reason: &'static str, err: &str) {
+    identity.halt_pon_minter(reason);
     log_error!(
-        "PONMinter halted: {}: {err}. Check slot state and storage, then restart. P2P and RPC remain available.",
+        "PONMinter halted ({reason}): {}: {err}. Check slot state and storage, then restart. P2P and RPC remain available.",
         path.display()
     );
 }
@@ -145,8 +145,6 @@ const RANK_DELAY_SECS: u64 = 4;
 const MIN_BLOCK_GAP_SECS: i64 = 5;
 /// Polling interval for the PON minter loop when idle or waiting for the next slot.
 const MINTER_POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// Maximum tip age (seconds) before considering the node out-of-sync (IBD) for mainnet/testnet minting.
-const MAX_TIP_AGE_FOR_MINTING_SECS: i64 = 24 * 60 * 60;
 /// Coinbase headroom reserved when budgeting block bytes for mempool transactions.
 const COINBASE_SIZE_OVERHEAD: usize = 1024;
 /// Conservative sigop budget reserved for the coinbase transaction.
@@ -1195,21 +1193,23 @@ fn evaluate_slot_eligibility<S: KeyValueStore>(
     };
 
     // IBD check: skip minting if best block lags behind best header or tip is stale (>24h).
-    if !is_regtest {
-        let header_height = match chainstate.best_header() {
+    let header_height = if is_regtest {
+        tip.height
+    } else {
+        match chainstate.best_header() {
             Ok(Some(h)) => h.height,
             Ok(None) => tip.height,
             Err(err) => {
                 log_warn!("PONMinter: best_header read failed: {err}");
                 return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
             }
-        };
-        if !tip.meets_minimum_work(&params.consensus)
-            || header_height > tip.height.saturating_add(1)
-            || now.saturating_sub(prev_entry.time as i64) > MAX_TIP_AGE_FOR_MINTING_SECS
-        {
-            return EligibilityCheck::RetryAfter(Duration::from_secs(2));
         }
+    };
+    let activity = crate::sync_gate::Activity::Mint {
+        tip_age: now.saturating_sub(i64::from(prev_entry.time)),
+    };
+    if activity.waiting(&params.consensus, Some(&tip), header_height) {
+        return EligibilityCheck::RetryAfter(Duration::from_secs(2));
     }
 
     // 5-second burst guard matching C++ `pon-minter.cpp:178`.
@@ -1435,6 +1435,26 @@ fn with_reserved_slot(
     MintAttemptOutcome::Attempted(mint())
 }
 
+/// A failed task may have signed. Retain the durable attempt and stop even
+/// if saving the final record works. A failed final save also halts minting.
+fn finish_slot_attempt(
+    identity: &ActiveFluxnodeIdentity,
+    path: &Path,
+    slot: u32,
+    minted: Option<(u32, Hash256)>,
+    uncertain: Option<String>,
+) -> bool {
+    if let Err(err) = save_persisted_pon_slot(path, &identity.collateral, slot, minted) {
+        halt_minter(identity, path, "slot record update failed", &err);
+        return false;
+    }
+    if let Some(err) = uncertain {
+        halt_minter(identity, path, "mint task outcome unknown", &err);
+        return false;
+    }
+    true
+}
+
 /// Long-running Proof-of-Node block production task (`PONMinter`).
 #[allow(clippy::too_many_arguments)]
 pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
@@ -1456,7 +1476,12 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         match load_persisted_pon_slot(&slot_state_path, &identity.collateral) {
             Ok(guard) => guard,
             Err(err) => {
-                halt_minter(&identity, &slot_state_path, &err);
+                halt_minter(
+                    &identity,
+                    &slot_state_path,
+                    "slot record unreadable or invalid",
+                    &err,
+                );
                 return;
             }
         };
@@ -1677,7 +1702,7 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
 
         let (minted, halt_after_attempt) = match res {
             Ok(MintAttemptOutcome::PersistenceFailure(err)) => {
-                halt_minter(&identity, &slot_state_path, &err);
+                halt_minter(&identity, &slot_state_path, "slot reservation failed", &err);
                 break;
             }
             Ok(MintAttemptOutcome::Skipped) => continue,
@@ -1703,17 +1728,13 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
             current_slot,
             minted,
         );
-        if let Err(err) = save_persisted_pon_slot(
+        if !finish_slot_attempt(
+            &identity,
             &slot_state_path,
-            &identity.collateral,
             current_slot,
             last_minted_block,
+            halt_after_attempt,
         ) {
-            halt_minter(&identity, &slot_state_path, &err);
-            break;
-        }
-        if let Some(err) = halt_after_attempt {
-            halt_minter(&identity, &slot_state_path, &err);
             break;
         }
     }
@@ -3451,6 +3472,126 @@ mod tests {
         assert!(load_persisted_pon_slot(&state_path, &collateral).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn test_minter() -> ActiveFluxnodeIdentity {
+        let cfg = ActiveFluxnodeConfig {
+            enabled: true,
+            privkey_wif: Some(zeroize::Zeroizing::new(secret_key_to_wif(
+                &[0x42; 32],
+                Network::Regtest,
+                true,
+            ))),
+            outpoint_hash: Some(hash256_to_hex(&[0x89; 32])),
+            outpoint_index: Some(0),
+            pon_minter: true,
+            ..Default::default()
+        };
+        ActiveFluxnodeIdentity::from_config(&cfg, Network::Regtest).unwrap()
+    }
+
+    #[tokio::test]
+    async fn corrupt_slot_halts_only_the_minter_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PON_LAST_SLOT_FILE_NAME);
+        std::fs::write(&path, b"truncated").unwrap();
+        let identity = Arc::new(test_minter());
+        let chainstate = Arc::new(ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dir.path().join("blocks"), 65536).unwrap(),
+            FlatFileStore::new(dir.path().join("undo"), 65536).unwrap(),
+        ));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (announce, _) = broadcast::channel(4);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pon_minter_loop(
+                Arc::clone(&identity),
+                chainstate,
+                Arc::new(Mutex::new(())),
+                Arc::new(Mutex::new(Mempool::new(1024 * 1024))),
+                Arc::new(MempoolPolicy::standard(1000, false)),
+                Arc::new(Mutex::new(FeeEstimator::new(1000))),
+                Arc::new(PeerRegistry::default()),
+                Arc::new(chain_params(Network::Regtest)),
+                ValidationFlags::default(),
+                announce,
+                Arc::new(Notify::new()),
+                path.clone(),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            identity.pon_minter_halt_reason(),
+            Some("slot record unreadable or invalid")
+        );
+        assert!(!identity.is_pon_minter_running());
+        assert!(!*shutdown_tx.borrow());
+        assert_eq!(identity.pon_blocks_minted(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"truncated");
+    }
+
+    #[test]
+    fn final_save_or_uncertain_outcome_halts_minter_until_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PON_LAST_SLOT_FILE_NAME);
+        let identity = test_minter();
+        identity.set_pon_minter_running(true);
+        assert!(!finish_slot_attempt(
+            &identity,
+            &path,
+            14,
+            None,
+            Some("join failed".into())
+        ));
+        assert_eq!(
+            identity.pon_minter_halt_reason(),
+            Some("mint task outcome unknown")
+        );
+        assert!(!identity.is_pon_minter_running());
+        assert_eq!(
+            load_persisted_pon_slot(&path, &identity.collateral).unwrap(),
+            (Some(14), None)
+        );
+        let restarted = test_minter();
+        assert!(matches!(
+            with_reserved_slot(&path, &restarted.collateral, 14, || panic!(
+                "duplicated attempt"
+            )),
+            MintAttemptOutcome::PersistenceFailure(_)
+        ));
+        restarted.set_pon_minter_running(true);
+        let invalid = path.join("cannot-create");
+        assert!(!finish_slot_attempt(
+            &restarted,
+            &invalid,
+            15,
+            Some((15, [5; 32])),
+            None
+        ));
+        assert_eq!(
+            restarted.pon_minter_halt_reason(),
+            Some("slot record update failed")
+        );
+        assert!(!restarted.is_pon_minter_running());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_staging_write_after_successful_slot_load_never_invokes_signer() {
+        // Fits a regular file name on ext4/btrfs, while the longer unique
+        // staging name cannot be created. This also works as root.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s".repeat(248));
+        let id = test_minter().collateral.clone();
+        assert_eq!(load_persisted_pon_slot(&path, &id).unwrap(), (None, None));
+        assert!(
+            matches!(with_reserved_slot(&path,&id,31,||panic!("signed without a reservation")),
+            MintAttemptOutcome::PersistenceFailure(err) if err.contains("cannot reserve slot"))
+        );
+        assert!(!path.exists());
     }
 
     #[test]

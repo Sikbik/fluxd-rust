@@ -17003,7 +17003,9 @@ fn draw_fluxnode_readiness(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             running,
             if id.pon_minter_enabled { "◐" } else { "○" },
             "PoN minter",
-            if running {
+            if let Some(reason) = id.pon_minter_halt_reason() {
+                format!("HALTED, {reason}. Check log before restart.")
+            } else if running {
                 "running".to_string()
             } else if id.pon_minter_enabled {
                 "enabled, waiting for an eligible slot".to_string()

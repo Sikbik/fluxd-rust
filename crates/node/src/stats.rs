@@ -29,6 +29,9 @@ pub struct StatsSnapshot {
     pub uptime_secs: u64,
     pub unix_time_secs: u64,
     pub sync_state: String,
+    /// A stable reason only. Never expose a local path or raw OS error.
+    #[serde(default)]
+    pub ponminter_halt_reason: Option<String>,
     pub mempool_size: u64,
     pub mempool_bytes: u64,
     pub mempool_max_bytes: u64,
@@ -215,6 +218,11 @@ impl StatsSnapshot {
         json.push_str(&self.unix_time_secs.to_string());
         json.push_str(",\"sync_state\":");
         json.push_str(&json_string(&self.sync_state));
+        json.push_str(",\"ponminter_halt_reason\":");
+        match &self.ponminter_halt_reason {
+            Some(reason) => json.push_str(&json_string(reason)),
+            None => json.push_str("null"),
+        }
         json.push_str(",\"mempool_size\":");
         json.push_str(&self.mempool_size.to_string());
         json.push_str(",\"mempool_bytes\":");
@@ -497,6 +505,10 @@ impl StatsSnapshot {
         gauge!("fluxd_uptime_secs", self.uptime_secs);
         gauge!("fluxd_unix_time_secs", self.unix_time_secs);
 
+        gauge!(
+            "fluxd_ponminter_halted",
+            u8::from(self.ponminter_halt_reason.is_some())
+        );
         gauge!("fluxd_mempool_size", self.mempool_size);
         gauge!("fluxd_mempool_bytes", self.mempool_bytes);
         gauge!("fluxd_mempool_max_bytes", self.mempool_max_bytes);
@@ -935,7 +947,12 @@ pub fn snapshot_stats<S: KeyValueStore>(
     };
 
     let header_gap = best_header_height as i64 - best_block_height as i64;
-    let sync_state = if header_gap <= 0 { "synced" } else { "syncing" };
+    let waiting = crate::sync_gate::Activity::Status.waiting(
+        &fluxd_consensus::consensus_params(network),
+        best_block.as_ref(),
+        best_header_height,
+    );
+    let sync_state = if waiting { "syncing" } else { "synced" };
 
     let uptime_secs = start_time.elapsed().as_secs();
     let unix_time_secs = SystemTime::now()
@@ -1028,6 +1045,9 @@ pub fn snapshot_stats<S: KeyValueStore>(
         uptime_secs,
         unix_time_secs,
         sync_state: sync_state.to_string(),
+        ponminter_halt_reason: crate::active_fluxnode()
+            .and_then(|id| id.pon_minter_halt_reason())
+            .map(str::to_owned),
         mempool_size,
         mempool_bytes,
         mempool_max_bytes,
@@ -1199,6 +1219,31 @@ fn json_i64_opt(value: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halted_minter_is_visible_in_json_and_metrics() {
+        let snap = StatsSnapshot {
+            ponminter_halt_reason: Some("slot reservation failed".into()),
+            ..Default::default()
+        };
+        let json = snap.to_json();
+        let restored: StatsSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.ponminter_halt_reason, snap.ponminter_halt_reason);
+        assert!(restored
+            .to_prometheus()
+            .lines()
+            .any(|row| row.starts_with("fluxd_ponminter_halted{") && row.ends_with("} 1")));
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("ponminter_halt_reason");
+        let restored: StatsSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(restored
+            .to_prometheus()
+            .lines()
+            .any(|row| row.starts_with("fluxd_ponminter_halted{") && row.ends_with("} 0")));
+    }
 
     #[test]
     fn stats_snapshot_omits_local_onion_from_public_json_and_preserves_serde_default() {
