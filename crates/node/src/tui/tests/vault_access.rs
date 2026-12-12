@@ -5,6 +5,17 @@ fn timelocks_are_primary_and_old_shortcuts_cannot_create_deposits() {
     let mut h = Harness::new("timelocks-only").with_wallet();
     h.state.set_screen(Screen::Wallet);
     h.state.set_wallet_mode(WalletMode::Timelock);
+    h.state.wallet_encrypted = Some(false);
+    assert!(h.render(MIN_TERM_WIDTH, 24).contains("E Encrypt"));
+    let wallet_help = HELP_SECTIONS
+        .iter()
+        .find(|(name, _)| *name == "Wallet")
+        .unwrap()
+        .1;
+    assert!(wallet_help.iter().any(|(key, _)| *key == "/timelock"));
+    assert!(wallet_help
+        .iter()
+        .all(|(_, label)| !matches!(*label, "New address / vault" | "Hash vault seed / recover")));
     let path = crate::pq_vault::PqVaultStore::path_for(&h.data_dir);
     for size in [(80, 24), (160, 44)] {
         let screen = h.render(size.0, size.1);
@@ -88,10 +99,14 @@ fn encrypted_wallet_unlock_and_lock_work_without_leaving_the_active_view() {
         WalletMode::FluxNodes,
     ] {
         h.state.set_wallet_mode(mode);
-        for (width, height) in [(80, 24), (140, 38)] {
+        for (width, height) in [(MIN_TERM_WIDTH, 24), (52, 24), (80, 24), (140, 38)] {
             let screen = h.render(width, height);
             assert!(screen.contains("E Unlock"), "{mode:?}, {width}");
             let b = h.button_rect(UiButtonAction::WalletOpenUnlock);
+            for tab in WalletMode::ALL {
+                let pill = h.button_rect(UiButtonAction::WalletSetMode(tab));
+                assert!(pill.right() <= b.x, "{tab:?}, {width}");
+            }
             h.click(b.x + 1, b.y);
             assert_eq!(h.state.wallet_modal, Some(WalletModal::Unlock));
             h.key(KeyCode::Esc);
@@ -104,7 +119,7 @@ fn encrypted_wallet_unlock_and_lock_work_without_leaving_the_active_view() {
         assert_eq!(h.state.wallet_modal, None, "{:?}", h.state.wallet_status);
         assert_eq!(h.state.wallet_mode, mode);
         assert!(wallet.lock().unwrap().require_unlocked_ref().is_ok());
-        assert!(h.render(80, 24).contains("L Lock"));
+        assert!(h.render(MIN_TERM_WIDTH, 24).contains("L Lock"));
         if mode == WalletMode::Timelock {
             let b = h.button_rect(UiButtonAction::WalletLockNow);
             h.click(b.x + 1, b.y);

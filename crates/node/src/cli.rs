@@ -2824,19 +2824,25 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 }
             );
             if hd_enabled {
-let pq_desc = match pq_status {
-                "covered" => Some(green("Linked to the original HD seed. Keep the recovery bundle.")),
-                "absent" | "derived_on_first_use" => None,
-                "separate_seed" => Some(yellow("Separate seed. Keep the complete recovery bundle.")),
-                _ => Some(yellow("Check your vault backup.")),
-            };
+                let pq_desc = match pq_status {
+                    "covered" => Some(green(
+                        "Linked to the original HD seed. Keep the recovery bundle.",
+                    )),
+                    "absent" | "derived_on_first_use" => None,
+                    "separate_seed" => Some(yellow(
+                        "Separate seed. Keep the complete recovery bundle.",
+                    )),
+                    _ => Some(yellow("Check your vault backup.")),
+                };
                 let ssp_desc = match ssp_status {
                     "covered" => green("Covered by HD seed"),
                     "derived_on_first_use" => dim("Derives from HD seed on first use"),
                     "separate_seed" => yellow("Separate SSP seed (back up ssp_vault.json)"),
                     _ => dim(ssp_status),
                 };
-if let Some(pq_desc) = pq_desc { println!("  Legacy vaults:  {pq_desc}"); }
+                if let Some(pq_desc) = pq_desc {
+                    println!("  Legacy vaults:  {pq_desc}");
+                }
                 println!("  SSP 2-of-2:     {ssp_desc}");
             }
             if retired_seeds > 0 {
@@ -2940,11 +2946,11 @@ if let Some(pq_desc) = pq_desc { println!("  Legacy vaults:  {pq_desc}"); }
                 "Sapling (m/32'/19167'/0')",
             ];
             let mut separate = Vec::new();
-if !pq_covered {
-    separate.push("Legacy Hash Vaults (keep the recovery bundle)");
-} else if val.get("pq_vault_seed_status").and_then(Value::as_str) == Some("covered") {
-    covers.push("linked legacy Hash Vaults");
-}
+            if !pq_covered {
+                separate.push("Legacy Hash Vaults (keep the recovery bundle)");
+            } else if val.get("pq_vault_seed_status").and_then(Value::as_str) == Some("covered") {
+                covers.push("linked legacy Hash Vaults");
+            }
             if ssp_covered {
                 covers.push("local SSP co-signer half");
             } else {

@@ -14208,7 +14208,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Enter", "QR popup"),
             ("c  o", "Copy / explorer"),
             ("x", "Send / sweep"),
-            ("n  N", "New address / vault"),
+            ("n  N", "New address (Standard)"),
             ("i", "Watch-only (Standard)"),
             ("u", "UTXOs / Coin Control"),
             ("Space  x", "Lock / select UTXO"),
@@ -14219,8 +14219,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("E  L", "Encrypt, unlock, lock"),
             ("r  k", "SSP relay / QR step"),
             ("v", "Show/hide pairing QR"),
-            ("S  R", "Hash vault seed / recover"),
-            ("z  u", "Archive / view old"),
+            ("/timelock", "Timelocked vaults"),
         ],
     ),
     (
@@ -19019,10 +19018,10 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut Tui
             mode.label()
         } else if compact {
             match mode {
-                WalletMode::Standard => "Standard",
+                WalletMode::Standard => "t/z",
                 WalletMode::SspMultisig => "SSP",
                 WalletMode::Timelock => "Timelocks",
-                WalletMode::FluxNodes => "Nodes & PA",
+                WalletMode::FluxNodes => "Nodes",
             }
         } else {
             mode.short_label()
@@ -22638,12 +22637,12 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             "• Once encrypted and unlocked, this unified BIP-39 phrase covers:",
             "  - Transparent (t1) BIP-44 receive & change addresses (m/44'/19167'/0')",
             "  - Sapling Shielded (za) ZIP-32 spending keys (m/32'/19167'/0')",
- "  - Keep a complete recovery bundle for vaults and imported keys.",
             if ssp_covered {
                 "  - Local co-signer half of 2-of-2 SSP Multisig (domain-separated sub-seed)"
             } else {
                 "  - Note: existing SSP 2-of-2 vault uses a separate seed (back up ssp_vault.json)"
             },
+            "• Keep a complete recovery bundle for vaults and imported keys.",
         ] {
             lines.push(Line::from(Span::styled(text, style_text())));
         }
@@ -22705,7 +22704,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         lines.push(Line::raw(""));
         for text in [
             "• Generates a fresh 24-word BIP-39 recovery phrase for all future t1 and za addresses.",
- "• Keeps existing legacy vault seeds and aligns an unused SSP co-signer.",
+            "• Keeps existing legacy vault seeds and aligns an unused SSP co-signer.",
             "• Keeps all existing addresses, balances, and transaction history intact.",
             "• Pre-existing legacy keys stay standalone (keep wallet.dat or sweep to a new HD address).",
             "• Writes an automatic owner-only pre-upgrade backup in backups/ before modifying wallet.dat.",

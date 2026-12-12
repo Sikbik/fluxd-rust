@@ -1169,10 +1169,10 @@ The first two options refuse to overwrite a saved custom key. Blank strings are 
 | Delegates argument | CLI option | Effect on each started node |
 |---|---|---|
 | Omitted or `null` | Default or `--delegates all` | Use all saved delegates if any. Otherwise preserve the current on-chain list. |
-| Nonempty array | `--delegates Alice,Bob` | Replace the current list with the selected saved keys. |
+| Nonempty array | `--delegates Alice,Bob` | Replace the current list with the selected keys. |
 | `[]` | `--delegates none` | Revoke every delegate. |
 
-For a single start, a nonempty array can also include compressed public keys directly. Start All accepts saved names only. An empty name is invalid. The TUI also lets you keep all current on-chain assignments by unchecking every box, even with saved local keys.
+Both commands accept a saved delegate by name or public key. Only a single start can also use an unsaved compressed public key. An empty name is invalid. The TUI also lets you keep all current on-chain assignments by unchecking every box, even with saved local keys.
 
 ### Fusion claims
 
