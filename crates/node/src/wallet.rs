@@ -1,5 +1,9 @@
 pub(crate) mod address_export;
+#[cfg(all(test, unix))]
+pub(crate) mod crash_harness;
 pub(crate) mod recovery;
+#[cfg(all(test, unix))]
+mod rekey_crash;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -6803,6 +6807,11 @@ fn commit_staged_files_with_sync(
         return Err(err);
     }
 
+    #[cfg(all(test, unix))]
+    let sync_target = |target: &Path| {
+        sync_target(target)?;
+        rekey_crash::after_publish(target)
+    };
     let mut published = 0;
     for staged in &staged_files {
         let result = fs::rename(&staged.tmp, &staged.target).and_then(|()| {
@@ -6817,6 +6826,8 @@ fn commit_staged_files_with_sync(
                 for file in staged_files[..published].iter().rev() {
                     fs::rename(&file.target, &file.tmp)?;
                     sync_parent_dir(&file.tmp)?;
+                    #[cfg(all(test, unix))]
+                    rekey_crash::after_restage(&file.target);
                     if let Some(previous) = &file.previous_bytes {
                         write_private_file_atomic(&file.target, previous)?;
                     }

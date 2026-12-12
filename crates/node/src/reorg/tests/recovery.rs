@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(unix)]
+mod crash;
+
 impl Fixture {
     fn reopen(&mut self, file_size: u64) {
         self.cs.sync().unwrap();
