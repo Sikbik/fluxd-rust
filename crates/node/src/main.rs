@@ -17163,6 +17163,8 @@ mod tests {
 
     #[cfg(unix)]
     mod durability {
+        mod publication;
+
         use super::*;
         use std::os::unix::process::ExitStatusExt;
         use std::process::{Command, Stdio};

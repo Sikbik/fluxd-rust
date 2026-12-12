@@ -41,3 +41,16 @@ unshare -Urn bash -ec '
 To check a packaged operator, pass the directory containing
 `fluxd-rust-linux-x86_64.tar.gz` and its `.sha256` file as the second
 argument to `scripts/test_parity.sh`.
+
+## Extended storage check
+
+Run this Unix test locally to keep three readers active while the writer
+disconnects and reconnects a regtest block 4,096 times. The usual test suite
+uses 32 rounds. The test compares each snapshot with both complete chain
+states, checks individual coin reads during stable periods and verifies the
+final state after reopening the temporary Fjall database.
+
+```bash
+FLUXD_TEST_PUBLICATION_ROUNDS=4096 python3 -B scripts/test_isolated.py \
+  cargo test --locked -p fluxd --lib fjall_readers_see_complete_tips
+```
