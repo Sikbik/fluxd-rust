@@ -173,3 +173,64 @@ fn inactive_delegates_offer_neither_clear_nor_replacement() {
         )));
     }
 }
+
+#[test]
+fn ssp_setup_requires_a_choice_and_preserves_the_sealed_key_on_rename() {
+    use crate::fluxnode_manager::FluxnodeManagerStore;
+    let mut h = Harness::new("ssp-setup-key").with_wallet();
+    let wallet = h.wallet_env.as_ref().unwrap().wallet.clone();
+    {
+        let mut w = wallet.lock().unwrap();
+        w.encryptwallet("temporary setup test").unwrap();
+        w.walletpassphrase("temporary setup test", 600).unwrap();
+        h.state.wallet_unlocked_until = Some(w.unlocked_until());
+    }
+    h.state.wallet_encrypted = Some(true);
+    h.state.set_screen(Screen::Wallet);
+    h.state.set_wallet_mode(WalletMode::FluxNodes);
+    let open = |h: &mut Harness, name: &str, saved: bool| {
+        h.state.wallet_modal = Some(WalletModal::FluxnodeSetup);
+        let form = &mut h.state.fluxnode_setup_form;
+        form.name = name.into();
+        form.txid = "55".repeat(32);
+        form.vout = 0;
+        form.is_ssp = true;
+        form.has_existing_custom_key = saved;
+    };
+    open(&mut h, "My SSP", false);
+    h.key(KeyCode::Enter);
+    assert_eq!(h.state.wallet_modal, Some(WalletModal::FluxnodeSetup));
+    assert!(h
+        .state
+        .toasts
+        .back()
+        .unwrap()
+        .text
+        .contains("Choose an SSP"));
+    assert!(!FluxnodeManagerStore::path_for(&h.data_dir).exists());
+
+    h.key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    h.key(KeyCode::Enter);
+    assert_eq!(h.state.wallet_modal, None);
+    let dir = h.data_dir.clone();
+    let read = || {
+        let disk = FluxnodeManagerStore::load(&dir).unwrap().unwrap();
+        assert!(disk.is_sealed());
+        assert_eq!(disk.nodes.len(), 1);
+        assert!(disk.nodes[0]
+            .custom_node_wif
+            .as_ref()
+            .unwrap()
+            .starts_with("enc:v1:"));
+        FluxnodeManagerStore::load_unsealed_with_wallet(&dir, &wallet.lock().unwrap()).unwrap()
+    };
+    let original = read();
+    assert!(original.nodes[0].is_ssp);
+    assert!(original.nodes[0].custom_node_wif.is_some());
+    open(&mut h, "Renamed", true);
+    h.key(KeyCode::Enter);
+    assert_eq!(h.state.wallet_modal, None);
+    let edited = read();
+    assert_eq!(edited.nodes[0].name, "Renamed");
+    assert!(original.nodes[0].custom_node_wif == edited.nodes[0].custom_node_wif);
+}

@@ -22,7 +22,7 @@
 
 mod operator_key;
 use operator_key::KeyEdit;
-pub(crate) use operator_key::{key_advice, NodeKeyUpdate};
+pub(crate) use operator_key::{key_advice, key_source, NodeKeyUpdate};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -1725,19 +1725,11 @@ pub fn inspect_managed_fluxnode_setup_metadata<S: KeyValueStore>(
         None
     };
 
-    let key_source = if node.has_custom_node_key {
-        "custom"
-    } else if matches!(node.ownership, FluxnodeOwnershipKind::SspMultisig { .. }) {
-        if node.deterministic_key_supported {
-            "ssp-bip48"
-        } else {
-            "unconfigured-ssp"
-        }
-    } else if node.deterministic_key_supported {
-        "hd-seed"
-    } else {
-        "unconfigured"
-    };
+    let key_source = key_source(
+        node.has_custom_node_key,
+        matches!(node.ownership, FluxnodeOwnershipKind::SspMultisig { .. }),
+        node.deterministic_key_supported,
+    );
 
     Ok(ManagedFluxnodeSetupMetadata {
         txid: node.txid,
@@ -2322,6 +2314,20 @@ mod tests {
             .unwrap()
             .starts_with("enc:v1:"));
         let mut reloaded = FluxnodeManagerStore::load_unsealed_with_wallet(&dir, &wallet).unwrap();
+        assert!(reloaded
+            .configure_node(
+                &txid,
+                1,
+                "Bad edit",
+                None,
+                NodeKeyUpdate::Import(Zeroizing::new("   ".into())),
+                Network::Regtest,
+                true,
+                None,
+            )
+            .is_err());
+        assert_eq!(reloaded.nodes[0].name, "SSP");
+        assert!(reloaded.nodes[0].custom_node_wif.as_deref() == Some(key));
         let edited = reloaded
             .upsert_node(
                 &txid,

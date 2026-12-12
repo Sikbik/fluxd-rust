@@ -1153,7 +1153,7 @@ Requests disconnect of an active peer connection.
 
 Use `listmanagedfluxnodes` for discovered collateral and `getmanagedfluxnodesetupinfo <name|txid:vout> [reveal]` to inspect the key source and optional `key_advice`. Leave `reveal` off for metadata only.
 
-`setupmanagedfluxnode [txid, vout, name, ip?, key_option?]` keeps a saved key when the fifth argument is omitted. A first SSP setup requires an explicit choice. Use `null` for a missing IP when specifying a key.
+`setupmanagedfluxnode [txid, vout, name, ip?, key_option?]` keeps a saved key when the fifth argument is omitted. A first SSP setup requires an explicit choice. Use `null` for a missing IP when specifying a key. If the node has yet to see the collateral and no custom key is saved, `key_source` is `unconfigured`. Check `getmanagedfluxnodesetupinfo` after sync before configuring the host.
 
 | Key option | CLI option for `fluxd-rust nodes setup` | Effect |
 |---|---|---|

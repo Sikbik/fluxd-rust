@@ -17828,14 +17828,29 @@ fn rpc_setupmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
             .map_err(map_wallet_error)?;
     }
     let data_dir = wallet_guard.data_dir();
-    let is_ssp = utxo_script_pubkey.as_deref().is_some_and(|spk| {
-        crate::ssp::SspVaultState::load(&data_dir)
-            .ok()
-            .flatten()
-            .filter(|v| v.is_paired_flux())
-            .and_then(|v| v.derive_flux_all_addresses(chain_params.network).ok())
-            .is_some_and(|addrs| addrs.iter().any(|a| a.script_pubkey.as_slice() == spk))
-    });
+    // Match the same ownership rules as node discovery. A paired wallet
+    // that cannot be read must not silently turn into Standard ownership.
+    let (is_ssp, standard_signer) = match utxo_script_pubkey.as_deref() {
+        Some(spk) if classify_script_pubkey(spk) == ScriptType::P2Sh => {
+            let paired =
+                match crate::ssp::SspVaultState::load(&data_dir).map_err(map_managed_fn_err)? {
+                    Some(vault) if vault.is_paired_flux() => vault
+                        .derive_flux_all_addresses(chain_params.network)
+                        .map_err(map_managed_fn_err)?
+                        .iter()
+                        .any(|a| a.script_pubkey.as_slice() == spk),
+                    _ => false,
+                };
+            (
+                paired,
+                !paired && wallet_guard.has_multisig_fluxnode_signer(spk),
+            )
+        }
+        Some(spk) if classify_script_pubkey(spk) == ScriptType::P2Pkh => {
+            (false, wallet_guard.can_spend_script_pubkey(spk))
+        }
+        _ => (false, false),
+    };
     let hd_fp = wallet_guard.hd_fingerprint_hex();
     let mut store = crate::fluxnode_manager::FluxnodeManagerStore::load_unsealed_with_wallet(
         &data_dir,
@@ -17857,15 +17872,13 @@ fn rpc_setupmanagedfluxnode<S: fluxd_storage::KeyValueStore>(
     store
         .save_with_wallet(&data_dir, &wallet_guard)
         .map_err(map_managed_fn_err)?;
-    let source = if saved.custom_node_wif.is_some() {
-        "custom"
-    } else if saved.is_ssp {
-        "ssp-bip48"
-    } else if saved.hd_seed_fingerprint.is_some() {
-        "hd-seed"
+    let deterministic = if is_ssp {
+        saved.is_ssp
     } else {
-        "unconfigured"
+        standard_signer && wallet_guard.has_hd_seed()
     };
+    let source =
+        crate::fluxnode_manager::key_source(saved.custom_node_wif.is_some(), is_ssp, deterministic);
     Ok(json!({
         "key_source": source,
         "key_advice": crate::fluxnode_manager::key_advice(source),
@@ -49554,6 +49567,7 @@ mod hardening_tests {
         )
         .expect("preserve ip");
         assert_eq!(re_setup["ip"].as_str(), Some("1.2.3.4"));
+        assert_eq!(re_setup["key_source"], "hd-seed");
         // A first SSP setup needs a deliberate identity choice. Existing
         // deployments can explicitly keep the compatible identity.
         let missing_choice = rpc_setupmanagedfluxnode(
@@ -49810,6 +49824,12 @@ mod hardening_tests {
             read_info(true)["node_pubkey_hex"],
             info_ssp["node_pubkey_hex"]
         );
+        // Failure to read a paired wallet cannot be treated as Standard ownership.
+        let path = crate::fluxnode_manager::FluxnodeManagerStore::path_for(&data_dir);
+        let before = fs::read(&path).unwrap();
+        fs::write(crate::ssp::SspVaultState::path_for(&data_dir), b"invalid").unwrap();
+        assert!(setup(None).is_err());
+        assert!(before == fs::read(path).unwrap());
         let _ = fs::remove_dir_all(&data_dir);
     }
 
@@ -49860,13 +49880,24 @@ mod hardening_tests {
             missing_txid[i as usize] = 0x20u8.wrapping_add(i);
         }
         let missing_hex = hash256_to_hex(&missing_txid);
-        rpc_setupmanagedfluxnode(
+        let setup = rpc_setupmanagedfluxnode(
             &chainstate,
             &wallet,
             vec![json!(missing_hex), json!(0), json!("Syncing-Node")],
             &params,
         )
         .expect("save node");
+
+        let metadata = rpc_getmanagedfluxnodesetupinfo(
+            &chainstate,
+            &mempool,
+            &wallet,
+            vec![json!("Syncing-Node")],
+            &params,
+        )
+        .expect("non-secret setup metadata");
+        assert_eq!(metadata["key_source"], "unconfigured");
+        assert_eq!(setup["key_source"], metadata["key_source"]);
 
         // At height 0 (IBD/reindex), missing saved node must be reported as `syncing`, NOT `spent` (M8).
         let list_syncing =

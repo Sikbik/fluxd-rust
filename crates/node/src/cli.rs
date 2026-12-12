@@ -5,6 +5,7 @@
 //! `fluxd-rust doctor`, `fluxd-rust setup`) while preserving full power-user RPC and flag control.
 
 mod fusion_claim;
+mod node_setup;
 mod vault_status;
 
 use std::fs::{self, File, OpenOptions};
@@ -4883,73 +4884,9 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
             Ok(())
         }
         "setup" | "edit" => {
-            let mut pos = Vec::new();
-            let mut ip: Option<String> = None;
-            let mut key_option: Option<Value> = None;
-            let mut i = 0;
-            while i < filtered_args.len() {
-                match filtered_args[i].as_str() {
-                    "--ip" => {
-                        i += 1;
-                        ip = Some(
-                            filtered_args
-                                .get(i)
-                                .ok_or_else(|| "missing value for --ip".to_string())?
-                                .clone(),
-                        );
-                    }
-                    "--key" | "--clear-key" | "--generate-key" | "--use-ssp-key"
-                        if key_option.is_some() =>
-                    {
-                        return Err("Choose only one FluxNode operator key option".into());
-                    }
-                    "--generate-key" => key_option = Some(json!({"source":"generate"})),
-                    "--use-ssp-key" => key_option = Some(json!({"source":"ssp-bip48"})),
-                    "--key" => {
-                        i += 1;
-                        eprintln!(
-                            "Warning: --key can appear in process lists and shell history. Use TUI Setup to import a key or --generate-key for a new node."
-                        );
-                        let wif = filtered_args
-                            .get(i)
-                            .ok_or_else(|| "missing value for --key".to_string())?
-                            .clone();
-                        if wif.trim().is_empty() {
-                            return Err(
-                                "Empty operator key. Use --clear-key to remove a saved key.".into(),
-                            );
-                        }
-                        key_option = Some(Value::String(wif));
-                    }
-                    "--clear-key" => {
-                        key_option = Some(Value::Null);
-                    }
-                    other => pos.push(other.to_string()),
-                }
-                i += 1;
-            }
-            if pos.len() != 3 {
-                return Err(
-                    "usage: fluxd-rust nodes setup <txid> <vout> <name> [--ip <ip>] [--generate-key | --use-ssp-key | --key <wif> | --clear-key]"
-                        .to_string(),
-                );
-            }
-            let vout: u64 = pos[1]
-                .parse()
-                .map_err(|_| format!("invalid vout '{}'", pos[1]))?;
-            let mut params = vec![
-                Value::String(pos[0].clone()),
-                json!(vout),
-                Value::String(pos[2].clone()),
-                match ip {
-                    Some(v) => Value::String(v),
-                    None => Value::Null,
-                },
-            ];
-            if let Some(option) = key_option {
-                params.push(option);
-            }
-            let res = rpc_call(&endpoint, "setupmanagedfluxnode", Value::Array(params))?;
+            let setup = node_setup::Setup::parse(&filtered_args)?;
+            let (txid, vout, name) = (setup.txid, setup.vout, setup.name);
+            let res = rpc_call(&endpoint, "setupmanagedfluxnode", setup.into_params())?;
             if json_out {
                 println!(
                     "{}",
@@ -4960,10 +4897,10 @@ fn run_nodes_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result
                     eprintln!("{}", crate::p2p::sanitize_terminal_text(advice));
                 }
                 let saved_name = crate::p2p::sanitize_terminal_text(
-                    res.get("name").and_then(|v| v.as_str()).unwrap_or(&pos[2]),
+                    res.get("name").and_then(|v| v.as_str()).unwrap_or(name),
                 );
                 let saved_txid = crate::p2p::sanitize_terminal_text(
-                    res.get("txid").and_then(|v| v.as_str()).unwrap_or(&pos[0]),
+                    res.get("txid").and_then(|v| v.as_str()).unwrap_or(txid),
                 );
                 println!(
                     "{} Saved FluxNode '{}' ({}:{}) inside wallet store.",

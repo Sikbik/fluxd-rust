@@ -9,6 +9,18 @@ pub(crate) const CUSTOM_KEY_ADVICE: &str =
 pub(super) const CHOOSE: &str =
     "Choose an SSP operator key in Setup. Use generate for a separate key, supply a custom key, or choose ssp-bip48 to keep a compatible identity.";
 
+/// Describe only a key source supported by the observed collateral.
+/// A saved fingerprint alone cannot establish ownership during sync.
+pub(crate) fn key_source(custom: bool, is_ssp: bool, deterministic: bool) -> &'static str {
+    match (custom, is_ssp, deterministic) {
+        (true, _, _) => "custom",
+        (_, true, true) => "ssp-bip48",
+        (_, true, false) => "unconfigured-ssp",
+        (_, false, true) => "hd-seed",
+        (_, false, false) => "unconfigured",
+    }
+}
+
 pub(crate) fn key_advice(source: &str) -> Option<&'static str> {
     match source {
         "ssp-bip48" => Some(SSP_KEY_ADVICE),
