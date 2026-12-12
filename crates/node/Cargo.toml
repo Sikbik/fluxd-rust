@@ -35,6 +35,7 @@ fluxd-storage = { path = "../storage", features = ["fjall"] }
 rand.workspace = true
 rayon.workspace = true
 argon2.workspace = true
+aws-lc-rs.workspace = true
 chacha20poly1305.workspace = true
 zeroize.workspace = true
 tokio.workspace = true

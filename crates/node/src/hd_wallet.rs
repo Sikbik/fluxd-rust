@@ -1,6 +1,6 @@
 //! Unified BIP-39 / BIP-32 / BIP-44 / ZIP-32 / Domain-Separated PQ & SSP HD Seed Engine.
 //!
-//! Rust standard library and workspace crypto (`sha2`, `secp256k1`, `sapling-crypto`,
+//! Rust standard library and workspace crypto (`aws-lc-rs`, `secp256k1`, `sapling-crypto`,
 //! `zip32`, `zeroize`) implementing:
 //! - Standard BIP-39 24-word generation (`256-bit` OS CSPRNG entropy) and 12/15/18/21/24-word
 //!   import with canonical PBKDF2-HMAC-SHA512 (2048 rounds) and optional ASCII 25th-word passphrase.
@@ -14,9 +14,10 @@
 use fluxd_primitives::hash::hash160;
 use sapling_crypto::zip32::ExtendedSpendingKey;
 use secp256k1::{PublicKey, Scalar, SecretKey};
-use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 use zip32::ChildIndex;
+
+pub use crate::crypto::{hmac_sha256, hmac_sha512, pbkdf2_hmac_sha512_64};
 
 /// SLIP-44 coin type registered for Flux (ZelCash).
 pub const FLUX_SLIP44_COIN_TYPE: u32 = 19167;
@@ -38,38 +39,6 @@ pub const MAX_UNHARDENED_HD_INDEX: u32 = HARDENED_BIT - 1;
 
 const HARDENED_BIT: u32 = 0x8000_0000;
 
-/// Pure-Rust HMAC-SHA256 with automatic key-block and pad zeroization.
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
-    if key.len() > BLOCK_SIZE {
-        let mut hashed: [u8; 32] = Sha256::digest(key).into();
-        k_block[..32].copy_from_slice(&hashed);
-        hashed.zeroize();
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
-    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad.as_slice());
-    inner.update(data);
-    let mut inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad.as_slice());
-    outer.update(inner_hash);
-    let out: [u8; 32] = outer.finalize().into();
-    inner_hash.zeroize();
-    out
-}
-
 /// Constant-time 32-byte MAC equality check.
 pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
@@ -77,55 +46,6 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
-}
-
-/// Pure-Rust HMAC-SHA512 with automatic key-block and pad zeroization.
-pub fn hmac_sha512(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 64]> {
-    const BLOCK_SIZE: usize = 128;
-    let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
-    if key.len() > BLOCK_SIZE {
-        let mut hashed: [u8; 64] = Sha512::digest(key).into();
-        k_block[..64].copy_from_slice(&hashed);
-        hashed.zeroize();
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
-    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-
-    let mut inner = Sha512::new();
-    inner.update(ipad.as_slice());
-    inner.update(data);
-    let mut inner_hash = inner.finalize();
-
-    let mut outer = Sha512::new();
-    outer.update(opad.as_slice());
-    outer.update(inner_hash);
-    let out: [u8; 64] = outer.finalize().into();
-    inner_hash.zeroize();
-    Zeroizing::new(out)
-}
-
-/// Pure-Rust PBKDF2-HMAC-SHA512 producing a 64-byte derived key (1 block) with full zeroization.
-pub fn pbkdf2_hmac_sha512_64(password: &[u8], salt: &[u8], rounds: u32) -> Zeroizing<[u8; 64]> {
-    let mut salt_block = Zeroizing::new(Vec::with_capacity(salt.len() + 4));
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-
-    let mut u = hmac_sha512(password, &salt_block);
-    let mut t = Zeroizing::new(*u);
-    for _ in 1..rounds {
-        u = hmac_sha512(password, &*u);
-        for i in 0..64 {
-            t[i] ^= u[i];
-        }
-    }
-    t
 }
 
 /// Validates an optional BIP-39 25th-word passphrase (printable ASCII-only to prevent
@@ -657,6 +577,28 @@ mod tests {
     }
 
     #[test]
+    fn hmac_and_pbkdf2_empty_binary_and_zero_round_vectors() {
+        assert_eq!(
+            hex_lower(&hmac_sha256(b"", b"")),
+            "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        );
+        assert_eq!(
+            hex_lower(&*hmac_sha512(b"", b"")),
+            "b936cee86c9f87aa5d3c6f2e84cb5a4239a5fe50480a6ec66b70ab5b1f4ac6730c6c515421b327ec1d69402e53dfb49ad7381eb067b338fd7b0cb22247225d47"
+        );
+        for rounds in [0, 1] {
+            assert_eq!(
+                hex_lower(&*pbkdf2_hmac_sha512_64(b"", b"", rounds)),
+                "6d2ecbbbfb2e6dcd7056faf9af6aa06eae594391db983279a6bf27e0eb2286143ab0c996f33ca4b667e945829ea693340f2831797324e5f31df18ed171d18c97"
+            );
+        }
+        assert_eq!(
+            hex_lower(&*pbkdf2_hmac_sha512_64(b"p\0ass", b"sal\0t", 2)),
+            "9e765c0ed07d720fb023698fe7d1ade14d800c3b9f88c6f8523cc8f295a7911060d9da7f3292f66e61d81a7ef7a5bebf35f2f488057c6c852ab52f6efc613b9b"
+        );
+    }
+
+    #[test]
     fn bip39_official_trezor_passphrase_vectors() {
         // Official BIP-39 vector #1: 128-bit all zeros with passphrase "TREZOR"
         let (ent1, seed1) = bip39_mnemonic_to_seed(
@@ -823,6 +765,10 @@ mod tests {
 
         // Domain-separated PQ master seed is distinct from raw BIP-39 seed & BIP-44 keys.
         let pq_seed = hd.derive_pq_master_seed();
+        assert_eq!(
+            hex_lower(&*pq_seed),
+            "83285e4720350148e111c219c8483193d3d39ace9da28c3e784d1432387b4ac4"
+        );
         assert_ne!(&pq_seed[..], &hd.seed[..32]);
         assert_ne!(&pq_seed[..], &sk0[..]);
         let (pq_spec, _) = crate::pq_vault::derive_pq_single_vault(&*pq_seed, 0, Network::Mainnet)
@@ -832,6 +778,14 @@ mod tests {
         // M6: SSP BIP-48 co-signer derives from a one-way domain-separated 32-byte sub-seed,
         // distinct from both the raw BIP-39 master seed and the PQ vault sub-seed.
         let ssp_seed = hd.derive_ssp_seed();
+        assert_eq!(
+            hex_lower(&*ssp_seed),
+            "aff364d5ac57699036431aacad75f784d3515e80544fd57a0fc4048adaf8ea0b"
+        );
+        assert_eq!(
+            hex_lower(&*hd.derive_fluxnode_identity_key(&[0; 32], 0).unwrap()),
+            "08eaab7173d7d3799bfb5ce688c87fbe0bb52898dbb382d1e68a0ddbfbdc5262"
+        );
         assert_ne!(&ssp_seed[..], &hd.seed[..32]);
         assert_ne!(&ssp_seed[..], &pq_seed[..]);
         let ssp = crate::ssp::SspVaultState::from_seed(&*ssp_seed, None).expect("ssp from hd");

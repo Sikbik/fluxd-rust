@@ -53,6 +53,7 @@ use fluxd_consensus::{
 };
 use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus};
 use fluxd_pow::difficulty::compact_to_u256;
+use fluxd_primitives::address::{base58check_decode, base58check_encode};
 use fluxd_primitives::block::{Block, CURRENT_VERSION, PON_VERSION};
 use fluxd_primitives::hash::{hash160, sha256d};
 use fluxd_primitives::merkleblock::{MerkleBlock, PartialMerkleTree};
@@ -41028,6 +41029,10 @@ mod tests {
         payload.extend_from_slice(&[0xAC, 0x08]);
         payload.extend_from_slice(&key_bytes);
         let encoded = base58check_encode(&payload);
+        assert_eq!(
+            encoded,
+            "ST11JAqKNFz4R5qmmHXZvZqa14U8LBGn1HFz75nndFsUXtEKPidN"
+        );
 
         let decoded = decode_sprout_spending_key(&encoded, Network::Regtest).expect("decode");
         assert_eq!(decoded.to_bytes(), key_bytes);
@@ -42389,96 +42394,6 @@ fn bytes_from_hex(input: &str) -> Option<Vec<u8>> {
         bytes.push(high << 4 | low);
     }
     Some(bytes)
-}
-
-fn base58check_decode(input: &str) -> Result<Vec<u8>, AddressError> {
-    let bytes = base58_decode(input)?;
-    if bytes.len() < 4 {
-        return Err(AddressError::InvalidLength);
-    }
-    let (payload, checksum) = bytes.split_at(bytes.len() - 4);
-    let digest = sha256d(payload);
-    if checksum != &digest[..4] {
-        return Err(AddressError::InvalidChecksum);
-    }
-    Ok(payload.to_vec())
-}
-
-fn base58check_encode(payload: &[u8]) -> String {
-    let mut data = Vec::with_capacity(payload.len() + 4);
-    data.extend_from_slice(payload);
-    let checksum = sha256d(payload);
-    data.extend_from_slice(&checksum[..4]);
-    base58_encode(&data)
-}
-
-fn base58_decode(input: &str) -> Result<Vec<u8>, AddressError> {
-    if input.is_empty() {
-        return Err(AddressError::InvalidLength);
-    }
-    let mut bytes: Vec<u8> = Vec::new();
-    for ch in input.bytes() {
-        let value = base58_value(ch).ok_or(AddressError::InvalidCharacter)? as u32;
-        let mut carry = value;
-        for byte in bytes.iter_mut().rev() {
-            let val = (*byte as u32) * 58 + carry;
-            *byte = (val & 0xff) as u8;
-            carry = val >> 8;
-        }
-        while carry > 0 {
-            bytes.insert(0, (carry & 0xff) as u8);
-            carry >>= 8;
-        }
-    }
-
-    let leading_zeros = input.bytes().take_while(|b| *b == b'1').count();
-    let mut out = vec![0u8; leading_zeros];
-    out.extend_from_slice(&bytes);
-    Ok(out)
-}
-
-fn base58_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    if data.is_empty() {
-        return String::new();
-    }
-
-    let mut digits: Vec<u8> = vec![0u8];
-    for byte in data {
-        let mut carry = *byte as u32;
-        for digit in digits.iter_mut().rev() {
-            let val = (*digit as u32) * 256 + carry;
-            *digit = (val % 58) as u8;
-            carry = val / 58;
-        }
-        while carry > 0 {
-            digits.insert(0, (carry % 58) as u8);
-            carry /= 58;
-        }
-    }
-
-    let leading_zeros = data.iter().take_while(|b| **b == 0).count();
-    let mut out = String::with_capacity(leading_zeros + digits.len());
-    for _ in 0..leading_zeros {
-        out.push('1');
-    }
-    for digit in digits {
-        out.push(ALPHABET[digit as usize] as char);
-    }
-    out
-}
-
-fn base58_value(ch: u8) -> Option<u8> {
-    match ch {
-        b'1' => Some(0),
-        b'2'..=b'9' => Some(ch - b'1'),
-        b'A'..=b'H' => Some(ch - b'A' + 9),
-        b'J'..=b'N' => Some(ch - b'J' + 17),
-        b'P'..=b'Z' => Some(ch - b'P' + 22),
-        b'a'..=b'k' => Some(ch - b'a' + 33),
-        b'm'..=b'z' => Some(ch - b'm' + 44),
-        _ => None,
-    }
 }
 
 fn rpc_ok(id: Value, result: Value) -> Value {

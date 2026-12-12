@@ -37,6 +37,8 @@ use secp256k1::{Message, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::crypto::hmac_sha256;
+
 pub const PQ_VAULT_PREIMAGE_LEN: usize = 32;
 pub const PQ_VAULT_REDEEM_SCRIPT_LEN: usize = 70;
 pub const PQ_MULTISIG_REDEEM_SCRIPT_LEN: usize = 141;
@@ -124,38 +126,6 @@ pub fn pq_vault_address(redeem_script: &[u8], network: Network) -> Result<String
     let spk = pq_vault_script_pubkey(redeem_script);
     script_pubkey_to_address(&spk, network)
         .ok_or_else(|| "failed to encode PQ vault P2SH address".to_string())
-}
-
-/// HMAC-SHA256 for deterministic preimage and key derivation.
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    const BLOCK_SIZE: usize = 64;
-    let mut k_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
-    k_block.zeroize();
-    ipad.zeroize();
-    opad.zeroize();
-    out.into()
 }
 
 fn derive_pq_domain_bytes(master_seed: &[u8], domain: &[u8], index: u32, tweak: u8) -> [u8; 32] {

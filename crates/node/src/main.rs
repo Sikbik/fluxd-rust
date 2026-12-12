@@ -44,6 +44,7 @@ pub mod airgap_qr;
 mod assumeutxo_bg;
 mod cli;
 pub mod coin_control;
+mod crypto;
 pub mod crypto_rng;
 mod dashboard;
 mod db_info;

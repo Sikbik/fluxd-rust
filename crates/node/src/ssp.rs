@@ -27,8 +27,9 @@ use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 use secp256k1::{Message, PublicKey, Scalar, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha512};
 use zeroize::Zeroize;
+
+use crate::crypto::hmac_sha512;
 
 pub const DEFAULT_SSP_RELAY_URL: &str = "https://relay.sspwallet.io";
 pub const SSP_VAULT_FILE_NAME: &str = "ssp_vault.json";
@@ -164,114 +165,28 @@ const OP_CHECKMULTISIG: u8 = 0xae;
 const OP_PUSHDATA1: u8 = 0x4c;
 
 // ---------------------------------------------------------------------------
-// Pure-Rust Base58Check (for BIP 32 xpub and Bitcoin P2PKH walletIdentity)
+// Base58Check for BIP 32 xpub and Bitcoin P2PKH walletIdentity
 // ---------------------------------------------------------------------------
 
-const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-
-pub fn base58check_encode(payload: &[u8]) -> String {
-    let checksum = sha256d(payload);
-    let mut data = Vec::with_capacity(payload.len() + 4);
-    data.extend_from_slice(payload);
-    data.extend_from_slice(&checksum[..4]);
-
-    let leading_zeros = data.iter().take_while(|&&b| b == 0).count();
-    let mut digits: Vec<u8> = Vec::with_capacity(data.len() * 138 / 100 + 1);
-    for &byte in &data {
-        let mut carry = u32::from(byte);
-        for d in &mut digits {
-            carry += u32::from(*d) << 8;
-            *d = (carry % 58) as u8;
-            carry /= 58;
-        }
-        while carry > 0 {
-            digits.push((carry % 58) as u8);
-            carry /= 58;
-        }
-    }
-
-    let mut out = String::with_capacity(leading_zeros + digits.len());
-    for _ in 0..leading_zeros {
-        out.push('1');
-    }
-    for &d in digits.iter().rev() {
-        out.push(BASE58_ALPHABET[d as usize] as char);
-    }
-    out
-}
+pub use fluxd_primitives::address::base58check_encode;
 
 pub fn base58check_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut bytes: Vec<u8> = Vec::new();
-    for ch in input.bytes() {
-        let Some(val) = BASE58_ALPHABET.iter().position(|&c| c == ch) else {
-            return Err("invalid base58 character".to_string());
-        };
-        let mut carry = val as u32;
-        for b in &mut bytes {
-            carry += u32::from(*b) * 58;
-            *b = (carry & 0xff) as u8;
-            carry >>= 8;
-        }
-        while carry > 0 {
-            bytes.push((carry & 0xff) as u8);
-            carry >>= 8;
-        }
-    }
-    let leading_zeros = input.bytes().take_while(|&c| c == b'1').count();
-    let mut full = vec![0u8; leading_zeros];
-    full.extend(bytes.into_iter().rev());
-    if full.len() < 4 {
-        return Err("base58check payload too short".to_string());
-    }
-    let split = full.len() - 4;
-    let payload = &full[..split];
-    let checksum = &full[split..];
-    let expected = sha256d(payload);
-    if checksum != &expected[..4] {
-        return Err("invalid base58check checksum".to_string());
-    }
-    Ok(payload.to_vec())
+    use fluxd_primitives::AddressError;
+
+    fluxd_primitives::address::base58check_decode(input)
+        .map(|payload| payload.to_vec())
+        .map_err(|err| match err {
+            AddressError::InvalidLength => "base58check payload too short".to_string(),
+            AddressError::InvalidChecksum => "invalid base58check checksum".to_string(),
+            AddressError::InvalidCharacter | AddressError::UnknownPrefix => {
+                "invalid base58 character".to_string()
+            }
+        })
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust HMAC-SHA512 + BIP 32 Extended Keys
+// BIP 32 Extended Keys
 // ---------------------------------------------------------------------------
-
-fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
-    const BLOCK_SIZE: usize = 128;
-    let mut k_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha512::digest(key);
-        k_block[..64].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-
-    let mut inner = Sha512::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha512::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let outer_hash = outer.finalize();
-
-    k_block.zeroize();
-    ipad.zeroize();
-    opad.zeroize();
-
-    let mut out = [0u8; 64];
-    out.copy_from_slice(&outer_hash);
-    out
-}
 
 #[derive(Clone)]
 pub struct ExtendedPrivKey {
@@ -1899,6 +1814,31 @@ mod tests {
     use fluxd_consensus::upgrades::{current_epoch_branch_id, UpgradeIndex};
     use fluxd_primitives::outpoint::OutPoint;
     use fluxd_primitives::transaction::{TxIn, TxOut, SAPLING_VERSION_GROUP_ID};
+
+    #[test]
+    fn base58check_leading_zeros_and_errors() {
+        assert_eq!(base58check_encode(&[]), "3QJmnh");
+        assert!(base58check_decode("3QJmnh").unwrap().is_empty());
+        assert_eq!(base58check_encode(&[0, 0, 1]), "11BwW2qR");
+        assert_eq!(base58check_decode("11BwW2qR").unwrap(), [0, 0, 1]);
+        for (encoded, error) in [
+            ("", "base58check payload too short"),
+            ("111", "base58check payload too short"),
+            ("11BwW2qS", "invalid base58check checksum"),
+            ("11BwW2qR ", "invalid base58 character"),
+            ("0", "invalid base58 character"),
+            ("é", "invalid base58 character"),
+        ] {
+            assert_eq!(base58check_decode(encoded).unwrap_err(), error);
+        }
+        for len in [77, 79] {
+            let encoded = base58check_encode(&vec![0; len]);
+            assert_eq!(
+                ExtendedPubKey::from_base58(&encoded).unwrap_err(),
+                format!("invalid xpub length {len} (expected 78)")
+            );
+        }
+    }
 
     #[test]
     fn bip32_matches_official_test_vector_1() {

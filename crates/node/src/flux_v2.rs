@@ -6,13 +6,15 @@
 //! A successful handshake encrypts traffic without authenticating peer identity.
 //! The existing transcript, wire tags and session keys are unchanged.
 
+use aws_lc_rs::hkdf;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use fluxd_primitives::hash::sha256;
 use rand::RngCore;
 use secp256k1::ecdh::SharedSecret;
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::crypto::hmac_sha256;
 
 /// Flux-specific capability on the Flux network. Never advertise Bitcoin's
 /// NODE_P2P_V2 (bit 11) for this transport.
@@ -68,54 +70,12 @@ pub struct DecryptedPacket {
     pub payload: Vec<u8>,
 }
 
-/// Pure-Rust HMAC-SHA256 (RFC 2104) with zeroization of all key pads and intermediate buffers.
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
-    if key.len() > BLOCK_SIZE {
-        let mut hashed = Zeroizing::new(sha256(key));
-        k_block[..32].copy_from_slice(&hashed[..]);
-        hashed.zeroize();
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut k_ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
-    let mut k_opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
-    for i in 0..BLOCK_SIZE {
-        k_ipad[i] ^= k_block[i];
-        k_opad[i] ^= k_block[i];
-    }
-
-    let mut inner_buf = Zeroizing::new(Vec::with_capacity(BLOCK_SIZE + data.len()));
-    inner_buf.extend_from_slice(&k_ipad[..]);
-    inner_buf.extend_from_slice(data);
-    let mut inner_hash = Zeroizing::new(sha256(&inner_buf));
-
-    let mut outer_buf = Zeroizing::new([0u8; BLOCK_SIZE + 32]);
-    outer_buf[..BLOCK_SIZE].copy_from_slice(&k_opad[..]);
-    outer_buf[BLOCK_SIZE..].copy_from_slice(&inner_hash[..]);
-    let out = sha256(&outer_buf[..]);
-
-    k_block.zeroize();
-    k_ipad.zeroize();
-    k_opad.zeroize();
-    inner_buf.zeroize();
-    inner_hash.zeroize();
-    outer_buf.zeroize();
-    out
-}
-
-/// RFC 5869 HKDF-Extract + single-block HKDF-Expand (`L = 32`).
-fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    hmac_sha256(salt, ikm)
-}
-
-fn hkdf_expand_32(prk: &[u8; 32], info: &[u8]) -> [u8; 32] {
-    let mut input = Vec::with_capacity(info.len() + 1);
-    input.extend_from_slice(info);
-    input.push(0x01);
-    hmac_sha256(prk, &input)
+fn hkdf_expand_32(prk: &hkdf::Prk, info: &[u8]) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+    let mut out = Zeroizing::new([0; 32]);
+    prk.expand(&[info], hkdf::HKDF_SHA256)
+        .and_then(|okm| okm.fill(&mut *out))
+        .map_err(|_| "Flux v2 HKDF expansion failed")?;
+    Ok(out)
 }
 
 /// Forward-secret ChaCha20-Poly1305 directional cipher (rekeys every `REKEY_INTERVAL` packets).
@@ -400,16 +360,16 @@ impl FluxV2Handshake {
         salt.extend_from_slice(b"flux_v2_shared_secret");
         salt.extend_from_slice(&self.network_magic);
 
-        let mut prk = Zeroizing::new(hkdf_extract(&salt, &ikm));
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(&ikm);
         ikm.zeroize();
 
-        let init_l = Zeroizing::new(hkdf_expand_32(&prk, b"initiator_L"));
-        let init_p = Zeroizing::new(hkdf_expand_32(&prk, b"initiator_P"));
-        let resp_l = Zeroizing::new(hkdf_expand_32(&prk, b"responder_L"));
-        let resp_p = Zeroizing::new(hkdf_expand_32(&prk, b"responder_P"));
-        let mut garbage_terminators = Zeroizing::new(hkdf_expand_32(&prk, b"garbage_terminators"));
-        let session_id = hkdf_expand_32(&prk, b"session_id");
-        prk.zeroize();
+        let init_l = hkdf_expand_32(&prk, b"initiator_L")?;
+        let init_p = hkdf_expand_32(&prk, b"initiator_P")?;
+        let resp_l = hkdf_expand_32(&prk, b"responder_L")?;
+        let resp_p = hkdf_expand_32(&prk, b"responder_P")?;
+        let mut garbage_terminators = hkdf_expand_32(&prk, b"garbage_terminators")?;
+        let session_id = *hkdf_expand_32(&prk, b"session_id")?;
+        drop(prk);
 
         let mut init_garbage_term = [0u8; GARBAGE_TERMINATOR_LEN];
         let mut resp_garbage_term = [0u8; GARBAGE_TERMINATOR_LEN];
@@ -447,6 +407,72 @@ impl FluxV2Handshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hkdf_sha256_matches_rfc5869_case_1_first_block() {
+        let salt: [u8; 13] = std::array::from_fn(|i| i as u8);
+        let info: [u8; 10] = std::array::from_fn(|i| 0xf0 + i as u8);
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(&[0x0b; 22]);
+        let block = hkdf_expand_32(&prk, &info).unwrap();
+        assert_eq!(
+            format_session_id_hex(&block),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+        );
+    }
+
+    #[test]
+    fn flux_v2_key_schedule_matches_fixed_transcript() {
+        // Fixed secp256k1 scalars 1 and 2 pin all six labels and the first rekey.
+        let handshake = |scalar, role| {
+            let mut secret = [0; 32];
+            secret[31] = scalar;
+            let key = SecretKey::from_slice(&secret).unwrap();
+            FluxV2Handshake {
+                secret,
+                public_key: PublicKey::from_secret_key(&Secp256k1::new(), &key).serialize(),
+                network_magic: [0x24, 0xe9, 0x27, 0x64],
+                role,
+            }
+        };
+        let mut session = handshake(1, Role::Initiator)
+            .complete(&handshake(2, Role::Responder).public_key)
+            .unwrap();
+        assert_eq!(
+            format_session_id_hex(&session.session_id),
+            "9811fcfead1ef17d415348ef4cbf6ffb62952e5a3f43a1bbebab8d5295732e4c"
+        );
+        let mut terminators = [0; 32];
+        terminators[..16].copy_from_slice(&session.send_garbage_terminator);
+        terminators[16..].copy_from_slice(&session.recv_garbage_terminator);
+        assert_eq!(
+            format_session_id_hex(&terminators),
+            "91dff310f948700569395735d36c3d02dd268fbbdf1ba85e23407049ae414200"
+        );
+        assert_eq!(
+            format_session_id_hex(&session.send.length_key),
+            "076d302bb4b3edc91bcfeb884d5ef61e2cb8d7aa24566daefb03f8e6b3564cde"
+        );
+        assert_eq!(
+            format_session_id_hex(&session.send.payload_key),
+            "0badd878e6b4cb91ca987f92e52c32a1979b5dc3c1a73215ecdde3ac3d67d950"
+        );
+        assert_eq!(
+            format_session_id_hex(&session.recv.length_key),
+            "caa5144059e4a646e2dfc939564ce6d5e2ac7d61835aa64ebe48775188fe4d83"
+        );
+        assert_eq!(
+            format_session_id_hex(&session.recv.payload_key),
+            "4024e3f8b6c2fd0ea3c7105994e8ac59194cfeafb3dbe79c521f3db5f8bd2ea3"
+        );
+        assert_eq!(session.send.length_mask(), [0x45, 0x43, 0x90]);
+        session.send.packet_counter = 223;
+        session.send.advance_and_maybe_rekey();
+        assert_eq!(session.send.length_mask(), [0x1f, 0xc3, 0x0b]);
+        assert_eq!(
+            format_session_id_hex(&session.send.payload_key),
+            "aabf57d840718739a812ebdd4be861927eb6d601ce2ba4143bd6b5ad2d324982"
+        );
+    }
 
     #[test]
     fn flux_v2_handshake_rekey_decoy_and_tamper_rejection() {
