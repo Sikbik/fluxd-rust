@@ -298,6 +298,21 @@ impl Record {
 
 pub(super) const MAX_SWEEP_INPUTS: usize = 64;
 
+/// Only retained derivation indices get a persistent warning. A live coin
+/// scan cannot rule out earlier reuse or disclosure, even for a funded vault.
+pub(super) fn recovered_disclosure<'a>(
+    store: &'a mut PqVaultStore,
+    address: &str,
+    indexed: bool,
+) -> Option<&'a VaultSpend> {
+    if indexed {
+        return store.spends.get(address);
+    }
+    let spend = store.spends.entry(address.to_owned()).or_default();
+    spend.exposure_unknown = !spend.preimage_exposed;
+    Some(spend)
+}
+
 /// A single sweep can have at most one funding delta and one spending
 /// delta per input. More history still consumes the derivation index but
 /// cannot establish a single sweep from a seed alone.

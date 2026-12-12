@@ -885,3 +885,51 @@ fn legacy_timelock_rechecks_branch_and_external_alarm_exposure_survives_eviction
     f.chain.store().delete(Column::BlockIndex, &block).unwrap();
     assert_unconfirmed(&f.timelock_row());
 }
+
+#[test]
+fn unindexed_recovery_persists_unknown_disclosure_for_retained_addresses_only() {
+    for options in [ChainStateOptions::standard(), ChainStateOptions::lite()] {
+        let f = Fixture::new(options);
+        // No recorded activity can be recovered from an unindexed UTXO view
+        // for previously spent coins. Keep the warning across a clean reload.
+        let recover = || {
+            rpc_recoverpqvaults(
+                &f.chain,
+                &f.mp,
+                &f.wallet,
+                vec![Value::Null, json!(2), json!(1)],
+                &f.params,
+            )
+            .unwrap()
+        };
+        let summary = recover();
+        assert_eq!(summary["addressIndexEnabled"], false);
+        let rows = summary["vaults"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let mut disk = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+        assert_eq!(disk.spends.len(), rows.len());
+        for row in rows {
+            let address = row["address"].as_str().unwrap();
+            assert!(disk.spends[address].exposure_unknown);
+            assert_eq!(row["exposureUnknown"], true);
+            assert!(row["reuseWarning"]
+                .as_str()
+                .unwrap()
+                .contains("Do not reuse"));
+        }
+        let address = rows[0]["address"].as_str().unwrap();
+        disk.spends.get_mut(address).unwrap().expose(None);
+        disk.save(f.dir.path()).unwrap();
+        let retried = recover();
+        assert_eq!(retried["vaults"][0]["exposureUnknown"], false);
+        assert!(retried["vaults"][0]["reuseWarning"]
+            .as_str()
+            .unwrap()
+            .contains("Preimage exposed"));
+        let row = f.hash_row();
+        assert_eq!(row["preimageExposed"], true);
+        assert_eq!(row["exposureUnknown"], false);
+        assert!(row["spentTxid"].is_null());
+        assert_eq!(row["archived"], false);
+    }
+}

@@ -314,7 +314,7 @@ const PQ_VAULT_MAC_DOMAIN: &[u8] = b"fluxd-pq-vault-mac-v1";
 #[serde(default)]
 pub(crate) struct VaultSpend {
     pub preimage_exposed: bool,
-    /// Indexed recovery stopped before ruling out a historical opening.
+    /// Recovery lacked a complete index or reached the history scan limit.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub exposure_unknown: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]

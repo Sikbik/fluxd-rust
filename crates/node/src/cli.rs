@@ -4,6 +4,8 @@
 //! (`fluxd-rust start`, `fluxd-rust lite`, `fluxd-rust status`, `fluxd-rust stop`,
 //! `fluxd-rust doctor`, `fluxd-rust setup`) while preserving full power-user RPC and flag control.
 
+mod vault_status;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -3536,6 +3538,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         conf + unconf,
                         status_tag
                     );
+                    vault_status::print_warnings(row);
                 }
             }
             return Ok(());
@@ -3689,6 +3692,9 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 green(&format!("{confirmed:.8}")),
                 unconfirmed
             );
+            if let Some(warning) = val["warning"].as_str() {
+                println!("  {}", yellow(&crate::p2p::sanitize_terminal_text(warning)));
+            }
             if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
                 for row in arr {
                     let kind = row
@@ -3716,6 +3722,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         conf + unconf,
                         if unconf > 0.0 { " (unconfirmed)" } else { "" }
                     );
+                    vault_status::print_warnings(row);
                 }
             }
             return Ok(());
@@ -4022,10 +4029,6 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         .and_then(|v| v.as_str())
                         .map(|s| format!(" ({})", crate::p2p::sanitize_terminal_text(s)))
                         .unwrap_or_default();
-                    let status = row
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("locked");
                     let lt = row.get("locktime").and_then(|v| v.as_u64()).unwrap_or(0);
                     let conf = row.get("confirmed").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let unconf = row
@@ -4041,11 +4044,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     } else {
                         format!("lock={lt}")
                     };
-                    let badge = match status {
-                        "spent" => dim("[SPENT]"),
-                        "unlocked_expired" | "unlocked" => red("[EXPIRED/UNLOCKED]"),
-                        _ => yellow("[LOCKED]"),
-                    };
+                    let badge = vault_status::timelock_status(row);
                     let tag = if kind == "clawback" {
                         "CLAWBACK"
                     } else {
@@ -4057,6 +4056,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         lbl,
                         conf + unconf
                     );
+                    vault_status::print_warnings(row);
                     if let Some(warn) = row.get("warning").and_then(|v| v.as_str()) {
                         println!(
                             "    {} {}",
@@ -4148,16 +4148,13 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             println!(
-                "{} ({tracked} tracked vault(s) · {count} mempool alert(s) · {expired_count} expired vault(s))",
-                bold(&cyan("PQ Time-Locked Vault Mempool Alarms"))
+                "{} ({tracked} tracked vault(s) · {count} alert(s) · {expired_count} expired vault(s))",
+                bold(&cyan("Timelock vault alarms"))
             );
+            if let Some(message) = vault_status::scan_status(&val) {
+                println!("  {message}");
+            }
             if let Some(arr) = val.get("alerts").and_then(|v| v.as_array()) {
-                if arr.is_empty() {
-                    println!(
-                        "  {} No pending timelock vault spends detected in mempool.",
-                        green("✓")
-                    );
-                }
                 for alert in arr {
                     let sev = alert
                         .get("severity")
@@ -4177,7 +4174,8 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         "high" => yellow("[HIGH]"),
                         _ => dim("[INFO]"),
                     };
-                    println!("  {sev_badge} {addr} branch={branch} txid={txid}");
+                    let evidence = vault_status::alert_status(alert);
+                    println!("  {sev_badge} {evidence} {addr} branch={branch} txid={txid}");
                     println!("    {msg}");
                 }
             }

@@ -13643,6 +13643,7 @@ pub(crate) struct PqRecoveredVaultRow {
     pub kind: String,
     pub derivation_index: u32,
     pub address: String,
+    pub preimage_exposed: bool,
     pub exposure_unknown: bool,
     pub reuse_warning: Option<&'static str>,
     pub confirmed_zat: i64,
@@ -14450,18 +14451,15 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             total_unconfirmed_zat = total_unconfirmed_zat.saturating_add(bal.unconfirmed_zat);
         }
         redeem_scripts_to_import.push(spec.redeem_script.clone());
+        let tracking =
+            vault_spends::recovered_disclosure(&mut candidate, &spec.address, has_address_index);
         recovered_rows.push(PqRecoveredVaultRow {
             kind: "pq_1of1".to_string(),
             derivation_index: idx,
             address: spec.address.clone(),
-            exposure_unknown: candidate
-                .spends
-                .get(&spec.address)
-                .is_some_and(|s| s.exposure_unknown),
-            reuse_warning: candidate
-                .spends
-                .get(&spec.address)
-                .and_then(|s| s.reuse_warning()),
+            preimage_exposed: tracking.is_some_and(|s| s.preimage_exposed),
+            exposure_unknown: tracking.is_some_and(|s| s.exposure_unknown),
+            reuse_warning: tracking.and_then(|s| s.reuse_warning()),
             confirmed_zat: bal.confirmed_zat,
             unconfirmed_zat: bal.unconfirmed_zat,
             utxo_count: bal.utxo_count,
@@ -14498,18 +14496,15 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             total_unconfirmed_zat = total_unconfirmed_zat.saturating_add(bal.unconfirmed_zat);
         }
         redeem_scripts_to_import.push(spec.redeem_script.clone());
+        let tracking =
+            vault_spends::recovered_disclosure(&mut candidate, &spec.address, has_address_index);
         recovered_rows.push(PqRecoveredVaultRow {
             kind: "pq_2of2_multisig".to_string(),
             derivation_index: idx,
             address: spec.address.clone(),
-            exposure_unknown: candidate
-                .spends
-                .get(&spec.address)
-                .is_some_and(|s| s.exposure_unknown),
-            reuse_warning: candidate
-                .spends
-                .get(&spec.address)
-                .and_then(|s| s.reuse_warning()),
+            preimage_exposed: tracking.is_some_and(|s| s.preimage_exposed),
+            exposure_unknown: tracking.is_some_and(|s| s.exposure_unknown),
+            reuse_warning: tracking.and_then(|s| s.reuse_warning()),
             confirmed_zat: bal.confirmed_zat,
             unconfirmed_zat: bal.unconfirmed_zat,
             utxo_count: bal.utxo_count,
@@ -14669,6 +14664,7 @@ fn rpc_recoverpqvaults<S: fluxd_storage::KeyValueStore>(
                 "kind": row.kind,
                 "derivationIndex": row.derivation_index,
                 "address": row.address,
+                "preimageExposed": row.preimage_exposed,
                 "exposureUnknown": row.exposure_unknown,
                 "reuseWarning": row.reuse_warning,
                 "confirmed": amount_to_value(row.confirmed_zat),
