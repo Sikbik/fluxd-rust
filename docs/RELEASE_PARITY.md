@@ -10,8 +10,10 @@ exercise the same checks with a locally built operator.
 
 The regtest comparison follows both daemons through a competing branch,
 a split coinbase before deterministic payments start at height 100 and
-a transparent payment signed in Rust using its local UTXO. The C++ wallet
-must confirm the exact transaction and amount. Both ledgers must agree at
+a transparent payment signed in Rust using its local UTXO. Both daemons
+accept the transaction. Rust must remove it from the mempool after mining
+and report the exact change. The C++ wallet must confirm the same transaction
+and amount. A Sprout address also checks key display order. Both ledgers must agree at
 height 106, including an independent read of the stopped C++ database.
 The Sapling spend runs separately with real proving parameters. The stock
 v9.1.0 regtest network keeps the Acadia upgrade disabled, so this test
@@ -108,8 +110,9 @@ FLUXD_OLD_BIN_DIR=/path/to/0.4.0 FLUXD_BIN_DIR="$PWD/target/release" \
   unshare -Urn bash -ec 'ip link set lo up; exec python3 -B scripts/test_upgrade.py'
 ```
 
-The drill checks that old indexes stay unavailable until a rebuild and that
-coverage survives a restart. It resumes a pending V3 state verification and
+The drill checks that old indexes stay unavailable until a rebuild. It queries
+the genesis transaction and compact filter before the rebuild, after the
+rebuild and after a restart. It resumes a pending V3 state verification and
 imports the same legacy snapshot with both the file checksum and the old
 state commitment pinned. These checks use regtest genesis. A historical
 database also needs a separate replay.

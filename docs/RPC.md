@@ -724,7 +724,7 @@ Notes:
 
 Notes:
 - Uses Flux network HRPs (mainnet `za`, testnet `ztestacadia`, regtest `zregtestsapling`).
-- In 0.5.0, `diversifiedtransmissionkey` follows the C++ 256-bit display order. Reverse its bytes when reconstructing the raw Sapling address payload. The diversifier stays in payload order.
+- In 0.5.0, Sprout `payingkey` and `transmissionkey`, and Sapling `diversifiedtransmissionkey`, follow the C++ 256-bit display order. Reverse each key separately when reconstructing the raw address payload. The Sapling diversifier stays in payload order.
 - For Sapling addresses, `ismine=true` when the wallet has a spending key for the address, and `iswatchonly=true` when the wallet has an imported viewing key (watch-only) for the address.
 
 ### createmultisig

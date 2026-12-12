@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import test_daemon
-from test_daemon import REGTEST_GENESIS, RegtestCase
+from test_daemon import GENESIS_COINBASE, REGTEST_GENESIS, RegtestCase
 
 
 @unittest.skipUnless(os.environ.get("FLUXD_OLD_BIN_DIR"), "set FLUXD_OLD_BIN_DIR to the 0.4.0 binaries")
@@ -43,6 +43,11 @@ class UpgradeTests(RegtestCase):
             legacy = json.loads(self.cli(name, "gettxoutsetinfo"))
             self.assertEqual(legacy["txouts"], 1)
             self.stop(proc, name)
+        responses = {}
+        checks = {
+            "txindex": ("getrawtransaction", GENESIS_COINBASE, "1"),
+            "blockfilterindex": ("getblockfilter", REGTEST_GENESIS),
+        }
         for stage in ("first", "rebuild", "restart"):
             with self.subTest(stage=stage):
                 rebuild = [f"--reindex-{index}" for index in indexes] if stage == "rebuild" else []
@@ -54,6 +59,23 @@ class UpgradeTests(RegtestCase):
                     expected = stage != "first"
                     self.assertEqual(entry["synced"], expected, index)
                     self.assertEqual(entry["best_block_height"], 0 if expected else -1, index)
+                for index, args in checks.items():
+                    if stage == "first":
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            self.cli(name, *args)
+                        self.assertIn(f"{index} unavailable".encode(), error.exception.stderr)
+                        continue
+                    record = json.loads(self.cli(name, *args))
+                    if index == "txindex":
+                        self.assertEqual(record["txid"], GENESIS_COINBASE)
+                        self.assertEqual(record["blockhash"], REGTEST_GENESIS)
+                    else:
+                        self.assertEqual(len(bytes.fromhex(record["header"])), 32)
+                        self.assertTrue(bytes.fromhex(record["filter"]))
+                    if stage == "rebuild":
+                        responses[index] = record
+                    else:
+                        self.assertEqual(record, responses[index])
                 self.stop(proc, name)
 
     def test_v3_upgrade_and_pinned_snapshot_import(self):

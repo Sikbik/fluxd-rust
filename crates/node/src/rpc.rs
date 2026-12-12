@@ -9435,8 +9435,8 @@ fn rpc_zvalidateaddress(
             "type": "sprout",
             "ismine": false,
             "iswatchonly": false,
-            "payingkey": hex_bytes(&payingkey),
-            "transmissionkey": hex_bytes(&transmissionkey),
+            "payingkey": hash256_to_hex(&payingkey),
+            "transmissionkey": hash256_to_hex(&transmissionkey),
         }));
     }
 
@@ -32209,8 +32209,8 @@ mod tests {
         let (_chainstate, params, data_dir) = setup_regtest_chainstate();
         let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
 
-        let sprout_payingkey = [0x11u8; 32];
-        let sprout_transmissionkey = [0x22u8; 32];
+        let sprout_payingkey: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let sprout_transmissionkey: [u8; 32] = std::array::from_fn(|i| (i + 32) as u8);
         let mut sprout_payload = Vec::new();
         sprout_payload.extend_from_slice(&[0x16, 0xb6]);
         sprout_payload.extend_from_slice(&sprout_payingkey);
@@ -32228,15 +32228,13 @@ mod tests {
         assert_eq!(obj.get("type").and_then(Value::as_str), Some("sprout"));
         assert_eq!(obj.get("ismine").and_then(Value::as_bool), Some(false));
         assert_eq!(obj.get("iswatchonly").and_then(Value::as_bool), Some(false));
-        let expected_payingkey = hex_bytes(&sprout_payingkey);
         assert_eq!(
             obj.get("payingkey").and_then(Value::as_str),
-            Some(expected_payingkey.as_str())
+            Some("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100")
         );
-        let expected_transmissionkey = hex_bytes(&sprout_transmissionkey);
         assert_eq!(
             obj.get("transmissionkey").and_then(Value::as_str),
-            Some(expected_transmissionkey.as_str())
+            Some("3f3e3d3c3b3a393837363534333231302f2e2d2c2b2a29282726252423222120")
         );
 
         let sapling_diversifier: [u8; 11] = std::array::from_fn(|i| i as u8);

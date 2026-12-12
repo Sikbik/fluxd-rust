@@ -129,6 +129,8 @@ class Differential(ReferenceCase):
         self.assertTrue(signed["complete"])
         raw = signed["hex"]
         txid = sha256d(bytes.fromhex(raw))[::-1].hex()
+        self.assertEqual(self.cli("rust", "sendrawtransaction", raw).decode(), txid)
+        self.assertIn(txid, json.loads(self.cli("rust", "getrawmempool")))
         self.assertEqual(cpp("sendrawtransaction", raw).decode(), txid)
         tip, = json.loads(cpp("generate", "1"))
         receipt = json.loads(cpp("gettransaction", txid), parse_float=Decimal)
@@ -139,12 +141,28 @@ class Differential(ReferenceCase):
         block = cpp("getblock", tip, "0").decode()
         self.assertIn(self.cli("rust", "submitblock", block), (b"", b"null"))
         self.assertEqual(self.cli("rust", "getbestblockhash").decode(), tip)
+        self.assertNotIn(txid, json.loads(self.cli("rust", "getrawmempool")))
+        self.assertEqual(Decimal(self.cli("rust", "getbalance").decode()), Decimal("1.2499"))
+        change, = json.loads(self.cli("rust", "listunspent"), parse_float=Decimal)
+        self.assertEqual(change["txid"], txid)
+        self.assertEqual(change["address"], source)
+        self.assertEqual(change["amount"], Decimal("1.2499"))
+        self.assertEqual(change["confirmations"], 1)
         return tip
 
     def test_chain_and_reorg(self):
         rust = self.start("rust", "--no-v2transport", "--tx-peers", "0", "--verify-all-scripts", "--regtest-pon")
         reference, cpp = self.start_cpp("reference")
         self.assert_snapshot(cpp)
+        # Regtest Sprout payload bytes 0..63. Each 256-bit key has its own
+        # display order in the reference RPC.
+        address = ("ztJ1GEq3ss9HyHGpFL7xqGfgjtVQzRLgY8zxw91ngv5QkxCB"
+                   "mdC4JxmQKHmTbX8nvwXfXTw5EvH7xE2dBAFy4QFpRU7fB5b")
+        reference_address = json.loads(cpp("z_validateaddress", address))
+        rust_address = json.loads(self.cli("rust", "z_validateaddress", address))
+        self.assertTrue(reference_address["isvalid"])
+        for field in ("isvalid", "type", "payingkey", "transmissionkey"):
+            self.assertEqual(rust_address[field], reference_address[field], field)
         self.assertEqual(self.cli("rust", "getbestblockhash").decode(), REGTEST_GENESIS)
         # The regtest PoN template pays a fixed address and uses the clock
         # to distinguish branches. Keep all generated times in the past.
