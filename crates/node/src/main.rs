@@ -3608,7 +3608,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         .prepare_header_sync(&params.consensus)
         .map_err(|e| e.to_string())?;
     if discarded > 0 {
-        log_info!("Re-requesting {discarded} legacy compact headers with authenticated ancestry");
+        log_info!("Re-requesting {discarded} legacy headers with authenticated ancestry");
     }
     secondary_indexes::report_readiness(&chainstate)?;
     if chainstate_options.block_filter_index {
@@ -9002,6 +9002,34 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             }
                         }
                     };
+                    if let Some(HeaderBatch::Compact(ready)) = &batch_to_send {
+                        // Provisional intervals never span source connections. Verify
+                        // while the source is known. The writer independently verifies
+                        // every interval again against its own committed prefix.
+                        if let Some(first) = ready
+                            .first()
+                            .and_then(|h| download_state.pending.get(&h.block_hash()))
+                        {
+                            if let Err(err) = run_blocking_inline(|| {
+                                chainstate.check_compact_source(
+                                    ready,
+                                    first.height,
+                                    &params.consensus,
+                                )
+                            }) {
+                                log_warn!(
+                                    "Rejected compact header interval from {peer_addr}: {err}"
+                                );
+                                if matches!(err, ChainStateError::CompactSegmentMismatch) {
+                                    peer_book
+                                        .record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
+                                    addr_book.record_failure(peer_addr);
+                                }
+                                download_state.reset(chainstate.as_ref(), &params)?;
+                                break;
+                            }
+                        }
+                    }
                     if let Some(batch) = batch_to_send {
                         if header_tx.send(batch).await.is_err() {
                             return Ok(());

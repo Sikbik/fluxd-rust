@@ -259,6 +259,8 @@ pub enum ChainStateError {
     ValueOutOfRange,
     CorruptIndex(&'static str),
     InvalidHeader(&'static str),
+    /// A compact transport claim failed, independently of the full block.
+    CompactSegmentMismatch,
 }
 
 impl std::fmt::Display for ChainStateError {
@@ -272,6 +274,9 @@ impl std::fmt::Display for ChainStateError {
             ChainStateError::ValueOutOfRange => write!(f, "value out of range"),
             ChainStateError::CorruptIndex(message) => write!(f, "{message}"),
             ChainStateError::InvalidHeader(message) => write!(f, "{message}"),
+            ChainStateError::CompactSegmentMismatch => {
+                write!(f, "compact header interval commitment mismatch")
+            }
         }
     }
 }
@@ -323,6 +328,7 @@ impl ChainStateError {
     ///   the block header hash.
     pub fn failure_class(&self) -> BlockFailureClass {
         match self {
+            ChainStateError::CompactSegmentMismatch => BlockFailureClass::NonCommitted,
             ChainStateError::Store(_)
             | ChainStateError::FlatFile(_)
             | ChainStateError::CorruptIndex(_)
@@ -1867,6 +1873,16 @@ impl<S: KeyValueStore> ChainState<S> {
         params: &ConsensusParams,
         batch: &mut WriteBatch,
     ) -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
+        self.insert_compact_with_table(headers, params, batch, checkpoints::SEGMENTS)
+    }
+
+    fn insert_compact_with_table(
+        &self,
+        headers: &[CompactBlockHeader],
+        params: &ConsensusParams,
+        batch: &mut WriteBatch,
+        table: &str,
+    ) -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
         if headers.is_empty() {
             return Ok(Vec::new());
         }
@@ -1947,6 +1963,11 @@ impl<S: KeyValueStore> ChainState<S> {
                     }
                     if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
                         active_tip = Some((hash, existing.height));
+                    }
+                    // A legacy blockless row can become authenticated on a
+                    // fresh pass. Persist the new status together with the rest.
+                    if !existing.authenticated_path() {
+                        staged_writes.push((hash, existing.clone(), None));
                     }
                     pending.insert(hash, existing.clone());
                     results.push((hash, existing));
@@ -2066,7 +2087,7 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         // Verify all intervals before mutating the caller's write batch.
-        self.authenticate_compact_headers(&mut results, params)?;
+        self.authenticate_compact_headers(&mut results, params, table)?;
         let mut authenticated = results.iter();
         for (hash, mut entry, raw_header) in staged_writes {
             let (_, checked) = authenticated
