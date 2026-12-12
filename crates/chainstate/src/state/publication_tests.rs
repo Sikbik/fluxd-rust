@@ -25,11 +25,11 @@ enum Fault {
 }
 
 #[derive(Default)]
-struct TestStore {
+pub(super) struct TestStore {
     inner: MemoryStore,
     height_reads: std::sync::atomic::AtomicUsize,
     utxo_reads: AtomicU64,
-    record_reads: AtomicU64,
+    pub(super) record_reads: AtomicU64,
     pause: Mutex<Option<(Pause, Sender<()>, Receiver<()>)>>,
     fault: Mutex<Option<Fault>>,
 }
@@ -140,7 +140,7 @@ impl KeyValueStore for TestStore {
     }
 }
 
-fn test_state<S: KeyValueStore>(store: S) -> (tempfile::TempDir, ChainState<S>) {
+pub(super) fn test_state<S: KeyValueStore>(store: S) -> (tempfile::TempDir, ChainState<S>) {
     let dir = tempfile::tempdir().unwrap();
     let blocks = FlatFileStore::new(dir.path(), 1_000_000).unwrap();
     let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 1_000_000).unwrap();

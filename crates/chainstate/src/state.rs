@@ -8529,6 +8529,7 @@ fn fluxnode_benchmark_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     mod block_windows;
+    mod confirm_reads;
     mod script_scheduling;
 
     use super::*;
