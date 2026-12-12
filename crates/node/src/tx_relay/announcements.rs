@@ -228,20 +228,27 @@ impl TxAnnouncements {
             return Ok(None);
         }
 
-        let mut ids = {
-            let Some(pool) = self.ready_pool(mempool)? else {
-                return Ok(None);
-            };
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            self.collect(&pool, Instant::now(), now_secs)
+        let Some(pool) = self.ready_pool(mempool)? else {
+            return Ok(None);
         };
-        if let Some(ids) = &mut ids {
-            ids.shuffle(&mut rand::thread_rng());
-        }
-        Ok(ids)
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Ok(self.shuffled_batch(pool, Instant::now(), now_secs, &mut rand::thread_rng()))
+    }
+
+    fn shuffled_batch(
+        &mut self,
+        pool: MutexGuard<'_, Mempool>,
+        now: Instant,
+        now_secs: u64,
+        rng: &mut impl Rng,
+    ) -> Option<Vec<Hash256>> {
+        let mut ids = self.collect(&pool, now, now_secs)?;
+        drop(pool);
+        ids.shuffle(rng);
+        Some(ids)
     }
 
     fn eligible(&self, entry: &MempoolEntry) -> bool {

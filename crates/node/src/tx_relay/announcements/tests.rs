@@ -49,7 +49,7 @@ fn entry(n: usize, time: u64, fee: i64) -> MempoolEntry {
 }
 
 fn pool_with(count: usize) -> Mempool {
-    let mut pool = Mempool::new(1024 * 1024);
+    let mut pool = Mempool::new((1024 * 1024).max(count * 250));
     for n in 0..count {
         pool.insert(entry(n, WALL_TIME - MIN_AGE_SECS, 1_000))
             .unwrap();
@@ -210,6 +210,51 @@ fn requests_page_without_restarts_or_echoing_an_overlapping_hint() {
         relay.collect(&pool, relay.deadline(), WALL_TIME),
         Some(vec![])
     );
+}
+
+#[test]
+fn shuffled_batches_preserve_membership_and_do_not_follow_arrival_order() {
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let pool = Mutex::new(pool_with(MAX_BATCH));
+    let mut rng = StdRng::seed_from_u64(42);
+    let now = Instant::now();
+    let arrival: Vec<_> = (0..MAX_BATCH).map(id).collect();
+    let mut previous = arrival.clone();
+    for mut relay in [TxAnnouncements::inbound(), TxAnnouncements::outbound()] {
+        for hash in &arrival {
+            relay.enqueue_at(*hash, now);
+        }
+        let ids = relay
+            .shuffled_batch(
+                pool.lock().unwrap(),
+                now + Duration::from_secs(3),
+                WALL_TIME,
+                &mut rng,
+            )
+            .unwrap();
+        assert_ne!(ids, arrival);
+        assert_ne!(ids, previous);
+        let mut ordered = ids.clone();
+        ordered.sort_unstable();
+        assert_eq!(ordered, arrival);
+        previous = ids;
+    }
+}
+
+#[test]
+fn last_request_page_stops_at_fifty_thousand_even_with_more_entries() {
+    let pool = pool_with(50_003);
+    assert_eq!(pool.size(), 50_003);
+    let last = pool.entries().nth(49_999).unwrap().txid;
+    let mut relay = TxAnnouncements::inbound();
+    relay.request_mempool();
+    relay.request = Some(49_999);
+    assert_eq!(
+        relay.collect(&pool, relay.deadline(), WALL_TIME),
+        Some(vec![last])
+    );
+    assert_eq!(relay.request, None);
 }
 
 #[test]
