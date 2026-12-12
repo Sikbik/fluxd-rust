@@ -1,5 +1,5 @@
-//! Single-use hash-locked P2SH vaults. The legacy `pq` filenames, derivation
-//! domains, RPCs and command names remain stable for existing wallets.
+//! Recovery and signing for legacy hash-locked P2SH vaults. Existing wallets
+//! depend on the original derivation domains and script encodings.
 //!
 //! ## Construction
 //! ```text
@@ -45,7 +45,7 @@ const OP_CHECKSIG: u8 = 0xac;
 const OP_CHECKMULTISIG: u8 = 0xae;
 const OP_PUSHDATA1: u8 = 0x4c;
 
-/// A newly generated single-use Hash Vault (standard P2SH).
+/// A reconstructed single-use Hash Vault (standard P2SH).
 pub struct PqVaultSpec {
     pub address: String,
     pub script_pubkey: Vec<u8>,
@@ -201,13 +201,7 @@ pub fn derive_pq_multisig_vault(
     Ok((spec, sorted_sks))
 }
 
-/// Generates a fresh single-use Hash Vault bound to `pubkey` with a CSPRNG 256-bit preimage.
-pub fn generate_pq_vault(pubkey: &[u8; 33], network: Network) -> Result<PqVaultSpec, String> {
-    let preimage = fluxd_crypto::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()?;
-    generate_pq_vault_with_preimage(pubkey, *preimage, network)
-}
-
-/// Deterministic constructor from an explicit 32-byte preimage (also used by tests).
+/// Reconstructs a legacy vault from its public key and 32-byte preimage.
 pub fn generate_pq_vault_with_preimage(
     pubkey: &[u8; 33],
     preimage: [u8; PQ_VAULT_PREIMAGE_LEN],
@@ -419,18 +413,7 @@ pub fn parse_pq_multisig_redeem_script(script: &[u8]) -> Option<ParsedPqMultisig
     })
 }
 
-/// Generates a fresh 2-of-2 hash-locked multisig Vault with two CSPRNG 256-bit preimages.
-pub fn generate_pq_multisig_vault(
-    pk_a: &[u8; 33],
-    pk_b: &[u8; 33],
-    network: Network,
-) -> Result<PqMultisigVaultSpec, String> {
-    let preimage_a = fluxd_crypto::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()?;
-    let preimage_b = fluxd_crypto::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()?;
-    generate_pq_multisig_vault_with_preimages(pk_a, *preimage_a, pk_b, *preimage_b, network)
-}
-
-/// Deterministic constructor from explicit 32-byte preimages (supports collaborative setup & tests).
+/// Reconstructs a legacy 2-of-2 vault from its public keys and 32-byte preimages.
 pub fn generate_pq_multisig_vault_with_preimages(
     pk_a: &[u8; 33],
     preimage_a: [u8; PQ_VAULT_PREIMAGE_LEN],

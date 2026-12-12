@@ -172,6 +172,27 @@ fn reorg_resumed_trial_defers_conflicts_until_it_really_wins() {
 }
 
 #[test]
+fn reorg_just_inside_depth_limit_can_resume_after_one_disconnect() {
+    let mut f = Fixture::new();
+    let (original, side) = f.long_trial(39, 42);
+    let winner = f.side(*side.last().unwrap(), Vec::new(), true);
+    let first_parent = f.cs.height_hash(138).unwrap().unwrap();
+    f.activation()
+        .run(&|| f.cs.best_block().unwrap().unwrap().hash == first_parent)
+        .unwrap();
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, first_parent);
+    assert_eq!(f.cs.reorg_fallback().unwrap(), Some(original));
+    f.reopen(16_000_000);
+    let outcome = f.activation().run(&|| false).unwrap();
+    assert!(outcome.disconnected && outcome.rejection.is_none());
+    assert_eq!(
+        f.cs.best_block().unwrap().unwrap().hash,
+        winner.header.hash()
+    );
+    assert_eq!(f.cs.reorg_fallback().unwrap(), None);
+}
+
+#[test]
 fn reorg_original_depth_limit_still_applies_after_one_disconnect() {
     let f = Fixture::new();
     let (_, side) = f.long_trial(39, 42);

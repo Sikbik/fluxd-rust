@@ -111,6 +111,7 @@ mod tui_features;
 mod tx_relay;
 #[cfg(feature = "operator")]
 pub mod tx_sim;
+mod upgrade_notice;
 mod verify_chain;
 #[cfg(feature = "operator")]
 mod wallet;
@@ -3440,6 +3441,9 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         } else {
             let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
         }
+        if fusion::is_custom_api(&config.fusion_api_url) {
+            log_warn!("{} {}", fusion::CUSTOM_NOTICE, fusion::SIGNING_NOTICE);
+        }
         let _ = FUSION_API_URL.set(config.fusion_api_url.clone());
 
         let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
@@ -3851,6 +3855,13 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         });
     }
 
+    upgrade_notice::spawn(
+        Arc::clone(&peer_registry),
+        Arc::clone(&chainstate),
+        Arc::clone(&params),
+        Arc::clone(&sync_metrics),
+        shutdown_rx.clone(),
+    );
     spawn_status_logger(
         Arc::clone(&chainstate),
         Arc::clone(&store),

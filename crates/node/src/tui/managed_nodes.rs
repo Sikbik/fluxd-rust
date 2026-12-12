@@ -39,10 +39,12 @@ pub(super) fn draw(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 
 fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
     let theme = th();
-    let route_badge = if state.privacy_mode_active() {
-        "via Tor/SOCKS5 · on-demand"
-    } else {
-        "HTTPS · on-demand"
+    let custom = crate::fusion::is_custom_api(&crate::configured_fusion_api_url());
+    let route_badge = match (custom, state.privacy_mode_active()) {
+        (true, true) => "custom server via Tor/SOCKS5 · on-demand",
+        (true, false) => "custom server · on-demand",
+        (false, true) => "via Tor/SOCKS5 · on-demand",
+        (false, false) => "HTTPS · on-demand",
     };
     let pa_title = format!("Fusion Parallel Assets (PA) · {route_badge}");
     let pa_block = panel_block_accent(&pa_title, theme.brand);
@@ -123,11 +125,17 @@ fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
                 };
                 Line::from(vec![
                     Span::styled("Gross ", style_muted()),
-                    Span::styled(format!("{:.4}", q.total_claim_flux), style_text()),
+                    Span::styled(
+                        crate::fusion::display_amount(q.total_claim_zat),
+                        style_text(),
+                    ),
                     Span::styled("  ·  Fee ", style_muted()),
-                    Span::styled(format!("{:.4}", q.total_fee_flux), style_warn()),
+                    Span::styled(crate::fusion::display_amount(q.total_fee_zat), style_warn()),
                     Span::styled("  ·  Net Native FLUX ", style_muted()),
-                    Span::styled(format!("{:.4} FLUX", q.total_reward_flux), net_style),
+                    Span::styled(
+                        format!("{} FLUX", crate::fusion::display_amount(q.total_reward_zat)),
+                        net_style,
+                    ),
                 ])
             }
         } else {
@@ -206,19 +214,14 @@ fn inventory(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         return;
     }
 
-    let startable = state
-        .managed_fluxnodes
-        .nodes
-        .iter()
-        .filter(|node| node.can_start && node.name.is_some())
-        .count();
+    let startable = state.managed_fluxnodes.startable_nodes().count();
     let start_all = if startable > 0 {
         format!("Start All ({startable}) (A)")
     } else {
         "Start All (A)".to_owned()
     };
     let delegates = format!(
-        "Delegates {}/{} (D)",
+        "Saved delegates {}/{} (D)",
         state.managed_fluxnodes.delegates.len(),
         crate::fluxnode_manager::MAX_NAMED_DELEGATES
     );
@@ -403,12 +406,16 @@ fn selected(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         sanitize_terminal_text(&node.address)
     };
     let key_mode = if node.has_custom_node_key {
-        "custom WIF (sealed)"
+        "custom operator key"
     } else if matches!(
         node.ownership,
         crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
     ) {
-        "auto SSP BIP-48"
+        if node.deterministic_key_supported {
+            "SSP-compatible key"
+        } else {
+            "choose key in Setup"
+        }
     } else if node.deterministic_key_supported {
         "auto HD seed"
     } else {
@@ -419,7 +426,8 @@ fn selected(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             "Press e to name this node and configure its key.".to_string()
         }
         crate::fluxnode_manager::ManagedFluxnodeStatus::Offline if node.can_start => {
-            "Press S to start this node or A to start all eligible nodes.".to_string()
+            let count = node.on_chain_delegates_count.unwrap_or(0);
+            format!("On-chain delegates {count} · S Start · A Start All")
         }
         crate::fluxnode_manager::ManagedFluxnodeStatus::Immature { confirmations } => {
             format!(

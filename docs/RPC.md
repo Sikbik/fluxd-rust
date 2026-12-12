@@ -224,6 +224,9 @@ Joinsplit helper RPCs are implemented for Sprout parity (deprecated on Flux main
 
 ### Fluxnode
 
+- [Managed FluxNodes](#managed-fluxnodes) for wallet-owned collateral, operator keys and delegate updates
+- [Fusion claims](#fusion-claims) for on-demand Parallel Asset rewards
+
 - `createfluxnodekey` / `createzelnodekey`
 - `createdelegatekeypair`
 - `createp2shstarttx <redeemscript_hex> <vpspubkey_hex> <txid> <index> [delegates]`
@@ -373,11 +376,17 @@ Notes:
 
 ### Single-use vault status
 
-`listpqvaults` and `listpqtimelockvaults` report `pendingSpendTxid`, `spentTxid`, `spentHeight`, `spentBlockHash` and `preimageExposed`. Disclosure can be recorded before submission and survives reorgs. Confirmation requires evidence of the actual spender on the active chain. Historical RPC names remain available. The scripts still use ECDSA.
+Use `createpqinheritancevault`, `createpqclawbackvault`, `importpqtimelockvault`, `listpqtimelockvaults` and `spendpqtimelockvault` for timelocks. Running `fluxd-rust pq` lists timelocks.
+
+For existing ordinary Hash Vaults, use `listpqvaults`, `recoverpqvaults`, `spendpqvault` or `spendpqmultisigvault`. The [upgrade guide](UPGRADING.md#single-use-vaults) covers withdrawal and backup. The creation methods `createpqvault` and `createpqmultisigvault`, and the seed replacement method `alignpqtohd`, are retired. `getpqseed` only exports an existing seed. It rejects rotation and forced replacement. On an unencrypted wallet, the explicit export opt-in remains `[false, false, true]`. Keep the response private.
+
+`listpqvaults` and `listpqtimelockvaults` report `pendingSpendTxid`, `spentTxid`, `spentHeight`, `spentBlockHash` and `preimageExposed`. Disclosure can be recorded before submission and survives reorgs. Confirmation requires evidence of the actual spender on the active chain. The scripts still use ECDSA.
 
 Both lists include `attemptHeight`, `reuseWarning` and `spendVerificationPending`. When a previous confirmation cannot be verified locally, the node keeps a locator for a later retry and clears the current confirmation fields. A pending verification does not establish that the funds are still spendable. Each pass schedules up to 4,096 distinct spend heights, including a recent fallback of up to 64 blocks for unanchored records. If the history exceeds this limit, later calls start with deferred records in the same running node. Unconfirmed sweeps without live funding can show pending verification until checked. The scan order resets on restart or when the set of scripts changes. `recoverpqvaults` and `listpqvaults` report `exposureUnknown` when recovery lacks a complete address index or reaches the scan limit. The wallet saves this warning for each recovered address, even when the balance is zero. A known exposure stays recorded. Retire addresses with a reuse warning.
 
-On a clean standard or lite node without a complete address index, recovery can return zero addresses if no live coins are found. Both next indexes then remain zero. Before deriving more addresses, rebuild the address index or pass `pq recover --count N` (RPC `force_count`) to cover all previously derived indexes. A gap limit alone does not retain unused addresses. A saved unknown-history warning can remain after a later scan. `pq balance` flags reuse and incomplete spend verification in the displayed set.
+Use `pq recover --count N` (RPC `force_count`, capped at 500) to search past a gap in a legacy wallet. The count extends the search in both derivation paths. The wallet only retains addresses with a local record, live coins or indexed history. An empty search cannot create a new vault file or replace the saved seed.
+
+On a clean standard or lite node without a complete address index, recovery can return zero addresses if no live coins are found. Rebuild the address index to find spent deposits, or restore the complete wallet backup. A saved unknown-history warning can remain after a later scan. `pq balance` flags reuse and incomplete spend verification in the displayed set.
 
 `checkpqvaultalarms` reports the count of unavailable blocks in `unreadableHeights`. The scan reserves the last 500 blocks for all tracked timelock vaults. `historyLimited` flags a limit on additional index searches or older candidate heights. Repeat the call to check deferred vaults. A single address with more than 4,096 deltas can still have incomplete history. The text output of `pq alarms` distinguishes confirmed spends, pending spends, unverified openings and incomplete scans. Each alert includes `prevoutVerified`. A script opening can disclose a preimage even when the referenced output cannot be verified. Such an alert alone does not prove that the vault was spent.
 
@@ -883,7 +892,7 @@ Notes:
 
 ### sspstatus
 
-`initialized` describes the mobile multisig wallet. Hash vaults are tracked independently. `pqStorePresent` distinguishes absent storage from an empty store. `pqVaultCount` includes all registered vaults, including the `pqArchivedCount` archived or spent entries. Each public row in `pqVaults` includes its `archived` flag. `walletLocked` reports the wallet lock state. An unreadable store returns an error.
+`initialized` describes the mobile multisig wallet. Legacy Hash Vault records are tracked independently. `pqStorePresent` distinguishes absent storage from an empty store. `pqVaultCount` includes all registered vaults, including the `pqArchivedCount` archived or spent entries. Each public row in `pqVaults` includes its `archived` flag. `walletLocked` reports the wallet lock state. An unreadable store returns an error.
 
 ### getblockdeltas
 
@@ -1141,6 +1150,39 @@ Requests disconnect of an active peer connection.
 - Params: `<node>`
 - Result: `null`
 - If the peer is not currently connected, returns `code=-29` (`RPC_CLIENT_NODE_NOT_CONNECTED` in C++).
+
+### Managed FluxNodes
+
+Use `listmanagedfluxnodes` for discovered collateral and `getmanagedfluxnodesetupinfo <name|txid:vout> [reveal]` to inspect the key source and optional `key_advice`. Leave `reveal` off for metadata only.
+
+`setupmanagedfluxnode [txid, vout, name, ip?, key_option?]` keeps a saved key when the fifth argument is omitted. A first SSP setup requires an explicit choice. Use `null` for a missing IP when specifying a key. If the node has yet to see the collateral and no custom key is saved, `key_source` is `unconfigured`. Check `getmanagedfluxnodesetupinfo` after sync before configuring the host.
+
+| Key option | CLI option for `fluxd-rust nodes setup` | Effect |
+|---|---|---|
+| `{"source":"generate"}` | `--generate-key` | Save a new independent operator key as a custom key. Back up the complete wallet bundle. |
+| `{"source":"ssp-bip48"}` | `--use-ssp-key` | Use the compatible identity for SSP collateral. Treat the VPS as a wallet device. |
+| Network WIF string | Prefer the masked field in TUI Setup | Import an existing operator key. Avoid command-line secrets. |
+| `null` | `--clear-key` | Remove the saved custom key and return to the wallet-derived identity. |
+
+The first two options refuse to overwrite a saved custom key. Blank strings are rejected. To clear a key intentionally, use `null` or `--clear-key`. A setup response never contains the private key. Encrypt the wallet before saving a custom key. Changing an operator key requires [coordinating the VPS update](UPGRADING.md#from-050).
+
+`startmanagedfluxnode [name_or_txid_vout, delegates?]` and `startallmanagedfluxnodes [delegates?]` use the same delegate rules when the network supports delegate updates.
+
+| Delegates argument | CLI option | Effect on each started node |
+|---|---|---|
+| Omitted or `null` | Default or `--delegates all` | Use all saved delegates if any. Otherwise preserve the current on-chain list. |
+| Nonempty array | `--delegates Alice,Bob` | Replace the current list with the selected keys. |
+| `[]` | `--delegates none` | Revoke every delegate. |
+
+Both commands accept a saved delegate by name or public key. Only a single start can also use an unsaved compressed public key. An empty name is invalid. The TUI also lets you keep all current on-chain assignments by unchecking every box, even with saved local keys.
+
+### Fusion claims
+
+`fusioncheckpa [address?]` checks one address or the discovered collateral addresses. It returns `fusion_api`, `custom_endpoint` and `signing_notice`. Use the integer `total_claim_zat`, `total_fee_zat` and `total_reward_zat` amounts for decisions. Each quote also reports `total_mining_fees_zat` and `total_swap_fees_zat`. Components round independently. Numeric and decimal string amounts round to the nearest zatoshi, with halves rounded up. The corresponding FLUX numbers are for display.
+
+`fusionclaimpa [address, expected_api?]` signs a server message for a wallet-owned address. Use a dedicated address separate from your FluxOS login. For paired SSP claims, the wallet signs with its local key and includes the FluxID. A custom server requires the exact trusted base URL as the second argument. Verify it independently before signing. Trailing slashes are ignored. An unexpected URL stops the request before signing.
+
+Preview with `fluxd-rust fusion claim <address>`. Review the server, address, fee and reward. Add `--yes` to sign and `--expect-api URL` to approve a trusted custom server. Omitting the address targets all eligible collateral addresses. `fusionclaimhistory` queries prior claims. Its `amount_zat` field is null for missing or unreadable amounts.
 
 ### createfluxnodekey / createzelnodekey
 

@@ -14,6 +14,13 @@ use crate::mempool::Mempool;
 use crate::Backend;
 use crate::Store;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeNotice {
+    NewerPeers,
+    NewerBlock,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct StatsSnapshot {
     pub network: String,
@@ -163,6 +170,9 @@ pub struct StatsSnapshot {
     /// shutdown.
     #[serde(default)]
     pub assumeutxo_mismatch: bool,
+    /// A local advisory code, never an endpoint, peer address or remote message.
+    #[serde(default)]
+    pub upgrade_notice: Option<UpgradeNotice>,
     /// Whether BIP 157/158 compact block filter indexing (`--blockfilterindex`) is enabled.
     #[serde(default)]
     pub block_filter_index_enabled: bool,
@@ -468,6 +478,12 @@ impl StatsSnapshot {
         } else {
             "false"
         });
+        json.push_str(",\"upgrade_notice\":");
+        json.push_str(match self.upgrade_notice {
+            Some(UpgradeNotice::NewerPeers) => "\"newer_peers\"",
+            Some(UpgradeNotice::NewerBlock) => "\"newer_block\"",
+            None => "null",
+        });
         json.push_str(",\"block_filter_index_enabled\":");
         json.push_str(if self.block_filter_index_enabled {
             "true"
@@ -758,6 +774,7 @@ fn push_json_u64_opt(json: &mut String, value: Option<u64>) {
 
 #[derive(Debug, Default)]
 pub struct SyncMetrics {
+    pub(crate) upgrade_notice: Mutex<Option<UpgradeNotice>>,
     download_us: AtomicU64,
     download_blocks: AtomicU64,
     verify_us: AtomicU64,
@@ -1200,6 +1217,9 @@ pub fn snapshot_stats<S: KeyValueStore>(
         assumeutxo_progress,
         assumeutxo_verified,
         assumeutxo_mismatch,
+        upgrade_notice: sync_metrics
+            .and_then(|metrics| metrics.upgrade_notice.lock().ok())
+            .and_then(|notice| *notice),
         block_filter_index_enabled,
         block_filter_index_height,
         electrum_enabled,
@@ -1403,6 +1423,7 @@ mod tests {
     fn stats_snapshot_omits_local_service_binds_and_roundtrips_feature_flags() {
         let snap = StatsSnapshot {
             assumeutxo_mismatch: true,
+            upgrade_notice: Some(UpgradeNotice::NewerBlock),
             block_filter_index_enabled: true,
             block_filter_index_height: Some(2_020_500),
             electrum_enabled: true,
@@ -1429,6 +1450,7 @@ mod tests {
 
         let decoded: StatsSnapshot = serde_json::from_str(&json).expect("decode snapshot json");
         assert!(decoded.assumeutxo_mismatch);
+        assert_eq!(decoded.upgrade_notice, Some(UpgradeNotice::NewerBlock));
         assert!(decoded.block_filter_index_enabled);
         assert_eq!(decoded.block_filter_index_height, Some(2_020_500));
         assert!(decoded.electrum_enabled);

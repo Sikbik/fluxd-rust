@@ -15,7 +15,7 @@ Please include:
 
 Security-critical areas prioritized for immediate response:
 - Block, header, script, PoW, PoN, shielded, and FluxNode consensus validation
-- Wallet encryption, key management, SSP 2-of-2 signing, and single-use P2SH hash vault scripts
+- Wallet encryption, key management, SSP 2-of-2 signing, timelock scripts and legacy vault withdrawals
 - P2P message decoding, resource bounds, and eclipse/DoS defenses
 - RPC authentication, cookie permissions, and bind/allowlist enforcement
 - Storage crash durability and undo/flatfile consistency

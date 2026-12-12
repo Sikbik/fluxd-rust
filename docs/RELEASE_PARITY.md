@@ -18,6 +18,11 @@ must agree at height 106, including an independent read of the stopped C++
 database. Restarting Rust with a selective rebuild checks all five indexes
 against the payment and its chain history.
 
+On Linux, the validator test snapshots the network namespace's TCP listeners
+before startup and checks again at the target height. Existing peer listeners
+are allowed. A new listener fails the test even when the validator protects
+its file descriptors. Run the test in a dedicated loopback namespace.
+
 The comparison also checks Sprout and Sapling address fields, Sapling wallet
 ownership and the decoded fields of a synthetic Sapling v4 transaction.
 The Sapling spend runs separately with real proving parameters. The stock

@@ -1,4 +1,16 @@
-# Upgrading to 0.5.0
+# Upgrading to 0.5.1
+
+## From 0.5.0
+
+No database migration, reindex or automatic identity rotation is required.
+
+- Leave the operator key unchanged when editing a deployed SSP node. The compatible identity remains available. For a new VPS, select a separate key in [Setup](TUI.md#wallet-modes-6wallet). Encrypt the wallet first and save a new [wallet recovery bundle](#wallet-backup-and-restore). A seed alone cannot recover a generated operator key.
+- To switch an existing compatible node to a separate key, schedule a maintenance window. Preserve a backup, generate and save the new identity, back up the updated wallet bundle, and update the operator key on the VPS before the next START. Changing the local key does not update the running VPS. Keep the paired phone backup as well.
+- Check scripts using [managed node setup and start](RPC.md#managed-fluxnodes). New SSP setups need an explicit key choice. With no locally saved delegates, omission now preserves current authorizations. An explicit empty array still clears them.
+- Update both daemon and CLI before claiming Fusion rewards. [Custom servers require URL confirmation](RPC.md#fusion-claims). Checks and history remain read-only.
+- Replace any ordinary Hash Vault creation or seed rotation commands. The wallet shows [Timelocked Vaults](#single-use-vaults) by default and retains recovery for existing deposits.
+
+## From 0.4.0 or earlier
 
 Use a separate staging directory and test recovery first. This release changes the database writer, index coverage, the wallet backup format and peer capability negotiation.
 
@@ -66,9 +78,13 @@ fails to load. Shielded sends still expire 40 blocks after the target height.
 
 ### Single-use vaults
 
-The `pq` RPC names and derivation domains are retained for compatibility. A hash-locked P2SH output commits to its script via HASH160 and spends with ECDSA and the required preimage. Once a signed transaction leaves the wallet, assume disclosure even if the transaction is rejected or reorganized out. Sweep all outputs and retire the address. A deterministic 2-of-2 hash vault derives both keys and both preimages from the same seed. It provides no separation between devices. SSP 2-of-2 uses a separate phone cosigner.
+HASH160 hides the P2SH redeem script at rest. The required preimage adds a spending condition, while ECDSA still authorizes the spend. This gives no post-quantum protection during spending. Once a signed transaction leaves the wallet, assume disclosure even if the transaction is rejected or reorganized out. Sweep all outputs and retire the address. A deterministic 2-of-2 hash vault derives both keys and both preimages from the same seed. It provides no separation between devices. SSP 2-of-2 uses a separate phone cosigner.
 
-The CLI, TUI and offline transaction review use **Hash Vault** and **Time-Locked Vault**. Existing command names, offline JSON type tags, backups and redeem scripts still work. No transfer is needed for the label change.
+Version 0.5.1 retires ordinary 1-of-1 and local 2-of-2 Hash Vault creation. Upgrading leaves the original scripts, offline transaction tags, seeds and wallet files in place. Never delete `pq_vault.json` or `ssp_vault.json` as part of this upgrade.
+
+1. Keep a [complete recovery bundle](#wallet-backup-and-restore). Records with independently generated keys or preimages need those files. A recovery phrase alone cannot restore them.
+2. For missing deterministic records, use `fluxd-rust pq recover` with the original linked HD wallet or pass the original vault seed through `--seed-file <path>` or `--stdin`. Use `--count` to extend the search. Empty slots stay empty. Finding spent deposits on a clean wallet requires a complete address index. Check the [scan limits](RPC.md#single-use-vault-status). Do not enter seed words as command-line arguments.
+3. Check `fluxd-rust pq list --all` after sync. In **Wallet > Timelocked Vaults**, press `k` for **Legacy sweep**, then `u` to include archived entries. Choose an existing vault, press `x` and review the destination, amount and fee before confirming. Keep your backup until you have verified the withdrawal.
 
 An inheritance vault lets the owner spend immediately. The heir can spend once the lock expires, and the owner keeps the same right. No transfer happens automatically. A clawback vault lets the emergency branch spend unspent outputs immediately. The hot branch unlocks at a fixed height set when the vault was created. Later deposits do not reset the delay. Once a spend confirms, the emergency key cannot reverse it.
 

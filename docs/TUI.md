@@ -1,6 +1,6 @@
 # TUI (Terminal UI)
 
-`fluxd-rust` includes an interactive mouse- and keyboard-driven terminal UI for monitoring sync, FluxNode & PoN state, storage health, peers, mempool, wallet and single-use hash vaults, and live logs.
+`fluxd-rust` includes an interactive mouse- and keyboard-driven terminal UI for monitoring sync, FluxNode & PoN state, storage health, peers, mempool, wallet, timelocked vaults and live logs.
 
 ## Launch
 
@@ -92,21 +92,28 @@ The authorization expires after 30 seconds or sooner if you lock the wallet. Res
 
 Transparent keys use Wallet Import Format (WIF). A Sapling extended spending key may control several shielded addresses. Keep a separate backup of imported keys. For a complete wallet file backup, press `W` in Standard.
 
-Export requires an encrypted local wallet with Privacy Mode off and no active integrity alert. Watch-only addresses have no spending key here. On a paired mobile multisig address or a hash vault, `D` explains recovery and `B` opens the existing backup screen. Both mobile signers need separate backups.
+Export requires an encrypted local wallet with Privacy Mode off and no active integrity alert. Watch-only addresses have no spending key here. On a paired mobile multisig address, `D` explains recovery and `B` opens the existing backup screen. Both mobile signers need separate backups.
 
 ## Wallet Modes (`6:Wallet`)
 
 Click a wallet mode or use `[` and `]` to switch.
 
+The Standard view shows addresses, receive codes and recent wallet history before the balance check finishes. **Checking...** means the balance is still unknown. The first check can take longer on a node without a ready address index. You can navigate away during the check.
+
 - **Standard** groups Send (`x`), Receive (`Enter`) and Coin Control (`u`) under Balances. Select an address to see its receive code. On a wide terminal, Copy address and Zoom sit above the code. Press `Esc` to leave Coin Control. Create a transparent address with `n` or a shielded address with `N`. Import a key with `K` or a watch-only address with `i`. Press `T` to switch between addresses and recent transactions. The optional Send memo is public on-chain and limited to 80 bytes.
 - **Security & recovery** in Standard shows the wallet lock and backup status. Use `E` to encrypt or unlock, `L` to lock, `B` for the recovery phrase, `W` for a [wallet recovery bundle](UPGRADING.md#wallet-backup-and-restore) and `R` for recovery.
 - **FluxNodes & PA** lists detected collateral. Select a node to see its status and use its owner address for rewards. Press `e` for setup, `V` for VPS information or `D` for delegates.
-- **Fusion Parallel Assets** lets you check one address at a time, even with no listed nodes. Click the address or press `N` to choose from collateral owners, Standard receive and imported addresses, and paired SSP receive addresses. Use the arrow keys and `Enter`, click a row, or press `n` in the panel to cycle. For an SSP `t3` address, complete pairing and confirm the Flux address in the 2-of-2 Mobile Multisig tab first. Press `s` in the list to jump to the first SSP address. Browsing stays local. Press `F` to check the displayed address, then `C` to review an available claim.
+  - For a new SSP deployment, encrypt the wallet first. In Setup press `Ctrl+G` and save to generate a separate operator key. Back up the wallet bundle. The seed alone cannot restore the key. For an existing SSP-compatible VPS use `Ctrl+L` at first setup. This identity shares wallet key material, so give the host the same protection as the wallet. Editing saved metadata leaves the identity unchanged. A key change requires updating the VPS before START.
+  - Use `S` for one node or `A` for Start All. Review the on-chain count. Leaving every box unchecked preserves existing delegates. Selecting keys replaces each affected list. Confirm a replacement with `Y`. To revoke all, uncheck every box, then press `C` and confirm with `Y`. Press `Esc` to cancel.
+- **Fusion Parallel Assets** lets you check one address at a time, even with no listed nodes. Click the address or press `N` to choose from collateral owners, Standard receive and imported addresses, and paired SSP receive addresses. Use the arrow keys and `Enter`, click a row, or press `n` in the panel to cycle. For an SSP `t3` address, complete pairing and confirm the Flux address in the 2-of-2 Mobile Multisig tab first. Press `s` in the list to jump to the first SSP address. Browsing stays local. Press `F` to check the displayed address, then `C` to review an available claim. Check the complete address and server before pressing `Enter`. A claim signs a message supplied by the server. Use a dedicated address and keep FluxOS login separate. A paired SSP claim includes the FluxID. Privacy Mode and a clipped review prevent submission.
 - **2-of-2 Mobile Multisig (SSP-Compatible)**: BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH compatible with mobile SSP Key apps via the third-party public relay (`https://relay.sspwallet.io`) or the built-in self-hosted relay (`--ssp-relay-server`). Private Step 1 and Step 2 pairing QRs and pairing identifiers (`Wallet ID` and `Paired key`) are hidden by default behind a greyed-out synthetic QR mosaic with a centered `[ Show Pairing QR (v) ]` button; click the button or press `v` to reveal (and `[ Hide (v) ]` or `v` to hide again). Pressing `Enter` while hidden refuses to open the full-size QR popup, and pairing QRs re-hide automatically when switching tabs, switching wallet modes, or enabling Privacy Mode.
-- **Hash Vaults** use single-use P2SH hash locks and ECDSA. Broadcasting reveals the redeem script, public keys and required preimages even if confirmation never arrives. Retire the address after disclosure. A deterministic 2-of-2 vault derives both keys from one seed. SSP instead uses an independent phone cosigner. See [vault recovery](UPGRADING.md#single-use-vaults).
+- **Timelocked Vaults** opens the inheritance and clawback list. The `/timelock` command goes straight there. Select a record to check its countdown, spending branch and alarms. Create vaults with `fluxd-rust pq inheritance-new` or `fluxd-rust pq clawback-new`. Keep the recovery kit.
+- **Legacy sweep** appears only if this wallet has older Hash Vault records. Press `k` to open or leave the withdrawal view. Press `u` to include archived records and `x` to review a sweep. There is no receive QR. Use [legacy recovery](UPGRADING.md#single-use-vaults) if you have only a backup.
 - **Consensus VM Dry-Run Simulator (`m` or `/simulate`)**: Available from the Wallet and Pool tabs; paste raw transaction hex to execute read-only script VM, sigop, locktime, fee, and mempool policy checks without mutating chainstate or broadcasting.
 
-Common keys: `n` / `N` new address or vault, `x` send or sweep, `m` VM dry-run simulator, `k` timelock vaults (in Hash Vaults mode) or cycle QR (in SSP mode), `Enter` QR popup, `c` copy, `o` open in the explorer.
+In any local wallet view, click **E Unlock** or press `E` to unlock without switching views. Use `L` to lock again. An unencrypted wallet offers **E Encrypt**. Attached sessions are read-only.
+
+Use `n` or `N` for a new Standard address, `x` to send or sweep, `m` to test a transaction and `k` to cycle SSP codes. Where a receive address is available, use `Enter` for the QR popup, `c` to copy and `o` for the explorer.
 
 - **Vault sweeps** are locked to the vault that was selected when the form opened. `Enter` moves from the form to a review step that shows the source vault, destination, exact amount, fee, and the single-use burn warning; only `y` (or the `Broadcast sweep` pill) broadcasts.
 - **QR codes** keep a 4-module quiet zone and are only drawn when they fit completely. On a short terminal the pane shows the required size instead of a cropped code.

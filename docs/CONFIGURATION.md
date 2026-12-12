@@ -261,6 +261,8 @@ uses port `26125`. Use `--p2p-addr 127.0.0.1:26126` to bind the regtest port on 
 
 ## Sync and peer behavior
 
+The log and TUI, including attached sessions, show a version advisory if a majority of at least three distinct outbound hosts advertise a newer protocol in two consecutive 30-second samples. A newer block version at the synced active tip also raises the advisory. Check official release notes when you see `UPGRADE?`. Version signals alone cannot identify a hard fork or detect every upgrade. They never change validation, install software or disconnect peers.
+
 - `--p2p-addr IP:PORT` sets the inbound P2P [listener address](#network-selection).
 - `--no-p2p-listen` - disable inbound P2P listener (useful for running multiple local instances).
 - `--tor` - route all outbound P2P through a local Tor SOCKS5 proxy (`127.0.0.1:9050` / `9150`, fail-closed).
@@ -355,6 +357,10 @@ positive counts. Fjall adds both counts to size one shared pool.
 `--verify-queue N` sets the verification queue depth. The default `0` uses
 `--getdata-batch` × `--inflight-per-peer` × `--block-peers` with a minimum
 depth of 64. The calculation treats `--block-peers 0` as one peer.
+
+## Fusion server
+
+The operator build uses `https://fusion.runonflux.io` for on-demand Parallel Asset queries. Set `--fusion-api <URL>` or `fusionapi=<URL>` in `flux.conf` only for a server you trust. Remote endpoints require HTTPS. A non-default URL triggers a startup warning and an [additional check when signing](RPC.md#fusion-claims). Keep claim and FluxOS login addresses separate.
 
 ## RPC
 

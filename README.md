@@ -92,7 +92,7 @@ The node reads compatible directives from `flux.conf`. By default data lives und
 
 `backupwallet` creates a [versioned recovery directory](docs/UPGRADING.md#wallet-backup-and-restore). Keep the whole directory private, including the history files. Restore to an empty location and check recovery before retiring the original.
 
-**Single-use hash-locked P2SH vaults** use ECDSA. The P2SH address commits to the script with a 160-bit hash. Broadcasting a spend reveals the redeem script, public keys and any required preimage, even if the transaction is never confirmed. Never reuse the address. Both keys of a deterministic 2-of-2 hash vault come from one seed. SSP mobile 2-of-2 instead has an independent cosigner and requires a separate phone backup. Legacy command and RPC names retain the `pq` prefix for compatibility.
+**Timelocked Vaults** support inheritance and emergency clawback. The wallet shows the unlock countdown and spend alerts. Use `fluxd-rust pq` to list them. Keep the recovery kit and a full wallet backup. Existing [legacy Hash Vaults](docs/UPGRADING.md#single-use-vaults) can still be recovered and swept. Avoid new deposits to those addresses.
 
 This project is independent of InFlux Technologies Limited.
 
@@ -120,7 +120,7 @@ See [Docker and systemd setup](docs/OPERATIONS.md), the [Dockerfile](Dockerfile)
 | `fluxd-p2p` | Peer messages, Flux v2 transport, service negotiation and SOCKS5 |
 | `fluxd-rpc` | Shared HTTP client and server framing |
 | `fluxd-wallet` | HD keys and mnemonic handling |
-| `fluxd-vaults` | Hash vaults, timelocks and SSP script and signing routines |
+| `fluxd-vaults` | Timelock and SSP scripts, plus legacy vault recovery and signing |
 | `fluxd-cold` | Offline transaction review, signing and QR framing |
 | `fluxd-lightserver` | Electrum and Esplora protocol helpers and request limits |
 | `fluxd-tui` | Terminal graphics and chart rendering |
