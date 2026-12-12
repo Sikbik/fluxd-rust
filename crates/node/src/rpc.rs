@@ -14721,7 +14721,7 @@ fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
                 "spentTxid": v.spent_txid,
                 "spentHeight": tracking.and_then(|s| s.confirmed_height),
                 "spentBlockHash": tracking.and_then(|s| s.confirmed_block_hash.as_deref()),
-                "spendVerificationPending": tracking.is_some_and(|s| s.verification_hint.is_some()),
+                "spendVerificationPending": tracking.is_some_and(|s| s.verification_pending()),
                 "attemptHeight": tracking.and_then(|s| s.attempt_height),
                 "preimageExposed": tracking.is_some_and(|s| s.preimage_exposed),
                 "exposureUnknown": tracking.is_some_and(|s| s.exposure_unknown),
@@ -15794,7 +15794,7 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
                 "spentTxid": v.spent_txid,
                 "spentHeight": tracking.and_then(|s| s.confirmed_height),
                 "spentBlockHash": tracking.and_then(|s| s.confirmed_block_hash.as_deref()),
-                "spendVerificationPending": tracking.is_some_and(|s| s.verification_hint.is_some()),
+                "spendVerificationPending": tracking.is_some_and(|s| s.verification_pending()),
                 "attemptHeight": tracking.and_then(|s| s.attempt_height),
                 "preimageExposed": tracking.is_some_and(|s| s.preimage_exposed),
                 "reuseWarning": tracking.and_then(|s| s.reuse_warning()),
@@ -16542,7 +16542,7 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
         },
     );
     // An active-chain opening takes precedence over a stale mempool copy.
-    let (mut alerts, unreadable_heights) =
+    let (mut alerts, unreadable_heights, history_limited) =
         vault_spends::confirmed_alerts(chainstate, &vaults, network).map_err(map_internal)?;
     let confirmed_keys: HashSet<_> = alerts
         .iter()
@@ -16569,6 +16569,7 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
         "trackedVaults": vaults.len(),
         "mempoolTxCount": mempool_tx_count,
         "unreadableHeights": unreadable_heights,
+        "historyLimited": history_limited,
         "alertCount": alerts.len(),
         "hasHighSeverity": has_high_severity,
         "alerts": alerts,
@@ -17582,7 +17583,7 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
                     "preimageExposed": tracking.is_some_and(|s| s.preimage_exposed),
                     "exposureUnknown": tracking.is_some_and(|s| s.exposure_unknown),
                     "reuseWarning": tracking.and_then(|s| s.reuse_warning()),
-                    "spendVerificationPending": tracking.is_some_and(|s| s.verification_hint.is_some()),
+                    "spendVerificationPending": tracking.is_some_and(|s| s.verification_pending()),
                     "pendingSpendTxid": v.pending_spend_txid,
                 })
             })

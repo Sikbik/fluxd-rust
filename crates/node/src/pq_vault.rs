@@ -331,6 +331,9 @@ pub(crate) struct VaultSpend {
     /// Last proof awaiting revalidation, never a current confirmation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_hint: Option<VaultSpendHint>,
+    /// A bounded scan could not finish checking the wallet's spend history.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scan_deferred: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +352,10 @@ pub(crate) struct VaultInput {
 }
 
 impl VaultSpend {
+    pub(crate) fn verification_pending(&self) -> bool {
+        self.scan_deferred || self.verification_hint.is_some()
+    }
+
     pub(crate) fn reuse_warning(&self) -> Option<&'static str> {
         if self.preimage_exposed {
             Some("Preimage exposed. Do not reuse this vault.")

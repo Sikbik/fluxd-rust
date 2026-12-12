@@ -173,6 +173,7 @@ pub(super) fn record(
         if (pending && r.spent.is_none()) || (!pending && r.spent.as_deref() != Some(txid)) {
             r.tracking.attempted_txid = Some(txid.to_string());
             r.tracking.attempt_height = u32::try_from(tip_height).ok();
+            r.tracking.scan_deferred = false;
             r.tracking.inputs = inputs.to_vec();
             r.clear_confirmation(false);
             if pending {
@@ -540,6 +541,7 @@ fn reconcile<S: KeyValueStore>(
                 .map(|s| input(&s.prevout, s.origin_height))
                 .collect();
         }
+        next.tracking.scan_deferred = scan.limited && !funded && sweep.is_none();
         if let Some(hit) = sweep.filter(|_| !funded) {
             next.confirm(hit);
         } else {
@@ -604,7 +606,7 @@ pub(super) fn confirmed_alerts<S: KeyValueStore>(
     chain: &ChainState<S>,
     vaults: &[crate::pq_timelock::PqTimelockVaultRecord],
     network: Network,
-) -> Result<(Vec<crate::pq_timelock::PqVaultSpendAlert>, usize), String> {
+) -> Result<(Vec<crate::pq_timelock::PqVaultSpendAlert>, usize, bool), String> {
     let mut targets = HashMap::new();
     for v in vaults {
         let t = evidence::Target::new(&v.address, &v.redeem_script_hex, Some(v.kind), network)?;
@@ -635,7 +637,7 @@ pub(super) fn confirmed_alerts<S: KeyValueStore>(
             }
         }
     }
-    Ok((alerts, scan.unreadable_heights))
+    Ok((alerts, scan.unreadable_heights, scan.limited))
 }
 
 /// A second wallet can broadcast either branch. Observing its opening is

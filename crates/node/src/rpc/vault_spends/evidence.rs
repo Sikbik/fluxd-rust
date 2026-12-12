@@ -109,6 +109,7 @@ pub(super) struct Scan {
     pub hits: HashMap<String, Vec<Hit>>,
     pub examined: HashSet<u32>,
     pub unreadable_heights: usize,
+    pub limited: bool,
     #[cfg(test)]
     pub body_reads: usize,
 }
@@ -134,112 +135,7 @@ fn indexed_height<S: KeyValueStore>(chain: &ChainState<S>, id: &Hash256) -> Opti
     (chain.height_hash(height).ok()?? == hash).then_some(height)
 }
 
-fn heights<S: KeyValueStore>(
-    chain: &ChainState<S>,
-    tip: i32,
-    targets: &HashMap<Vec<u8>, Target>,
-    alarms: bool,
-) -> Result<Vec<i32>, String> {
-    let mut anchors = BTreeSet::new();
-    let mut hints = BTreeSet::new();
-    let mut attempts = BTreeSet::new();
-    let mut deltas = 0;
-    let mut searches = 0;
-    let mut discover = false;
-    let address_ready = chain.index_ready(SecondaryIndex::Address);
-    let spent_ready = chain.index_ready(SecondaryIndex::Spent);
-    let tx_ready = chain.index_ready(SecondaryIndex::Tx);
-    for t in targets.values() {
-        if let Some((h, _)) = t.anchor {
-            // Reconciliation already rejected competing active hashes.
-            // A restoring node may not have reached this height yet.
-            if let Ok(h) = i32::try_from(h) {
-                if h > 0 && h <= tip {
-                    anchors.insert(h);
-                    if anchors.len() > MAX_HEIGHTS {
-                        return Err("Too many vault anchors to verify in one scan".into());
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(start) = t.attempt_height.and_then(|h| i32::try_from(h).ok()) {
-            if start > tip {
-                continue;
-            }
-            let end = tip.min(start.saturating_add(ATTEMPT_WINDOW));
-            if start < end {
-                attempts.extend(start + 1..=end);
-                if attempts.len() > MAX_HEIGHTS {
-                    return Err("Too many vault attempt heights to verify in one scan".into());
-                }
-            }
-        }
-        discover = true;
-        if searches == MAX_HEIGHTS || hints.len() >= MAX_HEIGHTS {
-            continue;
-        }
-        searches += 1;
-        if spent_ready {
-            if let Some(op) = t.inputs.keys().next() {
-                if let Some(info) = chain.spent_info(op).map_err(|e| e.to_string())? {
-                    if let Ok(h) = i32::try_from(info.block_height) {
-                        hints.insert(h);
-                        continue;
-                    }
-                }
-            }
-        }
-        if tx_ready {
-            if let Some(h) = t.txid.and_then(|id| indexed_height(chain, &id)) {
-                hints.insert(h);
-                continue;
-            }
-        }
-        if address_ready && deltas < MAX_DELTAS {
-            // Stop the iterator itself instead of collecting an unlimited
-            // address history and truncating it afterwards.
-            let result = chain.for_each_address_delta(&t.script, &mut |d| {
-                deltas += 1;
-                if d.spending && (alarms || !t.inputs.is_empty() || t.txid == Some(d.txid)) {
-                    if let Ok(h) = i32::try_from(d.height) {
-                        hints.insert(h);
-                    }
-                }
-                if deltas == MAX_DELTAS || hints.len() >= MAX_HEIGHTS {
-                    return Err(StoreError::Backend("vault history limit reached".into()));
-                }
-                Ok(())
-            });
-            if deltas < MAX_DELTAS && hints.len() < MAX_HEIGHTS {
-                result.map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    let mut ordered = Vec::new();
-    let mut seen = HashSet::new();
-    let lookback = if alarms {
-        ALARM_LOOKBACK
-    } else if discover {
-        RECENT
-    } else {
-        0
-    };
-    for h in anchors
-        .into_iter()
-        .chain(hints.into_iter().rev())
-        .chain(attempts)
-        .chain((1..=tip).rev().take(lookback as usize))
-    {
-        if h > 0 && h <= tip && seen.insert(h) {
-            if ordered.len() == MAX_HEIGHTS {
-                return Err("Too many vault spend heights to verify in one scan".into());
-            }
-            ordered.push(h);
-        }
-    }
-    Ok(ordered)
-}
+mod plan;
 
 fn active_block<S: KeyValueStore>(
     chain: &ChainState<S>,
@@ -394,12 +290,6 @@ impl Hit {
 type EmptyBlocks = HashSet<(Hash256, Hash256)>;
 static EMPTY_BLOCKS: OnceLock<Mutex<EmptyBlocks>> = OnceLock::new();
 
-fn script_set_key(targets: &HashMap<Vec<u8>, Target>) -> Hash256 {
-    let mut scripts: Vec<_> = targets.keys().map(Vec::as_slice).collect();
-    scripts.sort_unstable();
-    sha256(&scripts.concat())
-}
-
 pub(super) fn find<S: KeyValueStore>(
     chain: &ChainState<S>,
     tip: Option<i32>,
@@ -410,14 +300,14 @@ pub(super) fn find<S: KeyValueStore>(
     let Some(tip) = tip.filter(|_| !targets.is_empty()) else {
         return Ok(scan);
     };
-    let heights = heights(chain, tip, targets, alarms)?;
+    let plan = plan::heights(chain, tip, targets, alarms)?;
+    scan.limited = plan.limited;
     let by_redeem: HashMap<_, _> = targets.values().map(|t| (t.redeem.as_slice(), t)).collect();
-    let key =
-        (alarms || targets.values().any(|t| t.anchor.is_none())).then(|| script_set_key(targets));
+    let key = plan.empty_cache_key;
     let cache = EMPTY_BLOCKS.get_or_init(Mutex::default);
     let mut count = 0;
     let mut complete = 0;
-    for batch in heights.chunks(MAX_HINTS) {
+    for batch in plan.heights.chunks(MAX_HINTS) {
         let mut origins = Origins::default();
         for &height in batch {
             if !alarms && complete == targets.len() {

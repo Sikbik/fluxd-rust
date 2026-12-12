@@ -22095,7 +22095,7 @@ fn draw_pq_details(
         let tracking = state.pq_tracking(&record.address);
         let status = if tracking.is_some_and(|s| s.exposure_unknown) {
             "History incomplete, do not reuse"
-        } else if tracking.is_some_and(|s| s.verification_hint.is_some()) {
+        } else if tracking.is_some_and(|s| s.verification_pending()) {
             "EXPOSED, do not reuse. Spend unverified."
         } else if record.pending_spend_txid.is_some() {
             "EXPOSED, do not reuse. Spend pending."

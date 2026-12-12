@@ -74,6 +74,11 @@ pub(super) fn alert_status(alert: &Value) -> &'static str {
 }
 
 pub(super) fn scan_status(result: &Value) -> Option<String> {
+    if result["historyLimited"] == true {
+        return Some(super::yellow(
+            "Incomplete scan. History limit reached. Repeat to check deferred vaults.",
+        ));
+    }
     match result["unreadableHeights"].as_u64() {
         Some(0) if result["alerts"].as_array().is_some_and(Vec::is_empty) => {
             Some("No openings detected in the mempool or scanned blocks.".into())
@@ -135,6 +140,10 @@ mod tests {
             alert_status(&json!({"prevoutVerified":true,"confirmed":true})),
             "Confirmed spend."
         );
+        let limited = json!({"unreadableHeights":0, "historyLimited":true, "alerts":[]});
+        assert!(scan_status(&limited)
+            .unwrap()
+            .contains("History limit reached"));
         let row = json!({"unreadableHeights":17,"alerts":[]});
         let warning = scan_status(&row).unwrap();
         assert!(warning.contains("17"));

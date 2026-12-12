@@ -202,7 +202,7 @@ fn build_timelock_row(
         spent_branch: vault.spent_branch,
         preimage_exposed: active_alert.is_some() || tracking.is_some_and(|s| s.preimage_exposed),
         pending_spend: vault.pending_spend_txid.is_some(),
-        verification_pending: tracking.is_some_and(|s| s.verification_hint.is_some()),
+        verification_pending: tracking.is_some_and(|s| s.verification_pending()),
         active_alert,
         redeem_script_len: vault.redeem_script_hex.len() / 2,
     }

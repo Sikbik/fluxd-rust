@@ -323,7 +323,7 @@ fn clean_machine_restores_locked_wallet_all_sidecars_and_rotation_history() {
     let pq_bytes = Zeroizing::new(fs::read_to_string(dest.join(PQ_VAULT_FILE_NAME)).unwrap());
     let tl_bytes =
         Zeroizing::new(fs::read_to_string(dest.join(PQ_TIMELOCK_VAULTS_FILE_NAME)).unwrap());
-    let seed_hex = Zeroizing::new(hex_encode(&*pq_seed));
+    let seed_hex = Zeroizing::new(hex_encode(&pq_seed));
     assert!(!pq_bytes.contains(seed_hex.as_str()));
     for opening in openings.iter() {
         assert!(!pq_bytes.contains(opening));

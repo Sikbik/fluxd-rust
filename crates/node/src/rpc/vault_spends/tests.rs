@@ -6,8 +6,8 @@ use fluxd_chainstate::state::ChainStateOptions;
 use fluxd_storage::memory::MemoryStore;
 use fluxd_storage::Column;
 
-struct Fixture {
-    chain: ChainState<MemoryStore>,
+pub(super) struct Fixture {
+    pub(super) chain: ChainState<MemoryStore>,
     params: ChainParams,
     wallet: Mutex<Wallet>,
     mp: Mutex<Mempool>,
@@ -16,7 +16,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(options: ChainStateOptions) -> Self {
+    pub(super) fn new(options: ChainStateOptions) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let blocks = dir.path().join("blocks");
         let chain = ChainState::new_with_utxo_cache_capacity_and_options(
@@ -763,6 +763,7 @@ fn external_branch_spend_alarms_after_undo_expiry_without_indexes() {
     store.delete(Column::BlockIndex, &block).unwrap();
     let partial = alarms();
     assert_eq!(partial["unreadableHeights"], 1);
+    assert_eq!(partial["historyLimited"], false);
     assert_eq!(partial["alertCount"], 0);
     assert_eq!(f.timelock_row()["preimageExposed"], false);
     store
