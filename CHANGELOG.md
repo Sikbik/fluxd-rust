@@ -16,6 +16,7 @@ Version 0.4.0 makes the terminal easier to navigate on laptops and wide displays
 
 ### Fixed
 
+- In FluxNodes & PA, click the address or press `N` to choose a Standard or paired SSP address even when no nodes are listed. Selecting a node also selects its collateral address. Press `F` to check rewards for that address.
 - Selecting a visible wallet row keeps it under the pointer. Resizing the terminal avoids a second clear.
 - The Send form shows the public memo warning and byte count together. Privacy Mode also masks the source balance.
 - The command palette keeps an unmatched search open for corrections. In the local node, `/quit` asks for confirmation before shutdown.

@@ -1,3 +1,4 @@
+mod fusion_addresses;
 mod graphics;
 mod managed_nodes;
 mod navigation;
@@ -2115,7 +2116,9 @@ enum UiButtonAction {
     FluxnodeInfoCopyRedeem,
     FluxnodeCheckPa,
     FluxnodeOpenFusionClaim,
-    FluxnodeNextPaAddr,
+    FusionOpenAddresses,
+    FusionJumpToSsp,
+    FusionSelectAddress(usize),
     FluxnodeSubmitFusionClaim,
     /// Close whichever modal layer is on top.
     ModalClose,
@@ -2167,6 +2170,7 @@ enum ScrollTarget {
     SspAddresses,
     PqVaults,
     FluxNodes,
+    FusionAddresses,
     SetupDataSets,
     Palette,
     Help,
@@ -2990,6 +2994,7 @@ fn execute_ui_click(
                 state.managed_fluxnode_selected = index;
                 let txid = node.txid.clone();
                 let outpoint = node.outpoint_str();
+                state.follow_fluxnode_owner();
                 if link_click {
                     explorer_feedback(state, &explorer_tx_url(&txid));
                 } else {
@@ -3038,7 +3043,9 @@ fn execute_ui_click(
         }
         UiButtonAction::FluxnodeCheckPa => spawn_fusion_pa_check(state),
         UiButtonAction::FluxnodeOpenFusionClaim => open_fusion_claim_modal(state),
-        UiButtonAction::FluxnodeNextPaAddr => tui_fusion_cycle_address(state),
+        UiButtonAction::FusionOpenAddresses => state.open_fusion_addresses(),
+        UiButtonAction::FusionJumpToSsp => state.jump_to_ssp_address(),
+        UiButtonAction::FusionSelectAddress(index) => state.select_fusion_address(index, true),
         UiButtonAction::FluxnodeSubmitFusionClaim => spawn_fusion_pa_claim(state, wallet_ops),
         UiButtonAction::ModalClose => state.close_top_layer(),
         UiButtonAction::ModalSubmit => modal_submit(state, wallet_ops),
@@ -3578,6 +3585,9 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         Some(WalletModal::FluxnodeDelegates) => submit_fluxnode_delegate_add(state, wallet_ops),
         Some(WalletModal::FluxnodeInfo) => tui_fluxnode_info_toggle_reveal(state),
         Some(WalletModal::FluxnodeDeleteConfirm) => confirm_fluxnode_delete(state, wallet_ops),
+        Some(WalletModal::FusionAddress) => {
+            state.select_fusion_address(state.fusion_addresses.cursor, true)
+        }
         Some(WalletModal::FusionClaim) => spawn_fusion_pa_claim(state, wallet_ops),
         None => {}
     }
@@ -5211,7 +5221,7 @@ fn drain_fusion_async_events(state: &mut TuiState) -> bool {
         match evt {
             FusionAsyncEvent::QuoteLoaded { address, quote } => {
                 // L2: Drop stale quote if user cycled to another address while request was in flight.
-                if current_addr.as_deref() != Some(address.as_str()) {
+                if current_addr.as_deref() != Some(address.as_str()) || quote.address != address {
                     continue;
                 }
                 let net_str = format!("{:.4}", quote.total_reward_flux);
@@ -5235,7 +5245,11 @@ fn drain_fusion_async_events(state: &mut TuiState) -> bool {
                 }
                 let clean = crate::p2p::sanitize_terminal_text(&error);
                 state.fusion_pa_error = Some(clean.clone());
-                state.toast(ToastTone::Error, format!("Fusion check failed: {clean}"));
+                if state.privacy_mode {
+                    state.toast(ToastTone::Error, "Fusion check failed. Details hidden.");
+                } else {
+                    state.toast(ToastTone::Error, format!("Fusion check failed: {clean}"));
+                }
             }
             FusionAsyncEvent::ClaimSucceeded { address, result } => {
                 let txid = crate::p2p::sanitize_terminal_text(&result.txid);
@@ -5262,7 +5276,11 @@ fn drain_fusion_async_events(state: &mut TuiState) -> bool {
                 if current_addr.as_deref() == Some(address.as_str()) {
                     state.fusion_pa_error = Some(clean.clone());
                 }
-                state.toast(ToastTone::Error, format!("Fusion claim failed: {clean}"));
+                if state.privacy_mode {
+                    state.toast(ToastTone::Error, "Fusion claim failed. Details hidden.");
+                } else {
+                    state.toast(ToastTone::Error, format!("Fusion claim failed: {clean}"));
+                }
             }
         }
     }
@@ -5290,15 +5308,7 @@ fn tui_fluxnode_refresh(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
         ops.chain_params,
         &state.data_dir,
     ) {
-        Ok(snap) => {
-            state.managed_fluxnodes = snap;
-            state.fluxnode_move_selection(0);
-            if !state.managed_fluxnodes.claimable_addresses.is_empty() {
-                state.fusion_pa_addr_index %= state.managed_fluxnodes.claimable_addresses.len();
-            } else {
-                state.fusion_pa_addr_index = 0;
-            }
-        }
+        Ok(snap) => state.update_managed_fluxnodes(snap),
         Err(err) => {
             state.toast(ToastTone::Error, format!("FluxNode refresh failed: {err}"));
         }
@@ -5816,42 +5826,32 @@ fn confirm_fluxnode_delete(state: &mut TuiState, wallet_ops: Option<&InProcessWa
 }
 
 fn tui_fusion_cycle_address(state: &mut TuiState) {
-    let count = state.managed_fluxnodes.claimable_addresses.len();
+    let count = state.fusion_addresses.rows.len();
     if count <= 1 {
+        state.open_fusion_addresses();
         return;
     }
-    state.fusion_pa_addr_index = (state.fusion_pa_addr_index + 1) % count;
-    state.fusion_pa_quote = None;
-    state.fusion_pa_error = None;
-    state.fusion_last_claim_txid = None;
+    state.select_fusion_address((state.fusion_addresses.selected + 1) % count, true);
 }
 
 fn spawn_fusion_pa_check(state: &mut TuiState) {
-    if state.fusion_pa_inflight {
+    if state.is_remote || state.fusion_pa_inflight {
         return;
     }
-    let Some((addr, _label, is_ssp)) = state.active_fusion_pa_address() else {
-        state.toast(
-            ToastTone::Warning,
-            "No transparent Standard (t1) or SSP (t3) address found to check.",
-        );
-        return;
-    };
-    // M5/M7: Attach SSP `fluxid` header ONLY when checking a paired SSP `t3...` address.
-    let flux_id = if is_ssp {
-        state
-            .ssp_vault
-            .as_ref()
-            .filter(|v| v.is_paired_flux())
-            .and_then(|v| v.external_flux_id().ok())
-    } else {
-        None
+    let (addr, flux_id) = match state.fusion_check_target() {
+        Ok(target) => target,
+        Err(message) => {
+            state.toast(ToastTone::Warning, message);
+            return;
+        }
     };
     let network = state.network;
     let base_url = crate::configured_fusion_api_url();
     let proxy_cfg = crate::fusion::FusionProxyConfig::from_runtime();
     let tx = state.fusion_tx.clone();
     state.fusion_pa_inflight = true;
+    state.fusion_pa_quote = None;
+    state.fusion_last_claim_txid = None;
     state.fusion_pa_error = None;
     std::thread::spawn(move || {
         let evt = match crate::fusion::check_pa_available(
@@ -5875,7 +5875,7 @@ fn spawn_fusion_pa_check(state: &mut TuiState) {
 }
 
 fn open_fusion_claim_modal(state: &mut TuiState) {
-    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+    if state.is_remote || state.fusion_pa_inflight {
         return;
     }
     let Some((addr, _, _)) = state.active_fusion_pa_address() else {
@@ -5885,19 +5885,24 @@ fn open_fusion_claim_modal(state: &mut TuiState) {
         );
         return;
     };
-    state.wallet_modal = Some(WalletModal::FusionClaim);
-    let has_matching_quote = state
+    if !state
         .fusion_pa_quote
         .as_ref()
-        .is_some_and(|q| q.address == addr);
-    if !has_matching_quote && !state.fusion_pa_inflight {
-        state.fusion_pa_quote = None;
-        spawn_fusion_pa_check(state);
+        .is_some_and(|q| q.address == addr && q.is_claimable())
+    {
+        state.toast(
+            ToastTone::Warning,
+            "Press F to check for rewards before claiming.",
+        );
+        return;
+    }
+    if ensure_wallet_unlocked_for_fluxnode_op(state) {
+        state.wallet_modal = Some(WalletModal::FusionClaim);
     }
 }
 
 fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    if state.fusion_pa_inflight {
+    if state.fusion_pa_inflight || state.wallet_modal != Some(WalletModal::FusionClaim) {
         return;
     }
     if !ensure_wallet_unlocked_for_fluxnode_op(state) {
@@ -5919,7 +5924,7 @@ fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWall
     if !quote_ready {
         state.toast(
             ToastTone::Warning,
-            "No claimable PA balance loaded for this address — press 'r' to check Fusion first.",
+            "Press r to check this address for rewards before claiming.",
         );
         return;
     }
@@ -5931,6 +5936,7 @@ fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWall
     let tx = state.fusion_tx.clone();
     state.fusion_pa_inflight = true;
     state.fusion_pa_error = None;
+    state.fusion_pa_quote = None;
     std::thread::spawn(move || {
         let evt = match crate::fusion::claim_pa_native_flux(
             wallet_arc.as_ref(),
@@ -7688,6 +7694,7 @@ enum WalletModal {
     FluxnodeDelegates,
     FluxnodeInfo,
     FluxnodeDeleteConfirm,
+    FusionAddress,
     FusionClaim,
 }
 
@@ -9417,7 +9424,7 @@ struct TuiState {
     fluxnode_delegates_form: FluxnodeDelegatesForm,
     fluxnode_info_state: FluxnodeInfoState,
     fluxnode_delete_confirm: Option<FluxnodeDeleteConfirmState>,
-    fusion_pa_addr_index: usize,
+    fusion_addresses: fusion_addresses::FusionAddresses,
     fusion_pa_quote: Option<crate::fusion::FusionPaQuote>,
     fusion_pa_inflight: bool,
     fusion_pa_error: Option<String>,
@@ -9602,7 +9609,7 @@ impl TuiState {
             fluxnode_delegates_form: FluxnodeDelegatesForm::default(),
             fluxnode_info_state: FluxnodeInfoState::default(),
             fluxnode_delete_confirm: None,
-            fusion_pa_addr_index: 0,
+            fusion_addresses: fusion_addresses::FusionAddresses::default(),
             fusion_pa_quote: None,
             fusion_pa_inflight: false,
             fusion_pa_error: None,
@@ -9821,6 +9828,7 @@ impl TuiState {
             | Layer::Wallet(WalletModal::FluxnodeStart)
             | Layer::Wallet(WalletModal::FluxnodeInfo)
             | Layer::Wallet(WalletModal::FluxnodeDeleteConfirm)
+            | Layer::Wallet(WalletModal::FusionAddress)
             | Layer::Wallet(WalletModal::FusionClaim)
             | Layer::Qr
             | Layer::Help => None,
@@ -10471,6 +10479,9 @@ impl TuiState {
         }
         self.close_qr_popup();
         self.reload_ssp_vault();
+        if mode == WalletMode::FluxNodes && !self.is_remote {
+            self.refresh_fusion_addresses();
+        }
     }
 
     fn visible_pq_vault_indices(&self) -> Vec<usize> {
@@ -11144,36 +11155,13 @@ impl TuiState {
         let max = (len - 1) as isize;
         self.managed_fluxnode_selected =
             (self.managed_fluxnode_selected as isize + delta).clamp(0, max) as usize;
+        self.follow_fluxnode_owner();
     }
 
     fn selected_managed_fluxnode(&self) -> Option<&crate::fluxnode_manager::DiscoveredFluxnode> {
         self.managed_fluxnodes
             .nodes
             .get(self.managed_fluxnode_selected)
-    }
-
-    /// Returns `(address, label, is_ssp_multisig)` for the currently selected Fusion PA address.
-    fn active_fusion_pa_address(&self) -> Option<(String, String, bool)> {
-        let candidates = &self.managed_fluxnodes.claimable_addresses;
-        if !candidates.is_empty() {
-            let idx = self.fusion_pa_addr_index % candidates.len();
-            let c = &candidates[idx];
-            let is_ssp = matches!(
-                c.ownership,
-                crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
-            );
-            return Some((c.address.clone(), c.label.clone(), is_ssp));
-        }
-        // Fallback: first spendable transparent receive address in standard wallet.
-        self.wallet_addresses
-            .iter()
-            .find(|row| {
-                matches!(
-                    row.kind,
-                    WalletAddressKind::TransparentReceive | WalletAddressKind::TransparentImported
-                )
-            })
-            .map(|row| (row.address.clone(), "Standard (t1)".to_string(), false))
     }
 
     fn update_wallet_addresses(&mut self, addresses: Vec<WalletAddressRow>) {
@@ -11922,18 +11910,6 @@ pub fn run_tui(
                             .pq_timelock_selected
                             .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
                     }
-                    if state.wallet_mode == WalletMode::FluxNodes {
-                        if let Ok(snap) = crate::fluxnode_manager::discover_managed_fluxnodes(
-                            runtime.chainstate.as_ref(),
-                            runtime.mempool.as_ref(),
-                            runtime.wallet.as_ref(),
-                            chain_params.as_ref(),
-                            &state.data_dir,
-                        ) {
-                            state.managed_fluxnodes = snap;
-                            state.fluxnode_move_selection(0);
-                        }
-                    }
                     match refresh_wallet_details(
                         runtime.chainstate.as_ref(),
                         runtime.mempool.as_ref(),
@@ -12027,6 +12003,17 @@ pub fn run_tui(
                             state.wallet_utxos.clear();
                             state.wallet_utxo_health = UtxoHealthReport::default();
                             state.wallet_detail_error = Some(err);
+                        }
+                    }
+                    if state.wallet_mode == WalletMode::FluxNodes {
+                        if let Ok(snap) = crate::fluxnode_manager::discover_managed_fluxnodes(
+                            runtime.chainstate.as_ref(),
+                            runtime.mempool.as_ref(),
+                            runtime.wallet.as_ref(),
+                            chain_params.as_ref(),
+                            &state.data_dir,
+                        ) {
+                            state.update_managed_fluxnodes(snap);
                         }
                     }
                 } else {
@@ -13580,14 +13567,16 @@ fn handle_wallet_modal_key(
         return;
     }
 
+    if modal == WalletModal::FusionAddress {
+        fusion_addresses::handle_key(state, key.code);
+        return;
+    }
+
     if modal == WalletModal::FusionClaim {
         match key.code {
             KeyCode::Esc => state.close_top_layer(),
             KeyCode::Char('r') | KeyCode::Char('R') => spawn_fusion_pa_check(state),
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                tui_fusion_cycle_address(state);
-                spawn_fusion_pa_check(state);
-            }
+            KeyCode::Char('n') | KeyCode::Char('N') => state.open_fusion_addresses(),
             KeyCode::Enter => spawn_fusion_pa_claim(state, wallet_ops),
             _ => {}
         }
@@ -14217,7 +14206,7 @@ fn handle_base_key(
                     WalletMode::Standard => tui_wallet_new_sapling(state, wallet_ops)?,
                     WalletMode::SspMultisig => tui_ssp_poll_relay(state, wallet_ops),
                     WalletMode::PqVault => tui_pq_create_multisig(state, wallet_ops),
-                    WalletMode::FluxNodes => {}
+                    WalletMode::FluxNodes => state.open_fusion_addresses(),
                 }
             }
         }
@@ -14387,6 +14376,7 @@ fn apply_scroll(state: &mut TuiState, target: ScrollTarget, up: bool) {
         ScrollTarget::SspAddresses => state.ssp_move_selection(step),
         ScrollTarget::PqVaults => state.pq_move_selection(step),
         ScrollTarget::FluxNodes => state.fluxnode_move_selection(step),
+        ScrollTarget::FusionAddresses => state.move_fusion_cursor(step),
         ScrollTarget::SetupDataSets => {
             if let Some(setup) = state.setup.as_mut() {
                 setup.move_data_set(step as i32);
@@ -14852,6 +14842,7 @@ fn draw_frame(
         Layer::Wallet(WalletModal::FluxnodeDeleteConfirm) => {
             draw_wallet_fluxnode_delete_confirm_modal(frame, state)
         }
+        Layer::Wallet(WalletModal::FusionAddress) => fusion_addresses::draw(frame, state),
         Layer::Wallet(WalletModal::FusionClaim) => draw_wallet_fusion_claim_modal(frame, state),
     }
 
@@ -15241,7 +15232,8 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("D  V", "Delegates / VPS info"),
             ("X Del", "Remove saved node"),
             ("F  C", "Check / Claim PA"),
-            ("n  r", "Next PA / refresh"),
+            ("n  N", "Next / choose PA address"),
+            ("r", "Refresh nodes"),
         ],
     ),
     (
@@ -25668,7 +25660,12 @@ fn draw_wallet_fusion_claim_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             vec![Span::styled(shown_txid, style_accent())],
         ));
     } else if let Some(err) = state.fusion_pa_error.as_ref() {
-        stack.push(modal_note(&format!("✗ {err}"), body_w, style_error()));
+        let message = if state.privacy_mode {
+            "Fusion request failed. Details hidden.".to_string()
+        } else {
+            sanitize_terminal_text(err)
+        };
+        stack.push(modal_note(&message, body_w, style_error()));
     } else if let Some(q) = state
         .fusion_pa_quote
         .as_ref()
@@ -25767,7 +25764,7 @@ fn draw_wallet_fusion_claim_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ),
             ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
-        "n cycles address",
+        "N choose address",
     );
 }
 
@@ -26607,6 +26604,7 @@ fn log_level_style(level: logging::Level) -> Style {
 
 #[cfg(test)]
 mod tests {
+    mod fusion_addresses;
     mod layout;
     use super::*;
     use ratatui::backend::TestBackend;
@@ -31862,6 +31860,7 @@ mod tests {
                 label: "SSP · Nimbus-SSP".to_string(),
             }],
         };
+        h.state.refresh_fusion_addresses();
         h.state.fusion_pa_quote = Some(crate::fusion::FusionPaQuote {
             address: "t3TestSspMultisigAddr22222222222222".to_string(),
             total_claim_flux: 25.5,
