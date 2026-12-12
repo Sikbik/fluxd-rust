@@ -21,11 +21,10 @@ def sha256d(data):
     return hashlib.sha256(hashlib.sha256(data).digest()).digest()
 
 
-class Differential(RegtestCase):
+class ReferenceCase(RegtestCase):
     def setUp(self):
         super().setUp()
         self.cpp_bin = Path(os.environ["FLUX_CPP_BIN_DIR"]).resolve()
-        self.reader = Path(os.environ["FLUX_CPP_UTXO_READER"]).resolve()
         params = Path(os.environ["FLUXD_PARAMS_DIR"]).resolve(strict=True)
         (self.root / ".zcash-params").symlink_to(params, target_is_directory=True)
 
@@ -71,6 +70,8 @@ class Differential(RegtestCase):
             return proc, call
         self.fail("C++ regtest did not become ready")
 
+
+class Differential(ReferenceCase):
     def assert_snapshot(self, cpp):
         cpp_chain = json.loads(cpp("getblockchaininfo"))
         rust_chain = json.loads(self.cli("rust", "getblockchaininfo"))
@@ -215,7 +216,7 @@ class Differential(RegtestCase):
         (self.root / "cpp.json").write_bytes(cpp_info)
         (self.root / "rust.json").write_bytes(rust_info)
         subprocess.run([sys.executable, "-B", Path(__file__).with_name("cpp_utxo_commitment.py"),
-                        "--reader", self.reader,
+                        "--reader", Path(os.environ["FLUX_CPP_UTXO_READER"]).resolve(),
                         "--chainstate", self.root / "reference" / "regtest" / "chainstate",
                         "--cpp-info", self.root / "cpp.json", "--rust-info", self.root / "rust.json"],
                        env=self.env, check=True, timeout=30)

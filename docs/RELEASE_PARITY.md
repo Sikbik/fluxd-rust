@@ -64,6 +64,38 @@ FLUXD_TEST_PUBLICATION_ROUNDS=4096 python3 -B scripts/test_isolated.py \
   cargo test --locked -p fluxd --lib fjall_readers_see_complete_tips
 ```
 
+## Full-disk recovery on Linux
+
+This optional drill requires a non-root user, unprivileged user and mount
+namespaces, and 4 KiB pages. Use the verified inputs from the offline
+check above. Run from the project root with release binaries available.
+
+```bash
+(
+  set -euo pipefail
+  scripts/parity_inputs.sh target/parity-inputs
+  export FLUXD_PARAMS_DIR="$PWD/target/parity-inputs"
+  export FLUXD_BIN_DIR="$PWD/target/release"
+  FLUX_CPP_BIN_DIR="$(mktemp -d)"
+  export FLUX_CPP_BIN_DIR
+  trap 'rm -rf -- "$FLUX_CPP_BIN_DIR"' EXIT
+  tar -xzf "$FLUXD_PARAMS_DIR/Flux-amd64-v9.1.0.tar.gz" -C "$FLUX_CPP_BIN_DIR" fluxd flux-cli
+  unshare -Urnm bash -ec '
+    ip link set lo up
+    mount --make-rprivate /
+    exec python3 -B scripts/test_disk_recovery.py -v
+  '
+)
+```
+
+The drill limits each temporary block directory to an 8 KiB tmpfs. It
+requires a real out-of-space error and a failed daemon exit during both
+RPC block submission and initial sync. After restoring space in place,
+each database must reopen at a committed state, pass `verifychain` and
+rejoin the same tip with identical UTXO commitments. This measures process
+recovery with a full filesystem. Physical power failure needs a separate
+hardware test.
+
 ## Upgrade from 0.4.0
 
 With both releases available locally, run the following on Linux. Each binary
