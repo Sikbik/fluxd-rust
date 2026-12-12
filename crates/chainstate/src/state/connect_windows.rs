@@ -14,7 +14,7 @@ pub struct PendingBlocks<'a, S> {
 /// The window can advance only by committing this exact, unmodified batch.
 pub struct PreparedBlock<'a, S> {
     state: &'a ChainState<S>,
-    batch: WriteBatch,
+    publication: Publication,
     generation: Option<u64>,
     published: &'a mut Option<u64>,
 }
@@ -52,7 +52,7 @@ impl<S: KeyValueStore> PendingBlocks<'_, S> {
         if self.published.take() != generation {
             self.windows = HeaderValidationCache::default();
         }
-        let batch = self.state.connect_block_inner(
+        let publication = self.state.connect_block_inner(
             block,
             height,
             self.params,
@@ -69,7 +69,7 @@ impl<S: KeyValueStore> PendingBlocks<'_, S> {
         )?;
         Ok(PreparedBlock {
             state: self.state,
-            batch,
+            publication,
             generation,
             published: &mut self.published,
         })
@@ -79,7 +79,7 @@ impl<S: KeyValueStore> PendingBlocks<'_, S> {
 impl<S: KeyValueStore> PreparedBlock<'_, S> {
     /// Called after the usual tip and recovery checks under the writer lock.
     pub fn commit(self) -> Result<(), ChainStateError> {
-        self.state.commit_batch(self.batch)?;
+        self.state.commit_publication(self.publication)?;
         // Only our publication (one odd and one even generation) may
         // separate validation and reuse, even if a reorg restores the tip.
         *self.published = self

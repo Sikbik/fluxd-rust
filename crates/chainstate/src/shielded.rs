@@ -62,11 +62,21 @@ pub fn empty_sapling_tree() -> SaplingTree {
     SaplingTree::empty()
 }
 
+// Count work on the calling test thread only, independent of other tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROOT_HASHES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub fn sprout_root_hash(tree: &SproutTree) -> Hash256 {
+    #[cfg(test)]
+    ROOT_HASHES.set((ROOT_HASHES.get().0 + 1, ROOT_HASHES.get().1));
     tree.root().to_hash()
 }
 
 pub fn sapling_root_hash(tree: &SaplingTree) -> Hash256 {
+    #[cfg(test)]
+    ROOT_HASHES.set((ROOT_HASHES.get().0, ROOT_HASHES.get().1 + 1));
     hash256_from_le_bytes(&tree.root().to_bytes())
 }
 

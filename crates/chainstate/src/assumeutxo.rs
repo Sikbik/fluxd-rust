@@ -1680,6 +1680,9 @@ impl<S: KeyValueStore> ChainState<S> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::build_shielded_regtest_chain;
+
+#[cfg(test)]
 mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
@@ -2367,7 +2370,7 @@ mod tests {
         );
     }
 
-    fn build_shielded_regtest_chain() -> (
+    pub(crate) fn build_shielded_regtest_chain() -> (
         ChainState<MemoryStore>,
         ChainParams,
         Vec<Block>,

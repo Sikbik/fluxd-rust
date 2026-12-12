@@ -86,7 +86,7 @@ mod publication_tests;
 mod reorg;
 pub use reorg::REORG_FALLBACK;
 mod utxo_info;
-use publication::consensus_lock;
+use publication::{consensus_lock, Publication};
 
 struct ScriptCheck {
     tx_slot: usize,
@@ -4140,6 +4140,7 @@ impl<S: KeyValueStore> ChainState<S> {
             false,
             None,
         )
+        .map(Publication::into_batch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4172,6 +4173,7 @@ impl<S: KeyValueStore> ChainState<S> {
             false,
             None,
         )
+        .map(Publication::into_batch)
     }
 
     /// Fully validates a candidate block proposal (e.g. `getblocktemplate` `proposal` mode)
@@ -4218,7 +4220,7 @@ impl<S: KeyValueStore> ChainState<S> {
         block_location: Option<FileLocation>,
         dry_run: bool,
         history: Option<(u64, &mut HeaderValidationCache)>,
-    ) -> Result<WriteBatch, ChainStateError> {
+    ) -> Result<Publication, ChainStateError> {
         let consensus = &params.consensus;
         let mut batch = WriteBatch::new();
         let header_entry = self.insert_block_header(
@@ -5218,6 +5220,8 @@ impl<S: KeyValueStore> ChainState<S> {
             )));
         }
 
+        let mut sprout = None;
+        let mut sapling = None;
         if sprout_changed {
             let tree = sprout_tree
                 .as_ref()
@@ -5226,7 +5230,8 @@ impl<S: KeyValueStore> ChainState<S> {
                 .map_err(|_| ChainStateError::CorruptIndex("invalid sprout tree"))?;
             self.anchors_sprout
                 .insert(&mut batch, &sprout_root, sprout_bytes.clone());
-            batch.put(Column::Meta, SPROUT_TREE_KEY, sprout_bytes);
+            batch.put(Column::Meta, SPROUT_TREE_KEY, sprout_bytes.as_slice());
+            sprout = Some((sprout_bytes, sprout_root));
         } else if height == 0 {
             batch.put(Column::Meta, SPROUT_TREE_KEY, undo.prev_sprout_tree.clone());
         }
@@ -5238,7 +5243,8 @@ impl<S: KeyValueStore> ChainState<S> {
                 .map_err(|_| ChainStateError::CorruptIndex("invalid sapling tree"))?;
             self.anchors_sapling
                 .insert(&mut batch, &sapling_root, Vec::new());
-            batch.put(Column::Meta, SAPLING_TREE_KEY, sapling_bytes);
+            batch.put(Column::Meta, SAPLING_TREE_KEY, sapling_bytes.as_slice());
+            sapling = Some((sapling_bytes, sapling_root));
         } else if height == 0 {
             batch.put(
                 Column::Meta,
@@ -5295,7 +5301,7 @@ impl<S: KeyValueStore> ChainState<S> {
         batch.put(Column::Meta, VALUE_POOLS_KEY, value_pools.encode());
 
         if dry_run {
-            return Ok(batch);
+            return Ok(batch.into());
         }
 
         let (location, block_file_len) = match block_location {
@@ -5524,7 +5530,7 @@ impl<S: KeyValueStore> ChainState<S> {
             });
         }
 
-        Ok(batch)
+        Ok(Publication::connected(batch, sprout, sapling))
     }
 
     pub fn disconnect_block(&self, hash: &Hash256) -> Result<WriteBatch, ChainStateError> {
@@ -5889,8 +5895,7 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn commit_batch(&self, batch: WriteBatch) -> Result<(), ChainStateError> {
-        let _writer = consensus_lock(&self.commit_lock);
-        self.commit_batch_inner(batch)
+        self.commit_publication(batch.into())
     }
 
     fn meta_u32_le(&self, key: &[u8]) -> Result<Option<u32>, ChainStateError> {

@@ -1,3 +1,5 @@
+mod prepared_roots;
+
 use super::tests::make_tx;
 use super::*;
 use fluxd_primitives::transaction::{TxIn, TxOut};

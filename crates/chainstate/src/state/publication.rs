@@ -6,6 +6,43 @@
 use super::*;
 use std::sync::MutexGuard;
 
+/// Only a prepared block retains the roots computed during connection.
+/// Returning a mutable batch drops them. Always match the final metadata
+/// bytes, even if another write to the same key was appended internally.
+pub(super) struct Publication {
+    batch: WriteBatch,
+    sprout: Option<(Vec<u8>, Hash256)>,
+    sapling: Option<(Vec<u8>, Hash256)>,
+}
+
+impl Publication {
+    pub(super) fn connected(
+        batch: WriteBatch,
+        sprout: Option<(Vec<u8>, Hash256)>,
+        sapling: Option<(Vec<u8>, Hash256)>,
+    ) -> Self {
+        Self {
+            batch,
+            sprout,
+            sapling,
+        }
+    }
+
+    pub(super) fn into_batch(self) -> WriteBatch {
+        self.batch
+    }
+}
+
+impl From<WriteBatch> for Publication {
+    fn from(batch: WriteBatch) -> Self {
+        Self {
+            batch,
+            sprout: None,
+            sapling: None,
+        }
+    }
+}
+
 pub(super) fn consensus_lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock()
         .expect("poisoned chainstate lock, restart required")
@@ -105,7 +142,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let publish = |value| {
             let mut batch = WriteBatch::new();
             batch.put(Column::Meta, key, encode(value));
-            self.commit_batch_inner(batch)?;
+            self.commit_batch_inner(batch.into())?;
             Ok(value)
         };
         for _ in 0..2 {
@@ -129,9 +166,18 @@ impl<S: KeyValueStore> ChainState<S> {
         publish(compute()?)
     }
 
+    pub(super) fn commit_publication(
+        &self,
+        publication: Publication,
+    ) -> Result<(), ChainStateError> {
+        let _writer = consensus_lock(&self.commit_lock);
+        self.commit_batch_inner(publication)
+    }
+
     // Called under commit_lock. Decode fallible cache inputs before the write.
-    pub(super) fn commit_batch_inner(&self, batch: WriteBatch) -> Result<(), ChainStateError> {
-        let updates = CacheUpdates::prepare(&batch)?;
+    fn commit_batch_inner(&self, publication: Publication) -> Result<(), ChainStateError> {
+        let batch = &publication.batch;
+        let updates = CacheUpdates::prepare(batch)?;
         assert!(
             !(self.header_cache.is_poisoned()
                 || self.utxo_cache.is_poisoned()
@@ -144,7 +190,7 @@ impl<S: KeyValueStore> ChainState<S> {
             "poisoned chainstate cache, restart required"
         );
         self.commit_gen.fetch_add(1, AtomicOrdering::AcqRel);
-        if let Err(error) = self.store.write_batch(&batch) {
+        if let Err(error) = self.store.write_batch(batch) {
             // A backend may report an error after accepting a batch. Discard
             // derived data in either case, then allow a fresh read and retry.
             self.discard_caches();
@@ -152,7 +198,7 @@ impl<S: KeyValueStore> ChainState<S> {
             return Err(error.into());
         }
 
-        self.publish_updates(updates, batch);
+        self.publish_updates(updates, publication);
 
         let result = if self.options.prune_blocks || self.options.prune_undo {
             self.prune_flatfiles()
@@ -181,7 +227,7 @@ impl<S: KeyValueStore> ChainState<S> {
             .store(true, AtomicOrdering::Release);
     }
 
-    fn publish_updates(&self, updates: CacheUpdates, batch: WriteBatch) {
+    fn publish_updates(&self, updates: CacheUpdates, publication: Publication) {
         if updates.unconnected_put || updates.unconnected_delete {
             let remaining = !updates.unconnected_delete
                 || self
@@ -202,12 +248,20 @@ impl<S: KeyValueStore> ChainState<S> {
         } else if updates.sprout.is_some() || updates.sapling.is_some() {
             if let Some(cache) = consensus_lock(&self.shielded_cache).as_mut() {
                 if let Some((tree, bytes)) = updates.sprout {
-                    cache.sprout_root = sprout_root_hash(&tree);
+                    cache.sprout_root = publication
+                        .sprout
+                        .filter(|(original, _)| original == &bytes)
+                        .map(|(_, root)| root)
+                        .unwrap_or_else(|| sprout_root_hash(&tree));
                     cache.sprout_tree = tree;
                     cache.sprout_bytes = bytes;
                 }
                 if let Some((tree, bytes)) = updates.sapling {
-                    cache.sapling_root = sapling_root_hash(&tree);
+                    cache.sapling_root = publication
+                        .sapling
+                        .filter(|(original, _)| original == &bytes)
+                        .map(|(_, root)| root)
+                        .unwrap_or_else(|| sapling_root_hash(&tree));
                     cache.sapling_tree = tree;
                     cache.sapling_bytes = bytes;
                 }
@@ -253,7 +307,7 @@ impl<S: KeyValueStore> ChainState<S> {
         // Consume the original values under one lock per batch. Avoid making
         // another list or copying script data for every output.
         let mut cache = consensus_lock(&self.utxo_cache);
-        for op in batch.into_ops() {
+        for op in publication.batch.into_ops() {
             match op {
                 WriteOp::Put {
                     column: Column::Utxo,
