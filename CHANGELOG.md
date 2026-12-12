@@ -12,6 +12,7 @@ Version 0.5.1 shows receiving addresses sooner and makes key and delegate choice
 
 ### Fixed
 
+- Linux release checks now detect new validator listeners without reading protected process files.
 - Open the Wallet tab to see addresses, receive codes and recent transactions while the node checks balances. You can switch tabs during the check.
 - Starting one node or all nodes with no delegates selected keeps existing on-chain delegates. The TUI shows how many assignments would change and asks before replacing or clearing them.
 - Fusion now reads decimal quotes at zatoshi precision, including small rewards and fees.

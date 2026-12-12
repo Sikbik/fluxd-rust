@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import time
 import unittest
 
@@ -22,26 +23,31 @@ def assert_no_services(case, data):
         case.assertFalse(list(data.rglob(name)), name)
 
 
-def assert_no_listener(case, process):
-    # Restrict the check to descriptors held by the child we just started.
-    proc = Path(f"/proc/{process.pid}")
-    if not (proc / "net/tcp").is_file():
-        return
-    sockets = set()
-    for fd in (proc / "fd").iterdir():
-        try:
-            target = os.readlink(fd)
-        except FileNotFoundError:
-            continue
-        if target.startswith("socket:["):
-            sockets.add(target[8:-1])
+def tcp_listeners():
+    # The daemon disables core dumping, which also restricts access to its
+    # descriptors. The test runs in the same private network namespace. Take
+    # a baseline so the comparison can keep its existing regtest peer.
+    listeners = set()
+    if not sys.platform.startswith("linux"):
+        return listeners
     for name in ("tcp", "tcp6"):
-        table = proc / "net" / name
-        if table.is_file():
-            for line in table.read_text().splitlines()[1:]:
-                fields = line.split()
-                if fields[3] == "0A":
-                    case.assertNotIn(fields[9], sockets, "validator opened a TCP listener")
+        try:
+            lines = (Path("/proc/self/net") / name).read_text().splitlines()
+        except FileNotFoundError:
+            if name == "tcp6":
+                continue
+            raise
+        if not lines or "local_address" not in lines[0]:
+            raise RuntimeError(f"Cannot read the {name} listener table")
+        for line in lines[1:]:
+            fields = line.split()
+            if fields[3] == "0A":  # TCP_LISTEN
+                listeners.add((name, fields[1], fields[9]))  # family, endpoint, inode
+    return listeners
+
+
+def assert_no_new_listener(case, before):
+    case.assertFalse(tcp_listeners() - before, "validator opened a TCP listener")
 
 
 def sync_validator(case, height, tip, txouts, peer=None, total_zat=0):
@@ -56,6 +62,7 @@ def sync_validator(case, height, tip, txouts, peer=None, total_zat=0):
         common.extend(["--regtest-pon", "--verify-all-scripts"])
         sync.extend(["--addnode", peer, "--header-peer", peer])
     pattern = re.compile(rb"Status: headers \d+ blocks " + str(height).encode() + rb" ")
+    before = tcp_listeners()
     with log.open("wb") as output:
         process = subprocess.Popen([validator_bin(), *common, *sync], env=case.env,
                                    stdin=subprocess.DEVNULL, stdout=output, stderr=output)
@@ -66,7 +73,8 @@ def sync_validator(case, height, tip, txouts, peer=None, total_zat=0):
                     case.fail(f"validator did not reach {height}: {log.read_bytes()[-1800:]!r}")
                 time.sleep(0.1)
             assert_no_services(case, data)
-            assert_no_listener(case, process)
+            assert_no_new_listener(case, before)
+            case.assertIsNone(process.poll(), "validator exited during startup checks")
             process.terminate()
             case.assertEqual(process.wait(timeout=30), 0)
         finally:
@@ -125,6 +133,22 @@ def sync_validator(case, height, tip, txouts, peer=None, total_zat=0):
 
 
 class ValidatorTests(RegtestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux TCP tables")
+    def test_listener_check_distinguishes_the_existing_peer(self):
+        with socket.socket() as peer:
+            peer.bind(("127.0.0.1", 0))
+            peer.listen()
+            before = tcp_listeners()
+            self.assertIn(("tcp", os.fstat(peer.fileno()).st_ino),
+                          {(name, int(inode)) for name, _, inode in before})
+            assert_no_new_listener(self, before)
+            with socket.socket() as unexpected:
+                unexpected.bind(("127.0.0.1", 0))
+                unexpected.listen()
+                with self.assertRaisesRegex(AssertionError, "opened a TCP listener"):
+                    assert_no_new_listener(self, before)
+            assert_no_new_listener(self, before)
+
     def test_genesis_and_offline_tools(self):
         sync_validator(self, 0, REGTEST_GENESIS, 0)
 
