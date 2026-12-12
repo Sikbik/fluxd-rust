@@ -139,6 +139,20 @@ For a fresh sync, prefer a new data directory. `--resync` discards the local cha
   ./scripts/p2p_mempool_probe.sh --addr 127.0.0.1:16125
   ```
 
+## Compare the two regtest daemons
+
+C++ v9.1.0 mines PoN at height 1 on regtest and counts difficulty and reward intervals from the configured height of -1. Use `--regtest --regtest-pon` in a fresh test directory to reproduce this behavior. The option is unavailable on mainnet and testnet. Regular Rust regtest keeps its PoW schedule. The two regtest modes use different directories and cannot reopen each other's history.
+
+The integration test starts temporary local nodes. Supply a verified C++ v9.1.0 release, its public proving parameters, and the LevelDB reader built below. Run in an isolated network namespace with loopback enabled. The test compares genesis, a rejected target, a competing branch, the first retarget, the first subsidy reduction, a restart and both UTXO commitments.
+
+```sh
+export FLUXD_BIN_DIR="$PWD/target/release"
+export FLUX_CPP_BIN_DIR="$CPP_COPY/bin"
+export FLUX_CPP_UTXO_READER="$CPP_COPY/flux-utxo-reader"
+export FLUXD_PARAMS_DIR="$PARAMETER_COPY"
+unshare -Urn sh -ec 'ip link set lo up && exec python3 -B scripts/test_cpp_differential.py'
+```
+
 ## Compare an offline C++ UTXO snapshot
 
 The C++ v9.1.0 RPC does not emit `utxo_commitment_v1`. Use `scripts/shadow_sync_compare.py --check-utxo` for shared live RPC fields. Its stricter `--require-utxo-commitment` option needs V1 support on both sides.

@@ -66,6 +66,7 @@ mod pon_minter;
 pub mod pq_timelock;
 pub mod pq_vault;
 mod proving;
+mod regtest;
 mod reorg;
 mod rpc;
 mod secondary_indexes;
@@ -373,6 +374,7 @@ struct Config {
     node_mode: NodeMode,
     profile: RunProfile,
     network: Network,
+    regtest_pon: bool,
     params_dir: PathBuf,
     fetch_params: bool,
     no_fetch_params: bool,
@@ -2665,7 +2667,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.profile.as_str(),
         tui_features::abbreviate_home_path(&config.data_dir)
     );
-    let params = Arc::new(chain_params(config.network));
+    let params = Arc::new(regtest::params(config.network, config.regtest_pon)?);
     let network = config.network;
     let backend = config.backend;
     let status_interval_secs = config.status_interval_secs;
@@ -2683,6 +2685,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
 
     fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
     let _data_dir_lock = lock_data_dir(data_dir)?;
+    regtest::check_directory(data_dir, config.regtest_pon)?;
 
     let net_totals = Arc::new(NetTotals::default());
     let mut local_services = match config.node_mode {
@@ -13653,6 +13656,7 @@ where
     let mut debug_fluxnode_payout_height: Option<i32> = None;
     let mut debug_fluxnode_payee_candidates: Option<DebugFluxnodePayeeCandidates> = None;
     let mut check_script = true;
+    let mut regtest_pon = false;
     let mut assume_valid_checkpoints = true;
     let mut assume_valid_set = false;
     let mut log_level = logging::Level::Info;
@@ -14197,6 +14201,7 @@ where
             "--skip-script" => {
                 check_script = false;
             }
+            "--regtest-pon" => regtest_pon = true,
             "--verify-all-scripts" | "--no-assumevalid" => {
                 assume_valid_checkpoints = false;
                 assume_valid_set = true;
@@ -16181,6 +16186,12 @@ where
     }
     let _ =
         zmq::validate_zmq_config_for_privacy(&zmq_config, privacy_mode, allow_non_loopback_in_tor)?;
+    if regtest_pon && network != Network::Regtest {
+        return Err("--regtest-pon requires --regtest".into());
+    }
+    if regtest_pon && snapshot_action.is_some() {
+        return Err("--regtest-pon is for local block replay only and cannot use snapshots".into());
+    }
     if v2_only && !v2_transport {
         return Err(
             "cannot combine --no-v2transport / v2transport=0 with --v2-only / v2only=1".to_string(),
@@ -16451,6 +16462,7 @@ where
         node_mode,
         profile: active_profile,
         network,
+        regtest_pon,
         params_dir: params_dir.unwrap_or_else(default_params_dir),
         fetch_params,
         no_fetch_params,
@@ -16983,6 +16995,7 @@ fn usage() -> String {
         "  --minrelaytxfee  Minimum relay fee-rate in zatoshis/kB (default: 100)",
         "  --limitfreerelay  Rate-limit free transactions to N*1000 bytes/min (default: 500)",
         "  --accept-non-standard  Disable standardness checks (default: off on mainnet/testnet)",
+        "  --regtest-pon  Match C++ v9.1.0 regtest PoN from block 1 (requires a separate fresh regtest data directory)",
         "  --require-standard  Force standardness checks on regtest (default: off)",
         "  --mempool-max-mb  Mempool max size in MiB (0 disables cap, default: 300)",
         "  --mempool-persist-interval  Persist mempool to disk every N seconds (0 disables, default: 60)",

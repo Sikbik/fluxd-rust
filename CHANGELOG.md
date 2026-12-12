@@ -6,6 +6,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 
 ### Updated
 
+- Use --regtest-pon with --regtest and a fresh test directory to replay C++ v9.1.0 PoN blocks. Regular regtest keeps its existing schedule.
 - Peers receive smaller transaction announcements at randomized intervals instead of a full list every minute. Fee replacement remains a local submission policy. A replacement might never reach a miner.
 - Encrypted peer connections use the Flux-specific service flag FLUX_V2 and report flux-v2 in peer details. Older peers can still use plaintext when strict mode is off.
 - backupwallet and the terminal now create a recovery directory with a manifest, a completion marker and wallet sidecars. Update backup scripts to copy the entire directory. Use wallet restore-bundle to restore into a new data directory.

@@ -17,7 +17,7 @@ REGTEST_GENESIS = "01998760a88dc2b5715f69d2f18c1d90e0b604612242d9099eaff3048dd1e
 GENESIS_COINBASE = "94c7aed6b2c67f1718006684bfc3b92081a2f19d59075691b189160d6f3aa13a"
 
 
-class DaemonTests(unittest.TestCase):
+class RegtestCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="flux-regtest-")
         self.addCleanup(temp.cleanup)
@@ -77,6 +77,8 @@ class DaemonTests(unittest.TestCase):
         for cookie in ("rpc.cookie", ".cookie", "rpc.regtest.cookie"):
             self.assertFalse((self.root / name / cookie).exists())
 
+
+class DaemonTests(RegtestCase):
     def test_health_and_shutdown(self):
         # Public test vector for scalar one, with nonexistent collateral.
         # Regtest disables external benchmarks. Never enable the minter here.

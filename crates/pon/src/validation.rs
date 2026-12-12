@@ -134,7 +134,7 @@ pub fn check_proof_of_node(
         return Err(PonError::InvalidHeader("pon target is zero"));
     }
 
-    let activation_height = params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
+    let activation_height = params.pon_schedule_origin();
     let max_target = if height > 0 {
         if height >= activation_height + params.pon_difficulty_window as i32 {
             U256::from_little_endian(&params.pon_limit)

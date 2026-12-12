@@ -15,7 +15,7 @@ const V2_FLUXNODE_COLLAT_STRATUS: Amount = 40_000 * COIN;
 pub fn block_subsidy(height: i32, params: &ConsensusParams) -> Amount {
     if network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon) {
         let mut subsidy = params.pon_initial_subsidy as Amount * COIN;
-        let activation_height = params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
+        let activation_height = params.pon_schedule_origin();
         let blocks_since_pon = height.saturating_sub(activation_height);
         let years_elapsed = blocks_since_pon / params.pon_subsidy_reduction_interval;
         let reductions = years_elapsed.min(params.pon_max_reductions);

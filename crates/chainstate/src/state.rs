@@ -7945,7 +7945,7 @@ fn expected_pon_bits<S: KeyValueStore>(
     let prev_entry = header_entry_with_pending(state, pending, prev_hash)?
         .ok_or(ChainStateError::MissingHeader)?;
 
-    let activation_height = params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
+    let activation_height = params.pon_schedule_origin();
     let lookback_window = params.pon_difficulty_window as i32;
     if height < activation_height {
         return Ok(prev_entry.bits);

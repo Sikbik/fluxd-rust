@@ -46,6 +46,18 @@ pub struct ConsensusParams {
 }
 
 impl ConsensusParams {
+    /// C++ v9.1.0 regtest uses the raw -1 PoN upgrade height for reward
+    /// reductions and target windows, even though its first PoN block is 1.
+    /// Keep normal upgrade activation separate so genesis stays a PoW block.
+    pub fn pon_schedule_origin(&self) -> i32 {
+        let height = self.upgrades[crate::upgrades::UpgradeIndex::Pon.as_usize()].activation_height;
+        if self.network == Network::Regtest && height == 1 {
+            NetworkUpgrade::NO_ACTIVATION_HEIGHT
+        } else {
+            height
+        }
+    }
+
     pub fn subsidy_slow_start_shift(&self) -> i32 {
         self.subsidy_slow_start_interval / 2
     }
