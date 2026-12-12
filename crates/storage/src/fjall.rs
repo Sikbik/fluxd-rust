@@ -104,6 +104,15 @@ impl ReadSnapshot for FjallSnapshot {
     }
 }
 
+/// Progress of one idle poll. A rotation merely queues work. The allocator
+/// can reclaim memory only after the last worker has released its tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdleMemtableTrim {
+    Deferred,
+    Rotated(usize),
+    Idle,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FjallTelemetrySnapshot {
     pub block_cache_bytes: u64,
@@ -375,23 +384,24 @@ impl FjallStore {
 
     /// Called only under the clean overlay's read lock. Each call queues a
     /// limited amount of work for Fjall's workers and never waits for a flush.
-    pub(crate) fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
-        if self.db.write_buffer_size() == 0
-            || self
-                .keyspaces
-                .iter()
-                .any(|ks| ks.sealed_memtable_count() != 0)
+    pub(crate) fn trim_idle_memtables(&self) -> Result<IdleMemtableTrim, StoreError> {
+        if self
+            .keyspaces
+            .iter()
+            .any(|ks| ks.sealed_memtable_count() != 0)
+            || self.db.supervisor.snapshot_tracker.open_snapshots() != 0
         {
-            return Ok(0);
+            return Ok(IdleMemtableTrim::Deferred);
+        }
+        if self.db.write_buffer_size() == 0 {
+            return Ok(IdleMemtableTrim::Idle);
         }
         // Fjall 3.1 subtracts flushed bytes from the write buffer even when
         // old versions still retain the sealed memtables. The history sum can
         // count a shared table more than once, so use it only as a hint.
         let retained = self.estimated_memtable_bytes();
-        if retained <= QUIET_TIP_MEMTABLE_BYTES
-            || self.db.supervisor.snapshot_tracker.open_snapshots() != 0
-        {
-            return Ok(0);
+        if retained <= QUIET_TIP_MEMTABLE_BYTES {
+            return Ok(IdleMemtableTrim::Idle);
         }
 
         let mut candidates: Vec<_> = self
@@ -425,7 +435,11 @@ impl FjallStore {
             self.db.cache_size(),
             self.db.cache_capacity()
         );
-        Ok(rotated)
+        Ok(if rotated == 0 {
+            IdleMemtableTrim::Idle
+        } else {
+            IdleMemtableTrim::Rotated(rotated)
+        })
     }
 
     fn estimated_memtable_bytes(&self) -> u64 {
@@ -673,7 +687,7 @@ mod tests {
         let store = WriteOverlayStore::new(FjallStore::open_with_options(&dir, opts).unwrap());
         let db = store.inner();
         store.put(Column::Meta, b"tip", b"old").unwrap();
-        assert_eq!(store.trim_idle_memtables().unwrap(), 0);
+        assert_eq!(store.trim_idle_memtables().unwrap(), IdleMemtableTrim::Idle);
         let hot = [
             Column::Utxo,
             Column::TxIndex,
@@ -693,17 +707,26 @@ mod tests {
         assert!(db.db.write_buffer_size() > QUIET_TIP_MEMTABLE_BYTES);
         let snapshot = store.snapshot();
         store.put(Column::Meta, b"tip", b"new").unwrap();
-        assert_eq!(store.trim_idle_memtables().unwrap(), 0);
+        assert_eq!(
+            store.trim_idle_memtables().unwrap(),
+            IdleMemtableTrim::Deferred
+        );
         assert_eq!(snapshot.get(Column::Meta, b"tip").unwrap().unwrap(), b"old");
         drop(snapshot);
 
         store.enable_buffering().unwrap();
         store.delete(Column::Utxo, &0u32.to_be_bytes()).unwrap();
-        assert_eq!(store.trim_idle_memtables().unwrap(), 0);
+        assert_eq!(
+            store.trim_idle_memtables().unwrap(),
+            IdleMemtableTrim::Deferred
+        );
         assert!(db.get(Column::Utxo, &0u32.to_be_bytes()).unwrap().is_some());
         store.sync().unwrap();
         store.disable_if_clean().unwrap();
-        assert_eq!(store.trim_idle_memtables().unwrap(), 4);
+        assert_eq!(
+            store.trim_idle_memtables().unwrap(),
+            IdleMemtableTrim::Rotated(4)
+        );
         assert!(hot
             .iter()
             .all(|&c| db.keyspace(c).unwrap().tree.active_memtable().is_empty()));
@@ -723,12 +746,12 @@ mod tests {
         // keyspaces to drive GC, stopping as soon as memory is below budget.
         for _ in 0..2 {
             wait();
-            if store.trim_idle_memtables().unwrap() == 0 {
+            if store.trim_idle_memtables().unwrap() == IdleMemtableTrim::Idle {
                 break;
             }
         }
         wait();
-        assert_eq!(store.trim_idle_memtables().unwrap(), 0);
+        assert_eq!(store.trim_idle_memtables().unwrap(), IdleMemtableTrim::Idle);
         assert!(db.estimated_memtable_bytes() <= QUIET_TIP_MEMTABLE_BYTES);
         let telemetry = db.telemetry_snapshot();
         assert_eq!(telemetry.block_cache_capacity_bytes, 3 << 20);

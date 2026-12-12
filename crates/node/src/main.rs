@@ -160,7 +160,7 @@ use fluxd_primitives::{address_to_script_pubkey, AddressError};
 use fluxd_shielded::{
     default_params_dir, load_params, verify_transaction, ShieldedError, ShieldedParams,
 };
-use fluxd_storage::fjall::{FjallOptions, FjallStore};
+use fluxd_storage::fjall::{FjallOptions, FjallStore, IdleMemtableTrim};
 use fluxd_storage::memory::MemoryStore;
 use fluxd_storage::overlay::{OverlayMetrics, WriteOverlayStore};
 use fluxd_storage::{Durability, KeyValueStore, StoreError, WriteBatch};
@@ -2092,8 +2092,8 @@ trait IbdBatchControl {
     fn disable_clean_ibd_buffer(&self) -> Result<(), StoreError> {
         Ok(())
     }
-    fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
-        Ok(0)
+    fn trim_idle_memtables(&self) -> Result<IdleMemtableTrim, StoreError> {
+        Ok(IdleMemtableTrim::Idle)
     }
     fn halt_ibd(&self, _reason: &str) {}
 }
@@ -2170,9 +2170,9 @@ impl IbdBatchControl for Store {
         }
     }
 
-    fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
+    fn trim_idle_memtables(&self) -> Result<IdleMemtableTrim, StoreError> {
         match self {
-            Store::Memory(_) => Ok(0),
+            Store::Memory(_) => Ok(IdleMemtableTrim::Idle),
             Store::Fjall(store) => store.trim_idle_memtables(),
         }
     }
@@ -9147,9 +9147,11 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
             }
             // Keep lookahead. A reply from this generation will fail the
             // check at the top of the loop, a newer one remains usable.
+            // Pending batches all belong to the failed generation, including
+            // when another writer has already superseded it.
+            pending.clear();
             if chainstate.reject_header_download(generation) {
                 log_warn!("header commit rejected peer batch (continuing): {err}");
-                pending.clear();
             }
             refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
             header_notify.notify_waiters();
@@ -9641,9 +9643,9 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             // Pace asynchronous rotations across quiet polls, including
             // after journal recovery. Catch-up keeps the original budgets.
             if should_trim && !*shutdown.borrow() {
-                let rotated = run_blocking_inline(|| chainstate.store().trim_idle_memtables())
+                let progress = run_blocking_inline(|| chainstate.store().trim_idle_memtables())
                     .map_err(|err| err.to_string())?;
-                if rotated > 0 && !ibd_memory_dirty {
+                if quiet_tip.trim_after_flush(progress) && !ibd_memory_dirty {
                     trim_process_memory();
                 }
             }
@@ -17280,7 +17282,10 @@ mod tests {
                 unreachable!()
             };
             assert!(store.has_dirty());
-            assert_eq!(chain.store().trim_idle_memtables().unwrap(), 0);
+            assert_eq!(
+                chain.store().trim_idle_memtables().unwrap(),
+                IdleMemtableTrim::Deferred
+            );
             assert!(store.has_dirty());
 
             let blocks = dir.path().join("blocks");
