@@ -806,8 +806,12 @@ Notes:
 
 Notes:
 - Inserts into the local in-memory mempool.
-- If `--tx-peers > 0`, announces the txid to relay peers via P2P (`inv` + `getdata`/`tx`).
+- The node queues transaction IDs for [paced P2P announcements](CONFIGURATION.md#mempool) to eligible peers. Setting `--tx-peers 0` disables dedicated outbound transaction peers.
 - Supports spending mempool parents (parents must already be present in the local mempool).
+
+#### Local transaction replacement
+
+Local submission through `sendrawtransaction`, Electrum `blockchain.transaction.broadcast` or Esplora `POST /tx` can replace a transaction if the conflicts signal opt-in replacement directly or through an unconfirmed ancestor and the replacement meets fee and dependency rules. This policy applies to local admission. Ordinary P2P conflicts are rejected. C++ Flux peers do not relay replacements. Seeing the new transaction in the local mempool gives no assurance that peers or miners accepted it. The original can still confirm.
 
 ### gettxout
 

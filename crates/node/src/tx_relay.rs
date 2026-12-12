@@ -23,13 +23,15 @@ use crate::p2p::{
     MSG_CMPCT_BLOCK, MSG_TX, NODE_FLUX_V2,
 };
 use crate::p2p_server::{
-    default_tx_verify_concurrency, request_txids_limited, send_inv_tx_limited,
-    send_message_limited, InboundAddrRateLimiter, InboundMisbehavior, InboundRateLimiter,
+    default_tx_verify_concurrency, request_txids_limited, send_message_limited,
+    InboundAddrRateLimiter, InboundMisbehavior, InboundRateLimiter,
 };
 use crate::stats::MempoolMetrics;
 
+pub(crate) mod announcements;
+use announcements::{touch_known, TxAnnouncements};
+
 const TX_GETDATA_BATCH: usize = 128;
-const TX_KNOWN_CAP: usize = 50_000;
 const TX_REQUESTED_CAP: usize = 4_096;
 const MAX_TX_GETDATA_SERVE: usize = 256;
 const TX_RECONNECT_DELAY_SECS: u64 = 3;
@@ -38,10 +40,35 @@ const PEER_PING_INTERVAL: Duration = Duration::from_secs(120);
 const PEER_PING_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(360);
 const PEER_LIVENESS_TICK: Duration = Duration::from_secs(15);
-const TX_REBROADCAST_INTERVAL: Duration = Duration::from_secs(60);
-const TX_REBROADCAST_MIN_AGE_SECS: u64 = 60;
-const TX_REBROADCAST_BATCH: usize = 256;
 const TX_RELAY_IBD_POLL_SECS: u64 = 5;
+
+// Both the connection supervisor and the per-peer timers read the active
+// tip. Bound the storage jobs and keep those reads off the Tokio workers.
+static TX_RELAY_SYNC_READS: Semaphore = Semaphore::const_new(4);
+
+async fn relay_waiting<S: KeyValueStore + 'static>(
+    chainstate: &Arc<ChainState<S>>,
+    params: &Arc<ChainParams>,
+) -> Result<bool, String> {
+    let permit = TX_RELAY_SYNC_READS
+        .acquire()
+        .await
+        .map_err(|err| err.to_string())?;
+    let chain = Arc::clone(chainstate);
+    let params = Arc::clone(params);
+    // Dropping the set cancels a queued check. A running read retains
+    // its permit until it returns, even if its peer disconnects.
+    let mut checks = JoinSet::new();
+    checks.spawn_blocking(move || {
+        let _permit = permit;
+        chainstate_in_ibd_for_tx_relay(&chain, &params)
+    });
+    checks
+        .join_next()
+        .await
+        .ok_or("tx relay sync check cancelled")?
+        .map_err(|err| format!("tx relay sync check failed: {err}"))
+}
 
 fn chainstate_in_ibd_for_tx_relay<S: KeyValueStore>(
     chainstate: &ChainState<S>,
@@ -91,9 +118,7 @@ pub async fn tx_relay_loop<S: KeyValueStore + Send + Sync + 'static>(
     let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
     let mut logged_ibd_defer = false;
     loop {
-        if join_set.is_empty()
-            && chainstate_in_ibd_for_tx_relay(chainstate.as_ref(), params.as_ref())
-        {
+        if join_set.is_empty() && relay_waiting(&chainstate, &params).await? {
             if !logged_ibd_defer {
                 log_info!("Deferring mempool tx relay until the active chain meets the work, age and header gap requirements");
                 logged_ibd_defer = true;
@@ -204,10 +229,8 @@ async fn tx_relay_peer<S: KeyValueStore + Send + Sync + 'static>(
 ) -> Result<(), String> {
     let mut announce_rx = tx_announce.subscribe();
     let mut block_announce_rx = block_announce.subscribe();
-    let mut known: HashSet<Hash256> = HashSet::new();
     let mut requested: HashSet<Hash256> = HashSet::new();
     let mut reject_stats = TxRejectStats::new();
-    let mut peer_fee_filter_per_kb: i64 = 0;
     let mut peer_prefers_headers = false;
     let mut peer_wants_cmpct_hb = false;
     let mut onion_addrs_accepted: usize = 0;
@@ -220,10 +243,6 @@ async fn tx_relay_peer<S: KeyValueStore + Send + Sync + 'static>(
     let mut liveness_tick = tokio::time::interval(PEER_LIVENESS_TICK);
     liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     liveness_tick.tick().await;
-    let mut rebroadcast_tick = tokio::time::interval(TX_REBROADCAST_INTERVAL);
-    rebroadcast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    rebroadcast_tick.tick().await;
-
     let _ = peer
         .send_feefilter(mempool_policy.min_relay_fee_per_kb)
         .await;
@@ -231,22 +250,7 @@ async fn tx_relay_peer<S: KeyValueStore + Send + Sync + 'static>(
     let _ = peer.send_mempool().await;
     let _ = peer.send_getaddr().await;
 
-    // Announce any unconfirmed transactions already in our local mempool so newly
-    // connected peers (including C++ PON block producers) pick them up immediately
-    // even across peer reconnects or startup races.
-    let initial_txids = collect_rebroadcast_txids(
-        mempool.as_ref(),
-        TX_REBROADCAST_BATCH,
-        peer_fee_filter_per_kb,
-        None,
-    )?;
-    if !initial_txids.is_empty() {
-        for txid in &initial_txids {
-            let _ = touch_known(&mut known, *txid);
-        }
-        announce_txids_limited(&mut peer, &mut limiter, &initial_txids).await?;
-    }
-
+    let mut tx_inventory = TxAnnouncements::outbound();
     loop {
         if peer.take_disconnect_request() {
             let addr = peer.addr();
@@ -285,10 +289,9 @@ async fn tx_relay_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &fee_estimator,
                     &flags,
                     &tx_announce,
-                    &mut known,
+                    &mut tx_inventory,
                     &mut requested,
                     &mut reject_stats,
-                    &mut peer_fee_filter_per_kb,
                     &mut peer_prefers_headers,
                     &mut peer_wants_cmpct_hb,
                     &mut onion_addrs_accepted,
@@ -314,36 +317,12 @@ async fn tx_relay_peer<S: KeyValueStore + Send + Sync + 'static>(
                     }
                 }
             }
-            _ = rebroadcast_tick.tick() => {
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let cutoff_time = now_secs.saturating_sub(TX_REBROADCAST_MIN_AGE_SECS);
-                let stale_txids = collect_rebroadcast_txids(
-                    mempool.as_ref(),
-                    TX_REBROADCAST_BATCH,
-                    peer_fee_filter_per_kb,
-                    Some(cutoff_time),
-                )?;
-                if !stale_txids.is_empty() {
-                    for txid in &stale_txids {
-                        let _ = touch_known(&mut known, *txid);
-                    }
-                    announce_txids_limited(&mut peer, &mut limiter, &stale_txids).await?;
-                }
+            _ = tokio::time::sleep_until(tx_inventory.deadline()) => {
+                tx_inventory.flush(&mut peer, &mut limiter, &chainstate, &params, &mempool).await?;
             }
             announced = announce_rx.recv() => {
                 match announced {
-                    Ok(txid) => {
-                        if known.contains(&txid) {
-                            continue;
-                        }
-                        if should_announce_tx(mempool.as_ref(), &txid, peer_fee_filter_per_kb) {
-                            let _ = touch_known(&mut known, txid);
-                            send_inv_tx_limited(&mut peer, &mut limiter, &[txid]).await?;
-                        }
-                    }
+                    Ok(txid) => tx_inventory.enqueue(txid),
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 }
@@ -422,10 +401,9 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
     fee_estimator: &Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
-    known: &mut HashSet<Hash256>,
+    tx_inventory: &mut TxAnnouncements,
     requested: &mut HashSet<Hash256>,
     reject_stats: &mut TxRejectStats,
-    peer_fee_filter_per_kb: &mut i64,
     peer_prefers_headers: &mut bool,
     peer_wants_cmpct_hb: &mut bool,
     onion_addrs_accepted: &mut usize,
@@ -439,8 +417,7 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                     return Ok(());
                 }
             };
-            let txids = inventory_txids(&vectors);
-            if txids.is_empty() {
+            if !tx_inventory.known.note_tx_inv(&vectors) {
                 return Ok(());
             }
             let mut to_request = Vec::new();
@@ -448,8 +425,7 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                 let guard = mempool
                     .lock()
                     .map_err(|_| "mempool lock poisoned".to_string())?;
-                for txid in txids {
-                    let _ = touch_known(known, txid);
+                for txid in inventory_txids(&vectors) {
                     if guard.contains(&txid)
                         || guard.has_orphan(&txid)
                         || guard.is_recent_reject(&txid)
@@ -481,6 +457,7 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                     return Ok(());
                 }
             };
+            touch_known(&mut tx_inventory.known, txid);
             let raw = payload.to_vec();
             let _ = requested.remove(&txid);
 
@@ -518,17 +495,14 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
 
             let mempool_prevouts = match decision {
                 PreVerifyDecision::AlreadyPresent => {
-                    let _ = touch_known(known, txid);
                     return Ok(());
                 }
                 PreVerifyDecision::RecentReject => {
                     // Never DoS-score state-dependent mempool rejections; pre-verify keeps repeats O(1).
-                    let _ = touch_known(known, txid);
                     mempool_metrics.note_relay_reject();
                     return Ok(());
                 }
                 PreVerifyDecision::Conflict => {
-                    let _ = touch_known(known, txid);
                     reject_stats.note_build_error(mempool::MempoolErrorKind::ConflictingInput);
                     reject_stats.maybe_log(peer.addr());
                     mempool_metrics.note_relay_reject();
@@ -579,7 +553,6 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                         if let Ok(mut guard) = mempool.lock() {
                             guard.store_orphan(txid, raw, err.missing_inputs.clone(), true);
                         }
-                        let _ = touch_known(known, txid);
 
                         let mut parent_txids: Vec<Hash256> = err
                             .missing_inputs
@@ -622,7 +595,6 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                             misbehavior.record(10, "invalid transaction script/shielded proof")?;
                         }
                     }
-                    let _ = touch_known(known, txid);
                     reject_stats.note_build_error(err.kind);
                     reject_stats.maybe_log(peer.addr());
                     mempool_metrics.note_relay_reject();
@@ -661,7 +633,6 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                         if !missing_inputs.is_empty() {
                             guard.store_orphan(txid, raw, missing_inputs, true);
                         }
-                        let _ = touch_known(known, txid);
                         return Ok(());
                     }
                     match guard.insert(entry) {
@@ -705,7 +676,6 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                 }
             }
 
-            let _ = touch_known(known, txid);
             let _ = tx_announce.send(txid);
 
             // Offload orphan re-validation onto the blocking pool as well.
@@ -757,7 +727,7 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
         }
         "feefilter" => match parse_feefilter(payload) {
             Ok(filter) => {
-                *peer_fee_filter_per_kb = filter;
+                tx_inventory.fee_filter = filter;
             }
             Err(_) => {
                 misbehavior.record(20, "malformed feefilter payload")?;
@@ -902,15 +872,7 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                 }
             }
         }
-        "mempool" => {
-            let txids = mempool_txids(mempool.as_ref(), TX_KNOWN_CAP, *peer_fee_filter_per_kb)?;
-            if !txids.is_empty() {
-                for txid in &txids {
-                    let _ = touch_known(known, *txid);
-                }
-                send_inv_tx_limited(peer, limiter, &txids).await?;
-            }
-        }
+        "mempool" => tx_inventory.request_mempool(),
         "notfound" => {
             let vectors = match parse_inv(payload) {
                 Ok(vectors) => vectors,
@@ -919,13 +881,13 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                     return Ok(());
                 }
             };
-            let txids = inventory_txids(&vectors);
-            if txids.is_empty() {
-                return Ok(());
-            }
-            let count = txids.len() as u64;
-            for txid in txids {
+            let mut count = 0;
+            for txid in inventory_txids(&vectors) {
                 let _ = requested.remove(&txid);
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(());
             }
             reject_stats.note_peer_notfound(count);
             reject_stats.maybe_log(peer.addr());
@@ -1009,73 +971,11 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-fn inventory_txids(vectors: &[InventoryVector]) -> Vec<Hash256> {
+fn inventory_txids(vectors: &[InventoryVector]) -> impl Iterator<Item = Hash256> + '_ {
     vectors
         .iter()
         .filter(|vector| vector.inv_type == MSG_TX)
         .map(|vector| vector.hash)
-        .collect()
-}
-
-async fn announce_txids_limited(
-    peer: &mut Peer,
-    limiter: &mut InboundRateLimiter,
-    txids: &[Hash256],
-) -> Result<(), String> {
-    for chunk in txids.chunks(TX_GETDATA_BATCH) {
-        send_inv_tx_limited(peer, limiter, chunk).await?;
-    }
-    Ok(())
-}
-
-fn collect_rebroadcast_txids(
-    mempool: &Mutex<mempool::Mempool>,
-    limit: usize,
-    peer_fee_filter_per_kb: i64,
-    max_entry_time_secs: Option<u64>,
-) -> Result<Vec<Hash256>, String> {
-    let guard = mempool
-        .lock()
-        .map_err(|_| "mempool lock poisoned".to_string())?;
-    let peer_fee_filter_per_kb = peer_fee_filter_per_kb.max(0);
-    let mut out = Vec::new();
-    for entry in guard.entries() {
-        if out.len() >= limit {
-            break;
-        }
-        if let Some(cutoff) = max_entry_time_secs {
-            if entry.time > cutoff {
-                continue;
-            }
-        }
-        if peer_fee_filter_per_kb > 0
-            && fee_rate_per_kb(entry.fee, entry.size()) < peer_fee_filter_per_kb
-        {
-            continue;
-        }
-        out.push(entry.txid);
-    }
-    Ok(out)
-}
-
-fn should_announce_tx(
-    mempool: &Mutex<mempool::Mempool>,
-    txid: &Hash256,
-    peer_fee_filter_per_kb: i64,
-) -> bool {
-    let peer_fee_filter_per_kb = peer_fee_filter_per_kb.max(0);
-    let guard = match mempool.lock() {
-        Ok(guard) => guard,
-        Err(_) => return false,
-    };
-    let entry = match guard.get(txid) {
-        Some(entry) => entry,
-        None => return false,
-    };
-    if peer_fee_filter_per_kb == 0 {
-        return true;
-    }
-    fee_rate_per_kb(entry.fee, entry.size()) >= peer_fee_filter_per_kb
 }
 
 fn touch_requested(requested: &mut HashSet<Hash256>, txid: Hash256) -> bool {
@@ -1083,42 +983,6 @@ fn touch_requested(requested: &mut HashSet<Hash256>, txid: Hash256) -> bool {
         requested.clear();
     }
     requested.insert(txid)
-}
-
-fn mempool_txids(
-    mempool: &Mutex<mempool::Mempool>,
-    limit: usize,
-    peer_fee_filter_per_kb: i64,
-) -> Result<Vec<Hash256>, String> {
-    let guard = mempool
-        .lock()
-        .map_err(|_| "mempool lock poisoned".to_string())?;
-    let peer_fee_filter_per_kb = peer_fee_filter_per_kb.max(0);
-    let mut out = Vec::new();
-    for entry in guard.entries() {
-        if out.len() >= limit {
-            break;
-        }
-        if peer_fee_filter_per_kb > 0
-            && fee_rate_per_kb(entry.fee, entry.size()) < peer_fee_filter_per_kb
-        {
-            continue;
-        }
-        out.push(entry.txid);
-    }
-    Ok(out)
-}
-
-fn touch_known(known: &mut HashSet<Hash256>, txid: Hash256) -> bool {
-    if known.len() >= TX_KNOWN_CAP {
-        known.clear();
-    }
-    known.insert(txid)
-}
-
-fn fee_rate_per_kb(fee: i64, size: usize) -> i64 {
-    let size = i64::try_from(size.max(1)).unwrap_or(i64::MAX);
-    fee.saturating_mul(1000).saturating_div(size)
 }
 
 #[derive(Clone, Debug)]
@@ -1341,58 +1205,6 @@ mod liveness_tests {
     }
 
     #[test]
-    fn collect_rebroadcast_txids_filters_by_age_and_feefilter() {
-        let mut pool = mempool::Mempool::new(1024 * 1024);
-        let mk_entry = |id: u8, time: u64, fee: i64| mempool::MempoolEntry {
-            txid: [id; 32],
-            tx: Transaction {
-                f_overwintered: true,
-                version: 4,
-                version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
-                vin: Vec::new(),
-                vout: Vec::new(),
-                lock_time: 0,
-                expiry_height: 0,
-                value_balance: 0,
-                shielded_spends: Vec::new(),
-                shielded_outputs: Vec::new(),
-                join_splits: Vec::new(),
-                join_split_pub_key: [0u8; 32],
-                join_split_sig: [0u8; 64],
-                binding_sig: [0u8; 64],
-                fluxnode: None,
-            },
-            raw: vec![0u8; 250], // 0.25 kB => fee_rate_per_kb = fee * 4
-            time,
-            height: 100,
-            fee,
-            value_in: 10_000,
-            modified_size: 250,
-            sigops: 0,
-            priority: 0.0,
-            was_clear_at_entry: true,
-            fee_delta: 0,
-            priority_delta: 0.0,
-            spent_outpoints: Vec::new(),
-            parents: Vec::new(),
-        };
-        pool.insert(mk_entry(1, 1_000, 1_000)).expect("insert 1"); // 4000 zat/kB, old
-        pool.insert(mk_entry(2, 1_100, 1_000)).expect("insert 2"); // 4000 zat/kB, recent
-        pool.insert(mk_entry(3, 1_000, 10)).expect("insert 3"); // 40 zat/kB, old but low fee
-
-        let pool = Mutex::new(pool);
-
-        // Initial connect (no age filter) with 100 zat/kB feefilter returns tx 1 and tx 2.
-        let mut initial = collect_rebroadcast_txids(&pool, 16, 100, None).expect("initial");
-        initial.sort();
-        assert_eq!(initial, vec![[1u8; 32], [2u8; 32]]);
-
-        // Rebroadcast cutoff at t=1050 returns only old tx 1 above feefilter.
-        let stale = collect_rebroadcast_txids(&pool, 16, 100, Some(1_050)).expect("stale");
-        assert_eq!(stale, vec![[1u8; 32]]);
-    }
-
-    #[test]
     fn tx_relay_defers_during_mainnet_ibd_and_enables_near_tip_or_regtest() {
         use fluxd_consensus::params::Network;
 
@@ -1552,10 +1364,9 @@ mod liveness_tests {
         let mut verify_budget = PeerVerifyBudget::new();
         let verify_limiter = Arc::new(TxVerifyLimiter::default());
         let verify_semaphore = Arc::new(Semaphore::new(2));
-        let mut known = HashSet::new();
+        let mut tx_inventory = TxAnnouncements::outbound();
         let mut requested = HashSet::new();
         let mut reject_stats = TxRejectStats::new();
-        let mut peer_fee_filter = 0i64;
         let mut peer_prefers_headers = false;
         let mut peer_wants_cmpct_hb = false;
         let mut onion_addrs_accepted = 0usize;
@@ -1617,10 +1428,9 @@ mod liveness_tests {
             &fee_estimator,
             &flags,
             &tx_announce,
-            &mut known,
+            &mut tx_inventory,
             &mut requested,
             &mut reject_stats,
-            &mut peer_fee_filter,
             &mut peer_prefers_headers,
             &mut peer_wants_cmpct_hb,
             &mut onion_addrs_accepted,
@@ -1661,10 +1471,9 @@ mod liveness_tests {
                 &fee_estimator,
                 &flags,
                 &tx_announce,
-                &mut known,
+                &mut tx_inventory,
                 &mut requested,
                 &mut reject_stats,
-                &mut peer_fee_filter,
                 &mut peer_prefers_headers,
                 &mut peer_wants_cmpct_hb,
                 &mut onion_addrs_accepted,
@@ -1703,10 +1512,9 @@ mod liveness_tests {
                 &fee_estimator,
                 &flags,
                 &tx_announce,
-                &mut known,
+                &mut tx_inventory,
                 &mut requested,
                 &mut reject_stats,
-                &mut peer_fee_filter,
                 &mut peer_prefers_headers,
                 &mut peer_wants_cmpct_hb,
                 &mut onion_addrs_accepted,
@@ -1746,10 +1554,9 @@ mod liveness_tests {
                 &fee_estimator,
                 &flags,
                 &tx_announce,
-                &mut known,
+                &mut tx_inventory,
                 &mut requested,
                 &mut reject_stats,
-                &mut peer_fee_filter,
                 &mut peer_prefers_headers,
                 &mut peer_wants_cmpct_hb,
                 &mut onion_addrs_accepted,

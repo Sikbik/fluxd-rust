@@ -4374,8 +4374,9 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         let relay_tx_announce = tx_announce.clone();
         let relay_block_announce = block_announce.clone();
         let relay_target = config.tx_peers;
+        let mut relay_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Err(err) = tx_relay::tx_relay_loop(
+            let relay = tx_relay::tx_relay_loop(
                 relay_chainstate,
                 relay_params,
                 relay_addr_book,
@@ -4389,10 +4390,15 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                 relay_tx_announce,
                 relay_block_announce,
                 relay_target,
-            )
-            .await
-            {
-                log_warn!("tx relay stopped: {err}");
+            );
+            tokio::select! {
+                biased;
+                _ = relay_shutdown.wait_for(|stop| *stop) => {}
+                result = relay => {
+                    if let Err(err) = result {
+                        log_warn!("tx relay stopped: {err}");
+                    }
+                }
             }
         });
     }

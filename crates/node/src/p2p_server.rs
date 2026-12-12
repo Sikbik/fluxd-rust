@@ -31,6 +31,7 @@ use crate::p2p::{
 };
 use crate::peer_book::{canonical_ip, peer_netgroup, MisbehaviorOutcome, PeerNetgroup};
 use crate::stats::MempoolMetrics;
+use crate::tx_relay::announcements::{touch_known, KnownInventory, TxAnnouncements};
 
 mod getdata;
 
@@ -55,7 +56,6 @@ const INBOUND_MISBEHAVIOR_DECAY_POINTS: u32 = crate::peer_book::MISBEHAVIOR_DECA
 const MAX_INBOUND_GETDATA: usize = 256;
 const MAX_INBOUND_ADDR: usize = 1000;
 const TX_GETDATA_BATCH: usize = 128;
-const TX_KNOWN_CAP: usize = 50_000;
 const MAX_INBOUND_TX_REQUEST: usize = 2048;
 const INBOUND_RATE_WINDOW_SECS: u64 = 10;
 const INBOUND_MAX_BYTES_SENT_PER_WINDOW: usize = 32 * 1024 * 1024;
@@ -954,9 +954,8 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
 
     let mut announce_rx = tx_announce.subscribe();
     let mut block_announce_rx = block_announce.subscribe();
-    let mut known: HashSet<Hash256> = HashSet::new();
+    let mut tx_inventory = TxAnnouncements::inbound();
     let mut requested: HashSet<Hash256> = HashSet::new();
-    let mut peer_fee_filter_per_kb: i64 = 0;
     let mut peer_prefers_headers = false;
     let mut peer_wants_cmpct_hb = false;
     let mut sent_getaddr = false;
@@ -994,8 +993,8 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
         }
 
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
@@ -1065,26 +1064,25 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &flags,
                     &tx_announce,
                     &cfcheckpt_cache,
-                    &mut known,
+                    &mut tx_inventory,
                     &mut requested,
-                    &mut peer_fee_filter_per_kb,
                     &mut peer_prefers_headers,
                     &mut peer_wants_cmpct_hb,
                     &mut sent_getaddr,
                     &mut onion_addrs_accepted,
                 ).await?;
             }
+            _ = tokio::time::sleep_until(tx_inventory.deadline()) => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stop| *stop) => break,
+                    _ = &mut evict_rx => return Err("evicted to make room for inbound peer".into()),
+                    result = tx_inventory.flush(&mut peer, &mut limiter, &chainstate, &params, &mempool) => result?,
+                }
+            }
             announced = announce_rx.recv() => {
                 match announced {
-                    Ok(txid) => {
-                        if known.contains(&txid) {
-                            continue;
-                        }
-                        if should_announce_tx(mempool.as_ref(), &txid, peer_fee_filter_per_kb) {
-                            let _ = touch_known(&mut known, txid);
-                            send_inv_tx_limited(&mut peer, &mut limiter, &[txid]).await?;
-                        }
-                    }
+                    Ok(txid) => tx_inventory.enqueue(txid),
                     Err(broadcast::error::RecvError::Closed) => break,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 }
@@ -1161,9 +1159,8 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
     cfcheckpt_cache: &Arc<CfCheckptCache>,
-    known: &mut HashSet<Hash256>,
+    tx_inventory: &mut TxAnnouncements,
     requested: &mut HashSet<Hash256>,
-    peer_fee_filter_per_kb: &mut i64,
     peer_prefers_headers: &mut bool,
     peer_wants_cmpct_hb: &mut bool,
     sent_getaddr: &mut bool,
@@ -1332,7 +1329,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 chainstate.as_ref(),
                 mempool.as_ref(),
                 payload,
-                known,
+                &mut tx_inventory.known,
                 requested,
             )
             .await?
@@ -1356,22 +1353,16 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 fee_estimator,
                 flags,
                 tx_announce,
-                known,
+                &mut tx_inventory.known,
                 requested,
                 payload,
             )
             .await?;
         }
-        "mempool" => {
-            let txids = mempool_txids(mempool.as_ref(), TX_KNOWN_CAP, *peer_fee_filter_per_kb)?;
-            for txid in &txids {
-                let _ = touch_known(known, *txid);
-            }
-            send_inv_tx_limited(peer, limiter, &txids).await?;
-        }
+        "mempool" => tx_inventory.request_mempool(),
         "feefilter" => match parse_feefilter(payload) {
             Ok(filter) => {
-                *peer_fee_filter_per_kb = filter;
+                tx_inventory.fee_filter = filter;
             }
             Err(_) => {
                 misbehavior.record(20, "malformed feefilter payload")?;
@@ -1413,7 +1404,7 @@ async fn handle_inv<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<mempool::Mempool>,
     payload: &[u8],
-    known: &mut HashSet<Hash256>,
+    known: &mut KnownInventory,
     requested: &mut HashSet<Hash256>,
 ) -> Result<(), String> {
     let vectors = match parse_inv(payload) {
@@ -1423,6 +1414,7 @@ async fn handle_inv<S: KeyValueStore>(
             return Ok(());
         }
     };
+    known.note_tx_inv(&vectors);
     let mut to_request = Vec::new();
     let mut announced_recent_block = false;
     let tip_height = chainstate.best_block().ok().flatten().map(|tip| tip.height);
@@ -1449,7 +1441,6 @@ async fn handle_inv<S: KeyValueStore>(
             if vector.inv_type != MSG_TX {
                 continue;
             }
-            let _ = touch_known(known, vector.hash);
             if guard.contains(&vector.hash)
                 || guard.has_orphan(&vector.hash)
                 || guard.is_recent_reject(&vector.hash)
@@ -1493,7 +1484,7 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
     fee_estimator: &Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
-    known: &mut HashSet<Hash256>,
+    known: &mut KnownInventory,
     requested: &mut HashSet<Hash256>,
     payload: &[u8],
 ) -> Result<(), String> {
@@ -1511,6 +1502,7 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
             return Ok(());
         }
     };
+    touch_known(known, txid);
     let raw = payload.to_vec();
     let _ = requested.remove(&txid);
 
@@ -1548,13 +1540,11 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
 
     let mempool_prevouts = match decision {
         PreVerifyDecision::AlreadyPresent => {
-            let _ = touch_known(known, txid);
             return Ok(());
         }
         PreVerifyDecision::RecentReject | PreVerifyDecision::Conflict => {
             // State-dependent mempool conflicts and recent-reject repeats are already filtered
             // in O(1) before script/Groth16 work; never score/ban honest peers for them.
-            let _ = touch_known(known, txid);
             mempool_metrics.note_relay_reject();
             return Ok(());
         }
@@ -1605,7 +1595,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                 if let Ok(mut guard) = mempool.lock() {
                     guard.store_orphan(txid, raw, err.missing_inputs.clone(), true);
                 }
-                let _ = touch_known(known, txid);
 
                 let mut parent_txids: Vec<Hash256> = err
                     .missing_inputs
@@ -1650,7 +1639,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                     misbehavior.record(10, "invalid transaction script/shielded proof")?;
                 }
             }
-            let _ = touch_known(known, txid);
             mempool_metrics.note_relay_reject();
             return Ok(());
         }
@@ -1684,7 +1672,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
             if !missing_inputs.is_empty() {
                 guard.store_orphan(txid, raw, missing_inputs, true);
             }
-            let _ = touch_known(known, txid);
             return Ok(());
         }
         match guard.insert(entry) {
@@ -1725,7 +1712,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
         }
     }
 
-    let _ = touch_known(known, txid);
     let _ = tx_announce.send(txid);
 
     let cs_clone = Arc::clone(chainstate);
@@ -2367,62 +2353,6 @@ pub(crate) async fn request_txids_limited(
         send_message_limited(peer, limiter, "getdata", &payload).await?;
     }
     Ok(())
-}
-
-fn should_announce_tx(
-    mempool: &Mutex<mempool::Mempool>,
-    txid: &Hash256,
-    peer_fee_filter_per_kb: i64,
-) -> bool {
-    let peer_fee_filter_per_kb = peer_fee_filter_per_kb.max(0);
-    let guard = match mempool.lock() {
-        Ok(guard) => guard,
-        Err(_) => return false,
-    };
-    let entry = match guard.get(txid) {
-        Some(entry) => entry,
-        None => return false,
-    };
-    if peer_fee_filter_per_kb == 0 {
-        return true;
-    }
-    fee_rate_per_kb(entry.fee, entry.size()) >= peer_fee_filter_per_kb
-}
-
-fn mempool_txids(
-    mempool: &Mutex<mempool::Mempool>,
-    limit: usize,
-    peer_fee_filter_per_kb: i64,
-) -> Result<Vec<Hash256>, String> {
-    let guard = mempool
-        .lock()
-        .map_err(|_| "mempool lock poisoned".to_string())?;
-    let peer_fee_filter_per_kb = peer_fee_filter_per_kb.max(0);
-    let mut out = Vec::new();
-    for entry in guard.entries() {
-        if out.len() >= limit {
-            break;
-        }
-        if peer_fee_filter_per_kb > 0
-            && fee_rate_per_kb(entry.fee, entry.size()) < peer_fee_filter_per_kb
-        {
-            continue;
-        }
-        out.push(entry.txid);
-    }
-    Ok(out)
-}
-
-fn touch_known(known: &mut HashSet<Hash256>, txid: Hash256) -> bool {
-    if known.len() >= TX_KNOWN_CAP {
-        known.clear();
-    }
-    known.insert(txid)
-}
-
-fn fee_rate_per_kb(fee: i64, size: usize) -> i64 {
-    let size = i64::try_from(size.max(1)).unwrap_or(i64::MAX);
-    fee.saturating_mul(1000).saturating_div(size)
 }
 
 #[cfg(test)]

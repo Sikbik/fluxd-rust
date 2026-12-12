@@ -326,6 +326,10 @@ impl FjallStore {
             return Ok(());
         }
         let elapsed_ms = (self.started_at.elapsed().as_millis() as u64).saturating_add(1);
+        self.rotate_over_budget_at(elapsed_ms)
+    }
+
+    fn rotate_over_budget_at(&self, elapsed_ms: u64) -> Result<(), StoreError> {
         let last = self.last_wb_rotate_elapsed_ms.load(Ordering::Relaxed);
         if last != 0 && elapsed_ms.saturating_sub(last) < WRITE_BUFFER_ROTATE_INTERVAL_MS {
             return Ok(());
@@ -669,12 +673,22 @@ mod tests {
             "expected write-buffer enforcement to rotate even when all columns are < 128 KiB"
         );
 
-        // Immediate follow-up checks within the 50ms cooldown must be rate-limited.
-        store.enforce_write_buffer_budget().expect("rotate");
+        // Syncing a batch can itself take longer than the cooldown. Exercise
+        // both sides of the boundary independent of disk and scheduler load.
+        let deadline = first_rotate_ts + WRITE_BUFFER_ROTATE_INTERVAL_MS;
+        store.rotate_over_budget_at(deadline - 1).expect("cooldown");
         assert_eq!(
             store.last_wb_rotate_elapsed_ms.load(Ordering::Relaxed),
             first_rotate_ts,
             "consecutive calls within cooldown must not thrash rotations"
+        );
+
+        store
+            .rotate_over_budget_at(deadline)
+            .expect("next rotation");
+        assert_eq!(
+            store.last_wb_rotate_elapsed_ms.load(Ordering::Relaxed),
+            deadline
         );
 
         let mut saw_segment = false;

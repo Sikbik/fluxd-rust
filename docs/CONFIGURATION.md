@@ -237,6 +237,12 @@ RPC defaults:
 
 ## Mempool
 
+Transaction announcements use independent randomized rounds of 0.5 to 2.5 seconds per peer. Each connection holds at most 512 pending transaction IDs, waits at least 0.5 seconds for each queued hint and sends up to 64 IDs per message in shuffled order. An outbound peer can receive up to 16 IDs after its first delay. Every 5 to 15 minutes, either peer direction can sample up to 16 transactions that are at least a minute old and appear unknown to the peer.
+
+Requests for the mempool share the paced batches and cover up to 50,000 entries in a changing pool. Delivery is best effort. Queue limits, peer fee filters, reorganization checks and recent peer inventory can suppress a hint. Block announcements follow their own schedule.
+
+Local submission through RPC, Electrum or Esplora supports opt-in replacement under the mempool rules. C++ Flux peers do not relay these replacements. See [sendrawtransaction](RPC.md#sendrawtransaction) before relying on a fee increase.
+
 - `--mempool-max-mb N` (alias: `--maxmempool N`)
   - Maximum mempool size in MiB (default: `300`).
   - Set to `0` to disable the size cap.
