@@ -16,7 +16,7 @@ The genesis block remains queryable. Its coinbase is excluded from the spendable
 
 Keep durable writes enabled. During IBD the node coalesces changes into batches. A block seen in memory can be newer than the last durable batch. Block and undo data must reach storage before the batch that references them. A failed flush can halt publication and trigger shutdown. Preserve the log and check disk space, filesystem health, permissions and the data directory before restarting. A process restart test does not measure power-loss guarantees of the underlying storage.
 
-New databases keep UTXO, header and height lookup tables in memory outside the read cache. Existing databases retain their previous settings. Adopting the new settings is optional and requires a fresh sync or a full `--reindex` with all block files available. Check `db_pinned_filter_bytes` and `db_pinned_index_bytes` in `/stats` when comparing a new sync with an upgraded node. See [Fjall tuning](CONFIGURATION.md#fjall-tuning).
+New databases keep UTXO, header and height lookup tables in memory outside the read cache. Existing databases retain their previous settings. Adopting the new settings is optional and requires a fresh sync or a full `--reindex` with all block files available. The `/stats` fields `db_pinned_filter_bytes` and `db_pinned_index_bytes` measure current memory use. Compaction can move tables to partitioned levels where the filter counter drops to zero while Bloom filters remain active. A zero reading alone cannot tell you which settings the database uses. See [Fjall tuning](CONFIGURATION.md#fjall-tuning).
 
 ### Optional indexes
 
