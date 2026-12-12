@@ -4,6 +4,7 @@
 //! (`fluxd-rust start`, `fluxd-rust lite`, `fluxd-rust status`, `fluxd-rust stop`,
 //! `fluxd-rust doctor`, `fluxd-rust setup`) while preserving full power-user RPC and flag control.
 
+mod fusion_claim;
 mod vault_status;
 
 use std::fs::{self, File, OpenOptions};
@@ -4866,7 +4867,7 @@ fn fusion_usage() -> &'static str {
     "Fusion Parallel Asset (PA) Native-FLUX Claims (on-demand, Tor-compatible)\n\n\
 Usage:\n\
   fluxd-rust fusion [check] [address]                           Check claimable native FLUX PA rewards\n\
-  fluxd-rust fusion claim [address] [--yes]                     Claim Parallel Asset rewards to native FLUX\n\
+  fluxd-rust fusion claim [address] [--yes] [--expect-api URL]      Confirm a trusted custom Fusion server by URL\n\
   fluxd-rust fusion history [address]                           Show recent claimed PA payouts\n"
 }
 
@@ -5489,6 +5490,13 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 return Ok(());
             }
             println!("{}", bold(&cyan("Fusion Parallel Asset (PA) Rewards")));
+            if let Some(api) = res["fusion_api"].as_str() {
+                println!("  Server: {}", crate::p2p::sanitize_terminal_text(api));
+                if crate::fusion::is_custom_api(api) {
+                    eprintln!("{}", crate::fusion::CUSTOM_NOTICE);
+                }
+            }
+            println!("  {}", crate::fusion::SIGNING_NOTICE);
             if let Some(quotes) = res.get("quotes").and_then(|v| v.as_array()) {
                 let via = res
                     .get("via_tor_or_proxy")
@@ -5595,15 +5603,8 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
             Ok(())
         }
         "claim" => {
-            let mut yes = false;
-            let mut explicit_addr: Option<String> = None;
-            for a in &filtered_args {
-                if a == "--yes" || a == "-y" {
-                    yes = true;
-                } else if explicit_addr.is_none() {
-                    explicit_addr = Some(a.clone());
-                }
-            }
+            let options = fusion_claim::Options::parse(&filtered_args)?;
+            let explicit_addr = options.address;
             // U3: When no explicit address is passed, inspect/claim ALL discovered collateral addresses.
             let targets: Vec<String> = if let Some(a) = explicit_addr.clone() {
                 vec![a]
@@ -5629,7 +5630,7 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 addrs
             };
 
-            let mut claimable: Vec<(String, f64, f64, Value)> = Vec::new();
+            let mut claimable = Vec::new();
             let mut check_errors: Vec<(String, String)> = Vec::new();
             for addr in &targets {
                 match rpc_call(
@@ -5638,16 +5639,8 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                     Value::Array(vec![Value::String(addr.clone())]),
                 ) {
                     Ok(quote) => {
-                        let net = quote
-                            .get("total_reward_flux")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0);
-                        let fee = quote
-                            .get("total_fee_flux")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0);
-                        if net > 0.0 {
-                            claimable.push((addr.clone(), fee, net, quote));
+                        if let Some(claim) = fusion_claim::Candidate::from_quote(addr, &quote)? {
+                            claimable.push(claim);
                         }
                     }
                     Err(err) => check_errors.push((addr.clone(), err)),
@@ -5681,16 +5674,20 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 return Ok(());
             }
 
-            if !yes {
+            eprintln!("{}", crate::fusion::SIGNING_NOTICE);
+            for claim in &claimable {
+                eprintln!("{}", claim.notice());
+            }
+            if !options.submit {
                 println!("{}", bold(&cyan("Fusion Parallel Asset Claim Preview")));
-                let mut total_net = 0.0;
-                for (addr, fee, net, _) in &claimable {
-                    total_net += *net;
+                let mut total_net = 0i128;
+                for claim in &claimable {
+                    total_net += i128::from(claim.reward);
                     println!(
-                        "  {}  Fee {:.4}  Receive {} FLUX (native FLUX)",
-                        crate::p2p::sanitize_terminal_text(addr),
-                        fee,
-                        green(&format!("{net:.4}"))
+                        "  {}  Fee {}  Receive {} FLUX (native FLUX)",
+                        crate::p2p::sanitize_terminal_text(&claim.address),
+                        crate::format_amount(claim.fee.into()),
+                        green(&crate::format_amount(claim.reward.into()))
                     );
                 }
                 for (a, e) in &check_errors {
@@ -5704,13 +5701,21 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 if claimable.len() > 1 {
                     println!(
                         "\n  Total Receive: {} FLUX across {} addresses",
-                        green(&format!("{total_net:.4}")),
+                        green(&crate::format_amount(total_net)),
                         claimable.len()
                     );
                 }
                 let cmd_hint = match explicit_addr {
-                    Some(a) => format!("fluxd-rust fusion claim {a} --yes"),
+                    Some(a) => format!(
+                        "fluxd-rust fusion claim {} --yes",
+                        crate::p2p::sanitize_terminal_text(&a)
+                    ),
                     None => "fluxd-rust fusion claim --yes".to_string(),
+                };
+                let cmd_hint = if claimable.iter().any(|c| c.params(None).is_err()) {
+                    format!("{cmd_hint} --expect-api <trusted-url>")
+                } else {
+                    cmd_hint
                 };
                 println!(
                     "\n  Re-run with {} to submit Fusion claim(s).",
@@ -5724,12 +5729,13 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 .into_iter()
                 .map(|(a, e)| json!({"address": a, "error": e}))
                 .collect();
-            for (addr, _, _, _) in &claimable {
-                match rpc_call(
-                    &endpoint,
-                    "fusionclaimpa",
-                    Value::Array(vec![Value::String(addr.clone())]),
-                ) {
+            let confirmed = claimable
+                .iter()
+                .map(|c| c.params(options.expected_api.as_deref()))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (claim, params) in claimable.iter().zip(confirmed) {
+                let addr = &claim.address;
+                match rpc_call(&endpoint, "fusionclaimpa", params) {
                     Ok(res) => {
                         if !json_out {
                             let txid = crate::p2p::sanitize_terminal_text(

@@ -1,6 +1,7 @@
 mod address_details;
 mod fluxnode_start;
 mod fusion_addresses;
+mod fusion_claim;
 mod graphics;
 mod managed_nodes;
 mod navigation;
@@ -5739,6 +5740,7 @@ fn open_fusion_claim_modal(state: &mut TuiState) {
         return;
     }
     if ensure_wallet_unlocked_for_fluxnode_op(state) {
+        state.fusion_review = None;
         state.wallet_modal = Some(WalletModal::FusionClaim);
     }
 }
@@ -5758,22 +5760,17 @@ fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWall
         state.toast(ToastTone::Warning, "No claimable address selected.");
         return;
     };
-    // L2: Require a fresh, matching, claimable quote for the active address before submitting.
-    let quote_ready = state
-        .fusion_pa_quote
-        .as_ref()
-        .is_some_and(|q| q.address == addr && q.is_claimable());
-    if !quote_ready {
+    let Some(claim) = fusion_claim::take_review(state, &addr, &crate::configured_fusion_api_url())
+    else {
         state.toast(
             ToastTone::Warning,
-            "Press r to check this address for rewards before claiming.",
+            "Review the full address, server and quote before signing.",
         );
         return;
-    }
+    };
     let wallet_arc = Arc::clone(ops.wallet);
     let data_dir = state.data_dir.clone();
     let network = state.network;
-    let base_url = crate::configured_fusion_api_url();
     let proxy_cfg = crate::fusion::FusionProxyConfig::from_runtime();
     let tx = state.fusion_tx.clone();
     state.fusion_pa_inflight = true;
@@ -5783,9 +5780,8 @@ fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWall
         let evt = match crate::fusion::claim_pa_native_flux(
             wallet_arc.as_ref(),
             &data_dir,
-            &addr,
+            &claim,
             network,
-            &base_url,
             proxy_cfg,
         ) {
             Ok(result) => FusionAsyncEvent::ClaimSucceeded {
@@ -9246,6 +9242,7 @@ struct TuiState {
     fluxnode_delete_confirm: Option<FluxnodeDeleteConfirmState>,
     fusion_addresses: fusion_addresses::FusionAddresses,
     fusion_pa_quote: Option<crate::fusion::FusionPaQuote>,
+    fusion_review: Option<fusion_claim::Review>,
     fusion_pa_inflight: bool,
     fusion_pa_error: Option<String>,
     fusion_last_claim_txid: Option<String>,
@@ -9433,6 +9430,7 @@ impl TuiState {
             fluxnode_delete_confirm: None,
             fusion_addresses: fusion_addresses::FusionAddresses::default(),
             fusion_pa_quote: None,
+            fusion_review: None,
             fusion_pa_inflight: false,
             fusion_pa_error: None,
             fusion_last_claim_txid: None,
@@ -9796,6 +9794,7 @@ impl TuiState {
 
     fn set_privacy_mode(&mut self, enabled: bool) {
         self.privacy_mode = enabled;
+        self.fusion_review = None;
         if enabled {
             address_details::close(self);
             self.toasts.clear();
@@ -14069,6 +14068,7 @@ fn draw_frame(
     let area = frame.area();
     state.frame_size = (area.width, area.height);
     state.pq_sweep_review_visible = false;
+    state.fusion_review = None;
     state.clear_buttons();
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(style_base()), area);
@@ -14171,7 +14171,7 @@ fn draw_frame(
             draw_wallet_fluxnode_delete_confirm_modal(frame, state)
         }
         Layer::Wallet(WalletModal::FusionAddress) => fusion_addresses::draw(frame, state),
-        Layer::Wallet(WalletModal::FusionClaim) => draw_wallet_fusion_claim_modal(frame, state),
+        Layer::Wallet(WalletModal::FusionClaim) => fusion_claim::draw(frame, state),
     }
 
     // Forms have their own status rows. Never paint over a review, action bar or QR code.
@@ -24899,187 +24899,6 @@ fn draw_wallet_fluxnode_info_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         } else {
             "c copies txid:vout · v reveals secrets"
         },
-    );
-}
-
-fn draw_wallet_fusion_claim_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let (width, height) = modal_dimensions(frame.area(), 84, 17);
-    let inner = begin_modal(
-        frame,
-        state,
-        "Claim Fusion Parallel Assets (PA -> Native FLUX)",
-        th().brand,
-        width,
-        height,
-        false,
-    );
-    if inner.width < 24 || inner.height < 6 {
-        return;
-    }
-    let areas = modal_areas(inner);
-    let body_w = areas.body.width as usize;
-    let active_pa = state.active_fusion_pa_address();
-    let configured_url = crate::configured_fusion_api_url();
-    let route = if state.privacy_mode_active() {
-        format!("Tor / SOCKS5 -> {configured_url}")
-    } else {
-        format!("Direct HTTPS ({configured_url})")
-    };
-
-    let mut stack = RowStack::new(areas.body);
-    let active_addr_str = active_pa.as_ref().map(|(a, _, _)| a.clone());
-    if let Some((addr, label, _is_ssp)) = active_pa {
-        let shown = if state.privacy_mode {
-            crate::tui_features::mask_address(&addr)
-        } else {
-            addr
-        };
-        stack.push(kv_line(
-            "Address",
-            12,
-            vec![Span::styled(
-                shorten(&format!("{shown} [{label}]"), body_w.saturating_sub(12)),
-                style_text(),
-            )],
-        ));
-    }
-    stack.push(kv_line(
-        "Route",
-        12,
-        vec![Span::styled(
-            shorten(&route, body_w.saturating_sub(12)),
-            style_muted(),
-        )],
-    ));
-    stack.blank();
-
-    let mut can_claim = false;
-    if state.fusion_pa_inflight {
-        stack.push(Line::from(Span::styled(
-            "◐ Contacting Fusion API...",
-            style_warn(),
-        )));
-    } else if let Some(txid) = state.fusion_last_claim_txid.as_ref() {
-        stack.push(Line::from(Span::styled(
-            "✓ Native FLUX Parallel Asset claim submitted!",
-            style_ok(),
-        )));
-        let shown_txid = if state.privacy_mode {
-            "•••••••••••• (hidden in Privacy Mode)".to_string()
-        } else {
-            shorten(txid, body_w.saturating_sub(12))
-        };
-        stack.push(kv_line(
-            "Claim TxID",
-            12,
-            vec![Span::styled(shown_txid, style_accent())],
-        ));
-    } else if let Some(err) = state.fusion_pa_error.as_ref() {
-        let message = if state.privacy_mode {
-            "Fusion request failed. Details hidden.".to_string()
-        } else {
-            sanitize_terminal_text(err)
-        };
-        stack.push(modal_note(&message, body_w, style_error()));
-    } else if let Some(q) = state
-        .fusion_pa_quote
-        .as_ref()
-        .filter(|q| active_addr_str.as_deref() == Some(q.address.as_str()))
-    {
-        can_claim = q.is_claimable();
-        if state.privacy_mode {
-            stack.push(kv_line(
-                "Gross PA",
-                12,
-                vec![Span::styled(crate::tui_features::MASKED_FLUX, style_text())],
-            ));
-            stack.push(kv_line(
-                "Fusion Fee",
-                12,
-                vec![Span::styled(crate::tui_features::MASKED_FLUX, style_warn())],
-            ));
-            stack.push(kv_line(
-                "You Receive",
-                12,
-                vec![Span::styled(
-                    format!("{} (privacy mode)", crate::tui_features::MASKED_FLUX),
-                    if can_claim {
-                        fg_bold(th().success)
-                    } else {
-                        style_muted()
-                    },
-                )],
-            ));
-        } else {
-            stack.push(kv_line(
-                "Gross PA",
-                12,
-                vec![Span::styled(
-                    format!("{:.4} FLUX", q.total_claim_flux),
-                    style_text(),
-                )],
-            ));
-            stack.push(kv_line(
-                "Fusion Fee",
-                12,
-                vec![Span::styled(
-                    format!(
-                        "{:.4} FLUX (mining {:.4} + swap {:.4})",
-                        q.total_fee_flux, q.total_mining_fees_flux, q.total_swap_fees_flux
-                    ),
-                    style_warn(),
-                )],
-            ));
-            stack.push(kv_line(
-                "You Receive",
-                12,
-                vec![Span::styled(
-                    format!("{:.4} native FLUX", q.total_reward_flux),
-                    if can_claim {
-                        fg_bold(th().success)
-                    } else {
-                        style_muted()
-                    },
-                )],
-            ));
-        }
-    } else {
-        stack.push(modal_note(
-            "Press 'r' to refresh claimable Parallel Asset rewards from Fusion.",
-            body_w,
-            style_muted(),
-        ));
-    }
-    stack.blank();
-    stack.push(modal_note(
-        "Signs a one-time Fusion message phrase locally (no FLUX spent from your wallet). Native FLUX arrives at this address.",
-        body_w,
-        style_faint(),
-    ));
-    stack.render(frame, style_surface());
-    draw_modal_status(frame, state, areas.status);
-    draw_modal_actions(
-        frame,
-        state,
-        areas.actions,
-        &[
-            (
-                "Claim Native FLUX (Enter)",
-                UiButtonAction::FluxnodeSubmitFusionClaim,
-                if can_claim && !state.fusion_pa_inflight {
-                    PillTone::Success
-                } else {
-                    PillTone::Normal
-                },
-            ),
-            (
-                "Refresh (r)",
-                UiButtonAction::FluxnodeCheckPa,
-                PillTone::Normal,
-            ),
-            ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
-        ],
-        "N choose address",
     );
 }
 

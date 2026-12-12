@@ -18644,6 +18644,13 @@ fn rpc_setmanagedfluxnodedelegates(
     }))
 }
 
+fn fusion_details(mut value: Value, base_url: &str) -> Value {
+    value["fusion_api"] = json!(base_url);
+    value["custom_endpoint"] = json!(crate::fusion::is_custom_api(base_url));
+    value["signing_notice"] = json!(crate::fusion::SIGNING_NOTICE);
+    value
+}
+
 fn rpc_fusioncheckpa_with_url<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -18699,7 +18706,10 @@ fn rpc_fusioncheckpa_with_url<S: fluxd_storage::KeyValueStore>(
             proxy_cfg,
         )
         .map_err(|e| RpcError::new(RPC_WALLET_ERROR, e))?;
-        return serde_json::to_value(&quote).map_err(map_internal);
+        return Ok(fusion_details(
+            serde_json::to_value(&quote).map_err(map_internal)?,
+            base_url,
+        ));
     }
 
     let snapshot = crate::fluxnode_manager::discover_managed_fluxnodes(
@@ -18712,15 +18722,17 @@ fn rpc_fusioncheckpa_with_url<S: fluxd_storage::KeyValueStore>(
     .map_err(map_managed_fn_err)?;
     // L15: Never probe unrelated non-collateral wallet addresses when no collaterals exist.
     if snapshot.claimable_addresses.is_empty() {
-        return Ok(json!({
-            "fusion_api": base_url,
-            "via_tor_or_proxy": proxy_cfg.proxy.is_some(),
-            "quotes": [],
-            "errors": [],
-            "total_claim_zat": 0,
-            "total_fee_zat": 0,
-            "total_reward_zat": 0,
-        }));
+        return Ok(fusion_details(
+            json!({
+                "via_tor_or_proxy": proxy_cfg.proxy.is_some(),
+                "quotes": [],
+                "errors": [],
+                "total_claim_zat": 0,
+                "total_fee_zat": 0,
+                "total_reward_zat": 0,
+            }),
+            base_url,
+        ));
     }
 
     let mut quotes = Vec::with_capacity(snapshot.claimable_addresses.len());
@@ -18762,15 +18774,17 @@ fn rpc_fusioncheckpa_with_url<S: fluxd_storage::KeyValueStore>(
         }
     }
 
-    Ok(json!({
-        "fusion_api": base_url,
-        "via_tor_or_proxy": via_proxy,
-        "quotes": quotes,
-        "errors": errors,
-        "total_claim_zat": total_claim_zat,
-        "total_fee_zat": total_fee_zat,
-        "total_reward_zat": total_reward_zat,
-    }))
+    Ok(fusion_details(
+        json!({
+            "via_tor_or_proxy": via_proxy,
+            "quotes": quotes,
+            "errors": errors,
+            "total_claim_zat": total_claim_zat,
+            "total_fee_zat": total_fee_zat,
+            "total_reward_zat": total_reward_zat,
+        }),
+        base_url,
+    ))
 }
 
 fn rpc_fusioncheckpa<S: fluxd_storage::KeyValueStore>(
@@ -18800,26 +18814,38 @@ fn rpc_fusionclaimpa_with_url(
     base_url: &str,
     proxy_cfg: crate::fusion::FusionProxyConfig,
 ) -> Result<Value, RpcError> {
-    if params.len() != 1 {
+    if !(1..=2).contains(&params.len()) {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "fusionclaimpa expects 1 parameter: [address]",
+            "fusionclaimpa expects [address, expected_api?]",
         ));
     }
     let addr = params[0]
         .as_str()
         .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "address must be a string"))?;
+    let expected = params
+        .get(1)
+        .map(|api| {
+            api.as_str().ok_or_else(|| {
+                RpcError::new(RPC_INVALID_PARAMETER, "expected_api must be a URL string")
+            })
+        })
+        .transpose()?;
+    let claim = crate::fusion::ReviewedClaim::new(addr, base_url, expected)
+        .map_err(|message| RpcError::new(RPC_INVALID_PARAMETER, message))?;
     let data_dir = wallet_data_dir_for_rpc(wallet)?;
     let res = crate::fusion::claim_pa_native_flux(
         wallet,
         &data_dir,
-        addr,
+        &claim,
         chain_params.network,
-        base_url,
         proxy_cfg,
     )
     .map_err(map_managed_fn_err)?;
-    serde_json::to_value(&res).map_err(map_internal)
+    Ok(fusion_details(
+        serde_json::to_value(&res).map_err(map_internal)?,
+        base_url,
+    ))
 }
 
 fn rpc_fusionclaimpa(
@@ -50268,6 +50294,40 @@ mod hardening_tests {
     }
 
     #[test]
+    fn fusion_claim_requires_matching_custom_api_before_wallet_or_network_access() {
+        let (_chainstate, params, data_dir) = setup_regtest_chainstate_standard();
+        let wallet = Mutex::new(Wallet::load_or_create(&data_dir, Network::Regtest).unwrap());
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let custom = format!("http://{}", server.local_addr().unwrap());
+        for mut args in [
+            vec![],
+            vec![json!(true)],
+            vec![json!(crate::fusion::DEFAULT_FUSION_API_URL)],
+        ] {
+            args.insert(0, json!("invalid address"));
+            let err = rpc_fusionclaimpa_with_url(
+                &wallet,
+                args,
+                &params,
+                &custom,
+                crate::fusion::FusionProxyConfig {
+                    proxy: None,
+                    require_rfc1929_tor: false,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, RPC_INVALID_PARAMETER);
+            assert!(err.message.contains("expected_api"));
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
     fn managed_fluxnodes_syncing_status_and_no_collateral_fusion_check_m8_l15() {
         let (chainstate, params, data_dir) = setup_regtest_chainstate_standard();
         let mempool = Mutex::new(Mempool::new(1024 * 1024));
@@ -50312,6 +50372,9 @@ mod hardening_tests {
             },
         )
         .expect("empty fusion check without network");
+        assert_eq!(check["custom_endpoint"], true);
+        assert_eq!(check["fusion_api"], "http://127.0.0.1:1");
+        assert_eq!(check["signing_notice"], crate::fusion::SIGNING_NOTICE);
         assert_eq!(check["quotes"].as_array().unwrap().len(), 0);
         assert_eq!(check["errors"].as_array().unwrap().len(), 0);
 

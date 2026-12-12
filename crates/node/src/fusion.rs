@@ -28,7 +28,6 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use fluxd_consensus::money::COIN;
 use fluxd_consensus::params::Network;
 use fluxd_primitives::address::address_to_script_pubkey;
 use fluxd_script::standard::{classify_script_pubkey, ScriptType};
@@ -41,6 +40,10 @@ use crate::fluxnode_manager::parse_strict_txid_hex;
 use crate::p2p::sanitize_terminal_text;
 use crate::ssp::{hex_encode, sign_flux_message, SspVaultState};
 use crate::wallet::Wallet;
+
+mod amount;
+mod consent;
+pub(crate) use consent::{is_custom_api, ReviewedClaim, CUSTOM_NOTICE, SIGNING_NOTICE};
 
 pub const DEFAULT_FUSION_API_URL: &str = "https://fusion.runonflux.io";
 
@@ -545,29 +548,6 @@ fn extract_fusion_error(val: &Value) -> String {
     "Fusion API returned an error".to_string()
 }
 
-fn json_number_as_nonneg_flux(v: Option<&Value>) -> Result<f64, String> {
-    let Some(val) = v else {
-        return Ok(0.0);
-    };
-    let n = if let Some(f) = val.as_f64() {
-        f
-    } else if let Some(s) = val.as_str() {
-        s.trim()
-            .parse::<f64>()
-            .map_err(|_| "Fusion returned non-numeric FLUX amount".to_string())?
-    } else {
-        return Err("Fusion returned invalid FLUX amount type".to_string());
-    };
-    if !n.is_finite() || n < 0.0 || n > 100_000_000.0 {
-        return Err("Fusion returned out-of-range FLUX amount".to_string());
-    }
-    Ok(n)
-}
-
-fn flux_to_zat(flux: f64) -> i64 {
-    (flux * (COIN as f64)).round() as i64
-}
-
 /// Strictly validates a Fusion `/messagephrase` challenge before signing anything with wallet keys.
 ///
 /// Requires `16..=128` ASCII alphanumeric characters beginning with a 13-digit millisecond Unix
@@ -631,10 +611,19 @@ pub fn check_pa_available(
 
     let (status, body, via_proxy) =
         fusion_http_request(base_url, &endpoint, "GET", &headers, None, proxy_cfg)?;
-    let parsed: Value = serde_json::from_slice(&body).map_err(|_| {
+    parse_pa_quote(&body, status, clean_addr, via_proxy)
+}
+
+fn parse_pa_quote(
+    body: &[u8],
+    status: u16,
+    clean_addr: String,
+    via_proxy: bool,
+) -> Result<FusionPaQuote, String> {
+    let parsed = amount::parse_response(body).map_err(|_| {
         format!(
             "Fusion API returned non-JSON response (HTTP {status}): {}",
-            sanitize_error_snippet(&String::from_utf8_lossy(&body))
+            sanitize_error_snippet(&String::from_utf8_lossy(body))
         )
     })?;
 
@@ -675,22 +664,22 @@ pub fn check_pa_available(
     let data = parsed
         .get("data")
         .ok_or_else(|| "Fusion response missing 'data' object".to_string())?;
-    let total_claim_flux = json_number_as_nonneg_flux(data.get("totalClaim"))?;
-    let total_mining_fees_flux = json_number_as_nonneg_flux(data.get("totalMiningFees"))?;
-    let total_swap_fees_flux = json_number_as_nonneg_flux(data.get("totalSwapFees"))?;
-    let total_fee_flux = json_number_as_nonneg_flux(data.get("totalFee"))?;
-    let total_reward_flux = json_number_as_nonneg_flux(data.get("totalReward"))?;
+    let claim = amount::read(data.get("totalClaim"))?;
+    let mining_fees = amount::read(data.get("totalMiningFees"))?;
+    let swap_fees = amount::read(data.get("totalSwapFees"))?;
+    let fee = amount::read(data.get("totalFee"))?;
+    let reward = amount::read(data.get("totalReward"))?;
 
     Ok(FusionPaQuote {
         address: clean_addr,
-        total_claim_flux,
-        total_mining_fees_flux,
-        total_swap_fees_flux,
-        total_fee_flux,
-        total_reward_flux,
-        total_claim_zat: flux_to_zat(total_claim_flux),
-        total_fee_zat: flux_to_zat(total_fee_flux),
-        total_reward_zat: flux_to_zat(total_reward_flux),
+        total_claim_flux: claim.flux,
+        total_mining_fees_flux: mining_fees.flux,
+        total_swap_fees_flux: swap_fees.flux,
+        total_fee_flux: fee.flux,
+        total_reward_flux: reward.flux,
+        total_claim_zat: claim.zat,
+        total_fee_zat: fee.zat,
+        total_reward_zat: reward.zat,
         via_tor_or_proxy: via_proxy,
     })
 }
@@ -733,15 +722,15 @@ pub fn fetch_message_phrase(
 /// for either a Standard (`t1...` P2PKH) or SSP 2-of-2 (`t3...` P2SH) address owned by this wallet.
 ///
 /// Lock discipline: never holds `ssp_vault_lock` or `wallet` mutex across network I/O.
-pub fn claim_pa_native_flux(
+pub(crate) fn claim_pa_native_flux(
     wallet: &Mutex<Wallet>,
     data_dir: &Path,
-    address: &str,
+    claim: &ReviewedClaim,
     network: Network,
-    base_url: &str,
     proxy_cfg: FusionProxyConfig,
 ) -> Result<FusionClaimResult, String> {
-    let clean_addr = validate_flux_address_for_fusion(address, network)?;
+    let base_url = claim.api();
+    let clean_addr = validate_flux_address_for_fusion(claim.address(), network)?;
     let target_script = address_to_script_pubkey(&clean_addr, network)
         .map_err(|_| "invalid Flux address".to_string())?;
 
@@ -914,10 +903,18 @@ pub fn fetch_claimed_history(
     let endpoint = format!("/coinbase/claimed?address={clean_addr}");
     let (status, body, via_proxy) =
         fusion_http_request(base_url, &endpoint, "GET", &[], None, proxy_cfg)?;
-    let parsed: Value = serde_json::from_slice(&body).map_err(|_| {
+    parse_claimed_history(&body, status, via_proxy)
+}
+
+fn parse_claimed_history(
+    body: &[u8],
+    status: u16,
+    via_proxy: bool,
+) -> Result<(Vec<FusionClaimHistoryEntry>, bool), String> {
+    let parsed = amount::parse_response(body).map_err(|_| {
         format!(
             "Fusion claimed history returned non-JSON response (HTTP {status}): {}",
-            sanitize_error_snippet(&String::from_utf8_lossy(&body))
+            sanitize_error_snippet(&String::from_utf8_lossy(body))
         )
     })?;
     if !(200..300).contains(&status) {
@@ -949,12 +946,12 @@ pub fn fetch_claimed_history(
                 .and_then(|v| v.as_str())
                 .map(sanitize_error_snippet)
                 .unwrap_or_else(|| "flux".to_string());
-            let amount_flux = json_number_as_nonneg_flux(
+            let amount_flux = amount::read(
                 item.get("amount")
                     .or_else(|| item.get("totalReward"))
                     .or_else(|| item.get("reward")),
             )
-            .unwrap_or(0.0);
+            .map_or(0.0, |amount| amount.flux);
             let status_str = item
                 .get("status")
                 .and_then(|v| v.as_str())
@@ -982,7 +979,68 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    use fluxd_consensus::money::COIN;
     use fluxd_script::message::recover_signed_message_pubkey;
+
+    #[test]
+    fn quote_keeps_exact_zatoshis_for_numbers_and_strings() {
+        let body = br#"{"status":"success","data":{
+            "totalClaim":90071992.54740993, "totalFee":" 1.45e-7 ",
+            "totalMiningFees":1e-8, "totalSwapFees":"0.000000135",
+            "totalReward":"90071992.54740979"
+        }}"#;
+        let quote = parse_pa_quote(body, 200, "test".into(), true).unwrap();
+        assert_eq!(quote.total_claim_zat, 9_007_199_254_740_993);
+        assert_eq!(quote.total_fee_zat, 15);
+        assert_eq!(quote.total_reward_zat, 9_007_199_254_740_979);
+        let rpc = serde_json::to_value(&quote).unwrap();
+        assert_eq!(rpc["total_claim_zat"], 9_007_199_254_740_993_i64);
+        assert!(rpc["total_claim_flux"].is_number());
+        assert_eq!(rpc["total_mining_fees_flux"], 1e-8);
+        assert_eq!(rpc["total_swap_fees_flux"], 0.000000135);
+    }
+
+    #[test]
+    fn quote_rounds_once_at_half_a_zatoshi() {
+        for (amount, expected) in [
+            ("4.999999999999999999999e-9", 0),
+            (r#""0.000000004999999999999999999""#, 0),
+            ("5e-9", 1),
+            (r#""5.00000000000001E-9""#, 1),
+            ("0.000000145", 15),
+            ("0.30000000000000004", 30_000_000),
+        ] {
+            let body = format!(r#"{{"status":"success","data":{{"totalReward":{amount}}}}}"#);
+            let quote = parse_pa_quote(body.as_bytes(), 200, "test".into(), false).unwrap();
+            assert_eq!(quote.total_reward_zat, expected, "{amount}");
+            assert_eq!(quote.is_claimable(), expected > 0);
+            assert_eq!(quote.total_fee_zat, 0);
+        }
+    }
+
+    #[test]
+    fn quote_enforces_the_limit_before_rounding() {
+        let body = br#"{"status":"success","data":{"totalMiningFees":100000000.0000000001}}"#;
+        assert!(parse_pa_quote(body, 200, "test".into(), false).is_err());
+    }
+
+    #[test]
+    fn history_preserves_amount_aliases_and_numeric_timestamps() {
+        let body = br#"{"status":"success","data":[
+            {"amount":1.25,"reward":3,"timestamp":1700000000000},
+            {"totalReward":"2.75E+0","time":123},
+            {"reward":1.45e-7}, {"amount":"invalid"}, {"amount":-1}, {}
+        ]}"#;
+        let (entries, via_proxy) = parse_claimed_history(body, 200, true).unwrap();
+        assert!(via_proxy);
+        assert_eq!(entries[0].timestamp, Some(1_700_000_000_000));
+        assert_eq!(entries[1].timestamp, Some(123));
+        assert_eq!(
+            entries.iter().map(|e| e.amount_flux).collect::<Vec<_>>(),
+            [1.25, 2.75, 1.45e-7, 0.0, 0.0, 0.0]
+        );
+        assert!(serde_json::to_value(&entries).unwrap()[0]["amount_flux"].is_number());
+    }
 
     fn spawn_mock_fusion_server(
         expected_addr: String,
@@ -1125,8 +1183,14 @@ mod tests {
         assert_eq!(quote.total_reward_zat, 41 * COIN);
         assert!(quote.is_claimable());
 
-        let result = claim_pa_native_flux(&wallet, &dir, &addr, Network::Mainnet, &base_url, proxy)
-            .expect("claim");
+        let result = claim_pa_native_flux(
+            &wallet,
+            &dir,
+            &ReviewedClaim::new(&addr, &base_url, Some(&base_url)).unwrap(),
+            Network::Mainnet,
+            proxy,
+        )
+        .expect("claim");
         assert_eq!(result.txid, "ab".repeat(32));
         assert_eq!(result.ownership_kind, "standard_p2pkh");
 
@@ -1188,9 +1252,8 @@ mod tests {
         let result = claim_pa_native_flux(
             &wallet,
             &dir,
-            &addr0.address,
+            &ReviewedClaim::new(&addr0.address, &base_url, Some(&base_url)).unwrap(),
             Network::Mainnet,
-            &base_url,
             proxy,
         )
         .expect("ssp claim");

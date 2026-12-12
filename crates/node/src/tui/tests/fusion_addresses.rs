@@ -268,3 +268,48 @@ fn fusion_never_attaches_the_wrong_flux_id_or_reuses_a_stale_result() {
     h.state.refresh_fusion_addresses();
     assert_eq!(h.state.fusion_addresses.rows.len(), 1);
 }
+
+#[test]
+fn fusion_claim_requires_visible_fresh_review_for_selected_address() {
+    let (mut h, address, other, _) = wallet_with_ssp();
+    h.state.fusion_pa_quote = Some(crate::fusion::FusionPaQuote {
+        address: address.clone(),
+        total_claim_flux: 1.0,
+        total_mining_fees_flux: 0.0,
+        total_swap_fees_flux: 0.0,
+        total_fee_flux: 0.0,
+        total_reward_flux: 1.0,
+        total_claim_zat: 100_000_000,
+        total_fee_zat: 0,
+        total_reward_zat: 100_000_000,
+        via_tor_or_proxy: false,
+    });
+    h.key(KeyCode::Char('C'));
+    assert_eq!(h.state.wallet_modal, Some(WalletModal::FusionClaim));
+    let api = crate::configured_fusion_api_url();
+    for (width, height) in [(80, 24), (100, 28)] {
+        let screen = h.render(width, height);
+        assert!(screen.contains(&address), "{screen}");
+        assert!(screen.contains(&api));
+        assert!(screen.contains(crate::fusion::SIGNING_NOTICE));
+        assert!(fusion_claim::take_review(&mut h.state, &address, &api).is_some());
+        assert!(fusion_claim::take_review(&mut h.state, &address, &api).is_none());
+    }
+    h.render(80, 24);
+    assert!(fusion_claim::take_review(&mut h.state, &other, &api).is_none());
+    h.render(80, 24);
+    assert!(
+        fusion_claim::take_review(&mut h.state, &address, "https://different.example").is_none()
+    );
+    h.render(80, 24);
+    h.state.fusion_pa_quote.as_mut().unwrap().total_reward_zat -= 1;
+    assert!(fusion_claim::take_review(&mut h.state, &address, &api).is_none());
+    h.render(80, 24);
+    h.state.set_privacy_mode(true);
+    assert!(!h.render(100, 28).contains(&address));
+    assert!(fusion_claim::take_review(&mut h.state, &address, &api).is_none());
+    h.state.set_privacy_mode(false);
+    h.render(80, 24);
+    h.render(35, 10);
+    assert!(fusion_claim::take_review(&mut h.state, &address, &api).is_none());
+}

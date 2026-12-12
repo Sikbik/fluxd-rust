@@ -3441,6 +3441,9 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         } else {
             let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
         }
+        if fusion::is_custom_api(&config.fusion_api_url) {
+            log_warn!("{} {}", fusion::CUSTOM_NOTICE, fusion::SIGNING_NOTICE);
+        }
         let _ = FUSION_API_URL.set(config.fusion_api_url.clone());
 
         let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
