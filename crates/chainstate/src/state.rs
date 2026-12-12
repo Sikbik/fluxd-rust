@@ -19,7 +19,7 @@ use fluxd_consensus::{
     fluxnode_tier_from_collateral, foundation_fund_amount, is_swap_pool_interval,
     min_dev_fund_amount, swap_pool_amount, ChainParams, ConsensusParams, Hash256,
 };
-use fluxd_fluxnode::cache::{apply_fluxnode_tx, FluxnodeStartMeta};
+use fluxd_fluxnode::cache::{apply_fluxnode_tx_with_validated_confirm, FluxnodeStartMeta};
 use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus, KeyId};
 use fluxd_primitives::address_to_script_pubkey;
 use fluxd_primitives::block::{Block, CompactBlockHeader};
@@ -4725,21 +4725,23 @@ impl<S: KeyValueStore> ChainState<S> {
                     .ok_or(ChainStateError::ValueOutOfRange)?;
             }
 
+            let mut validated_confirm = None;
             if let Some(collateral) = fluxnode_collateral(tx) {
                 let key = outpoint_key_bytes(collateral);
                 if let std::collections::hash_map::Entry::Vacant(e) = fluxnode_before.entry(key) {
                     // Reuse the exact pre-block record checked above for undo.
                     // Fall back if a publication overlapped validation.
-                    let prev = match validated_fluxnode {
+                    let (prev, generation) = match validated_fluxnode {
                         Some((generation, record))
                             if generation & 1 == 0 && self.generation() == generation =>
                         {
                             self.store.check_health()?;
-                            record
+                            (record, Some(generation))
                         }
-                        _ => self.fluxnode_record(collateral)?,
+                        _ => (self.fluxnode_record(collateral)?, None),
                     };
-                    e.insert((collateral.clone(), prev));
+                    let (_, prev) = e.insert((collateral.clone(), prev));
+                    validated_confirm = generation.zip(prev.as_ref());
                 }
                 if fluxnode_updates_delegates(tx) && !delegate_before.contains_key(&key) {
                     let prev = self.store.get(Column::FluxnodeDelegates, key.as_bytes())?;
@@ -4761,9 +4763,19 @@ impl<S: KeyValueStore> ChainState<S> {
             let start_meta_entry = start_operator
                 .as_ref()
                 .and_then(|(collateral, _)| fluxnode_start_meta.get(collateral).copied());
-            if let Some(updated_record) =
-                apply_fluxnode_tx(&self.store, &mut batch, tx, height as u32, start_meta_entry)?
-            {
+            // Only the first transaction for this outpoint can reuse its own
+            // validated record. Never take a previous transaction's overlay.
+            let current = validated_confirm.and_then(|(generation, record)| {
+                (generation == self.generation()).then_some(record)
+            });
+            if let Some(updated_record) = apply_fluxnode_tx_with_validated_confirm(
+                &self.store,
+                &mut batch,
+                tx,
+                height as u32,
+                start_meta_entry,
+                current,
+            )? {
                 let key = outpoint_key_bytes(&updated_record.collateral);
                 fluxnode_overlay.insert(key, Some(updated_record));
             }
@@ -8520,6 +8532,7 @@ mod tests {
     use fluxd_consensus::rewards::min_dev_fund_amount;
     use fluxd_consensus::upgrades::UpgradeIndex;
     use fluxd_consensus::TimedPublicKey;
+    use fluxd_fluxnode::cache::apply_fluxnode_tx;
     use fluxd_primitives::block::{Block, BlockHeader, CURRENT_VERSION};
     use fluxd_primitives::outpoint::OutPoint;
     use fluxd_primitives::transaction::{

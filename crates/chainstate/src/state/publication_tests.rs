@@ -1068,6 +1068,69 @@ fn connect_record_uses_only_published_positive_payments_and_preserves_raw_ip() {
 }
 
 #[test]
+fn confirm_reuses_only_the_matching_record_and_obeys_durability() {
+    let store = WriteOverlayStore::new(TestStore::default());
+    let key = outpoint_key_bytes(&outpoint());
+    let previous = record(2);
+    store
+        .put(Column::Fluxnode, key.as_bytes(), &previous.encode())
+        .unwrap();
+    let mut tx = make_tx(vec![], vec![]);
+    tx.version = fluxd_primitives::transaction::FLUXNODE_TX_VERSION;
+    tx.fluxnode = Some(FluxnodeTx::V5(FluxnodeTxV5::Confirm(FluxnodeConfirmTx {
+        collateral: outpoint(),
+        sig_time: 10,
+        benchmark_tier: 1,
+        benchmark_sig_time: 11,
+        update_type: 1,
+        ip: "192.0.2.1".into(),
+        ip_raw: None,
+        sig: vec![],
+        benchmark_sig: vec![],
+    })));
+    let apply = |candidate: Option<&FluxnodeRecord>| {
+        let mut batch = WriteBatch::new();
+        let result =
+            apply_fluxnode_tx_with_validated_confirm(&store, &mut batch, &tx, 100, None, candidate);
+        if let Ok(Some(updated)) = &result {
+            assert!(matches!(batch.iter().next(), Some(WriteOp::Put {
+                column: Column::Fluxnode, key: k, value,
+            }) if k.as_slice() == key.as_bytes() && value.as_slice() == updated.encode()));
+            assert_eq!(batch.len(), 1);
+        } else {
+            assert!(batch.is_empty());
+        }
+        result
+    };
+    let reads = || store.inner().record_reads.load(AtomicOrdering::Relaxed);
+    let applied = apply(Some(&previous)).unwrap().unwrap();
+    assert_eq!(reads(), 0);
+    assert_eq!(applied.last_confirmed_height, 100);
+    assert_eq!(applied.last_paid_height, 2);
+    assert_eq!(apply(None).unwrap().as_ref(), Some(&applied));
+    let mut other = record(9);
+    other.collateral.index += 1;
+    assert_eq!(apply(Some(&other)).unwrap().as_ref(), Some(&applied));
+    assert_eq!(reads(), 2);
+    store.delete(Column::Fluxnode, key.as_bytes()).unwrap();
+    assert!(apply(Some(&other)).unwrap().is_none());
+    store
+        .put(Column::Fluxnode, key.as_bytes(), &[0xff])
+        .unwrap();
+    assert!(apply(Some(&other)).is_err());
+    assert_eq!(reads(), 4);
+    store
+        .put(Column::Fluxnode, key.as_bytes(), &previous.encode())
+        .unwrap();
+    store.durability().fail("test failure");
+    assert!(apply(Some(&previous))
+        .unwrap_err()
+        .to_string()
+        .contains("test failure"));
+    assert_eq!(reads(), 4);
+}
+
+#[test]
 fn durability_failure_fences_warm_connect_reads() {
     let (_dir, cs) = test_state(WriteOverlayStore::new(MemoryStore::new()));
     let key = outpoint_key_bytes(&outpoint());

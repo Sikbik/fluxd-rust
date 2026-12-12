@@ -23,6 +23,19 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
     height: u32,
     start_meta: Option<FluxnodeStartMeta>,
 ) -> Result<Option<FluxnodeRecord>, StoreError> {
+    apply_fluxnode_tx_with_validated_confirm(store, batch, tx, height, start_meta, None)
+}
+
+/// The caller may supply the pre-block record validated for this CONFIRM
+/// only while the same storage generation is still published.
+pub fn apply_fluxnode_tx_with_validated_confirm<S: KeyValueStore>(
+    store: &S,
+    batch: &mut WriteBatch,
+    tx: &Transaction,
+    height: u32,
+    start_meta: Option<FluxnodeStartMeta>,
+    validated_confirm: Option<&FluxnodeRecord>,
+) -> Result<Option<FluxnodeRecord>, StoreError> {
     let Some(fluxnode) = tx.fluxnode.as_ref() else {
         return Ok(None);
     };
@@ -95,14 +108,9 @@ pub fn apply_fluxnode_tx<S: KeyValueStore>(
             }
         },
         FluxnodeTx::V5(FluxnodeTxV5::Confirm(confirm))
-        | FluxnodeTx::V6(FluxnodeTxV6::Confirm(confirm)) => update_fluxnode_confirm(
-            store,
-            batch,
-            &confirm.collateral,
-            height,
-            confirm.update_type,
-            confirm,
-        ),
+        | FluxnodeTx::V6(FluxnodeTxV6::Confirm(confirm)) => {
+            update_fluxnode_confirm(store, batch, height, confirm, validated_confirm)
+        }
     }
 }
 
@@ -215,15 +223,22 @@ pub fn load_fluxnode_delegates<S: KeyValueStore>(
 fn update_fluxnode_confirm<S: KeyValueStore>(
     store: &S,
     batch: &mut WriteBatch,
-    collateral: &OutPoint,
     height: u32,
-    update_type: u8,
     confirm: &FluxnodeConfirmTx,
+    validated_confirm: Option<&FluxnodeRecord>,
 ) -> Result<Option<FluxnodeRecord>, StoreError> {
-    let Some(mut record) = load_fluxnode_record(store, collateral)? else {
-        return Ok(None);
+    let collateral = &confirm.collateral;
+    let mut record = match validated_confirm {
+        Some(record) if &record.collateral == collateral => {
+            store.check_health()?;
+            record.clone()
+        }
+        _ => match load_fluxnode_record(store, collateral)? {
+            Some(record) => record,
+            None => return Ok(None),
+        },
     };
-    match update_type {
+    match confirm.update_type {
         0 => {
             if record.status != FluxnodeStatus::Started {
                 return Err(StoreError::Backend(
