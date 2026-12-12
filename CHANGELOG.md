@@ -20,6 +20,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 
 ### Fixed
 
+- Decoded Sapling transactions include the shielded spends, outputs and balance in zatoshis. Address validation displays the Sapling transmission key in the same byte order as the C++ daemon.
 - Hash and timelock vaults check which transaction spent the funds before showing a confirmation. A reorganization can reverse a confirmation. It cannot hide a preimage already disclosed. Restored wallets retry missing spend evidence and warn when disclosure history is incomplete.
 - The Sapling and Sprout provers verify parameter files and retry initialization after a correction. Proxy startup checks local parameter integrity when parameter fetching is enabled.
 - PoN header requests resume as blocks arrive. Nodes at the same tip wait for new headers after an empty reply. The downloader releases large checkpoint buffers after use. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.

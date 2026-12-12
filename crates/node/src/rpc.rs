@@ -9469,7 +9469,7 @@ fn rpc_zvalidateaddress(
             "ismine": ismine,
             "iswatchonly": iswatchonly,
             "diversifier": hex_bytes(&diversifier),
-            "diversifiedtransmissionkey": hex_bytes(&diversified_transmission_key),
+            "diversifiedtransmissionkey": hash256_to_hex(&diversified_transmission_key),
         }));
     }
 
@@ -29069,6 +29069,8 @@ fn branch_len<S: fluxd_storage::KeyValueStore>(
     Ok(tip_height)
 }
 
+mod sapling_json;
+
 pub(crate) fn tx_to_json(tx: &Transaction, network: Network) -> Result<Value, RpcError> {
     let txid = tx.txid().map_err(map_internal)?;
     let encoded = tx.consensus_encode().map_err(map_internal)?;
@@ -29083,6 +29085,9 @@ pub(crate) fn tx_to_json(tx: &Transaction, network: Network) -> Result<Value, Rp
     if tx.f_overwintered {
         entry["versiongroupid"] = Value::String(format!("{:08x}", tx.version_group_id));
         entry["expiryheight"] = Value::Number(tx.expiry_height.into());
+        if tx.version == 4 && tx.version_group_id == SAPLING_VERSION_GROUP_ID {
+            sapling_json::add_fields(&mut entry, tx);
+        }
     }
 
     let mut vin = Vec::with_capacity(tx.vin.len());
@@ -32234,8 +32239,8 @@ mod tests {
             Some(expected_transmissionkey.as_str())
         );
 
-        let sapling_diversifier = [0x33u8; 11];
-        let sapling_pk_d = [0x44u8; 32];
+        let sapling_diversifier: [u8; 11] = std::array::from_fn(|i| i as u8);
+        let sapling_pk_d: [u8; 32] = std::array::from_fn(|i| i as u8);
         let mut sapling_payload = Vec::new();
         sapling_payload.extend_from_slice(&sapling_diversifier);
         sapling_payload.extend_from_slice(&sapling_pk_d);
@@ -32254,16 +32259,14 @@ mod tests {
         assert_eq!(obj.get("type").and_then(Value::as_str), Some("sapling"));
         assert_eq!(obj.get("ismine").and_then(Value::as_bool), Some(false));
         assert_eq!(obj.get("iswatchonly").and_then(Value::as_bool), Some(false));
-        let expected_diversifier = hex_bytes(&sapling_diversifier);
         assert_eq!(
             obj.get("diversifier").and_then(Value::as_str),
-            Some(expected_diversifier.as_str())
+            Some("000102030405060708090a")
         );
-        let expected_pk_d = hex_bytes(&sapling_pk_d);
         assert_eq!(
             obj.get("diversifiedtransmissionkey")
                 .and_then(Value::as_str),
-            Some(expected_pk_d.as_str())
+            Some("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100")
         );
     }
 

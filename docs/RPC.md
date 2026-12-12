@@ -694,6 +694,7 @@ Notes:
 
 - Params: `hexstring` (string)
 - Result: decoded transaction object (same shape as `getrawtransaction` verbose output, without block metadata).
+- Sapling v4 transactions include `valueBalance`, the signed integer `valueBalanceZat`, `vShieldedSpend` and `vShieldedOutput`. A nonempty shielded bundle also includes `bindingSig`. Use the integer field for exact comparisons.
 
 ### decodescript
 
@@ -723,6 +724,7 @@ Notes:
 
 Notes:
 - Uses Flux network HRPs (mainnet `za`, testnet `ztestacadia`, regtest `zregtestsapling`).
+- In 0.5.0, `diversifiedtransmissionkey` follows the C++ 256-bit display order. Reverse its bytes when reconstructing the raw Sapling address payload. The diversifier stays in payload order.
 - For Sapling addresses, `ismine=true` when the wallet has a spending key for the address, and `iswatchonly=true` when the wallet has an imported viewing key (watch-only) for the address.
 
 ### createmultisig
