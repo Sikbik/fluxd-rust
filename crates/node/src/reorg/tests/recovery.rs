@@ -2,6 +2,7 @@ use super::*;
 
 #[cfg(unix)]
 mod crash;
+mod selection;
 
 impl Fixture {
     fn reopen(&mut self, file_size: u64) {

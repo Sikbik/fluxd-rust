@@ -792,6 +792,17 @@ pub(crate) fn announce_new_block(hash: Hash256) {
     }
 }
 
+fn announce_near_tip<S: KeyValueStore>(chainstate: &ChainState<S>, hash: Hash256, height: i32) {
+    if chainstate
+        .best_header()
+        .ok()
+        .flatten()
+        .is_some_and(|header| header.height.saturating_sub(height) <= 2)
+    {
+        announce_new_block(hash);
+    }
+}
+
 enum CliAction {
     Run(Config),
     TuiAttach {
@@ -10032,6 +10043,17 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
     stalled_root: Hash256,
     gap: i32,
 ) -> Result<bool, String> {
+    let writer = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    if chainstate
+        .reorg_fallback()
+        .map_err(|err| err.to_string())?
+        .is_some()
+    {
+        // Activation owns both tips while a fork trial is pending.
+        return Ok(false);
+    }
     let Some(best_header) = chainstate.best_header().map_err(|err| err.to_string())? else {
         return Ok(false);
     };
@@ -10105,12 +10127,8 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
 
     let mut purged_compact = 0usize;
     let rewind_res: Result<(), String> = {
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
-        if should_mark_failed {
+        if should_mark_failed && best_block.is_some() {
             let mut fail_batch = WriteBatch::new();
-            let mut marked = false;
             if !is_hardcoded_cp(&stalled_root)
                 && chainstate
                     .header_entry(&stalled_root)
@@ -10120,21 +10138,17 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
                 chainstate
                     .mark_header_failed(&mut fail_batch, &stalled_root)
                     .map_err(|err| err.to_string())?;
-                marked = true;
             }
             if best_header.hash != stalled_root && !is_hardcoded_cp(&best_header.hash) {
                 chainstate
                     .mark_header_failed(&mut fail_batch, &best_header.hash)
                     .map_err(|err| err.to_string())?;
-                marked = true;
-            }
-            if marked {
-                chainstate
-                    .commit_batch(fail_batch)
-                    .map_err(|err| err.to_string())?;
             }
             chainstate
-                .set_best_header(&rewind_hash)
+                .stage_reorg_header(&mut fail_batch, &rewind_hash)
+                .map_err(|err| err.to_string())?;
+            chainstate
+                .commit_batch(fail_batch)
                 .map_err(|err| err.to_string())
         } else if should_purge_blockless_compact {
             purged_compact = chainstate
@@ -10148,6 +10162,7 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
         }
     };
 
+    drop(writer);
     if let Err(err) = rewind_res {
         log_warn!("failed to rewind stalled header tip: {err}");
         return Ok(false);
@@ -12604,6 +12619,14 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         return Ok(());
     }
 
+    let reject = |hash: &Hash256| {
+        let _writer = write_lock
+            .lock()
+            .map_err(|_| "write lock poisoned".to_string())?;
+        chainstate
+            .reject_indexed_block(hash)
+            .map_err(|err| err.to_string())
+    };
     let recover = |hash, bytes: &[u8]| {
         reorg::Activation {
             chainstate,
@@ -12766,15 +12789,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     }
                     let non_poisoning = !failure_class.is_poisoning();
                     if failure_class == BlockFailureClass::ConsensusInvalid {
-                        if let Ok(_guard) = write_lock.lock() {
-                            let mut fail_batch = WriteBatch::new();
-                            if chainstate
-                                .mark_header_failed(&mut fail_batch, &hash)
-                                .is_ok()
-                            {
-                                let _ = chainstate.commit_batch(fail_batch);
-                            }
-                        }
+                        reject(&hash)?;
                     }
                     log_warn!(
                         "rejecting peer invalid block at height {} ({}, non_poisoning={}): {}",
@@ -12799,7 +12814,12 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     .lock()
                     .map_err(|_| "write lock poisoned".to_string())?;
                 match chainstate.best_block().map_err(|err| err.to_string())? {
-                    Some(tip) if tip.hash == hash => Some(MempoolPurgeOutcome::default()),
+                    // Another writer already took responsibility for this block.
+                    // Never repeat announcements or publish a provisional tip.
+                    Some(tip) if tip.hash == hash => {
+                        pending.pop_front();
+                        continue;
+                    }
                     Some(tip)
                         if tip.hash == verified_block.block.header.prev_block
                             && chainstate
@@ -12855,15 +12875,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             );
             ibd_guard.maybe_flush_threshold()?;
             notify_new_block();
-            let header_height = chainstate
-                .best_header()
-                .ok()
-                .flatten()
-                .map(|h| h.height)
-                .unwrap_or(verified_block.height);
-            if header_height.saturating_sub(verified_block.height) <= 2 {
-                announce_new_block(hash);
-            }
+            announce_near_tip(chainstate, hash, verified_block.height);
 
             pending.pop_front();
             continue;
@@ -12906,15 +12918,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     }
                     let non_poisoning = !failure_class.is_poisoning();
                     if failure_class == BlockFailureClass::ConsensusInvalid {
-                        if let Ok(_guard) = write_lock.lock() {
-                            let mut fail_batch = WriteBatch::new();
-                            if chainstate
-                                .mark_header_failed(&mut fail_batch, &result.hash)
-                                .is_ok()
-                            {
-                                let _ = chainstate.commit_batch(fail_batch);
-                            }
-                        }
+                        reject(&result.hash)?;
                     }
                     log_warn!(
                         "rejecting peer invalid block during pre-validation at height {} ({}, non_poisoning={}): {}",
@@ -12964,15 +12968,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                         return Err(error);
                     }
                     if failure_class == BlockFailureClass::ConsensusInvalid {
-                        if let Ok(_guard) = write_lock.lock() {
-                            let mut fail_batch = WriteBatch::new();
-                            if chainstate
-                                .mark_header_failed(&mut fail_batch, &result.hash)
-                                .is_ok()
-                            {
-                                let _ = chainstate.commit_batch(fail_batch);
-                            }
-                        }
+                        reject(&result.hash)?;
                     }
                     log_warn!(
                         "rejecting peer invalid block (shielded verification failed for {}): {}",

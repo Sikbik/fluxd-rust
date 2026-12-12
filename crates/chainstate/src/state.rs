@@ -1619,11 +1619,22 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         params: &ConsensusParams,
     ) -> Result<Option<(i32, Option<i32>)>, ChainStateError> {
-        let Some(best_block) = self.index.best_block()? else {
-            return Ok(None);
+        // A trial branch can move above or below the original tip before
+        // it wins. The original branch still determines the fork limit.
+        let height = match self.reorg_fallback()? {
+            Some(original) => {
+                self.header_entry(&original)?
+                    .filter(|entry| !entry.is_failed())
+                    .ok_or(ChainStateError::CorruptIndex("invalid reorg fallback"))?
+                    .height
+            }
+            None => match self.index.best_block()? {
+                Some(tip) => tip.height,
+                None => return Ok(None),
+            },
         };
-        let last_cp = last_checkpoint_on_chain(self, params, best_block.height).map(|cp| cp.height);
-        Ok(Some((best_block.height, last_cp)))
+        let last_cp = last_checkpoint_on_chain(self, params, height).map(|cp| cp.height);
+        Ok(Some((height, last_cp)))
     }
 
     fn resolve_skip_hash(

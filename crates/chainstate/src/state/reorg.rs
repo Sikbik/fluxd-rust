@@ -41,6 +41,37 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(())
     }
 
+    /// Called under the chain writer for a consensus-invalid body. Verification
+    /// workers may finish out of order, including after another writer has
+    /// changed the selected branch. Only rewind a descendant of this header.
+    pub fn reject_indexed_block(&self, hash: &Hash256) -> Result<(), ChainStateError> {
+        let Some(entry) = self.header_entry(hash)? else {
+            return Ok(());
+        };
+        if self.height_hash(entry.height)? == Some(*hash) {
+            return Err(ChainStateError::CorruptIndex(
+                "refusing to reject an active block",
+            ));
+        }
+        let mut batch = WriteBatch::new();
+        self.mark_header_failed(&mut batch, hash)?;
+        self.delete_unconnected_block(&mut batch, hash);
+        if let Some(selected) = self.best_header()? {
+            if self.header_ancestor_hash(&selected.hash, entry.height)? == Some(*hash) {
+                let fallback = match self.reorg_fallback()? {
+                    Some(original) => original,
+                    None => {
+                        self.best_block()?
+                            .ok_or(ChainStateError::MissingHeader)?
+                            .hash
+                    }
+                };
+                self.stage_reorg_header(&mut batch, &fallback)?;
+            }
+        }
+        self.commit_batch(batch)
+    }
+
     pub fn reorg_fallback(&self) -> Result<Option<Hash256>, ChainStateError> {
         self.store
             .get(Column::Meta, REORG_FALLBACK)?

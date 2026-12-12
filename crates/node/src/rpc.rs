@@ -24569,11 +24569,12 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
     };
     // Only the context-free checks can precede the writer. Prepare header
     // selection, failure and connection against the same tips we commit to.
-    let validated = fluxd_chainstate::validation::validate_block_with_txids(
+    let validated = fluxd_chainstate::validation::validate_block_with_txids_and_size(
         &block,
         height,
         &chain_params.consensus,
         flags,
+        Some(u32::try_from(bytes.len()).unwrap_or(u32::MAX)),
     );
     let writer = write_lock
         .lock()
@@ -24596,25 +24597,7 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
         }
     };
 
-    let mark_block_failed = || -> Result<(), RpcError> {
-        let mut batch = fluxd_storage::WriteBatch::new();
-        chainstate
-            .mark_header_failed(&mut batch, &hash)
-            .map_err(map_internal)?;
-        if let Some(selected) = chainstate.best_header().map_err(map_internal)? {
-            if crate::header_descends_from(chainstate, selected.hash, hash, height)
-                .map_err(map_internal)?
-            {
-                if let Some(good) = fallback.or_else(|| best.as_ref().map(|tip| tip.hash)) {
-                    chainstate
-                        .stage_reorg_header(&mut batch, &good)
-                        .map_err(map_internal)?;
-                }
-            }
-        }
-        chainstate.commit_batch(batch).map_err(map_internal)?;
-        Ok(())
-    };
+    let mark_block_failed = || chainstate.reject_indexed_block(&hash).map_err(map_internal);
 
     let extends_tip = match best.as_ref() {
         Some(tip) => tip.hash == prev_hash,
@@ -24731,7 +24714,7 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
             }
         }
         crate::notify_new_block();
-        crate::announce_new_block(hash);
+        crate::announce_near_tip(chainstate, hash, height);
         return Ok(map_result(Value::Null));
     }
 
