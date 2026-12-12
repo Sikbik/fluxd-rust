@@ -3549,7 +3549,7 @@ fn rpc_upgradewallettohd(wallet: &Mutex<Wallet>, params: Vec<Value>) -> Result<V
     }
     if !coverage.pq_covered {
         warnings.push(
-            "Existing PQ Hash Vaults remain on their separate pre-existing sub-seed (back up separately or sweep into new HD-derived vaults)."
+            "Existing Hash Vaults remain on their separate pre-existing sub-seed (back up separately or sweep into new HD-derived vaults)."
                 .to_string(),
         );
     }
@@ -11956,7 +11956,7 @@ fn rpc_createpqvault(
             "scriptSize": vault.redeem_script.len(),
             "deterministic": false,
             "derivationIndex": Value::Null,
-            "singleUseWarning": "Custom-pubkey PQ vault (not seed-derived): back up preimage and redeemScript offline. Never reuse this PQ vault address after spending."
+            "singleUseWarning": "Custom-pubkey hash vault (not seed-derived): back up preimage and redeemScript offline. Never reuse this hash vault address after spending."
         }));
     }
 
@@ -11994,7 +11994,7 @@ fn rpc_createpqvault(
         "scriptSize": vault.redeem_script.len(),
         "deterministic": true,
         "derivationIndex": rec.derivation_index,
-        "singleUseWarning": "Deterministic seed-derived vault: back up your master seed (fluxd-rust pq seed) once to recover all deterministic PQ vaults. Never reuse this address after spending."
+        "singleUseWarning": "Deterministic seed-derived vault: back up your master seed (fluxd-rust pq seed) once to recover all deterministic hash vaults. Never reuse this address after spending."
     }))
 }
 
@@ -12175,14 +12175,14 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
         .map_err(map_internal)?
         .ok_or_else(|| {
             zeroize::Zeroize::zeroize(&mut preimage);
-            RpcError::new(RPC_TRANSACTION_ERROR, "PQ vault UTXO not found or spent")
+            RpcError::new(RPC_TRANSACTION_ERROR, "Hash vault UTXO not found or spent")
         })?;
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
     if utxo.script_pubkey != expected_spk {
         zeroize::Zeroize::zeroize(&mut preimage);
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "UTXO scriptPubKey does not match PQ vault redeemScript",
+            "UTXO scriptPubKey does not match hash vault redeemScript",
         ));
     }
 
@@ -12193,7 +12193,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
         return Err(RpcError::new(
             RPC_WALLET_ERROR,
             format!(
-                "Refusing partial spend of single-use PQ vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would share the preimage and public key disclosed on broadcast. Sweep all UTXOs together or pass allow_partial=true to override.",
+                "Refusing partial spend of single-use hash vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would share the preimage and public key disclosed on broadcast. Sweep all UTXOs together or pass allow_partial=true to override.",
                 crate::format_amount(sibling_value as i128)
             ),
         ));
@@ -12296,7 +12296,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
                 zeroize::Zeroize::zeroize(&mut preimage);
                 RpcError::new(
                     RPC_WALLET_ERROR,
-                    "wallet does not hold signing key for this PQ vault",
+                    "wallet does not hold signing key for this hash vault",
                 )
             })?;
 
@@ -12314,10 +12314,10 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
 
     let raw = tx
         .consensus_encode()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to encode signed PQ vault tx"))?;
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to encode signed hash vault tx"))?;
     let spend_txid = tx
         .txid()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to hash signed PQ vault tx"))?;
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to hash signed hash vault tx"))?;
     let hex = hex_bytes(&raw);
     let address = script_pubkey_to_address(&expected_spk, chain_params.network)
         .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "invalid vault address"))?;
@@ -12352,7 +12352,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
 
     let partial_warning = if sibling_count > 0 {
         Some(format!(
-            "Partial PQ vault spend forced while {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this single-use address; sweep remaining UTXOs immediately.",
+            "Partial hash vault spend forced while {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this single-use address. Do not reuse it. Sweep the remaining UTXOs immediately.",
             crate::format_amount(sibling_value as i128)
         ))
     } else {
@@ -12716,7 +12716,7 @@ fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
         })
         .collect();
     if spendable.is_empty() {
-        return Err("PQ vault has no confirmed spendable UTXOs yet".to_string());
+        return Err("Hash vault has no confirmed spendable UTXOs yet".to_string());
     }
     // Anti-dust-griefing: prioritize largest confirmed UTXOs first and bound inputs per tx.
     spendable.sort_by(|a, b| {
@@ -12750,7 +12750,7 @@ fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
         .ok_or_else(|| "UTXO sum overflow".to_string())?;
     let max_send = total_in.saturating_sub(effective_fee_zat);
     if max_send < 546 {
-        return Err("PQ vault balance is too small to cover transaction fee".to_string());
+        return Err("Hash vault balance is too small to cover transaction fee".to_string());
     }
     let send_zat = match amount_zat {
         Some(v) if v > 0 => v,
@@ -12765,7 +12765,7 @@ fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
         .is_none_or(|t| t > total_in)
     {
         return Err(format!(
-            "insufficient PQ vault balance ({} FLUX available minus {} FLUX fee)",
+            "insufficient hash vault balance ({} FLUX available minus {} FLUX fee)",
             crate::format_amount(max_send as i128),
             crate::format_amount(effective_fee_zat as i128)
         ));
@@ -12953,7 +12953,7 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
                     .unseal_external_secret(b"fluxd-pq-vault-v1", p)
                     .map_err(|e| e.to_string())?;
                 let s = String::from_utf8(pt.clone())
-                    .map_err(|_| "invalid utf8 in sealed PQ preimage".to_string())?;
+                    .map_err(|_| "invalid utf8 in sealed vault preimage".to_string())?;
                 zeroize::Zeroize::zeroize(&mut pt);
                 out.push(s);
             } else {
@@ -12965,20 +12965,20 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
 
     if is_multisig {
         let parsed = crate::pq_vault::parse_pq_multisig_redeem_script(&redeem_script)
-            .ok_or_else(|| "invalid 2-of-2 PQ multisig redeemScript".to_string())?;
+            .ok_or_else(|| "invalid 2-of-2 hash vault redeemScript".to_string())?;
         let pk0 = secp256k1::PublicKey::from_slice(&parsed.pubkeys[0])
             .map_err(|_| "invalid vault pubkey[0]".to_string())?;
         let pk1 = secp256k1::PublicKey::from_slice(&parsed.pubkeys[1])
             .map_err(|_| "invalid vault pubkey[1]".to_string())?;
         if preimages_plain.len() < 2 {
-            return Err("2-of-2 PQ vault is missing one or both secret preimages".to_string());
+            return Err("2-of-2 hash vault is missing one or both secret preimages".to_string());
         }
         let mut pre_a: [u8; 32] = bytes_from_hex(&preimages_plain[0])
             .and_then(|v| v.try_into().ok())
-            .ok_or_else(|| "invalid PQ preimage[0]".to_string())?;
+            .ok_or_else(|| "invalid vault preimage[0]".to_string())?;
         let mut pre_b: [u8; 32] = bytes_from_hex(&preimages_plain[1])
             .and_then(|v| v.try_into().ok())
-            .ok_or_else(|| "invalid PQ preimage[1]".to_string())?;
+            .ok_or_else(|| "invalid vault preimage[1]".to_string())?;
         let sk0 = resolve_pq_signing_key(
             wallet,
             &pk0,
@@ -12997,7 +12997,7 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
             zeroize::Zeroize::zeroize(&mut pre_a);
             zeroize::Zeroize::zeroize(&mut pre_b);
             return Err(
-                "wallet does not hold both signing keys for this 2-of-2 PQ vault".to_string(),
+                "wallet does not hold both signing keys for this 2-of-2 hash vault".to_string(),
             );
         };
         for (idx, utxo) in spendable.iter().enumerate() {
@@ -13037,15 +13037,15 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
         zeroize::Zeroize::zeroize(&mut pre_b);
     } else {
         let (_commit, pk_bytes) = crate::pq_vault::parse_pq_vault_redeem_script(&redeem_script)
-            .ok_or_else(|| "invalid 1-of-1 PQ redeemScript".to_string())?;
+            .ok_or_else(|| "invalid 1-of-1 hash vault redeemScript".to_string())?;
         let pubkey = secp256k1::PublicKey::from_slice(&pk_bytes)
             .map_err(|_| "invalid vault pubkey".to_string())?;
         let pre_hex = preimages_plain
             .first()
-            .ok_or_else(|| "1-of-1 PQ vault is missing secret preimage".to_string())?;
+            .ok_or_else(|| "1-of-1 hash vault is missing secret preimage".to_string())?;
         let mut preimage: [u8; 32] = bytes_from_hex(pre_hex)
             .and_then(|v| v.try_into().ok())
-            .ok_or_else(|| "invalid PQ preimage".to_string())?;
+            .ok_or_else(|| "invalid vault preimage".to_string())?;
         let secret_key = resolve_pq_signing_key(
             wallet,
             &pubkey,
@@ -13055,7 +13055,7 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
         )?
         .ok_or_else(|| {
             zeroize::Zeroize::zeroize(&mut preimage);
-            "wallet does not hold signing key for this PQ vault".to_string()
+            "wallet does not hold signing key for this hash vault".to_string()
         })?;
         for (idx, utxo) in spendable.iter().enumerate() {
             if let Err(err) = crate::pq_vault::sign_pq_vault_input(
@@ -13076,10 +13076,10 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
 
     let raw = tx
         .consensus_encode()
-        .map_err(|_| "failed to encode signed PQ sweep tx".to_string())?;
+        .map_err(|_| "failed to encode signed Hash Vault sweep tx".to_string())?;
     let spend_txid = tx
         .txid()
-        .map_err(|_| "failed to hash signed PQ sweep tx".to_string())?;
+        .map_err(|_| "failed to hash signed Hash Vault sweep tx".to_string())?;
     let txid_hex = hash256_to_hex(&spend_txid);
     let inputs = vault_spends::sweep_inputs(&spendable, swept_all_utxos);
     vault_spends::record(
@@ -13213,7 +13213,7 @@ fn rpc_createpqmultisigvault(
             "sigops": 2,
             "deterministic": true,
             "derivationIndex": rec.derivation_index,
-            "singleUseWarning": "Deterministic seed-derived 2-of-2 PQ vault: back up your master seed (fluxd-rust pq seed) once to recover all deterministic PQ vaults. Never reuse this address after spending."
+            "singleUseWarning": "Deterministic seed-derived 2-of-2 hash vault: back up your master seed (fluxd-rust pq seed) once to recover all deterministic hash vaults. Never reuse this address after spending."
         }));
     }
 
@@ -13276,7 +13276,7 @@ fn rpc_createpqmultisigvault(
         "sigops": 2,
         "deterministic": false,
         "derivationIndex": Value::Null,
-        "singleUseWarning": "Split preimage[0]+key[0] and preimage[1]+key[1] across independent signers. Never reuse this 2-of-2 PQ vault address after spending."
+        "singleUseWarning": "Split preimage[0]+key[0] and preimage[1]+key[1] across independent signers. Never reuse this 2-of-2 hash vault address after spending."
     }))
 }
 
@@ -13371,7 +13371,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         crate::pq_vault::parse_pq_multisig_redeem_script(&redeem_script).ok_or_else(|| {
             RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "redeem script is not a canonical 141-byte 2-of-2 PQ multisig vault",
+                "redeem script is not a canonical 141-byte 2-of-2 hash vault",
             )
         })?;
     let pubkeys = parsed_pq.pubkeys;
@@ -13390,7 +13390,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         .ok_or_else(|| {
             RpcError::new(
                 RPC_TRANSACTION_ERROR,
-                "PQ multisig vault UTXO not found or spent",
+                "2-of-2 hash vault UTXO not found or spent",
             )
         })?;
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
@@ -13399,7 +13399,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         zeroize::Zeroize::zeroize(&mut preimage_b);
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "UTXO scriptPubKey does not match 2-of-2 PQ multisig redeemScript",
+            "UTXO scriptPubKey does not match 2-of-2 hash vault redeemScript",
         ));
     }
 
@@ -13411,7 +13411,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         return Err(RpcError::new(
             RPC_WALLET_ERROR,
             format!(
-                "Refusing partial spend of single-use 2-of-2 PQ vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would share the preimages and public keys disclosed on broadcast. Sweep all UTXOs together or pass allow_partial=true to override.",
+                "Refusing partial spend of single-use 2-of-2 hash vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would share the preimages and public keys disclosed on broadcast. Sweep all UTXOs together or pass allow_partial=true to override.",
                 crate::format_amount(sibling_value as i128)
             ),
         ));
@@ -13515,7 +13515,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         zeroize::Zeroize::zeroize(&mut preimage_b);
         return Err(RpcError::new(
             RPC_WALLET_ERROR,
-            "wallet does not hold both signing keys for this 2-of-2 PQ multisig vault",
+            "wallet does not hold both signing keys for this 2-of-2 hash vault",
         ));
     };
 
@@ -13552,12 +13552,18 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
     zeroize::Zeroize::zeroize(&mut preimage_b);
     assemble_res.map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
 
-    let raw = tx
-        .consensus_encode()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to encode PQ multisig tx"))?;
-    let spend_txid = tx
-        .txid()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to hash PQ multisig tx"))?;
+    let raw = tx.consensus_encode().map_err(|_| {
+        RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "failed to encode 2-of-2 hash vault transaction",
+        )
+    })?;
+    let spend_txid = tx.txid().map_err(|_| {
+        RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "failed to hash 2-of-2 hash vault transaction",
+        )
+    })?;
     let hex = hex_bytes(&raw);
     let address = script_pubkey_to_address(&expected_spk, chain_params.network)
         .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "invalid vault address"))?;
@@ -13592,7 +13598,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
 
     let partial_warning = if sibling_count > 0 {
         Some(format!(
-            "Partial 2-of-2 PQ vault spend forced while {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this single-use address; sweep remaining UTXOs immediately.",
+            "Partial 2-of-2 hash vault spend forced while {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this single-use address. Do not reuse it. Sweep the remaining UTXOs immediately.",
             crate::format_amount(sibling_value as i128)
         ))
     } else {
@@ -13717,14 +13723,14 @@ pub(crate) fn rotate_pq_seed_guarded<S: fluxd_storage::KeyValueStore>(
         check_node_synced_and_tip_fresh(
             chainstate,
             network,
-            "rotate PQ master seed",
+            "rotate hash vault master seed",
             " or pass force_if_funded=true after verifying your 24-word backup.",
         )
-        .map_err(|err| format!("Refusing to rotate PQ master seed: {}", err.message))?;
+        .map_err(|err| format!("Refusing to rotate hash vault master seed: {}", err.message))?;
         let funded_total = pq_vaults_owned_zat(chainstate, mempool, &det_vaults, network)?;
         if funded_total > 0 {
             return Err(format!(
-                "Refusing to rotate PQ master seed while deterministic vaults hold {} FLUX. Sweep funds first or pass force_if_funded=true after verifying your 24-word backup.",
+                "Refusing to rotate hash vault master seed while deterministic vaults hold {} FLUX. Sweep funds first or pass force_if_funded=true after verifying your 24-word backup.",
                 crate::format_amount(funded_total as i128)
             ));
         }
@@ -13735,7 +13741,9 @@ pub(crate) fn rotate_pq_seed_guarded<S: fluxd_storage::KeyValueStore>(
     guard.require_unlocked_mut().map_err(|e| e.to_string())?;
     let mut store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)?;
     if store.master_seed_hex != initial_seed_hex {
-        return Err("PQ master seed changed concurrently; retry rotation".to_string());
+        return Err(
+            "The hash vault seed changed during rotation. Retry the operation.".to_string(),
+        );
     }
     let bak = store.backup_timestamped_with_wallet(&data_dir, &guard)?;
     store.rotate_new_seed()?;
@@ -13768,7 +13776,7 @@ pub(crate) fn align_pq_vault_to_hd_guarded<S: fluxd_storage::KeyValueStore>(
         guard.require_unlocked_mut().map_err(|e| e.to_string())?;
         if let Some(alert) = guard.integrity_alert() {
             return Err(format!(
-                "Refusing to align PQ vaults while wallet integrity alert is active: {alert}"
+                "Refusing to align hash vaults while wallet integrity alert is active: {alert}"
             ));
         }
         let active_fp = guard.hd_fingerprint_hex().ok_or_else(|| {
@@ -13788,7 +13796,7 @@ pub(crate) fn align_pq_vault_to_hd_guarded<S: fluxd_storage::KeyValueStore>(
         store.unseal_with_wallet(&guard)?;
         if store.hd_fingerprint_hex.as_deref() == Some(active_fp.as_str()) {
             return Err(
-                "PQ Hash Vaults are already aligned with your unified 24-word HD seed".to_string(),
+                "Hash Vaults are already aligned with your unified 24-word HD seed".to_string(),
             );
         }
         (
@@ -13803,19 +13811,19 @@ pub(crate) fn align_pq_vault_to_hd_guarded<S: fluxd_storage::KeyValueStore>(
         check_node_synced_and_tip_fresh(
             chainstate,
             network,
-            "align PQ vaults to unified HD seed",
-            " or pass force_if_funded=true after confirming existing PQ vaults hold 0 FLUX.",
+            "align hash vaults to unified HD seed",
+            " or pass force_if_funded=true after confirming existing hash vaults hold 0 FLUX.",
         )
         .map_err(|err| {
             format!(
-                "Refusing to align PQ vaults to unified HD seed: {}",
+                "Refusing to align hash vaults to unified HD seed: {}",
                 err.message
             )
         })?;
         let funded_total = pq_vaults_owned_zat(chainstate, mempool, &existing_vaults, network)?;
         if funded_total > 0 {
             return Err(format!(
-                "Refusing to align PQ vaults to unified HD seed while existing PQ vaults hold {} FLUX. Sweep funds to a standard address first.",
+                "Refusing to align hash vaults to unified HD seed while existing hash vaults hold {} FLUX. Sweep funds to a standard address first.",
                 crate::format_amount(funded_total as i128)
             ));
         }
@@ -13831,7 +13839,9 @@ pub(crate) fn align_pq_vault_to_hd_guarded<S: fluxd_storage::KeyValueStore>(
         .ok_or_else(|| "wallet does not have an HD seed".to_string())?;
     let store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&data_dir, &guard)?;
     if store.master_seed_hex != initial_seed_hex {
-        return Err("PQ vault store changed concurrently; retry alignment".to_string());
+        return Err(
+            "The hash vault store changed during alignment. Retry the operation.".to_string(),
+        );
     }
     let archived_count = store.vaults.len();
     let bak = store.backup_timestamped_with_wallet(&data_dir, &guard)?;
@@ -14274,7 +14284,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let has_address_index = chainstate.index_ready(SecondaryIndex::Address);
     let address_index_warning = if !has_address_index {
         Some(
-            "addressindex is disabled or incomplete. Recovery can only detect currently unspent UTXOs and locally recorded vaults. Rebuild addressindex or pass an explicit force_count before deriving new PQ vaults to avoid reusing spent addresses."
+            "addressindex is disabled or incomplete. Recovery can only detect currently unspent UTXOs and locally recorded vaults. Rebuild addressindex or pass an explicit force_count before deriving new hash vaults to avoid reusing spent addresses."
                 .to_string(),
         )
     } else {
@@ -14529,14 +14539,14 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                 check_node_synced_and_tip_fresh(
                     chainstate,
                     network,
-                    "replace active PQ master seed",
+                    "replace active hash vault master seed",
                     ".",
                 )
                 .map_err(|err| err.message)?;
                 let prev_total = pq_vaults_owned_zat(chainstate, mempool, &prev_det, network)?;
                 if prev_total > 0 {
                     return Err(format!(
-                        "Refusing to replace active PQ master seed while existing deterministic vaults still hold {} FLUX. Sweep them first.",
+                        "Refusing to replace active hash vault master seed while existing deterministic vaults still hold {} FLUX. Sweep them first.",
                         crate::format_amount(prev_total as i128)
                     ));
                 }
@@ -14873,7 +14883,7 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         let (h, _, t) = check_node_synced_and_tip_fresh(
             chainstate,
             chain_params.network,
-            "create PQ inheritance vault",
+            "create inheritance vault",
             " or pass allow_past_or_unsynced=true only if you understand the heir locktime may already be elapsed.",
         )?;
         (h, t)
@@ -14895,7 +14905,7 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
                 return Err(RpcError::new(
                     RPC_INVALID_PARAMETER,
                     format!(
-                        "Refusing to create PQ inheritance vault with locktime {locktime} at or below current block height {tip_height} (heir branch would be immediately spendable). Use a future block height or pass allow_past_or_unsynced=true to override."
+                        "Refusing to create inheritance vault with locktime {locktime} at or below current block height {tip_height} (heir branch would be immediately spendable). Use a future block height or pass allow_past_or_unsynced=true to override."
                     ),
                 ));
             }
@@ -14909,7 +14919,7 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
                 return Err(RpcError::new(
                     RPC_INVALID_PARAMETER,
                     format!(
-                        "Refusing to create PQ inheritance vault with UNIX timestamp locktime {locktime} at or before current time / chain tip {min_future_ts} (heir branch would be immediately spendable). Use a future timestamp or pass allow_past_or_unsynced=true to override."
+                        "Refusing to create inheritance vault with UNIX timestamp locktime {locktime} at or before current time / chain tip {min_future_ts} (heir branch would be immediately spendable). Use a future timestamp or pass allow_past_or_unsynced=true to override."
                     ),
                 ));
             }
@@ -15042,7 +15052,7 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         "externalHeir": external_heir,
         "ownerRecoveryBackup": &owner_backup,
         "heirRecoveryKit": &heir_kit,
-        "singleUseWarning": "Store the Owner Recovery Backup and Heir Recovery Kit offline (heir branch is unspendable until locktime). Never reuse this PQ vault address after spending."
+        "singleUseWarning": "Store the Owner Recovery Backup and Heir Recovery Kit offline (heir branch is unspendable until locktime). Never reuse this hash vault address after spending."
     });
 
     zeroize::Zeroize::zeroize(&mut owner_wif);
@@ -15446,7 +15456,7 @@ fn rpc_importpqtimelockvault(
         crate::pq_timelock::parse_pq_timelock_redeem_script(&redeem_script).ok_or_else(|| {
             RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "redeem_script_hex is not a canonical PQ timelock vault redeem script",
+                "redeem_script_hex is not a canonical time-locked vault redeem script",
             )
         })?;
 
@@ -15571,7 +15581,7 @@ fn rpc_importpqtimelockvault(
                 return Err(RpcError::new(
                     RPC_INVALID_PARAMETER,
                     format!(
-                        "refusing to overwrite existing PQ timelock vault '{address}' with a conflicting redeem script"
+                        "refusing to overwrite existing time-locked vault '{address}' with a conflicting redeem script"
                     ),
                 ));
             }
@@ -16017,7 +16027,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                 .ok_or_else(|| {
                     RpcError::new(
                         RPC_INVALID_PARAMETER,
-                        "redeem_script_hex is not a canonical PQ timelock vault redeem script",
+                        "redeem_script_hex is not a canonical time-locked vault redeem script",
                     )
                 })?;
             let derived_spk = crate::pq_vault::pq_vault_script_pubkey(&rs_bytes);
@@ -16087,7 +16097,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                 RpcError::new(
                     RPC_INVALID_ADDRESS_OR_KEY,
                     format!(
-                        "PQ timelock vault '{vault_addr}' not found locally; supply redeem_script_hex or import the recovery kit with importpqtimelockvault"
+                        "Time-locked vault '{vault_addr}' not found locally. Supply redeem_script_hex or import the recovery kit with importpqtimelockvault"
                     ),
                 )
             })?;
@@ -16095,7 +16105,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                 RpcError::new(
                     RPC_INVALID_ADDRESS_OR_KEY,
                     format!(
-                        "PQ timelock vault '{vault_addr}' not found locally; supply redeem_script_hex or import the recovery kit with importpqtimelockvault"
+                        "Time-locked vault '{vault_addr}' not found locally. Supply redeem_script_hex or import the recovery kit with importpqtimelockvault"
                     ),
                 )
             })?;
@@ -16127,7 +16137,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
             let parsed = crate::pq_timelock::parse_pq_timelock_redeem_script(&rs_bytes)
                 .ok_or_else(|| {
                     let alert = format!(
-                        "SECURITY ALERT: stored redeem_script_hex for PQ timelock vault '{vault_addr}' is not a canonical PQ timelock redeem script"
+                        "SECURITY ALERT: stored redeem_script_hex for time-locked vault '{vault_addr}' is not a canonical timelock redeem script"
                     );
                     fluxd_log::log_error!("{alert}");
                     if guard.is_encrypted() {
@@ -16135,7 +16145,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                     }
                     RpcError::new(
                         RPC_WALLET_ERROR,
-                        "stored redeem_script_hex is not a canonical PQ timelock vault redeem script",
+                        "stored redeem_script_hex is not a canonical time-locked vault redeem script",
                     )
                 })?;
             let derived_spk = crate::pq_vault::pq_vault_script_pubkey(&rs_bytes);
@@ -16148,7 +16158,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                 })?;
             if derived_addr != vault_addr {
                 let alert = format!(
-                    "SECURITY ALERT: stored redeem_script_hex for PQ timelock vault '{vault_addr}' derives P2SH address '{derived_addr}'; possible local vault tampering"
+                    "SECURITY ALERT: stored redeem_script_hex for time-locked vault '{vault_addr}' derives P2SH address '{derived_addr}'. Possible local vault tampering"
                 );
                 fluxd_log::log_error!("{alert}");
                 if guard.is_encrypted() {
@@ -16163,7 +16173,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
             }
             if parsed.locktime != rec_cloned.locktime {
                 let alert = format!(
-                    "SECURITY ALERT: stored locktime {} for PQ timelock vault '{vault_addr}' does not match redeem script locktime {}",
+                    "SECURITY ALERT: stored locktime {} for time-locked vault '{vault_addr}' does not match redeem script locktime {}",
                     rec_cloned.locktime, parsed.locktime
                 );
                 fluxd_log::log_error!("{alert}");
@@ -16270,7 +16280,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     if spendable.is_empty() {
         return Err(RpcError::new(
             RPC_TRANSACTION_ERROR,
-            "PQ timelock vault has no confirmed spendable UTXOs",
+            "Time-locked vault has no confirmed spendable UTXOs",
         ));
     }
     spendable.sort_by(|a, b| {
@@ -16305,7 +16315,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     if send_zat < 546 {
         return Err(RpcError::new(
             RPC_TRANSACTION_ERROR,
-            "PQ timelock vault balance is too small to cover fee above dust threshold",
+            "Time-locked vault balance is too small to cover fee above dust threshold",
         ));
     }
 
@@ -16374,12 +16384,18 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     }
     drop(preimage);
 
-    let raw = tx
-        .consensus_encode()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to encode signed PQ timelock tx"))?;
-    let spend_txid = tx
-        .txid()
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to hash signed PQ timelock tx"))?;
+    let raw = tx.consensus_encode().map_err(|_| {
+        RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "failed to encode signed timelock transaction",
+        )
+    })?;
+    let spend_txid = tx.txid().map_err(|_| {
+        RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "failed to hash signed timelock transaction",
+        )
+    })?;
     let hex = hex_bytes(&raw);
     let txid_hex = hash256_to_hex(&spend_txid);
     let inputs = vault_spends::sweep_inputs(&spendable, swept_all_confirmed);
@@ -43305,7 +43321,7 @@ mod hardening_tests {
                 &params,
                 &tx_announce,
             )
-            .expect("sweep recovered deterministic PQ vault");
+            .expect("sweep recovered deterministic hash vault");
             assert_eq!(outcome.inputs_swept, 1);
             assert!(outcome.sent_zat > 0);
         }
@@ -43977,7 +43993,7 @@ mod hardening_tests {
         let after_legacy_reseal = crate::ssp::SspVaultState::load(&data_dir).unwrap().unwrap();
         assert!(
             after_legacy_reseal.pq_vaults[0].preimages_hex[0].starts_with("enc:v1:"),
-            "legacy pre-v17 upgrade must reseal plaintext SSP PQ preimages"
+            "legacy pre-v17 upgrade must reseal plaintext SSP vault preimages"
         );
 
         let _ = fs::remove_dir_all(&data_dir);
@@ -47305,7 +47321,7 @@ mod hardening_tests {
             10_000,
             params.network,
         )
-        .expect("plan confirmed-only PQ sweep");
+        .expect("plan confirmed-only Hash Vault sweep");
         // Must ONLY sweep the confirmed 3 FLUX UTXO (ignoring mempool dust!).
         assert_eq!(plan.inputs_swept, 1);
         assert_eq!(plan.total_in_zat, 300_000_000);
@@ -47325,7 +47341,7 @@ mod hardening_tests {
             &params,
             &tx_announce,
         )
-        .expect("sweep confirmed-only PQ vault");
+        .expect("sweep confirmed-only hash vault");
         assert!(!outcome.archived);
         assert!(outcome.pending_confirmation);
 
@@ -47461,7 +47477,7 @@ mod hardening_tests {
         assert_eq!(forced_partial["siblingConfirmedUtxos"], json!(1));
         assert!(forced_partial["partialSpendWarning"]
             .as_str()
-            .is_some_and(|w| w.contains("Partial PQ vault spend forced")));
+            .is_some_and(|w| w.contains("Partial hash vault spend forced")));
 
         // 3. M12 + C-L14 Timelock confirmed-only sweep + confirmed on-chain spend alarm!
         let claw = rpc_createpqclawbackvault(
@@ -48024,7 +48040,7 @@ mod hardening_tests {
             vec![json!(true), json!(false), json!(true)],
             &m_params,
         )
-        .expect_err("unsynced mainnet node must reject PQ seed rotation");
+        .expect_err("unsynced mainnet node must reject hash vault seed rotation");
         assert_eq!(rot_err.code, RPC_CLIENT_IN_INITIAL_DOWNLOAD);
         let inh_unsynced = rpc_createpqinheritancevault(
             &m_chainstate,

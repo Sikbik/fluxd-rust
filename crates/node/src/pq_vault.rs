@@ -174,7 +174,7 @@ pub fn stage_reencrypt_pq_vault_backups_unlocked(
             Ok(None) => continue,
             Err(err) => {
                 log_error!(
-                    "SECURITY ALERT: skipping unreadable PQ vault backup {} during key rotation: {err}",
+                    "SECURITY ALERT: skipping unreadable hash vault backup {} during key rotation: {err}",
                     path.display()
                 );
                 continue;
@@ -182,14 +182,14 @@ pub fn stage_reencrypt_pq_vault_backups_unlocked(
         };
         if require_sealed && (store.has_unsealed_secrets() || store.integrity_mac_hex.is_none()) {
             log_error!(
-                "SECURITY ALERT: skipping unsealed or unauthenticated PQ vault backup {} during key rotation",
+                "SECURITY ALERT: skipping unsealed or unauthenticated hash vault backup {} during key rotation",
                 path.display()
             );
             continue;
         }
         if let Err(err) = store.unseal_secrets_with_key(network, old_key) {
             log_error!(
-                "SECURITY ALERT: skipping unverifiable PQ vault backup {} during key rotation: {err}",
+                "SECURITY ALERT: skipping unverifiable hash vault backup {} during key rotation: {err}",
                 path.display()
             );
             continue;
@@ -443,7 +443,9 @@ impl PqVaultStore {
 
     pub fn from_seed(seed: &[u8]) -> Result<Self, String> {
         if seed.len() != 32 {
-            return Err("PQ master seed must be exactly 32 bytes (256-bit entropy)".to_string());
+            return Err(
+                "Hash vault master seed must be exactly 32 bytes (256-bit entropy)".to_string(),
+            );
         }
         Self::from_seed_for_recovery(seed)
     }
@@ -452,7 +454,7 @@ impl PqVaultStore {
     /// legacy 16..=64-byte backups so existing users can always restore their addresses).
     pub fn from_seed_for_recovery(seed: &[u8]) -> Result<Self, String> {
         if seed.len() < 16 || seed.len() > 64 {
-            return Err("PQ recovery seed must be between 16 and 64 bytes".to_string());
+            return Err("Hash vault recovery seed must be between 16 and 64 bytes".to_string());
         }
         Ok(Self {
             version: 1,
@@ -577,7 +579,7 @@ impl PqVaultStore {
     pub fn mnemonic_24(&self) -> Result<Vec<&'static str>, String> {
         let raw = zeroize::Zeroizing::new(self.master_seed_bytes()?);
         if raw.len() != 32 {
-            return Err("PQ master seed is not 32 bytes (256 bits)".to_string());
+            return Err("Hash vault master seed is not 32 bytes (256 bits)".to_string());
         }
         let mut arr = zeroize::Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(&raw);
@@ -1149,7 +1151,7 @@ mod tests {
             .expect("migrated pq store");
         assert_ne!(
             pq.master_seed_hex, ssp_seed,
-            "migrated legacy PQ vaults must get an independent PQ master seed"
+            "migrated legacy hash vaults must get an independent hash vault master seed"
         );
         assert_eq!(pq.vaults.len(), 1);
         assert_eq!(pq.vaults[0].address, "t3LegacyTestAddr");

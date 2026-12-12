@@ -105,6 +105,8 @@ pub enum ScriptKind {
     P2pkh,
     #[serde(rename = "P2SH")]
     P2sh,
+    // Retain the original JSON tags for offline reports. The display
+    // labels in as_str describe the spending conditions.
     #[serde(rename = "PQ Hash Vault (1-of-1)")]
     PqHashVault1of1,
     #[serde(rename = "PQ Multisig Vault (2-of-2)")]
@@ -128,9 +130,9 @@ impl ScriptKind {
         match self {
             ScriptKind::P2pkh => "P2PKH",
             ScriptKind::P2sh => "P2SH",
-            ScriptKind::PqHashVault1of1 => "PQ Hash Vault (1-of-1)",
-            ScriptKind::PqMultisigVault2of2 => "PQ Multisig Vault (2-of-2)",
-            ScriptKind::PqTimelockCltvVault => "PQ Timelock / CLTV Vault",
+            ScriptKind::PqHashVault1of1 => "Hash Vault (1-of-1)",
+            ScriptKind::PqMultisigVault2of2 => "Hash Vault (2-of-2)",
+            ScriptKind::PqTimelockCltvVault => "Time-Locked Vault (CLTV)",
             ScriptKind::Ssp2of2Multisig => "SSP 2-of-2 Multisig",
             ScriptKind::Multisig => "M-of-N Multisig",
             ScriptKind::OpReturn => "OP_RETURN",
@@ -2752,6 +2754,35 @@ mod tests {
     }
 
     #[test]
+    fn vault_display_names_preserve_existing_offline_reports() {
+        for (kind, wire, display) in [
+            (
+                ScriptKind::PqHashVault1of1,
+                "PQ Hash Vault (1-of-1)",
+                "Hash Vault (1-of-1)",
+            ),
+            (
+                ScriptKind::PqMultisigVault2of2,
+                "PQ Multisig Vault (2-of-2)",
+                "Hash Vault (2-of-2)",
+            ),
+            (
+                ScriptKind::PqTimelockCltvVault,
+                "PQ Timelock / CLTV Vault",
+                "Time-Locked Vault (CLTV)",
+            ),
+        ] {
+            assert_eq!(kind.to_string(), display);
+            let serialized = serde_json::to_value(kind).unwrap();
+            assert_eq!(serialized, wire);
+            assert_eq!(
+                serde_json::from_value::<ScriptKind>(serialized).unwrap(),
+                kind
+            );
+        }
+    }
+
+    #[test]
     fn classify_and_disassemble_all_script_kinds() {
         let (_, pk1) = make_keypair(0x11);
         let (_, pk2) = make_keypair(0x22);
@@ -3009,7 +3040,7 @@ mod tests {
 
         let rendered = format_simulation_report(&report, false);
         assert!(rendered.contains("WOULD_ACCEPT"));
-        assert!(rendered.contains("PQ Hash Vault (1-of-1)"));
+        assert!(rendered.contains("Hash Vault (1-of-1)"));
         assert!(rendered.contains("OP_SHA256 <32B> OP_EQUALVERIFY <33B> OP_CHECKSIG"));
         assert!(rendered.contains("PASS"));
 

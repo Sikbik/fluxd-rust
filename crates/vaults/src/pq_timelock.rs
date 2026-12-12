@@ -14,7 +14,7 @@
 //! branch with consensus-native BIP 65 `OP_CHECKLOCKTIMEVERIFY` (`0xb1`) inside
 //! standard P2SH (`t3...` on mainnet, `t2...` on testnet/regtest):
 //!
-//! ### 1. PQ Dead-Man's Switch / Inheritance Vault (`PqInheritanceVaultSpec`)
+//! ### 1. Inheritance Vault (`PqInheritanceVaultSpec`)
 //! ```text
 //! redeemScript (146..=151 bytes, standard P2SH):
 //!   OP_IF
@@ -29,7 +29,7 @@
 //!   (in matching block-height `< 500_000_000` or UNIX-timestamp `>= 500_000_000` domain)
 //!   and `tx.vin[i].sequence < 0xffffffff`.
 //!
-//! ### 2. PQ Anti-Theft / Time-Locked Clawback Vault (`PqClawbackVaultSpec`)
+//! ### 2. Time-Locked Clawback Vault (`PqClawbackVaultSpec`)
 //! ```text
 //! redeemScript (146..=151 bytes, standard P2SH):
 //!   OP_IF
@@ -41,7 +41,7 @@
 //! ```
 //! - `unlock_locktime = creation_height + delay_blocks` (validated `< 500_000_000`).
 //! - **Emergency clawback branch (`OP_1`)**: Cold emergency key + 256-bit emergency
-//!   preimage can sweep funds **immediately** at any time to a safe PQ address.
+//!   preimage can sweep funds **immediately** at any time to a fresh address.
 //! - **Hot delayed branch (`OP_0`)**: Hot key + 256-bit hot preimage cannot spend
 //!   before `unlock_locktime` under live mainnet consensus.
 //!
@@ -135,7 +135,7 @@ impl PqTimelockVaultKind {
     }
 }
 
-/// Spending branch selector for PQ time-locked vaults.
+/// Spending branch selector for time-locked vaults.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimelockSpendBranch {
@@ -301,7 +301,7 @@ fn push_minimal_data(out: &mut Vec<u8>, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Parsed fields of a canonical two-branch PQ CLTV redeem script.
+/// Parsed fields of a canonical two-branch CLTV redeem script.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParsedPqTimelockRedeemScript {
     pub immediate_commit: Hash256,
@@ -317,7 +317,7 @@ impl ParsedPqTimelockRedeemScript {
     }
 }
 
-/// Builds the canonical 146..=151-byte two-branch PQ CLTV redeem script:
+/// Builds the canonical 146..=151-byte two-branch CLTV redeem script:
 /// ```text
 /// OP_IF
 ///   OP_SHA256 <32B immediate_commit> OP_EQUALVERIFY <33B immediate_pubkey> OP_CHECKSIG
@@ -379,7 +379,7 @@ pub fn build_pq_timelock_redeem_script(
     Ok(script)
 }
 
-/// Parses a canonical PQ CLTV redeem script back into its exact branch commitments,
+/// Parses a canonical CLTV redeem script back into its exact branch commitments,
 /// compressed public keys, and BIP 65 locktime.
 pub fn parse_pq_timelock_redeem_script(script: &[u8]) -> Option<ParsedPqTimelockRedeemScript> {
     if !(PQ_TIMELOCK_MIN_REDEEM_LEN..=PQ_TIMELOCK_MAX_REDEEM_LEN).contains(&script.len()) {
@@ -426,7 +426,7 @@ pub fn parse_pq_timelock_redeem_script(script: &[u8]) -> Option<ParsedPqTimelock
     })
 }
 
-/// Vault Type 1 — PQ Dead-Man's Switch / Inheritance Vault (`OP_CHECKLOCKTIMEVERIFY`).
+/// Inheritance Vault (`OP_CHECKLOCKTIMEVERIFY`).
 pub struct PqInheritanceVaultSpec {
     pub address: String,
     pub script_pubkey: Vec<u8>,
@@ -479,7 +479,7 @@ impl Drop for HeirRecoveryKit {
     }
 }
 
-/// Vault Type 2 — PQ Anti-Theft / Time-Locked Clawback Vault (`OP_CHECKLOCKTIMEVERIFY`).
+/// Time-Locked Clawback Vault (`OP_CHECKLOCKTIMEVERIFY`).
 ///
 /// Uses consensus-enforced BIP 65 `OP_CHECKLOCKTIMEVERIFY` (`unlock_locktime = creation_height + delay_blocks`)
 /// so the hot branch cannot spend before `unlock_locktime`, while the cold emergency branch
@@ -552,7 +552,7 @@ pub fn generate_fresh_preimage() -> Result<zeroize::Zeroizing<[u8; PQ_VAULT_PREI
     fluxd_crypto::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()
 }
 
-/// Deterministic constructor for a PQ Inheritance Vault (`OP_CHECKLOCKTIMEVERIFY`).
+/// Deterministic constructor for an Inheritance Vault (`OP_CHECKLOCKTIMEVERIFY`).
 pub fn build_pq_inheritance_vault_with_secrets(
     owner_pubkey: &[u8; 33],
     owner_preimage: [u8; PQ_VAULT_PREIMAGE_LEN],
@@ -577,7 +577,7 @@ pub fn build_pq_inheritance_vault_with_secrets(
     )?;
     let script_pubkey = pq_vault_script_pubkey(&redeem_script);
     let address = script_pubkey_to_address(&script_pubkey, network)
-        .ok_or_else(|| "failed to encode PQ inheritance vault P2SH address".to_string())?;
+        .ok_or_else(|| "failed to encode inheritance vault P2SH address".to_string())?;
     Ok(PqInheritanceVaultSpec {
         address,
         script_pubkey,
@@ -593,7 +593,7 @@ pub fn build_pq_inheritance_vault_with_secrets(
     })
 }
 
-/// Deterministic constructor for a PQ Anti-Theft Clawback Vault (`OP_CHECKLOCKTIMEVERIFY`).
+/// Deterministic constructor for a Clawback Vault (`OP_CHECKLOCKTIMEVERIFY`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_pq_clawback_vault_with_secrets(
     emergency_pubkey: &[u8; 33],
@@ -631,7 +631,7 @@ pub fn build_pq_clawback_vault_with_secrets(
     )?;
     let script_pubkey = pq_vault_script_pubkey(&redeem_script);
     let address = script_pubkey_to_address(&script_pubkey, network)
-        .ok_or_else(|| "failed to encode PQ clawback vault P2SH address".to_string())?;
+        .ok_or_else(|| "failed to encode clawback vault P2SH address".to_string())?;
     Ok(PqClawbackVaultSpec {
         address,
         script_pubkey,
@@ -754,7 +754,7 @@ pub fn build_heir_recovery_kit(
         heir_privkey_wif,
         heir_preimage_hex: spec.heir_preimage.as_ref().map(|p| hex_encode(p)),
         spend_instructions: format!(
-            "Unspendable by the heir until {lock_desc} (BIP 65 OP_CHECKLOCKTIMEVERIFY). Once reached, store the WIF and preimage in 0600 files (never pass secrets on CLI argv) and sweep on any synced node with: fluxd-rust pq timelock-spend {} heir <destination_address> --privkey-file <heir.wif> --preimage-file <heir.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
+            "The heir branch is locked until {lock_desc}. The owner can spend at any time, including after the lock expires. Store the WIF and preimage offline in private files (0600). To sweep with the heir branch after unlock, run fluxd-rust pq timelock-spend {} heir <destination_address> --privkey-file <heir.wif> --preimage-file <heir.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
             spec.address
         ),
     }
@@ -779,7 +779,7 @@ pub fn build_emergency_recovery_kit(
         emergency_privkey_wif,
         emergency_preimage_hex: spec.emergency_preimage.as_ref().map(|p| hex_encode(p)),
         clawback_instructions: format!(
-            "Cold emergency clawback key is NOT persisted on the hot node and can sweep {} IMMEDIATELY at any block height. Hot branch is consensus-locked until block {}; anti-theft protection ends at expiry (sweep before block {} and never deposit new funds after expiry). Store the WIF and preimage in offline 0600 files (never pass secrets on CLI argv) and sweep on any synced node with: fluxd-rust pq timelock-spend {} emergency <safe_pq_address> --privkey-file <emergency.wif> --preimage-file <emergency.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
+            "The emergency key and preimage can sweep unspent outputs at {} immediately. Keep both offline in private files (0600). The hot branch unlocks at block {}. The deadline does not reset with a new deposit or spend. Move funds before block {} to retain the delay. To use the emergency branch, run fluxd-rust pq timelock-spend {} emergency <destination_address> --privkey-file <emergency.wif> --preimage-file <emergency.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
             spec.address, spec.unlock_locktime, spec.unlock_locktime, spec.address
         ),
     }
@@ -807,7 +807,7 @@ pub fn decode_secret_key_wif(wif: &str, network: Network) -> Result<SecretKey, S
         .map_err(|_| "invalid WIF private key".to_string())?;
     if !compressed {
         raw.zeroize();
-        return Err("PQ timelock vaults require compressed WIF private keys".to_string());
+        return Err("Time-locked vaults require compressed WIF private keys".to_string());
     }
     let res = SecretKey::from_slice(&raw)
         .map_err(|_| "WIF decoded to invalid secp256k1 secret key".to_string());
@@ -834,7 +834,7 @@ pub fn sign_pq_timelock_input_raw(
         return Err("input index out of range".to_string());
     }
     let parsed = parse_pq_timelock_redeem_script(redeem_script)
-        .ok_or_else(|| "redeem script is not a canonical PQ timelock vault".to_string())?;
+        .ok_or_else(|| "redeem script is not a canonical time-locked vault".to_string())?;
 
     let (expected_commit, expected_pubkey, branch_op) = if branch.is_immediate() {
         (parsed.immediate_commit, parsed.immediate_pubkey, OP_1)
@@ -843,9 +843,7 @@ pub fn sign_pq_timelock_input_raw(
     };
 
     if sha256(preimage) != expected_commit {
-        return Err(
-            "PQ timelock preimage does not match commit hash for selected branch".to_string(),
-        );
+        return Err("Timelock preimage does not match commit hash for selected branch".to_string());
     }
     let secp = fluxd_crypto::crypto_rng::randomized_secp();
     let derived_pubkey = PublicKey::from_secret_key(secp, secret_key).serialize();
@@ -861,7 +859,7 @@ pub fn sign_pq_timelock_input_raw(
         SighashType(SIGHASH_ALL),
         consensus_branch_id,
     )
-    .map_err(|err| format!("failed to compute PQ timelock sighash: {err}"))?;
+    .map_err(|err| format!("failed to compute timelock sighash: {err}"))?;
 
     let msg = Message::from_digest(sighash);
     let mut sig = fluxd_crypto::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
@@ -899,7 +897,7 @@ pub fn sign_pq_timelock_spend(
         return Err("input index out of range".to_string());
     }
     let parsed = parse_pq_timelock_redeem_script(redeem_script)
-        .ok_or_else(|| "redeem script is not a canonical PQ timelock vault".to_string())?;
+        .ok_or_else(|| "redeem script is not a canonical time-locked vault".to_string())?;
 
     if branch.is_delayed() {
         if tx.lock_time == 0 {
@@ -943,7 +941,7 @@ pub fn sign_pq_timelock_spend(
         STANDARD_SCRIPT_VERIFY_FLAGS,
         consensus_branch_id,
     )
-    .map_err(|err| format!("PQ timelock self-verification failed: {err:?}"))?;
+    .map_err(|err| format!("Timelock self-verification failed: {err:?}"))?;
 
     Ok(())
 }
@@ -1004,7 +1002,7 @@ pub fn parse_push_only_items(script_sig: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(items)
 }
 
-/// Infers which branch (`Owner`/`Heir` or `Emergency`/`HotDelayed`) a PQ timelock
+/// Infers which branch (`Owner`/`Heir` or `Emergency`/`HotDelayed`) a timelock
 /// `scriptSig` is exercising by inspecting the branch selector push item immediately
 /// preceding the trailing P2SH `redeemScript`.
 pub fn detect_timelock_spend_branch(

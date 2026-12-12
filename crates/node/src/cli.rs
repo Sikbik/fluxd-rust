@@ -2814,7 +2814,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 let pq_desc = match pq_status {
                     "covered" => green("Covered by HD seed"),
                     "derived_on_first_use" => dim("Derives from HD seed on first use"),
-                    "separate_seed" => yellow("Separate PQ sub-seed (back up pq_vault.json / pq seed)"),
+                    "separate_seed" => yellow("Separate hash vault sub-seed (back up pq_vault.json / pq seed)"),
                     _ => dim(pq_status),
                 };
                 let ssp_desc = match ssp_status {
@@ -2823,7 +2823,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                     "separate_seed" => yellow("Separate SSP seed (back up ssp_vault.json)"),
                     _ => dim(ssp_status),
                 };
-                println!("  PQ Vaults:      {pq_desc}");
+                println!("  Hash Vaults:    {pq_desc}");
                 println!("  SSP 2-of-2:     {ssp_desc}");
             }
             if retired_seeds > 0 {
@@ -2928,9 +2928,9 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
             ];
             let mut separate = Vec::new();
             if pq_covered {
-                covers.push("PQ Hash Vaults");
+                covers.push("Hash Vaults");
             } else {
-                separate.push("PQ Hash Vaults (uses separate sub-seed)");
+                separate.push("Hash Vaults (separate sub-seed)");
             }
             if ssp_covered {
                 covers.push("local SSP co-signer half");
@@ -3286,7 +3286,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 "  Preserved keys: {legacy_t} transparent, {legacy_z} Sapling"
             );
             println!(
-                "  Sidecar coverage: PQ vaults={}, SSP 2-of-2={}",
+                "  Sidecar coverage: hash vaults={}, SSP 2-of-2={}",
                 if pq_cov { "covered" } else { "separate" },
                 if ssp_cov { "covered" } else { "separate" }
             );
@@ -3379,7 +3379,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             {
                 "New Hash Vault Sub-Seed Generated (BIP-39 24-Word)"
             } else {
-                "Hash Vault Sub-Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
+                "Hash Vault Backup (24-word seed)"
             };
             println!("{}", bold(&cyan(title)));
             if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
@@ -3440,7 +3440,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             );
             println!(
                 "  {} fluxd-rust pq seed --new",
-                dim("Generate a brand-new PQ seed:")
+                dim("Generate a brand-new hash vault seed:")
             );
             return Ok(());
         }
@@ -3500,7 +3500,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             );
             if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
                 if arr.is_empty() {
-                    println!("  No PQ vaults yet. Create one with: fluxd-rust pq new");
+                    println!("  No hash vaults yet. To create one, run fluxd-rust pq new");
                 }
                 for row in arr {
                     let kind = row
@@ -3621,14 +3621,14 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 }
                 if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                     return Err(
-                        "Refusing to read a PQ recovery seed from an interactive terminal (input would echo). Pipe via stdin or use --seed-file <path>."
+                        "Refusing to read a hash vault recovery seed from an interactive terminal (input would echo). Pipe via stdin or use --seed-file <path>."
                             .to_string(),
                     );
                 }
                 let mut raw = String::new();
                 std::io::stdin()
                     .read_to_string(&mut raw)
-                    .map_err(|e| format!("failed to read PQ seed from stdin: {e}"))?;
+                    .map_err(|e| format!("failed to read hash vault seed from stdin: {e}"))?;
                 let trimmed = raw.trim().to_string();
                 raw.zeroize();
                 if trimmed.is_empty() {
@@ -3647,7 +3647,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             };
             if seed_input.is_some() && !endpoint.addr.ip().is_loopback() {
                 return Err(format!(
-                    "Refusing to send a PQ recovery seed over unencrypted HTTP to non-loopback RPC endpoint {}. Run `fluxd-rust pq recover` locally on loopback or over an SSH tunnel.",
+                    "Refusing to send a hash vault recovery seed over unencrypted HTTP to non-loopback RPC endpoint {}. Run `fluxd-rust pq recover` locally on loopback or over an SSH tunnel.",
                     endpoint.addr
                 ));
             }
@@ -3685,7 +3685,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .get("scannedMultisig")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            println!("{}", bold(&cyan("Hash Vault Seed Vault Recovery Complete")));
+            println!("{}", bold(&cyan("Hash Vault Recovery Complete")));
             println!(
                 "  Scanned:        {sc1} 1-of-1 indices · {sc2} 2-of-2 indices (gap limit {gap_limit})"
             );
@@ -3920,10 +3920,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 );
                 return Ok(());
             }
-            println!(
-                "{}",
-                bold(&cyan("Anti-Theft Clawback Vault (BIP 65 OP_CLTV)"))
-            );
+            println!("{}", bold(&cyan("Time-Locked Clawback Vault (BIP 65)")));
             if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
                 println!("  Vault Address:  {}", green(addr));
             }
@@ -4017,9 +4014,11 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             );
             if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
                 if arr.is_empty() {
-                    println!("  No PQ time-locked vaults yet. Create one with:");
+                    println!(
+                        "  No time-locked vaults yet. Choose an inheritance or clawback vault."
+                    );
                     println!("    fluxd-rust pq inheritance-new --locktime <height-or-unix>");
-                    println!("    fluxd-rust pq clawback-new --delay-blocks <n>");
+                    println!("    fluxd-rust pq clawback-new --delay-blocks <n> --emergency-pubkey <hex>");
                 }
                 for row in arr {
                     let kind = row
@@ -4079,7 +4078,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 && !endpoint.addr.ip().is_loopback()
             {
                 return Err(format!(
-                    "Refusing to send a private key or PQ preimage over unencrypted HTTP to non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    "Refusing to send a private key or vault preimage over unencrypted HTTP to non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
                     endpoint.addr
                 ));
             }
@@ -4110,7 +4109,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 );
                 return Ok(());
             }
-            println!("{}", bold(&cyan("PQ Time-Locked Vault Spend Broadcast")));
+            println!("{}", bold(&cyan("Time-Locked Vault Spend Broadcast")));
             if let Some(txid) = val.get("txid").and_then(|v| v.as_str()) {
                 println!("  TXID:           {}", green(txid));
             }
@@ -4251,7 +4250,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     "Hash Vaults aligned to unified 24-word HD seed (fingerprint {fp})."
                 ))
             );
-            println!("  Archived old PQ vaults: {archived}");
+            println!("  Archived old hash vaults: {archived}");
             if let Some(bak) = val.get("backupFile").and_then(|v| v.as_str()) {
                 println!(
                     "  Previous store backup:  {}",
@@ -4372,7 +4371,7 @@ fn parse_pq_timelock_spend_args(args: &[String]) -> Result<PqTimelockSpendArgs, 
             }
             "--preimage" | "--pq-preimage" => {
                 return Err(
-                    "refusing to accept PQ preimages on command-line arguments (visible in shell history and ps); use --preimage-stdin or --preimage-file <path>"
+                    "refusing to accept vault preimages on command-line arguments (visible in shell history and ps). Use --preimage-stdin or --preimage-file <path>"
                         .to_string(),
                 );
             }
@@ -4492,12 +4491,12 @@ fn load_pq_timelock_spend_inputs<R: Read>(
     if let Some(path) = parsed.preimage_file.as_deref() {
         let file = File::open(path).map_err(|err| {
             format!(
-                "failed to open PQ preimage file '{}': {err}",
+                "failed to open vault preimage file '{}': {err}",
                 path.display()
             )
         })?;
-        let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "PQ preimage file")?;
-        let res = parse_single_secret_line(&mut raw, "preimage:", "PQ preimage file");
+        let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "vault preimage file")?;
+        let res = parse_single_secret_line(&mut raw, "preimage:", "vault preimage file");
         raw.zeroize();
         preimage_hex = Some(res?);
     }
@@ -4519,7 +4518,7 @@ fn load_pq_timelock_spend_inputs<R: Read>(
                 }
                 if let Some(pre) = trimmed.strip_prefix("preimage:") {
                     if preimage_hex.is_some() {
-                        return Err("duplicate PQ preimage in stdin".to_string());
+                        return Err("duplicate vault preimage in stdin".to_string());
                     }
                     preimage_hex = Some(zeroize::Zeroizing::new(pre.trim().to_string()));
                     continue;
@@ -4528,7 +4527,7 @@ fn load_pq_timelock_spend_inputs<R: Read>(
                     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
                 if is_64_hex {
                     if preimage_hex.is_some() {
-                        return Err("duplicate PQ preimage in stdin".to_string());
+                        return Err("duplicate vault preimage in stdin".to_string());
                     }
                     preimage_hex = Some(zeroize::Zeroizing::new(trimmed.to_string()));
                 } else {
@@ -4540,7 +4539,7 @@ fn load_pq_timelock_spend_inputs<R: Read>(
             }
             if privkey_wif.is_none() || preimage_hex.is_none() {
                 return Err(
-                    "both WIF private key and 64-hex PQ preimage are required when using --privkey-stdin with --preimage-stdin"
+                    "both WIF private key and 64-hex vault preimage are required when using --privkey-stdin with --preimage-stdin"
                         .to_string(),
                 );
             }
@@ -4555,7 +4554,7 @@ fn load_pq_timelock_spend_inputs<R: Read>(
         privkey_wif = Some(res?);
     } else if parsed.preimage_stdin {
         let mut raw = read_bounded_utf8(stdin_reader, MAX_SECRET_INPUT_BYTES, "stdin")?;
-        let res = parse_single_secret_line(&mut raw, "preimage:", "PQ preimage stdin");
+        let res = parse_single_secret_line(&mut raw, "preimage:", "vault preimage stdin");
         raw.zeroize();
         preimage_hex = Some(res?);
     }
@@ -5856,7 +5855,7 @@ fn cold_usage() -> String {
             green("cold inspect <frames-or-@file> [--network <mainnet|testnet|regtest>] [--json]")
         ),
         format!(
-            "  {}  Sign offline using WIF / PQ preimage from stdin or file (never CLI argv) after explicit approval",
+            "  {}  Sign offline using WIF / vault preimage from stdin or file (never CLI argv) after explicit approval",
             green("cold sign <frames-or-@file> --network <mainnet|testnet|regtest> [--key-stdin | --key-file <path>] [--pq-preimage-stdin | --pq-preimage-file <path>] [--confirm-digest <hex>] [--qr] [--out <file>]")
         ),
         format!(
@@ -6246,7 +6245,7 @@ fn parse_secret_material_text(
         }
         if let Some(wif) = trimmed.strip_prefix("wif:") {
             if !accept_keys {
-                return Err("unexpected WIF key line when reading PQ preimages".to_string());
+                return Err("unexpected WIF key line when reading vault preimages".to_string());
             }
             out.keys.push(ZeroizingSecretKey::from_wif(wif, network)?);
             parsed_any = true;
@@ -6254,7 +6253,7 @@ fn parse_secret_material_text(
         }
         if let Some(hex) = trimmed.strip_prefix("preimage:") {
             if !accept_preimages {
-                return Err("unexpected PQ preimage line when reading WIF keys".to_string());
+                return Err("unexpected vault preimage line when reading WIF keys".to_string());
             }
             out.pq_preimages.push(ZeroizingPreimage::from_hex(hex)?);
             parsed_any = true;
@@ -6466,11 +6465,12 @@ fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(
             if let Some(path) = pq_preimage_file.as_deref() {
                 let file = File::open(path).map_err(|err| {
                     format!(
-                        "failed to open PQ preimage file '{}': {err}",
+                        "failed to open vault preimage file '{}': {err}",
                         path.display()
                     )
                 })?;
-                let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "PQ preimage file")?;
+                let mut raw =
+                    read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "vault preimage file")?;
                 let res = parse_secret_material_text(&mut raw, network, false, true, &mut material);
                 raw.zeroize();
                 res?;

@@ -2972,12 +2972,12 @@ fn execute_ui_click(
                 if let Some((address, archived)) = record {
                     if archived {
                         state.wallet_status = Some(
-                            "Archived / spent PQ vault: do not reuse this address!".to_string(),
+                            "Archived / spent hash vault: do not reuse this address!".to_string(),
                         );
                     } else if link_click {
                         explorer_feedback(state, &explorer_address_url(&address));
                     } else {
-                        copy_feedback(state, &address, "PQ vault address");
+                        copy_feedback(state, &address, "Hash vault address");
                     }
                 }
             }
@@ -3197,9 +3197,9 @@ fn toggle_pq_show_archived(state: &mut TuiState) {
     state.pq_show_archived = !state.pq_show_archived;
     state.clamp_pq_selection();
     state.wallet_status = Some(if state.pq_show_archived {
-        "Showing archived / spent PQ vaults (read-only; never reuse spent addresses).".to_string()
+        "Showing archived or spent hash vaults. Never reuse spent addresses.".to_string()
     } else {
-        "Hiding archived / spent PQ vaults.".to_string()
+        "Hiding archived / spent hash vaults.".to_string()
     });
 }
 
@@ -4141,7 +4141,7 @@ fn pq_sweep_review(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
     }
     if to == state.pq_sweep_form.source_address {
         state.wallet_status = Some(
-            "Destination must differ from the vault being swept (never reuse a spent PQ vault)."
+            "Destination must differ from the vault being swept (never reuse a spent hash vault)."
                 .to_string(),
         );
         return;
@@ -4163,7 +4163,7 @@ fn pq_sweep_review(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
         let record = match state.pq_sweep_source_record() {
             Ok(record) => record,
             Err(err) => {
-                state.wallet_status = Some(format!("PQ sweep refused: {err}"));
+                state.wallet_status = Some(format!("Hash Vault sweep refused: {err}"));
                 return;
             }
         };
@@ -4179,7 +4179,7 @@ fn pq_sweep_review(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<
         ) {
             Ok(planned) => planned,
             Err(err) => {
-                state.wallet_status = Some(format!("Cannot prepare PQ sweep: {err}"));
+                state.wallet_status = Some(format!("Cannot prepare Hash Vault sweep: {err}"));
                 return;
             }
         };
@@ -4241,7 +4241,7 @@ fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps
     let record = match state.pq_sweep_source_record() {
         Ok(record) => record,
         Err(err) => {
-            state.wallet_status = Some(format!("PQ sweep refused: {err}"));
+            state.wallet_status = Some(format!("Hash Vault sweep refused: {err}"));
             state.pq_sweep_form.stage = PqSweepStage::Edit;
             state.pq_sweep_review_visible = false;
             return;
@@ -4287,7 +4287,7 @@ fn pq_sweep_confirm(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps
             ));
         }
         Err(err) => {
-            state.wallet_status = Some(format!("PQ sweep failed: {err}"));
+            state.wallet_status = Some(format!("Hash Vault sweep failed: {err}"));
             state.pq_sweep_form.stage = PqSweepStage::Edit;
             state.pq_sweep_review_visible = false;
         }
@@ -4327,7 +4327,7 @@ fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
                 ""
             };
             state.wallet_status = Some(format!(
-                "✓ Recovered {} PQ vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.{idx_note}",
+                "✓ Recovered {} hash vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.{idx_note}",
                 summary.recovered_count,
                 summary.funded_count,
                 crate::format_amount(total_zat as i128),
@@ -4336,7 +4336,7 @@ fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
             ));
         }
         Err(err) => {
-            state.wallet_status = Some(format!("PQ recovery failed: {err}"));
+            state.wallet_status = Some(format!("Hash Vault recovery failed: {err}"));
         }
     }
 }
@@ -6273,7 +6273,7 @@ fn tui_pq_reveal_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
         state.pq_seed_revealed = false;
         state.pq_seed_confirm_rotate = false;
         state.wallet_status = Some(
-            "Privacy Mode is active: press Shift+P to disable before revealing PQ seed."
+            "Privacy Mode is active: press Shift+P to disable before revealing hash vault seed."
                 .to_string(),
         );
         return;
@@ -6281,14 +6281,15 @@ fn tui_pq_reveal_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
     if let Err(err) = tui_ensure_pq_vault(state, wallet_ops) {
         state.pq_seed_revealed = false;
         state.pq_seed_confirm_rotate = false;
-        state.wallet_status = Some(format!("Cannot reveal PQ seed: {err}"));
+        state.wallet_status = Some(format!("Cannot reveal hash vault seed: {err}"));
         return;
     }
     if state.pq_vault.as_ref().is_none_or(|s| s.is_sealed()) {
         state.pq_seed_revealed = false;
         state.pq_seed_confirm_rotate = false;
-        state.wallet_status =
-            Some("Wallet is locked: unlock wallet before revealing PQ backup seed.".to_string());
+        state.wallet_status = Some(
+            "Wallet is locked: unlock wallet before revealing hash vault backup seed.".to_string(),
+        );
         return;
     }
     state.pq_seed_revealed = true;
@@ -6298,7 +6299,8 @@ fn tui_pq_reveal_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
 fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
         state.wallet_status = Some(
-            "Remote attach mode: PQ vault creation requires an in-process TUI or RPC.".to_string(),
+            "Remote attach mode: hash vault creation requires an in-process TUI or RPC."
+                .to_string(),
         );
         return;
     }
@@ -6309,7 +6311,7 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
     let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
         Ok(lock) => lock,
         Err(_) => {
-            state.wallet_status = Some("PQ vault lock poisoned.".to_string());
+            state.wallet_status = Some("Hash vault lock poisoned.".to_string());
             return;
         }
     };
@@ -6347,12 +6349,12 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             state.pq_vault = store;
             state.select_pq_vault_by_address(&address);
             state.wallet_status = Some(format!(
-                "Created Deterministic 1-of-1 PQ Vault (Seed #{idx}): {address}"
+                "Created Deterministic 1-of-1 Hash Vault (Seed #{idx}): {address}"
             ));
             state.wallet_force_refresh = true;
         }
         Err(err) => {
-            state.wallet_status = Some(format!("PQ vault failed: {err}"));
+            state.wallet_status = Some(format!("Hash vault failed: {err}"));
         }
     }
 }
@@ -6360,7 +6362,8 @@ fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
 fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
         state.wallet_status = Some(
-            "Remote attach mode: PQ vault creation requires an in-process TUI or RPC.".to_string(),
+            "Remote attach mode: hash vault creation requires an in-process TUI or RPC."
+                .to_string(),
         );
         return;
     }
@@ -6371,7 +6374,7 @@ fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWal
     let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
         Ok(lock) => lock,
         Err(_) => {
-            state.wallet_status = Some("PQ vault lock poisoned.".to_string());
+            state.wallet_status = Some("Hash vault lock poisoned.".to_string());
             return;
         }
     };
@@ -6409,12 +6412,12 @@ fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWal
             state.pq_vault = store;
             state.select_pq_vault_by_address(&address);
             state.wallet_status = Some(format!(
-                "Created Deterministic 2-of-2 PQ Vault (Seed #{idx}): {address}"
+                "Created Deterministic 2-of-2 Hash Vault (Seed #{idx}): {address}"
             ));
             state.wallet_force_refresh = true;
         }
         Err(err) => {
-            state.wallet_status = Some(format!("PQ 2-of-2 vault failed: {err}"));
+            state.wallet_status = Some(format!("2-of-2 hash vault failed: {err}"));
         }
     }
 }
@@ -6422,11 +6425,11 @@ fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWal
 fn tui_pq_open_seed_modal(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
         state.wallet_status =
-            Some("Remote attach mode: PQ seed backup requires local TUI.".to_string());
+            Some("Remote attach mode: hash vault seed backup requires local TUI.".to_string());
         return;
     }
     if let Err(err) = tui_ensure_pq_vault(state, wallet_ops) {
-        state.wallet_status = Some(format!("Failed to open PQ seed store: {err}"));
+        state.wallet_status = Some(format!("Failed to open hash vault seed store: {err}"));
         return;
     }
     // Keep only the sealed on-disk store cached while the warning gate is shown on encrypted wallets;
@@ -6445,7 +6448,7 @@ fn tui_pq_rotate_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
     let Some(ops) = wallet_ops else {
         state.pq_seed_confirm_rotate = false;
         state.wallet_status = Some(
-            "PQ seed rotation requires an active local wallet (use `fluxd-rust pq seed --new`)."
+            "Hash vault seed rotation requires an active local wallet (use `fluxd-rust pq seed --new`)."
                 .to_string(),
         );
         return;
@@ -6464,7 +6467,7 @@ fn tui_pq_rotate_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
             state.clamp_pq_selection();
             state.wallet_force_refresh = true;
             state.wallet_status = Some(format!(
-                "✓ Generated a new 24-word PQ seed (backup saved to {}).",
+                "✓ Generated a new 24-word hash vault seed (backup saved to {}).",
                 bak.file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("pq_vault.json.bak")
@@ -6472,7 +6475,7 @@ fn tui_pq_rotate_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
         }
         Err(err) => {
             state.pq_seed_confirm_rotate = false;
-            state.wallet_status = Some(format!("PQ seed rotation blocked: {err}"));
+            state.wallet_status = Some(format!("Hash vault seed rotation blocked: {err}"));
         }
     }
 }
@@ -6480,7 +6483,7 @@ fn tui_pq_rotate_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
 fn tui_pq_open_recover_modal(state: &mut TuiState) {
     if state.is_remote {
         state.wallet_status =
-            Some("Remote attach mode: PQ seed recovery requires local TUI.".to_string());
+            Some("Remote attach mode: hash vault seed recovery requires local TUI.".to_string());
         return;
     }
     state.clear_pq_recover_seed_input();
@@ -6913,13 +6916,13 @@ fn tui_align_pq_to_hd(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
             state.toast(
                 ToastTone::Success,
                 format!(
-                    "PQ Hash Vaults aligned to 24-word HD seed ({archived_count} empty vault(s) cleared{bak_note})."
+                    "Hash Vaults aligned to 24-word HD seed ({archived_count} empty vault(s) cleared{bak_note})."
                 ),
             );
         }
         Err(err) => {
             state.pq_align_confirm = false;
-            state.wallet_status = Some(format!("Cannot align PQ vaults: {err}"));
+            state.wallet_status = Some(format!("Cannot align hash vaults: {err}"));
         }
     }
 }
@@ -7219,16 +7222,16 @@ fn submit_wallet_backup(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
 fn tui_pq_open_sweep_modal(state: &mut TuiState) {
     if state.is_remote {
         state.wallet_status =
-            Some("Remote attach mode: PQ vault sweep requires local TUI.".to_string());
+            Some("Remote attach mode: hash vault sweep requires local TUI.".to_string());
         return;
     }
     let Some(rec) = state.selected_pq_vault().cloned() else {
-        state.wallet_status = Some("Create or select a PQ vault first (press n).".to_string());
+        state.wallet_status = Some("Create or select a hash vault first (press n).".to_string());
         return;
     };
     if rec.spent_txid.is_some() {
         state.wallet_status =
-            Some("This PQ vault was already spent and auto-archived.".to_string());
+            Some("This hash vault was already spent and auto-archived.".to_string());
         return;
     }
     let bal = state.pq_balance_for(&rec.address);
@@ -7236,7 +7239,7 @@ fn tui_pq_open_sweep_modal(state: &mut TuiState) {
     if total <= VAULT_SPEND_FEE_ZAT {
         state.wallet_status = Some(match state.pq_reuse_warning(&rec) {
             Some(warning) => format!("No spendable balance. {warning}"),
-            None => "Selected PQ vault has no spendable balance yet.".to_string(),
+            None => "Selected hash vault has no spendable balance yet.".to_string(),
         });
         return;
     }
@@ -7260,7 +7263,7 @@ fn tui_pq_open_sweep_modal(state: &mut TuiState) {
 fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
     if state.is_remote {
         state.wallet_status = Some(
-            "Remote attach mode: archiving PQ vaults requires an in-process TUI or RPC."
+            "Remote attach mode: archiving hash vaults requires an in-process TUI or RPC."
                 .to_string(),
         );
         return;
@@ -7270,13 +7273,13 @@ fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWall
         return;
     };
     let Some(target_addr) = state.selected_pq_vault().map(|v| v.address.clone()) else {
-        state.wallet_status = Some("No PQ vault selected.".to_string());
+        state.wallet_status = Some("No hash vault selected.".to_string());
         return;
     };
     let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
         Ok(lock) => lock,
         Err(_) => {
-            state.wallet_status = Some("PQ vault lock poisoned.".to_string());
+            state.wallet_status = Some("Hash vault lock poisoned.".to_string());
             return;
         }
     };
@@ -7296,14 +7299,14 @@ fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWall
         let mut store =
             crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
         let Some(rec) = store.vaults.iter_mut().find(|v| v.address == target_addr) else {
-            return Err("selected PQ vault no longer present on disk".to_string());
+            return Err("selected hash vault no longer present on disk".to_string());
         };
         rec.archived = !rec.archived;
         let addr_short = shorten(&rec.address, 22);
         let msg = if rec.archived {
-            format!("Archived PQ vault {addr_short} (press u to view archived).")
+            format!("Archived hash vault {addr_short} (press u to view archived).")
         } else {
-            format!("Unarchived PQ vault {addr_short} back to active inventory.")
+            format!("Unarchived hash vault {addr_short} back to active inventory.")
         };
         store.save_with_wallet(&state.data_dir, &guard)?;
         let cached = if guard.is_encrypted() {
@@ -7320,7 +7323,7 @@ fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             state.wallet_status = Some(msg);
         }
         Err(err) => {
-            state.wallet_status = Some(format!("Failed to save PQ vault archive state: {err}"));
+            state.wallet_status = Some(format!("Failed to save hash vault archive state: {err}"));
         }
     }
 }
@@ -10564,7 +10567,7 @@ impl TuiState {
         let store = self
             .pq_vault
             .as_ref()
-            .ok_or_else(|| "PQ vault store is not loaded".to_string())?;
+            .ok_or_else(|| "Hash vault store is not loaded".to_string())?;
         let mut matches = store
             .vaults
             .iter()
@@ -15182,7 +15185,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("E  L", "Encrypt, unlock, lock"),
             ("r  k", "SSP relay / QR step"),
             ("v", "Show/hide pairing QR"),
-            ("S  R", "Seed / recover (PQ)"),
+            ("S  R", "Hash vault seed / recover"),
             ("z  u", "Archive / view old"),
         ],
     ),
@@ -23266,7 +23269,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let can_align_pq = !pq_covered && state.wallet_hd_meta.is_some();
     let (title, accent) = if confirming_align {
         (
-            "Align PQ Hash Vaults to Unified 24-Word HD Seed",
+            "Align Hash Vaults to Unified 24-Word HD Seed",
             theme.warning,
         )
     } else if !revealed {
@@ -23300,15 +23303,15 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     if confirming_align {
         let existing_count = state.pq_vault.as_ref().map(|s| s.vaults.len()).unwrap_or(0);
         lines.push(Line::from(Span::styled(
-            "Archive existing 0-balance PQ vaults and align PQ Hash Vaults to your unified 24-word HD seed?",
+            "Archive existing 0-balance hash vaults and align Hash Vaults to your unified 24-word HD seed?",
             style_warn(),
         )));
         lines.push(Line::raw(""));
         for text in [
-            format!("• Existing PQ vault entries in pq_vault.json: {existing_count}"),
-            "• Refuses automatically if ANY existing PQ vault holds funds (confirmed or unconfirmed).".to_string(),
+            format!("• Existing hash vault entries in pq_vault.json: {existing_count}"),
+            "• Refuses automatically if ANY existing hash vault holds funds (confirmed or unconfirmed).".to_string(),
             "• Saves a timestamped sealed backup (pq_vault.json.bak.<ts>) before resetting.".to_string(),
-            "• Future PQ vaults will derive directly from your single unified 24-word wallet phrase.".to_string(),
+            "• Future hash vaults will derive directly from your single unified 24-word wallet phrase.".to_string(),
         ] {
             lines.push(Line::from(Span::styled(text, style_text())));
         }
@@ -23318,7 +23321,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
         buttons = vec![
             (
-                "Confirm Align PQ (Enter)",
+                "Confirm alignment (Enter)",
                 UiButtonAction::WalletConfirmAlignPqToHd,
                 PillTone::Primary,
             ),
@@ -23345,27 +23348,27 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                 style_ok(),
             )));
             lines.push(Line::from(Span::styled(
-                "  These 24 PQ sub-seed words differ from your main phrase on purpose (one-way HMAC-SHA512 isolation).",
+                "  These 24 vault seed words differ from your main phrase on purpose (one-way HMAC-SHA512 isolation).",
                 style_text(),
             )));
             lines.push(Line::from(Span::styled(
-                "  Restoring your single Unified 24-Word Seed (R) automatically rebuilds this exact PQ sub-seed.",
+                "  Restoring your single Unified 24-Word Seed (R) automatically rebuilds this exact hash vault sub-seed.",
                 style_muted(),
             )));
             lines.push(Line::raw(""));
         } else if hd_fp.is_some() {
             lines.push(Line::from(Span::styled(
-                "⚠ Separate PQ sub-seed — NOT covered by your Unified 24-Word Wallet Seed.",
+                "⚠ Separate hash vault seed. Back it up separately from your wallet phrase.",
                 style_warn(),
             )));
             lines.push(Line::from(Span::styled(
-                "  Write these 24 words down if funded, or press 'a' (Align PQ to HD) if all PQ vaults hold 0 FLUX.",
+                "  Write these 24 words down if funded, or press 'a' (Align vaults to HD) if all hash vaults hold 0 FLUX.",
                 style_text(),
             )));
             lines.push(Line::raw(""));
         }
         lines.push(Line::from(Span::styled(
-            "STOP. Anyone who sees this PQ sub-seed can spend every deterministic PQ Hash Vault.",
+            "STOP. Anyone who sees this hash vault sub-seed can spend every deterministic Hash Vault.",
             style_error(),
         )));
         for text in [
@@ -23391,7 +23394,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         )];
         if can_align_pq {
             buttons.push((
-                "Align PQ to HD (a)",
+                "Align vaults to HD (a)",
                 UiButtonAction::WalletAlignPqToHd,
                 PillTone::Warning,
             ));
@@ -23423,7 +23426,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             style_text(),
         )));
         for text in [
-            "• Detaches PQ Hash Vaults from your Unified 24-Word Wallet Seed (you must back up the new 24 PQ words separately).",
+            "• Detaches Hash Vaults from your Unified 24-Word Wallet Seed (you must back up the new 24 vault seed words separately).",
             "• Future vaults start again at seed index #0 on the new seed.",
             "• If any existing deterministic vault holds FLUX, write down the current 24 words \
              first. They are the only way to recover it.",
@@ -23481,7 +23484,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    "⚠ PRIVATE separate PQ seed (NOT covered by your 24-word wallet seed). Write in order:",
+                    "⚠ PRIVATE separate hash vault seed (NOT covered by your 24-word wallet seed). Write in order:",
                     style_warn(),
                 )));
             }
@@ -23538,7 +23541,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             )];
             if can_align_pq {
                 buttons.push((
-                    "Align PQ to HD (a)",
+                    "Align vaults to HD (a)",
                     UiButtonAction::WalletAlignPqToHd,
                     PillTone::Primary,
                 ));
@@ -23578,7 +23581,7 @@ fn draw_wallet_encrypt_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let confirm_mask = "•".repeat(state.hd_encrypt_form.confirm.chars().count());
     let mut stack = RowStack::new(areas.body);
     stack.push(modal_note(
-        "Encrypts wallet.dat and all sidecars (PQ, SSP, Timelock) with a fresh DEK and MAC.",
+        "Encrypts wallet.dat and all sidecars (Hash Vaults, SSP, Time-Locked Vaults) with a fresh DEK and MAC.",
         body_w,
         style_text(),
     ));
@@ -23813,7 +23816,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         )
     } else if confirming_align_pq {
         (
-            "Align PQ Hash Vaults to Unified 24-Word HD Seed".to_string(),
+            "Align Hash Vaults to Unified 24-Word HD Seed".to_string(),
             theme.warning,
         )
     } else if confirming_align_ssp {
@@ -23868,7 +23871,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             if pq_covered {
                 "  - Hash Vaults (domain-separated sub-seed)"
             } else {
-                "  - Note: existing PQ Hash Vaults use a separate sub-seed (back up separately)"
+                "  - Note: existing Hash Vaults use a separate sub-seed (back up separately)"
             },
             if ssp_covered {
                 "  - Local co-signer half of 2-of-2 SSP Multisig (domain-separated sub-seed)"
@@ -23901,14 +23904,14 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         ]
     } else if confirming_align_pq {
         lines.push(Line::from(Span::styled(
-            "Archive existing 0-balance PQ vaults and align PQ Hash Vaults to your unified 24-word HD seed?",
+            "Archive existing 0-balance hash vaults and align Hash Vaults to your unified 24-word HD seed?",
             style_warn(),
         )));
         lines.push(Line::raw(""));
         for text in [
-            "• Verifies all existing PQ vaults hold 0 FLUX (refuses automatically if any hold funds).",
+            "• Verifies all existing hash vaults hold 0 FLUX (refuses automatically if any hold funds).",
             "• Saves a timestamped sealed backup (pq_vault.json.bak.<ts>) before resetting.",
-            "• Future PQ Hash Vaults will derive directly from this unified 24-word wallet phrase.",
+            "• Future Hash Vaults will derive directly from this unified 24-word wallet phrase.",
         ] {
             lines.push(Line::from(Span::styled(text, style_text())));
         }
@@ -23918,7 +23921,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
         vec![
             (
-                "Confirm Align PQ (Enter)",
+                "Confirm alignment (Enter)",
                 UiButtonAction::WalletConfirmAlignPqToHd,
                 PillTone::Primary,
             ),
@@ -23965,7 +23968,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         lines.push(Line::raw(""));
         for text in [
             "• Generates a fresh 24-word BIP-39 recovery phrase for all future t1 and za addresses.",
-            "• Automatically aligns unused PQ Hash Vault and SSP 2-of-2 sidecars to the same seed.",
+            "• Automatically aligns unused Hash Vault and SSP 2-of-2 sidecars to the same seed.",
             "• Keeps all existing addresses, balances, and transaction history intact.",
             "• Pre-existing legacy keys stay standalone (keep wallet.dat or sweep to a new HD address).",
             "• Writes an automatic owner-only pre-upgrade backup in backups/ before modifying wallet.dat.",
@@ -23997,7 +24000,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         lines.push(Line::raw(""));
         let mut covers_parts = vec!["Transparent (t1)", "Sapling (za)"];
         if pq_covered {
-            covers_parts.push("PQ Hash Vaults");
+            covers_parts.push("Hash Vaults");
         }
         if ssp_covered {
             covers_parts.push("local SSP co-signer half");
@@ -24026,7 +24029,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
         if !pq_covered {
             lines.push(Line::from(Span::styled(
-                "⚠ PQ Hash Vaults currently use a separate sub-seed (press a or click Align PQ to HD if 0-balance).",
+                "⚠ Hash Vaults currently use a separate sub-seed (press a or click Align vaults to HD if 0-balance).",
                 style_warn(),
             )));
         }
@@ -24055,7 +24058,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         )];
         if !pq_covered {
             gate_buttons.push((
-                "Align PQ to HD (a)",
+                "Align vaults to HD (a)",
                 UiButtonAction::WalletAlignPqToHd,
                 PillTone::Warning,
             ));
@@ -24104,7 +24107,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         if !pq_covered || !ssp_covered || retired_count > 0 {
             let mut notes = Vec::new();
             if !pq_covered {
-                notes.push("PQ vaults on separate sub-seed".to_string());
+                notes.push("Hash vaults on separate sub-seed".to_string());
             }
             if !ssp_covered {
                 notes.push("SSP on separate seed".to_string());
@@ -24383,7 +24386,7 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             }
         } else {
             row.text(
-                "Saves a 0600 pre-restore backup first · covers t1, Sapling (za), PQ vaults, and SSP",
+                "Saves a 0600 pre-restore backup first · covers t1, Sapling (za), hash vaults, and SSP",
                 style_muted(),
             );
         }
@@ -27504,7 +27507,7 @@ mod tests {
         assert_ne!(
             h.state.pq_vault.as_ref().unwrap().master_seed_hex,
             h.state.ssp_vault.as_ref().unwrap().master_seed_hex,
-            "PQ vault seed must be independent of the 2-of-2 vault seed"
+            "Hash vault seed must be independent of the 2-of-2 vault seed"
         );
         let (label, qr_pq) = h.state.active_wallet_qr_payload().expect("pq qr");
         assert!(label.contains("2-of-2"));
@@ -27520,7 +27523,7 @@ mod tests {
         h.state.pq_selected = 1;
         assert!(
             h.state.active_wallet_qr_payload().is_none(),
-            "archived PQ vault must disable deposit QR"
+            "archived hash vault must disable deposit QR"
         );
         let text = h.render(160, 48);
         assert!(text.contains("The deposit QR is intentionally disabled."));

@@ -179,12 +179,12 @@ impl ZeroizingPreimage {
 
     pub fn from_hex(hex_str: &str) -> Result<Self, String> {
         let trimmed = hex_str.trim();
-        let mut decoded =
-            decode_hex(trimmed).map_err(|_| "invalid hex encoding for PQ preimage".to_string())?;
+        let mut decoded = decode_hex(trimmed)
+            .map_err(|_| "invalid hex encoding for vault preimage".to_string())?;
         if decoded.len() != PQ_VAULT_PREIMAGE_LEN {
             decoded.zeroize();
             return Err(format!(
-                "PQ preimage must be exactly {PQ_VAULT_PREIMAGE_LEN} bytes (64 hex chars)"
+                "vault preimage must be exactly {PQ_VAULT_PREIMAGE_LEN} bytes (64 hex chars)"
             ));
         }
         let mut arr = [0u8; PQ_VAULT_PREIMAGE_LEN];
@@ -1915,7 +1915,7 @@ pub fn sign_airgap_envelope_with_height(
                     preimage.as_bytes(),
                     &redeem_script,
                 )
-                .map_err(|err| format!("input #{idx} PQ vault signing failed: {err}"))?;
+                .map_err(|err| format!("input #{idx} hash vault signing failed: {err}"))?;
 
                 let sig_len = tx.vin[idx]
                     .script_sig
@@ -1999,7 +1999,7 @@ pub fn sign_airgap_envelope_with_height(
             }
 
             return Err(format!(
-                "input #{idx} uses an unsupported P2SH redeemScript (supported: PQ Hash Vault 1-of-1, 2-of-2 P2SH multisig)"
+                "input #{idx} uses an unsupported P2SH redeemScript (supported: Hash Vault 1-of-1, 2-of-2 P2SH multisig)"
             ));
         }
 
@@ -2794,7 +2794,7 @@ mod tests {
         };
         assert!(
             sign_airgap_envelope(&mut reassembled, &missing_pre_material).is_err(),
-            "PQ vault signing without preimage must fail"
+            "Hash vault signing without preimage must fail"
         );
 
         // Signing with WIF + 32-byte PQ preimage succeeds and verifies.
@@ -2817,7 +2817,7 @@ mod tests {
             STANDARD_SCRIPT_VERIFY_FLAGS,
             sapling_branch_id(),
         )
-        .expect("PQ Hash Vault sweep must pass STANDARD_SCRIPT_VERIFY_FLAGS");
+        .expect("Hash Vault sweep must pass STANDARD_SCRIPT_VERIFY_FLAGS");
     }
 
     #[test]

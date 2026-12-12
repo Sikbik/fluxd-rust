@@ -114,7 +114,7 @@ pub fn pq_vault_script_pubkey(redeem_script: &[u8]) -> Vec<u8> {
 pub fn pq_vault_address(redeem_script: &[u8], network: Network) -> Result<String, String> {
     let spk = pq_vault_script_pubkey(redeem_script);
     script_pubkey_to_address(&spk, network)
-        .ok_or_else(|| "failed to encode PQ vault P2SH address".to_string())
+        .ok_or_else(|| "failed to encode hash vault P2SH address".to_string())
 }
 
 fn derive_pq_domain_bytes(master_seed: &[u8], domain: &[u8], index: u32, tweak: u8) -> [u8; 32] {
@@ -218,7 +218,7 @@ pub fn generate_pq_vault_with_preimage(
     let redeem_script = build_pq_vault_redeem_script(&commit_hash, pubkey);
     let script_pubkey = pq_vault_script_pubkey(&redeem_script);
     let address = script_pubkey_to_address(&script_pubkey, network)
-        .ok_or_else(|| "failed to encode PQ vault P2SH address".to_string())?;
+        .ok_or_else(|| "failed to encode hash vault P2SH address".to_string())?;
     Ok(PqVaultSpec {
         address,
         script_pubkey,
@@ -261,13 +261,13 @@ pub fn sign_pq_vault_input(
 
     let actual_commit = sha256(preimage);
     if actual_commit != expected_commit {
-        return Err("PQ vault preimage does not match commit hash in redeem script".to_string());
+        return Err("Hash vault preimage does not match commit hash in redeem script".to_string());
     }
 
     let secp = fluxd_crypto::crypto_rng::randomized_secp();
     let derived_pubkey = PublicKey::from_secret_key(secp, secret_key).serialize();
     if derived_pubkey != expected_pubkey {
-        return Err("signing key does not match pubkey in PQ vault redeem script".to_string());
+        return Err("signing key does not match pubkey in hash vault redeem script".to_string());
     }
 
     let sighash = signature_hash(
@@ -278,7 +278,7 @@ pub fn sign_pq_vault_input(
         SighashType(SIGHASH_ALL),
         consensus_branch_id,
     )
-    .map_err(|err| format!("failed to compute PQ vault sighash: {err}"))?;
+    .map_err(|err| format!("failed to compute hash vault sighash: {err}"))?;
 
     let msg = Message::from_digest(sighash);
     let mut sig = fluxd_crypto::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
@@ -303,7 +303,7 @@ pub fn sign_pq_vault_input(
         STANDARD_SCRIPT_VERIFY_FLAGS,
         consensus_branch_id,
     )
-    .map_err(|err| format!("PQ vault self-verification failed: {err:?}"))?;
+    .map_err(|err| format!("Hash vault self-verification failed: {err:?}"))?;
 
     Ok(())
 }
@@ -352,7 +352,7 @@ pub fn build_pq_multisig_redeem_script(
     commit_b: &Hash256,
 ) -> Result<Vec<u8>, String> {
     if pk_a == pk_b {
-        return Err("2-of-2 PQ multisig requires two distinct public keys".to_string());
+        return Err("2-of-2 hash vault requires two distinct public keys".to_string());
     }
     PublicKey::from_slice(pk_a).map_err(|_| "invalid compressed secp256k1 pubkey A".to_string())?;
     PublicKey::from_slice(pk_b).map_err(|_| "invalid compressed secp256k1 pubkey B".to_string())?;
@@ -443,7 +443,7 @@ pub fn generate_pq_multisig_vault_with_preimages(
     let redeem_script = build_pq_multisig_redeem_script(pk_a, &commit_a, pk_b, &commit_b)?;
     let script_pubkey = pq_vault_script_pubkey(&redeem_script);
     let address = script_pubkey_to_address(&script_pubkey, network)
-        .ok_or_else(|| "failed to encode 2-of-2 PQ multisig P2SH address".to_string())?;
+        .ok_or_else(|| "failed to encode 2-of-2 hash vault P2SH address".to_string())?;
 
     let (pubkeys_sorted, commits_sorted, preimages_sorted) = if pk_a < pk_b {
         (
@@ -482,11 +482,11 @@ pub fn sign_pq_multisig_partial(
         return Err("input index out of range".to_string());
     }
     let parsed = parse_pq_multisig_redeem_script(redeem_script)
-        .ok_or_else(|| "redeem script is not a canonical 2-of-2 PQ multisig vault".to_string())?;
+        .ok_or_else(|| "redeem script is not a canonical 2-of-2 hash vault".to_string())?;
     let secp = fluxd_crypto::crypto_rng::randomized_secp();
     let signer_pk = PublicKey::from_secret_key(secp, secret_key).serialize();
     if signer_pk != parsed.pubkeys[0] && signer_pk != parsed.pubkeys[1] {
-        return Err("signing key is not one of the two keys in this 2-of-2 PQ vault".to_string());
+        return Err("signing key is not one of the two keys in this 2-of-2 hash vault".to_string());
     }
 
     let sighash = signature_hash(
@@ -497,7 +497,7 @@ pub fn sign_pq_multisig_partial(
         SighashType(SIGHASH_ALL),
         consensus_branch_id,
     )
-    .map_err(|err| format!("failed to compute 2-of-2 PQ multisig sighash: {err}"))?;
+    .map_err(|err| format!("failed to compute 2-of-2 hash vault sighash: {err}"))?;
 
     let msg = Message::from_digest(sighash);
     let mut sig = fluxd_crypto::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
@@ -526,18 +526,19 @@ pub fn assemble_pq_multisig_input(
         return Err("input index out of range".to_string());
     }
     let parsed = parse_pq_multisig_redeem_script(redeem_script)
-        .ok_or_else(|| "redeem script is not a canonical 2-of-2 PQ multisig vault".to_string())?;
+        .ok_or_else(|| "redeem script is not a canonical 2-of-2 hash vault".to_string())?;
 
     // Order signatures to match [sorted_pk1, sorted_pk2].
-    let (ordered_sig1, ordered_sig2) = if *sig_a.0 == parsed.pubkeys[0]
-        && *sig_b.0 == parsed.pubkeys[1]
-    {
-        (sig_a.1, sig_b.1)
-    } else if *sig_b.0 == parsed.pubkeys[0] && *sig_a.0 == parsed.pubkeys[1] {
-        (sig_b.1, sig_a.1)
-    } else {
-        return Err("signatures do not cover both public keys in this 2-of-2 PQ vault".to_string());
-    };
+    let (ordered_sig1, ordered_sig2) =
+        if *sig_a.0 == parsed.pubkeys[0] && *sig_b.0 == parsed.pubkeys[1] {
+            (sig_a.1, sig_b.1)
+        } else if *sig_b.0 == parsed.pubkeys[0] && *sig_a.0 == parsed.pubkeys[1] {
+            (sig_b.1, sig_a.1)
+        } else {
+            return Err(
+                "signatures do not cover both public keys in this 2-of-2 hash vault".to_string(),
+            );
+        };
 
     // Match both preimages against [commit_1, commit_2] in either order.
     let ha = sha256(preimage_a);
@@ -548,7 +549,7 @@ pub fn assemble_pq_multisig_input(
         (preimage_b, preimage_a)
     } else {
         return Err(
-            "preimages do not match both SHA-256 commitments in this 2-of-2 PQ vault".to_string(),
+            "preimages do not match both SHA-256 commitments in this 2-of-2 hash vault".to_string(),
         );
     };
 
@@ -579,7 +580,7 @@ pub fn assemble_pq_multisig_input(
         STANDARD_SCRIPT_VERIFY_FLAGS,
         consensus_branch_id,
     )
-    .map_err(|err| format!("2-of-2 PQ multisig self-verification failed: {err:?}"))?;
+    .map_err(|err| format!("2-of-2 hash vault self-verification failed: {err:?}"))?;
 
     Ok(())
 }
@@ -702,7 +703,7 @@ mod tests {
             &preimage,
             &vault.redeem_script,
         )
-        .expect("sign and verify PQ vault spend");
+        .expect("sign and verify hash vault spend");
 
         // Must be compact & well below C++ fluxd's 1,650-byte standard scriptSig limit.
         assert!(tx.vin[0].script_sig.len() < 200);
@@ -795,7 +796,7 @@ mod tests {
             &pre_a,
             &v1.redeem_script,
         )
-        .expect("assemble and verify 2-of-2 PQ multisig");
+        .expect("assemble and verify 2-of-2 hash vault");
 
         // Compact & 100% standard on live Flux mainnet (<< 1,650 B scriptSig limit).
         assert!(tx.vin[0].script_sig.len() < 400);

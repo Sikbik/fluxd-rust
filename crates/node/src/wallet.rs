@@ -1276,7 +1276,7 @@ impl Wallet {
         // seed while leaving any funded PQ vaults or paired SSP vaults untouched.
         let data_dir = self.data_dir();
         if let Err(err) = crate::pq_vault::reset_empty_pq_vault_for_hd_restore(&data_dir, self) {
-            log_warn!("Could not realign empty PQ vault sidecar after legacy HD upgrade: {err}");
+            log_warn!("Could not realign empty hash vault sidecar after legacy HD upgrade: {err}");
         }
         if let Err(err) = crate::ssp::reset_empty_ssp_vault_for_hd_restore(&data_dir, self) {
             log_warn!("Could not realign empty SSP vault sidecar after legacy HD upgrade: {err}");
@@ -1468,7 +1468,7 @@ impl Wallet {
         // restored HD seed, while leaving funded PQ vaults or paired SSP vaults untouched.
         let data_dir = self.data_dir();
         if let Err(err) = crate::pq_vault::reset_empty_pq_vault_for_hd_restore(&data_dir, self) {
-            log_warn!("Could not realign empty PQ vault sidecar after HD restore: {err}");
+            log_warn!("Could not realign empty hash vault sidecar after HD restore: {err}");
         }
         if let Err(err) = crate::ssp::reset_empty_ssp_vault_for_hd_restore(&data_dir, self) {
             log_warn!("Could not realign empty SSP vault sidecar after HD restore: {err}");
@@ -9220,7 +9220,7 @@ mod tests {
             crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&dir2, &w2).unwrap();
         assert_eq!(
             pq_post.master_seed_hex, orig_pq_seed,
-            "populated legacy PQ vault must not be overwritten during encryptwallet"
+            "populated legacy hash vault must not be overwritten during encryptwallet"
         );
         let ssp_post = crate::ssp::SspVaultState::load_unsealed_with_wallet(&dir2, &w2)
             .unwrap()
