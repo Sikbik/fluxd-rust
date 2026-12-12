@@ -7,7 +7,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 ### Updated
 
 - The container keeps RPC and the dashboard on its own loopback interface. Use the container CLI for local access. The dashboard uses port 18080 in the container and the sample systemd service.
-- Release builds use the pinned compiler and check the native binaries on Linux x86_64, Linux ARM64 and macOS ARM64 before packaging.
+- Release builds use the pinned compiler and check the native binaries on Linux x86_64, Linux ARM64 and macOS ARM64 before packaging. The Linux release also has to pass a local chain comparison with C++ v9.1.0, wallet restore and a Sapling spend before publication.
 - Build a foreground validator without the wallet, RPC, dashboard or light servers using --no-default-features. Standard builds keep the operator tools.
 - Use --regtest-pon with --regtest and a fresh test directory to replay C++ v9.1.0 PoN blocks. Regular regtest keeps its existing schedule.
 - Peers receive smaller transaction announcements at randomized intervals instead of a full list every minute. Fee replacement remains a local submission policy. A replacement might never reach a miner.

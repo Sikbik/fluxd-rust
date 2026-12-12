@@ -12,6 +12,7 @@
 - [`TELEMETRY.md`](TELEMETRY.md) covers `/stats` and Prometheus `/metrics` diagnostics.
 - [`OPERATIONS.md`](OPERATIONS.md) covers the systemd service, snapshots and maintenance.
 - [Container setup](CONTAINERS.md) describes storage, local RPC, health checks and image pins.
+- [Release parity](RELEASE_PARITY.md) explains the offline C++ comparison, validator, wallet restore and proving checks.
 - [Dependency maintenance](DEPENDENCY_MAINTENANCE.md) lists tracked exceptions and their removal conditions.
 - [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) covers common sync, networking, and operational issues.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) covers branching workflow (`development` → `main`), verification, and consensus guidelines.
