@@ -62,9 +62,11 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run workspace tests
-        run: python3 -B scripts/test_isolated.py cargo test --workspace --locked
+        run: |
+          python3 -B scripts/test_home_guard.py
+          python3 -B scripts/test_isolated.py cargo test --workspace --locked
       - name: Run Fjall storage durability tests
-        run: cargo test -p fluxd-storage --features fjall --locked
+        run: python3 -B scripts/test_isolated.py cargo test -p fluxd-storage --features fjall --locked
       - name: Check parity comparison outcomes
         run: python3 -B -m unittest discover -s scripts -p test_shadow_sync_compare.py
 
