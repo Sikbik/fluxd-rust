@@ -20,7 +20,7 @@
 //!   hard-capped at 256 KiB, challenge phrases are strictly validated before signing,
 //!   and every returned string is passed through `sanitize_terminal_text`.
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,7 +32,6 @@ use fluxd_consensus::money::COIN;
 use fluxd_consensus::params::Network;
 use fluxd_primitives::address::address_to_script_pubkey;
 use fluxd_script::standard::{classify_script_pubkey, ScriptType};
-use rand::RngCore;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
@@ -56,16 +55,6 @@ const MIN_FUSION_CHALLENGE_LEN: usize = 16;
 const MAX_FUSION_CHALLENGE_LEN: usize = 128;
 const MIN_FUSION_CHALLENGE_TS_MS: u64 = 1_577_836_800_000; // 2020-01-01T00:00:00Z
 const MAX_FUSION_ERROR_CHARS: usize = 240;
-
-const SOCKS5_VERSION: u8 = 0x05;
-const SOCKS5_AUTH_NO_AUTH: u8 = 0x00;
-const SOCKS5_AUTH_USER_PASS: u8 = 0x02;
-const SOCKS5_AUTH_NO_ACCEPTABLE: u8 = 0xff;
-const SOCKS5_RFC1929_VERSION: u8 = 0x01;
-const SOCKS5_CMD_CONNECT: u8 = 0x01;
-const SOCKS5_ATYP_IPV4: u8 = 0x01;
-const SOCKS5_ATYP_DOMAIN: u8 = 0x03;
-const SOCKS5_ATYP_IPV6: u8 = 0x04;
 
 /// Parsed quote returned by `GET /coinbase/multiavailable/{address}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -267,16 +256,6 @@ fn shared_tls_client_config() -> &'static Arc<ClientConfig> {
     })
 }
 
-fn encode_hex_8(bytes: [u8; 8]) -> [u8; 16] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 16];
-    for (i, b) in bytes.into_iter().enumerate() {
-        out[i * 2] = HEX[(b >> 4) as usize];
-        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
-    }
-    out
-}
-
 fn remaining_timeout(deadline: Instant, cap: Duration) -> Result<Duration, String> {
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
@@ -347,237 +326,13 @@ fn connect_tcp_via_socks5_host(
         .map_err(|e| format!("failed to connect to Tor/SOCKS5 proxy {proxy}: {e}"))?;
     let mut stream = DeadlineStream::new(tcp, deadline);
 
-    // Greeting: require RFC 1929 (`0x02`) in `--tor` mode; offer `0x00` + `0x02` in `--proxy` mode.
-    if require_rfc1929 {
-        stream
-            .write_all(&[SOCKS5_VERSION, 0x01, SOCKS5_AUTH_USER_PASS])
-            .map_err(|e| format!("SOCKS5 proxy {proxy} greeting write failed: {e}"))?;
+    let isolation = if require_rfc1929 {
+        crate::socks5::StreamIsolationMode::RequireRfc1929
     } else {
-        stream
-            .write_all(&[
-                SOCKS5_VERSION,
-                0x02,
-                SOCKS5_AUTH_NO_AUTH,
-                SOCKS5_AUTH_USER_PASS,
-            ])
-            .map_err(|e| format!("SOCKS5 proxy {proxy} greeting write failed: {e}"))?;
-    }
-
-    let mut greeting_resp = [0u8; 2];
-    stream
-        .read_exact(&mut greeting_resp)
-        .map_err(|e| format!("SOCKS5 proxy {proxy} greeting read failed: {e}"))?;
-    if greeting_resp[0] != SOCKS5_VERSION {
-        return Err(format!(
-            "SOCKS5 proxy {proxy} returned unsupported version 0x{:02x}",
-            greeting_resp[0]
-        ));
-    }
-    match greeting_resp[1] {
-        SOCKS5_AUTH_USER_PASS => {
-            let mut entropy = [0u8; 16];
-            rand::rngs::OsRng.fill_bytes(&mut entropy);
-            let mut u = [0u8; 8];
-            let mut p = [0u8; 8];
-            u.copy_from_slice(&entropy[..8]);
-            p.copy_from_slice(&entropy[8..]);
-            let user = encode_hex_8(u);
-            let pass = encode_hex_8(p);
-
-            let mut auth_req = [0u8; 1 + 1 + 16 + 1 + 16];
-            auth_req[0] = SOCKS5_RFC1929_VERSION;
-            auth_req[1] = user.len() as u8;
-            auth_req[2..18].copy_from_slice(&user);
-            auth_req[18] = pass.len() as u8;
-            auth_req[19..35].copy_from_slice(&pass);
-            stream
-                .write_all(&auth_req)
-                .map_err(|e| format!("SOCKS5 proxy {proxy} RFC 1929 auth write failed: {e}"))?;
-            let mut auth_resp = [0u8; 2];
-            stream
-                .read_exact(&mut auth_resp)
-                .map_err(|e| format!("SOCKS5 proxy {proxy} RFC 1929 auth read failed: {e}"))?;
-            if auth_resp[0] != SOCKS5_RFC1929_VERSION || auth_resp[1] != 0x00 {
-                return Err(format!(
-                    "SOCKS5 proxy {proxy} rejected RFC 1929 stream isolation auth (status 0x{:02x})",
-                    auth_resp[1]
-                ));
-            }
-        }
-        SOCKS5_AUTH_NO_AUTH if !require_rfc1929 => {}
-        SOCKS5_AUTH_NO_AUTH => {
-            return Err(format!(
-                "SOCKS5 proxy {proxy} refused RFC 1929 stream isolation required by --tor"
-            ));
-        }
-        SOCKS5_AUTH_NO_ACCEPTABLE => {
-            return Err(format!(
-                "SOCKS5 proxy {proxy} has no acceptable auth method (refusing clearnet fallback)"
-            ));
-        }
-        other => {
-            return Err(format!(
-                "SOCKS5 proxy {proxy} returned unsupported auth method 0x{other:02x}"
-            ));
-        }
-    }
-
-    // CONNECT request using ATYP=0x03 (domain name) so DNS resolves strictly inside Tor/proxy.
-    let mut req = Vec::with_capacity(7 + host.len());
-    req.push(SOCKS5_VERSION);
-    req.push(SOCKS5_CMD_CONNECT);
-    req.push(0x00);
-    req.push(SOCKS5_ATYP_DOMAIN);
-    req.push(host.len() as u8);
-    req.extend_from_slice(host.as_bytes());
-    req.extend_from_slice(&port.to_be_bytes());
-    stream
-        .write_all(&req)
-        .map_err(|e| format!("SOCKS5 CONNECT write failed: {e}"))?;
-
-    let mut head = [0u8; 4];
-    stream
-        .read_exact(&mut head)
-        .map_err(|e| format!("SOCKS5 CONNECT reply read failed: {e}"))?;
-    if head[0] != SOCKS5_VERSION {
-        return Err(format!(
-            "SOCKS5 proxy {proxy} returned invalid reply version 0x{:02x}",
-            head[0]
-        ));
-    }
-    if head[2] != 0x00 {
-        return Err(format!(
-            "SOCKS5 proxy {proxy} returned non-zero RSV byte 0x{:02x}",
-            head[2]
-        ));
-    }
-    if head[1] != 0x00 {
-        return Err(format!(
-            "SOCKS5 proxy {proxy} refused connection to {host}:{port} (code 0x{:02x})",
-            head[1]
-        ));
-    }
-    match head[3] {
-        SOCKS5_ATYP_IPV4 => {
-            let mut skip = [0u8; 6];
-            stream
-                .read_exact(&mut skip)
-                .map_err(|e| format!("SOCKS5 IPv4 bind read failed: {e}"))?;
-        }
-        SOCKS5_ATYP_IPV6 => {
-            let mut skip = [0u8; 18];
-            stream
-                .read_exact(&mut skip)
-                .map_err(|e| format!("SOCKS5 IPv6 bind read failed: {e}"))?;
-        }
-        SOCKS5_ATYP_DOMAIN => {
-            let mut len_buf = [0u8; 1];
-            stream
-                .read_exact(&mut len_buf)
-                .map_err(|e| format!("SOCKS5 domain bind len read failed: {e}"))?;
-            if len_buf[0] == 0 {
-                return Err(format!(
-                    "SOCKS5 proxy {proxy} returned zero-length bind domain"
-                ));
-            }
-            let mut skip = vec![0u8; usize::from(len_buf[0]) + 2];
-            stream
-                .read_exact(&mut skip)
-                .map_err(|e| format!("SOCKS5 domain bind read failed: {e}"))?;
-        }
-        atyp => {
-            return Err(format!("SOCKS5 proxy returned unknown ATYP 0x{atyp:02x}"));
-        }
-    }
-
+        crate::socks5::StreamIsolationMode::PreferRfc1929WithWarning
+    };
+    crate::socks5::connect_host_blocking(&mut stream, proxy, host, port, isolation)?;
     Ok(stream)
-}
-
-fn read_line_bounded<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-    label: &str,
-) -> Result<String, String> {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|e| format!("failed reading Fusion {label}: {e}"))?;
-        if available.is_empty() {
-            break;
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if buf.len().saturating_add(take) > max_bytes {
-                return Err(format!(
-                    "Fusion {label} exceeded maximum size of {max_bytes} bytes"
-                ));
-            }
-            buf.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            break;
-        }
-        let n = available.len();
-        if buf.len().saturating_add(n) > max_bytes {
-            return Err(format!(
-                "Fusion {label} exceeded maximum size of {max_bytes} bytes"
-            ));
-        }
-        buf.extend_from_slice(available);
-        reader.consume(n);
-    }
-    String::from_utf8(buf).map_err(|_| format!("Fusion {label} is not valid UTF-8"))
-}
-
-fn read_body_bounded<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(out),
-            Ok(n) => {
-                if out.len().saturating_add(n) > max_bytes {
-                    return Err(format!(
-                        "Fusion response body exceeded maximum size of {max_bytes} bytes"
-                    ));
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("failed reading Fusion response body: {e}")),
-        }
-    }
-}
-
-fn read_chunked_body_bounded<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let size_line = read_line_bounded(reader, 1024, "chunk header")?;
-        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "Fusion returned malformed chunked encoding".to_string())?;
-        if chunk_len == 0 {
-            break;
-        }
-        if out.len().saturating_add(chunk_len) > max_bytes {
-            return Err(format!(
-                "Fusion response body exceeded maximum size of {max_bytes} bytes"
-            ));
-        }
-        let start = out.len();
-        out.resize(start + chunk_len, 0);
-        reader
-            .read_exact(&mut out[start..])
-            .map_err(|e| format!("failed reading Fusion chunk payload: {e}"))?;
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|e| format!("failed reading Fusion chunk trailer: {e}"))?;
-    }
-    Ok(out)
 }
 
 fn send_http11_exchange<S: Read + Write>(
@@ -617,65 +372,26 @@ fn send_http11_exchange<S: Read + Write>(
         .map_err(|e| format!("failed flushing Fusion HTTP request: {e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let status_line = read_line_bounded(&mut reader, MAX_FUSION_STATUS_LINE_BYTES, "status line")?;
-    let mut parts = status_line.split_whitespace();
-    let proto = parts.next().unwrap_or("");
-    if !proto.starts_with("HTTP/1.") {
-        return Err("Fusion returned non-HTTP/1.x status line".to_string());
-    }
-    let status_code = parts
-        .next()
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| "Fusion returned invalid HTTP status code".to_string())?;
-
-    let mut header_bytes = 0usize;
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    loop {
-        let line = read_line_bounded(&mut reader, MAX_FUSION_HEADERS_BYTES, "response header")?;
-        if line == "\r\n" || line == "\n" || line.is_empty() {
-            break;
-        }
-        header_bytes = header_bytes.saturating_add(line.len());
-        if header_bytes > MAX_FUSION_HEADERS_BYTES {
-            return Err("Fusion response headers exceeded maximum size".to_string());
-        }
-        if let Some((name, val)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = val.trim().parse::<usize>() {
-                    if len > MAX_FUSION_RESPONSE_BYTES {
-                        return Err(format!(
-                            "Fusion response Content-Length ({len}) exceeds cap of {MAX_FUSION_RESPONSE_BYTES} bytes"
-                        ));
-                    }
-                    content_length = Some(len);
-                }
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-
+    let limits = crate::http_client::ResponseLimits {
+        status_line: MAX_FUSION_STATUS_LINE_BYTES,
+        headers: MAX_FUSION_HEADERS_BYTES,
+        chunk_line: 1024,
+        body: MAX_FUSION_RESPONSE_BYTES,
+        count_blank_line: false,
+        require_crlf: false,
+    };
+    let head = crate::http_client::read_head(&mut reader, limits)
+        .map_err(|err| format!("Fusion {err}"))?;
+    let status_code = head.status_code;
     if (300..400).contains(&status_code) {
         return Err(format!(
             "Fusion returned unexpected HTTP redirect ({status_code}); redirects are disabled for security"
         ));
     }
 
-    let resp_body = if chunked {
-        read_chunked_body_bounded(&mut reader, MAX_FUSION_RESPONSE_BYTES)?
-    } else if let Some(len) = content_length {
-        let mut exact = vec![0u8; len];
-        reader
-            .read_exact(&mut exact)
-            .map_err(|e| format!("failed reading Fusion response body: {e}"))?;
-        exact
-    } else {
-        read_body_bounded(&mut reader, MAX_FUSION_RESPONSE_BYTES)?
-    };
-
+    let resp_body = head
+        .read_body(&mut reader)
+        .map_err(|err| format!("Fusion {err}"))?;
     Ok((status_code, resp_body))
 }
 

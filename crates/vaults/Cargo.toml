@@ -1,0 +1,18 @@
+[package]
+name = "fluxd-vaults"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+bech32.workspace = true
+fluxd-consensus = { path = "../consensus" }
+fluxd-crypto = { path = "../crypto" }
+fluxd-primitives = { path = "../primitives" }
+fluxd-script = { path = "../script" }
+secp256k1 = { workspace = true, features = ["recovery"] }
+serde.workspace = true
+zeroize.workspace = true

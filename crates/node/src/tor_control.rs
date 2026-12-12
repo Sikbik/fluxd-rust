@@ -1,9 +1,6 @@
-//! Pure-Rust async Tor ControlPort client (`ADD_ONION`, `PROTOCOLINFO`, `SAFECOOKIE` /
+//! Async Tor ControlPort client (`ADD_ONION`, `PROTOCOLINFO`, `SAFECOOKIE` /
 //! `HASHEDPASSWORD` / `NULL`), Tor v3 `.onion` SHA3-256 checksum codec, and isolated
 //! `OnionAddrBook` for the BIP 155 `addrv2` `.onion` mesh.
-//!
-//! Uses only workspace-standard crates (`tokio`, `rand`, `zeroize`, `base64`, `serde`,
-//! `fluxd_primitives::hash::sha256`) with zero external dependencies.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -25,6 +22,8 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{timeout_at, Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
+
+pub(crate) use crate::crypto::hmac_sha256;
 
 /// Default local Tor ControlPort (`127.0.0.1:9051`).
 pub const DEFAULT_TOR_CONTROL_PORT: u16 = 9051;
@@ -434,45 +433,8 @@ pub fn onion_v3_host_to_pubkey(host: &str) -> Result<[u8; 32], String> {
 }
 
 // ============================================================================
-// Pure-Rust HMAC-SHA256 + Constant-Time Equality
+// Constant-Time Equality
 // ============================================================================
-
-pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let mut hashed = sha256(key);
-        key_block[..32].copy_from_slice(&hashed);
-        hashed.zeroize();
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Vec::with_capacity(64 + data.len());
-    inner.extend_from_slice(&ipad);
-    inner.extend_from_slice(data);
-    let mut inner_hash = sha256(&inner);
-
-    let mut outer = [0u8; 96];
-    outer[..64].copy_from_slice(&opad);
-    outer[64..].copy_from_slice(&inner_hash);
-    let mac = sha256(&outer);
-
-    key_block.zeroize();
-    ipad.zeroize();
-    opad.zeroize();
-    inner.zeroize();
-    inner_hash.zeroize();
-    outer.zeroize();
-
-    mac
-}
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -1450,7 +1412,7 @@ pub async fn start_tor_hidden_service_shared(
             "Tor ControlPort ADD_ONION NEW:ED25519-V3 did not return PrivateKey for persistence"
                 .to_string()
         })?;
-        crate::wallet::write_private_file_atomic(path, pk.as_bytes()).map_err(|err| {
+        crate::private_file::write_private_file_atomic(path, pk.as_bytes()).map_err(|err| {
             format!(
                 "failed to persist Tor v3 private key to {}: {err}",
                 path.display()
@@ -2168,7 +2130,8 @@ impl OnionAddrBook {
             peers,
         };
         let json = serde_json::to_vec_pretty(&file).map_err(|err| err.to_string())?;
-        crate::wallet::write_private_file_atomic(path, &json).map_err(|err| err.to_string())?;
+        crate::private_file::write_private_file_atomic(path, &json)
+            .map_err(|err| err.to_string())?;
         Ok(())
     }
 }
@@ -2260,6 +2223,20 @@ mod tests {
                 b"Test Using Larger Than Block-Size Key - Hash Key First"
             )),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn safecookie_hmac_matches_fixed_transcript() {
+        // Synthetic cookie, client nonce and server nonce, 32 bytes each.
+        let transcript: [u8; 96] = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            hex_lower(&hmac_sha256(TOR_SAFECOOKIE_SERVER_KEY, &transcript)),
+            "3c8780ab52365c0d080750447e5f64dabc00428c6c434579c2043e18c1f85389"
+        );
+        assert_eq!(
+            hex_lower(&hmac_sha256(TOR_SAFECOOKIE_CLIENT_KEY, &transcript)),
+            "b47642df2d5abb84f69e6d02d41bed6b44aee33e69562528a82166fc98bc0b1e"
         );
     }
 

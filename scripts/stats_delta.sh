@@ -8,18 +8,18 @@ Usage: stats_delta.sh [options]
 Fetches two `/stats` snapshots from the dashboard and prints deltas and per-block timings.
 
 Options:
-  --stats-addr ADDR     Dashboard address to query (host:port) (default: 127.0.0.1:8080)
+  --stats-addr ADDR     Dashboard address to query (host:port) (default: 127.0.0.1:18080)
   --window-secs N       Seconds between snapshots (default: 60)
   --json                Output JSON (instead of human text)
   -h, --help            Show this help
 
 Examples:
   ./scripts/stats_delta.sh --window-secs 30
-  ./scripts/stats_delta.sh --stats-addr 127.0.0.1:8080 --window-secs 90
+  ./scripts/stats_delta.sh --stats-addr 127.0.0.1:18080 --window-secs 90
 USAGE
 }
 
-STATS_ADDR="127.0.0.1:8080"
+STATS_ADDR="127.0.0.1:18080"
 WINDOW_SECS="60"
 OUTPUT_JSON="0"
 
@@ -155,6 +155,10 @@ out = {
     "hit_rate": utxo_hit_rate,
   },
   "db": {
+    "block_cache_bytes": num(b, "db_block_cache_bytes", None),
+    "block_cache_capacity_bytes": num(b, "db_block_cache_capacity_bytes", None),
+    "pinned_filter_bytes": num(b, "db_pinned_filter_bytes", None),
+    "pinned_index_bytes": num(b, "db_pinned_index_bytes", None),
     "write_buffer_bytes": num(b, "db_write_buffer_bytes", None),
     "max_write_buffer_bytes": num(b, "db_max_write_buffer_bytes", None),
     "active_compactions": num(b, "db_active_compactions", None),
@@ -205,6 +209,15 @@ if utxo_hit_rate is None:
   print("utxo cache: -")
 else:
   print(f"utxo cache: hit_rate={utxo_hit_rate:.3f} (hits {utxo_hits}, misses {utxo_misses})")
+
+cache = out["db"]["block_cache_bytes"]
+capacity = out["db"]["block_cache_capacity_bytes"]
+if cache is not None and capacity is not None:
+  print(f"db block_cache={int(cache)}/{int(capacity)} bytes")
+filters = out["db"]["pinned_filter_bytes"]
+indexes = out["db"]["pinned_index_bytes"]
+if filters is not None and indexes is not None:
+  print(f"db pinned_filters={int(filters)} bytes pinned_indexes={int(indexes)} bytes")
 
 max_wb = out["db"]["max_write_buffer_bytes"]
 cur_wb = out["db"]["write_buffer_bytes"]

@@ -3,9 +3,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
-use fluxd_consensus::constants::{CMPHEADERS_VERSION, MAX_CMPCTBLOCK_DEPTH};
+use fluxd_consensus::constants::CMPHEADERS_VERSION;
 use fluxd_consensus::params::ChainParams;
 use fluxd_consensus::Hash256;
 use fluxd_primitives::block::{Block, BlockHeader, CompactBlockHeader};
@@ -26,10 +27,13 @@ use crate::p2p::{
     parse_inv, parse_reject, parse_sendcmpct, CFCheckpt, CFHeaders, CFilter, Peer, PeerKind,
     BIP157_CFCHECKPT_INTERVAL, BIP157_FILTER_TYPE_BASIC, BIP157_MAX_CFHEADERS_RANGE,
     BIP157_MAX_CFILTERS_RANGE, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
-    NODE_P2P_V2,
+    NODE_FLUX_V2,
 };
 use crate::peer_book::{canonical_ip, peer_netgroup, MisbehaviorOutcome, PeerNetgroup};
 use crate::stats::MempoolMetrics;
+use crate::tx_relay::announcements::{touch_known, KnownInventory, TxAnnouncements};
+
+mod getdata;
 
 /// Optional Tor onion mesh context passed to the inbound P2P server ONLY when Tor/proxy mode is
 /// active. Clearnet runs pass `None` so `.onion` peers are never read, stored, or gossiped.
@@ -52,7 +56,6 @@ const INBOUND_MISBEHAVIOR_DECAY_POINTS: u32 = crate::peer_book::MISBEHAVIOR_DECA
 const MAX_INBOUND_GETDATA: usize = 256;
 const MAX_INBOUND_ADDR: usize = 1000;
 const TX_GETDATA_BATCH: usize = 128;
-const TX_KNOWN_CAP: usize = 50_000;
 const MAX_INBOUND_TX_REQUEST: usize = 2048;
 const INBOUND_RATE_WINDOW_SECS: u64 = 10;
 const INBOUND_MAX_BYTES_SENT_PER_WINDOW: usize = 32 * 1024 * 1024;
@@ -735,6 +738,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
     let verify_limiter = Arc::new(TxVerifyLimiter::default());
     let verify_semaphore = Arc::new(Semaphore::new(default_tx_verify_concurrency()));
     let cfcheckpt_cache = Arc::new(CfCheckptCache::default());
+    let announcements = Arc::new(getdata::Announcements::default());
 
     loop {
         let (stream, remote_addr) = tokio::select! {
@@ -827,6 +831,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let tx_announce = tx_announce.clone();
         let block_announce = block_announce.clone();
         let cfcheckpt_cache = Arc::clone(&cfcheckpt_cache);
+        let announcements = Arc::clone(&announcements);
         let verify_limiter = Arc::clone(&verify_limiter);
         let verify_semaphore = Arc::clone(&verify_semaphore);
         let slot_manager_peer = Arc::clone(&slot_manager);
@@ -857,6 +862,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 tx_announce,
                 block_announce,
                 cfcheckpt_cache,
+                announcements,
                 verify_limiter,
                 verify_semaphore,
                 peer_shutdown,
@@ -905,6 +911,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     tx_announce: broadcast::Sender<Hash256>,
     block_announce: broadcast::Sender<Hash256>,
     cfcheckpt_cache: Arc<CfCheckptCache>,
+    announcements: Arc<getdata::Announcements>,
     verify_limiter: Arc<TxVerifyLimiter>,
     verify_semaphore: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
@@ -947,9 +954,8 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
 
     let mut announce_rx = tx_announce.subscribe();
     let mut block_announce_rx = block_announce.subscribe();
-    let mut known: HashSet<Hash256> = HashSet::new();
+    let mut tx_inventory = TxAnnouncements::inbound();
     let mut requested: HashSet<Hash256> = HashSet::new();
-    let mut peer_fee_filter_per_kb: i64 = 0;
     let mut peer_prefers_headers = false;
     let mut peer_wants_cmpct_hb = false;
     let mut sent_getaddr = false;
@@ -987,8 +993,8 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
         }
 
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
@@ -1011,6 +1017,28 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                 read_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
                 limiter.note_recv(wire_len.max(payload.len().saturating_add(24)))?;
+
+                if matches!(command.as_str(), "getdata" | "getblocktxn") {
+                    // A request can entail many sequential reads. Stop queuing them
+                    // as soon as the connection is evicted or the node shuts down.
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|stop| *stop) => break,
+                        _ = &mut evict_rx => return Err("evicted to make room for inbound peer".into()),
+                        _ = tokio::time::sleep_until(read_deadline) => return Err(format!("{command} timed out")),
+                        result = async {
+                            if command == "getdata" {
+                                handle_getdata(&mut peer, &mut limiter, &mut misbehavior, &chainstate, &mempool, &payload).await
+                            } else {
+                                handle_getblocktxn(&mut peer, &mut limiter, &mut misbehavior, &chainstate, &payload).await
+                            }
+                        } => result?,
+                    }
+                    // A healthy peer deserves the full next-message interval
+                    // after we finish streaming a response.
+                    read_deadline = tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
+                    continue;
+                }
 
                 handle_inbound_message(
                     &mut peer,
@@ -1036,26 +1064,25 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     &flags,
                     &tx_announce,
                     &cfcheckpt_cache,
-                    &mut known,
+                    &mut tx_inventory,
                     &mut requested,
-                    &mut peer_fee_filter_per_kb,
                     &mut peer_prefers_headers,
                     &mut peer_wants_cmpct_hb,
                     &mut sent_getaddr,
                     &mut onion_addrs_accepted,
                 ).await?;
             }
+            _ = tokio::time::sleep_until(tx_inventory.deadline()) => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stop| *stop) => break,
+                    _ = &mut evict_rx => return Err("evicted to make room for inbound peer".into()),
+                    result = tx_inventory.flush(&mut peer, &mut limiter, &chainstate, &params, &mempool) => result?,
+                }
+            }
             announced = announce_rx.recv() => {
                 match announced {
-                    Ok(txid) => {
-                        if known.contains(&txid) {
-                            continue;
-                        }
-                        if should_announce_tx(mempool.as_ref(), &txid, peer_fee_filter_per_kb) {
-                            let _ = touch_known(&mut known, txid);
-                            send_inv_tx_limited(&mut peer, &mut limiter, &[txid]).await?;
-                        }
-                    }
+                    Ok(txid) => tx_inventory.enqueue(txid),
                     Err(broadcast::error::RecvError::Closed) => break,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 }
@@ -1066,7 +1093,8 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                         announce_block_limited(
                             &mut peer,
                             &mut limiter,
-                            chainstate.as_ref(),
+                            &chainstate,
+                            &announcements,
                             block_hash,
                             peer_prefers_headers,
                             peer_wants_cmpct_hb,
@@ -1083,32 +1111,22 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn announce_block_limited<S: KeyValueStore>(
+async fn announce_block_limited<S: KeyValueStore + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
-    chainstate: &ChainState<S>,
+    chainstate: &Arc<ChainState<S>>,
+    announcements: &getdata::Announcements,
     block_hash: Hash256,
     peer_prefers_headers: bool,
     peer_wants_cmpct_hb: bool,
 ) -> Result<(), String> {
     if peer_wants_cmpct_hb {
-        if let Ok(Some(location)) = chainstate.block_location(&block_hash) {
-            if let Ok(block_bytes) = chainstate.read_block(location) {
-                if let Ok(block) = Block::consensus_decode(&block_bytes) {
-                    let nonce: u64 = rand::random();
-                    if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
-                        if let Ok(payload) = build_cmpctblock_payload(&cmpct) {
-                            return send_message_limited(peer, limiter, "cmpctblock", &payload)
-                                .await;
-                        }
-                    }
-                }
-            }
+        if let Some(payload) = announcements.compact(chainstate, block_hash).await {
+            return send_message_limited(peer, limiter, "cmpctblock", &payload).await;
         }
     }
     if peer_prefers_headers {
-        if let Ok(Some(header_bytes)) = chainstate.block_header_bytes(&block_hash) {
-            let payload = build_headers_payload(&[header_bytes]);
+        if let Some(payload) = announcements.headers(chainstate, block_hash).await {
             return send_message_limited(peer, limiter, "headers", &payload).await;
         }
     }
@@ -1141,9 +1159,8 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
     cfcheckpt_cache: &Arc<CfCheckptCache>,
-    known: &mut HashSet<Hash256>,
+    tx_inventory: &mut TxAnnouncements,
     requested: &mut HashSet<Hash256>,
-    peer_fee_filter_per_kb: &mut i64,
     peer_prefers_headers: &mut bool,
     peer_wants_cmpct_hb: &mut bool,
     sent_getaddr: &mut bool,
@@ -1198,7 +1215,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
                 for &(addr, services) in &routable {
-                    if (services & NODE_P2P_V2) != 0 {
+                    if (services & NODE_FLUX_V2) != 0 {
                         peer.note_peer_v2_capable(addr);
                     }
                 }
@@ -1225,7 +1242,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
                 for &(addr, services) in &routable {
-                    if (services & NODE_P2P_V2) != 0 {
+                    if (services & NODE_FLUX_V2) != 0 {
                         peer.note_peer_v2_capable(addr);
                     }
                 }
@@ -1285,9 +1302,6 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 misbehavior.record(20, "malformed sendcmpct payload")?;
             }
         },
-        "getblocktxn" => {
-            handle_getblocktxn(peer, limiter, misbehavior, chainstate.as_ref(), payload).await?
-        }
         "getcfilters" => {
             handle_getcfilters(peer, limiter, misbehavior, chainstate, payload).await?
         }
@@ -1315,7 +1329,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 chainstate.as_ref(),
                 mempool.as_ref(),
                 payload,
-                known,
+                &mut tx_inventory.known,
                 requested,
             )
             .await?
@@ -1339,38 +1353,21 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 fee_estimator,
                 flags,
                 tx_announce,
-                known,
+                &mut tx_inventory.known,
                 requested,
                 payload,
             )
             .await?;
         }
-        "mempool" => {
-            let txids = mempool_txids(mempool.as_ref(), TX_KNOWN_CAP, *peer_fee_filter_per_kb)?;
-            for txid in &txids {
-                let _ = touch_known(known, *txid);
-            }
-            send_inv_tx_limited(peer, limiter, &txids).await?;
-        }
+        "mempool" => tx_inventory.request_mempool(),
         "feefilter" => match parse_feefilter(payload) {
             Ok(filter) => {
-                *peer_fee_filter_per_kb = filter;
+                tx_inventory.fee_filter = filter;
             }
             Err(_) => {
                 misbehavior.record(20, "malformed feefilter payload")?;
             }
         },
-        "getdata" => {
-            handle_getdata(
-                peer,
-                limiter,
-                misbehavior,
-                chainstate.as_ref(),
-                mempool.as_ref(),
-                payload,
-            )
-            .await?
-        }
         "notfound" => {
             if let Ok(vectors) = parse_inv(payload) {
                 for vector in vectors {
@@ -1407,7 +1404,7 @@ async fn handle_inv<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<mempool::Mempool>,
     payload: &[u8],
-    known: &mut HashSet<Hash256>,
+    known: &mut KnownInventory,
     requested: &mut HashSet<Hash256>,
 ) -> Result<(), String> {
     let vectors = match parse_inv(payload) {
@@ -1417,6 +1414,7 @@ async fn handle_inv<S: KeyValueStore>(
             return Ok(());
         }
     };
+    known.note_tx_inv(&vectors);
     let mut to_request = Vec::new();
     let mut announced_recent_block = false;
     let tip_height = chainstate.best_block().ok().flatten().map(|tip| tip.height);
@@ -1443,7 +1441,6 @@ async fn handle_inv<S: KeyValueStore>(
             if vector.inv_type != MSG_TX {
                 continue;
             }
-            let _ = touch_known(known, vector.hash);
             if guard.contains(&vector.hash)
                 || guard.has_orphan(&vector.hash)
                 || guard.is_recent_reject(&vector.hash)
@@ -1487,7 +1484,7 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
     fee_estimator: &Arc<Mutex<crate::fee_estimator::FeeEstimator>>,
     flags: &ValidationFlags,
     tx_announce: &broadcast::Sender<Hash256>,
-    known: &mut HashSet<Hash256>,
+    known: &mut KnownInventory,
     requested: &mut HashSet<Hash256>,
     payload: &[u8],
 ) -> Result<(), String> {
@@ -1505,6 +1502,7 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
             return Ok(());
         }
     };
+    touch_known(known, txid);
     let raw = payload.to_vec();
     let _ = requested.remove(&txid);
 
@@ -1542,13 +1540,11 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
 
     let mempool_prevouts = match decision {
         PreVerifyDecision::AlreadyPresent => {
-            let _ = touch_known(known, txid);
             return Ok(());
         }
         PreVerifyDecision::RecentReject | PreVerifyDecision::Conflict => {
             // State-dependent mempool conflicts and recent-reject repeats are already filtered
             // in O(1) before script/Groth16 work; never score/ban honest peers for them.
-            let _ = touch_known(known, txid);
             mempool_metrics.note_relay_reject();
             return Ok(());
         }
@@ -1599,7 +1595,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                 if let Ok(mut guard) = mempool.lock() {
                     guard.store_orphan(txid, raw, err.missing_inputs.clone(), true);
                 }
-                let _ = touch_known(known, txid);
 
                 let mut parent_txids: Vec<Hash256> = err
                     .missing_inputs
@@ -1644,7 +1639,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
                     misbehavior.record(10, "invalid transaction script/shielded proof")?;
                 }
             }
-            let _ = touch_known(known, txid);
             mempool_metrics.note_relay_reject();
             return Ok(());
         }
@@ -1678,7 +1672,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
             if !missing_inputs.is_empty() {
                 guard.store_orphan(txid, raw, missing_inputs, true);
             }
-            let _ = touch_known(known, txid);
             return Ok(());
         }
         match guard.insert(entry) {
@@ -1719,7 +1712,6 @@ async fn handle_tx<S: KeyValueStore + Send + Sync + 'static>(
         }
     }
 
-    let _ = touch_known(known, txid);
     let _ = tx_announce.send(txid);
 
     let cs_clone = Arc::clone(chainstate);
@@ -1908,11 +1900,11 @@ async fn handle_getheaders<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn handle_getdata<S: KeyValueStore>(
+async fn handle_getdata<S: KeyValueStore + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
     misbehavior: &mut InboundMisbehavior,
-    chainstate: &ChainState<S>,
+    chainstate: &Arc<ChainState<S>>,
     mempool: &Mutex<mempool::Mempool>,
     payload: &[u8],
 ) -> Result<(), String> {
@@ -1925,58 +1917,21 @@ async fn handle_getdata<S: KeyValueStore>(
     };
     let mut missing_blocks: Vec<Hash256> = Vec::new();
     let mut missing_txs: Vec<Hash256> = Vec::new();
+    let mut seen = HashSet::new();
     for inv in invs.into_iter().take(MAX_INBOUND_GETDATA) {
+        if !seen.insert((inv.inv_type, inv.hash)) {
+            continue;
+        }
         match inv.inv_type {
             MSG_BLOCK | MSG_CMPCT_BLOCK => {
-                let location = match chainstate
-                    .block_location(&inv.hash)
-                    .map_err(|err| err.to_string())?
+                match getdata::block_response(chainstate, inv.hash, inv.inv_type == MSG_CMPCT_BLOCK)
+                    .await?
                 {
-                    Some(location) => location,
-                    None => {
-                        missing_blocks.push(inv.hash);
-                        continue;
+                    Some((command, bytes)) => {
+                        send_message_limited(peer, limiter, command, &bytes).await?;
                     }
-                };
-                let block_bytes = match chainstate.read_block(location) {
-                    Ok(bytes) => bytes,
-                    Err(fluxd_chainstate::state::ChainStateError::FlatFile(
-                        fluxd_chainstate::flatfiles::FlatFileError::Io(err),
-                    )) if err.kind() == std::io::ErrorKind::NotFound => {
-                        missing_blocks.push(inv.hash);
-                        continue;
-                    }
-                    Err(err) => return Err(err.to_string()),
-                };
-                if inv.inv_type == MSG_CMPCT_BLOCK {
-                    let tip_height = chainstate
-                        .best_block()
-                        .ok()
-                        .flatten()
-                        .map(|t| t.height)
-                        .unwrap_or(0);
-                    let block_height = chainstate
-                        .header_entry(&inv.hash)
-                        .ok()
-                        .flatten()
-                        .map(|e| e.height)
-                        .unwrap_or(-1);
-                    let within_depth = block_height >= 0
-                        && tip_height.saturating_sub(block_height) <= MAX_CMPCTBLOCK_DEPTH;
-                    if within_depth {
-                        if let Ok(block) = Block::consensus_decode(&block_bytes) {
-                            let nonce: u64 = rand::random();
-                            if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
-                                if let Ok(payload) = build_cmpctblock_payload(&cmpct) {
-                                    send_message_limited(peer, limiter, "cmpctblock", &payload)
-                                        .await?;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
+                    None => missing_blocks.push(inv.hash),
                 }
-                send_message_limited(peer, limiter, "block", &block_bytes).await?;
             }
             MSG_TX => {
                 let raw = {
@@ -2006,14 +1961,13 @@ async fn handle_getdata<S: KeyValueStore>(
     Ok(())
 }
 
-async fn handle_getblocktxn<S: KeyValueStore>(
+async fn handle_getblocktxn<S: KeyValueStore + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
     misbehavior: &mut InboundMisbehavior,
-    chainstate: &ChainState<S>,
+    chainstate: &Arc<ChainState<S>>,
     payload: &[u8],
 ) -> Result<(), String> {
-    const MAX_GETBLOCKTXN_DEPTH: i32 = 15;
     let req = match parse_getblocktxn(payload) {
         Ok(req) => req,
         Err(_) => {
@@ -2021,46 +1975,13 @@ async fn handle_getblocktxn<S: KeyValueStore>(
             return Ok(());
         }
     };
-    let Some(entry) = chainstate
-        .header_entry(&req.block_hash)
-        .map_err(|err| err.to_string())?
-    else {
-        return Ok(());
-    };
-    let tip_height = chainstate
-        .best_block()
-        .map_err(|err| err.to_string())?
-        .map(|t| t.height)
-        .unwrap_or(-1);
-    if tip_height.saturating_sub(entry.height) > MAX_GETBLOCKTXN_DEPTH {
-        return Ok(());
+    match getdata::transactions(chainstate, req).await? {
+        getdata::TxResponse::Missing => Ok(()),
+        getdata::TxResponse::BadIndex => misbehavior.record(50, "getblocktxn index out of bounds"),
+        getdata::TxResponse::Found(payload) => {
+            send_message_limited(peer, limiter, "blocktxn", &payload).await
+        }
     }
-    let Some(loc) = chainstate
-        .block_location(&req.block_hash)
-        .map_err(|err| err.to_string())?
-    else {
-        return Ok(());
-    };
-    let Ok(block_bytes) = chainstate.read_block(loc) else {
-        return Ok(());
-    };
-    let Ok(block) = Block::consensus_decode(&block_bytes) else {
-        return Ok(());
-    };
-    let mut txn = Vec::with_capacity(req.indexes.len());
-    for &idx in &req.indexes {
-        let Some(tx) = block.transactions.get(idx as usize) else {
-            misbehavior.record(50, "getblocktxn index out of bounds")?;
-            return Ok(());
-        };
-        txn.push(tx.clone());
-    }
-    let resp = BlockTransactions {
-        block_hash: req.block_hash,
-        txn,
-    };
-    let payload = build_blocktxn_payload(&resp)?;
-    send_message_limited(peer, limiter, "blocktxn", &payload).await
 }
 
 enum Bip157Lookup<T> {
@@ -2076,7 +1997,7 @@ async fn handle_getcfilters<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: &Arc<ChainState<S>>,
     payload: &[u8],
 ) -> Result<(), String> {
-    if !chainstate.options().block_filter_index {
+    if !chainstate.index_ready(SecondaryIndex::BlockFilter) {
         return Ok(());
     }
     let req = match parse_getcfilters(payload) {
@@ -2185,7 +2106,7 @@ async fn handle_getcfheaders<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: &Arc<ChainState<S>>,
     payload: &[u8],
 ) -> Result<(), String> {
-    if !chainstate.options().block_filter_index {
+    if !chainstate.index_ready(SecondaryIndex::BlockFilter) {
         return Ok(());
     }
     let req = match parse_getcfheaders(payload) {
@@ -2313,7 +2234,7 @@ async fn handle_getcfcheckpt<S: KeyValueStore + Send + Sync + 'static>(
     cfcheckpt_cache: &Arc<CfCheckptCache>,
     payload: &[u8],
 ) -> Result<(), String> {
-    if !chainstate.options().block_filter_index {
+    if !chainstate.index_ready(SecondaryIndex::BlockFilter) {
         return Ok(());
     }
     let req = match parse_getcfcheckpt(payload) {
@@ -2432,62 +2353,6 @@ pub(crate) async fn request_txids_limited(
         send_message_limited(peer, limiter, "getdata", &payload).await?;
     }
     Ok(())
-}
-
-fn should_announce_tx(
-    mempool: &Mutex<mempool::Mempool>,
-    txid: &Hash256,
-    peer_fee_filter_per_kb: i64,
-) -> bool {
-    let peer_fee_filter_per_kb = peer_fee_filter_per_kb.max(0);
-    let guard = match mempool.lock() {
-        Ok(guard) => guard,
-        Err(_) => return false,
-    };
-    let entry = match guard.get(txid) {
-        Some(entry) => entry,
-        None => return false,
-    };
-    if peer_fee_filter_per_kb == 0 {
-        return true;
-    }
-    fee_rate_per_kb(entry.fee, entry.size()) >= peer_fee_filter_per_kb
-}
-
-fn mempool_txids(
-    mempool: &Mutex<mempool::Mempool>,
-    limit: usize,
-    peer_fee_filter_per_kb: i64,
-) -> Result<Vec<Hash256>, String> {
-    let guard = mempool
-        .lock()
-        .map_err(|_| "mempool lock poisoned".to_string())?;
-    let peer_fee_filter_per_kb = peer_fee_filter_per_kb.max(0);
-    let mut out = Vec::new();
-    for entry in guard.entries() {
-        if out.len() >= limit {
-            break;
-        }
-        if peer_fee_filter_per_kb > 0
-            && fee_rate_per_kb(entry.fee, entry.size()) < peer_fee_filter_per_kb
-        {
-            continue;
-        }
-        out.push(entry.txid);
-    }
-    Ok(out)
-}
-
-fn touch_known(known: &mut HashSet<Hash256>, txid: Hash256) -> bool {
-    if known.len() >= TX_KNOWN_CAP {
-        known.clear();
-    }
-    known.insert(txid)
-}
-
-fn fee_rate_per_kb(fee: i64, size: usize) -> i64 {
-    let size = i64::try_from(size.max(1)).unwrap_or(i64::MAX);
-    fee.saturating_mul(1000).saturating_div(size)
 }
 
 #[cfg(test)]
@@ -2885,6 +2750,12 @@ mod tests {
         index.set_best_block(&mut batch, &prev_block_hash);
         index.set_best_header(&mut batch, &prev_block_hash);
         chainstate.commit_batch(batch).expect("seed chain");
+        chainstate
+            .publish_rebuilt_index(
+                SecondaryIndex::BlockFilter,
+                &chainstate.best_block().unwrap().unwrap(),
+            )
+            .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -3209,6 +3080,12 @@ mod tests {
         index.set_best_header(&mut batch, &hashes[2_004]);
         index.set_best_block(&mut batch, &hashes[2_004]);
         chainstate.commit_batch(batch).expect("commit chain");
+        chainstate
+            .publish_rebuilt_index(
+                SecondaryIndex::BlockFilter,
+                &chainstate.best_block().unwrap().unwrap(),
+            )
+            .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -3324,6 +3201,12 @@ mod tests {
         index.set_best_header(&mut b_next, &next_hash);
         index.set_best_block(&mut b_next, &next_hash);
         chainstate.commit_batch(b_next).expect("commit next block");
+        chainstate
+            .publish_rebuilt_index(
+                SecondaryIndex::BlockFilter,
+                &chainstate.best_block().unwrap().unwrap(),
+            )
+            .unwrap();
 
         handle_getcfcheckpt(
             &mut server_peer,

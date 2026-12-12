@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "operator")]
 #[derive(Clone, Debug)]
 pub struct BannedPeerInfo {
     pub addr: SocketAddr,
@@ -189,6 +190,7 @@ impl<K: Eq + std::hash::Hash + Copy> MisbehaviorTable<K> {
         self.entries.remove(key);
     }
 
+    #[cfg(feature = "operator")]
     fn clear(&mut self) {
         self.entries.clear();
     }
@@ -246,6 +248,7 @@ impl LoopbackMisbehaviorBudget {
         self.throttled_until.is_some_and(|until| now < until)
     }
 
+    #[cfg(feature = "operator")]
     fn reset(&mut self) {
         self.score = 0;
         self.last_decay = None;
@@ -664,6 +667,7 @@ impl HeaderPeerBook {
         }
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn unban(&self, addr: SocketAddr) -> bool {
         let canonical = canonical_ip(addr.ip());
         let mut removed = false;
@@ -696,6 +700,7 @@ impl HeaderPeerBook {
         removed
     }
 
+    #[cfg(feature = "operator")]
     pub fn clear_banned(&self) -> usize {
         let mut removed = 0usize;
         if let Ok(mut banned) = self.banned.lock() {
@@ -751,6 +756,7 @@ impl HeaderPeerBook {
         entries.into_iter().map(|(addr, _)| addr).collect()
     }
 
+    #[cfg(feature = "operator")]
     pub fn banned_peers(&self) -> Vec<BannedPeerInfo> {
         let now_system = SystemTime::now();
         let mut out = Vec::new();
@@ -837,7 +843,8 @@ impl HeaderPeerBook {
             banned: entries,
         };
         let json = serde_json::to_vec_pretty(&file).map_err(|err| err.to_string())?;
-        crate::wallet::write_private_file_atomic(path, &json).map_err(|err| err.to_string())?;
+        crate::private_file::write_private_file_atomic(path, &json)
+            .map_err(|err| err.to_string())?;
         Ok(())
     }
 }

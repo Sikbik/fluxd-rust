@@ -4,6 +4,8 @@
 //! (`fluxd-rust start`, `fluxd-rust lite`, `fluxd-rust status`, `fluxd-rust stop`,
 //! `fluxd-rust doctor`, `fluxd-rust setup`) while preserving full power-user RPC and flag control.
 
+mod vault_status;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -11,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
 use fluxd_consensus::params::Network;
 use fluxd_shielded::default_params_dir;
 use serde_json::{json, Value};
@@ -26,7 +26,8 @@ use crate::airgap_qr::{
     MAX_FXQR_CHUNK_BYTES, MAX_FXQR_PAYLOAD_BYTES, MIN_FXQR_CHUNK_BYTES,
 };
 
-use crate::rpc::{RPC_COOKIE_FILE, STANDARD_RPC_COOKIE_FILE};
+use crate::rpc::STANDARD_RPC_COOKIE_FILE;
+use crate::RPC_COOKIE_FILE;
 use crate::{
     default_rpc_addr, detect_host_ram_mb, load_flux_conf, resolve_default_data_dir, NodeMode,
     RunProfile, DATA_DIR_LOCK_FILE_NAME,
@@ -294,7 +295,7 @@ pub fn short_usage() -> String {
             col("ssp [subcmd]")
         ),
         format!(
-            "  {}  Post Quantum Hash Vaults (new | multisig | list | balance | seed | recover)",
+            "  {}  Hash Vaults (new | multisig | list | balance | seed | recover)",
             col("pq [subcmd]")
         ),
         format!(
@@ -658,51 +659,33 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
     }))
     .map_err(|err| format!("failed to encode RPC request: {err}"))?;
 
-    let mut req = format!(
-        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        endpoint.addr,
-        body.len()
+    let req = crate::http_client::rpc_post(
+        "/",
+        &endpoint.addr.to_string(),
+        &body,
+        endpoint.auth.as_ref(),
     );
-    if let Some((user, pass)) = &endpoint.auth {
-        let mut creds = format!("{user}:{pass}");
-        let mut encoded = BASE64_STANDARD.encode(&creds);
-        creds.zeroize();
-        req.push_str(&format!("Authorization: Basic {encoded}\r\n"));
-        encoded.zeroize();
-    }
-    req.push_str("\r\n");
-    req.push_str(&body);
-
     let write_res = stream.write_all(req.as_bytes());
-    req.zeroize();
+    drop(req);
     write_res.map_err(|err| format!("failed to send RPC request to {}: {err}", endpoint.addr))?;
 
-    let mut raw_resp = Vec::new();
-    (&mut stream)
-        .take((MAX_RPC_RESPONSE_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut raw_resp)
-        .map_err(|err| format!("failed to read RPC response from {}: {err}", endpoint.addr))?;
-    if raw_resp.len() > MAX_RPC_RESPONSE_BYTES {
-        return Err(format!(
-            "RPC response from {} exceeded maximum allowed size ({} MiB)",
-            endpoint.addr,
-            MAX_RPC_RESPONSE_BYTES / (1024 * 1024)
-        ));
-    }
-
-    let split_pos = raw_resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "invalid HTTP response from Flux node RPC".to_string())?;
-    let header_str = String::from_utf8_lossy(&raw_resp[..split_pos]);
-    let status_line = header_str.lines().next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body_bytes = &raw_resp[split_pos + 4..];
-
+    let raw_resp = crate::http_client::read_to_end_capped(&mut stream, MAX_RPC_RESPONSE_BYTES)
+        .map_err(|err| match err {
+            crate::http_client::ResponseError::TooLarge { .. } => format!(
+                "RPC response from {} exceeded maximum allowed size ({} MiB)",
+                endpoint.addr,
+                MAX_RPC_RESPONSE_BYTES / (1024 * 1024)
+            ),
+            other => format!(
+                "failed to read RPC response from {}: {other}",
+                endpoint.addr
+            ),
+        })?;
+    let mut reader = raw_resp.as_slice();
+    let limits = crate::http_client::ResponseLimits::uniform(MAX_RPC_RESPONSE_BYTES);
+    let head = crate::http_client::read_head(&mut reader, limits)
+        .map_err(|_| "invalid HTTP response from Flux node RPC".to_string())?;
+    let status_code = head.status_code;
     if status_code == 401 {
         return Err(format!(
             "RPC authentication failed for {}.\n  Checked cookie: {}\n  Tip: Pass --data-dir <path> or --rpc-user/--rpc-pass if using a non-default directory.",
@@ -711,15 +694,7 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
         ));
     }
 
-    let decoded_body = if header_str
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        decode_chunked_body(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-
+    let decoded_body = head.read_body(&mut reader).map_err(|err| err.to_string())?;
     let parsed: Value = serde_json::from_slice(&decoded_body)
         .map_err(|err| format!("unexpected RPC response (HTTP {status_code}): {err}"))?;
 
@@ -735,29 +710,6 @@ fn rpc_call(endpoint: &ResolvedRpcEndpoint, method: &str, params: Value) -> Resu
     }
 
     Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
-}
-
-fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
-        let len_str = String::from_utf8_lossy(&input[..pos]);
-        let size_hex = len_str.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "invalid chunked HTTP encoding".to_string())?;
-        input = &input[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        if input.len() < size {
-            return Err("truncated chunked HTTP response".to_string());
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size..];
-        if input.starts_with(b"\r\n") {
-            input = &input[2..];
-        }
-    }
-    Ok(out)
 }
 
 /// Parses everyday client/utility subcommands (`status`, `stop`, `peers`, `balance`,
@@ -1994,7 +1946,7 @@ fn run_doctor(
     if let Some(proxy_raw) = configured_proxy {
         match proxy_raw.trim().parse::<SocketAddr>() {
             Ok(proxy_addr) => {
-                if probe_socks5_sync(proxy_addr, Duration::from_millis(400)) {
+                if crate::socks5::probe_socks5_blocking(proxy_addr, Duration::from_millis(400)) {
                     println!(
                         "  {} Tor / SOCKS5 proxy: {} reachable (configured in flux.conf)",
                         green("[OK]"),
@@ -2019,10 +1971,10 @@ fn run_doctor(
             }
         }
     } else {
-        let detected = [9050u16, 9150u16]
+        let detected = crate::socks5::DEFAULT_TOR_SOCKS_PORTS
             .into_iter()
             .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
-            .find(|&addr| probe_socks5_sync(addr, Duration::from_millis(250)));
+            .find(|&addr| crate::socks5::probe_socks5_blocking(addr, Duration::from_millis(250)));
         if let Some(addr) = detected {
             println!(
                 "  {} Tor SOCKS5 proxy detected at {} ({})",
@@ -2165,19 +2117,6 @@ fn run_setup(
         println!("\nNext step: {}", bold("fluxd-rust start"));
     }
     Ok(())
-}
-
-fn probe_socks5_sync(addr: SocketAddr, timeout: Duration) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
-        return false;
-    }
-    let mut reply = [0u8; 2];
-    stream.read_exact(&mut reply).is_ok() && reply == [0x05, 0x00]
 }
 
 fn read_tail_lines(path: &Path, max_lines: usize) -> Result<Vec<String>, String> {
@@ -2875,7 +2814,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 let pq_desc = match pq_status {
                     "covered" => green("Covered by HD seed"),
                     "derived_on_first_use" => dim("Derives from HD seed on first use"),
-                    "separate_seed" => yellow("Separate PQ sub-seed (back up pq_vault.json / pq seed)"),
+                    "separate_seed" => yellow("Separate hash vault sub-seed (back up pq_vault.json / pq seed)"),
                     _ => dim(pq_status),
                 };
                 let ssp_desc = match ssp_status {
@@ -2884,7 +2823,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                     "separate_seed" => yellow("Separate SSP seed (back up ssp_vault.json)"),
                     _ => dim(ssp_status),
                 };
-                println!("  PQ Vaults:      {pq_desc}");
+                println!("  Hash Vaults:    {pq_desc}");
                 println!("  SSP 2-of-2:     {ssp_desc}");
             }
             if retired_seeds > 0 {
@@ -2989,9 +2928,9 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
             ];
             let mut separate = Vec::new();
             if pq_covered {
-                covers.push("PQ Hash Vaults");
+                covers.push("Hash Vaults");
             } else {
-                separate.push("PQ Hash Vaults (uses separate sub-seed)");
+                separate.push("Hash Vaults (separate sub-seed)");
             }
             if ssp_covered {
                 covers.push("local SSP co-signer half");
@@ -3241,10 +3180,10 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
         }
         "backup" => {
             let Some(dest) = args.first() else {
-                return Err("expected: fluxd-rust wallet backup <destination-path>".to_string());
+                return Err("expected: fluxd-rust wallet backup <new-directory>".to_string());
             };
             let _ = rpc_call(&endpoint, "backupwallet", Value::Array(vec![json!(dest)]))?;
-            println!("{}", green(&format!("Wallet backup written to {dest}")));
+            println!("{}", green(&format!("Wallet recovery bundle written to {dest}")));
             Ok(())
         }
         "rekey" => {
@@ -3347,7 +3286,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 "  Preserved keys: {legacy_t} transparent, {legacy_z} Sapling"
             );
             println!(
-                "  Sidecar coverage: PQ vaults={}, SSP 2-of-2={}",
+                "  Sidecar coverage: hash vaults={}, SSP 2-of-2={}",
                 if pq_cov { "covered" } else { "separate" },
                 if ssp_cov { "covered" } else { "separate" }
             );
@@ -3383,12 +3322,13 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 "  fluxd-rust wallet restore --stdin | --seed-file <path> [--passphrase-file <path>] [--birthday <h>] [--gap-limit <n>] [--force]"
             );
             println!("  fluxd-rust wallet encrypt --stdin");
-            println!("  fluxd-rust wallet backup <dest>");
+            println!("  fluxd-rust wallet backup <new-directory>");
+            println!("  fluxd-rust wallet --network <network> --data-dir <new-directory> restore-bundle <bundle>");
             println!("  fluxd-rust wallet rekey --stdin [--rotate-dek]");
             Ok(())
         }
         other => Err(format!(
-            "unknown wallet subcommand '{other}' (expected: info, seed, upgrade-hd, restore, encrypt, backup, rekey)"
+            "unknown wallet subcommand '{other}' (expected: info, seed, upgrade-hd, restore, restore-bundle, encrypt, backup, rekey)"
         )),
     }
 }
@@ -3413,7 +3353,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             }
             if !endpoint.addr.ip().is_loopback() {
                 return Err(format!(
-                    "Refusing to fetch a Post-Quantum master seed over unencrypted HTTP from non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    "Refusing to fetch a Hash Vault master seed over unencrypted HTTP from non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
                     endpoint.addr
                 ));
             }
@@ -3437,9 +3377,9 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                "New Post-Quantum Vault Sub-Seed Generated (BIP-39 24-Word)"
+                "New Hash Vault Sub-Seed Generated (BIP-39 24-Word)"
             } else {
-                "Post-Quantum Vault Sub-Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
+                "Hash Vault Backup (24-word seed)"
             };
             println!("{}", bold(&cyan(title)));
             if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
@@ -3500,7 +3440,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             );
             println!(
                 "  {} fluxd-rust pq seed --new",
-                dim("Generate a brand-new PQ seed:")
+                dim("Generate a brand-new hash vault seed:")
             );
             return Ok(());
         }
@@ -3542,22 +3482,25 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             if matches!(sub.as_str(), "balance" | "bal") {
-                println!("{}", bold(&cyan("Post Quantum Hash Vaults Balance")));
+                println!("{}", bold(&cyan("Hash Vaults Balance")));
                 println!("  Confirmed:    {} FLUX", green(&format!("{confirmed:.8}")));
                 println!("  Unconfirmed:  {unconfirmed:.8} FLUX");
                 println!("  Vaults:       {active} active · {archived} archived");
+                if let Some(message) = vault_status::balance_warning(&val) {
+                    println!("  {}", red(message));
+                }
                 return Ok(());
             }
             println!(
                 "{} ({} active · {} archived · {} FLUX)",
-                bold(&cyan("Post Quantum Hash Vaults")),
+                bold(&cyan("Hash Vaults")),
                 active,
                 archived,
                 green(&format!("{:.8}", confirmed + unconfirmed))
             );
             if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
                 if arr.is_empty() {
-                    println!("  No PQ vaults yet. Create one with: fluxd-rust pq new");
+                    println!("  No hash vaults yet. To create one, run fluxd-rust pq new");
                 }
                 for row in arr {
                     let kind = row
@@ -3598,6 +3541,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         conf + unconf,
                         status_tag
                     );
+                    vault_status::print_warnings(row);
                 }
             }
             return Ok(());
@@ -3677,14 +3621,14 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 }
                 if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                     return Err(
-                        "Refusing to read a PQ recovery seed from an interactive terminal (input would echo). Pipe via stdin or use --seed-file <path>."
+                        "Refusing to read a hash vault recovery seed from an interactive terminal (input would echo). Pipe via stdin or use --seed-file <path>."
                             .to_string(),
                     );
                 }
                 let mut raw = String::new();
                 std::io::stdin()
                     .read_to_string(&mut raw)
-                    .map_err(|e| format!("failed to read PQ seed from stdin: {e}"))?;
+                    .map_err(|e| format!("failed to read hash vault seed from stdin: {e}"))?;
                 let trimmed = raw.trim().to_string();
                 raw.zeroize();
                 if trimmed.is_empty() {
@@ -3703,7 +3647,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             };
             if seed_input.is_some() && !endpoint.addr.ip().is_loopback() {
                 return Err(format!(
-                    "Refusing to send a PQ recovery seed over unencrypted HTTP to non-loopback RPC endpoint {}. Run `fluxd-rust pq recover` locally on loopback or over an SSH tunnel.",
+                    "Refusing to send a hash vault recovery seed over unencrypted HTTP to non-loopback RPC endpoint {}. Run `fluxd-rust pq recover` locally on loopback or over an SSH tunnel.",
                     endpoint.addr
                 ));
             }
@@ -3741,10 +3685,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .get("scannedMultisig")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            println!(
-                "{}",
-                bold(&cyan("Post-Quantum Seed Vault Recovery Complete"))
-            );
+            println!("{}", bold(&cyan("Hash Vault Recovery Complete")));
             println!(
                 "  Scanned:        {sc1} 1-of-1 indices · {sc2} 2-of-2 indices (gap limit {gap_limit})"
             );
@@ -3754,6 +3695,9 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 green(&format!("{confirmed:.8}")),
                 unconfirmed
             );
+            if let Some(warning) = val["warning"].as_str() {
+                println!("  {}", yellow(&crate::p2p::sanitize_terminal_text(warning)));
+            }
             if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
                 for row in arr {
                     let kind = row
@@ -3781,6 +3725,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         conf + unconf,
                         if unconf > 0.0 { " (unconfirmed)" } else { "" }
                     );
+                    vault_status::print_warnings(row);
                 }
             }
             return Ok(());
@@ -3852,10 +3797,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 );
                 return Ok(());
             }
-            println!(
-                "{}",
-                bold(&cyan("Post-Quantum Inheritance Vault (BIP 65 OP_CLTV)"))
-            );
+            println!("{}", bold(&cyan("Inheritance Vault (BIP 65 OP_CLTV)")));
             if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
                 println!("  Vault Address:  {}", green(addr));
             }
@@ -3978,12 +3920,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 );
                 return Ok(());
             }
-            println!(
-                "{}",
-                bold(&cyan(
-                    "Post-Quantum Anti-Theft Clawback Vault (BIP 65 OP_CLTV)"
-                ))
-            );
+            println!("{}", bold(&cyan("Time-Locked Clawback Vault (BIP 65)")));
             if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
                 println!("  Vault Address:  {}", green(addr));
             }
@@ -4072,14 +4009,16 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .unwrap_or(0.0);
             println!(
                 "{} (tip #{tip} · {active} active · {archived} archived · {} FLUX)",
-                bold(&cyan("Post-Quantum Time-Locked Vaults")),
+                bold(&cyan("Time-Locked Vaults")),
                 green(&format!("{:.8}", confirmed + unconfirmed))
             );
             if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
                 if arr.is_empty() {
-                    println!("  No PQ time-locked vaults yet. Create one with:");
+                    println!(
+                        "  No time-locked vaults yet. Choose an inheritance or clawback vault."
+                    );
                     println!("    fluxd-rust pq inheritance-new --locktime <height-or-unix>");
-                    println!("    fluxd-rust pq clawback-new --delay-blocks <n>");
+                    println!("    fluxd-rust pq clawback-new --delay-blocks <n> --emergency-pubkey <hex>");
                 }
                 for row in arr {
                     let kind = row
@@ -4092,10 +4031,6 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         .and_then(|v| v.as_str())
                         .map(|s| format!(" ({})", crate::p2p::sanitize_terminal_text(s)))
                         .unwrap_or_default();
-                    let status = row
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("locked");
                     let lt = row.get("locktime").and_then(|v| v.as_u64()).unwrap_or(0);
                     let conf = row.get("confirmed").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let unconf = row
@@ -4111,11 +4046,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     } else {
                         format!("lock={lt}")
                     };
-                    let badge = match status {
-                        "spent" => dim("[SPENT]"),
-                        "unlocked_expired" | "unlocked" => red("[EXPIRED/UNLOCKED]"),
-                        _ => yellow("[LOCKED]"),
-                    };
+                    let badge = vault_status::timelock_status(row);
                     let tag = if kind == "clawback" {
                         "CLAWBACK"
                     } else {
@@ -4127,6 +4058,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         lbl,
                         conf + unconf
                     );
+                    vault_status::print_warnings(row);
                     if let Some(warn) = row.get("warning").and_then(|v| v.as_str()) {
                         println!(
                             "    {} {}",
@@ -4146,7 +4078,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 && !endpoint.addr.ip().is_loopback()
             {
                 return Err(format!(
-                    "Refusing to send a private key or PQ preimage over unencrypted HTTP to non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    "Refusing to send a private key or vault preimage over unencrypted HTTP to non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
                     endpoint.addr
                 ));
             }
@@ -4177,7 +4109,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 );
                 return Ok(());
             }
-            println!("{}", bold(&cyan("PQ Time-Locked Vault Spend Broadcast")));
+            println!("{}", bold(&cyan("Time-Locked Vault Spend Broadcast")));
             if let Some(txid) = val.get("txid").and_then(|v| v.as_str()) {
                 println!("  TXID:           {}", green(txid));
             }
@@ -4218,16 +4150,13 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             println!(
-                "{} ({tracked} tracked vault(s) · {count} mempool alert(s) · {expired_count} expired vault(s))",
-                bold(&cyan("PQ Time-Locked Vault Mempool Alarms"))
+                "{} ({tracked} tracked vault(s) · {count} alert(s) · {expired_count} expired vault(s))",
+                bold(&cyan("Timelock vault alarms"))
             );
+            if let Some(message) = vault_status::scan_status(&val) {
+                println!("  {message}");
+            }
             if let Some(arr) = val.get("alerts").and_then(|v| v.as_array()) {
-                if arr.is_empty() {
-                    println!(
-                        "  {} No pending timelock vault spends detected in mempool.",
-                        green("✓")
-                    );
-                }
                 for alert in arr {
                     let sev = alert
                         .get("severity")
@@ -4247,7 +4176,8 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                         "high" => yellow("[HIGH]"),
                         _ => dim("[INFO]"),
                     };
-                    println!("  {sev_badge} {addr} branch={branch} txid={txid}");
+                    let evidence = vault_status::alert_status(alert);
+                    println!("  {sev_badge} {evidence} {addr} branch={branch} txid={txid}");
                     println!("    {msg}");
                 }
             }
@@ -4317,10 +4247,10 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             println!(
                 "{}",
                 green(&format!(
-                    "Post-Quantum Hash Vaults aligned to unified 24-word HD seed (fingerprint {fp})."
+                    "Hash Vaults aligned to unified 24-word HD seed (fingerprint {fp})."
                 ))
             );
-            println!("  Archived old PQ vaults: {archived}");
+            println!("  Archived old hash vaults: {archived}");
             if let Some(bak) = val.get("backupFile").and_then(|v| v.as_str()) {
                 println!(
                     "  Previous store backup:  {}",
@@ -4349,10 +4279,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
         .get("kind")
         .and_then(|v| v.as_str())
         .unwrap_or("pq_1of1");
-    println!(
-        "{}",
-        bold(&cyan(&format!("Post Quantum Hash Vault ({kind})")))
-    );
+    println!("{}", bold(&cyan(&format!("Hash Vault ({kind})"))));
     if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
         println!("  Vault Address:  {}", green(addr));
     }
@@ -4444,7 +4371,7 @@ fn parse_pq_timelock_spend_args(args: &[String]) -> Result<PqTimelockSpendArgs, 
             }
             "--preimage" | "--pq-preimage" => {
                 return Err(
-                    "refusing to accept PQ preimages on command-line arguments (visible in shell history and ps); use --preimage-stdin or --preimage-file <path>"
+                    "refusing to accept vault preimages on command-line arguments (visible in shell history and ps). Use --preimage-stdin or --preimage-file <path>"
                         .to_string(),
                 );
             }
@@ -4564,12 +4491,12 @@ fn load_pq_timelock_spend_inputs<R: Read>(
     if let Some(path) = parsed.preimage_file.as_deref() {
         let file = File::open(path).map_err(|err| {
             format!(
-                "failed to open PQ preimage file '{}': {err}",
+                "failed to open vault preimage file '{}': {err}",
                 path.display()
             )
         })?;
-        let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "PQ preimage file")?;
-        let res = parse_single_secret_line(&mut raw, "preimage:", "PQ preimage file");
+        let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "vault preimage file")?;
+        let res = parse_single_secret_line(&mut raw, "preimage:", "vault preimage file");
         raw.zeroize();
         preimage_hex = Some(res?);
     }
@@ -4591,7 +4518,7 @@ fn load_pq_timelock_spend_inputs<R: Read>(
                 }
                 if let Some(pre) = trimmed.strip_prefix("preimage:") {
                     if preimage_hex.is_some() {
-                        return Err("duplicate PQ preimage in stdin".to_string());
+                        return Err("duplicate vault preimage in stdin".to_string());
                     }
                     preimage_hex = Some(zeroize::Zeroizing::new(pre.trim().to_string()));
                     continue;
@@ -4600,7 +4527,7 @@ fn load_pq_timelock_spend_inputs<R: Read>(
                     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
                 if is_64_hex {
                     if preimage_hex.is_some() {
-                        return Err("duplicate PQ preimage in stdin".to_string());
+                        return Err("duplicate vault preimage in stdin".to_string());
                     }
                     preimage_hex = Some(zeroize::Zeroizing::new(trimmed.to_string()));
                 } else {
@@ -4612,7 +4539,7 @@ fn load_pq_timelock_spend_inputs<R: Read>(
             }
             if privkey_wif.is_none() || preimage_hex.is_none() {
                 return Err(
-                    "both WIF private key and 64-hex PQ preimage are required when using --privkey-stdin with --preimage-stdin"
+                    "both WIF private key and 64-hex vault preimage are required when using --privkey-stdin with --preimage-stdin"
                         .to_string(),
                 );
             }
@@ -4627,7 +4554,7 @@ fn load_pq_timelock_spend_inputs<R: Read>(
         privkey_wif = Some(res?);
     } else if parsed.preimage_stdin {
         let mut raw = read_bounded_utf8(stdin_reader, MAX_SECRET_INPUT_BYTES, "stdin")?;
-        let res = parse_single_secret_line(&mut raw, "preimage:", "PQ preimage stdin");
+        let res = parse_single_secret_line(&mut raw, "preimage:", "vault preimage stdin");
         raw.zeroize();
         preimage_hex = Some(res?);
     }
@@ -5928,7 +5855,7 @@ fn cold_usage() -> String {
             green("cold inspect <frames-or-@file> [--network <mainnet|testnet|regtest>] [--json]")
         ),
         format!(
-            "  {}  Sign offline using WIF / PQ preimage from stdin or file (never CLI argv) after explicit approval",
+            "  {}  Sign offline using WIF / vault preimage from stdin or file (never CLI argv) after explicit approval",
             green("cold sign <frames-or-@file> --network <mainnet|testnet|regtest> [--key-stdin | --key-file <path>] [--pq-preimage-stdin | --pq-preimage-file <path>] [--confirm-digest <hex>] [--qr] [--out <file>]")
         ),
         format!(
@@ -6318,7 +6245,7 @@ fn parse_secret_material_text(
         }
         if let Some(wif) = trimmed.strip_prefix("wif:") {
             if !accept_keys {
-                return Err("unexpected WIF key line when reading PQ preimages".to_string());
+                return Err("unexpected WIF key line when reading vault preimages".to_string());
             }
             out.keys.push(ZeroizingSecretKey::from_wif(wif, network)?);
             parsed_any = true;
@@ -6326,7 +6253,7 @@ fn parse_secret_material_text(
         }
         if let Some(hex) = trimmed.strip_prefix("preimage:") {
             if !accept_preimages {
-                return Err("unexpected PQ preimage line when reading WIF keys".to_string());
+                return Err("unexpected vault preimage line when reading WIF keys".to_string());
             }
             out.pq_preimages.push(ZeroizingPreimage::from_hex(hex)?);
             parsed_any = true;
@@ -6538,11 +6465,12 @@ fn run_cold_cli_inner(cmd: ColdCommand, allow_interactive_tty: bool) -> Result<(
             if let Some(path) = pq_preimage_file.as_deref() {
                 let file = File::open(path).map_err(|err| {
                     format!(
-                        "failed to open PQ preimage file '{}': {err}",
+                        "failed to open vault preimage file '{}': {err}",
                         path.display()
                     )
                 })?;
-                let mut raw = read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "PQ preimage file")?;
+                let mut raw =
+                    read_bounded_utf8(file, MAX_SECRET_INPUT_BYTES, "vault preimage file")?;
                 let res = parse_secret_material_text(&mut raw, network, false, true, &mut material);
                 raw.zeroize();
                 res?;
@@ -6706,7 +6634,7 @@ _fluxd_rust() {
         'peers:List connected peers'
         'balance:Show wallet balance'
         'ssp:Manage 2-of-2 mobile multisig (SSP-compatible)'
-        'pq:Manage Post Quantum Hash Vaults'
+        'pq:Manage Hash Vaults'
         'nodes:Manage wallet FluxNodes and delegates'
         'fusion:Check and claim Fusion Parallel Asset rewards'
         'tx:Dry-run raw transactions through consensus VM'
@@ -6736,7 +6664,7 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("peers", "List connected peers"),
                 ("balance", "Show wallet balance"),
                 ("ssp", "Manage 2-of-2 mobile multisig (SSP-compatible)"),
-                ("pq", "Manage Post Quantum Hash Vaults"),
+                ("pq", "Manage Hash Vaults"),
                 (
                     "wallet",
                     "Manage HD seed wallet (info, seed, restore, encrypt, backup, rekey)",
@@ -6786,9 +6714,9 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ),
                 ("proxy", "Route outbound P2P through a SOCKS5 proxy"),
                 ("external-ip", "Public IP to advertise to P2P peers"),
-                ("v2transport", "Enable BIP 324 encrypted P2P transport"),
-                ("no-v2transport", "Disable BIP 324 encrypted P2P transport"),
-                ("v2-only", "Require BIP 324 encrypted P2P transport"),
+                ("v2transport", "Enable Flux v2 encrypted P2P transport"),
+                ("no-v2transport", "Disable Flux v2 encrypted P2P transport"),
+                ("v2-only", "Require Flux v2 encrypted P2P transport"),
             ] {
                 out.push_str(&format!("complete -c fluxd-rust -l '{flag}' -d '{desc}'\n"));
             }

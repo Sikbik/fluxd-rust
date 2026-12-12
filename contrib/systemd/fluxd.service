@@ -13,7 +13,7 @@ WorkingDirectory=/var/lib/fluxd
 
 # Auto-scales CPU workers and memory caches to host hardware.
 # Append --txindex for FluxNode setups or --explorer for Insight explorer APIs.
-ExecStart=/usr/local/bin/fluxd-rust --headless --network mainnet --data-dir /var/lib/fluxd --params-dir /var/lib/fluxd/params --fetch-params --rpc-addr 127.0.0.1:16124 --dashboard-addr 127.0.0.1:8080
+ExecStart=/usr/local/bin/fluxd-rust --headless --network mainnet --data-dir /var/lib/fluxd --params-dir /var/lib/fluxd/params --fetch-params --rpc-addr 127.0.0.1:16124 --dashboard-addr 127.0.0.1:18080
 
 Restart=on-failure
 RestartSec=5

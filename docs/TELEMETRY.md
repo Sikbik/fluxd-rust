@@ -17,7 +17,7 @@ costs, take two snapshots and compute deltas.
 Helper script:
 
 - `scripts/stats_delta.sh` fetches two snapshots and prints deltas plus ms/block breakdown. Example:
-  - `./scripts/stats_delta.sh --stats-addr 127.0.0.1:8080 --window-secs 60`
+  - `./scripts/stats_delta.sh --stats-addr 127.0.0.1:18080 --window-secs 60`
 - `scripts/p2p_mempool_probe.sh` connects to a P2P port, performs a minimal handshake, requests `mempool`,
   and fetches one tx via `getdata` (useful to validate inbound tx relay without RPC access).
   - `./scripts/p2p_mempool_probe.sh --addr 127.0.0.1:16125`
@@ -104,7 +104,10 @@ In this case, CPU profiling is the fastest way to confirm the hotspot:
 When using the `fjall` backend, `/stats` includes `db_*` fields:
 
 - Keyspace-level:
-  - `db_write_buffer_bytes` - current global write buffer usage (active + sealed memtables).
+  - `db_block_cache_bytes` and `db_block_cache_capacity_bytes` report current use and the configured capacity of the Fjall read cache. Both are in bytes. [Resident lookup tables](CONFIGURATION.md#fjall-tuning), memtables and other allocations also contribute to process memory.
+  - `db_pinned_filter_bytes` and `db_pinned_index_bytes` estimate the size of resident filters and index blocks across all open keyspaces. They count the current table versions and exclude allocator overhead and data blocks. On partitioned tables Fjall counts the top-level block index and omits the filter directory. The filter estimate can fall to zero after compaction even when the database still uses Bloom filters. These bytes sit outside the read cache. Process RSS already includes resident pages, so adding these counters to RSS would count some memory twice.
+  - For a stopped node, `--db-info` reports the same estimates as `fjall.pinned_filter_bytes` and `fjall.pinned_index_bytes`. Cache usage after a fresh open can differ from that of a running node.
+  - `db_write_buffer_bytes` reports the bytes charged to active and sealed memtables. Snapshots and older database versions can retain memory after a flush, even when this counter reaches zero.
   - `db_max_write_buffer_bytes` - configured max write buffer (after any startup clamping).
   - `db_journal_count` - journals currently on disk.
   - `db_journal_disk_space_bytes` - current journal file size on disk (write-ahead log).
@@ -115,7 +118,7 @@ When using the `fjall` backend, `/stats` includes `db_*` fields:
   - `db_time_compacting_us` - total time spent compacting.
 - Partition-level (selected hot partitions):
   - `db_tx_index_segments`, `db_utxo_segments`, `db_spent_index_segments`,
-    `db_address_outpoint_segments`, `db_address_delta_segments`, `db_header_index_segments`
+    `db_address_outpoint_segments`, `db_address_delta_segments`, `db_header_index_segments`, `db_height_index_segments`
   - `db_*_sealed_memtables` for the same partitions (`fluxd_db_*_sealed_memtables` in Prometheus)
 
 Interpreting stalls:

@@ -1,3 +1,4 @@
+use fluxd_chainstate::index_readiness::{IndexCoverage, SecondaryIndex};
 use fluxd_chainstate::state::ChainState;
 use fluxd_consensus::money::money_range;
 use fluxd_consensus::Hash256;
@@ -23,14 +24,11 @@ fn p2sh_script_pubkey(script_hash: &[u8; 20]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn unavailable_indexes(
-    options: fluxd_chainstate::state::ChainStateOptions,
-    level: u32,
-) -> Vec<&'static str> {
+pub(crate) fn unavailable_indexes(ready: IndexCoverage, level: u32) -> Vec<&'static str> {
     [
-        (3, options.index_tx, "txindex"),
-        (4, options.index_spent, "spentindex"),
-        (5, options.index_address, "addressindex"),
+        (3, ready.contains(SecondaryIndex::Tx), "txindex"),
+        (4, ready.contains(SecondaryIndex::Spent), "spentindex"),
+        (5, ready.contains(SecondaryIndex::Address), "addressindex"),
     ]
     .into_iter()
     .filter_map(|(minimum, enabled, name)| (level >= minimum && !enabled).then_some(name))
@@ -49,9 +47,9 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
     checklevel: u32,
     numblocks: u32,
 ) -> Result<Verification, String> {
-    let options = chainstate.options();
+    let ready = chainstate.active_indexes().map_err(|err| err.to_string())?;
     let mut report = Verification {
-        skipped_indexes: unavailable_indexes(options, checklevel),
+        skipped_indexes: unavailable_indexes(ready, checklevel),
         ..Default::default()
     };
     if checklevel == 0 {
@@ -136,7 +134,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                     ));
                 }
 
-                if checklevel >= 3 && options.index_tx {
+                if checklevel >= 3 && ready.contains(SecondaryIndex::Tx) {
                     for (index, txid) in txids.iter().enumerate() {
                         let tx_location = chainstate
                             .tx_location(txid)
@@ -159,7 +157,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                     }
                 }
 
-                if checklevel >= 4 && options.index_spent {
+                if checklevel >= 4 && ready.contains(SecondaryIndex::Spent) {
                     let height_u32 = entry.height.max(0) as u32;
                     for (tx_index, tx) in block.transactions.iter().enumerate() {
                         let txid = txids
@@ -245,7 +243,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                     }
                 }
 
-                if checklevel >= 5 && options.index_address {
+                if checklevel >= 5 && ready.contains(SecondaryIndex::Address) {
                     let height_u32 = entry.height.max(0) as u32;
                     for (tx_index, tx) in block.transactions.iter().enumerate() {
                         let txid = txids
@@ -253,6 +251,11 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                             .copied()
                             .ok_or_else(|| "transaction id cache mismatch".to_string())?;
 
+                        if entry.height == 0
+                            && txid == fluxd_chainstate::state::GENESIS_COINBASE_TXID
+                        {
+                            continue;
+                        }
                         for (vout_index, output) in tx.vout.iter().enumerate() {
                             let Some(script_hash) =
                                 fluxd_chainstate::address_index::script_hash(&output.script_pubkey)
@@ -313,7 +316,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                             }
                         }
 
-                        if tx_index == 0 || !options.index_spent {
+                        if tx_index == 0 || !ready.contains(SecondaryIndex::Spent) {
                             continue;
                         }
 
@@ -528,6 +531,7 @@ mod tests {
             value: seed_value,
             script_pubkey: seed_script.clone(),
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         let utxo_key = outpoint_key_bytes(&seed_outpoint);
@@ -682,6 +686,7 @@ mod tests {
             value: seed_value,
             script_pubkey: seed_script.clone(),
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         let utxo_key = outpoint_key_bytes(&seed_outpoint);

@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["fetch-params"]
+fetch-params = ["dep:minreq"]
+
 [dependencies]
 fluxd-consensus = { path = "../consensus" }
 fluxd-primitives = { path = "../primitives" }
@@ -16,19 +20,21 @@ bls12_381.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
 jubjub.workspace = true
-minreq.workspace = true
-rand_core.workspace = true
+minreq = { workspace = true, optional = true }
+rand_10.workspace = true
+rand_core = { workspace = true, features = ["getrandom"] }
 rayon.workspace = true
 redjubjub.workspace = true
 sapling-crypto.workspace = true
+groth16.workspace = true
 group.workspace = true
 sha2 = { workspace = true, features = ["compress"] }
 x25519-dalek.workspace = true
 zcash_proofs = { workspace = true, features = ["multicore"] }
 
 [dev-dependencies]
+chacha20.workspace = true
 incrementalmerkletree.workspace = true
-rand_chacha.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 transparent.workspace = true

@@ -1,11 +1,13 @@
 use fluxd_consensus::upgrades::{ALL_UPGRADES, NETWORK_UPGRADE_INFO};
+use fluxd_primitives::hash::hash160;
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
 use fluxd_script::interpreter::{
-    verify_script, ScriptFlags, SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, SCRIPT_VERIFY_CLEANSTACK,
+    verify_script, ScriptError, ScriptFlags, BLOCK_SCRIPT_VERIFY_FLAGS,
+    SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, SCRIPT_VERIFY_CLEANSTACK,
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS, SCRIPT_VERIFY_LOW_S, SCRIPT_VERIFY_MINIMALDATA,
     SCRIPT_VERIFY_NONE, SCRIPT_VERIFY_NULLDUMMY, SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_SIGPUSHONLY,
-    SCRIPT_VERIFY_STRICTENC,
+    SCRIPT_VERIFY_STRICTENC, STANDARD_SCRIPT_VERIFY_FLAGS,
 };
 
 fn serialize_script_num(value: i64) -> Vec<u8> {
@@ -333,6 +335,38 @@ fn run_script_vector_file(json: &str, expect_valid: bool) {
             failures.len(),
             exercised
         );
+    }
+}
+
+#[test]
+fn p2sh_lock_time_boundaries_under_block_and_standard_flags() {
+    // C++ TransactionSignatureChecker::CheckLockTime splits heights and times at 500,000,000.
+    // Timestamps from 2^31 onward require a fifth byte in a positive script number.
+    for (lock, tx_lock, expected) in [
+        (499_999_999, 499_999_999, Ok(())),
+        (499_999_999, 500_000_000, Err(ScriptError::LockTime)),
+        (500_000_000, 500_000_000, Ok(())),
+        (500_000_000, 500_000_001, Ok(())),
+        (0x8000_0000, 0x7fff_ffff, Err(ScriptError::LockTime)),
+        (0x8000_0000, 0x8000_0000, Ok(())),
+        (u32::MAX, u32::MAX, Ok(())),
+    ] {
+        let redeem = parse_script(&format!("{lock} CHECKLOCKTIMEVERIFY DROP 1"));
+        let mut script = vec![0xa9, 0x14]; // HASH160, push 20 bytes
+        script.extend_from_slice(&hash160(&redeem));
+        script.push(0x87); // EQUAL
+        let mut sig = Vec::new();
+        push_bytes(&mut sig, &redeem);
+        let mut spend = build_spending_tx(&sig, &build_crediting_tx(&script));
+        spend.vin[0].sequence = u32::MAX - 1;
+        spend.lock_time = tx_lock;
+        for flags in [BLOCK_SCRIPT_VERIFY_FLAGS, STANDARD_SCRIPT_VERIFY_FLAGS] {
+            assert_eq!(
+                verify_script(&sig, &script, &spend, 0, 0, flags, 0),
+                expected,
+                "script {lock}, transaction {tx_lock}, flags {flags:#x}"
+            );
+        }
     }
 }
 

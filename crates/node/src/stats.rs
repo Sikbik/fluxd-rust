@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationMetrics;
 use fluxd_consensus::params::Network;
-use fluxd_consensus::Hash256;
 use fluxd_storage::KeyValueStore;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,9 @@ pub struct StatsSnapshot {
     pub uptime_secs: u64,
     pub unix_time_secs: u64,
     pub sync_state: String,
+    /// A stable reason only. Never expose a local path or raw OS error.
+    #[serde(default)]
+    pub ponminter_halt_reason: Option<String>,
     pub mempool_size: u64,
     pub mempool_bytes: u64,
     pub mempool_max_bytes: u64,
@@ -100,6 +103,10 @@ pub struct StatsSnapshot {
     pub pon_sig_blocks: u64,
     pub payout_us: u64,
     pub payout_blocks: u64,
+    pub db_block_cache_bytes: Option<u64>,
+    pub db_block_cache_capacity_bytes: Option<u64>,
+    pub db_pinned_index_bytes: Option<u64>,
+    pub db_pinned_filter_bytes: Option<u64>,
     pub db_write_buffer_bytes: Option<u64>,
     pub db_max_write_buffer_bytes: Option<u64>,
     pub db_journal_count: Option<u64>,
@@ -120,7 +127,9 @@ pub struct StatsSnapshot {
     pub db_address_delta_segments: Option<u64>,
     pub db_address_delta_sealed_memtables: Option<u64>,
     pub db_header_index_segments: Option<u64>,
+    pub db_height_index_segments: Option<u64>,
     pub db_header_index_sealed_memtables: Option<u64>,
+    pub db_height_index_sealed_memtables: Option<u64>,
     pub process_rss_bytes: Option<u64>,
     pub ibd_overlay_active: bool,
     pub ibd_overlay_dirty_bytes: u64,
@@ -177,6 +186,7 @@ pub struct StatsSnapshot {
     pub esplora_addr: Option<String>,
 }
 
+#[cfg(any(feature = "operator", test))]
 impl StatsSnapshot {
     pub fn to_json(&self) -> String {
         let best_header_hash = match &self.best_header_hash {
@@ -214,6 +224,11 @@ impl StatsSnapshot {
         json.push_str(&self.unix_time_secs.to_string());
         json.push_str(",\"sync_state\":");
         json.push_str(&json_string(&self.sync_state));
+        json.push_str(",\"ponminter_halt_reason\":");
+        match &self.ponminter_halt_reason {
+            Some(reason) => json.push_str(&json_string(reason)),
+            None => json.push_str("null"),
+        }
         json.push_str(",\"mempool_size\":");
         json.push_str(&self.mempool_size.to_string());
         json.push_str(",\"mempool_bytes\":");
@@ -359,6 +374,14 @@ impl StatsSnapshot {
         json.push_str(",\"payout_blocks\":");
         json.push_str(&self.payout_blocks.to_string());
 
+        json.push_str(",\"db_block_cache_bytes\":");
+        push_json_u64_opt(&mut json, self.db_block_cache_bytes);
+        json.push_str(",\"db_block_cache_capacity_bytes\":");
+        push_json_u64_opt(&mut json, self.db_block_cache_capacity_bytes);
+        json.push_str(",\"db_pinned_index_bytes\":");
+        push_json_u64_opt(&mut json, self.db_pinned_index_bytes);
+        json.push_str(",\"db_pinned_filter_bytes\":");
+        push_json_u64_opt(&mut json, self.db_pinned_filter_bytes);
         json.push_str(",\"db_write_buffer_bytes\":");
         push_json_u64_opt(&mut json, self.db_write_buffer_bytes);
         json.push_str(",\"db_max_write_buffer_bytes\":");
@@ -399,8 +422,12 @@ impl StatsSnapshot {
         push_json_u64_opt(&mut json, self.db_address_delta_sealed_memtables);
         json.push_str(",\"db_header_index_segments\":");
         push_json_u64_opt(&mut json, self.db_header_index_segments);
+        json.push_str(",\"db_height_index_segments\":");
+        push_json_u64_opt(&mut json, self.db_height_index_segments);
         json.push_str(",\"db_header_index_sealed_memtables\":");
         push_json_u64_opt(&mut json, self.db_header_index_sealed_memtables);
+        json.push_str(",\"db_height_index_sealed_memtables\":");
+        push_json_u64_opt(&mut json, self.db_height_index_sealed_memtables);
         json.push_str(",\"process_rss_bytes\":");
         push_json_u64_opt(&mut json, self.process_rss_bytes);
         json.push_str(",\"ibd_overlay_active\":");
@@ -496,6 +523,10 @@ impl StatsSnapshot {
         gauge!("fluxd_uptime_secs", self.uptime_secs);
         gauge!("fluxd_unix_time_secs", self.unix_time_secs);
 
+        gauge!(
+            "fluxd_ponminter_halted",
+            u8::from(self.ponminter_halt_reason.is_some())
+        );
         gauge!("fluxd_mempool_size", self.mempool_size);
         gauge!("fluxd_mempool_bytes", self.mempool_bytes);
         gauge!("fluxd_mempool_max_bytes", self.mempool_max_bytes);
@@ -604,6 +635,18 @@ impl StatsSnapshot {
         gauge!("fluxd_payout_us_total", self.payout_us);
         gauge!("fluxd_payout_blocks_total", self.payout_blocks);
 
+        if let Some(value) = self.db_block_cache_bytes {
+            gauge!("fluxd_db_block_cache_bytes", value);
+        }
+        if let Some(value) = self.db_block_cache_capacity_bytes {
+            gauge!("fluxd_db_block_cache_capacity_bytes", value);
+        }
+        if let Some(value) = self.db_pinned_index_bytes {
+            gauge!("fluxd_db_pinned_index_bytes", value);
+        }
+        if let Some(value) = self.db_pinned_filter_bytes {
+            gauge!("fluxd_db_pinned_filter_bytes", value);
+        }
         if let Some(value) = self.db_write_buffer_bytes {
             gauge!("fluxd_db_write_buffer_bytes", value);
         }
@@ -665,8 +708,14 @@ impl StatsSnapshot {
         if let Some(value) = self.db_header_index_segments {
             gauge!("fluxd_db_header_index_segments", value);
         }
+        if let Some(value) = self.db_height_index_segments {
+            gauge!("fluxd_db_height_index_segments", value);
+        }
         if let Some(value) = self.db_header_index_sealed_memtables {
             gauge!("fluxd_db_header_index_sealed_memtables", value);
+        }
+        if let Some(value) = self.db_height_index_sealed_memtables {
+            gauge!("fluxd_db_height_index_sealed_memtables", value);
         }
         if let Some(value) = self.process_rss_bytes {
             gauge!("fluxd_process_rss_bytes", value);
@@ -699,6 +748,7 @@ impl StatsSnapshot {
     }
 }
 
+#[cfg(any(feature = "operator", test))]
 fn push_json_u64_opt(json: &mut String, value: Option<u64>) {
     match value {
         Some(value) => json.push_str(&value.to_string()),
@@ -835,10 +885,12 @@ pub struct MempoolMetrics {
 }
 
 impl MempoolMetrics {
+    #[cfg(feature = "operator")]
     pub fn note_rpc_accept(&self) {
         self.rpc_accept.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "operator")]
     pub fn note_rpc_reject(&self) {
         self.rpc_reject.fetch_add(1, Ordering::Relaxed);
     }
@@ -934,7 +986,12 @@ pub fn snapshot_stats<S: KeyValueStore>(
     };
 
     let header_gap = best_header_height as i64 - best_block_height as i64;
-    let sync_state = if header_gap <= 0 { "synced" } else { "syncing" };
+    let waiting = crate::sync_gate::Activity::Status.waiting(
+        &fluxd_consensus::consensus_params(network),
+        best_block.as_ref(),
+        best_header_height,
+    );
+    let sync_state = if waiting { "syncing" } else { "synced" };
 
     let uptime_secs = start_time.elapsed().as_secs();
     let unix_time_secs = SystemTime::now()
@@ -1005,17 +1062,9 @@ pub fn snapshot_stats<S: KeyValueStore>(
             None => (None, None, false),
         };
     let block_filter_index_enabled = chainstate.options().block_filter_index;
-    let block_filter_index_height = if block_filter_index_enabled {
-        best_block.and_then(|tip| {
-            chainstate
-                .block_filter_header(&tip.hash)
-                .ok()
-                .flatten()
-                .map(|_| tip.height)
-        })
-    } else {
-        None
-    };
+    let block_filter_index_height = best_block
+        .filter(|_| chainstate.index_ready(SecondaryIndex::BlockFilter))
+        .map(|tip| tip.height);
     let electrum_addr = crate::configured_electrum_addr();
     let esplora_addr = crate::configured_esplora_addr();
     let dashboard_addr = crate::configured_dashboard_addr();
@@ -1035,6 +1084,9 @@ pub fn snapshot_stats<S: KeyValueStore>(
         uptime_secs,
         unix_time_secs,
         sync_state: sync_state.to_string(),
+        ponminter_halt_reason: crate::active_fluxnode()
+            .and_then(|id| id.pon_minter_halt_reason())
+            .map(str::to_owned),
         mempool_size,
         mempool_bytes,
         mempool_max_bytes,
@@ -1107,6 +1159,10 @@ pub fn snapshot_stats<S: KeyValueStore>(
         pon_sig_blocks: connect.pon_sig_blocks,
         payout_us: connect.payout_us,
         payout_blocks: connect.payout_blocks,
+        db_block_cache_bytes: db.as_ref().map(|db| db.block_cache_bytes),
+        db_block_cache_capacity_bytes: db.as_ref().map(|db| db.block_cache_capacity_bytes),
+        db_pinned_index_bytes: db.as_ref().map(|db| db.pinned_index_bytes),
+        db_pinned_filter_bytes: db.as_ref().map(|db| db.pinned_filter_bytes),
         db_write_buffer_bytes: db.as_ref().map(|db| db.write_buffer_bytes),
         db_max_write_buffer_bytes: db.as_ref().and_then(|db| db.max_write_buffer_bytes),
         db_journal_count: db.as_ref().map(|db| db.journal_count),
@@ -1129,7 +1185,9 @@ pub fn snapshot_stats<S: KeyValueStore>(
         db_address_delta_segments: db.as_ref().map(|db| db.address_delta_segments),
         db_address_delta_sealed_memtables: db.as_ref().map(|db| db.address_delta_sealed_memtables),
         db_header_index_segments: db.as_ref().map(|db| db.header_index_segments),
+        db_height_index_segments: db.as_ref().map(|db| db.height_index_segments),
         db_header_index_sealed_memtables: db.as_ref().map(|db| db.header_index_sealed_memtables),
+        db_height_index_sealed_memtables: db.as_ref().map(|db| db.height_index_sealed_memtables),
         process_rss_bytes,
         ibd_overlay_active: overlay.active,
         ibd_overlay_dirty_bytes: overlay.dirty_bytes as u64,
@@ -1164,22 +1222,9 @@ pub fn process_rss_bytes() -> Option<u64> {
     None
 }
 
-pub fn hash256_to_hex(hash: &Hash256) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in hash.iter().rev() {
-        out.push(hex_digit(byte >> 4));
-        out.push(hex_digit(byte & 0x0f));
-    }
-    out
-}
+pub use fluxd_primitives::hash::hash256_to_hex;
 
-fn hex_digit(value: u8) -> char {
-    match value {
-        0..=9 => (b'0' + value) as char,
-        _ => (b'a' + (value - 10)) as char,
-    }
-}
-
+#[cfg(any(feature = "operator", test))]
 fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -1197,6 +1242,7 @@ fn json_string(value: &str) -> String {
     out
 }
 
+#[cfg(any(feature = "operator", test))]
 fn json_i64_opt(value: Option<i64>) -> String {
     value
         .map(|value| value.to_string())
@@ -1206,6 +1252,84 @@ fn json_i64_opt(value: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_cache_usage_and_capacity_round_trip_independently_of_write_buffer() {
+        let snap = StatsSnapshot {
+            db_block_cache_bytes: Some(131072),
+            db_block_cache_capacity_bytes: Some(1048576),
+            db_height_index_sealed_memtables: Some(3),
+            db_height_index_segments: Some(77),
+            db_pinned_index_bytes: Some(7413),
+            db_pinned_filter_bytes: Some(2719),
+            db_write_buffer_bytes: Some(0),
+            ..Default::default()
+        };
+        let restored: StatsSnapshot = serde_json::from_str(&snap.to_json()).unwrap();
+        assert_eq!(restored.db_block_cache_bytes, Some(131072));
+        assert_eq!(restored.db_block_cache_capacity_bytes, Some(1048576));
+        assert_eq!(restored.db_height_index_sealed_memtables, Some(3));
+        assert_eq!(restored.db_height_index_segments, Some(77));
+        assert_eq!(restored.db_pinned_index_bytes, Some(7413));
+        assert_eq!(restored.db_pinned_filter_bytes, Some(2719));
+        assert_eq!(restored.db_write_buffer_bytes, Some(0));
+        let metrics = restored.to_prometheus();
+        for (key, value) in [
+            ("fluxd_db_block_cache_bytes{", "} 131072"),
+            ("fluxd_db_block_cache_capacity_bytes{", "} 1048576"),
+            ("fluxd_db_height_index_sealed_memtables{", "} 3"),
+            ("fluxd_db_height_index_segments{", "} 77"),
+            ("fluxd_db_pinned_index_bytes{", "} 7413"),
+            ("fluxd_db_pinned_filter_bytes{", "} 2719"),
+            ("fluxd_db_write_buffer_bytes{", "} 0"),
+        ] {
+            assert!(metrics
+                .lines()
+                .any(|row| row.starts_with(key) && row.ends_with(value)));
+        }
+        let mut old: serde_json::Value = serde_json::from_str(&snap.to_json()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        fields.remove("db_block_cache_bytes");
+        fields.remove("db_block_cache_capacity_bytes");
+        fields.remove("db_height_index_sealed_memtables");
+        fields.remove("db_height_index_segments");
+        fields.remove("db_pinned_index_bytes");
+        fields.remove("db_pinned_filter_bytes");
+        let old: StatsSnapshot = serde_json::from_value(old).unwrap();
+        let legacy = old.to_prometheus();
+        for key in [
+            "fluxd_db_block_cache_",
+            "fluxd_db_height_index_",
+            "fluxd_db_pinned_",
+        ] {
+            assert!(!legacy.contains(key));
+        }
+    }
+
+    #[test]
+    fn halted_minter_is_visible_in_json_and_metrics() {
+        let snap = StatsSnapshot {
+            ponminter_halt_reason: Some("slot reservation failed".into()),
+            ..Default::default()
+        };
+        let json = snap.to_json();
+        let restored: StatsSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.ponminter_halt_reason, snap.ponminter_halt_reason);
+        assert!(restored
+            .to_prometheus()
+            .lines()
+            .any(|row| row.starts_with("fluxd_ponminter_halted{") && row.ends_with("} 1")));
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("ponminter_halt_reason");
+        let restored: StatsSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(restored
+            .to_prometheus()
+            .lines()
+            .any(|row| row.starts_with("fluxd_ponminter_halted{") && row.ends_with("} 0")));
+    }
 
     #[test]
     fn stats_snapshot_omits_local_onion_from_public_json_and_preserves_serde_default() {

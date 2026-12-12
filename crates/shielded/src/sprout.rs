@@ -6,14 +6,13 @@ use ed25519_dalek::{Signer, SigningKey};
 use fluxd_consensus::money::MAX_MONEY;
 use fluxd_consensus::Hash256;
 use fluxd_primitives::transaction::{JoinSplit, SproutProof, ZC_NOTE_CIPHERTEXT_SIZE};
+use rand_10::{rand_core::UnwrapErr, rngs::SysRng};
 use rand_core::{OsRng, RngCore};
 use sha2::compress256;
 use sha2::digest::generic_array::GenericArray;
 use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::BufReader;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 #[allow(dead_code)]
@@ -30,6 +29,7 @@ const SHA256_IV: [u32; 8] = [
 pub enum SproutError {
     InvalidData(&'static str),
     Crypto(&'static str),
+    Parameters(String),
 }
 
 impl std::fmt::Display for SproutError {
@@ -37,48 +37,18 @@ impl std::fmt::Display for SproutError {
         match self {
             SproutError::InvalidData(msg) => write!(f, "{msg}"),
             SproutError::Crypto(msg) => write!(f, "{msg}"),
+            SproutError::Parameters(msg) => f.write_str(msg),
         }
     }
 }
 
 impl std::error::Error for SproutError {}
 
-struct SproutProvingKeyState {
-    params_path: PathBuf,
-    proving_key: Arc<bellman::groth16::Parameters<Bls12>>,
-}
-
-static SPROUT_PROVING_KEY_STATE: OnceLock<Result<SproutProvingKeyState, &'static str>> =
-    OnceLock::new();
-
 pub fn sprout_proving_key(
     params_path: &Path,
-) -> Result<Arc<bellman::groth16::Parameters<Bls12>>, SproutError> {
-    let state = SPROUT_PROVING_KEY_STATE.get_or_init(|| {
-        let file = File::open(params_path).map_err(|_| "failed to open Sprout proving params")?;
-        let mut reader = BufReader::with_capacity(1024 * 1024, file);
-        let proving_key = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            bellman::groth16::Parameters::<Bls12>::read(&mut reader, false)
-        }))
-        .map_err(|_| "failed to parse Sprout proving params")?
-        .map_err(|_| "failed to parse Sprout proving params")?;
-        Ok(SproutProvingKeyState {
-            params_path: params_path.to_path_buf(),
-            proving_key: Arc::new(proving_key),
-        })
-    });
-
-    match state {
-        Ok(state) => {
-            if state.params_path != params_path {
-                return Err(SproutError::InvalidData(
-                    "sprout proving key initialized with different params path",
-                ));
-            }
-            Ok(Arc::clone(&state.proving_key))
-        }
-        Err(err) => Err(SproutError::Crypto(err)),
-    }
+) -> Result<Arc<groth16::Parameters<Bls12>>, SproutError> {
+    crate::params::sprout_prover(params_path)
+        .map_err(|err| SproutError::Parameters(err.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,7 +469,7 @@ pub fn joinsplit_hsig(
 }
 
 pub fn prove_joinsplit(
-    proving_key: &bellman::groth16::Parameters<Bls12>,
+    proving_key: &groth16::Parameters<Bls12>,
     rt: Hash256,
     join_split_pub_key: [u8; 32],
     inputs: [SproutJoinSplitInput; 2],
@@ -600,6 +570,7 @@ pub fn prove_joinsplit(
     }
 
     let proof = zcash_proofs::sprout::create_proof(
+        UnwrapErr(SysRng),
         phi,
         rt,
         h_sig,

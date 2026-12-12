@@ -9,6 +9,7 @@ pub mod filemeta;
 pub mod flatfiles;
 pub mod gcs_filter;
 pub mod index;
+pub mod index_readiness;
 pub mod metrics;
 mod shielded;
 pub mod snapshot;

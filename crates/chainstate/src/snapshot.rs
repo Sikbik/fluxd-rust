@@ -1,4 +1,4 @@
-//! Engine-independent, streaming, checksummed fast-sync state snapshots (`FLUXSNAP` v1).
+//! Engine-independent, streaming, checksummed fast-sync state snapshots (`FLUXSNAP` v2, reads v1).
 //!
 //! Exports a point-in-time consistent view (`KeyValueStore::snapshot()`) of all consensus state
 //! needed for immediate tip sync without replaying historical blocks:
@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 use crate::state::{ChainState, ChainStateError};
 
 pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FLUXSNAP";
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+/// V2 permits per-coin transaction version suffixes. V1 imports remain supported.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
 pub const META_SNAPSHOT_IMPORTED_HEIGHT_KEY: &[u8] = b"snapshot_imported_height";
 const META_SNAPSHOT_IMPORTED_HASH_KEY: &[u8] = b"snapshot_imported_hash";
 pub const META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY: &[u8] = b"snapshot_import_in_progress";
@@ -68,6 +69,7 @@ const META_SECTION_TAG: u8 = 12;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotSummary {
+    pub migrated_genesis: bool,
     pub network: Network,
     pub height: i32,
     pub block_hash: Hash256,
@@ -1034,6 +1036,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let (checksum, file_sha256) = hw.finalize_and_write_checksum()?;
 
         Ok(SnapshotSummary {
+            migrated_genesis: false,
             network,
             height: tip_entry.height,
             block_hash: tip_hash,
@@ -1125,6 +1128,8 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut finalize_batch = WriteBatch::new();
         finalize_batch.put(Column::Meta, META_BEST_HEADER_KEY, summary.block_hash);
         finalize_batch.put(Column::Meta, META_BEST_BLOCK_KEY, summary.block_hash);
+        // Snapshots contain no optional index history, even at a matching tip.
+        finalize_batch.delete(Column::Meta, crate::index_readiness::COVERAGE_KEY);
         finalize_batch.put(
             Column::Meta,
             META_SNAPSHOT_IMPORTED_HASH_KEY,
@@ -1167,9 +1172,9 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         let version = hr.read_u32()?;
-        if version != SNAPSHOT_FORMAT_VERSION {
+        if !(1..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
             return Err(SnapshotError::InvalidFormat(format!(
-                "unsupported snapshot format version {version} (expected {SNAPSHOT_FORMAT_VERSION})"
+                "unsupported snapshot format version {version} (expected 1 through {SNAPSHOT_FORMAT_VERSION})"
             )));
         }
 
@@ -1269,6 +1274,20 @@ impl<S: KeyValueStore> ChainState<S> {
                 val_buf.resize(val_len, 0);
                 hr.read_hashed(&mut val_buf)?;
 
+                if column == Column::Utxo {
+                    let canonical =
+                        crate::utxo::UtxoEntry::consensus_bytes(&val_buf).map_err(|e| {
+                            SnapshotError::Corrupt(format!("invalid snapshot coin: {e}"))
+                        })?;
+                    if key_len != crate::utxo::OUTPOINT_KEY_LEN
+                        || (version == 1 && canonical.len() != val_len)
+                    {
+                        return Err(SnapshotError::Corrupt(
+                            "invalid outpoint or v1 coin encoding".into(),
+                        ));
+                    }
+                }
+
                 // Strict allowlist for section 12 (Column::Meta): reject any key outside
                 // SNAPSHOT_META_KEYS and reject duplicate keys so snapshots cannot inject
                 // tip pointers, import markers, flatfile cursors, or ambiguous metadata.
@@ -1359,8 +1378,17 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         verify_imported_header_chain(self, params, tip_hash, tip_height, tip_chainwork)?;
+        // The supplied checksum still covers the original wire bytes. Normalize
+        // the old genesis row while the import is durably marked incomplete.
+        let migrated_genesis = self.migrate_genesis_utxo()?;
+        if migrated_genesis {
+            utxo_records = utxo_records
+                .checked_sub(1)
+                .ok_or_else(|| SnapshotError::Corrupt("invalid genesis coin count".to_string()))?;
+        }
 
         Ok(SnapshotSummary {
+            migrated_genesis,
             network: expected_network,
             height: tip_height,
             block_hash: tip_hash,
@@ -1387,7 +1415,7 @@ impl<S: KeyValueStore> ChainState<S> {
             ));
         }
         let version = hr.read_u32()?;
-        if version != SNAPSHOT_FORMAT_VERSION {
+        if !(1..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
             return Err(SnapshotError::InvalidFormat(format!(
                 "unsupported snapshot format version {version}"
             )));
@@ -1618,6 +1646,35 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_v1_coins_remain_readable_after_upgrade() {
+        let (src, params, _, _dir) = setup_chain_with_blocks();
+        let mut batch = WriteBatch::new();
+        for (key, value) in src.store().scan_prefix(Column::Utxo, &[]).unwrap() {
+            let v1 = crate::utxo::UtxoEntry::consensus_bytes(&value).unwrap();
+            batch.put(Column::Utxo, key, v1);
+        }
+        src.commit_batch(batch).unwrap();
+        let mut bytes = Vec::new();
+        src.export_snapshot(Network::Regtest, &mut bytes).unwrap();
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let end = bytes.len() - 32;
+        let digest = Sha256::digest(Sha256::digest(&bytes[..end]));
+        bytes[end..].copy_from_slice(&digest);
+
+        let dir = tempfile::tempdir().unwrap();
+        let dst = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dir.path(), 1024 * 1024).unwrap(),
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 1024 * 1024).unwrap(),
+        );
+        let summary = dst
+            .import_snapshot_unverified(&params, bytes.as_slice())
+            .unwrap();
+        assert_eq!(summary.utxo_records, 2);
+        assert_eq!(dst.utxo_set_info().unwrap().txouts, 2);
+    }
+
+    #[test]
     fn snapshot_roundtrip_preserves_state_and_allows_connecting_next_block() {
         let (src, params, block1, _src_dir) = setup_chain_with_blocks();
         let mut buf = Vec::new();
@@ -1639,6 +1696,17 @@ mod tests {
             FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).expect("dst undo");
         let dst = ChainState::new(dst_store, dst_blocks, dst_undo);
 
+        // Even a leftover marker for this exact tip cannot authenticate indexes
+        // on a database populated by the snapshot.
+        use crate::index_readiness::{IndexCoverage, COVERAGE_KEY};
+        let marker = src
+            .store()
+            .get(Column::Meta, COVERAGE_KEY)
+            .unwrap()
+            .unwrap();
+        dst.store()
+            .put(Column::Meta, COVERAGE_KEY, &marker)
+            .unwrap();
         let imported = dst
             .import_snapshot_with_params(
                 &params,
@@ -1646,6 +1714,12 @@ mod tests {
                 &format_sha256_hex(&exported.file_sha256),
             )
             .expect("import snapshot");
+        assert_eq!(dst.active_indexes().unwrap(), IndexCoverage::default());
+        assert!(dst
+            .store()
+            .get(Column::Meta, COVERAGE_KEY)
+            .unwrap()
+            .is_none());
         assert_eq!(imported, exported);
         dst.recover_flatfiles_on_startup()
             .expect("snapshot base has no local block files");
@@ -1743,6 +1817,7 @@ mod tests {
             .expect("connect2 on imported snapshot");
         dst.commit_batch(conn2).expect("commit2");
 
+        assert_eq!(dst.active_indexes().unwrap(), IndexCoverage::default());
         let tip2 = dst.best_block().expect("tip2").unwrap();
         assert_eq!(tip2.height, 2);
         assert_eq!(tip2.hash, block2.header.hash());
@@ -2979,7 +3054,14 @@ mod tests {
 
         // 5 UTXO rows * 8 MiB = 40 MiB total (> IMPORT_BATCH_MAX_BYTES = 32 MiB, while count 5 <<
         // IMPORT_BATCH_RECORDS = 10_000), forcing at least 2 separate UTXO write batches.
-        let big_val = vec![0xab; 8 * 1024 * 1024];
+        let big_val = crate::utxo::UtxoEntry {
+            value: 0,
+            height: 1,
+            is_coinbase: false,
+            tx_version: Some(1),
+            script_pubkey: vec![0xab; 8 * 1024 * 1024],
+        }
+        .encode();
         let mut sections: Vec<(u8, Vec<(Vec<u8>, Vec<u8>)>)> = SNAPSHOT_COLUMNS
             .iter()
             .map(|&(tag, col)| {

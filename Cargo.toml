@@ -1,21 +1,29 @@
 [workspace]
 members = [
   "crates/chainstate",
+  "crates/cold",
   "crates/consensus",
+  "crates/crypto",
   "crates/fluxnode",
+  "crates/lightserver",
   "crates/log",
   "crates/node",
+  "crates/p2p",
   "crates/pon",
   "crates/pow",
   "crates/primitives",
-  "crates/shielded",
+  "crates/rpc",
   "crates/script",
+  "crates/shielded",
   "crates/storage",
+  "crates/tui",
+  "crates/vaults",
+  "crates/wallet",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -23,34 +31,35 @@ rust-version = "1.90"
 
 [workspace.dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 bech32 = "0.11"
-bellman = { version = "0.14", default-features = false, features = ["groth16"] }
+bellman = { version = "0.15", default-features = false }
 blake2b_simd = "1.0"
-bls12_381 = "0.8"
+bls12_381 = "0.9"
+bs58 = { version = "0.5", default-features = false, features = ["alloc", "check"] }
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 crossbeam-channel = "0.5"
 crossterm = { version = "0.29", default-features = false, features = ["events"] }
-# Pinned to 2.x until zcash_primitives migrates off digest 0.11.0-pre.9;
-# .cargo/config.toml enforces curve25519_dalek_backend="serial" to disable
-# the vulnerable AVX-512 path (RUSTSEC-2026-0620).
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast", "zeroize"] }
 fjall = "3.1"
-group = "0.13"
-incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
-jubjub = "0.10"
+groth16 = { version = "0.2.2", default-features = false }
+group = "0.14"
+incrementalmerkletree = { version = "0.9", features = ["legacy-api"] }
+jubjub = "0.11"
 minreq = { version = "3.0.0", default-features = false, features = ["https"] }
 primitive-types = { version = "0.14", default-features = false, features = ["std"] }
 qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
-rand_chacha = "0.3"
+rand_10 = { package = "rand", version = "0.10", default-features = false, features = ["sys_rng"] }
 rand_core = "0.6"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rayon = "1.10"
-redjubjub = { version = "0.8", default-features = false, features = ["std"] }
+redjubjub = { version = "0.9", default-features = false, features = ["std"] }
 ripemd = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-sapling-crypto = "0.5"
+sapling-crypto = "0.9"
 secp256k1 = "0.29"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -59,18 +68,45 @@ sha2 = "0.10"
 smallvec = { version = "1.15", features = ["const_generics"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-transparent = { package = "zcash_transparent", version = "0.6.3", default-features = false, features = ["std"] }
+transparent = { package = "zcash_transparent", version = "0.11", default-features = false, features = ["std"] }
 webpki-roots = "1"
-x25519-dalek = { version = "2.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize", "static_secrets"] }
-zcash_note_encryption = "0.4"
-zcash_primitives = { version = "0.26", default-features = false, features = ["std"] }
-zcash_proofs = { version = "0.26", default-features = false }
-zcash_protocol = { version = "0.7.2", default-features = false, features = ["std"] }
+x25519-dalek = { version = "3", default-features = false, features = ["precomputed-tables", "zeroize", "static_secrets"] }
+zcash_note_encryption = "0.5.1"
+zcash_primitives = { version = "0.31.1", default-features = false, features = ["std"] }
+zcash_proofs = { version = "0.31", default-features = false }
+zcash_protocol = { version = "0.11", default-features = false, features = ["std"] }
 zeroize = "1.8"
-zip32 = "0.2"
+zip32 = "0.3"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Fail closed on poisoned state in release daemons. Keep third-party arithmetic unchanged.
+panic = "abort"
+
+[profile.release.package.fluxd-chainstate]
+overflow-checks = true
+
+[profile.release.package.fluxd-consensus]
+overflow-checks = true
+
+[profile.release.package.fluxd-fluxnode]
+overflow-checks = true
+
+[profile.release.package.fluxd-pon]
+overflow-checks = true
+
+[profile.release.package.fluxd-pow]
+overflow-checks = true
+
+[profile.release.package.fluxd-primitives]
+overflow-checks = true
+
+[profile.release.package.fluxd-script]
+overflow-checks = true
+
+[profile.release.package.fluxd-shielded]
+overflow-checks = true
