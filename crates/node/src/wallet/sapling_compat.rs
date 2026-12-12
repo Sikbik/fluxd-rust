@@ -61,3 +61,78 @@ fn old_sapling_notes_recover_the_same_address_memo_and_nullifier() {
         assert_eq!(record.rseed, Some(expected_seed));
     }
 }
+
+// v17 regtest archive from 67e5290. Three wallet notes sit between two
+// filler leaves. The archive holds only viewing keys and scan state.
+#[test]
+fn legacy_wallet_preserves_sapling_witnesses_when_keys_are_imported() {
+    use base64::Engine;
+    use sapling_crypto::value::NoteValue;
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("sapling_legacy_wallet.json")).unwrap();
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(fixture["v17_watch_only"].as_str().unwrap())
+        .unwrap();
+    let root: [u8; 32] = bytes(&fixture["root"]);
+    let addresses: [[u8; 43]; 3] = std::array::from_fn(|i| bytes(&fixture["addresses"][i]));
+    let dir = tempfile::tempdir().unwrap();
+    write_private_file_new(&dir.path().join(WALLET_FILE_NAME), &raw).unwrap();
+    let open = || Wallet::load_or_create(dir.path(), Network::Regtest).unwrap();
+    let check = |w: &Wallet| {
+        assert_eq!(w.sapling_scan_height(), 101);
+        assert_eq!(w.sapling_next_position, 5);
+        assert_eq!(w.sapling_tree.size(), 5);
+        assert_eq!(w.sapling_tree.root().to_bytes(), root);
+        assert_eq!(w.sapling_note_count(), 3);
+        assert_eq!(w.sapling_witnesses.len(), 3);
+        for (i, (id, record)) in w.sapling_notes.iter().enumerate() {
+            let value = [1_234_567, 2_345_678, 3_456_789][i];
+            assert_eq!(record.address, addresses[i]);
+            assert_eq!(record.value, value);
+            assert_eq!(record.position, i as u64 + 1);
+            let recipient = PaymentAddress::from_bytes(&record.address).unwrap();
+            let note = recipient.create_note(
+                NoteValue::from_raw(value as u64),
+                record.rseed.unwrap().to_rseed().unwrap(),
+            );
+            let path = w.sapling_witnesses[id].path().unwrap();
+            assert_eq!(u64::from(path.position()), record.position);
+            assert_eq!(
+                path.root(SaplingNode::from_cmu(&note.cmu())).to_bytes(),
+                root
+            );
+            let key = w
+                .sapling_extfvk_for_address(&record.address)
+                .unwrap()
+                .unwrap();
+            let view = sapling_crypto::zip32::ExtendedFullViewingKey::read(&key[..]).unwrap();
+            assert_eq!(
+                note.nf(view.fvk().vk.nk(), record.position).0,
+                record.nullifier
+            );
+        }
+    };
+
+    let mut wallet = open();
+    assert_eq!(wallet.sapling_viewing_addresses_bytes().unwrap(), addresses);
+    assert!(wallet.sapling_addresses_bytes().unwrap().is_empty());
+    check(&wallet);
+
+    let phrase = "abandon ".repeat(23) + "art";
+    let hd = HdMasterSeed::from_mnemonic(&phrase, "").unwrap();
+    let imported = ExtendedSpendingKey::master(&[42; 32]).unwrap();
+    assert!(wallet
+        .import_sapling_extsk(*hd.derive_sapling_extsk(0).unwrap())
+        .unwrap());
+    assert!(wallet.import_sapling_extsk(imported.to_bytes()).unwrap());
+    drop(wallet);
+
+    let reloaded = open();
+    assert_eq!(reloaded.sapling_addresses_bytes().unwrap(), addresses[..2]);
+    assert_eq!(
+        reloaded.sapling_viewing_addresses_bytes().unwrap(),
+        addresses[2..]
+    );
+    check(&reloaded);
+}
