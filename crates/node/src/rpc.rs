@@ -9946,7 +9946,10 @@ fn zsendmany_execute<S: fluxd_storage::KeyValueStore>(
         orchard_padding: BundlePadding::DEFAULT,
         ironwood_padding: BundlePadding::DEFAULT,
     };
-    let mut builder = ZcashTxBuilder::new(params, target_height, build_config);
+    // Preserve the Flux wallet's historical expiry even if the upstream
+    // builder changes its network-dependent default.
+    let mut builder = ZcashTxBuilder::new(params, target_height, build_config)
+        .with_expiry_height(target_height + 40);
 
     for candidate in &selected {
         let cached_note = candidate
@@ -33648,9 +33651,11 @@ mod tests {
             .expect("transparent addr");
 
         let fee = 10_000;
+        // Leave nonzero change so the same proof also exercises Flux note encoding.
+        let change = 123_456;
         let recipients = vec![ZSendRecipient {
             dest: ZSendDest::Transparent(dest),
-            amount: value - fee,
+            amount: value - fee - change,
         }];
 
         let txid = zsendmany_execute(
@@ -33671,7 +33676,33 @@ mod tests {
         )
         .expect("zsendmany execute");
 
-        assert!(mempool.lock().expect("mempool lock").contains(&txid));
+        let tx = mempool
+            .lock()
+            .expect("mempool lock")
+            .get(&txid)
+            .expect("verified wallet spend")
+            .tx
+            .clone();
+        assert_eq!(tx.expiry_height, (height + 1 + 40) as u32);
+        let key = wallet
+            .lock()
+            .unwrap()
+            .sapling_extsk_for_address(&from_bytes)
+            .unwrap()
+            .unwrap();
+        let sk = sapling_crypto::zip32::ExtendedSpendingKey::from_bytes(&key)
+            .ok()
+            .unwrap();
+        let fvk = sk.to_diversifiable_full_viewing_key();
+        let ivk = PreparedIncomingViewingKey::new(&fvk.fvk().vk.ivk());
+        let (note, address, _) = tx
+            .shielded_outputs
+            .iter()
+            .find_map(|output| decrypt_sapling_note(&ivk, output))
+            .expect("recover change");
+        assert_eq!(address.to_bytes(), from_bytes);
+        assert_eq!(note.value().inner(), change as u64);
+        assert!(matches!(note.rseed(), Rseed::BeforeZip212(_)));
         assert!(chainstate
             .tx_location(&shield_txid)
             .expect("tx index read")

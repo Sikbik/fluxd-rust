@@ -13,10 +13,12 @@ Registry status can change. Review the audit job on every candidate.
 | `RUSTSEC-2023-0089`, `RUSTSEC-2026-0574` through `RUSTSEC-2026-0582` | The graph no longer contains the FROST packages that brought in `atomic-polyfill` and `heapless`. |
 | Previously yanked versions | Removed `core2 0.3.3`, updated `halo2_gadgets` from 0.3.1 to 0.6.0 and `orchard` from 0.11.0 to 0.16.0. |
 
-The shielded transaction builder and proof libraries require newer randomness
-and signing dependencies. The node retains its own `rand 0.8` and
-`secp256k1 0.29` interfaces alongside those versions. Review duplicate
-packages with `cargo tree --workspace --locked --duplicates` at each upgrade.
+The shielded transaction builder and proof libraries require newer randomness,
+encryption and signing dependencies. The node retains its `rand 0.8`,
+`chacha20poly1305 0.10` and `secp256k1 0.29` interfaces alongside those versions.
+Review duplicate packages with `cargo tree --workspace --locked --duplicates` at
+each upgrade. A custom `RUSTFLAGS` setting can replace the serial backend flag.
+Run the release backend check with the flags you intend to ship.
 
 ## Compatibility checks
 
