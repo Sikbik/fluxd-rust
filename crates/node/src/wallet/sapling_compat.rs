@@ -246,6 +246,14 @@ fn sapling_hd_materialization_promotes_watched_account_before_issuing() {
         assert_eq!(wallet.sapling_viewing_keys.len(), 1);
         assert_eq!(wallet.sapling_viewing_keys[0].extfvk, separate);
         assert_eq!(wallet.sapling_keys[0].extfvk, view);
+        assert_eq!(
+            wallet
+                .sapling_keys
+                .iter()
+                .filter(|k| k.extfvk == view)
+                .count(),
+            1
+        );
         assert!(wallet
             .sapling_addresses_bytes()
             .unwrap()
@@ -253,6 +261,63 @@ fn sapling_hd_materialization_promotes_watched_account_before_issuing() {
         let following = wallet.generate_new_sapling_address_bytes().unwrap();
         assert_ne!(following, next);
         assert!(!issued.contains(&following));
+    }
+}
+
+#[test]
+fn sapling_hd_activation_keeps_the_larger_issued_range() {
+    // 257 starts with 0x01 and 512 with 0x00 in the on-disk representation.
+    // Both paths must compare their numeric positions across a byte carry.
+    for (spending, watching) in [(257u32, 512u32), (512, 257)] {
+        for import_unrelated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || Wallet::load_or_create(dir.path(), Network::Regtest).unwrap();
+            let mut wallet = open();
+            let other = wallet
+                .hd_seed
+                .as_ref()
+                .unwrap()
+                .derive_sapling_extsk(1)
+                .unwrap();
+            wallet.generate_new_sapling_address_bytes().unwrap();
+            let view = wallet.sapling_keys[0].extfvk;
+            let dfvk = sapling_crypto::zip32::ExtendedFullViewingKey::read(view.as_slice())
+                .unwrap()
+                .to_diversifiable_full_viewing_key();
+            wallet.sapling_keys[0].next_diversifier_index =
+                *DiversifierIndex::from(spending).as_bytes();
+            assert!(wallet.import_sapling_extfvk(view).unwrap());
+            wallet.sapling_viewing_keys[0].next_diversifier_index =
+                *DiversifierIndex::from(watching).as_bytes();
+            wallet.save().unwrap();
+            drop(wallet);
+            let mut wallet = open();
+            let stop = DiversifierIndex::from(spending.max(watching));
+            if import_unrelated {
+                assert!(wallet.import_sapling_extsk(*other).unwrap());
+                drop(wallet);
+                wallet = open();
+                assert_eq!(
+                    wallet.sapling_keys[0].next_diversifier_index,
+                    *stop.as_bytes()
+                );
+            }
+            let next = wallet.generate_new_sapling_address_bytes().unwrap();
+            assert_eq!(next, dfvk.find_address(stop).unwrap().1.to_bytes());
+            drop(wallet);
+            let wallet = open();
+            assert!(wallet.sapling_viewing_keys.is_empty());
+            assert_eq!(wallet.sapling_keys[0].extfvk, view);
+            assert_eq!(
+                wallet
+                    .sapling_keys
+                    .iter()
+                    .filter(|k| k.extfvk == view)
+                    .count(),
+                1
+            );
+            assert!(DiversifierIndex::from(wallet.sapling_keys[0].next_diversifier_index) > stop);
+        }
     }
 }
 
