@@ -472,7 +472,7 @@ pub fn estimate_seconds_for_blocks(
 ) -> u64 {
     let pow_spacing = u64::try_from(consensus.pow_target_spacing.max(1)).unwrap_or(120);
     let pon_spacing = u64::try_from(consensus.pon_target_spacing.max(1)).unwrap_or(30);
-    if network_upgrade_active(tip_height, &consensus.upgrades, UpgradeIndex::Pon) {
+    if consensus.pon_blocks_active(tip_height) {
         return est_blocks.saturating_mul(pon_spacing);
     }
     let pon_activation = consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
@@ -2510,6 +2510,13 @@ mod tests {
     use fluxd_storage::{Column, WriteBatch};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn regtest_pon_eta_uses_the_active_block_spacing() {
+        let mut params = fluxd_consensus::params::chain_params(Network::Regtest);
+        params.consensus.regtest_pon = true;
+        assert_eq!(estimate_seconds_for_blocks(1, 10, &params.consensus), 300);
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
