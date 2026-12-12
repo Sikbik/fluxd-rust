@@ -227,9 +227,12 @@ impl FjallOptions {
     fn keyspace_options(&self, column: Column) -> KeyspaceCreateOptions {
         let options = KeyspaceCreateOptions::default()
             .max_memtable_size(self.effective_memtable_size(column));
-        if column == Column::Utxo {
+        if matches!(
+            column,
+            Column::Utxo | Column::HeaderIndex | Column::HeightIndex
+        ) {
             // A full filter or index can exceed one cache shard and be reread on
-            // each lookup. Pin these blocks outside the cache only for UTXOs.
+            // each lookup. Keep metadata for the three hot lookup paths resident.
             // Fjall keeps the original policy when reopening an existing keyspace.
             options
                 .filter_block_pinning_policy(PinningPolicy::all(true))
@@ -685,12 +688,15 @@ mod tests {
     }
 
     #[test]
-    fn pinning_is_specific_to_new_utxo_keyspaces() {
+    fn pinning_is_specific_to_new_coin_header_and_height_keyspaces() {
         let defaults = KeyspaceCreateOptions::default();
         let options = FjallOptions::default();
         for column in Column::ALL {
             let ks = options.keyspace_options(column);
-            if column == Column::Utxo {
+            if matches!(
+                column,
+                Column::Utxo | Column::HeaderIndex | Column::HeightIndex
+            ) {
                 assert_eq!(ks.filter_block_pinning_policy, PinningPolicy::all(true));
                 assert_eq!(ks.index_block_pinning_policy, PinningPolicy::all(true));
             } else {
@@ -709,59 +715,71 @@ mod tests {
     }
 
     #[test]
-    fn reopening_preserves_utxo_records_and_original_read_policy() {
+    fn reopening_preserves_records_and_original_read_policy() {
+        let columns = [Column::Utxo, Column::HeaderIndex, Column::HeightIndex];
         for legacy in [false, true] {
-            let dir = temp_store_dir("utxo_pinning");
-            let expected = if legacy {
-                KeyspaceCreateOptions::default()
-            } else {
-                FjallOptions::default().keyspace_options(Column::Utxo)
-            };
+            let dir = temp_store_dir("lookup_pinning");
             if legacy {
                 let db = Database::builder(&dir).open().unwrap();
-                let ks = db
-                    .keyspace(Column::Utxo.as_str(), KeyspaceCreateOptions::default)
-                    .unwrap();
-                ks.insert([1; 36], b"coin").unwrap();
-                ks.rotate_memtable_and_wait().unwrap();
+                for column in columns {
+                    let ks = db
+                        .keyspace(column.as_str(), KeyspaceCreateOptions::default)
+                        .unwrap();
+                    ks.insert(b"first", column.as_str().as_bytes()).unwrap();
+                    ks.rotate_memtable_and_wait().unwrap();
+                }
                 db.persist(PersistMode::SyncAll).unwrap();
             } else {
                 let store = FjallStore::open(&dir).unwrap();
-                store.put(Column::Utxo, &[1; 36], b"coin").unwrap();
-                store
-                    .keyspace(Column::Utxo)
-                    .unwrap()
-                    .rotate_memtable_and_wait()
-                    .unwrap();
+                for column in columns {
+                    store
+                        .put(column, b"first", column.as_str().as_bytes())
+                        .unwrap();
+                    store
+                        .keyspace(column)
+                        .unwrap()
+                        .rotate_memtable_and_wait()
+                        .unwrap();
+                }
             }
 
             // Exercise real tables on disk, including one created after upgrading.
             // Legacy pinning depends on the table level, which compaction can change.
             for upgraded in [false, true] {
                 let store = FjallStore::open(&dir).unwrap();
-                let ks = store.keyspace(Column::Utxo).unwrap();
-                assert_eq!(
-                    ks.config.filter_block_pinning_policy,
-                    expected.filter_block_pinning_policy
-                );
-                assert_eq!(
-                    ks.config.index_block_pinning_policy,
-                    expected.index_block_pinning_policy
-                );
-                assert!(ks.tree.table_count() > 0);
-                assert!(ks.tree.filter_size() > 0);
-                if !legacy {
-                    assert!(ks.tree.pinned_filter_size() > 0);
-                    assert!(ks.tree.pinned_block_index_size() > 0);
-                }
-                assert_eq!(store.get(Column::Utxo, &[1; 36]).unwrap().unwrap(), b"coin");
-                assert_eq!(
-                    store.get(Column::Utxo, &[2; 36]).unwrap(),
-                    upgraded.then(|| b"later".to_vec())
-                );
-                if !upgraded {
-                    store.put(Column::Utxo, &[2; 36], b"later").unwrap();
-                    ks.rotate_memtable_and_wait().unwrap();
+                for column in columns {
+                    let expected = if legacy {
+                        KeyspaceCreateOptions::default()
+                    } else {
+                        FjallOptions::default().keyspace_options(column)
+                    };
+                    let ks = store.keyspace(column).unwrap();
+                    assert_eq!(
+                        ks.config.filter_block_pinning_policy,
+                        expected.filter_block_pinning_policy
+                    );
+                    assert_eq!(
+                        ks.config.index_block_pinning_policy,
+                        expected.index_block_pinning_policy
+                    );
+                    assert!(ks.tree.table_count() > 0);
+                    assert!(ks.tree.filter_size() > 0);
+                    if !legacy {
+                        assert!(ks.tree.pinned_filter_size() > 0);
+                        assert!(ks.tree.pinned_block_index_size() > 0);
+                    }
+                    assert_eq!(
+                        store.get(column, b"first").unwrap().unwrap(),
+                        column.as_str().as_bytes()
+                    );
+                    assert_eq!(
+                        store.get(column, b"next").unwrap(),
+                        upgraded.then(|| b"later".to_vec())
+                    );
+                    if !upgraded {
+                        store.put(column, b"next", b"later").unwrap();
+                        ks.rotate_memtable_and_wait().unwrap();
+                    }
                 }
             }
             std::fs::remove_dir_all(dir).unwrap();

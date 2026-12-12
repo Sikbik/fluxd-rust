@@ -16,7 +16,7 @@ The genesis block remains queryable. Its coinbase is excluded from the spendable
 
 Keep durable writes enabled. During IBD the node coalesces changes into batches. A block seen in memory can be newer than the last durable batch. Block and undo data must reach storage before the batch that references them. A failed flush can halt publication and trigger shutdown. Preserve the log and check disk space, filesystem health, permissions and the data directory before restarting. A process restart test does not measure power-loss guarantees of the underlying storage.
 
-New databases keep UTXO filters and indexes in memory outside the read cache. Existing databases retain their previous settings. See [Fjall tuning](CONFIGURATION.md#fjall-tuning).
+New databases keep UTXO, header and height lookup tables in memory outside the read cache. Existing databases retain their previous settings. See [Fjall tuning](CONFIGURATION.md#fjall-tuning).
 
 ### Optional indexes
 
