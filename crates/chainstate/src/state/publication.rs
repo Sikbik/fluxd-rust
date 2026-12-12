@@ -6,25 +6,74 @@
 use super::*;
 use std::sync::MutexGuard;
 
-/// Only a prepared block retains the roots computed during connection.
-/// Returning a mutable batch drops them. Always match the final metadata
-/// bytes, even if another write to the same key was appended internally.
+/// Hold on to the already validated tree only while preparing an immutable
+/// publication. Mutable batches and dry runs can move the bytes straight in.
+pub(super) struct TreeUpdate<T> {
+    tree: T,
+    bytes: Vec<u8>,
+    root: Option<Hash256>,
+}
+
+impl<T> TreeUpdate<T> {
+    pub(super) fn stage(
+        batch: &mut WriteBatch,
+        key: &[u8],
+        mode: ConnectMode,
+        tree: T,
+        bytes: Vec<u8>,
+        root: Hash256,
+    ) -> Option<Box<Self>> {
+        if mode != ConnectMode::Prepared {
+            batch.put(Column::Meta, key, bytes);
+            return None;
+        }
+        batch.put(Column::Meta, key, bytes.as_slice());
+        Some(Box::new(Self {
+            tree,
+            bytes,
+            root: Some(root),
+        }))
+    }
+
+    // Every metadata put must be valid, including earlier puts to a key
+    // overwritten later in the batch. Matching bytes can be consumed once.
+    fn read(
+        prepared: &mut Option<Box<Self>>,
+        bytes: &[u8],
+        decode: fn(&[u8]) -> std::io::Result<T>,
+        invalid: &'static str,
+    ) -> Result<Self, ChainStateError> {
+        if let Some(update) = prepared.take_if(|value| value.bytes == bytes) {
+            return Ok(*update);
+        }
+        Ok(Self {
+            tree: decode(bytes).map_err(|_| ChainStateError::CorruptIndex(invalid))?,
+            bytes: bytes.to_vec(),
+            root: None,
+        })
+    }
+}
+
+#[derive(Default)]
+struct PreparedTrees {
+    sprout: Option<Box<TreeUpdate<SproutTree>>>,
+    sapling: Option<Box<TreeUpdate<SaplingTree>>>,
+}
+
 pub(super) struct Publication {
     batch: WriteBatch,
-    sprout: Option<(Vec<u8>, Hash256)>,
-    sapling: Option<(Vec<u8>, Hash256)>,
+    trees: PreparedTrees,
 }
 
 impl Publication {
     pub(super) fn connected(
         batch: WriteBatch,
-        sprout: Option<(Vec<u8>, Hash256)>,
-        sapling: Option<(Vec<u8>, Hash256)>,
+        sprout: Option<Box<TreeUpdate<SproutTree>>>,
+        sapling: Option<Box<TreeUpdate<SaplingTree>>>,
     ) -> Self {
         Self {
             batch,
-            sprout,
-            sapling,
+            trees: PreparedTrees { sprout, sapling },
         }
     }
 
@@ -37,8 +86,7 @@ impl From<WriteBatch> for Publication {
     fn from(batch: WriteBatch) -> Self {
         Self {
             batch,
-            sprout: None,
-            sapling: None,
+            trees: PreparedTrees::default(),
         }
     }
 }
@@ -176,8 +224,8 @@ impl<S: KeyValueStore> ChainState<S> {
 
     // Called under commit_lock. Decode fallible cache inputs before the write.
     fn commit_batch_inner(&self, publication: Publication) -> Result<(), ChainStateError> {
-        let batch = &publication.batch;
-        let updates = CacheUpdates::prepare(batch)?;
+        let Publication { batch, trees } = publication;
+        let updates = CacheUpdates::prepare(&batch, trees)?;
         assert!(
             !(self.header_cache.is_poisoned()
                 || self.utxo_cache.is_poisoned()
@@ -190,7 +238,7 @@ impl<S: KeyValueStore> ChainState<S> {
             "poisoned chainstate cache, restart required"
         );
         self.commit_gen.fetch_add(1, AtomicOrdering::AcqRel);
-        if let Err(error) = self.store.write_batch(batch) {
+        if let Err(error) = self.store.write_batch(&batch) {
             // A backend may report an error after accepting a batch. Discard
             // derived data in either case, then allow a fresh read and retry.
             self.discard_caches();
@@ -198,7 +246,7 @@ impl<S: KeyValueStore> ChainState<S> {
             return Err(error.into());
         }
 
-        self.publish_updates(updates, publication);
+        self.publish_updates(updates, batch);
 
         let result = if self.options.prune_blocks || self.options.prune_undo {
             self.prune_flatfiles()
@@ -227,7 +275,7 @@ impl<S: KeyValueStore> ChainState<S> {
             .store(true, AtomicOrdering::Release);
     }
 
-    fn publish_updates(&self, updates: CacheUpdates, publication: Publication) {
+    fn publish_updates(&self, updates: CacheUpdates, batch: WriteBatch) {
         if updates.unconnected_put || updates.unconnected_delete {
             let remaining = !updates.unconnected_delete
                 || self
@@ -247,21 +295,13 @@ impl<S: KeyValueStore> ChainState<S> {
             *consensus_lock(&self.shielded_cache) = None;
         } else if updates.sprout.is_some() || updates.sapling.is_some() {
             if let Some(cache) = consensus_lock(&self.shielded_cache).as_mut() {
-                if let Some((tree, bytes)) = updates.sprout {
-                    cache.sprout_root = publication
-                        .sprout
-                        .filter(|(original, _)| original == &bytes)
-                        .map(|(_, root)| root)
-                        .unwrap_or_else(|| sprout_root_hash(&tree));
+                if let Some(TreeUpdate { tree, bytes, root }) = updates.sprout {
+                    cache.sprout_root = root.unwrap_or_else(|| sprout_root_hash(&tree));
                     cache.sprout_tree = tree;
                     cache.sprout_bytes = bytes;
                 }
-                if let Some((tree, bytes)) = updates.sapling {
-                    cache.sapling_root = publication
-                        .sapling
-                        .filter(|(original, _)| original == &bytes)
-                        .map(|(_, root)| root)
-                        .unwrap_or_else(|| sapling_root_hash(&tree));
+                if let Some(TreeUpdate { tree, bytes, root }) = updates.sapling {
+                    cache.sapling_root = root.unwrap_or_else(|| sapling_root_hash(&tree));
                     cache.sapling_tree = tree;
                     cache.sapling_bytes = bytes;
                 }
@@ -307,7 +347,7 @@ impl<S: KeyValueStore> ChainState<S> {
         // Consume the original values under one lock per batch. Avoid making
         // another list or copying script data for every output.
         let mut cache = consensus_lock(&self.utxo_cache);
-        for op in publication.batch.into_ops() {
+        for op in batch.into_ops() {
             match op {
                 WriteOp::Put {
                     column: Column::Utxo,
@@ -369,8 +409,8 @@ struct CacheUpdates {
     headers: Vec<(Hash256, Option<HeaderEntry>)>,
     keys: Vec<(Hash256, Option<Arc<[u8]>>)>,
     payments: Vec<(OutPointKey, Option<FluxnodeRecord>)>,
-    sprout: Option<(SproutTree, Vec<u8>)>,
-    sapling: Option<(SaplingTree, Vec<u8>)>,
+    sprout: Option<TreeUpdate<SproutTree>>,
+    sapling: Option<TreeUpdate<SaplingTree>>,
     clear_trees: bool,
     blocks: FileUpdates,
     undo: FileUpdates,
@@ -379,7 +419,7 @@ struct CacheUpdates {
 }
 
 impl CacheUpdates {
-    fn prepare(batch: &WriteBatch) -> Result<Self, ChainStateError> {
+    fn prepare(batch: &WriteBatch, mut trees: PreparedTrees) -> Result<Self, ChainStateError> {
         let mut updates = Self::default();
         for op in batch.iter() {
             let (column, key, value) = match op {
@@ -389,7 +429,7 @@ impl CacheUpdates {
                 WriteOp::Delete { column, key } => (*column, key.as_slice(), None),
             };
             match column {
-                Column::Meta => updates.meta(key, value)?,
+                Column::Meta => updates.meta(key, value, &mut trees)?,
                 Column::HeaderIndex => {
                     if let Ok(hash) = key.try_into() {
                         let entry = value.map(decode_header_entry).transpose().map_err(|_| {
@@ -430,7 +470,12 @@ impl CacheUpdates {
         Ok(updates)
     }
 
-    fn meta(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), ChainStateError> {
+    fn meta(
+        &mut self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        trees: &mut PreparedTrees,
+    ) -> Result<(), ChainStateError> {
         match key {
             UTXO_STATS_KEY => {
                 self.stats = Some(
@@ -450,18 +495,24 @@ impl CacheUpdates {
             }
             SPROUT_TREE_KEY => {
                 if let Some(bytes) = value {
-                    let tree = sprout_tree_from_bytes(bytes)
-                        .map_err(|_| ChainStateError::CorruptIndex("invalid sprout tree"))?;
-                    self.sprout = Some((tree, bytes.to_vec()));
+                    self.sprout = Some(TreeUpdate::read(
+                        &mut trees.sprout,
+                        bytes,
+                        sprout_tree_from_bytes,
+                        "invalid sprout tree",
+                    )?);
                 } else {
                     self.clear_trees = true;
                 }
             }
             SAPLING_TREE_KEY => {
                 if let Some(bytes) = value {
-                    let tree = sapling_tree_from_bytes(bytes)
-                        .map_err(|_| ChainStateError::CorruptIndex("invalid sapling tree"))?;
-                    self.sapling = Some((tree, bytes.to_vec()));
+                    self.sapling = Some(TreeUpdate::read(
+                        &mut trees.sapling,
+                        bytes,
+                        sapling_tree_from_bytes,
+                        "invalid sapling tree",
+                    )?);
                 } else {
                     self.clear_trees = true;
                 }
@@ -506,5 +557,78 @@ impl CacheUpdates {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_tree_reuse_requires_the_exact_final_value() {
+        let mut original = empty_sprout_tree();
+        original
+            .append(crate::shielded::SproutNode::from_hash(&[1; 32]))
+            .unwrap();
+        let mut replacement = empty_sprout_tree();
+        replacement
+            .append(crate::shielded::SproutNode::from_hash(&[2; 32]))
+            .unwrap();
+        let bytes = sprout_tree_to_bytes(&original).unwrap();
+        let newer = sprout_tree_to_bytes(&replacement).unwrap();
+        assert_eq!(bytes.len(), newer.len());
+        let root = sprout_root_hash(&original);
+        for mode in [
+            ConnectMode::Proposal,
+            ConnectMode::MutableBatch,
+            ConnectMode::Prepared,
+        ] {
+            let mut batch = WriteBatch::new();
+            let sprout = TreeUpdate::stage(
+                &mut batch,
+                SPROUT_TREE_KEY,
+                mode,
+                original.clone(),
+                bytes.clone(),
+                root,
+            );
+            assert_eq!(sprout.is_some(), mode == ConnectMode::Prepared);
+            batch.put(Column::Meta, SPROUT_TREE_KEY, newer.clone());
+            let updates = CacheUpdates::prepare(
+                &batch,
+                PreparedTrees {
+                    sprout,
+                    sapling: None,
+                },
+            )
+            .unwrap();
+            let update = updates.sprout.unwrap();
+            assert_eq!(update.bytes, newer);
+            assert_eq!(
+                sprout_root_hash(&update.tree),
+                sprout_root_hash(&replacement)
+            );
+            assert_eq!(update.root, None);
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(Column::Meta, SPROUT_TREE_KEY, Vec::new());
+        let sprout = TreeUpdate::stage(
+            &mut batch,
+            SPROUT_TREE_KEY,
+            ConnectMode::Prepared,
+            original,
+            bytes,
+            root,
+        );
+        assert!(matches!(
+            CacheUpdates::prepare(
+                &batch,
+                PreparedTrees {
+                    sprout,
+                    sapling: None
+                }
+            ),
+            Err(ChainStateError::CorruptIndex("invalid sprout tree"))
+        ));
     }
 }

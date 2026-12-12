@@ -86,7 +86,14 @@ mod publication_tests;
 mod reorg;
 pub use reorg::REORG_FALLBACK;
 mod utxo_info;
-use publication::{consensus_lock, Publication};
+use publication::{consensus_lock, Publication, TreeUpdate};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectMode {
+    Proposal,
+    MutableBatch,
+    Prepared,
+}
 
 struct ScriptCheck {
     tx_slot: usize,
@@ -4143,7 +4150,7 @@ impl<S: KeyValueStore> ChainState<S> {
             connect_metrics,
             block_bytes,
             block_location,
-            false,
+            ConnectMode::MutableBatch,
             None,
         )
         .map(Publication::into_batch)
@@ -4176,7 +4183,7 @@ impl<S: KeyValueStore> ChainState<S> {
             connect_metrics,
             block_bytes,
             block_location,
-            false,
+            ConnectMode::MutableBatch,
             None,
         )
         .map(Publication::into_batch)
@@ -4204,7 +4211,7 @@ impl<S: KeyValueStore> ChainState<S> {
             None,
             block_bytes,
             None,
-            true,
+            ConnectMode::Proposal,
             None,
         )
         .map(|_| ())
@@ -4224,9 +4231,10 @@ impl<S: KeyValueStore> ChainState<S> {
         connect_metrics: Option<&ConnectMetrics>,
         block_bytes: Option<&[u8]>,
         block_location: Option<FileLocation>,
-        dry_run: bool,
+        mode: ConnectMode,
         history: Option<(u64, &mut HeaderValidationCache)>,
     ) -> Result<Publication, ChainStateError> {
+        let dry_run = mode == ConnectMode::Proposal;
         let consensus = &params.consensus;
         let mut batch = WriteBatch::new();
         let header_entry = self.insert_block_header(
@@ -5229,28 +5237,38 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut sprout = None;
         let mut sapling = None;
         if sprout_changed {
-            let tree = sprout_tree
-                .as_ref()
-                .ok_or(ChainStateError::CorruptIndex("missing sprout tree state"))?;
-            let sprout_bytes = sprout_tree_to_bytes(tree)
+            let tree =
+                sprout_tree.ok_or(ChainStateError::CorruptIndex("missing sprout tree state"))?;
+            let sprout_bytes = sprout_tree_to_bytes(&tree)
                 .map_err(|_| ChainStateError::CorruptIndex("invalid sprout tree"))?;
             self.anchors_sprout
                 .insert(&mut batch, &sprout_root, sprout_bytes.clone());
-            batch.put(Column::Meta, SPROUT_TREE_KEY, sprout_bytes.as_slice());
-            sprout = Some((sprout_bytes, sprout_root));
+            sprout = TreeUpdate::stage(
+                &mut batch,
+                SPROUT_TREE_KEY,
+                mode,
+                tree,
+                sprout_bytes,
+                sprout_root,
+            );
         } else if height == 0 {
             batch.put(Column::Meta, SPROUT_TREE_KEY, undo.prev_sprout_tree.clone());
         }
         if sapling_changed {
-            let tree = sapling_tree
-                .as_ref()
-                .ok_or(ChainStateError::CorruptIndex("missing sapling tree state"))?;
-            let sapling_bytes = sapling_tree_to_bytes(tree)
+            let tree =
+                sapling_tree.ok_or(ChainStateError::CorruptIndex("missing sapling tree state"))?;
+            let sapling_bytes = sapling_tree_to_bytes(&tree)
                 .map_err(|_| ChainStateError::CorruptIndex("invalid sapling tree"))?;
             self.anchors_sapling
                 .insert(&mut batch, &sapling_root, Vec::new());
-            batch.put(Column::Meta, SAPLING_TREE_KEY, sapling_bytes.as_slice());
-            sapling = Some((sapling_bytes, sapling_root));
+            sapling = TreeUpdate::stage(
+                &mut batch,
+                SAPLING_TREE_KEY,
+                mode,
+                tree,
+                sapling_bytes,
+                sapling_root,
+            );
         } else if height == 0 {
             batch.put(
                 Column::Meta,

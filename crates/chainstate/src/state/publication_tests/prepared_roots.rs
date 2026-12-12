@@ -1,6 +1,6 @@
 use super::*;
 use crate::assumeutxo::build_shielded_regtest_chain;
-use crate::shielded::ROOT_HASHES;
+use crate::shielded::{ROOT_HASHES, TREE_DECODES};
 
 // Reuse the regtest chain with synthetic proofs. Block 1 changes both trees,
 // block 2 spends against its Sapling anchor and changes only Sapling.
@@ -97,12 +97,16 @@ fn prepared_and_mutable_connections_publish_identical_shielded_state() {
         // One intermediate JoinSplit hash and one final Sprout hash at height 1.
         let connect_hashes = if height == 1 { (2, 1) } else { (0, 1) };
         assert_eq!(ROOT_HASHES.replace((0, 0)), connect_hashes);
+        TREE_DECODES.set((0, 0));
         normal.commit_batch(batch).unwrap();
+        assert_eq!(TREE_DECODES.get(), (usize::from(height == 1), 1));
         assert_eq!(ROOT_HASHES.replace((0, 0)), (usize::from(height == 1), 1));
 
         let ready = candidate.prepare(&mut pending).unwrap();
         assert_eq!(ROOT_HASHES.replace((0, 0)), connect_hashes);
+        TREE_DECODES.set((0, 0));
         ready.commit().unwrap();
+        assert_eq!(TREE_DECODES.get(), (0, 0), "prepared commit decoded a tree");
         assert_eq!(ROOT_HASHES.get(), (0, 0), "prepared commit rehashed a tree");
 
         for column in Column::ALL {

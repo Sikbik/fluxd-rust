@@ -64,7 +64,7 @@ impl<S: KeyValueStore> PendingBlocks<'_, S> {
             Some(metrics),
             Some(bytes),
             None,
-            false,
+            ConnectMode::Prepared,
             generation.map(|g| (g, &mut self.windows)),
         )?;
         Ok(PreparedBlock {
