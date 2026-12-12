@@ -1,6 +1,6 @@
 # Repository Guidelines (`fluxd-rust`)
 
-`fluxd-rust` is a pure-Rust, full-validating Flux consensus node, wallet, and operator suite targeting exact consensus and protocol parity with C++ `fluxd` (`v9.1.0`, protocol `170021`, PoW / PoN / FluxNode / Shielded). Because this repository manages real funds and network consensus, correctness, zero-fork parity, fail-closed privacy, and a minimal dependency footprint take priority over everything else.
+`fluxd-rust` is a Rust full-validating Flux consensus node, wallet, and operator suite targeting exact consensus and protocol parity with C++ `fluxd` (`v9.1.0`, protocol `170021`, PoW / PoN / FluxNode / Shielded). Because this repository manages real funds and network consensus, correctness, zero-fork parity, fail-closed privacy, and a minimal dependency footprint take priority over everything else.
 
 ---
 

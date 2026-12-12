@@ -214,6 +214,12 @@ more than 16 MiB of retained memtables. It defers work while a snapshot, write b
 is active. This preserves the configured read cache and sync budgets. The threshold controls
 when to try a flush and does not cap the memory used by the process.
 
+New UTXO keyspaces keep their filter and index blocks resident to avoid repeatedly
+loading large lookup tables on high-core-count machines. This metadata consumes
+memory outside `--db-cache-mb` and grows with the database. Existing keyspaces
+keep their original settings when reopened. An upgrade requires no rebuild for
+this change.
+
 ## Chainstate caching
 
 `--utxo-cache-entries N` limits the number of recently accessed UTXOs kept in
