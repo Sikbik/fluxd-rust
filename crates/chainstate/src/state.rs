@@ -1231,6 +1231,8 @@ pub struct ChainState<S> {
     undo: FlatFileStore,
     commit_lock: Mutex<()>,
     commit_gen: AtomicU64,
+    header_rewind_gen: AtomicU64,
+    header_rewind_notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
     header_cache: Mutex<HeaderCache>,
     utxo_cache: Mutex<UtxoCache>,
     fluxnode_key_cache: Mutex<FluxnodeKeyCache>,
@@ -1295,6 +1297,8 @@ impl<S: KeyValueStore> ChainState<S> {
             undo,
             commit_lock: Mutex::new(()),
             commit_gen: AtomicU64::new(0),
+            header_rewind_gen: AtomicU64::new(0),
+            header_rewind_notify: OnceLock::new(),
             header_cache: Mutex::new(HeaderCache::new(HEADER_CACHE_CAPACITY)),
             utxo_cache: Mutex::new(UtxoCache::new(utxo_cache_capacity)),
             fluxnode_key_cache: Mutex::new(FluxnodeKeyCache::new(FLUXNODE_KEY_CACHE_CAPACITY)),
@@ -5886,14 +5890,14 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         let mut batch = WriteBatch::new();
         self.index.set_best_header(&mut batch, hash);
-        self.commit_batch(batch)
+        self.commit_header_rewind(batch)
     }
 
-    /// Stage a known good header with the rejection that invalidated the
-    /// selected path. A restart must never see just the failure flag.
-    pub fn stage_reorg_header(
+    /// Publish the fallback and rejection atomically, then invalidate any
+    /// speculative header downloads built on the old selection.
+    pub fn commit_reorg_header(
         &self,
-        batch: &mut WriteBatch,
+        mut batch: WriteBatch,
         hash: &Hash256,
     ) -> Result<(), ChainStateError> {
         let entry = self
@@ -5907,8 +5911,8 @@ impl<S: KeyValueStore> ChainState<S> {
                 "invalid reorg fallback header",
             ));
         }
-        self.index.set_best_header(batch, hash);
-        Ok(())
+        self.index.set_best_header(&mut batch, hash);
+        self.commit_header_rewind(batch)
     }
 
     /// Rewinds `best_header` to `stop_at` and deletes unbacked blockless compact header hints
@@ -5942,7 +5946,7 @@ impl<S: KeyValueStore> ChainState<S> {
             cursor = prev;
         }
         self.index.set_best_header(&mut batch, stop_at);
-        self.commit_batch(batch)?;
+        self.commit_header_rewind(batch)?;
         Ok(purged)
     }
 

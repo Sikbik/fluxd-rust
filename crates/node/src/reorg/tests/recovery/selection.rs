@@ -66,7 +66,9 @@ fn sync_rejection_persists_the_failure_and_header_rewind_together() {
         if late_error {
             *f.store.fail_after.lock().unwrap() = Some(1);
         }
+        let generation = f.cs.header_rewind_generation();
         let error = f.deliver(&block).unwrap_err();
+        assert_eq!(f.cs.header_rewind_generation(), generation + 1);
         if late_error {
             assert!(error.contains("injected after commit"), "{error}");
         } else {
@@ -160,4 +162,82 @@ fn paused_trial_header_limits_use_the_original_height_in_both_directions() {
             "forked chain older than max reorganization depth"
         ))
     ));
+}
+
+#[tokio::test]
+async fn full_header_window_wakes_on_rejection_and_discards_queued_downloads() {
+    use crate::{
+        DownloadedHeaders, HeaderBatch, HeaderDownloadState, MAX_UNVALIDATED_PON_HEADER_LEAD,
+    };
+    use std::time::Duration;
+    use tokio::sync::{mpsc, Notify};
+
+    let f = Fixture::new();
+    let lead = MAX_UNVALIDATED_PON_HEADER_LEAD;
+    let first = f.side(f.fork, Vec::new(), false);
+    let mut tip = first.header.hash();
+    for _ in 1..lead {
+        tip = f.side(tip, Vec::new(), false).header.hash();
+    }
+    let progress = Arc::new(Notify::new());
+    f.cs.on_header_rewind({
+        let progress = progress.clone();
+        move || progress.notify_waiters()
+    });
+    let mut download = HeaderDownloadState::new(&f.cs, &f.params).unwrap();
+    download
+        .pending
+        .insert(tip, f.cs.header_entry(&tip).unwrap().unwrap());
+    let mut next = first.header.clone();
+    next.prev_block = tip;
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(DownloadedHeaders {
+        generation: download.rewind_generation,
+        headers: HeaderBatch::Full(vec![next]),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    assert!(!download.has_room(&f.cs, lead).unwrap());
+    // Poll the waiter before rejecting the selected branch. A full window
+    // cannot be cleared here by another block advancing the applied height.
+    let wait = crate::sync_pacing::wait_for_room(Some(&progress), Duration::from_secs(60), || {
+        download.has_room(&f.cs, lead)
+    });
+    let reject = async {
+        tokio::task::yield_now().await;
+        let _writer = f.writer.lock().unwrap();
+        f.cs.reject_indexed_block(&first.header.hash()).unwrap();
+    };
+    let (result, ()) =
+        tokio::join!(biased; tokio::time::timeout(Duration::from_secs(3), wait), reject);
+    result.expect("rewind should wake a full window").unwrap();
+    assert!(download.reset_if_rewound(&f.cs, &f.params).unwrap());
+    assert_eq!(download.tip_hash, f.fork);
+    assert!(download.pending.is_empty());
+    assert!(download.has_room(&f.cs, lead).unwrap());
+    assert!(!download.reset_if_rewound(&f.cs, &f.params).unwrap());
+    // The pre-rewind reply must never reach validation or reset a fresh peer.
+    crate::header_commit_loop(
+        rx,
+        f.cs.clone(),
+        f.params.clone(),
+        f.writer.clone(),
+        lead,
+        1,
+        Arc::new(Mutex::new(
+            crate::init_header_cursor(&f.cs, &f.params).unwrap(),
+        )),
+        Arc::new(crate::HeaderMetrics::default()),
+        Arc::new(Notify::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(download.rewind_generation, f.cs.header_rewind_generation());
+    assert_eq!(f.cs.best_header().unwrap().unwrap().hash, f.fork);
+    let honest = f.side(f.fork, vec![spend([22; 32], 1, 14)], false);
+    assert_eq!(
+        f.cs.best_header().unwrap().unwrap().hash,
+        honest.header.hash()
+    );
 }

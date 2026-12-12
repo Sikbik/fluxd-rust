@@ -764,16 +764,16 @@ impl<S: KeyValueStore> Activation<'_, S> {
             if staged {
                 cs.delete_unconnected_block(&mut batch, &hash);
             }
-            if saved.is_some_and(|tip| hash == tip.hash)
+            let commit = if saved.is_some_and(|tip| hash == tip.hash)
                 && cs
                     .best_header()
                     .map_err(|err| err.to_string())?
                     .is_none_or(|best| best.chainwork <= entry.chainwork)
             {
-                cs.stage_reorg_header(&mut batch, &hash)
-                    .map_err(|err| err.to_string())?;
-            }
-            let commit = cs.commit_batch(batch);
+                cs.commit_reorg_header(batch, &hash)
+            } else {
+                cs.commit_batch(batch)
+            };
             if let Err(err) = &commit {
                 if !cs
                     .best_block()
@@ -847,9 +847,10 @@ impl<S: KeyValueStore> Activation<'_, S> {
             self.chainstate
                 .mark_header_failed(&mut batch, hash)
                 .map_err(|err| err.to_string())?;
-            self.chainstate
-                .stage_reorg_header(&mut batch, fallback)
-                .map_err(|err| err.to_string())?;
+            return self
+                .chainstate
+                .commit_reorg_header(batch, fallback)
+                .map_err(|err| err.to_string());
         }
         self.chainstate
             .commit_batch(batch)

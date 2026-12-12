@@ -6,6 +6,31 @@ use super::*;
 pub const REORG_FALLBACK: &[u8] = b"reorg_fallback";
 
 impl<S: KeyValueStore> ChainState<S> {
+    /// The download cursor can legitimately lead the database. Only a
+    /// selection reset or rejected batch invalidates that speculative lead.
+    pub fn header_rewind_generation(&self) -> u64 {
+        self.header_rewind_gen.load(AtomicOrdering::Acquire)
+    }
+
+    /// Register the node's nonblocking wakeup before starting header sync.
+    pub fn on_header_rewind(&self, notify: impl Fn() + Send + Sync + 'static) {
+        assert!(self.header_rewind_notify.set(Box::new(notify)).is_ok());
+    }
+
+    pub fn invalidate_header_downloads(&self) {
+        self.header_rewind_gen.fetch_add(1, AtomicOrdering::Release);
+        if let Some(notify) = self.header_rewind_notify.get() {
+            notify();
+        }
+    }
+
+    pub(super) fn commit_header_rewind(&self, batch: WriteBatch) -> Result<(), ChainStateError> {
+        let result = self.commit_batch(batch);
+        // A write can be visible even if a later persistence step failed.
+        self.invalidate_header_downloads();
+        result
+    }
+
     /// A child may have been indexed before a later body invalidated one
     /// of its ancestors. Check the side path only when it would take the
     /// lead. Ordinary header sync extends the selected tip in constant time.
@@ -66,7 +91,7 @@ impl<S: KeyValueStore> ChainState<S> {
                             .hash
                     }
                 };
-                self.stage_reorg_header(&mut batch, &fallback)?;
+                return self.commit_reorg_header(batch, &fallback);
             }
         }
         self.commit_batch(batch)

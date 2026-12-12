@@ -911,6 +911,7 @@ const HEADER_DOWNLOAD_PENDING_CAP: usize = 8_192;
 const HEADER_DOWNLOAD_PENDING_KEEP_MARGIN: i32 = 512;
 
 struct HeaderDownloadState {
+    rewind_generation: u64,
     tip_hash: Hash256,
     tip_height: i32,
     pending: HashMap<Hash256, HeaderEntry>,
@@ -938,6 +939,9 @@ impl HeaderDownloadState {
         chainstate: &ChainState<S>,
         params: &ChainParams,
     ) -> Result<Self, String> {
+        // Sample before reading the tip. A concurrent rewind must either
+        // be reflected in that read or invalidate this cursor on the next turn.
+        let rewind_generation = chainstate.header_rewind_generation();
         let tip = chainstate.best_header().map_err(|err| err.to_string())?;
         let (tip_hash, tip_height) = if let Some(tip) = tip {
             (tip.hash, tip.height)
@@ -945,6 +949,7 @@ impl HeaderDownloadState {
             (params.consensus.hash_genesis_block, 0)
         };
         Ok(Self {
+            rewind_generation,
             tip_hash,
             tip_height,
             pending: HashMap::new(),
@@ -964,6 +969,7 @@ impl HeaderDownloadState {
         params: &ChainParams,
     ) -> Result<(), String> {
         let next = HeaderDownloadState::new(chainstate, params)?;
+        self.rewind_generation = next.rewind_generation;
         self.tip_hash = next.tip_hash;
         self.tip_height = next.tip_height;
         self.pending.clear();
@@ -971,6 +977,33 @@ impl HeaderDownloadState {
         self.provisional_compact.clear();
         self.provisional_unanchored_pow = 0;
         Ok(())
+    }
+
+    fn reset_if_rewound<S: KeyValueStore>(
+        &mut self,
+        chainstate: &ChainState<S>,
+        params: &ChainParams,
+    ) -> Result<bool, String> {
+        if self.rewind_generation == chainstate.header_rewind_generation() {
+            return Ok(false);
+        }
+        self.reset(chainstate, params)?;
+        Ok(true)
+    }
+
+    fn has_room<S: KeyValueStore>(
+        &self,
+        chainstate: &ChainState<S>,
+        lead: i32,
+    ) -> Result<bool, String> {
+        if self.rewind_generation != chainstate.header_rewind_generation() {
+            return Ok(true);
+        }
+        let height = chainstate
+            .best_block()
+            .map_err(|err| err.to_string())?
+            .map_or(-1, |tip| tip.height);
+        Ok(self.tip_height.saturating_sub(height) < lead)
     }
 
     /// Holds pre-checkpoint compact PoW headers provisionally in memory until
@@ -1742,7 +1775,6 @@ struct HeaderCursor {
     tip_hash: Option<fluxd_consensus::Hash256>,
     tip_height: Option<i32>,
     generation: u64,
-    rewind_generation: u64,
     stalled_roots: HashMap<fluxd_consensus::Hash256, Instant>,
 }
 
@@ -4451,6 +4483,16 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         header_peers
     );
     let header_notify = Arc::new(Notify::new());
+    let block_notify = Arc::new(Notify::new());
+    let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
+    chainstate.on_header_rewind({
+        let blocks = Arc::clone(&block_notify);
+        let headers = Arc::clone(&header_notify);
+        move || {
+            blocks.notify_waiters();
+            headers.notify_waiters();
+        }
+    });
     let header_supervisor_chainstate = Arc::clone(&chainstate);
     let header_supervisor_params = Arc::clone(&params);
     let header_supervisor_seeds = Arc::clone(&seed_addrs);
@@ -4533,9 +4575,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
             }
         });
     }
-
-    let block_notify = Arc::new(Notify::new());
-    let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
 
     #[cfg(feature = "operator")]
     let watchtower_handle = tokio::spawn(watchtower::watchtower_loop(
@@ -8429,6 +8468,13 @@ impl HeaderBatch {
     }
 }
 
+// Keep the cursor generation with queued work across channel backpressure.
+// A header can arrive after its branch was rejected and the peer rotated.
+struct DownloadedHeaders {
+    generation: u64,
+    headers: HeaderBatch,
+}
+
 const MAX_HEADER_PIPELINE_RESTARTS: usize = 5;
 const HEADER_PIPELINE_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -8440,9 +8486,9 @@ async fn supervise_paired_tasks<F1, Fut1, F2, Fut2>(
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
-    F1: FnMut(mpsc::Receiver<HeaderBatch>) -> Fut1,
+    F1: FnMut(mpsc::Receiver<DownloadedHeaders>) -> Fut1,
     Fut1: std::future::Future<Output = Result<(), String>> + Send + 'static,
-    F2: FnMut(mpsc::Sender<HeaderBatch>) -> Fut2,
+    F2: FnMut(mpsc::Sender<DownloadedHeaders>) -> Fut2,
     Fut2: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
     let mut restarts = 0usize;
@@ -8592,7 +8638,7 @@ async fn header_sync_loop<S: KeyValueStore + Send + Sync + 'static>(
     addr_book: Arc<AddrBook>,
     allow_addr_book: bool,
     peer_book: Arc<HeaderPeerBook>,
-    header_tx: mpsc::Sender<HeaderBatch>,
+    header_tx: mpsc::Sender<DownloadedHeaders>,
     header_lead: i32,
     header_peers: usize,
     header_cursor: Arc<Mutex<HeaderCursor>>,
@@ -8633,7 +8679,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
     addr_book: Arc<AddrBook>,
     allow_addr_book: bool,
     peer_book: Arc<HeaderPeerBook>,
-    header_tx: mpsc::Sender<HeaderBatch>,
+    header_tx: mpsc::Sender<DownloadedHeaders>,
     header_lead: i32,
     header_peers: usize,
     header_cursor: Arc<Mutex<HeaderCursor>>,
@@ -8707,10 +8753,6 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
         let mut at_tip_push_mode = false;
         let mut consecutive_unsolicited_pushes = 0usize;
         let mut await_existing_getheaders = false;
-        let mut last_rewind_gen = header_cursor
-            .lock()
-            .map(|c| c.rewind_generation)
-            .unwrap_or(0);
 
         loop {
             if peer_ctx.registry.take_disconnect_request(peer_addr) {
@@ -8727,17 +8769,8 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 );
                 break;
             }
-            let current_rewind_gen = header_cursor
-                .lock()
-                .map(|c| c.rewind_generation)
-                .unwrap_or(last_rewind_gen);
-            if current_rewind_gen != last_rewind_gen {
-                last_rewind_gen = current_rewind_gen;
-                download_state.reset(chainstate.as_ref(), &params)?;
-                log_info!(
-                    "Header tip rewound (gen {}); resetting download state and rotating header peer {peer_addr}",
-                    current_rewind_gen
-                );
+            if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
+                log_info!("Header tip rewound, resetting download state and rotating header peer {peer_addr}");
                 break;
             }
             let remote_height = peer.remote_height();
@@ -8753,6 +8786,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 .map_err(|err| err.to_string())?
                 .map(|tip| tip.height)
                 .unwrap_or(-1);
+            if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
+                break;
+            }
             let fetch_gap = download_state.tip_height.saturating_sub(best_block_height);
             let behind = if remote_height > 0 {
                 remote_height > download_state.tip_height
@@ -8790,11 +8826,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 || download_state.has_provisional_compact();
             if !should_fetch_headers {
                 sync_pacing::wait_for_room(BLOCK_NOTIFY.get().map(Arc::as_ref), idle_sleep, || {
-                    let height = chainstate
-                        .best_block()
-                        .map_err(|err| err.to_string())?
-                        .map_or(-1, |tip| tip.height);
-                    Ok(download_state.tip_height.saturating_sub(height) < effective_header_lead)
+                    download_state.has_room(chainstate.as_ref(), effective_header_lead)
                 })
                 .await?;
                 continue;
@@ -8869,6 +8901,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     )
                     .await
                 };
+            if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
+                break;
+            }
             match headers_result {
                 Ok(Ok(headers)) => {
                     header_metrics.record_request(1, request_start.elapsed());
@@ -9068,6 +9103,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             )
                         }
                     });
+                    if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
+                        break;
+                    }
                     let validated = match val_res {
                         Ok(validated) => validated,
                         Err(err) => {
@@ -9153,7 +9191,11 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                         }
                     }
                     if let Some(batch) = batch_to_send {
-                        if header_tx.send(batch).await.is_err() {
+                        let downloaded = DownloadedHeaders {
+                            generation: download_state.rewind_generation,
+                            headers: batch,
+                        };
+                        if header_tx.send(downloaded).await.is_err() {
                             return Ok(());
                         }
                     }
@@ -9552,7 +9594,6 @@ fn init_header_cursor<S: KeyValueStore>(
         tip_hash,
         tip_height,
         generation: 0,
-        rewind_generation: 0,
         stalled_roots: HashMap::new(),
     })
 }
@@ -9648,7 +9689,6 @@ fn cap_header_gap<S: KeyValueStore>(
         cursor.tip_hash = Some(target_hash);
         cursor.tip_height = Some(target_height);
         cursor.generation = cursor.generation.saturating_add(1);
-        cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
     }
     log_info!(
         "Capped header lead at height {} (gap {})",
@@ -9838,7 +9878,7 @@ fn prevalidate_pow_headers<S: KeyValueStore>(
 
 #[allow(clippy::too_many_arguments)]
 async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
-    mut header_rx: mpsc::Receiver<HeaderBatch>,
+    mut header_rx: mpsc::Receiver<DownloadedHeaders>,
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     write_lock: Arc<Mutex<()>>,
@@ -9851,36 +9891,47 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
     const MAX_PENDING_HEADER_BATCHES: usize = 64;
     const MAX_COALESCED_HEADER_BATCHES: usize = 8;
     let mut pending: HashMap<Hash256, HeaderBatch> = HashMap::new();
-    let mut lookahead: VecDeque<HeaderBatch> = VecDeque::new();
+    let mut lookahead: Option<DownloadedHeaders> = None;
+    let mut pending_generation = chainstate.header_rewind_generation();
     loop {
-        let mut headers = match lookahead.pop_front() {
+        let DownloadedHeaders {
+            generation,
+            mut headers,
+        } = match lookahead.take() {
             Some(batch) => batch,
             None => match header_rx.recv().await {
                 Some(batch) => batch,
                 None => break,
             },
         };
-        if headers.is_empty() {
+        if generation != pending_generation {
+            pending.clear();
+            pending_generation = generation;
+        }
+        if generation != chainstate.header_rewind_generation() || headers.is_empty() {
             continue;
         }
         // Coalesce contiguous queued header batches (up to 8x = 16,000 compact headers or
         // 1,280 full headers) into a single WriteBatch and parallel PoW sweep.
         let mut coalesced = 1usize;
         while coalesced < MAX_COALESCED_HEADER_BATCHES {
-            let next = match lookahead.pop_front() {
-                Some(batch) => batch,
-                None => match header_rx.try_recv() {
-                    Ok(batch) => batch,
-                    Err(_) => break,
-                },
+            let Ok(next) = header_rx.try_recv() else {
+                break;
             };
-            if next.is_empty() {
+            if next.generation != generation {
+                lookahead = Some(next);
+                break;
+            }
+            if next.headers.is_empty() {
                 continue;
             }
-            match headers.try_extend(next) {
+            match headers.try_extend(next.headers) {
                 Ok(()) => coalesced = coalesced.saturating_add(1),
                 Err(non_contiguous) => {
-                    lookahead.push_front(non_contiguous);
+                    lookahead = Some(DownloadedHeaders {
+                        generation,
+                        headers: non_contiguous,
+                    });
                     break;
                 }
             }
@@ -9891,6 +9942,7 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 params.as_ref(),
                 &write_lock,
                 &mut pending,
+                generation,
                 MAX_PENDING_HEADER_BATCHES,
                 header_lead,
                 header_verify_workers,
@@ -9904,10 +9956,9 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
             }
             log_warn!("header commit rejected peer batch (continuing): {err}");
             pending.clear();
-            lookahead.clear();
+            lookahead = None;
             refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
-            let mut cursor = header_cursor.lock().map_err(|_| "header cursor poisoned")?;
-            cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
+            chainstate.invalidate_header_downloads();
             header_notify.notify_waiters();
             continue;
         }
@@ -9917,6 +9968,7 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 params.as_ref(),
                 &write_lock,
                 &mut pending,
+                generation,
                 header_lead,
                 header_verify_workers,
                 &header_metrics,
@@ -9928,10 +9980,9 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
             }
             log_warn!("header drain rejected peer batch (continuing): {err}");
             pending.clear();
-            lookahead.clear();
+            lookahead = None;
             refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
-            let mut cursor = header_cursor.lock().map_err(|_| "header cursor poisoned")?;
-            cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
+            chainstate.invalidate_header_downloads();
             header_notify.notify_waiters();
         }
         if let Err(err) = refresh_header_cursor(chainstate.as_ref(), &header_cursor) {
@@ -9948,6 +9999,7 @@ fn queue_or_commit_headers<S: KeyValueStore>(
     params: &ChainParams,
     write_lock: &Mutex<()>,
     pending: &mut HashMap<Hash256, HeaderBatch>,
+    generation: u64,
     max_pending_batches: usize,
     header_lead: i32,
     header_verify_workers: usize,
@@ -9991,6 +10043,9 @@ fn queue_or_commit_headers<S: KeyValueStore>(
     let _guard = write_lock
         .lock()
         .map_err(|_| "write lock poisoned".to_string())?;
+    if generation != chainstate.header_rewind_generation() {
+        return Ok(());
+    }
     commit_headers_batch(
         chainstate,
         params,
@@ -10011,6 +10066,7 @@ fn drain_ready_header_batches<S: KeyValueStore>(
     params: &ChainParams,
     write_lock: &Mutex<()>,
     pending: &mut HashMap<Hash256, HeaderBatch>,
+    generation: u64,
     header_lead: i32,
     header_verify_workers: usize,
     header_metrics: &HeaderMetrics,
@@ -10048,6 +10104,9 @@ fn drain_ready_header_batches<S: KeyValueStore>(
                 let _guard = write_lock
                     .lock()
                     .map_err(|_| "write lock poisoned".to_string())?;
+                if generation != chainstate.header_rewind_generation() {
+                    return Ok(());
+                }
                 commit_headers_batch(
                     chainstate,
                     params,
@@ -10249,10 +10308,7 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
                     .map_err(|err| err.to_string())?;
             }
             chainstate
-                .stage_reorg_header(&mut fail_batch, &rewind_hash)
-                .map_err(|err| err.to_string())?;
-            chainstate
-                .commit_batch(fail_batch)
+                .commit_reorg_header(fail_batch, &rewind_hash)
                 .map_err(|err| err.to_string())
         } else if should_purge_blockless_compact {
             purged_compact = chainstate
@@ -10276,7 +10332,6 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
         cursor.tip_hash = Some(rewind_hash);
         cursor.tip_height = Some(rewind_height);
         cursor.generation = cursor.generation.saturating_add(1);
-        cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
         cursor.record_stalled_root(stalled_root);
     }
     header_notify.notify_waiters();
@@ -18922,6 +18977,7 @@ mod tests {
         let mut tip_hash = [0u8; 32];
         tip_hash[..4].copy_from_slice(&9_999i32.to_le_bytes());
         let mut state = HeaderDownloadState {
+            rewind_generation: 0,
             tip_hash,
             tip_height: 9_999,
             pending,
@@ -19176,7 +19232,7 @@ mod tests {
             .unwrap()
             .is_failed());
         let cursor_guard = cursor.lock().expect("cursor lock");
-        assert_eq!(cursor_guard.rewind_generation, 1);
+        assert_eq!(chainstate.header_rewind_generation(), 1);
         assert!(cursor_guard.is_stalled_root(&hash1_fork));
         let _ = fs::remove_dir_all(&dir);
     }
