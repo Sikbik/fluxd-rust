@@ -16377,7 +16377,11 @@ fn usage() -> String {
         "  --background-verify  Activate AssumeUTXO mode on `snapshot import` so startup verifies blocks 0..=snapshot_height in the background",
         "  --allow-unverified-snapshot  Explicitly permit `snapshot import` without --expected-checksum or a matching checkpoint (local/regtest tooling only; refused with --background-verify)",
         "  --assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]  Pin a trusted AssumeUTXO snapshot checkpoint (repeatable)",
-        "  --profile  Apply a preset for sync/DB/worker tuning (low|default|high)",
+        "  --profile auto|low-ram|balanced|fast  Select a resource preset (default auto)",
+        "    The aliases low, default and high select low-ram, balanced and fast respectively.",
+        "    Auto uses any named profile in flux.conf. Otherwise lite mode selects low-ram.",
+        "    Full mode selects low-ram at 4096 MiB RAM or less, fast at 16384 MiB or more, balanced otherwise.",
+        "  --low-ram, --fast  Shortcuts for --profile low-ram and --profile fast",
         "  --log-level  Log verbosity (error|warn|info|debug|trace) (default: info)",
         "  --log-format  Log output format (text|json) (default: text)",
         "  --log-timestamps  Enable timestamps in text logs (default: on)",
@@ -16410,7 +16414,8 @@ fn usage() -> String {
         "  --network   Network selection (default: mainnet)",
         "  --miner-address  Default miner address for getblocktemplate when wallet is not available",
         "  --txconfirmtarget  Fee estimation target in blocks when paytxfee is unset (default: 2)",
-        "  --p2p-addr  Bind P2P listener (default: 0.0.0.0:16125 mainnet, 26125 testnet)",
+        "  --p2p-addr IP:PORT  P2P defaults to 0.0.0.0 on port 16125 (mainnet), 26125 (testnet) or 26126 (regtest)",
+        "    Specify the regtest port explicitly. An IP alone after --network regtest uses 26125.",
         "  --no-p2p-listen  Disable inbound P2P listener",
         "  --tor  Fail-closed Tor SOCKS5 privacy mode (auto-detects 127.0.0.1:9050/9150)",
         "  --tor-listen  Auto-create a Tor v3 hidden service via ControlPort (implies --tor; loopback P2P bind only)",
@@ -16426,42 +16431,45 @@ fn usage() -> String {
         "  --v2transport / --no-v2transport  Enable/disable Flux v2 encrypted P2P transport (default: enabled)",
         "  --v2-only  Require Flux v2 encrypted transport for all peers (no v1 cleartext fallback)",
         "  --addnode  Add a manual peer (HOST[:PORT], repeatable)",
-        "  --rpc-addr  Bind JSON-RPC server (default: 127.0.0.1:16124 mainnet, 26124 testnet)",
+        "  --rpc-addr IP:PORT  JSON-RPC defaults to 127.0.0.1 on port 16124 (mainnet) or 26124 (testnet and regtest)",
         "  --rpc-user  JSON-RPC basic auth username (required unless cookie exists)",
         "  --rpc-pass  JSON-RPC basic auth password (required unless cookie exists)",
         "  --rpc-allow-ip  Allow JSON-RPC requests from IP/CIDR (repeatable; default: localhost only)",
-        "  --getdata-batch  Max blocks per getdata request (default: 128)",
-        "  --block-peers  Number of parallel peers for block download (default: 3)",
+        "",
+        "Profile defaults below appear in low-ram / balanced / fast order.",
+        "  --getdata-batch  Max blocks per getdata request (64/128/256)",
+        "  --block-peers  Parallel block download peers (3/6/8)",
         "  --maxconnections  Maintain at most N total peer connections (default: 125)",
-        "  --header-peers  Number of peers to probe for header sync (default: 4)",
+        "  --header-peers  Peers to probe for header sync (4/6/10)",
         "  --header-peer  Header peer HOST[:PORT] to pin for header sync (repeatable)",
-        "  --header-lead  Target header lead over blocks (default: 0 = unlimited headers-first)",
-        "  --tx-peers  Number of relay peers for tx inventory/tx relay (0 disables, default: 2)",
-        "  --inflight-per-peer  Concurrent getdata requests per peer (default: 1)",
+        "  --header-lead  Target header lead in blocks (default 0, only the automatic PoN limit applies)",
+        "  --tx-peers  Transaction relay peers (1/2/3, 0 disables)",
+        "  --inflight-per-peer  Concurrent getdata requests per peer (2/2/3)",
+        "  --ibd-batch-mb  Write flush threshold in MiB during initial sync and reindex (16/32/64, 0 disables batching)",
         "  --minrelaytxfee  Minimum relay fee-rate in zatoshis/kB (default: 100)",
         "  --limitfreerelay  Rate-limit free transactions to N*1000 bytes/min (default: 500)",
         "  --accept-non-standard  Disable standardness checks (default: off on mainnet/testnet)",
         "  --regtest-pon  Match C++ v9.1.0 regtest PoN from block 1 (requires a separate fresh regtest data directory)",
         "  --require-standard  Force standardness checks on regtest (default: off)",
-        "  --mempool-max-mb  Mempool max size in MiB (0 disables cap, default: 300)",
-        "  --mempool-persist-interval  Persist mempool to disk every N seconds (0 disables, default: 60)",
-        "  --fee-estimates-persist-interval  Persist fee estimates every N seconds (0 disables, default: 300)",
-        "  --status-interval  Status log interval in seconds (default: 15, 0 disables)",
+        "  --mempool-max-mb  Mempool size limit in MiB (64/200/300, 0 disables the limit)",
+        "  --mempool-persist-interval  Mempool save interval in seconds (0/60/60, 0 disables loading and saving)",
+        "  --fee-estimates-persist-interval  Fee estimate save interval in seconds (0/300/300, 0 disables saving)",
+        "  --status-interval  Status log interval in seconds (30/15/15, 0 disables, off by default in the TUI)",
         "  --tui  Launch terminal UI monitor (default for fluxd; use fluxd-cli for headless)",
         "  --tui-privacy  Start TUI with Privacy Mode enabled (masks balances, addresses, QRs, and home paths)",
         "  --tui-attach  Launch TUI monitor in remote attach mode via http://HOST[:PORT]/stats (default port: 8080)",
-        "  --db-cache-mb  Fjall block cache size in MiB (default: 256)",
-        "  --db-write-buffer-mb  Fjall max write buffer in MiB (default: 2048)",
-        "  --db-journal-mb  Fjall max journaling size in MiB (default: 2048)",
-        "  --db-memtable-mb  Fjall partition memtable size in MiB (default: 64)",
-        "  --db-flush-workers  Fjall flush worker threads (default: 2)",
-        "  --db-compaction-workers  Fjall compaction worker threads (default: 4)",
+        "  --db-cache-mb  Fjall block cache in MiB (48/128/384)",
+        "  --db-write-buffer-mb  Fjall write buffer in MiB (186/320/640, at least the total memtable budget)",
+        "  --db-journal-mb  Fjall journal limit in MiB (372/640/1280, at least twice the memtable budget and at least 64 MiB)",
+        "  --db-memtable-mb  Fjall memtable size in MiB for high-volume keyspaces (16/32/64)",
+        "  --db-flush-workers  Threads added to the shared Fjall pool (automatic by CPU count and profile)",
+        "  --db-compaction-workers  Threads added to the same pool (automatic by CPU count and profile)",
         "  --db-fsync-ms  Fjall journal sync interval in ms (default each batch, 0 disables automatic sync)",
-        "  --utxo-cache-entries  In-memory UTXO entry cache size (0 disables, default: 200000)",
-        "  --header-verify-workers  POW header verification threads (0 = auto)",
-        "  --verify-workers  Pre-validation worker threads (0 = auto)",
-        "  --verify-queue  Pre-validation queue depth (0 = auto)",
-        "  --shielded-workers  Shielded verification threads (0 = auto)",
+        "  --utxo-cache-entries  Cached UTXO entries (40000/120000/350000, 0 disables)",
+        "  --header-verify-workers  PoW header verification threads (default 0, automatic by CPU count and profile)",
+        "  --verify-workers  Block verification threads (default 0, automatic by CPU count and profile)",
+        "  --verify-queue  Verification queue depth (default 0 uses download settings, giving 384/1536/6144 with presets)",
+        "  --shielded-workers  Shielded verification threads (default 0, automatic by CPU count and profile)",
         "  --dashboard-addr  Bind dashboard HTTP server (disabled by default)",
         "  --esplora  Mount Esplora-compatible REST API routes under /esplora/... on the dashboard (disabled by default)",
         "  --electrum-addr  Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. 127.0.0.1:50001)",
@@ -17718,6 +17726,124 @@ mod tests {
         assert_eq!(
             RunProfile::select_auto(None, NodeMode::Full),
             RunProfile::Default
+        );
+    }
+
+    fn parse_tuning_config(dir: &Path, options: &[&str]) -> Config {
+        let args = ["start", "--data-dir", dir.to_str().unwrap()]
+            .into_iter()
+            .chain(options.iter().copied())
+            .map(String::from);
+        let CliAction::Run(config) = parse_args_from(args, false).unwrap() else {
+            panic!("expected node config");
+        };
+        config
+    }
+
+    #[test]
+    fn run_profile_effective_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let configs = ["low", "default", "high"].map(|name| {
+            parse_tuning_config(dir.path(), &["--network", "regtest", "--profile", name])
+        });
+        let profiles = configs.each_ref();
+        assert_eq!(
+            profiles.map(|c| c.profile.as_str()),
+            ["low-ram", "balanced", "fast"]
+        );
+
+        macro_rules! check {
+            ($field:ident, $expected:expr) => {
+                assert_eq!(profiles.map(|c| c.$field), $expected, stringify!($field));
+            };
+        }
+        let mib = |n: u64| Some(n << 20);
+        check!(db_cache_bytes, [48, 128, 384].map(mib));
+        check!(db_memtable_bytes, [16, 32, 64].map(|n| Some(n << 20)));
+        let budgets = profiles.map(|c| {
+            FjallOptions {
+                memtable_bytes: c.db_memtable_bytes,
+                ..Default::default()
+            }
+            .total_memtable_budget_bytes()
+        });
+        assert_eq!(budgets, [186, 298, 522].map(|n| n << 20));
+        check!(db_write_buffer_bytes, [186, 320, 640].map(mib));
+        check!(db_journal_bytes, [372, 640, 1280].map(mib));
+        check!(utxo_cache_entries, [40_000, 120_000, 350_000]);
+        check!(ibd_batch_mb, [16, 32, 64]);
+        check!(getdata_batch, [64, 128, 256]);
+        check!(block_peers, [3, 6, 8]);
+        check!(header_peers, [4, 6, 10]);
+        check!(tx_peers, [1, 2, 3]);
+        check!(inflight_per_peer, [2, 2, 3]);
+        check!(header_lead, [0; 3]);
+        check!(max_connections, [125; 3]);
+        check!(mempool_max_bytes, [64, 200, 300].map(|n| n << 20));
+        check!(mempool_persist_interval_secs, [0, 60, 60]);
+        check!(fee_estimates_persist_interval_secs, [0, 300, 300]);
+        check!(status_interval_secs, [30, 15, 15]);
+        check!(verify_queue, [0; 3]);
+        check!(header_verify_workers, [0; 3]);
+        check!(verify_workers, [0; 3]);
+        check!(shielded_workers, [0; 3]);
+
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        for (c, queue) in profiles.into_iter().zip([384, 1536, 6144]) {
+            let plan = compute_hardware_workers(cores, c.profile);
+            let settings =
+                resolve_verify_settings(c, c.getdata_batch, c.inflight_per_peer, c.block_peers);
+            assert_eq!(settings.verify_queue, queue);
+            assert_eq!(settings.verify_workers, plan.verify_workers);
+            assert_eq!(settings.shielded_workers, plan.shielded_workers);
+            assert_eq!(resolve_header_verify_workers(c), plan.header_verify_workers);
+            assert_eq!(c.db_flush_workers, Some(plan.db_flush_workers));
+            assert_eq!(c.db_compaction_workers, Some(plan.db_compaction_workers));
+        }
+    }
+
+    #[test]
+    fn run_profile_auto_and_explicit_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |args: &[&str]| parse_tuning_config(dir.path(), args);
+        assert_eq!(parse(&["--lite"]).profile, RunProfile::Low);
+        fs::write(
+            dir.path().join("flux.conf"),
+            "profile=fast\ndbcache=80\nibdbatchmb=0\n",
+        )
+        .unwrap();
+        let config = parse(&["--lite", "--profile", "auto"]);
+        assert_eq!(config.profile, RunProfile::High);
+        assert_eq!(config.db_cache_bytes, Some(80 << 20));
+        assert_eq!(config.ibd_batch_mb, 0);
+        let config = parse(&["--profile", "default", "--db-cache-mb", "72"]);
+        assert_eq!(config.profile, RunProfile::Default);
+        assert_eq!(config.db_cache_bytes, Some(72 << 20));
+    }
+
+    #[test]
+    fn run_profile_network_ports() {
+        for (network, p2p, rpc) in [
+            (Network::Mainnet, 16125, 16124),
+            (Network::Testnet, 26125, 26124),
+            (Network::Regtest, 26126, 26124),
+        ] {
+            assert_eq!(chain_params(network).default_port, p2p);
+            assert_eq!(
+                default_rpc_addr(network),
+                SocketAddr::from(([127, 0, 0, 1], rpc))
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = parse_tuning_config(
+            dir.path(),
+            &["--network", "regtest", "--p2p-addr", "127.0.0.1"],
+        );
+        assert_eq!(
+            config.p2p_addr,
+            Some(SocketAddr::from(([127, 0, 0, 1], 26125)))
         );
     }
 

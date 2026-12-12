@@ -88,16 +88,18 @@ The daemon optionally reads a `flux.conf` config file.
 - Default path: `<data-dir>/flux.conf`
 - Override path: `--conf PATH`
 - Format: `key=value` (repeatable keys are allowed; `#` and `;` start comments)
-- Precedence: CLI flags override config file values
+- CLI flags override config values. See [Run profiles](#run-profiles) for how `--profile auto` works.
 
 Currently supported keys:
+- `profile` selects a [run profile](#run-profiles).
+- `ibdbatchmb` sets the write batching threshold in MiB (`--ibd-batch-mb`).
 - `dbcache` (MiB; maps to `--db-cache-mb`)
 - `maxconnections` (max peer connections; maps to `--maxconnections`)
 - `maxmempool` (MiB; maps to `--mempool-max-mb`)
 - `minrelaytxfee` (fee rate; maps to `--minrelaytxfee`)
 - `limitfreerelay` (thousand-bytes-per-minute; maps to `--limitfreerelay`)
 - `txconfirmtarget` (blocks; wallet fee estimator target when `paytxfee` is unset; maps to `--txconfirmtarget`)
-- `headerlead` (blocks; maps to `--header-lead`, `0` disables cap)
+- `headerlead` sets `--header-lead` in blocks (`0` uses the automatic PoN limit only).
 - `listen` (`1|0`; enables/disables inbound P2P listener; automatically disabled when `tor=1` or `proxy=` is set unless explicitly overridden)
 - `bind` (IP or IP:PORT; binds inbound P2P listener; defaults to network P2P port)
 - `port` (TCP port for inbound P2P listener)
@@ -149,71 +151,63 @@ misconfigurations.
 
 ## Run profiles
 
-`--profile low|default|high` applies a preset for performance-related tuning knobs (sync, Fjall,
-and worker configuration).
+Use `--profile auto|low-ram|balanced|fast`. Omitting the flag or choosing `auto`
+uses `profile` from `flux.conf` if set. With no named profile, lite mode selects
+`low-ram`. Full mode selects `low-ram` at 4096 MiB of host RAM or less and `fast`
+at 16384 MiB or more. It selects `balanced` between those thresholds or when
+the RAM size is unknown. The node reads total host RAM from `/proc/meminfo`.
 
-Precedence (highest to lowest):
-1. Explicit CLI flags (e.g. `--db-cache-mb 512`)
-2. `flux.conf` values
-3. `--profile ...`
-4. Built-in defaults
+A named CLI profile overrides `profile` in the file. `--low-ram` and `--fast`
+are shortcuts. Individual CLI settings take precedence over `flux.conf` values,
+which take precedence over the selected preset. The startup log shows the
+active profile under `Resource profile`.
 
-The daemon prints `Using profile <name>` at startup when a non-default profile is selected.
+The table shows the effective defaults after [Fjall tuning](#fjall-tuning).
+The names in parentheses are aliases. `--profile default` selects `balanced`.
 
-Current presets:
+| Setting | `low-ram` (`low`) | `balanced` (`default`) | `fast` (`high`) |
+| --- | ---: | ---: | ---: |
+| `--db-cache-mb` (MiB) | 48 | 128 | 384 |
+| `--db-memtable-mb` (MiB) | 16 | 32 | 64 |
+| `--db-write-buffer-mb` (MiB) | 186 | 320 | 640 |
+| `--db-journal-mb` (MiB) | 372 | 640 | 1280 |
+| `--utxo-cache-entries` | 40000 | 120000 | 350000 |
+| `--ibd-batch-mb` (MiB) | 16 | 32 | 64 |
+| `--getdata-batch` (blocks) | 64 | 128 | 256 |
+| `--block-peers` | 3 | 6 | 8 |
+| `--header-peers` | 4 | 6 | 10 |
+| `--tx-peers` | 1 | 2 | 3 |
+| `--inflight-per-peer` | 2 | 2 | 3 |
+| `--verify-queue` (automatic depth) | 384 | 1536 | 6144 |
+| `--mempool-max-mb` (MiB) | 64 | 200 | 300 |
+| `--mempool-persist-interval` (seconds) | 0 | 60 | 60 |
+| `--fee-estimates-persist-interval` (seconds) | 0 | 300 | 300 |
+| `--status-interval` (seconds, headless) | 30 | 15 | 15 |
 
-- `low` (constrained hosts)
-  - Sync: `--getdata-batch 64`, `--block-peers 1`, `--header-peers 2`, `--tx-peers 0`,
-    `--inflight-per-peer 1`
-  - Mempool: `--mempool-max-mb 100`, `--mempool-persist-interval 0`,
-    `--fee-estimates-persist-interval 0`
-  - DB: `--db-cache-mb 128`, `--db-write-buffer-mb 512`, `--db-journal-mb 1024`,
-    `--db-memtable-mb 16`, `--db-flush-workers 1`, `--db-compaction-workers 2`
-  - Cache/workers: `--utxo-cache-entries 50000`, `--header-verify-workers 1`,
-    `--shielded-workers 1`
-- `default`
-  - No overrides; uses built-in defaults.
-- `high` (throughput-oriented)
-  - Sync: `--getdata-batch 256`, `--block-peers 6`, `--header-peers 8`, `--tx-peers 4`,
-    `--inflight-per-peer 2`
-  - Mempool: `--mempool-max-mb 1000`
-  - DB: `--db-write-buffer-mb 4096`, `--db-journal-mb 16384`, `--db-memtable-mb 128`,
-    `--db-flush-workers 4`, `--db-compaction-workers 6`
-  - Cache: `--utxo-cache-entries 1000000`
+[Worker counts](#validation-and-workers) depend on the profile and available CPUs.
+The TUI disables status logs unless you set `--status-interval` explicitly.
 
 ## Fjall tuning
 
-These flags control Fjall memory usage.
+`--db-cache-mb` sets the block cache size. `--db-memtable-mb` sets the base memtable
+size for 23 keyspaces. Seven use the full size, seven cap it at 8 MiB each and
+nine cap it at 2 MiB each. The total memtable budgets for `low-ram`, `balanced`
+and `fast` are 186, 298 and 522 MiB.
 
-Defaults (mainnet sync-focused; some values are auto-tuned to safe minima):
-- `--db-cache-mb 256`
-- `--db-write-buffer-mb 2048`
-- `--db-journal-mb 2048`
-- `--db-memtable-mb 64`
-- `--db-flush-workers 2`
-- `--db-compaction-workers 4`
+The minimum `--db-write-buffer-mb` is the total budget rounded up to whole MiB
+(at least 1 MiB). The minimum `--db-journal-mb` is twice the write buffer
+minimum or 64 MiB, whichever is larger. At startup the node raises smaller
+values and warns if you set them explicitly. For `low-ram` the write buffer
+rises from 160 to 186 MiB and the journal from 320 to 372 MiB.
 
-- `--db-cache-mb N` - block cache size.
-- `--db-write-buffer-mb N` - max write buffer size.
-- `--db-journal-mb N` - max journaling size.
-- `--db-memtable-mb N` - per-partition memtable size.
-- `--db-flush-workers N` - flush worker threads.
-- `--db-compaction-workers N` - compaction worker threads.
-- By default Fjall synchronizes its journal on every published batch. During initial sync, the node combines multiple blocks into a batch. Setting `--db-fsync-ms N` to a positive interval (milliseconds) allows buffered writes between syncs. Passing `0` disables automatic journal sync. Either override can lose recent batches if the machine loses power.
+The write buffer is a flush threshold. When usage exceeds it, the node can
+rotate a memtable for flushing. Check `db_max_write_buffer_bytes` and
+`db_max_journal_bytes` in `/stats` for the effective settings.
 
-If you see long pauses where blocks stop connecting while the process remains alive, this is often
-Fjall write throttling due to L0 segment buildup. Practical mitigations:
-
-- Ensure `--db-write-buffer-mb` is comfortably above `--db-memtable-mb × 19` (current partition count).
-- Ensure `--db-journal-mb` is at least `2 × --db-memtable-mb × 19` (journal GC requires all partitions to flush).
-- Increase `--db-compaction-workers` (and optionally `--db-flush-workers`) on hosts with spare CPU.
-
-When `--db-write-buffer-mb` or `--db-journal-mb` is set below these minima, `fluxd` clamps the values
-upward at startup (and prints a warning) to avoid long write halts.
-
-`fluxd` also monitors Fjall write-buffer and journal pressure at runtime and may rotate memtables to
-proactively trigger flush + journal GC. When this happens it prints a periodic warning and `/stats`
-will show the relevant `db_*` counters.
+By default Fjall synchronizes its journal on every published batch. Setting
+`--db-fsync-ms N` to a positive interval (milliseconds) allows buffered writes
+between syncs. Passing `0` disables automatic journal sync. Either override
+can lose recent batches if the machine loses power.
 
 At a quiet tip the node can rotate up to four active memtables per poll when Fjall estimates
 more than 16 MiB of retained memtables. It defers work while a snapshot, write batch or flush
@@ -222,10 +216,9 @@ when to try a flush and does not cap the memory used by the process.
 
 ## Chainstate caching
 
-- `--utxo-cache-entries N`
-  - In-memory cache for recently accessed UTXO entries (default: `200000`).
-  - Set to `0` to disable.
-  - This is a performance knob only; it does not affect consensus rules.
+`--utxo-cache-entries N` limits the number of recently accessed UTXOs kept in
+memory. See [Run profiles](#run-profiles) for defaults. Set `0` to disable
+the cache. This setting does not affect consensus rules.
 
 ## Shielded parameters
 
@@ -236,13 +229,21 @@ when to try a flush and does not cap the memory used by the process.
 
 - `--network mainnet|testnet|regtest` (default: mainnet).
 
-RPC defaults:
-- mainnet: `127.0.0.1:16124`
-- testnet/regtest: `127.0.0.1:26124`
+Default listener addresses depend on the network.
+
+| Network | P2P | JSON-RPC (operator build) |
+| --- | --- | --- |
+| mainnet | `0.0.0.0:16125` | `127.0.0.1:16124` |
+| testnet | `0.0.0.0:26125` | `127.0.0.1:26124` |
+| regtest | `0.0.0.0:26126` | `127.0.0.1:26124` |
+
+Use an explicit port when setting `--p2p-addr`. With an IP alone the CLI uses
+the network selected so far. For example, `--network regtest --p2p-addr 127.0.0.1`
+uses port `26125`. Use `--p2p-addr 127.0.0.1:26126` to bind the regtest port on loopback.
 
 ## Sync and peer behavior
 
-- `--p2p-addr IP:PORT` - bind address for inbound P2P connections (default: `0.0.0.0:<net p2p port>`).
+- `--p2p-addr IP:PORT` sets the inbound P2P [listener address](#network-selection).
 - `--no-p2p-listen` - disable inbound P2P listener (useful for running multiple local instances).
 - `--tor` - route all outbound P2P through a local Tor SOCKS5 proxy (`127.0.0.1:9050` / `9150`, fail-closed).
 - `--tor-listen` - automatically create/reload a persistent Tor v3 hidden service via Tor ControlPort (`ADD_ONION`), bind inbound P2P strictly to `127.0.0.1`, and exchange `.onion` peers via BIP 155 `addrv2` (implies `--tor`).
@@ -259,14 +260,21 @@ RPC defaults:
 - `--addnode HOST[:PORT]` - add a manual peer (repeatable; can also be set via `flux.conf` `addnode=...`).
   On regtest without a proxy, an explicit loopback socket such as `127.0.0.1:29100` is a local connection only. It stays out of the public address book and address gossip.
 - `--maxconnections N` - maximum total peer connections (inbound + outbound) (default: 125).
-- `--getdata-batch N` - max blocks per getdata request (default: 128).
-- `--block-peers N` - parallel peers for block download (default: 3).
-- `--header-peers N` - peers to probe for header sync (default: 4).
+- `--getdata-batch N` sets the maximum blocks per getdata request.
+- `--block-peers N` sets the target number of parallel block download peers.
+- `--header-peers N` sets the number of peers to probe for header sync.
 - `--header-peer HOST[:PORT]` - pin a specific header peer (repeatable; hostnames are resolved best-effort).
-- `--header-lead N` - target header lead over blocks (default: 20000, 0 disables cap).
-- `--tx-peers N` - relay peers for transaction inventory/tx relay (default: 2, 0 disables).
-- `--inflight-per-peer N` - concurrent getdata requests per peer (default: 1).
-- `--status-interval SECS` - status log interval (default: 15, 0 disables).
+- `--header-lead N` sets the target lead in blocks. All profiles default to `0`,
+  which leaves the lead uncapped until PoN is active and the tip reaches the last
+  checkpoint. The automatic limit then becomes 256 blocks.
+- `--tx-peers N` sets the number of transaction relay peers. Set `0` to disable.
+- `--inflight-per-peer N` sets the number of concurrent getdata requests per peer.
+- `--ibd-batch-mb N` sets the flush threshold for buffered writes during initial
+  block download and flatfile reindexing. Download batches need at least eight
+  blocks to use buffering. Set `0` to disable write batching.
+- `--status-interval SECS` sets the status log interval. Set `0` to disable.
+
+See [Run profiles](#run-profiles) for sync and mempool defaults.
 
 ## Mempool
 
@@ -277,12 +285,12 @@ Requests for the mempool share the paced batches and cover up to 50,000 entries 
 Local submission through RPC, Electrum or Esplora supports opt-in replacement under the mempool rules. C++ Flux peers do not relay these replacements. See [sendrawtransaction](RPC.md#sendrawtransaction) before relying on a fee increase.
 
 - `--mempool-max-mb N` (alias: `--maxmempool N`)
-  - Maximum mempool size in MiB (default: `300`).
+  - Maximum mempool size in MiB.
   - Set to `0` to disable the size cap.
   - When the cap is exceeded, the daemon evicts transactions by lowest fee-rate first (tie-break:
     oldest first).
 - `--mempool-persist-interval SECS`
-  - Persist mempool to `mempool.dat` every N seconds (default: `60`).
+  - Persist mempool to `mempool.dat` every N seconds.
   - Set to `0` to disable mempool persistence (no load and no save).
 - `--minrelaytxfee <rate>` (alias: `--min-relay-tx-fee`)
   - Minimum relay fee-rate used for standardness (dust), fee filtering, and free-tx rate limiting.
@@ -300,24 +308,35 @@ Local submission through RPC, Electrum or Esplora supports opt-in replacement un
 - `--require-standard`
   - Force standardness checks even on regtest.
 - `--fee-estimates-persist-interval SECS`
-  - Persist fee estimator samples to `fee_estimates.dat` every N seconds (default: `300`).
-  - Set to `0` to disable persistence.
+  - Save fee estimator samples to `fee_estimates.dat` every N seconds.
+  - Set `0` to disable periodic saves. Existing samples still load at startup.
 
 Practical notes:
 - Increase `--header-peers` and `--header-verify-workers` to boost header throughput.
 - Increase `--getdata-batch` and `--inflight-per-peer` to raise block download parallelism.
-- Set `--header-lead 0` to allow unlimited header lead (useful for fast bootstraps).
 
 ## Validation and workers
 
 - `--skip-script` - disable script validation (testing only).
-- `--header-verify-workers N` - PoW header verification threads (0 = auto).
-- `--verify-workers N` - pre-validation worker threads (0 = auto).
-- `--verify-queue N` - pre-validation queue depth (0 = auto).
-- `--shielded-workers N` - shielded verification threads (0 = auto).
 
-Auto worker defaults aim to keep shielded proof verification saturated while leaving CPU for
-block connect/DB work.
+Automatic worker counts use the number of available logical CPUs `C` (fallback 4).
+Verification uses `V = C - 1` when at least three CPUs are available and `V = C`
+otherwise. Round divisions down and keep each result within the range shown.
+
+| Worker setting | `low-ram` | `balanced` | `fast` |
+| --- | --- | --- | --- |
+| `--header-verify-workers` and `--verify-workers` (each) | V (1 to 4) | V (1 to 16) | V (1 to 32) |
+| `--shielded-workers` | V / 2 (1 to 2) | V (1 to 8) | V (1 to 16) |
+| `--db-flush-workers` | 1 | C / 4 (1 to 3) | C / 3 (2 to 4) |
+| `--db-compaction-workers` | C / 2 (1 to 2) | C / 2 (2 to 6) | 2 × C / 3 (3 to 8) |
+
+The PoW header, block and shielded verification flags default to `0` for
+automatic sizing. Omit the two database flags for automatic sizing or set
+positive counts. Fjall adds both counts to size one shared pool.
+
+`--verify-queue N` sets the verification queue depth. The default `0` uses
+`--getdata-batch` × `--inflight-per-peer` × `--block-peers` with a minimum
+depth of 64. The calculation treats `--block-peers 0` as one peer.
 
 ## RPC
 
