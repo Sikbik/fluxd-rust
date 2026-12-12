@@ -24024,8 +24024,7 @@ fn rpc_getblocktemplate<S: fluxd_storage::KeyValueStore>(
         .next_work_required_bits(&prev_hash, height, curtime as i64, &chain_params.consensus)
         .map_err(map_internal)?;
 
-    let pon_active =
-        network_upgrade_active(height, &chain_params.consensus.upgrades, UpgradeIndex::Pon);
+    let pon_active = chain_params.consensus.pon_blocks_active(height);
     let sapling_active = network_upgrade_active(
         height,
         &chain_params.consensus.upgrades,

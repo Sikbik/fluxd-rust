@@ -1,7 +1,6 @@
 //! Opt-in parity with the PoN schedule of the C++ v9.1.0 regtest miner.
 
 use fluxd_consensus::params::{chain_params, ChainParams, Network};
-use fluxd_consensus::upgrades::UpgradeIndex;
 use std::path::Path;
 
 pub(super) fn params(network: Network, pon: bool) -> Result<ChainParams, String> {
@@ -10,7 +9,7 @@ pub(super) fn params(network: Network, pon: bool) -> Result<ChainParams, String>
         if network != Network::Regtest {
             return Err("--regtest-pon requires --regtest".into());
         }
-        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+        params.consensus.regtest_pon = true;
     }
     Ok(params)
 }
@@ -38,7 +37,9 @@ mod tests {
     use super::*;
     use fluxd_consensus::money::COIN;
     use fluxd_consensus::rewards::block_subsidy;
-    use fluxd_consensus::upgrades::network_upgrade_active;
+    use fluxd_consensus::upgrades::{
+        current_epoch_branch_id, network_upgrade_active, UpgradeIndex, SPROUT_BRANCH_ID,
+    };
 
     #[test]
     fn only_opted_in_regtest_uses_the_cpp_schedule() {
@@ -58,7 +59,20 @@ mod tests {
         ));
         let pon = params(Network::Regtest, true).unwrap().consensus;
         assert!(!network_upgrade_active(0, &pon.upgrades, UpgradeIndex::Pon));
-        assert!(network_upgrade_active(1, &pon.upgrades, UpgradeIndex::Pon));
+        assert!(!default.pon_blocks_active(1));
+        assert!(!pon.pon_blocks_active(0));
+        for height in [1, 60, 99, 101] {
+            assert!(pon.pon_blocks_active(height));
+            assert!(!network_upgrade_active(
+                height,
+                &pon.upgrades,
+                UpgradeIndex::Pon
+            ));
+            assert_eq!(
+                current_epoch_branch_id(height, &pon.upgrades),
+                SPROUT_BRANCH_ID
+            );
+        }
         assert_eq!(pon.pon_schedule_origin(), -1);
         assert_eq!(block_subsidy(98, &pon), 14 * COIN);
         assert_eq!(block_subsidy(99, &pon), 14 * COIN * 9 / 10);

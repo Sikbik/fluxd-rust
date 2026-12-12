@@ -15,7 +15,7 @@ use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::utxo::UtxoEntry;
 use fluxd_consensus::params::ChainParams;
-use fluxd_consensus::upgrades::{network_upgrade_active, UpgradeIndex};
+use fluxd_consensus::upgrades::UpgradeIndex;
 use fluxd_consensus::Hash256;
 use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus};
 use fluxd_pon::slot::get_slot_number;
@@ -479,7 +479,7 @@ pub fn build_recent_blocks<S: KeyValueStore>(
                     )
                 }
                 None => (
-                    network_upgrade_active(height, &params.consensus.upgrades, UpgradeIndex::Pon),
+                    params.consensus.pon_blocks_active(height),
                     0,
                     String::new(),
                     None,
@@ -533,8 +533,7 @@ pub fn build_pon_status<S: KeyValueStore>(
 
     let pon_activation_height =
         params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
-    let pon_active = tip_height >= 0
-        && network_upgrade_active(tip_height, &params.consensus.upgrades, UpgradeIndex::Pon);
+    let pon_active = tip_height >= 0 && params.consensus.pon_blocks_active(tip_height);
     let slot_duration_secs = if pon_active {
         params.consensus.pon_target_spacing
     } else {
@@ -871,7 +870,7 @@ fn build_block_search_json<S: KeyValueStore>(
             )
         }
         None => (
-            network_upgrade_active(entry.height, &params.consensus.upgrades, UpgradeIndex::Pon),
+            params.consensus.pon_blocks_active(entry.height),
             0,
             String::new(),
             None,

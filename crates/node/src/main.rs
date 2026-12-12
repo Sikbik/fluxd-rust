@@ -8665,11 +8665,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     break;
                 }
             }
-            let pon_active = fluxd_consensus::upgrades::network_upgrade_active(
-                download_state.tip_height,
-                &params.consensus.upgrades,
-                fluxd_consensus::upgrades::UpgradeIndex::Pon,
-            );
+            let pon_active = params
+                .consensus
+                .pon_blocks_active(download_state.tip_height);
             let effective_header_lead = if header_lead > 0 {
                 header_lead
             } else if pon_active && download_state.tip_height >= latest_checkpoint {
@@ -10059,11 +10057,7 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
     };
     let best_block = chainstate.best_block().map_err(|err| err.to_string())?;
     let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
-    let pon_active_at_header = network_upgrade_active(
-        best_header.height,
-        &params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
+    let pon_active_at_header = params.consensus.pon_blocks_active(best_header.height);
     let best_header_descends_from_best_block = match best_block.as_ref() {
         Some(bb) => {
             best_header.height >= bb.height

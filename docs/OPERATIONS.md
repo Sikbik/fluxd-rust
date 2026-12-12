@@ -141,7 +141,7 @@ For a fresh sync, prefer a new data directory. `--resync` discards the local cha
 
 ## Compare the two regtest daemons
 
-C++ v9.1.0 mines PoN at height 1 on regtest and counts difficulty and reward intervals from the configured height of -1. Use `--regtest --regtest-pon` in a fresh test directory to reproduce this behavior. The option is unavailable on mainnet and testnet. Regular Rust regtest keeps its PoW schedule. The two regtest modes use different directories and cannot reopen each other's history.
+C++ v9.1.0 mines PoN at height 1 on regtest and counts difficulty and reward intervals from the configured height of -1. The transaction branch ID and FluxNode expiration rules still follow the regtest upgrade table. Use `--regtest --regtest-pon` in a fresh test directory to reproduce this behavior. The option is unavailable on mainnet and testnet. Regular Rust regtest keeps its PoW schedule. The two regtest modes use different directories and cannot reopen each other's history.
 
 The integration test starts temporary local nodes. Supply a verified C++ v9.1.0 release, its public proving parameters, and the LevelDB reader built below. Run in an isolated network namespace with loopback enabled. The test compares genesis, a rejected target, a competing branch, the first retarget, the first subsidy reduction, a restart and both UTXO commitments.
 

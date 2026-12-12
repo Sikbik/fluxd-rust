@@ -65,6 +65,10 @@ class Differential(RegtestCase):
         self.fail("C++ regtest did not become ready")
 
     def assert_snapshot(self, cpp):
+        cpp_chain = json.loads(cpp("getblockchaininfo"))
+        rust_chain = json.loads(self.cli("rust", "getblockchaininfo"))
+        for key in ("chaintip", "nextblock"):
+            self.assertEqual(cpp_chain["consensus"][key], rust_chain["consensus"][key], key)
         cpp_info = cpp("gettxoutsetinfo")
         rust_info = self.cli("rust", "gettxoutsetinfo")
         left = json.loads(cpp_info, parse_float=Decimal)

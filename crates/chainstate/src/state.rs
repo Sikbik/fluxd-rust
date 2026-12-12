@@ -2196,7 +2196,7 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+        let pon_active = params.pon_blocks_active(height);
         if header.version < MIN_BLOCK_VERSION {
             return Err(ChainStateError::InvalidHeader("block version too low"));
         }
@@ -2565,7 +2565,7 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+        let pon_active = params.pon_blocks_active(height);
         if header.version < MIN_BLOCK_VERSION {
             return Err(ChainStateError::InvalidHeader("block version too low"));
         }
@@ -2836,7 +2836,7 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+        let pon_active = params.pon_blocks_active(height);
         if header.is_pon() && !pon_active {
             return Err(ChainStateError::InvalidHeader(
                 "pon upgrade inactive but header is pon",
@@ -2982,7 +2982,7 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(block_bits_from_params(params));
         }
 
-        if network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon) {
+        if params.pon_blocks_active(height) {
             return expected_pon_bits(self, prev_hash, height, params, pending);
         }
 
@@ -3916,8 +3916,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 tiers_present[(payout.tier - 1) as usize] = true;
             }
         }
-        let check_dev_fund =
-            network_upgrade_active(height, &params.consensus.upgrades, UpgradeIndex::Pon);
+        let check_dev_fund = params.consensus.pon_blocks_active(height);
         if payouts.is_empty() && !check_dev_fund {
             return Ok(Vec::new());
         }
@@ -4207,9 +4206,7 @@ impl<S: KeyValueStore> ChainState<S> {
         };
         let mut pon_sig_time = Duration::ZERO;
         let mut pon_sig_blocks = 0u64;
-        if block.header.is_pon()
-            && network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon)
-        {
+        if block.header.is_pon() && consensus.pon_blocks_active(height) {
             let pon_sig_start = Instant::now();
             if pon_validation::is_pon_signature_bypass(&block.header, consensus) {
                 pon_validation::validate_pon_signature(&block.header, consensus, &[])?;

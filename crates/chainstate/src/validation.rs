@@ -339,7 +339,7 @@ fn validate_header(
     params: &ConsensusParams,
     flags: &ValidationFlags,
 ) -> Result<(), ValidationError> {
-    let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+    let pon_active = params.pon_blocks_active(height);
     if block.header.version < MIN_BLOCK_VERSION {
         return Err(ValidationError::InvalidHeader("block version too low"));
     }

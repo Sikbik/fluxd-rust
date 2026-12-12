@@ -1164,7 +1164,7 @@ fn evaluate_slot_eligibility<S: KeyValueStore>(
     };
 
     let next_height = tip.height.saturating_add(1);
-    if !network_upgrade_active(next_height, &params.consensus.upgrades, UpgradeIndex::Pon) {
+    if !params.consensus.pon_blocks_active(next_height) {
         return EligibilityCheck::RetryAfter(Duration::from_secs(5));
     }
 

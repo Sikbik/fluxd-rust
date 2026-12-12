@@ -13,6 +13,8 @@ pub enum Network {
 #[derive(Clone, Debug)]
 pub struct ConsensusParams {
     pub network: Network,
+    /// Reproduce C++ regtest's block schedule without activating a transaction upgrade.
+    pub regtest_pon: bool,
     pub hash_genesis_block: Hash256,
     pub genesis_time: u32,
     pub coinbase_must_be_protected: bool,
@@ -46,16 +48,24 @@ pub struct ConsensusParams {
 }
 
 impl ConsensusParams {
-    /// C++ v9.1.0 regtest uses the raw -1 PoN upgrade height for reward
-    /// reductions and target windows, even though its first PoN block is 1.
-    /// Keep normal upgrade activation separate so genesis stays a PoW block.
-    pub fn pon_schedule_origin(&self) -> i32 {
-        let height = self.upgrades[crate::upgrades::UpgradeIndex::Pon.as_usize()].activation_height;
-        if self.network == Network::Regtest && height == 1 {
-            NetworkUpgrade::NO_ACTIVATION_HEIGHT
-        } else {
-            height
+    /// Mirrors IsPONActive for block rules. The C++ regtest miner starts
+    /// PoN after genesis even though the PoN network upgrade remains disabled.
+    /// Transaction branch IDs and FluxNode expiration rules use the upgrade table.
+    pub fn pon_blocks_active(&self, height: i32) -> bool {
+        if self.network == Network::Regtest && self.regtest_pon {
+            return height > 0;
         }
+        crate::upgrades::network_upgrade_active(
+            height,
+            &self.upgrades,
+            crate::upgrades::UpgradeIndex::Pon,
+        )
+    }
+
+    /// Difficulty and reward windows count from the raw upgrade height,
+    /// including the -1 sentinel on C++ regtest.
+    pub fn pon_schedule_origin(&self) -> i32 {
+        self.upgrades[crate::upgrades::UpgradeIndex::Pon.as_usize()].activation_height
     }
 
     pub fn subsidy_slow_start_shift(&self) -> i32 {
@@ -329,6 +339,7 @@ fn mainnet_consensus_params() -> ConsensusParams {
 
     ConsensusParams {
         network: Network::Mainnet,
+        regtest_pon: false,
         hash_genesis_block: hash256_from_hex(
             "00052461a5006c2e3b74ce48992a08695607912d5604c3eb8da25749b0900444",
         )
@@ -443,6 +454,7 @@ fn testnet_consensus_params() -> ConsensusParams {
 
     ConsensusParams {
         network: Network::Testnet,
+        regtest_pon: false,
         hash_genesis_block: hash256_from_hex(
             "0042202a64a929fc25cc10e68615ddbe38007b1b40da08acd3f530f83c79b9d1",
         )
@@ -564,6 +576,7 @@ fn regtest_consensus_params() -> ConsensusParams {
 
     ConsensusParams {
         network: Network::Regtest,
+        regtest_pon: false,
         hash_genesis_block: hash256_from_hex(
             "01998760a88dc2b5715f69d2f18c1d90e0b604612242d9099eaff3048dd1e0ce",
         )
