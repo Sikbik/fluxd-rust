@@ -13672,7 +13672,9 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let mut derived_single: Vec<(u32, crate::pq_vault::PqVaultSpec)> = Vec::new();
     let mut derived_multisig: Vec<(u32, crate::pq_vault::PqMultisigVaultSpec)> = Vec::new();
     let mut balances_by_addr: HashMap<String, PqVaultBalance> = HashMap::new();
-    let mut has_address_history = false;
+    // The count and prior derivation cursors extend the search. They are never
+    // evidence that a particular address was issued by an older wallet.
+    let mut matched: HashSet<String> = candidate.spends.keys().cloned().collect();
 
     // Never reset deterministic derivation indices below any already-known spent, archived, or
     // existing vault record even when historical addressindex lookups are unavailable.
@@ -13680,6 +13682,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let mut known_multisig_next = candidate.next_multisig_index;
     for v in &candidate.vaults {
         if let Some(idx) = v.derivation_index {
+            matched.insert(v.address.clone());
             let next = idx.saturating_add(1);
             if v.kind == "pq_2of2_multisig" {
                 known_multisig_next = known_multisig_next.max(next);
@@ -13704,7 +13707,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let has_address_index = chainstate.index_ready(SecondaryIndex::Address);
     let address_index_warning = if !has_address_index {
         Some(
-            "addressindex is disabled or incomplete. Recovery can only detect currently unspent UTXOs and locally recorded vaults. Rebuild addressindex or pass an explicit force_count to recover known legacy addresses. Do not reuse them."
+            "addressindex is disabled or incomplete. Recovery can only detect unspent coins and locally recorded vaults. A force_count extends the search. Rebuild addressindex to find spent deposits. Do not reuse addresses."
                 .to_string(),
         )
     } else {
@@ -13757,7 +13760,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                     continue;
                 };
                 if vault_spends::recover_usage(chainstate, spk, addr, &mut candidate)? {
-                    has_address_history = true;
+                    matched.insert(addr.clone());
                     if *is_multisig {
                         highest_used_multisig =
                             Some(highest_used_multisig.map_or(*idx, |prev| prev.max(*idx)));
@@ -13783,6 +13786,10 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                 continue;
             }
             if let Some((is_multisig, idx, addr)) = spk_to_slot.get(&utxo.script_pubkey) {
+                if utxo.value <= 0 {
+                    continue;
+                }
+                matched.insert(addr.clone());
                 let bal = balances_by_addr.entry(addr.clone()).or_default();
                 bal.utxo_count = bal.utxo_count.saturating_add(1);
                 if utxo.confirmations > 0 {
@@ -13811,12 +13818,10 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let keep_single = highest_used_single
         .map(|h| h.saturating_add(1))
         .unwrap_or(0)
-        .max(force_count)
         .max(known_single_next);
     let keep_multisig = highest_used_multisig
         .map(|h| h.saturating_add(1))
         .unwrap_or(0)
-        .max(force_count)
         .max(known_multisig_next);
 
     let now = unix_now_secs();
@@ -13841,7 +13846,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
 
     for (idx, spec) in derived_single
         .into_iter()
-        .filter(|(idx, _)| *idx < keep_single)
+        .filter(|(_, spec)| matched.contains(&spec.address))
     {
         let bal = balances_by_addr
             .get(&spec.address)
@@ -13886,7 +13891,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
 
     for (idx, spec) in derived_multisig
         .into_iter()
-        .filter(|(idx, _)| *idx < keep_multisig)
+        .filter(|(_, spec)| matched.contains(&spec.address))
     {
         let bal = balances_by_addr
             .get(&spec.address)
@@ -13930,8 +13935,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     }
 
     // An unmatched scan must neither create a sidecar nor replace an existing seed.
-    let has_matches = funded_count > 0 || has_address_history || force_count > 0;
-    if (existing.is_none() || replacing_different_seed) && !has_matches {
+    if recovered_rows.is_empty() {
         crate::trim_process_memory();
         return Ok(PqRecoverSummary {
             recovered_count: 0,
@@ -42272,7 +42276,9 @@ fn build_service_unavailable() -> Vec<u8> {
 
 #[cfg(test)]
 mod hardening_tests {
-    use super::tests::legacy_vaults::{legacy_hash_vault, recover_different_seed};
+    use super::tests::legacy_vaults::{
+        fund_incoming_seed_without_index, legacy_hash_vault, recover_different_seed,
+    };
     use super::*;
 
     #[test]
@@ -43152,7 +43158,8 @@ mod hardening_tests {
         assert_eq!(scan["recoveredCount"], json!(0));
         assert!(fs::read(&path).unwrap() == orig_bytes);
 
-        // 2. Even a forced recovery count cannot displace a funded seed.
+        // 2. Even a matched incoming deposit cannot displace a funded seed.
+        fund_incoming_seed_without_index(&chainstate, params.network);
         let spk1 = address_to_script_pubkey(&v1.address, params.network).unwrap();
         let mut batch = fluxd_storage::WriteBatch::new();
         let op = OutPoint {
@@ -47528,6 +47535,7 @@ mod hardening_tests {
         let m_params = fluxd_consensus::params::chain_params(Network::Mainnet);
         let m_wallet = Mutex::new(Wallet::load_or_create(&mainnet_dir, Network::Mainnet).unwrap());
         legacy_hash_vault(&m_wallet, m_params.network, false);
+        fund_incoming_seed_without_index(&m_chainstate, m_params.network);
         let err = recover_different_seed(&m_chainstate, &mempool, &m_wallet, m_params.network)
             .expect_err("unsynced mainnet node must reject hash vault seed replacement");
         assert!(err.contains("not synced or tip is stale"));
@@ -47774,8 +47782,10 @@ mod hardening_tests {
             .unwrap()
             .lock_outpoints_with_reason(vec![coll_op], "test-backup-lock")
             .expect("write coin_control.json");
-        recover_different_seed(&chainstate, &mempool, &wallet, params.network)
+        fund_incoming_seed_without_index(&chainstate, params.network);
+        let recovery = recover_different_seed(&chainstate, &mempool, &wallet, params.network)
             .expect("replacing an unfunded seed preserves a backup");
+        assert_eq!(recovery.funded_count, 1);
         let pq_baks = crate::pq_vault::pq_vault_backup_paths(&data_dir).unwrap();
         assert!(!pq_baks.is_empty());
 

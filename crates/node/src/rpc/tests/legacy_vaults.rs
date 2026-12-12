@@ -32,7 +32,40 @@ pub(in crate::rpc) fn legacy_hash_vault(
     record
 }
 
-/// An explicit recovery count reaches the replacement guard even without a matching deposit.
+/// The replacement tests need a genuine match for the incoming seed.
+pub(in crate::rpc) fn incoming_deposit_script(network: Network) -> Vec<u8> {
+    crate::pq_vault::derive_pq_single_vault(&[0x55; 32], 0, network)
+        .unwrap()
+        .0
+        .script_pubkey
+        .clone()
+}
+
+pub(in crate::rpc) fn fund_incoming_seed_without_index<S: fluxd_storage::KeyValueStore>(
+    chain: &ChainState<S>,
+    network: Network,
+) {
+    assert!(!chain.index_ready(SecondaryIndex::Address));
+    let mut batch = fluxd_storage::WriteBatch::new();
+    let outpoint = OutPoint {
+        hash: [0xe4; 32],
+        index: 0,
+    };
+    let coin = fluxd_chainstate::utxo::UtxoEntry {
+        value: COIN,
+        script_pubkey: incoming_deposit_script(network),
+        height: 0,
+        tx_version: None,
+        is_coinbase: false,
+    };
+    batch.put(
+        fluxd_storage::Column::Utxo,
+        fluxd_chainstate::utxo::OutPointKey::new(&outpoint).as_bytes(),
+        coin.encode(),
+    );
+    chain.commit_batch(batch).unwrap();
+}
+
 pub(in crate::rpc) fn recover_different_seed<S: fluxd_storage::KeyValueStore>(
     chain: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -149,13 +182,47 @@ fn retired_hash_vault_rpcs_are_absent_and_empty_reads_leave_no_sidecar() {
         RPC_WALLET_ERROR
     );
     for seed in [Value::Null, json!("55".repeat(32))] {
-        let scan = call("recoverpqvaults", vec![seed, json!(2)]).unwrap();
-        assert_eq!(scan["recoveredCount"], 0);
+        for count in [0, 3] {
+            let scan = call(
+                "recoverpqvaults",
+                vec![seed.clone(), json!(2), json!(count)],
+            )
+            .unwrap();
+            assert_eq!(scan["scannedSingle"], count + 2);
+            assert_eq!(scan["scannedMultisig"], count + 2);
+            assert_eq!(scan["recoveredCount"], 0);
+            assert_eq!(scan["vaults"], json!([]));
+        }
     }
     assert!(!PqVaultStore::path_for(&dir).exists());
     assert!(crate::pq_vault::pq_vault_backup_paths(&dir)
         .unwrap()
         .is_empty());
     drop(ctx);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovery_count_cannot_displace_an_unfunded_seed_or_fill_unused_slots() {
+    let (chain, params, dir) = setup_regtest_chainstate();
+    let wallet = Mutex::new(Wallet::load_or_create(&dir, params.network).unwrap());
+    let mp = Mutex::new(Mempool::new(1024 * 1024));
+    let old = legacy_hash_vault(&wallet, params.network, true);
+    let path = PqVaultStore::path_for(&dir);
+    let before = fs::read(&path).unwrap();
+    let scan = recover_different_seed(&chain, &mp, &wallet, params.network).unwrap();
+    assert_eq!(scan.recovered_count, 0);
+    assert!(fs::read(&path).unwrap() == before);
+    assert!(crate::pq_vault::pq_vault_backup_paths(&dir)
+        .unwrap()
+        .is_empty());
+    let scan =
+        recover_pq_vaults_from_seed(&chain, &mp, &wallet, None, 2, 4, params.network).unwrap();
+    assert_eq!(scan.recovered_count, 1);
+    assert_eq!(scan.vaults[0].address, old.address);
+    let after = PqVaultStore::load(&dir).unwrap().unwrap();
+    assert_eq!(after.vaults.len(), 1);
+    assert_eq!((after.next_single_index, after.next_multisig_index), (0, 1));
+    drop(chain);
     fs::remove_dir_all(dir).unwrap();
 }

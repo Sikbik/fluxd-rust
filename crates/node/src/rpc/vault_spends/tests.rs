@@ -1,5 +1,7 @@
 use super::*;
-use crate::rpc::tests::legacy_vaults::{legacy_hash_vault, recover_different_seed};
+use crate::rpc::tests::legacy_vaults::{
+    incoming_deposit_script, legacy_hash_vault, recover_different_seed,
+};
 use crate::ssp::PqVaultRecord;
 use crate::tests::{build_coinbase_tx, connect_regtest_block};
 use fluxd_chainstate::flatfiles::FlatFileStore;
@@ -242,6 +244,15 @@ fn assert_confirmed(row: &Value, txid: Hash256, height: i32, block: Hash256) {
 
 #[test]
 fn encrypted_ssp_only_deposits_migrate_on_signing_and_retain_disclosure() {
+    check_ssp_only_recovery(true);
+}
+
+#[test]
+fn unencrypted_ssp_only_deposits_migrate_on_signing_and_retain_disclosure() {
+    check_ssp_only_recovery(false);
+}
+
+fn check_ssp_only_recovery(encrypted: bool) {
     use crate::ssp::SspVaultState;
     for multisig in [false, true] {
         let f = Fixture::new(ChainStateOptions::standard());
@@ -267,29 +278,36 @@ fn encrypted_ssp_only_deposits_migrate_on_signing_and_retain_disclosure() {
         ssp.pq_vaults.push(record.clone());
         ssp.save_with_wallet(dir, &f.wallet.lock().unwrap())
             .unwrap();
-        rpc_encryptwallet(&f.wallet, vec![json!("legacy-ssp-passphrase")]).unwrap();
+        if encrypted {
+            rpc_encryptwallet(&f.wallet, vec![json!("legacy-ssp-passphrase")]).unwrap();
+        }
 
         let ssp_path = SspVaultState::path_for(dir);
-        let sealed = fs::read(&ssp_path).unwrap();
+        let original = fs::read(&ssp_path).unwrap();
         let view = PqVaultStore::load_readonly(dir).unwrap().unwrap();
-        assert!(view.is_sealed());
+        assert_eq!(view.is_sealed(), encrypted);
         let row = f.hash_row();
         assert_eq!(row["address"], record.address);
         assert_eq!(row["archived"], true);
         assert_eq!(row["utxos"], 1);
-        assert_eq!(
-            rpc_getpqseed(&f.wallet, vec![]).unwrap_err().code,
-            RPC_WALLET_UNLOCK_NEEDED
-        );
-        f.wallet
-            .lock()
-            .unwrap()
-            .walletpassphrase("legacy-ssp-passphrase", 600)
-            .unwrap();
-        let backup = rpc_getpqseed(&f.wallet, vec![]).unwrap();
+        let args = if encrypted {
+            assert_eq!(
+                rpc_getpqseed(&f.wallet, vec![]).unwrap_err().code,
+                RPC_WALLET_UNLOCK_NEEDED
+            );
+            f.wallet
+                .lock()
+                .unwrap()
+                .walletpassphrase("legacy-ssp-passphrase", 600)
+                .unwrap();
+            vec![]
+        } else {
+            vec![json!(false), json!(false), json!(true)]
+        };
+        let backup = rpc_getpqseed(&f.wallet, args).unwrap();
         assert!(backup["masterSeedHex"] == legacy.master_seed_hex);
         assert_eq!(backup["vaultFile"], ssp_path.display().to_string());
-        assert!(fs::read(&ssp_path).unwrap() == sealed);
+        assert!(fs::read(&ssp_path).unwrap() == original);
         assert!(!PqVaultStore::path_for(dir).exists());
 
         let txid = if multisig {
@@ -323,12 +341,13 @@ fn encrypted_ssp_only_deposits_migrate_on_signing_and_retain_disclosure() {
             assert_eq!(signed["broadcast"], false);
             signed["txid"].as_str().unwrap().to_owned()
         } else {
-            // The reviewed record still carries SSP ciphertext.
+            // An encrypted record still carries its original SSP ciphertext.
             let tx = f.sweep_record(&view.vaults[0], 10_000);
             hash256_to_hex(&tx.txid().unwrap())
         };
         let stored = PqVaultStore::load(dir).unwrap().unwrap();
-        assert!(stored.is_sealed() && !stored.has_unsealed_secrets());
+        assert_eq!(stored.is_sealed(), encrypted);
+        assert_eq!(stored.has_unsealed_secrets(), !encrypted);
         assert!(stored.spends[&record.address].preimage_exposed);
         assert_eq!(
             stored.spends[&record.address].attempted_txid.as_deref(),
@@ -361,15 +380,19 @@ fn recovery_finds_a_legacy_hd_deposit_without_a_local_sidecar() {
         .unwrap()
         .unwrap();
     let (vault, _) =
-        crate::pq_vault::derive_pq_single_vault(seed.as_ref(), 0, f.params.network).unwrap();
+        crate::pq_vault::derive_pq_single_vault(seed.as_ref(), 4, f.params.network).unwrap();
     f.fund(vault.script_pubkey.clone());
     assert!(!PqVaultStore::path_for(f.dir.path()).exists());
     let result =
-        recover_pq_vaults_from_seed(&f.chain, &f.mp, &f.wallet, None, 2, 0, f.params.network)
+        recover_pq_vaults_from_seed(&f.chain, &f.mp, &f.wallet, None, 2, 6, f.params.network)
             .unwrap();
+    assert_eq!(result.recovered_count, 1);
     assert_eq!(result.funded_count, 1);
     assert_eq!(result.vaults[0].address, vault.address);
     let saved = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    assert_eq!((saved.next_single_index, saved.next_multisig_index), (5, 0));
+    assert_eq!(saved.vaults.len(), 1);
+    assert_eq!(saved.spends.len(), 1);
     assert!(saved.master_seed_hex == hex_bytes(seed.as_ref()));
     assert_eq!(
         saved.hd_fingerprint_hex,
@@ -515,6 +538,7 @@ fn more_than_128_sweep_heights_stay_confirmed() {
 #[test]
 fn hash_conflict_disconnect_replacement_and_refunding_without_indexes() {
     let f = Fixture::new(ChainStateOptions::standard());
+    f.fund(incoming_deposit_script(f.params.network));
     let vault = f.hash_vault(false);
     let a = f.sweep(10_000);
     let b = f.sweep(20_000);
@@ -756,6 +780,7 @@ fn partial_export_exposes_preimage_and_split_conflicts_do_not_prove_a_sweep() {
 #[test]
 fn recovery_does_not_archive_an_immature_deposit_or_a_mempool_spend() {
     let f = Fixture::new(ChainStateOptions::full());
+    f.fund(incoming_deposit_script(f.params.network));
     let vault = legacy_hash_vault(&f.wallet, f.params.network, false);
     f.mine(hash_script(&vault), vec![]);
     let recover = || {
@@ -1141,14 +1166,16 @@ fn clean_unindexed_recovery_without_a_count_warns_and_retains_no_unused_addresse
 fn unindexed_recovery_persists_unknown_disclosure_for_retained_addresses_only() {
     for options in [ChainStateOptions::standard(), ChainStateOptions::lite()] {
         let f = Fixture::new(options);
-        // No recorded activity can be recovered from an unindexed UTXO view
-        // for previously spent coins. Keep the warning across a clean reload.
+        // Existing records survive without live coins. The extra scan range
+        // must not create a fresh deposit address in either derivation path.
+        legacy_hash_vault(&f.wallet, f.params.network, false);
+        legacy_hash_vault(&f.wallet, f.params.network, true);
         let recover = || {
             rpc_recoverpqvaults(
                 &f.chain,
                 &f.mp,
                 &f.wallet,
-                vec![Value::Null, json!(2), json!(1)],
+                vec![Value::Null, json!(2), json!(3)],
                 &f.params,
             )
             .unwrap()
