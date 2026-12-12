@@ -2,7 +2,7 @@
 
 Read the [upgrade and recovery guide](UPGRADING.md) before changing versions. It covers signing halts, backup bundles and index coverage.
 
-This document covers building, deploying, monitoring, and maintaining `fluxd-rust` in production.
+These procedures cover a test deployment. Use an isolated data directory and keep production keys and funds separate until validation, recovery and independent review are complete.
 
 ## Build from source
 
@@ -13,6 +13,10 @@ cargo build -p fluxd --release --locked --bins
 ```
 
 This produces `target/release/fluxd-rust`, `target/release/fluxd`, and `target/release/fluxd-cli`.
+
+## Docker
+
+Follow the [container guide](CONTAINERS.md) to prepare the data directory, start the service and check RPC and dashboard health from inside the container.
 
 ## Systemd service (recommended for long-running nodes)
 

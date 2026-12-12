@@ -6,6 +6,8 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 
 ### Updated
 
+- The container keeps RPC and the dashboard on its own loopback interface. Use the container CLI for local access. The dashboard uses port 18080 in the container and the sample systemd service.
+- Release builds use the pinned compiler and check the native binaries on Linux x86_64, Linux ARM64 and macOS ARM64 before packaging.
 - Build a foreground validator without the wallet, RPC, dashboard or light servers using --no-default-features. Standard builds keep the operator tools.
 - Use --regtest-pon with --regtest and a fresh test directory to replay C++ v9.1.0 PoN blocks. Regular regtest keeps its existing schedule.
 - Peers receive smaller transaction announcements at randomized intervals instead of a full list every minute. Fee replacement remains a local submission policy. A replacement might never reach a miner.
@@ -20,7 +22,6 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 - The Sapling and Sprout provers verify parameter files and retry initialization after a correction. Proxy startup checks local parameter integrity when parameter fetching is enabled.
 - PoN header requests resume as blocks arrive. Nodes at the same tip wait for new headers after an empty reply. The downloader releases large checkpoint buffers after use. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.
 - Rebuild timestamp coverage independently with --reindex-timestampindex. The upgrade guide describes index dependencies, minting recovery and the new backup format.
-
 - The node retains rollback data and pauses minting during interrupted fork switches. After a chain reorganization, it rechecks transactions and restores eligible parents before their children. Block recovery and peer reads run outside the network event loop.
 - The node serves optional indexes only when they cover the active tip. A selective rebuild updates the database version before clearing old rows. Rebuild older indexes once to establish their coverage.
 - gettxout works without a transaction index. An older coin whose origin was already pruned reports a null transaction version.

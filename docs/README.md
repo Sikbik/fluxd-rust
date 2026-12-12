@@ -10,7 +10,9 @@
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) covers internal workspace crates, data flow, and sync pipeline.
 - [`INDEXES.md`](INDEXES.md) covers on-disk Fjall schema and secondary index layout.
 - [`TELEMETRY.md`](TELEMETRY.md) covers `/stats` and Prometheus `/metrics` diagnostics.
-- [`OPERATIONS.md`](OPERATIONS.md) covers production deployment, systemd service, snapshots, and maintenance.
+- [`OPERATIONS.md`](OPERATIONS.md) covers the systemd service, snapshots and maintenance.
+- [Container setup](CONTAINERS.md) describes storage, local RPC, health checks and image pins.
+- [Dependency maintenance](DEPENDENCY_MAINTENANCE.md) lists tracked exceptions and their removal conditions.
 - [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) covers common sync, networking, and operational issues.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) covers branching workflow (`development` → `main`), verification, and consensus guidelines.
 - [`CHANGELOG.md`](CHANGELOG.md) covers `VERSION` and `CHANGELOG.md` release versioning rules and commands.
