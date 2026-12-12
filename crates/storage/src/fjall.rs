@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fjall::{
-    AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable, Snapshot,
+    config::PinningPolicy, AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode,
+    Readable, Snapshot,
 };
 
 use crate::{Column, KeyValueStore, PrefixVisitor, ReadSnapshot, StoreError, WriteBatch, WriteOp};
@@ -224,7 +225,18 @@ impl FjallOptions {
     }
 
     fn keyspace_options(&self, column: Column) -> KeyspaceCreateOptions {
-        KeyspaceCreateOptions::default().max_memtable_size(self.effective_memtable_size(column))
+        let options = KeyspaceCreateOptions::default()
+            .max_memtable_size(self.effective_memtable_size(column));
+        if column == Column::Utxo {
+            // A full filter or index can exceed one cache shard and be reread on
+            // each lookup. Pin these blocks outside the cache only for UTXOs.
+            // Fjall keeps the original policy when reopening an existing keyspace.
+            options
+                .filter_block_pinning_policy(PinningPolicy::all(true))
+                .index_block_pinning_policy(PinningPolicy::all(true))
+        } else {
+            options
+        }
     }
 }
 
@@ -670,6 +682,68 @@ mod tests {
             .as_nanos();
         dir.push(format!("fluxd_fjall_{tag}_{}_{nanos}", std::process::id()));
         dir
+    }
+
+    #[test]
+    fn pinning_is_specific_to_new_utxo_keyspaces() {
+        let defaults = KeyspaceCreateOptions::default();
+        let options = FjallOptions::default();
+        for column in Column::ALL {
+            let ks = options.keyspace_options(column);
+            if column == Column::Utxo {
+                assert_eq!(ks.filter_block_pinning_policy, PinningPolicy::all(true));
+                assert_eq!(ks.index_block_pinning_policy, PinningPolicy::all(true));
+            } else {
+                assert_eq!(
+                    ks.filter_block_pinning_policy,
+                    defaults.filter_block_pinning_policy
+                );
+                assert_eq!(
+                    ks.index_block_pinning_policy,
+                    defaults.index_block_pinning_policy
+                );
+            }
+            assert_eq!(ks.filter_policy, defaults.filter_policy);
+            assert_eq!(ks.data_block_size_policy, defaults.data_block_size_policy);
+        }
+    }
+
+    #[test]
+    fn reopening_preserves_utxo_records_and_original_read_policy() {
+        for legacy in [false, true] {
+            let dir = temp_store_dir("utxo_pinning");
+            let expected = if legacy {
+                KeyspaceCreateOptions::default()
+            } else {
+                FjallOptions::default().keyspace_options(Column::Utxo)
+            };
+            if legacy {
+                let db = Database::builder(&dir).open().unwrap();
+                db.keyspace(Column::Utxo.as_str(), KeyspaceCreateOptions::default)
+                    .unwrap()
+                    .insert([1; 36], b"coin")
+                    .unwrap();
+                db.persist(PersistMode::SyncAll).unwrap();
+            } else {
+                let store = FjallStore::open(&dir).unwrap();
+                store.put(Column::Utxo, &[1; 36], b"coin").unwrap();
+            }
+
+            let store = FjallStore::open(&dir).unwrap();
+            let ks = store.keyspace(Column::Utxo).unwrap();
+            assert_eq!(
+                ks.config.filter_block_pinning_policy,
+                expected.filter_block_pinning_policy
+            );
+            assert_eq!(
+                ks.config.index_block_pinning_policy,
+                expected.index_block_pinning_policy
+            );
+            assert_eq!(store.get(Column::Utxo, &[1; 36]).unwrap().unwrap(), b"coin");
+            assert_eq!(store.get(Column::Utxo, &[2; 36]).unwrap(), None);
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
