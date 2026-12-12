@@ -14,7 +14,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 
 ### Fixed
 
-- Hash and timelock vaults check which transaction spent the funds before showing a confirmation. A reorganization can reverse a confirmation. It cannot hide a preimage already disclosed.
+- Hash and timelock vaults check which transaction spent the funds before showing a confirmation. A reorganization can reverse a confirmation. It cannot hide a preimage already disclosed. Restored wallets retry missing spend evidence and warn when disclosure history is incomplete.
 - The Sapling and Sprout provers verify parameter files and retry initialization after a correction. Proxy startup checks local parameter integrity when parameter fetching is enabled.
 - PoN header requests resume as blocks arrive. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.
 - Rebuild timestamp coverage independently with --reindex-timestampindex. The upgrade guide describes index dependencies, minting recovery and the new backup format.

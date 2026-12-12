@@ -1063,14 +1063,31 @@ const PQ_VAULT_MAC_DOMAIN: &[u8] = b"fluxd-pq-vault-mac-v1";
 #[serde(default)]
 pub(crate) struct VaultSpend {
     pub preimage_exposed: bool,
+    /// Indexed recovery stopped before ruling out a historical opening.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exposure_unknown: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exposed_branches: Vec<crate::pq_timelock::TimelockSpendBranch>,
     /// Retain the input set across eviction and disconnect so a later
     /// replacement can be identified independently of the local txid.
     pub attempted_txid: Option<String>,
+    /// Chain tip used to construct the transaction's expiry height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_height: Option<u32>,
     pub inputs: Vec<VaultInput>,
     pub confirmed_height: Option<u32>,
     pub confirmed_block_hash: Option<String>,
+    /// Last proof awaiting revalidation, never a current confirmation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_hint: Option<VaultSpendHint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VaultSpendHint {
+    pub height: u32,
+    pub block_hash: String,
+    pub txid: String,
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1081,8 +1098,19 @@ pub(crate) struct VaultInput {
 }
 
 impl VaultSpend {
+    pub(crate) fn reuse_warning(&self) -> Option<&'static str> {
+        if self.preimage_exposed {
+            Some("Preimage exposed. Do not reuse this vault.")
+        } else if self.exposure_unknown {
+            Some("Recovery history incomplete. Do not reuse this vault.")
+        } else {
+            None
+        }
+    }
+
     pub fn expose(&mut self, branch: Option<crate::pq_timelock::TimelockSpendBranch>) {
         self.preimage_exposed = true;
+        self.exposure_unknown = false;
         if let Some(branch) = branch {
             if !self.exposed_branches.contains(&branch) {
                 self.exposed_branches.push(branch);

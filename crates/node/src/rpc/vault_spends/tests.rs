@@ -97,6 +97,10 @@ impl Fixture {
 
     fn sweep(&self, fee: i64) -> Transaction {
         let store = PqVaultStore::load(self.dir.path()).unwrap().unwrap();
+        self.sweep_record(&store.vaults[0], fee)
+    }
+
+    fn sweep_record(&self, record: &crate::ssp::PqVaultRecord, fee: i64) -> Transaction {
         let outcome = sweep_pq_vault_record(
             &self.chain,
             &self.mp,
@@ -108,7 +112,7 @@ impl Fixture {
                 ..Default::default()
             },
             &self.wallet,
-            &store.vaults[0],
+            record,
             &self.dest,
             None,
             fee,
@@ -155,6 +159,20 @@ impl Fixture {
         .unwrap();
         self.fund(&vault);
         vault
+    }
+
+    // Restore the sidecar from before signing to model an external signer.
+    fn external_opening(&self) -> Transaction {
+        let vault = self.clawback();
+        let original = PqTimelockVaultStore::load(self.dir.path())
+            .unwrap()
+            .unwrap();
+        let hot = self.spend_timelock(
+            vec![vault["address"].clone(), json!("hot"), json!(self.dest)],
+            &self.wallet,
+        );
+        original.save(self.dir.path()).unwrap();
+        hot
     }
 
     fn submit(&self, tx: &Transaction) {
@@ -216,6 +234,142 @@ fn assert_confirmed(row: &Value, txid: Hash256, height: i32, block: Hash256) {
     assert_eq!(row["spentHeight"], height);
     assert_eq!(row["spentBlockHash"], hash256_to_hex(&block));
     assert_eq!(row["preimageExposed"], true);
+    assert_eq!(row["spendVerificationPending"], false);
+}
+
+#[test]
+fn late_first_reconcile_confirms_sweep_without_indexes() {
+    for delay in [0, 40] {
+        let f = Fixture::new(ChainStateOptions::standard());
+        f.hash_vault(false);
+        let attempt = f.height();
+        let tx = f.sweep(10_000);
+        let id = tx.txid().unwrap();
+        assert_eq!(tx.expiry_height, attempt as u32 + 41);
+        f.advance(delay);
+        let block = f.mine(vec![], vec![tx]);
+        let height = f.height();
+        f.advance(70);
+        assert!(!f.chain.has_block_undo(&block).unwrap());
+        let row = f.hash_row();
+        assert_eq!(row["attemptHeight"], attempt);
+        assert_confirmed(&row, id, height, block);
+    }
+}
+
+#[test]
+fn unreadable_anchor_then_65_blocks_reconfirms() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    let vault = f.hash_vault(false);
+    let tx = f.sweep(10_000);
+    let id = tx.txid().unwrap();
+    let block = f.mine(vec![], vec![tx]);
+    let height = f.height();
+    assert_confirmed(&f.hash_row(), id, height, block);
+    // Remove the new signing hint to exercise pre-upgrade records too.
+    let mut sidecar = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    let address = vault["address"].as_str().unwrap();
+    sidecar.spends.get_mut(address).unwrap().attempt_height = None;
+    sidecar.vaults[0].archived = false;
+    sidecar.save(f.dir.path()).unwrap();
+    let entry = f.chain.block_index_entry(&block).unwrap().unwrap();
+    let store = f.chain.store();
+    store.delete(Column::BlockIndex, &block).unwrap();
+    let row = f.hash_row();
+    assert_unconfirmed(&row);
+    assert_eq!(row["spendVerificationPending"], true);
+    let saved = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    let hint = saved.spends[address].verification_hint.as_ref().unwrap();
+    assert_eq!(hint.height, height as u32);
+    assert_eq!(hint.block_hash, hash256_to_hex(&block));
+    store
+        .put(Column::BlockIndex, &block, &entry.encode())
+        .unwrap();
+    f.advance(65);
+    // A readable spend still needs the origin after the undo window.
+    let funding = f.chain.height_hash(1).unwrap().unwrap();
+    let origin = f.chain.block_index_entry(&funding).unwrap().unwrap();
+    store.delete(Column::BlockIndex, &funding).unwrap();
+    let row = f.hash_row();
+    assert_unconfirmed(&row);
+    assert_eq!(row["spendVerificationPending"], true);
+    store
+        .put(Column::BlockIndex, &funding, &origin.encode())
+        .unwrap();
+    assert_confirmed(&f.hash_row(), id, height, block);
+    let saved = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    assert!(!saved.vaults[0].archived, "manual unarchive must survive");
+}
+
+#[test]
+fn chain_behind_anchor_keeps_locator() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    f.hash_vault(false);
+    let tx = f.sweep(10_000);
+    let id = tx.txid().unwrap();
+    let block = f.mine(vec![], vec![tx.clone()]);
+    let height = f.height();
+    let descendant = f.mine(vec![], vec![]);
+    assert_confirmed(&f.hash_row(), id, height, block);
+    f.disconnect(descendant);
+    f.disconnect(block);
+    let row = f.hash_row();
+    assert_unconfirmed(&row);
+    assert_eq!(row["spendVerificationPending"], true);
+    assert_eq!(f.mine(vec![], vec![tx]), block);
+    assert_eq!(f.mine(vec![], vec![]), descendant);
+    f.advance(65);
+    assert_confirmed(&f.hash_row(), id, height, block);
+}
+
+#[test]
+fn different_active_hash_retires_locator_but_never_disclosure() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    f.hash_vault(false);
+    let tx = f.sweep(10_000);
+    let id = tx.txid().unwrap();
+    let block = f.mine(vec![], vec![tx]);
+    assert_confirmed(&f.hash_row(), id, f.height(), block);
+    f.disconnect(block);
+    assert_ne!(f.mine(vec![], vec![]), block);
+    let row = f.hash_row();
+    assert_unconfirmed(&row);
+    assert_eq!(row["spendVerificationPending"], false);
+    assert!(row["reuseWarning"]
+        .as_str()
+        .unwrap()
+        .contains("Do not reuse"));
+}
+
+#[test]
+fn more_than_128_sweep_heights_stay_confirmed() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    let mut store =
+        PqVaultStore::load_or_create_with_wallet(f.dir.path(), &f.wallet.lock().unwrap()).unwrap();
+    for _ in 0..129 {
+        let (spec, _) = store
+            .allocate_deterministic_single(f.params.network, 0)
+            .unwrap();
+        f.mine(spec.script_pubkey.clone(), vec![]);
+    }
+    store.save(f.dir.path()).unwrap();
+    f.advance(COINBASE_MATURITY - 1);
+    let mut proofs = Vec::new();
+    for vault in &store.vaults {
+        let tx = f.sweep_record(vault, 10_000);
+        let id = tx.txid().unwrap();
+        let block = f.mine(vec![], vec![tx]);
+        proofs.push((id, f.height(), block));
+    }
+    for _ in 0..2 {
+        f.advance(65);
+        let list =
+            rpc_listpqvaults(&f.chain, &f.mp, &f.wallet, vec![json!(true)], &f.params).unwrap();
+        assert_eq!(list["archivedCount"], 129);
+        for (i, &(id, height, block)) in proofs.iter().enumerate() {
+            assert_confirmed(&list["vaults"][i], id, height, block);
+        }
+    }
 }
 
 #[test]
@@ -496,6 +650,199 @@ fn recovery_does_not_archive_an_immature_deposit_or_a_mempool_spend() {
 }
 
 #[test]
+fn tui_rechecks_a_late_timelock_sweep_before_showing_its_branch() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    let vault = f.clawback();
+    let attempt = f.height();
+    let tx = f.spend_timelock(
+        vec![vault["address"].clone(), json!("hot"), json!(f.dest)],
+        &f.wallet,
+    );
+    let id = tx.txid().unwrap();
+    let block = f.mine(vec![], vec![tx]);
+    f.advance(70);
+    let snapshot =
+        || crate::tui_features::load_timelock_snapshot(&f.chain, &f.mp, &f.wallet, f.height(), 0);
+    let confirmed = snapshot();
+    assert_eq!(confirmed.error, None);
+    let row = &confirmed.rows[0];
+    assert_eq!(row.spent_txid, Some(hash256_to_hex(&id)));
+    assert_eq!(row.spent_branch, Some(Branch::HotDelayed));
+    assert!(row.archived && row.preimage_exposed);
+    assert!(!row.pending_spend && !row.verification_pending);
+    assert_eq!(f.timelock_row()["attemptHeight"], attempt);
+
+    f.chain.store().delete(Column::BlockIndex, &block).unwrap();
+    let missing = snapshot();
+    assert_eq!(missing.error, None);
+    let row = &missing.rows[0];
+    assert!(row.spent_txid.is_none() && row.spent_branch.is_none());
+    assert!(!row.archived && row.verification_pending && row.preimage_exposed);
+    assert_unconfirmed(&f.timelock_row());
+}
+
+#[test]
+fn tui_alarm_snapshot_persists_external_exposure() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    let tx = f.external_opening();
+    rpc_encryptwallet(&f.wallet, vec![json!("regtest-vault-passphrase")]).unwrap();
+    let sealed = PqTimelockVaultStore::load(f.dir.path()).unwrap().unwrap();
+    assert!(sealed.vaults[0].is_sealed());
+    assert!(f.wallet.lock().unwrap().require_unlocked_ref().is_err());
+    f.submit(&tx);
+    let snapshot =
+        || crate::tui_features::load_timelock_snapshot(&f.chain, &f.mp, &f.wallet, f.height(), 0);
+    let live = snapshot();
+    assert_eq!(live.error, None);
+    assert_eq!(live.alerts.len(), 1);
+    assert!(live.rows[0].preimage_exposed);
+    assert!(!live.rows[0].pending_spend);
+    f.mp.lock().unwrap().remove(&tx.txid().unwrap());
+    let after = snapshot();
+    assert!(after.alerts.is_empty());
+    assert!(after.rows[0].preimage_exposed);
+    let persisted = PqTimelockVaultStore::load(f.dir.path()).unwrap().unwrap();
+    assert_eq!(sealed.integrity_mac_hex, persisted.integrity_mac_hex);
+    assert!(persisted.vaults[0].is_sealed());
+    assert!(sealed.vaults[0].delayed_preimage_hex == persisted.vaults[0].delayed_preimage_hex);
+    let row = f.timelock_row();
+    assert_unconfirmed(&row);
+    assert_eq!(row["exposedBranches"], json!(["hot"]));
+    assert!(row["reuseWarning"]
+        .as_str()
+        .unwrap()
+        .contains("Do not reuse"));
+}
+
+#[test]
+fn alarm_poll_reuses_empty_blocks_and_rescans_a_replaced_height() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    let tx = f.external_opening();
+    let store = PqTimelockVaultStore::load(f.dir.path()).unwrap().unwrap();
+    let vault = &store.vaults[0];
+    let target = evidence::Target::new(
+        &vault.address,
+        &vault.redeem_script_hex,
+        Some(vault.kind),
+        f.params.network,
+    )
+    .unwrap();
+    let targets = HashMap::from([(target.script.clone(), target)]);
+    let scan = || evidence::find(&f.chain, Some(f.height()), &targets, true).unwrap();
+    let empty = f.mine(vec![], vec![]);
+    assert_eq!(scan().body_reads, f.height() as usize);
+    assert_eq!(scan().body_reads, 0);
+    f.disconnect(empty);
+    let block = f.mine(vec![], vec![tx]);
+    let replaced = scan();
+    assert_eq!(replaced.body_reads, 1);
+    assert_eq!(replaced.hits[&vault.address][0].block_hash, block);
+    // A previous positive result cannot mask a pruned or unreadable body.
+    f.chain.store().delete(Column::BlockIndex, &block).unwrap();
+    let missing = scan();
+    assert_eq!(missing.unreadable_heights, 1);
+    assert!(missing.hits.is_empty());
+}
+
+#[test]
+fn external_branch_spend_alarms_after_undo_expiry_without_indexes() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    let tx = f.external_opening();
+    let block = f.mine(vec![], vec![tx]);
+    let height = f.height();
+    f.advance(45);
+    assert!(!f.chain.has_block_undo(&block).unwrap());
+    let alarms = || rpc_checkpqvaultalarms(&f.chain, &f.mp, &f.wallet, vec![]).unwrap();
+    let store = f.chain.store();
+    let entry = f.chain.block_index_entry(&block).unwrap().unwrap();
+    store.delete(Column::BlockIndex, &block).unwrap();
+    let partial = alarms();
+    assert_eq!(partial["unreadableHeights"], 1);
+    assert_eq!(partial["alertCount"], 0);
+    assert_eq!(f.timelock_row()["preimageExposed"], false);
+    store
+        .put(Column::BlockIndex, &block, &entry.encode())
+        .unwrap();
+    let result = alarms();
+    assert_eq!(result["unreadableHeights"], 0);
+    assert_eq!(result["alertCount"], 1);
+    let alert = &result["alerts"][0];
+    assert_eq!(alert["branch"], "hot_delayed");
+    assert_eq!(alert["block_height"], height);
+    assert_eq!(alert["prevoutVerified"], false);
+    assert_eq!(alert["confirmed"], false);
+    assert!(alert["value_zat"].is_null());
+    assert!(alert["message"].as_str().unwrap().contains("unverified"));
+    let row = f.timelock_row();
+    assert_unconfirmed(&row);
+    assert_eq!(row["exposedBranches"], json!(["hot"]));
+    f.advance(499 - 45);
+    assert_eq!(alarms()["alertCount"], 1);
+    f.advance(1);
+    assert_eq!(alarms()["alertCount"], 0);
+    assert_unconfirmed(&f.timelock_row());
+}
+
+#[test]
+fn seed_recovery_marks_exposure_when_history_exceeds_scan_bound() {
+    let f = Fixture::new(ChainStateOptions::full());
+    let vault = rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap();
+    let script = bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap();
+    let mut coinbase = build_coinbase_tx(1, &f.params, script);
+    let mut output = coinbase.vout.remove(0);
+    let deposits = 2 * MAX_SWEEP_INPUTS + 1;
+    output.value /= deposits as i64;
+    coinbase.vout.extend(vec![output; deposits]);
+    connect_regtest_block(&f.chain, &f.params, 1, vec![coinbase]);
+    f.advance(COINBASE_MATURITY - 1);
+    let spend = f.sweep(10_000);
+    assert_eq!(spend.vin.len(), MAX_SWEEP_INPUTS);
+    f.mine(vec![], vec![spend]);
+    let mut seed = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    seed.vaults.clear();
+    seed.spends.clear();
+    seed.save(f.dir.path()).unwrap();
+    recover_pq_vaults_from_seed(&f.chain, &f.mp, &f.wallet, None, 2, 0, f.params.network).unwrap();
+    let row = f.hash_row();
+    assert_unconfirmed(&row);
+    assert_eq!(row["exposureUnknown"], false);
+    let recovered = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    assert!(recovered.spends[vault["address"].as_str().unwrap()]
+        .attempted_txid
+        .is_none());
+}
+
+#[test]
+fn seed_recovery_reports_unknown_when_even_the_disclosure_scan_is_exhausted() {
+    let f = Fixture::new(ChainStateOptions::full());
+    let vault = rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap();
+    let script = bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap();
+    let mut coinbase = build_coinbase_tx(1, &f.params, script);
+    let mut output = coinbase.vout.remove(0);
+    output.value /= evidence::MAX_DELTAS as i64 + 1;
+    coinbase.vout.extend(vec![output; evidence::MAX_DELTAS + 1]);
+    connect_regtest_block(&f.chain, &f.params, 1, vec![coinbase]);
+    let summary = rpc_recoverpqvaults(
+        &f.chain,
+        &f.mp,
+        &f.wallet,
+        vec![Value::Null, json!(2)],
+        &f.params,
+    )
+    .unwrap();
+    assert!(summary["warning"].as_str().unwrap().contains("scan limit"));
+    let row = f.hash_row();
+    assert_eq!(summary["vaults"][0]["reuseWarning"], row["reuseWarning"]);
+    assert_eq!(row["exposureUnknown"], true);
+    assert!(row["reuseWarning"]
+        .as_str()
+        .unwrap()
+        .contains("Do not reuse"));
+    assert!(row["spentTxid"].is_null());
+    assert_eq!(row["archived"], false);
+}
+
+#[test]
 fn legacy_timelock_rechecks_branch_and_external_alarm_exposure_survives_eviction() {
     let f = Fixture::new(ChainStateOptions::lite());
     let vault = f.clawback();
@@ -530,6 +877,7 @@ fn legacy_timelock_rechecks_branch_and_external_alarm_exposure_survives_eviction
     let alarms = rpc_checkpqvaultalarms(&f.chain, &f.mp, &f.wallet, vec![]).unwrap();
     assert_eq!(alarms["alertCount"], 1);
     assert_eq!(alarms["alerts"][0]["confirmed"], true);
+    assert_eq!(alarms["alerts"][0]["prevoutVerified"], true);
     assert_eq!(alarms["alerts"][0]["branch"], "hot_delayed");
     let row = f.timelock_row();
     assert_confirmed(&row, id, f.height(), block);

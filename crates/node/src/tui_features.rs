@@ -20,6 +20,7 @@ use crate::tx_sim::{
     decode_sim_transaction, simulate_decoded_transaction_with_options, SimMempoolSnapshot,
     SimOptions, SimulationReport,
 };
+use crate::wallet::Wallet;
 
 /// One display row in the TUI Time-Locked Vaults view.
 #[derive(Clone, Debug)]
@@ -35,6 +36,9 @@ pub(crate) struct TimelockVaultRow {
     pub archived: bool,
     pub spent_txid: Option<String>,
     pub spent_branch: Option<TimelockSpendBranch>,
+    pub preimage_exposed: bool,
+    pub pending_spend: bool,
+    pub verification_pending: bool,
     pub active_alert: Option<PqVaultSpendAlert>,
     pub redeem_script_len: usize,
 }
@@ -90,44 +94,51 @@ fn format_short_duration(secs: u64) -> String {
     }
 }
 
-/// Read-only loader for `pq_timelock_vaults.json` plus live mempool alarm scanning.
-///
-/// Locking invariant: acquires `pq_vault_lock` strictly for the disk read and drops it before
-/// touching `mempool`, keeping lock order monotonic and never modifying vault files on disk.
-pub(crate) fn load_timelock_snapshot(
-    data_dir: &Path,
-    mempool: Option<&Mutex<Mempool>>,
+/// Reconcile before displaying a confirmed spend. Never hold a vault or
+/// wallet lock across the mempool snapshot, or the mempool lock across a write.
+pub(crate) fn load_timelock_snapshot<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
     tip_height: i32,
     now_unix: u64,
 ) -> TimelockSnapshot {
-    let loaded = {
+    try_timelock_snapshot(chainstate, mempool, wallet, tip_height, now_unix).unwrap_or_else(
+        |error| TimelockSnapshot {
+            error: Some(error),
+            ..TimelockSnapshot::default()
+        },
+    )
+}
+
+fn try_timelock_snapshot<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    wallet: &Mutex<Wallet>,
+    tip_height: i32,
+    now_unix: u64,
+) -> Result<TimelockSnapshot, String> {
+    let (data_dir, network) = {
+        let guard = wallet.lock().map_err(|_| "wallet lock poisoned")?;
+        (guard.data_dir(), guard.network())
+    };
+    crate::rpc::reconcile_pq_timelock_pending_spends(chainstate, mempool, wallet, network)?;
+    let store = {
         let _guard = crate::pq_vault::pq_vault_lock()
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        PqTimelockVaultStore::load(data_dir)
+            .map_err(|_| "pq vault lock poisoned")?;
+        let Some(store) = PqTimelockVaultStore::load(&data_dir)? else {
+            return Ok(TimelockSnapshot::default());
+        };
+        store
     };
-
-    let store = match loaded {
-        Ok(Some(store)) => store,
-        Ok(None) => return TimelockSnapshot::default(),
-        Err(err) => {
-            return TimelockSnapshot {
-                error: Some(err),
-                ..TimelockSnapshot::default()
-            };
-        }
+    let snapshot = {
+        let mp = mempool.lock().map_err(|_| "mempool lock poisoned")?;
+        snapshot_mempool_for_vault_alerts(&mp)
     };
-
-    let mut alerts = Vec::new();
-    if let Some(mp_mutex) = mempool {
-        let snapshot = mp_mutex
-            .lock()
-            .ok()
-            .map(|mp| snapshot_mempool_for_vault_alerts(&mp));
-        if let Some(snapshot) = snapshot {
-            alerts = scan_mempool_snapshot_for_vault_alerts(&store.vaults, &snapshot, |_| None);
-        }
-    }
+    let alerts = scan_mempool_snapshot_for_vault_alerts(&store.vaults, &snapshot, |_| None);
+    crate::rpc::remember_vault_alerts(wallet, &alerts)
+        .map_err(|err| format!("Vault alarm detected. Failed to save disclosure. {err}"))?;
 
     let tip_u32 = u32::try_from(tip_height.max(0)).unwrap_or(0);
     let mut rows = Vec::with_capacity(store.vaults.len());
@@ -149,15 +160,16 @@ pub(crate) fn load_timelock_snapshot(
             expired,
             warning,
             active_alert,
+            store.spends.get(&vault.address),
         ));
     }
 
-    TimelockSnapshot {
+    Ok(TimelockSnapshot {
         rows,
         alerts,
         expired_count,
         error: None,
-    }
+    })
 }
 
 fn build_timelock_row(
@@ -167,6 +179,7 @@ fn build_timelock_row(
     expired: bool,
     expired_warning: Option<String>,
     active_alert: Option<PqVaultSpendAlert>,
+    tracking: Option<&crate::pq_vault::VaultSpend>,
 ) -> TimelockVaultRow {
     TimelockVaultRow {
         kind: vault.kind,
@@ -185,6 +198,9 @@ fn build_timelock_row(
         archived: vault.archived,
         spent_txid: vault.spent_txid.clone(),
         spent_branch: vault.spent_branch,
+        preimage_exposed: active_alert.is_some() || tracking.is_some_and(|s| s.preimage_exposed),
+        pending_spend: vault.pending_spend_txid.is_some(),
+        verification_pending: tracking.is_some_and(|s| s.verification_hint.is_some()),
         active_alert,
         redeem_script_len: vault.redeem_script_hex.len() / 2,
     }
@@ -539,12 +555,18 @@ mod tests {
         )
         .starts_with("in 1h"));
 
-        let dir = fresh_temp_dir("timelock");
-        let snap = load_timelock_snapshot(&dir, None, 500, 1_750_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let chain = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dir.path(), 10_000_000).unwrap(),
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).unwrap(),
+        );
+        let wallet = Mutex::new(Wallet::load_or_create(dir.path(), Network::Regtest).unwrap());
+        let mempool = Mutex::new(Mempool::new(1_000_000));
+        let snap = load_timelock_snapshot(&chain, &mempool, &wallet, 500, 1_750_000_000);
         assert!(snap.rows.is_empty());
         assert!(snap.alerts.is_empty());
         assert!(snap.error.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

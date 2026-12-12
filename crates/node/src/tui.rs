@@ -2855,20 +2855,7 @@ fn execute_ui_click(
             state.pq_timelock_open = !state.pq_timelock_open;
             state.wallet_force_refresh = true;
             if state.pq_timelock_open {
-                let tip = state
-                    .last_snapshot
-                    .as_ref()
-                    .map(|s| s.best_block_height)
-                    .unwrap_or(0);
-                state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                    &state.data_dir,
-                    wallet_ops.map(|ops| ops.mempool),
-                    tip,
-                    unix_seconds(),
-                );
-                state.pq_timelock_selected = state
-                    .pq_timelock_selected
-                    .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
+                state.refresh_timelock_snapshot(wallet_ops);
             }
         }
         UiButtonAction::PqSelectTimelockVault(index) => {
@@ -3508,17 +3495,7 @@ fn run_command(
             state.set_wallet_mode(WalletMode::PqVault);
             state.pq_timelock_open = true;
             state.wallet_force_refresh = true;
-            let tip = state
-                .last_snapshot
-                .as_ref()
-                .map(|s| s.best_block_height)
-                .unwrap_or(0);
-            state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                &state.data_dir,
-                wallet_ops.map(|ops| ops.mempool),
-                tip,
-                unix_seconds(),
-            );
+            state.refresh_timelock_snapshot(wallet_ops);
         }
         CommandAction::WalletOpenFluxNodes => {
             open_managed_nodes(state, wallet_ops);
@@ -4342,10 +4319,12 @@ fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
             let total_zat = summary
                 .total_confirmed_zat
                 .saturating_add(summary.total_unconfirmed_zat);
-            let idx_note = if summary.address_index_enabled {
-                ""
-            } else {
+            let idx_note = if !summary.address_index_enabled {
                 " · Address history unavailable"
+            } else if summary.warning.is_some() {
+                " · History incomplete. Do not reuse flagged vaults."
+            } else {
+                ""
             };
             state.wallet_status = Some(format!(
                 "✓ Recovered {} PQ vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.{idx_note}",
@@ -7255,10 +7234,10 @@ fn tui_pq_open_sweep_modal(state: &mut TuiState) {
     let bal = state.pq_balance_for(&rec.address);
     let total = bal.total_zat();
     if total <= VAULT_SPEND_FEE_ZAT {
-        state.wallet_status = Some(
-            "Selected PQ vault has no spendable balance yet (deposit FLUX to its t3… address first)."
-                .to_string(),
-        );
+        state.wallet_status = Some(match state.pq_reuse_warning(&rec) {
+            Some(warning) => format!("No spendable balance. {warning}"),
+            None => "Selected PQ vault has no spendable balance yet.".to_string(),
+        });
         return;
     }
     // The form captures the vault it was opened for. Later list refreshes, archive toggles, or
@@ -10546,6 +10525,48 @@ impl TuiState {
         self.pq_balances.get(address).copied().unwrap_or_default()
     }
 
+    fn refresh_timelock_snapshot(&mut self, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+        self.pq_timelock_snapshot = match wallet_ops {
+            Some(ops) => crate::tui_features::load_timelock_snapshot(
+                ops.chainstate,
+                ops.mempool,
+                ops.wallet,
+                self.last_snapshot
+                    .as_ref()
+                    .map_or(0, |s| s.best_block_height),
+                unix_seconds(),
+            ),
+            None => crate::tui_features::TimelockSnapshot {
+                error: Some(wallet_ops_unavailable(self.is_remote)),
+                ..Default::default()
+            },
+        };
+        self.pq_timelock_selected = self
+            .pq_timelock_selected
+            .min(self.pq_timelock_snapshot.rows.len().saturating_sub(1));
+    }
+
+    fn pq_tracking(&self, address: &str) -> Option<&crate::pq_vault::VaultSpend> {
+        self.pq_vault.as_ref()?.spends.get(address)
+    }
+
+    fn recheck_vault_qr(&mut self) {
+        if self.wallet_mode == WalletMode::PqVault
+            && self.wallet_qr_expanded
+            && self.qr_frames.is_empty()
+            && self.active_wallet_qr_payload() != self.qr_frozen
+        {
+            self.close_qr_popup();
+        }
+    }
+
+    fn pq_reuse_warning(&self, record: &crate::ssp::PqVaultRecord) -> Option<&'static str> {
+        if record.spent_txid.is_some() || record.pending_spend_txid.is_some() {
+            return Some("Preimage exposed. Do not reuse this vault.");
+        }
+        self.pq_tracking(&record.address)?.reuse_warning()
+    }
+
     /// Resolves the vault the sweep form was opened for from the current store. The lookup is
     /// by the locked address only; the list selection is never consulted. The record must still
     /// be the one the user reviewed (same kind and redeem script) and must not have been spent.
@@ -10653,6 +10674,9 @@ impl TuiState {
                     .pq_timelock_snapshot
                     .rows
                     .get(self.pq_timelock_selected)?;
+                if row.preimage_exposed || row.pending_spend || row.spent_txid.is_some() {
+                    return None;
+                }
                 let kind_label = match row.kind {
                     crate::pq_timelock::PqTimelockVaultKind::Inheritance => "Inheritance",
                     crate::pq_timelock::PqTimelockVaultKind::Clawback => "Clawback",
@@ -10666,7 +10690,7 @@ impl TuiState {
             }
             WalletMode::PqVault => {
                 let rec = self.selected_pq_vault()?;
-                if rec.archived {
+                if rec.archived || self.pq_reuse_warning(rec).is_some() {
                     return None;
                 }
                 Some((
@@ -11918,15 +11942,40 @@ pub fn run_tui(
                 if let Some(runtime) = runtime.as_ref() {
                     if state.wallet_mode == WalletMode::PqVault && state.pq_timelock_open {
                         state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                            &state.data_dir,
-                            Some(runtime.mempool.as_ref()),
+                            runtime.chainstate.as_ref(),
+                            runtime.mempool.as_ref(),
+                            runtime.wallet.as_ref(),
                             tip_height.unwrap_or(0),
                             unix_seconds(),
                         );
                         state.pq_timelock_selected = state
                             .pq_timelock_selected
                             .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
+                    } else if let Err(err) = crate::rpc::reconcile_pq_timelock_pending_spends(
+                        runtime.chainstate.as_ref(),
+                        runtime.mempool.as_ref(),
+                        runtime.wallet.as_ref(),
+                        state.network,
+                    ) {
+                        state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
+                            error: Some(err),
+                            ..Default::default()
+                        };
                     }
+                    match crate::rpc::reconcile_pq_vault_pending_spends(
+                        runtime.chainstate.as_ref(),
+                        runtime.mempool.as_ref(),
+                        runtime.wallet.as_ref(),
+                        state.network,
+                    ) {
+                        Ok(true) => state.reload_ssp_vault(),
+                        Ok(false) => {}
+                        Err(err) => {
+                            state.pq_vault = None;
+                            state.wallet_status = Some(format!("Vault verification failed. {err}"));
+                        }
+                    }
+                    state.recheck_vault_qr();
                     match refresh_wallet_details(
                         runtime.chainstate.as_ref(),
                         runtime.mempool.as_ref(),
@@ -11977,22 +12026,6 @@ pub fn run_tui(
                                     None
                                 }
                             });
-                            if crate::rpc::reconcile_pq_vault_pending_spends(
-                                runtime.chainstate.as_ref(),
-                                runtime.mempool.as_ref(),
-                                runtime.wallet.as_ref(),
-                                state.network,
-                            )
-                            .unwrap_or(false)
-                            {
-                                state.reload_ssp_vault();
-                            }
-                            let _ = crate::rpc::reconcile_pq_timelock_pending_spends(
-                                runtime.chainstate.as_ref(),
-                                runtime.mempool.as_ref(),
-                                runtime.wallet.as_ref(),
-                                state.network,
-                            );
                             state.pq_balances = state
                                 .pq_vault
                                 .as_ref()
@@ -14131,17 +14164,7 @@ fn handle_base_key(
                 state.pq_timelock_open = !state.pq_timelock_open;
                 state.wallet_force_refresh = true;
                 if state.pq_timelock_open {
-                    let tip = state
-                        .last_snapshot
-                        .as_ref()
-                        .map(|s| s.best_block_height)
-                        .unwrap_or(0);
-                    state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                        &state.data_dir,
-                        wallet_ops.map(|ops| ops.mempool),
-                        tip,
-                        unix_seconds(),
-                    );
+                    state.refresh_timelock_snapshot(wallet_ops);
                 }
             }
         }
@@ -21421,9 +21444,18 @@ fn draw_ssp_qr(
 
 // --- Hash Vaults ----------------------------------------------------------------
 
-fn pq_vault_badge(record: &crate::ssp::PqVaultRecord) -> (&'static str, Style) {
+fn pq_vault_badge(state: &TuiState, record: &crate::ssp::PqVaultRecord) -> (&'static str, Style) {
     if record.spent_txid.is_some() {
         ("SPENT", style_error())
+    } else if state.pq_reuse_warning(record).is_some() {
+        if state
+            .pq_tracking(&record.address)
+            .is_some_and(|s| s.exposure_unknown)
+        {
+            ("UNKNOWN", style_warn())
+        } else {
+            ("EXPOSED", style_error())
+        }
     } else if record.archived {
         ("ARCH ", style_muted())
     } else if record.kind == "pq_2of2_multisig" {
@@ -21529,7 +21561,7 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 UiButtonAction::PqNewMultisig,
                 PillTone::Violet,
             );
-            if selected.is_some() {
+            if state.active_wallet_qr_payload().is_some() {
                 row.pill(
                     state,
                     "QR (Enter)",
@@ -21623,15 +21655,33 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             );
             stack.push(row.line());
         }
+        let warning = if state.pq_timelock_open {
+            state
+                .pq_timelock_snapshot
+                .rows
+                .get(state.pq_timelock_selected)
+                .filter(|row| row.preimage_exposed)
+                .map(|_| "Preimage exposed. Do not reuse this vault.")
+        } else {
+            selected
+                .as_ref()
+                .and_then(|record| state.pq_reuse_warning(record))
+        };
         stack.push(kv_line(
             "Policy",
             label_w,
             vec![Span::styled(
                 shorten(
-                    "Use once. A sweep reveals the preimage. Never reuse the address.",
+                    warning.unwrap_or(
+                        "Use once. A sweep reveals the preimage. Never reuse the address.",
+                    ),
                     (inner.width as usize).saturating_sub(label_w),
                 ),
-                style_muted(),
+                if warning.is_some() {
+                    style_error()
+                } else {
+                    style_muted()
+                },
             )],
         ));
         stack.render(frame, style_panel());
@@ -21724,7 +21774,7 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             frame,
             inner,
             vec![Line::from(Span::styled(
-                format!("Failed to load pq_timelock_vaults.json: {safe_err}"),
+                format!("Timelock refresh failed. {safe_err}"),
                 style_error(),
             ))],
             style_panel(),
@@ -21791,6 +21841,8 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             ("ALARM!", style_error())
         } else if row.spent_txid.is_some() {
             ("SPENT", style_muted())
+        } else if row.preimage_exposed {
+            ("EXPOSED", style_error())
         } else if row.archived {
             ("ARCHIVED", style_muted())
         } else if row.expired {
@@ -21839,6 +21891,16 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             let mut dlines: Vec<Line<'static>> = Vec::new();
             let w = detail_area.width as usize;
             dlines.push(Line::from(Span::styled("─".repeat(w), fg(theme.border))));
+            if sel.preimage_exposed {
+                let status = if sel.verification_pending {
+                    "EXPOSED, do not reuse. Spend verification pending."
+                } else if sel.pending_spend {
+                    "EXPOSED, do not reuse. Spend pending."
+                } else {
+                    "EXPOSED, do not reuse."
+                };
+                dlines.push(Line::from(Span::styled(shorten(status, w), style_error())));
+            }
             if let Some(alert) = sel.active_alert.as_ref() {
                 let safe_msg = sanitize_terminal_text(&alert.message);
                 let shown_txid = if state.privacy_mode {
@@ -21973,7 +22035,7 @@ fn draw_pq_inventory(
         };
         let is_selected = position == selected_pos;
         let balance = state.pq_balance_for(&record.address);
-        let (badge, badge_style) = pq_vault_badge(record);
+        let (badge, badge_style) = pq_vault_badge(state, record);
         let amount = if state.privacy_mode {
             crate::tui_features::MASKED_FLUX.to_string()
         } else if balance.unconfirmed_zat > 0 && balance.confirmed_zat == 0 {
@@ -21991,7 +22053,7 @@ fn draw_pq_inventory(
         } else {
             style_muted()
         };
-        let budget = width.saturating_sub(2 + 6 + text_width(&amount) + 1);
+        let budget = width.saturating_sub(2 + text_width(badge) + 2 + text_width(&amount));
         let address = if state.privacy_mode {
             shorten(&crate::tui_features::mask_address(&record.address), budget)
         } else {
@@ -22105,7 +22167,7 @@ fn draw_pq_details(
             "Status",
             label_w,
             vec![Span::styled(
-                shorten("⚠ SPENT and auto-archived, do not reuse", value_w),
+                shorten("SPENT · EXPOSED, do not reuse", value_w),
                 style_error(),
             )],
         ));
@@ -22120,6 +22182,22 @@ fn draw_pq_details(
                 },
                 style_muted(),
             )],
+        ));
+    } else if state.pq_reuse_warning(record).is_some() {
+        let tracking = state.pq_tracking(&record.address);
+        let status = if tracking.is_some_and(|s| s.exposure_unknown) {
+            "History incomplete, do not reuse"
+        } else if tracking.is_some_and(|s| s.verification_hint.is_some()) {
+            "EXPOSED, do not reuse. Spend unverified."
+        } else if record.pending_spend_txid.is_some() {
+            "EXPOSED, do not reuse. Spend pending."
+        } else {
+            "EXPOSED, do not reuse."
+        };
+        lines.push(kv_line(
+            "Status",
+            label_w,
+            vec![Span::styled(shorten(status, value_w), style_error())],
         ));
     } else if record.archived {
         lines.push(kv_line(
@@ -22215,19 +22293,23 @@ fn draw_pq_qr(
         );
         return;
     };
+    if let Some(warning) = state.pq_reuse_warning(record) {
+        panel_message(
+            frame,
+            inner,
+            vec![
+                Line::from(Span::styled(warning, style_error())),
+                muted_line("Deposit QR disabled. Use a new vault."),
+            ],
+        );
+        return;
+    }
     if record.archived {
         panel_message(
             frame,
             inner,
             vec![
-                Line::from(Span::styled(
-                    if record.spent_txid.is_some() {
-                        "⚠ Spent and auto-archived vault"
-                    } else {
-                        "Archived vault"
-                    },
-                    style_error(),
-                )),
+                Line::from(Span::styled("Archived vault", style_error())),
                 Line::raw(""),
                 Line::from(Span::styled(
                     "The deposit QR is intentionally disabled.",
@@ -28867,6 +28949,38 @@ mod tests {
     // --- Hash Vault sweep -----------------------------------------------------------
 
     #[test]
+    fn pq_vault_row_warns_when_exposed_and_unconfirmed() {
+        let mut h = Harness::new("pq-exposed");
+        let vaults = funded_pq_vaults(&mut h);
+        h.state.pq_selected = 0;
+        h.state.open_qr_popup();
+        assert!(h.state.wallet_qr_expanded);
+        let store = h.state.pq_vault.as_mut().unwrap();
+        store
+            .spends
+            .entry(vaults[0].address.clone())
+            .or_default()
+            .expose(None);
+        store.vaults[0].pending_spend_txid = Some("12".repeat(32));
+        h.state.recheck_vault_qr();
+        assert!(!h.state.wallet_qr_expanded);
+        let pending = h.render(160, 44);
+        assert!(pending.contains("EXPOSED, do not reuse. Spend pending."));
+        assert!(h.state.active_wallet_qr_payload().is_none());
+        h.state.pq_vault.as_mut().unwrap().vaults[0].pending_spend_txid = None;
+        let evicted = h.render(160, 44);
+        assert!(evicted.contains("EXPOSED, do not reuse."));
+        assert!(evicted.contains("Deposit QR disabled"));
+        assert!(!evicted.contains("Spend pending"));
+        assert!(h.render(84, 26).contains("EXPOSED"));
+        h.state.pq_selected = 1;
+        assert_eq!(
+            h.state.active_wallet_qr_payload().unwrap().1,
+            vaults[1].address
+        );
+    }
+
+    #[test]
     fn pq_sweep_locks_the_source_vault_and_requires_explicit_confirmation() {
         let mut h = Harness::new("pq-sweep");
         let vaults = funded_pq_vaults(&mut h);
@@ -31002,6 +31116,7 @@ mod tests {
             tx_lock_time: 2_000_000,
             vault_locktime: 2_000_000,
             fee_zat: 10_000,
+            prevout_verified: true,
             confirmed: false,
             block_height: None,
             message: "Hot key spend detected in mempool".to_string(),
@@ -31020,6 +31135,9 @@ mod tests {
                     archived: false,
                     spent_txid: None,
                     spent_branch: None,
+                    preimage_exposed: false,
+                    pending_spend: false,
+                    verification_pending: false,
                     active_alert: None,
                     redeem_script_len: 142,
                 },
@@ -31038,6 +31156,9 @@ mod tests {
                     archived: false,
                     spent_txid: None,
                     spent_branch: None,
+                    preimage_exposed: true,
+                    pending_spend: false,
+                    verification_pending: false,
                     active_alert: Some(sample_alert.clone()),
                     redeem_script_len: 148,
                 },
@@ -31062,14 +31183,20 @@ mod tests {
         // Down arrow moves selection to the second (expired + alarmed) timelock vault.
         h.key(KeyCode::Down);
         assert_eq!(h.state.pq_timelock_selected, 1);
+        assert!(h.state.active_wallet_qr_payload().is_none());
+        let frame_second = h.render(140, 34);
+        assert!(frame_second.contains("! ALARM:"));
+        assert!(frame_second.contains("EXPOSED, do not reuse."));
+        h.state.pq_timelock_snapshot.rows[1].active_alert = None;
+        assert!(h.render(140, 34).contains("EXPOSED"));
+        // An expired vault with no known disclosure retains its warning.
+        h.state.pq_timelock_snapshot.rows[1].preimage_exposed = false;
         let (qr_label, qr_addr) = h
             .state
             .active_wallet_qr_payload()
             .expect("selected timelock qr payload");
         assert!(qr_label.contains("EXPIRED"));
         assert_eq!(qr_addr, "t3ClawbackVaultExample2222222222222");
-        let frame_second = h.render(140, 34);
-        assert!(frame_second.contains("! ALARM:"));
     }
 
     #[test]
@@ -31389,6 +31516,9 @@ mod tests {
                 archived: false,
                 spent_txid: None,
                 spent_branch: None,
+                preimage_exposed: false,
+                pending_spend: false,
+                verification_pending: false,
                 active_alert: None,
                 redeem_script_len: 142,
             }],

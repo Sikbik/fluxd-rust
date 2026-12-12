@@ -1007,7 +1007,8 @@ pub fn sign_pq_timelock_spend(
 // Mempool Vault Spend Alarm (`scan_mempool_for_vault_alerts`)
 // ---------------------------------------------------------------------------
 
-/// Alert raised when a mempool or confirmed transaction spends a tracked PQ timelock vault UTXO.
+/// A vault opening in the mempool or an active block. A known block height
+/// alone does not establish that the input spent a tracked output.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PqVaultSpendAlert {
     pub vault_address: String,
@@ -1024,6 +1025,8 @@ pub struct PqVaultSpendAlert {
     pub tx_lock_time: u32,
     pub vault_locktime: u32,
     pub fee_zat: i64,
+    #[serde(default, rename = "prevoutVerified")]
+    pub prevout_verified: bool,
     #[serde(default)]
     pub confirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1087,7 +1090,7 @@ pub fn snapshot_mempool_for_vault_alerts(mempool: &Mempool) -> MempoolVaultScanS
     }
 }
 
-/// Builds a `PqVaultSpendAlert` for a confirmed on-chain spend of a tracked PQ timelock vault.
+/// Builds an alert for an active-chain opening, with or without prevout proof.
 #[allow(clippy::too_many_arguments)]
 pub fn build_confirmed_vault_spend_alert(
     vault: &PqTimelockVaultRecord,
@@ -1130,6 +1133,14 @@ pub fn build_confirmed_vault_spend_alert(
             ),
         ),
     };
+    let message = if value_zat.is_some() {
+        message
+    } else {
+        format!(
+            "Preimage exposed on the {} branch in block {block_height} for vault {} (tx {txid_hex}). Previous output unverified. Do not reuse this vault.",
+            branch.as_str(), vault.address
+        )
+    };
     PqVaultSpendAlert {
         vault_address: vault.address.clone(),
         label: vault.label.clone(),
@@ -1143,7 +1154,8 @@ pub fn build_confirmed_vault_spend_alert(
         tx_lock_time,
         vault_locktime: vault.locktime,
         fee_zat: 0,
-        confirmed: true,
+        prevout_verified: value_zat.is_some(),
+        confirmed: value_zat.is_some(),
         block_height: Some(block_height),
         message,
     }
@@ -1350,6 +1362,7 @@ where
                     display_hash256_hex(&input.prevout.hash),
                     input.prevout.index
                 ),
+                prevout_verified: prevout_info.is_some(),
                 value_zat: prevout_info.map(|(_, v)| v),
                 tx_lock_time: entry.lock_time,
                 vault_locktime: vault.locktime,

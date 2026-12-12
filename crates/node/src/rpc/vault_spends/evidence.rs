@@ -4,13 +4,15 @@ use super::*;
 use fluxd_primitives::hash::sha256;
 use fluxd_storage::StoreError;
 
-// These are per call, shared by all vaults. Never cache a history of blocks.
-// Normal sweeps expire after 40 blocks. Alarms retain the 500-block lookback.
+// Limits are shared by all vaults. A locally signed sweep expires at the
+// next height plus 40. Keep the recent fallback for legacy and replacement txs.
 const RECENT: i32 = 64;
+const ATTEMPT_WINDOW: i32 = 41;
 const ALARM_LOOKBACK: i32 = 500;
 const MAX_HINTS: usize = 128;
-const MAX_DELTAS: usize = 4096;
+pub(super) const MAX_DELTAS: usize = 4096;
 const MAX_HITS: usize = 4096;
+const MAX_HEIGHTS: usize = 4096;
 
 pub(super) struct Target {
     pub address: String,
@@ -20,6 +22,7 @@ pub(super) struct Target {
     pub inputs: HashMap<OutPoint, Option<u32>>,
     pub txid: Option<Hash256>,
     pub anchor: Option<(u32, Hash256)>,
+    pub attempt_height: Option<u32>,
 }
 
 impl Target {
@@ -42,6 +45,7 @@ impl Target {
             inputs: HashMap::new(),
             txid: None,
             anchor: None,
+            attempt_height: None,
         })
     }
 
@@ -92,13 +96,22 @@ pub(super) struct Hit {
     pub block_hash: Hash256,
     pub index: usize,
     pub prevout: OutPoint,
-    pub value: i64,
+    // None means that only the opening was proved. Never use it as a
+    // confirmation or to infer the complete sweep input set.
+    pub value: Option<i64>,
     pub origin_height: Option<u32>,
     pub lock_time: u32,
     pub branch: Option<Branch>,
 }
 
-type Hits = HashMap<String, Vec<Hit>>;
+#[derive(Default)]
+pub(super) struct Scan {
+    pub hits: HashMap<String, Vec<Hit>>,
+    pub examined: HashSet<u32>,
+    pub unreadable_heights: usize,
+    #[cfg(test)]
+    pub body_reads: usize,
+}
 
 fn indexed_height<S: KeyValueStore>(chain: &ChainState<S>, id: &Hash256) -> Option<i32> {
     let location = chain.tx_location(id).ok()??;
@@ -123,25 +136,47 @@ fn indexed_height<S: KeyValueStore>(chain: &ChainState<S>, id: &Hash256) -> Opti
 
 fn heights<S: KeyValueStore>(
     chain: &ChainState<S>,
+    tip: i32,
     targets: &HashMap<Vec<u8>, Target>,
     alarms: bool,
-) -> Result<BTreeSet<i32>, String> {
+) -> Result<Vec<i32>, String> {
+    let mut anchors = BTreeSet::new();
     let mut hints = BTreeSet::new();
+    let mut attempts = BTreeSet::new();
     let mut deltas = 0;
     let mut searches = 0;
+    let mut discover = false;
     let address_ready = chain.index_ready(SecondaryIndex::Address);
     let spent_ready = chain.index_ready(SecondaryIndex::Spent);
     let tx_ready = chain.index_ready(SecondaryIndex::Tx);
     for t in targets.values() {
-        if let Some((h, hash)) = t.anchor {
+        if let Some((h, _)) = t.anchor {
+            // Reconciliation already rejected competing active hashes.
+            // A restoring node may not have reached this height yet.
             if let Ok(h) = i32::try_from(h) {
-                if chain.height_hash(h).map_err(|e| e.to_string())? == Some(hash) {
-                    hints.insert(h);
-                    continue;
+                if h > 0 && h <= tip {
+                    anchors.insert(h);
+                    if anchors.len() > MAX_HEIGHTS {
+                        return Err("Too many vault anchors to verify in one scan".into());
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(start) = t.attempt_height.and_then(|h| i32::try_from(h).ok()) {
+            if start > tip {
+                continue;
+            }
+            let end = tip.min(start.saturating_add(ATTEMPT_WINDOW));
+            if start < end {
+                attempts.extend(start + 1..=end);
+                if attempts.len() > MAX_HEIGHTS {
+                    return Err("Too many vault attempt heights to verify in one scan".into());
                 }
             }
         }
-        if searches == MAX_HINTS || hints.len() >= MAX_HINTS {
+        discover = true;
+        if searches == MAX_HEIGHTS || hints.len() >= MAX_HEIGHTS {
             continue;
         }
         searches += 1;
@@ -171,24 +206,46 @@ fn heights<S: KeyValueStore>(
                         hints.insert(h);
                     }
                 }
-                if deltas == MAX_DELTAS || hints.len() >= MAX_HINTS {
+                if deltas == MAX_DELTAS || hints.len() >= MAX_HEIGHTS {
                     return Err(StoreError::Backend("vault history limit reached".into()));
                 }
                 Ok(())
             });
-            if deltas < MAX_DELTAS && hints.len() < MAX_HINTS {
+            if deltas < MAX_DELTAS && hints.len() < MAX_HEIGHTS {
                 result.map_err(|e| e.to_string())?;
             }
         }
     }
-    Ok(hints)
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let lookback = if alarms {
+        ALARM_LOOKBACK
+    } else if discover {
+        RECENT
+    } else {
+        0
+    };
+    for h in anchors
+        .into_iter()
+        .chain(hints.into_iter().rev())
+        .chain(attempts)
+        .chain((1..=tip).rev().take(lookback as usize))
+    {
+        if h > 0 && h <= tip && seen.insert(h) {
+            if ordered.len() == MAX_HEIGHTS {
+                return Err("Too many vault spend heights to verify in one scan".into());
+            }
+            ordered.push(h);
+        }
+    }
+    Ok(ordered)
 }
 
 fn active_block<S: KeyValueStore>(
     chain: &ChainState<S>,
     height: i32,
+    hash: Hash256,
 ) -> Option<(Block, Vec<Hash256>)> {
-    let hash = chain.height_hash(height).ok()??;
     let loc = chain.block_location(&hash).ok()??;
     if loc.len > MAX_BLOCK_SIZE || chain.header_entry(&hash).ok()??.height != height {
         return None;
@@ -209,12 +266,11 @@ fn active_block<S: KeyValueStore>(
 
 // Standard nodes prune undo after the reorg window. The original output
 // can still prove ownership if its active funding block is retained. Keep
-// only matching outputs and load each funding height at most once.
+// only matching outputs and reuse funding heights within each batch.
 #[derive(Default)]
 struct Origins {
     read: HashSet<i32>,
     values: HashMap<OutPoint, (u32, Vec<u8>, i64)>,
-    indexed_searches: usize,
 }
 
 impl Origins {
@@ -229,8 +285,8 @@ impl Origins {
     ) -> Option<(u32, i64)> {
         let height = match origin_height {
             Some(h) => h,
-            None if self.indexed_searches < MAX_HINTS && chain.index_ready(SecondaryIndex::Tx) => {
-                self.indexed_searches += 1;
+            // There is at most one lookup per opening, bounded by MAX_HITS.
+            None if chain.index_ready(SecondaryIndex::Tx) => {
                 u32::try_from(indexed_height(chain, &op.hash)?).ok()?
             }
             None => return None,
@@ -239,8 +295,12 @@ impl Origins {
             return None;
         }
         let h = i32::try_from(height).ok()?;
-        if self.read.len() < MAX_HINTS && self.read.insert(h) {
-            let (block, ids) = active_block(chain, h)?;
+        if !self.read.contains(&h) && self.read.len() == MAX_HINTS {
+            self.read.clear();
+            self.values.clear();
+        }
+        if self.read.insert(h) {
+            let (block, ids) = active_block(chain, h, chain.height_hash(h).ok()??)?;
             for (tx, hash) in block.transactions.iter().zip(ids) {
                 for (index, output) in tx.vout.iter().enumerate() {
                     let Some(target) = targets.get(&output.script_pubkey) else {
@@ -266,175 +326,203 @@ impl Origins {
     }
 }
 
+impl Hit {
+    fn verify_prevout<S: KeyValueStore>(
+        &mut self,
+        chain: &ChainState<S>,
+        targets: &HashMap<Vec<u8>, Target>,
+        origins: &mut Origins,
+        undo: Option<&HashMap<OutPoint, fluxd_chainstate::utxo::UtxoEntry>>,
+        tx_position: u32,
+    ) -> Result<(), String> {
+        let value = if let Some(coins) = undo {
+            coins
+                .get(&self.prevout)
+                .filter(|entry| entry.script_pubkey == self.script)
+                .map(|entry| {
+                    self.origin_height = Some(entry.height);
+                    entry.value
+                })
+        } else if chain.index_ready(SecondaryIndex::Address) {
+            chain
+                .address_delta_value_for_script_hash(
+                    &sha256(&self.script),
+                    self.height,
+                    tx_position,
+                    &self.txid,
+                    self.index as u32,
+                    true,
+                )
+                .map_err(|e| e.to_string())?
+                .and_then(i64::checked_neg)
+        } else if chain.index_ready(SecondaryIndex::Spent) {
+            chain
+                .spent_info(&self.prevout)
+                .map_err(|e| e.to_string())?
+                .filter(|s| {
+                    s.txid == self.txid
+                        && s.input_index == self.index as u32
+                        && s.block_height == self.height
+                })
+                .and_then(|s| s.details)
+                .filter(|d| d.address_type == 2 && d.address_hash == self.script[2..22])
+                .map(|d| d.satoshis)
+        } else {
+            origins
+                .value(
+                    chain,
+                    targets,
+                    &self.prevout,
+                    &self.script,
+                    self.origin_height,
+                    self.height,
+                )
+                .map(|(height, value)| {
+                    self.origin_height = Some(height);
+                    value
+                })
+        };
+        self.value = value.filter(|v| *v >= 0);
+        Ok(())
+    }
+}
+
+// Cache only the absence of a matching redeem script in a merkle-verified
+// body. The active hash and the complete set of fixed-width P2SH scripts bind
+// a miss. A new vault, a reorg or a previously unreadable height gets a fresh
+// scan. A positive result always requires fresh body and prevout evidence.
+type EmptyBlocks = HashSet<(Hash256, Hash256)>;
+static EMPTY_BLOCKS: OnceLock<Mutex<EmptyBlocks>> = OnceLock::new();
+
+fn script_set_key(targets: &HashMap<Vec<u8>, Target>) -> Hash256 {
+    let mut scripts: Vec<_> = targets.keys().map(Vec::as_slice).collect();
+    scripts.sort_unstable();
+    sha256(&scripts.concat())
+}
+
 pub(super) fn find<S: KeyValueStore>(
     chain: &ChainState<S>,
     tip: Option<i32>,
     targets: &HashMap<Vec<u8>, Target>,
     alarms: bool,
-) -> Result<Hits, String> {
-    let mut hits = Hits::new();
+) -> Result<Scan, String> {
+    let mut scan = Scan::default();
     let Some(tip) = tip.filter(|_| !targets.is_empty()) else {
-        return Ok(hits);
+        return Ok(scan);
     };
-    let hints = heights(chain, targets, alarms)?;
-    let lookback = if alarms && chain.index_ready(SecondaryIndex::Address) {
-        0
-    } else if alarms {
-        ALARM_LOOKBACK
-    } else {
-        RECENT
-    };
-    let mut origins = Origins::default();
-    let need_undo = alarms
-        && !chain.index_ready(SecondaryIndex::Address)
-        && !chain.index_ready(SecondaryIndex::Spent);
-    let recent = (1..=tip)
-        .rev()
-        .take(lookback as usize)
-        .filter(|h| !hints.contains(h));
+    let heights = heights(chain, tip, targets, alarms)?;
+    let by_redeem: HashMap<_, _> = targets.values().map(|t| (t.redeem.as_slice(), t)).collect();
+    let key =
+        (alarms || targets.values().any(|t| t.anchor.is_none())).then(|| script_set_key(targets));
+    let cache = EMPTY_BLOCKS.get_or_init(Mutex::default);
     let mut count = 0;
-    for height in hints
-        .iter()
-        .rev()
-        .copied()
-        .filter(|h| *h > 0 && *h <= tip)
-        .take(MAX_HINTS)
-        .chain(recent)
-    {
-        if !alarms
-            && hits.len() == targets.len()
-            && targets.values().all(|t| {
-                hits.get(&t.address)
-                    .is_some_and(|v| v.len() >= t.inputs.len())
-            })
-        {
-            break;
-        }
-        if need_undo {
+    let mut complete = 0;
+    for batch in heights.chunks(MAX_HINTS) {
+        let mut origins = Origins::default();
+        for &height in batch {
+            if !alarms && complete == targets.len() {
+                return Ok(scan);
+            }
             let Some(hash) = chain.height_hash(height).map_err(|e| e.to_string())? else {
+                scan.unreadable_heights += 1;
                 continue;
             };
-            if !chain.has_block_undo(&hash).map_err(|e| e.to_string())? {
+            let cache_key = key.map(|k| (k, hash));
+            if cache_key.is_some_and(|k| cache.lock().is_ok_and(|c| c.contains(&k))) {
+                scan.examined.insert(height as u32);
                 continue;
             }
-        }
-        let Some((block, ids)) = active_block(chain, height) else {
-            continue;
-        };
-        let hash = block.header.hash();
-        let Ok(undo) = chain.read_block_undo(&hash, &block.header.prev_block) else {
-            continue;
-        };
-        let by_outpoint = undo.as_ref().map(|u| {
-            u.spent
-                .iter()
-                .map(|s| (&s.outpoint, &s.entry))
-                .collect::<HashMap<_, _>>()
-        });
-        // Historical undo can expire before the block. Require an exact
-        // input match in a ready index or re-read the actual funding output.
-        let address_ready = by_outpoint.is_none() && chain.index_ready(SecondaryIndex::Address);
-        let spent_ready = by_outpoint.is_none() && chain.index_ready(SecondaryIndex::Spent);
-        if alarms && by_outpoint.is_none() && !address_ready && !spent_ready {
-            continue;
-        }
-        let height = height as u32;
-        for (pos, (tx, txid)) in block.transactions.iter().zip(ids).enumerate().skip(1) {
-            for (index, input) in tx.vin.iter().enumerate() {
-                let coin = by_outpoint.as_ref().and_then(|m| m.get(&input.prevout));
-                if by_outpoint.is_some()
-                    && !coin.is_some_and(|c| targets.contains_key(&c.script_pubkey))
-                {
-                    continue;
+            #[cfg(test)]
+            {
+                scan.body_reads += 1;
+            }
+            let Some((block, ids)) = active_block(chain, height, hash) else {
+                scan.unreadable_heights += 1;
+                continue;
+            };
+            let height = height as u32;
+            scan.examined.insert(height);
+            let mut saw_script = false;
+            let mut undo = None;
+            for (pos, (tx, txid)) in block.transactions.iter().zip(ids).enumerate().skip(1) {
+                for (index, input) in tx.vin.iter().enumerate() {
+                    let Some(items) = parse_push_only_script_items(&input.script_sig) else {
+                        continue;
+                    };
+                    let Some(redeem) = items.last() else {
+                        continue;
+                    };
+                    let Some(target) = by_redeem.get(redeem.as_slice()) else {
+                        continue;
+                    };
+                    saw_script = true;
+                    // A legacy txid alone never permits substituting a different spend.
+                    let matches = if target.inputs.is_empty() {
+                        target.txid == Some(txid)
+                    } else {
+                        target.inputs.contains_key(&input.prevout)
+                    };
+                    if !alarms && !matches {
+                        continue;
+                    }
+                    let Some(branch) = target.opening(&items) else {
+                        continue;
+                    };
+                    // A checked opening is evidence even after undo has expired.
+                    // Avoid loading undo at all for blocks without an opening.
+                    let by_outpoint = undo.get_or_insert_with(|| {
+                        chain
+                            .read_block_undo(&hash, &block.header.prev_block)
+                            .ok()
+                            .flatten()
+                            .map(|u| {
+                                u.spent
+                                    .into_iter()
+                                    .map(|s| (s.outpoint, s.entry))
+                                    .collect::<HashMap<_, _>>()
+                            })
+                    });
+                    count += 1;
+                    if count > MAX_HITS {
+                        return Err("Too many vault spends to verify in one scan".into());
+                    }
+                    let mut hit = Hit {
+                        script: target.script.clone(),
+                        txid,
+                        height,
+                        block_hash: hash,
+                        index,
+                        prevout: input.prevout.clone(),
+                        value: None,
+                        origin_height: target.inputs.get(&input.prevout).copied().flatten(),
+                        lock_time: tx.lock_time,
+                        branch,
+                    };
+                    hit.verify_prevout(
+                        chain,
+                        targets,
+                        &mut origins,
+                        by_outpoint.as_ref(),
+                        pos as u32,
+                    )?;
+                    let entries = scan.hits.entry(target.address.clone()).or_default();
+                    entries.push(hit);
+                    if entries.len() == target.inputs.len().max(1) {
+                        complete += 1;
+                    }
                 }
-                let Some(items) = parse_push_only_script_items(&input.script_sig) else {
-                    continue;
-                };
-                let Some(redeem) = items.last() else {
-                    continue;
-                };
-                let script = crate::pq_vault::pq_vault_script_pubkey(redeem);
-                let Some(target) = targets.get(&script) else {
-                    continue;
-                };
-                // With legacy metadata only the named transaction is known.
-                // Never substitute a random older spend of the same script.
-                let matches = if target.inputs.is_empty() {
-                    target.txid == Some(txid)
-                } else {
-                    target.inputs.contains_key(&input.prevout)
-                };
-                if !alarms && !matches {
-                    continue;
+            }
+            if !saw_script {
+                if let Some(k) = cache_key {
+                    if let Ok(mut c) = cache.lock() {
+                        if c.len() >= MAX_HEIGHTS * 2 {
+                            c.clear();
+                        }
+                        c.insert(k);
+                    }
                 }
-                let Some(branch) = target.opening(&items) else {
-                    continue;
-                };
-                let mut origin_height = coin
-                    .map(|entry| entry.height)
-                    .or_else(|| target.inputs.get(&input.prevout).copied().flatten());
-                let value = if let Some(entry) = coin {
-                    (entry.script_pubkey == script).then_some(entry.value)
-                } else if address_ready {
-                    chain
-                        .address_delta_value_for_script_hash(
-                            &sha256(&script),
-                            height,
-                            pos as u32,
-                            &txid,
-                            index as u32,
-                            true,
-                        )
-                        .map_err(|e| e.to_string())?
-                        .and_then(i64::checked_neg)
-                } else if spent_ready {
-                    chain
-                        .spent_info(&input.prevout)
-                        .map_err(|e| e.to_string())?
-                        .filter(|s| {
-                            s.txid == txid
-                                && s.input_index == index as u32
-                                && s.block_height == height
-                        })
-                        .and_then(|s| s.details)
-                        .filter(|d| d.address_type == 2 && d.address_hash == script[2..22])
-                        .map(|d| d.satoshis)
-                } else {
-                    origins
-                        .value(
-                            chain,
-                            targets,
-                            &input.prevout,
-                            &script,
-                            origin_height,
-                            height,
-                        )
-                        .map(|(h, value)| {
-                            origin_height = Some(h);
-                            value
-                        })
-                };
-                let Some(value) = value.filter(|v| *v >= 0) else {
-                    continue;
-                };
-                count += 1;
-                if count > MAX_HITS {
-                    return Err("Too many vault spends to verify in one scan".into());
-                }
-                hits.entry(target.address.clone()).or_default().push(Hit {
-                    script,
-                    txid,
-                    height,
-                    block_hash: hash,
-                    index,
-                    prevout: input.prevout.clone(),
-                    value,
-                    origin_height,
-                    lock_time: tx.lock_time,
-                    branch,
-                });
             }
         }
     }
-    Ok(hits)
+    Ok(scan)
 }

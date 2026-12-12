@@ -12356,7 +12356,8 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
     } else {
         &[]
     };
-    vault_spends::record(wallet, &address, &txid_hex, inputs, None, false).map_err(map_internal)?;
+    vault_spends::record(wallet, &address, &txid_hex, inputs, None, tip_height, false)
+        .map_err(map_internal)?;
 
     if broadcast {
         let _ = submit_raw_transaction(
@@ -12373,7 +12374,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
             raw,
         )?;
         if sibling_count == 0 {
-            vault_spends::submitted(wallet, &address, &txid_hex, inputs, None);
+            vault_spends::submitted(wallet, &address, &txid_hex, inputs, None, tip_height);
         }
     }
 
@@ -12488,6 +12489,7 @@ fn verify_pq_timelock_bookkeeping_write(
 mod vault_spends;
 pub(crate) use vault_spends::{
     reconcile_pq_timelock_pending_spends, reconcile_pq_vault_pending_spends,
+    remember_alerts as remember_vault_alerts,
 };
 
 /// Counts all confirmed on-chain UTXOs per `scriptPubKey` directly from chainstate (ignoring
@@ -13108,7 +13110,15 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
         .map_err(|_| "failed to hash signed PQ sweep tx".to_string())?;
     let txid_hex = hash256_to_hex(&spend_txid);
     let inputs = vault_spends::sweep_inputs(&spendable, swept_all_utxos);
-    vault_spends::record(wallet, &record.address, &txid_hex, &inputs, None, false)?;
+    vault_spends::record(
+        wallet,
+        &record.address,
+        &txid_hex,
+        &inputs,
+        None,
+        tip_height,
+        false,
+    )?;
 
     submit_raw_transaction(
         chainstate,
@@ -13126,7 +13136,14 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
     .map_err(|e| e.message)?;
 
     if swept_all_utxos {
-        vault_spends::submitted(wallet, &record.address, &txid_hex, &inputs, None);
+        vault_spends::submitted(
+            wallet,
+            &record.address,
+            &txid_hex,
+            &inputs,
+            None,
+            tip_height,
+        );
     }
 
     Ok(PqSweepOutcome {
@@ -13579,7 +13596,8 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
     } else {
         &[]
     };
-    vault_spends::record(wallet, &address, &txid_hex, inputs, None, false).map_err(map_internal)?;
+    vault_spends::record(wallet, &address, &txid_hex, inputs, None, tip_height, false)
+        .map_err(map_internal)?;
 
     if broadcast {
         let _ = submit_raw_transaction(
@@ -13596,7 +13614,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
             raw,
         )?;
         if sibling_count == 0 {
-            vault_spends::submitted(wallet, &address, &txid_hex, inputs, None);
+            vault_spends::submitted(wallet, &address, &txid_hex, inputs, None, tip_height);
         }
     }
 
@@ -13625,6 +13643,8 @@ pub(crate) struct PqRecoveredVaultRow {
     pub kind: String,
     pub derivation_index: u32,
     pub address: String,
+    pub exposure_unknown: bool,
+    pub reuse_warning: Option<&'static str>,
     pub confirmed_zat: i64,
     pub unconfirmed_zat: i64,
     pub utxo_count: usize,
@@ -14434,6 +14454,14 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             kind: "pq_1of1".to_string(),
             derivation_index: idx,
             address: spec.address.clone(),
+            exposure_unknown: candidate
+                .spends
+                .get(&spec.address)
+                .is_some_and(|s| s.exposure_unknown),
+            reuse_warning: candidate
+                .spends
+                .get(&spec.address)
+                .and_then(|s| s.reuse_warning()),
             confirmed_zat: bal.confirmed_zat,
             unconfirmed_zat: bal.unconfirmed_zat,
             utxo_count: bal.utxo_count,
@@ -14474,6 +14502,14 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             kind: "pq_2of2_multisig".to_string(),
             derivation_index: idx,
             address: spec.address.clone(),
+            exposure_unknown: candidate
+                .spends
+                .get(&spec.address)
+                .is_some_and(|s| s.exposure_unknown),
+            reuse_warning: candidate
+                .spends
+                .get(&spec.address)
+                .and_then(|s| s.reuse_warning()),
             confirmed_zat: bal.confirmed_zat,
             unconfirmed_zat: bal.unconfirmed_zat,
             utxo_count: bal.utxo_count,
@@ -14574,7 +14610,11 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         scanned_single,
         scanned_multisig,
         address_index_enabled: has_address_index,
-        warning: address_index_warning,
+        warning: address_index_warning.or_else(|| {
+            candidate.spends.values().any(|s| s.exposure_unknown).then(|| {
+                "Some vault histories exceeded the recovery scan limit. Do not reuse those addresses.".to_string()
+            })
+        }),
         vaults: recovered_rows,
     })
 }
@@ -14629,6 +14669,8 @@ fn rpc_recoverpqvaults<S: fluxd_storage::KeyValueStore>(
                 "kind": row.kind,
                 "derivationIndex": row.derivation_index,
                 "address": row.address,
+                "exposureUnknown": row.exposure_unknown,
+                "reuseWarning": row.reuse_warning,
                 "confirmed": amount_to_value(row.confirmed_zat),
                 "unconfirmed": amount_to_value(row.unconfirmed_zat),
                 "utxos": row.utxo_count,
@@ -14711,7 +14753,11 @@ fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
                 "spentTxid": v.spent_txid,
                 "spentHeight": tracking.and_then(|s| s.confirmed_height),
                 "spentBlockHash": tracking.and_then(|s| s.confirmed_block_hash.as_deref()),
+                "spendVerificationPending": tracking.is_some_and(|s| s.verification_hint.is_some()),
+                "attemptHeight": tracking.and_then(|s| s.attempt_height),
                 "preimageExposed": tracking.is_some_and(|s| s.preimage_exposed),
+                "exposureUnknown": tracking.is_some_and(|s| s.exposure_unknown),
+                "reuseWarning": tracking.and_then(|s| s.reuse_warning()),
                 "pendingSpendTxid": v.pending_spend_txid,
                 "createdAt": v.created_at,
                 "confirmed": amount_to_value(bal.confirmed_zat),
@@ -15800,7 +15846,10 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
                 "spentTxid": v.spent_txid,
                 "spentHeight": tracking.and_then(|s| s.confirmed_height),
                 "spentBlockHash": tracking.and_then(|s| s.confirmed_block_hash.as_deref()),
+                "spendVerificationPending": tracking.is_some_and(|s| s.verification_hint.is_some()),
+                "attemptHeight": tracking.and_then(|s| s.attempt_height),
                 "preimageExposed": tracking.is_some_and(|s| s.preimage_exposed),
+                "reuseWarning": tracking.and_then(|s| s.reuse_warning()),
                 "spentBranch": v.spent_branch.map(|b| b.as_str()),
                 "exposedBranches": tracking.into_iter().flat_map(|s| &s.exposed_branches)
                     .map(|b| b.as_str()).collect::<Vec<_>>(),
@@ -16386,8 +16435,16 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     let hex = hex_bytes(&raw);
     let txid_hex = hash256_to_hex(&spend_txid);
     let inputs = vault_spends::sweep_inputs(&spendable, swept_all_confirmed);
-    vault_spends::record(wallet, &vault_addr, &txid_hex, &inputs, Some(branch), false)
-        .map_err(map_internal)?;
+    vault_spends::record(
+        wallet,
+        &vault_addr,
+        &txid_hex,
+        &inputs,
+        Some(branch),
+        tip_height,
+        false,
+    )
+    .map_err(map_internal)?;
 
     let _ = submit_raw_transaction(
         chainstate,
@@ -16404,7 +16461,14 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     )?;
 
     if swept_all_confirmed {
-        vault_spends::submitted(wallet, &vault_addr, &txid_hex, &inputs, Some(branch));
+        vault_spends::submitted(
+            wallet,
+            &vault_addr,
+            &txid_hex,
+            &inputs,
+            Some(branch),
+            tip_height,
+        );
     }
 
     Ok(json!({
@@ -16529,8 +16593,8 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
                 .map(|u| (u.script_pubkey, u.value))
         },
     );
-    // A connected spend takes precedence over a stale mempool copy.
-    let mut alerts =
+    // An active-chain opening takes precedence over a stale mempool copy.
+    let (mut alerts, unreadable_heights) =
         vault_spends::confirmed_alerts(chainstate, &vaults, network).map_err(map_internal)?;
     let confirmed_keys: HashSet<_> = alerts
         .iter()
@@ -16556,6 +16620,7 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
         "currentTime": tip_time,
         "trackedVaults": vaults.len(),
         "mempoolTxCount": mempool_tx_count,
+        "unreadableHeights": unreadable_heights,
         "alertCount": alerts.len(),
         "hasHighSeverity": has_high_severity,
         "alerts": alerts,
@@ -17558,6 +17623,7 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
         let rows = records
             .iter()
             .map(|v| {
+                let tracking = store.as_ref().and_then(|s| s.spends.get(&v.address));
                 json!({
                     "kind": v.kind,
                     "address": v.address,
@@ -17565,6 +17631,11 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
                     "pubkeys": v.pubkeys_hex,
                     "createdAt": v.created_at,
                     "archived": v.archived || v.spent_txid.is_some(),
+                    "preimageExposed": tracking.is_some_and(|s| s.preimage_exposed),
+                    "exposureUnknown": tracking.is_some_and(|s| s.exposure_unknown),
+                    "reuseWarning": tracking.and_then(|s| s.reuse_warning()),
+                    "spendVerificationPending": tracking.is_some_and(|s| s.verification_hint.is_some()),
+                    "pendingSpendTxid": v.pending_spend_txid,
                 })
             })
             .collect::<Vec<_>>();
@@ -49042,7 +49113,7 @@ mod hardening_tests {
 
         // Lock wallet and update spend bookkeeping without the DEK.
         rpc_walletlock(&wallet, vec![]).unwrap();
-        vault_spends::record(&wallet, &pq_addr, &"11".repeat(32), &[], None, true).unwrap();
+        vault_spends::record(&wallet, &pq_addr, &"11".repeat(32), &[], None, 0, true).unwrap();
         {
             let mut tl = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
                 .unwrap()
@@ -49334,10 +49405,16 @@ mod hardening_tests {
             after_reconcile.master_seed_hex, attacker_seed_hex,
             "NEW-1: reconcile must NOT seal attacker's plaintext seed"
         );
-        assert!(
-            vault_spends::record(&wallet, &victim_pq_addr, &"44".repeat(32), &[], None, true)
-                .is_err()
-        );
+        assert!(vault_spends::record(
+            &wallet,
+            &victim_pq_addr,
+            &"44".repeat(32),
+            &[],
+            None,
+            0,
+            true
+        )
+        .is_err());
         let after_mark = crate::pq_vault::PqVaultStore::load(&data_dir)
             .unwrap()
             .unwrap();

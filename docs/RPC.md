@@ -375,6 +375,10 @@ Notes:
 
 `listpqvaults` and `listpqtimelockvaults` report `pendingSpendTxid`, `spentTxid`, `spentHeight`, `spentBlockHash` and `preimageExposed`. Disclosure can be recorded before submission and survives reorgs. Confirmation requires evidence of the actual spender on the active chain. Historical RPC names remain available. The scripts still use ECDSA.
 
+Both lists include `attemptHeight`, `reuseWarning` and `spendVerificationPending`. When a previous confirmation cannot be verified locally, the node keeps a locator for a later retry and clears the current confirmation fields. A pending verification does not establish that the funds are still spendable. `recoverpqvaults` and `listpqvaults` report `exposureUnknown` if a bounded recovery scan cannot rule out earlier disclosure. Retire addresses with a reuse warning.
+
+`checkpqvaultalarms` lists `unreadableHeights` when some block data is unavailable. Each alert includes `prevoutVerified`. A script opening can disclose a preimage even when the referenced output cannot be verified. Such an alert alone does not prove that the vault was spent.
+
 ### dumpwallet
 
 - Params: `<filename>` (string path; relative paths are resolved under `--data-dir`).

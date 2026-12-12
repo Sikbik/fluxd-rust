@@ -4,7 +4,7 @@ use super::*;
 use crate::pq_timelock::{
     PqTimelockVaultKind as Kind, PqTimelockVaultStore, TimelockSpendBranch as Branch,
 };
-use crate::pq_vault::{PqVaultStore, VaultInput, VaultSpend};
+use crate::pq_vault::{PqVaultStore, VaultInput, VaultSpend, VaultSpendHint};
 use fluxd_storage::KeyValueStore;
 
 mod evidence;
@@ -152,6 +152,7 @@ pub(super) fn record(
     txid: &str,
     inputs: &[VaultInput],
     branch: Option<Branch>,
+    tip_height: i32,
     pending: bool,
 ) -> Result<(), String> {
     let sidecar = if branch.is_some() {
@@ -169,12 +170,11 @@ pub(super) fn record(
         if !pending && inputs.is_empty() {
             return Ok(*r != before);
         }
-        if (pending && r.spent.is_none())
-            || (!pending && r.pending.is_none() && r.spent.as_deref() != Some(txid))
-        {
+        if (pending && r.spent.is_none()) || (!pending && r.spent.as_deref() != Some(txid)) {
             r.tracking.attempted_txid = Some(txid.to_string());
+            r.tracking.attempt_height = u32::try_from(tip_height).ok();
             r.tracking.inputs = inputs.to_vec();
-            r.clear_confirmation();
+            r.clear_confirmation(false);
             if pending {
                 r.pending = Some(txid.to_string());
                 r.pending_branch = branch;
@@ -189,6 +189,9 @@ impl Record {
     // Legacy bookkeeping may be the only trace of a disclosure. Retain
     // it conservatively even when the claimed confirmation is disproved.
     fn remember_disclosure(&mut self) {
+        if self.tracking.attempted_txid.is_some() || self.tracking.verification_hint.is_some() {
+            self.tracking.expose(None);
+        }
         if self.pending.is_some() {
             self.tracking.expose(self.pending_branch);
         }
@@ -200,14 +203,46 @@ impl Record {
         }
     }
 
-    fn clear_confirmation(&mut self) {
+    fn clear_confirmation(&mut self, keep_hint: bool) {
         // A manually archived record with no spend is independent of mining.
-        if self.spent.take().is_some() {
+        if let Some(txid) = self.spent.take() {
+            if let (Some(height), Some(block_hash)) = (
+                self.tracking.confirmed_height,
+                self.tracking.confirmed_block_hash.take(),
+            ) {
+                self.tracking.verification_hint = Some(VaultSpendHint {
+                    height,
+                    block_hash,
+                    txid,
+                    archived: self.archived,
+                });
+            }
             self.archived = false;
+        }
+        if !keep_hint {
+            self.tracking.verification_hint = None;
         }
         self.spent_branch = None;
         self.tracking.confirmed_height = None;
         self.tracking.confirmed_block_hash = None;
+    }
+
+    fn confirm(&mut self, hit: &evidence::Hit) {
+        let id = hash256_to_hex(&hit.txid);
+        // Respect a manual unarchive, including across a temporary loss of
+        // proof. A different, newly proved spend always archives the vault.
+        if self.spent.as_ref() != Some(&id) {
+            self.archived |= self
+                .tracking
+                .verification_hint
+                .as_ref()
+                .is_none_or(|hint| hint.txid != id || hint.archived);
+        }
+        self.spent = Some(id);
+        self.spent_branch = hit.branch;
+        self.tracking.verification_hint = None;
+        self.tracking.confirmed_height = Some(hit.height);
+        self.tracking.confirmed_block_hash = Some(hash256_to_hex(&hit.block_hash));
     }
 
     fn tracked(&self) -> bool {
@@ -217,23 +252,27 @@ impl Record {
             || self.spent_branch.is_some()
             || self.tracking.confirmed_height.is_some()
             || self.tracking.confirmed_block_hash.is_some()
+            || self.tracking.verification_hint.is_some()
     }
 
     fn target(&self, network: Network) -> Result<evidence::Target, String> {
         let mut target =
             evidence::Target::new(&self.address, &self.redeem_hex, self.kind, network)?;
+        let hint = self.tracking.verification_hint.as_ref();
         target.txid = self
             .pending
             .as_ref()
             .or(self.spent.as_ref())
+            .or_else(|| hint.map(|h| &h.txid))
             .or(self.tracking.attempted_txid.as_ref())
             .and_then(|s| hash256_from_hex(s).ok());
-        target.anchor = self.tracking.confirmed_height.zip(
-            self.tracking
-                .confirmed_block_hash
-                .as_ref()
-                .and_then(|s| hash256_from_hex(s).ok()),
-        );
+        target.attempt_height = self.tracking.attempt_height;
+        target.anchor = self
+            .tracking
+            .confirmed_height
+            .zip(self.tracking.confirmed_block_hash.as_ref())
+            .or_else(|| hint.map(|h| (h.height, &h.block_hash)))
+            .and_then(|(height, hash)| Some((height, hash256_from_hex(hash).ok()?)));
         if self.tracking.inputs.len() > MAX_SWEEP_INPUTS {
             return Err("Invalid vault sweep input count".into());
         }
@@ -270,32 +309,40 @@ pub(super) fn recover_usage<S: KeyValueStore>(
 ) -> Result<bool, String> {
     let mut count = 0;
     let mut spend = None;
-    let mut ambiguous = false;
+    let mut stopped = false;
     let result = chain.for_each_address_delta(script, &mut |delta| {
         count += 1;
+        let multiple = delta.spending && spend.is_some_and(|id| id != delta.txid);
         if delta.spending {
-            ambiguous = spend.is_some_and(|id| id != delta.txid);
             spend = Some(delta.txid);
         }
-        if ambiguous || count > 2 * MAX_SWEEP_INPUTS {
-            ambiguous = true;
+        // The sweep bound limits inference about a single txid. Continue
+        // looking for disclosure independently, even after many deposits.
+        if multiple
+            || (count > 2 * MAX_SWEEP_INPUTS && spend.is_some())
+            || count == evidence::MAX_DELTAS
+        {
+            stopped = true;
             return Err(fluxd_storage::StoreError::Backend(
-                "vault history exceeds one sweep".into(),
+                "vault history scan complete".into(),
             ));
         }
         Ok(())
     });
-    if !ambiguous {
+    if !stopped {
         result.map_err(|e| e.to_string())?;
     }
     if let Some(id) = spend {
         let tracking = store.spends.entry(address.to_string()).or_default();
         tracking.expose(None);
-        if !ambiguous {
+        if !stopped {
             tracking
                 .attempted_txid
                 .get_or_insert_with(|| hash256_to_hex(&id));
         }
+    } else if stopped {
+        let tracking = store.spends.entry(address.to_string()).or_default();
+        tracking.exposure_unknown = !tracking.preimage_exposed;
     }
     Ok(count != 0)
 }
@@ -346,8 +393,21 @@ fn reconcile<S: KeyValueStore>(
     let mut targets = HashMap::new();
     let mut unspent = Vec::new();
     let mut live = HashSet::new();
+    let mut replaced = HashSet::new();
     for r in records.values() {
-        let target = r.target(network)?;
+        let mut target = r.target(network)?;
+        if let Some((height, hash)) = target.anchor {
+            let h = i32::try_from(height).map_err(|_| "Invalid vault spend height")?;
+            if start.is_some_and(|(tip, _)| h <= tip)
+                && chain
+                    .height_hash(h)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|active| active != hash)
+            {
+                replaced.insert(r.address.clone());
+                target.anchor = None;
+            }
+        }
         // An original coin that is still live precludes a complete sweep.
         // This point lookup also avoids re-scanning history after eviction.
         let mut live_inputs = 0;
@@ -368,12 +428,17 @@ fn reconcile<S: KeyValueStore>(
             targets.insert(target.script.clone(), target);
         }
     }
-    let hits = evidence::find(chain, start.map(|t| t.0), &targets, false)?;
+    let scan = evidence::find(chain, start.map(|t| t.0), &targets, false)?;
+    let hits = &scan.hits;
     // Check for remaining, immature or newly deposited coins independently
     // of the mempool. At most one batched UTXO pass without addressindex.
     let scripts: Vec<_> = targets
         .values()
-        .filter(|t| hits.contains_key(&t.address) || t.inputs.is_empty())
+        .filter(|t| {
+            hits.get(&t.address)
+                .is_some_and(|v| v.iter().all(|s| s.value.is_some()))
+                || t.inputs.is_empty()
+        })
         .map(|t| t.script.clone())
         .collect();
     if !chain.index_ready(SecondaryIndex::Address)
@@ -426,7 +491,6 @@ fn reconcile<S: KeyValueStore>(
     for r in records.values() {
         let mut next = r.clone();
         next.remember_disclosure();
-        next.clear_confirmation();
         let funded = live.contains(&r.address);
         if funded {
             next.pending = None;
@@ -437,38 +501,45 @@ fn reconcile<S: KeyValueStore>(
                 next.pending_branch = *branch;
             }
         }
-        if let Some(spends) = hits.get(&r.address) {
+        let spends = hits.get(&r.address).map(Vec::as_slice).unwrap_or_default();
+        for hit in spends {
+            next.tracking.expose(hit.branch);
+        }
+        let verified = !spends.is_empty() && spends.iter().all(|s| s.value.is_some());
+        if verified {
             next.pending = None;
             next.pending_branch = None;
-            for hit in spends {
-                next.tracking.expose(hit.branch);
-            }
-            // A split sweep or different branches on different inputs
-            // cannot be represented by one spent txid and branch.
-            if let Some(hit) = spends.first().filter(|first| {
-                let target = &targets[&first.script];
-                (target.inputs.is_empty() || target.inputs.len() == spends.len())
-                    && spends
-                        .iter()
-                        .all(|s| s.txid == first.txid && s.branch == first.branch)
-            }) {
-                if spends.len() <= MAX_SWEEP_INPUTS {
-                    next.tracking.inputs = spends
-                        .iter()
-                        .map(|s| input(&s.prevout, s.origin_height))
-                        .collect();
-                }
-                if !funded {
-                    let id = hash256_to_hex(&hit.txid);
-                    // Rechecking the same proof must respect a subsequent
-                    // manual unarchive in the wallet inventory.
-                    next.archived = r.archived || r.spent.as_ref() != Some(&id);
-                    next.spent = Some(id);
-                    next.spent_branch = hit.branch;
-                    next.tracking.confirmed_height = Some(hit.height);
-                    next.tracking.confirmed_block_hash = Some(hash256_to_hex(&hit.block_hash));
-                }
-            }
+        }
+        // Split spends and mixed branches cannot represent one complete sweep.
+        let sweep = spends.first().filter(|first| {
+            let target = &targets[&first.script];
+            verified
+                && (target.inputs.is_empty() || target.inputs.len() == spends.len())
+                && spends
+                    .iter()
+                    .all(|s| s.txid == first.txid && s.branch == first.branch)
+        });
+        if sweep.is_some() && spends.len() <= MAX_SWEEP_INPUTS {
+            next.tracking.inputs = spends
+                .iter()
+                .map(|s| input(&s.prevout, s.origin_height))
+                .collect();
+        }
+        if let Some(hit) = sweep.filter(|_| !funded) {
+            next.confirm(hit);
+        } else {
+            // A missing body or prevout, or a chain below the last proof,
+            // leaves a private retry locator. A disproved anchor does not.
+            let anchor = r.tracking.confirmed_height.or_else(|| {
+                r.tracking
+                    .verification_hint
+                    .as_ref()
+                    .map(|hint| hint.height)
+            });
+            let absent = anchor.is_some_and(|height| {
+                scan.examined.contains(&height) && !spends.iter().any(|s| s.height == height)
+            });
+            next.clear_confirmation(!replaced.contains(&r.address) && !absent);
         }
         if next != *r {
             changes.insert(r.address.clone(), next);
@@ -506,8 +577,9 @@ pub(super) fn submitted(
     txid: &str,
     inputs: &[VaultInput],
     branch: Option<Branch>,
+    tip_height: i32,
 ) {
-    if let Err(err) = record(wallet, address, txid, inputs, branch, true) {
+    if let Err(err) = record(wallet, address, txid, inputs, branch, tip_height, true) {
         // A failed metadata update cannot undo a successful broadcast.
         log_warn!("Could not persist pending vault spend {txid}: {err}");
     }
@@ -517,20 +589,20 @@ pub(super) fn confirmed_alerts<S: KeyValueStore>(
     chain: &ChainState<S>,
     vaults: &[crate::pq_timelock::PqTimelockVaultRecord],
     network: Network,
-) -> Result<Vec<crate::pq_timelock::PqVaultSpendAlert>, String> {
+) -> Result<(Vec<crate::pq_timelock::PqVaultSpendAlert>, usize), String> {
     let mut targets = HashMap::new();
     for v in vaults {
         let t = evidence::Target::new(&v.address, &v.redeem_script_hex, Some(v.kind), network)?;
         targets.insert(t.script.clone(), t);
     }
     let start = tip(chain)?;
-    let hits = evidence::find(chain, start.map(|t| t.0), &targets, true)?;
+    let scan = evidence::find(chain, start.map(|t| t.0), &targets, true)?;
     if tip(chain)? != start {
         return Err("Active chain changed during vault scan. Retry.".into());
     }
     let mut alerts = Vec::new();
     for v in vaults {
-        let Some(spends) = hits.get(&v.address) else {
+        let Some(spends) = scan.hits.get(&v.address) else {
             continue;
         };
         for hit in spends {
@@ -541,19 +613,19 @@ pub(super) fn confirmed_alerts<S: KeyValueStore>(
                     hit.height,
                     hit.index,
                     &hit.prevout,
-                    Some(hit.value),
+                    hit.value,
                     hit.lock_time,
                     branch,
                 ));
             }
         }
     }
-    Ok(alerts)
+    Ok((alerts, scan.unreadable_heights))
 }
 
 /// A second wallet can broadcast either branch. Observing its opening is
 /// irreversible even when the transaction later disappears from the pool.
-pub(super) fn remember_alerts(
+pub(crate) fn remember_alerts(
     wallet: &Mutex<Wallet>,
     alerts: &[crate::pq_timelock::PqVaultSpendAlert],
 ) -> Result<(), String> {

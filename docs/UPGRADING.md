@@ -60,6 +60,8 @@ The `pq` RPC names and derivation domains are retained for compatibility. A hash
 
 The listing RPCs report `preimageExposed` separately from `pendingSpendTxid`. The wallet can conservatively mark disclosure before submission. An absent UTXO alone cannot establish the spender or its confirmation height. Without active-chain spend evidence the wallet leaves the spend unconfirmed. A reorg can remove a confirmation while disclosure remains recorded.
 
+After restore, let the node catch up before interpreting vault balances. `spendVerificationPending` means a prior confirmation still needs verification. The node can retry at the original height or near a recorded signing attempt. Each reconciliation checks at most 4,096 heights. Seed recovery checks at most 4,096 address deltas per vault. Older records without a locator or a ready index can fall outside the recent search. Treat `exposureUnknown` or a reuse warning as a reason to use a new address. The terminal hides deposit codes for vaults with a reuse warning.
+
 ## Minting halt
 
 `getmininginfo` exposes `ponminter_halted` and `ponminter_halt_reason`. A halted minter cannot sign. The node can continue serving P2P and RPC. Check the terminal status, logs and telemetry. Preserve `pon_last_slot.json` and its containing directory. Do not delete or reset a record to clear an alarm.
