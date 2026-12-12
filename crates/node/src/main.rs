@@ -12735,6 +12735,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         connect_flags.assume_valid_checkpoints = false;
     }
 
+    let mut connections = chainstate.pending_blocks(params);
     while let Some(hash) = pending.front().copied() {
         if let Some(verified_block) = verified.remove(&hash) {
             if chainstate
@@ -12747,20 +12748,17 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 return Ok(());
             }
             let verify_start = Instant::now();
-            let batch = match chainstate.connect_block_with_preverified(
+            let prepared = match connections.prepare_preverified(
                 verified_block.block.as_ref(),
                 verified_block.height,
-                params,
                 &connect_flags,
-                true,
-                Some(verified_block.txids.as_slice()),
-                Some(&verified_block.preverified_fluxnode_sigs),
+                verified_block.txids.as_slice(),
+                &verified_block.preverified_fluxnode_sigs,
                 verified_block.checked_solution.as_ref(),
-                Some(connect_metrics),
-                Some(verified_block.bytes.as_slice()),
-                None,
+                connect_metrics,
+                verified_block.bytes.as_slice(),
             ) {
-                Ok(batch) => batch,
+                Ok(prepared) => prepared,
                 Err(fluxd_chainstate::state::ChainStateError::InvalidHeader(
                     "block does not extend best block tip",
                 ))
@@ -12821,9 +12819,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                                 .map_err(|err| err.to_string())?
                                 .is_none() =>
                     {
-                        chainstate
-                            .commit_batch(batch)
-                            .map_err(|err| err.to_string())?;
+                        prepared.commit().map_err(|err| err.to_string())?;
                         metrics.record_commit(1, commit_start.elapsed());
                         // Finish the purge before a competing writer can disconnect
                         // and replay this block. Reuse the existing writer guard.

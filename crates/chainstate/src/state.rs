@@ -76,6 +76,8 @@ use fluxd_script::message::{
 use fluxd_script::sighash::PrecomputedTransactionData;
 
 mod checkpoints;
+mod connect_windows;
+pub use connect_windows::{PendingBlocks, PreparedBlock};
 pub(crate) mod genesis;
 pub use genesis::GENESIS_COINBASE_TXID;
 mod publication;
@@ -746,16 +748,24 @@ impl<K: Copy + Eq + std::hash::Hash, V> SlabLruCache<K, V> {
 
 struct HeaderCache {
     inner: SlabLruCache<Hash256, HeaderEntry>,
+    #[cfg(test)]
+    reads: usize,
 }
 
 impl HeaderCache {
     fn new(capacity: usize) -> Self {
         Self {
             inner: SlabLruCache::new(capacity),
+            #[cfg(test)]
+            reads: 0,
         }
     }
 
     fn get(&mut self, hash: &Hash256) -> Option<HeaderEntry> {
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         self.inner.get(hash).cloned()
     }
 
@@ -1054,16 +1064,21 @@ impl DifficultyWindow {
         params: &ConsensusParams,
         pending: Option<&HashMap<Hash256, HeaderEntry>>,
     ) -> Option<Self> {
+        Self::load(state, tip_hash, params, pending)
+            .ok()
+            .filter(|history| !history.window.is_empty())
+    }
+
+    fn load<S: KeyValueStore>(
+        state: &ChainState<S>,
+        tip_hash: Hash256,
+        params: &ConsensusParams,
+        pending: Option<&HashMap<Hash256, HeaderEntry>>,
+    ) -> Result<Self, ChainStateError> {
         let lwma_window = params.zawy_lwma_averaging_window.saturating_add(1);
         let window_len = params.digishield_averaging_window.max(lwma_window) as usize;
-        if window_len == 0 {
-            return None;
-        }
-        let chain = collect_headers(state, &tip_hash, window_len, pending).ok()?;
-        if chain.is_empty() {
-            return None;
-        }
-        Some(Self {
+        let chain = collect_headers(state, &tip_hash, window_len, pending)?;
+        Ok(Self {
             tip_hash,
             window: VecDeque::from(chain),
             window_len,
@@ -1580,7 +1595,7 @@ impl<S: KeyValueStore> ChainState<S> {
         params: &ConsensusParams,
         batch: &mut WriteBatch,
     ) -> Result<HeaderEntry, ChainStateError> {
-        self.insert_block_header(header, params, batch, None)
+        self.insert_block_header(header, params, batch, None, None)
     }
 
     fn insert_block_header(
@@ -1589,6 +1604,7 @@ impl<S: KeyValueStore> ChainState<S> {
         params: &ConsensusParams,
         batch: &mut WriteBatch,
         checked_solution: Option<&pow_validation::CheckedSolution>,
+        history: Option<(u64, &mut HeaderValidationCache)>,
     ) -> Result<HeaderEntry, ChainStateError> {
         let mut pending = HashMap::new();
         let mut best = self.index.best_header()?.map(|tip| {
@@ -1598,8 +1614,11 @@ impl<S: KeyValueStore> ChainState<S> {
             )
         });
         let reorg_guard = self.reorg_guard_snapshot(params)?;
-        let mut difficulty_window = None;
-        let mut mtp_window = None;
+        let mut single = HeaderValidationCache::default();
+        let (generation, windows) = match history {
+            Some((generation, windows)) => (Some(generation), windows),
+            None => (None, &mut single),
+        };
         self.insert_header_with_pending_and_hash(
             header,
             params,
@@ -1609,8 +1628,9 @@ impl<S: KeyValueStore> ChainState<S> {
             true,
             checked_solution,
             reorg_guard,
-            &mut difficulty_window,
-            &mut mtp_window,
+            &mut windows.difficulty_window,
+            &mut windows.mtp_window,
+            generation,
         )
         .map(|(_, entry)| entry)
     }
@@ -2395,6 +2415,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 reorg_guard,
                 &mut difficulty_window,
                 &mut mtp_window,
+                None,
             )?;
             results.push((hash, entry));
         }
@@ -2452,6 +2473,7 @@ impl<S: KeyValueStore> ChainState<S> {
         reorg_guard: Option<(i32, Option<i32>)>,
         difficulty_window: &mut Option<DifficultyWindow>,
         mtp_window: &mut Option<MtpWindow>,
+        connect_generation: Option<u64>,
     ) -> Result<(Hash256, HeaderEntry), ChainStateError> {
         let hash = header.hash();
         if let Some(existing) = pending.get(&hash) {
@@ -2466,6 +2488,10 @@ impl<S: KeyValueStore> ChainState<S> {
                 ));
             }
             if !existing.is_compact_header() || existing.has_block() {
+                if connect_generation.is_some() {
+                    *difficulty_window = None;
+                    *mtp_window = None;
+                }
                 if self.options.store_block_headers
                     && self.store.get(Column::BlockHeader, &hash)?.is_none()
                 {
@@ -2593,6 +2619,12 @@ impl<S: KeyValueStore> ChainState<S> {
                 "pon upgrade inactive but header is pon",
             ));
         }
+        // A writer may have published while we were reading the header or
+        // its parent. Check again at each use of a committed block window.
+        let current = || {
+            connect_generation
+                .is_none_or(|g| self.generation() == g && self.store.check_health().is_ok())
+        };
         if let Some(prev_entry) = prev_entry.as_ref() {
             let now = current_time_secs();
             let lwma_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Lwma);
@@ -2616,12 +2648,18 @@ impl<S: KeyValueStore> ChainState<S> {
                 }
             } else {
                 let mtp = match mtp_window.as_mut() {
-                    Some(window) if window.tip_hash == prev_hash => window.median_time_past(),
+                    Some(window) if window.tip_hash == prev_hash && current() => {
+                        window.median_time_past()
+                    }
                     _ => {
-                        *mtp_window = None;
-                        let mtp_headers =
+                        let headers =
                             collect_headers(self, &prev_hash, MTP_WINDOW_SIZE, Some(pending))?;
-                        median_time_past(&mtp_headers)
+                        let mtp = median_time_past(&headers);
+                        *mtp_window = connect_generation.is_some().then(|| MtpWindow {
+                            tip_hash: prev_hash,
+                            window: headers.into(),
+                        });
+                        mtp
                     }
                 };
                 if header.time as i64 <= mtp {
@@ -2633,8 +2671,15 @@ impl<S: KeyValueStore> ChainState<S> {
         if !is_genesis {
             let expected_bits = if !pon_active {
                 match difficulty_window.as_mut() {
-                    Some(window) if window.tip_hash == prev_hash => {
+                    Some(window) if window.tip_hash == prev_hash && current() => {
                         window.expected_bits(header.time as i64, params)?
+                    }
+                    _ if connect_generation.is_some() => {
+                        let mut window =
+                            DifficultyWindow::load(self, prev_hash, params, Some(pending))?;
+                        let bits = window.expected_bits(header.time as i64, params)?;
+                        *difficulty_window = Some(window);
+                        bits
                     }
                     _ => self.expected_bits(
                         &prev_hash,
@@ -4058,6 +4103,7 @@ impl<S: KeyValueStore> ChainState<S> {
             block_bytes,
             block_location,
             false,
+            None,
         )
     }
 
@@ -4089,6 +4135,7 @@ impl<S: KeyValueStore> ChainState<S> {
             block_bytes,
             block_location,
             false,
+            None,
         )
     }
 
@@ -4115,6 +4162,7 @@ impl<S: KeyValueStore> ChainState<S> {
             block_bytes,
             None,
             true,
+            None,
         )
         .map(|_| ())
     }
@@ -4134,11 +4182,17 @@ impl<S: KeyValueStore> ChainState<S> {
         block_bytes: Option<&[u8]>,
         block_location: Option<FileLocation>,
         dry_run: bool,
+        history: Option<(u64, &mut HeaderValidationCache)>,
     ) -> Result<WriteBatch, ChainStateError> {
         let consensus = &params.consensus;
         let mut batch = WriteBatch::new();
-        let header_entry =
-            self.insert_block_header(&block.header, consensus, &mut batch, checked_solution)?;
+        let header_entry = self.insert_block_header(
+            &block.header,
+            consensus,
+            &mut batch,
+            checked_solution,
+            history,
+        )?;
         if header_entry.height != height {
             return Err(ChainStateError::InvalidHeader(
                 "block height does not match header index",
@@ -8527,6 +8581,8 @@ fn fluxnode_benchmark_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    mod block_windows;
+
     use super::*;
     use fluxd_consensus::money::COIN;
     use fluxd_consensus::params::{chain_params, Network};
