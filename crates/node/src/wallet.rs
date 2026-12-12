@@ -1,3 +1,5 @@
+pub(crate) mod address_export;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
@@ -319,8 +321,8 @@ impl WalletKey {
     }
 
     fn wif(&self, network: Network) -> Result<String, WalletError> {
-        let secret = self.secret.ok_or(WalletError::WalletLocked)?;
-        Ok(secret_key_to_wif(&secret, network, self.compressed))
+        let secret = self.secret.as_ref().ok_or(WalletError::WalletLocked)?;
+        Ok(secret_key_to_wif(secret, network, self.compressed))
     }
 }
 

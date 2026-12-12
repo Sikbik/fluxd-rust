@@ -1,3 +1,4 @@
+mod address_details;
 mod fusion_addresses;
 mod graphics;
 mod managed_nodes;
@@ -1902,8 +1903,8 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 fn osc52_copy(text: &str) -> Result<(), String> {
-    let payload = base64_encode(text.as_bytes());
-    let seq = format!("\u{1b}]52;c;{}\u{7}", payload);
+    let payload = Zeroizing::new(base64_encode(text.as_bytes()));
+    let seq = Zeroizing::new(format!("\u{1b}]52;c;{}\u{7}", payload.as_str()));
     let mut stdout = io::stdout();
     stdout
         .write_all(seq.as_bytes())
@@ -2041,6 +2042,8 @@ enum UiButtonAction {
     WalletOpenSend,
     WalletOpenWatch,
     WalletOpenImportKey,
+    WalletOpenDetails,
+    AddressAction(address_details::Action),
     WalletImportKeyToggleAck,
     WalletExpandQr,
     WalletToggleCoinControl,
@@ -2837,6 +2840,8 @@ fn execute_ui_click(
         }
         UiButtonAction::WalletOpenBackupFile => open_backup_file_modal(state),
         UiButtonAction::WalletOpenImportKey => open_import_key_modal(state),
+        UiButtonAction::WalletOpenDetails => address_details::open(state),
+        UiButtonAction::AddressAction(action) => address_details::act(action, state, wallet_ops),
         UiButtonAction::WalletImportKeyToggleAck => {
             state.wallet_import_key_form.acknowledged_backup =
                 !state.wallet_import_key_form.acknowledged_backup;
@@ -3542,6 +3547,7 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         Some(WalletModal::PqRecover) => submit_pq_recover(state, wallet_ops),
         Some(WalletModal::ImportWatch) => submit_import_watch(state, wallet_ops),
         Some(WalletModal::ImportKey) => submit_import_key(state, wallet_ops),
+        Some(WalletModal::AddressDetails) => {}
         Some(WalletModal::TxSimulate) => submit_tx_simulate(state, wallet_ops),
         Some(WalletModal::ConfirmCollateralUnlock) => {
             tui_wallet_confirm_unlock_collateral(state, wallet_ops);
@@ -7682,6 +7688,7 @@ enum WalletModal {
     PqRecover,
     ImportWatch,
     ImportKey,
+    AddressDetails,
     ConfirmCollateralUnlock,
     TxSimulate,
     Encrypt,
@@ -9399,6 +9406,7 @@ struct TuiState {
     wallet_send_form: WalletSendForm,
     wallet_import_watch_form: WalletImportWatchForm,
     wallet_import_key_form: WalletImportKeyForm,
+    address_details: Option<address_details::Dialog>,
     pq_sweep_form: PqSweepForm,
     /// True only when the most recent rendered frame visibly displayed the full PQ sweep review.
     pq_sweep_review_visible: bool,
@@ -9586,6 +9594,7 @@ impl TuiState {
             wallet_send_form: WalletSendForm::default(),
             wallet_import_watch_form: WalletImportWatchForm::default(),
             wallet_import_key_form: WalletImportKeyForm::default(),
+            address_details: None,
             pq_sweep_form: PqSweepForm::default(),
             pq_sweep_review_visible: false,
             data_dir: PathBuf::from("."),
@@ -9773,6 +9782,7 @@ impl TuiState {
                 0 => (InputKind::Passphrase, &mut *self.hd_encrypt_form.passphrase),
                 _ => (InputKind::Passphrase, &mut *self.hd_encrypt_form.confirm),
             }),
+            Layer::Wallet(WalletModal::AddressDetails) => self.address_details.as_mut()?.input(),
             Layer::Wallet(WalletModal::Unlock) => Some(match self.hd_unlock_form.focus {
                 0 => (InputKind::Passphrase, &mut *self.hd_unlock_form.passphrase),
                 _ => (InputKind::Amount, &mut self.hd_unlock_form.timeout_secs),
@@ -9894,6 +9904,7 @@ impl TuiState {
                 self.hd_backup_form.filename.clear();
                 self.wallet_modal = None;
             }
+            Layer::Wallet(WalletModal::AddressDetails) => address_details::close(self),
             Layer::Wallet(WalletModal::ImportKey) => {
                 self.wallet_import_key_form.clear();
                 self.wallet_modal = None;
@@ -9969,6 +9980,7 @@ impl TuiState {
     fn set_privacy_mode(&mut self, enabled: bool) {
         self.privacy_mode = enabled;
         if enabled {
+            address_details::close(self);
             self.toasts.clear();
             self.onion_revealed = false;
             self.ssp_pairing_qr_revealed = false;
@@ -10430,6 +10442,7 @@ impl TuiState {
         self.screen = screen;
         self.logs_search_active = false;
         if leaving_wallet {
+            address_details::close(self);
             self.managed_nodes_origin = None;
             self.drop_unsealed_pq_vault();
             self.clear_pq_recover_seed_input();
@@ -10454,6 +10467,7 @@ impl TuiState {
     }
 
     fn set_wallet_mode(&mut self, mode: WalletMode) {
+        address_details::close(self);
         let leaving_pq = self.wallet_mode == WalletMode::PqVault && mode != WalletMode::PqVault;
         self.wallet_mode = mode;
         if mode != WalletMode::FluxNodes {
@@ -11313,6 +11327,7 @@ fn restore_terminal() {
     let _ = execute!(
         stdout,
         DisableBracketedPaste,
+        event::DisableFocusChange,
         DisableMouseCapture,
         LeaveAlternateScreen,
         Show
@@ -11355,6 +11370,7 @@ impl TerminalGuard {
             EnterAlternateScreen,
             Hide,
             EnableMouseCapture,
+            event::EnableFocusChange,
             EnableBracketedPaste
         )
         .map_err(|err| err.to_string())?;
@@ -11440,7 +11456,12 @@ fn dispatch_event(
             outcome.quit = handle_key(key, state, shutdown_tx, wallet_ops)?;
             state.sync_status_toasts();
         }
+        Event::FocusLost if state.address_details.is_some() => {
+            address_details::focus_lost(state);
+            outcome.redraw = true;
+        }
         Event::Paste(text) => {
+            let text = Zeroizing::new(text);
             outcome.redraw = true;
             if state.dismiss_splash() {
                 return Ok(outcome);
@@ -11470,6 +11491,9 @@ fn dispatch_event(
         }
         Event::Resize(_, _) => {
             outcome.redraw = true;
+            if let Some(dialog) = state.address_details.as_mut() {
+                dialog.resized();
+            }
             // Ratatui clears a resized fullscreen viewport on draw. Clearing it here too
             // flashes a blank screen between consecutive resize events.
             state.clear_hover();
@@ -11481,7 +11505,7 @@ fn dispatch_event(
 
 /// Housekeeping shared by both event loops. Returns `true` when a repaint is needed.
 fn tick_housekeeping(state: &mut TuiState) -> bool {
-    let mut redraw = false;
+    let mut redraw = address_details::tick(state, Instant::now());
     if state.clear_expired_quit_confirm() || state.finish_splash_if_elapsed() {
         redraw = true;
     }
@@ -13112,6 +13136,7 @@ fn handle_key(
 ) -> Result<bool, String> {
     // Ctrl+C is the single global chord: graceful exit from every layer and every modal.
     if is_ctrl_char(&key, 'c') {
+        address_details::close(state);
         return ctrl_c_exit(state, shutdown_tx);
     }
     // Each non-base layer consumes every key it receives, so a keystroke meant for a modal can
@@ -13185,6 +13210,10 @@ fn handle_wallet_modal_key(
     state: &mut TuiState,
     wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) {
+    if modal == WalletModal::AddressDetails {
+        address_details::handle_key(key, state, wallet_ops);
+        return;
+    }
     if modal == WalletModal::ConfirmCollateralUnlock {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -14066,6 +14095,7 @@ fn handle_base_key(
         KeyCode::Char('D') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
             open_fluxnode_delegates_modal(state);
         }
+        KeyCode::Char('D') if on_wallet => address_details::open(state),
         KeyCode::Char('F') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
             spawn_fusion_pa_check(state);
         }
@@ -14750,6 +14780,9 @@ fn draw_frame(
     frame.render_widget(Block::default().style(style_base()), area);
 
     if area.width < MIN_TERM_WIDTH || area.height < MIN_TERM_HEIGHT {
+        if let Some(dialog) = state.address_details.as_mut() {
+            dialog.resized();
+        }
         let lines = vec![
             centered_line("fluxd-rust", style_key()),
             centered_line(
@@ -14822,6 +14855,7 @@ fn draw_frame(
         Layer::Wallet(WalletModal::PqRecover) => draw_wallet_pq_recover_modal(frame, state),
         Layer::Wallet(WalletModal::ImportWatch) => draw_wallet_import_watch_modal(frame, state),
         Layer::Wallet(WalletModal::ImportKey) => draw_wallet_import_key_modal(frame, state),
+        Layer::Wallet(WalletModal::AddressDetails) => address_details::draw(frame, state),
         Layer::Wallet(WalletModal::ConfirmCollateralUnlock) => {
             draw_wallet_confirm_collateral_unlock_modal(frame, state);
         }
@@ -15215,6 +15249,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("u", "UTXOs / Coin Control"),
             ("Space  x", "Lock / select UTXO"),
             ("T", "Focus txs (Standard)"),
+            ("D", "Address details / export"),
             ("K", "Import key"),
             ("B  W  R", "Seed, backup, restore"),
             ("E  L", "Encrypt, unlock, lock"),
@@ -20855,6 +20890,14 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                     UiButtonAction::SspInitOrNewAddr,
                     PillTone::Active,
                 );
+                if !state.is_remote && state.ssp_vault_error.is_none() {
+                    row.pill(
+                        state,
+                        "D Details",
+                        UiButtonAction::WalletOpenDetails,
+                        PillTone::Normal,
+                    );
+                }
             } else if awaiting_confirm {
                 row.pill(
                     state,
@@ -21519,6 +21562,18 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 PillTone::Normal,
             );
             if selected.is_some() {
+                if !state.is_remote
+                    && !state.pq_timelock_open
+                    && !selected_archived
+                    && selected.as_ref().is_some_and(|v| v.spent_txid.is_none())
+                {
+                    row.pill(
+                        state,
+                        "D Details",
+                        UiButtonAction::WalletOpenDetails,
+                        PillTone::Normal,
+                    );
+                }
                 row.pill(
                     state,
                     if selected_archived {
@@ -26604,6 +26659,7 @@ fn log_level_style(level: logging::Level) -> Style {
 
 #[cfg(test)]
 mod tests {
+    mod address_details;
     mod fusion_addresses;
     mod layout;
     use super::*;

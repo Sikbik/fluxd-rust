@@ -256,6 +256,7 @@ fn address_actions(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let full = [
         "n New transparent",
         "N New shielded",
+        "D Details",
         "K Import key",
         "i Watch only",
         "m Test transaction",
@@ -263,6 +264,7 @@ fn address_actions(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let short = [
         "n New t-address",
         "N New z-address",
+        "D Details",
         "K Import key",
         "i Watch",
         "m Test tx",
@@ -270,13 +272,21 @@ fn address_actions(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let labels = [full, short]
         .into_iter()
         .find(|labels| pills_width(labels.iter().copied()) <= area.width.saturating_add(1))
-        .unwrap_or(["n New t", "N New z", "K Import", "i Watch", "m Test"]);
+        .unwrap_or([
+            "n New t",
+            "N New z",
+            "D Details",
+            "K Import",
+            "i Watch",
+            "m Test",
+        ]);
     if pills_width(labels.iter().copied()) + 2 <= area.width {
         row.gap(2);
     }
     for (label, action) in labels.into_iter().zip([
         WalletNewTransparent,
         WalletNewSapling,
+        WalletOpenDetails,
         WalletOpenImportKey,
         WalletOpenWatch,
         WalletOpenTxSimulate,

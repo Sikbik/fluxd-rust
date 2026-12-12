@@ -4,6 +4,10 @@
 
 Version 0.4.0 makes the terminal easier to navigate on laptops and wide displays. Wallet actions now sit beside the balances, addresses and recovery information they affect.
 
+### Added
+
+- Select a wallet address and press `D` for details. Encrypted local wallets can reveal or copy a transparent private key or Sapling spending key after confirming the passphrase. Mobile multisig and hash vaults show recovery guidance.
+
 ### Updated
 
 - The startup screen shows the Flux logo and current startup step. Press any key to skip it.
@@ -16,6 +20,7 @@ Version 0.4.0 makes the terminal easier to navigate on laptops and wide displays
 
 ### Fixed
 
+- A new node saves its genesis block before accepting normal RPC requests, so the first block hash query succeeds.
 - Nodes can restart from an imported snapshot and continue syncing. Use `snapshot serve` to accept a local authenticated import before the first normal start.
 - Lite nodes keep block headers when they prune old blocks. Status and header queries also work with blocks retained by older lite nodes.
 - Default database checks skip disabled indexes. The integrity report lists skipped checks and the number of local blocks verified.

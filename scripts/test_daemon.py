@@ -13,6 +13,7 @@ import unittest
 
 BIN = Path(os.environ.get("FLUXD_BIN_DIR", "target/release")).resolve()
 HOST = "127.0.0.1"
+REGTEST_GENESIS = "01998760a88dc2b5715f69d2f18c1d90e0b604612242d9099eaff3048dd1e0ce"
 
 
 class DaemonTests(unittest.TestCase):
@@ -48,7 +49,10 @@ class DaemonTests(unittest.TestCase):
                 proc.wait(timeout=10)
 
         self.addCleanup(cleanup)
-        for _ in range(200):
+        # Probe the first available listener. Retrying a missing tip would hide
+        # a startup race from clients that issue a request as soon as RPC binds.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
             self.assertIsNone(proc.poll(), f"{name} exited during startup")
             if (self.root / name / "rpc.cookie").exists():
                 try:
@@ -56,7 +60,7 @@ class DaemonTests(unittest.TestCase):
                         return proc
                 except OSError:
                     pass
-            time.sleep(0.05)
+            time.sleep(0.001)
         self.fail(f"{name} did not start")
 
     def cli(self, name, *args):
@@ -76,6 +80,7 @@ class DaemonTests(unittest.TestCase):
                 proc = self.start(name, *flags)
                 info = json.loads(self.cli(name, "getblockchaininfo"))
                 self.assertEqual(info["pruned"], name == "lite")
+                self.assertEqual(info["bestblockhash"], REGTEST_GENESIS)
                 header = json.loads(self.cli(name, "getblockheader", info["bestblockhash"]))
                 self.assertEqual(header["hash"], info["bestblockhash"])
                 raw = self.cli(name, "getblockheader", info["bestblockhash"], "false")
@@ -110,6 +115,7 @@ class DaemonTests(unittest.TestCase):
     def test_snapshot_import_and_restart(self):
         proc = self.start("source")
         tip = self.cli("source", "getbestblockhash")
+        self.assertEqual(tip, REGTEST_GENESIS.encode())
         self.stop(proc, "source")
         snapshot = self.root / "genesis.snapshot"
         subprocess.run(self.command("source", "snapshot", "export", snapshot),
