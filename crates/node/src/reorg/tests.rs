@@ -6,12 +6,15 @@ use crate::{
     Network, OutPoint, Transaction, TxIn, TxOut, CURRENT_VERSION,
 };
 use fluxd_storage::{Column, PrefixVisitor, ReadSnapshot, ScanResult, StoreError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{oneshot, watch};
 
 // Model a write that becomes visible before an I/O or pruning error.
 struct TestStore {
     inner: MemoryStore,
     fail_after: Mutex<Option<usize>>,
+    halted: AtomicBool,
+    reads: AtomicUsize,
     pause: Mutex<
         Option<(
             oneshot::Sender<std::thread::ThreadId>,
@@ -23,7 +26,15 @@ struct TestStore {
 impl crate::IbdBatchControl for TestStore {}
 
 impl KeyValueStore for TestStore {
+    fn check_health(&self) -> Result<(), StoreError> {
+        if self.halted.load(Ordering::Relaxed) {
+            return Err(StoreError::Backend("injected storage halt".into()));
+        }
+        Ok(())
+    }
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.check_health()?;
         self.inner.get(column, key)
     }
     fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
@@ -114,7 +125,10 @@ fn child(parent: &Transaction) -> Transaction {
 
 fn coinbase(params: &ChainParams, height: i32, branch: u8) -> Transaction {
     let mut tx = build_coinbase_tx(height, params, vec![0x51]);
-    tx.vin[0].script_sig = vec![1, u8::try_from(height).unwrap(), branch];
+    let script = &mut tx.vin[0].script_sig;
+    script.clear();
+    crate::push_data(script, &crate::script_num_to_vec(i64::from(height)));
+    script.push(branch);
     tx
 }
 
@@ -125,6 +139,8 @@ impl Fixture {
             Arc::new(TestStore {
                 inner: MemoryStore::new(),
                 fail_after: Mutex::new(None),
+                halted: AtomicBool::new(false),
+                reads: AtomicUsize::new(0),
                 pause: Mutex::new(None),
             }),
             FlatFileStore::new(dir.path(), 16_000_000).unwrap(),
@@ -394,11 +410,19 @@ fn reorg_failed_second_disconnect_replays_only_the_committed_prefix() {
 }
 
 #[test]
-fn reorg_failed_second_connect_preserves_first_confirmation_and_replays_children() {
+fn reorg_failed_second_connect_restores_the_original_branch_and_residents() {
     let f = Fixture::new();
     let (parent, next, _) = f.old_chain();
+    let original = f.cs.best_block().unwrap().unwrap();
+    let resident = spend(f.funding, 1, 90_000);
+    f.admit(&resident);
+    f.admit(&child(&resident));
     f.admit(&child(&next));
-    let b1 = f.side(f.fork, vec![parent.clone()], true);
+    let b1 = f.side(
+        f.fork,
+        vec![parent.clone(), spend(f.funding, 1, 87_000)],
+        true,
+    );
     let b2 = f.side(b1.header.hash(), vec![spend([91; 32], 0, 100)], true);
     f.side(b2.header.hash(), Vec::new(), true);
     let result = f.activation().run(&|| false).unwrap();
@@ -409,14 +433,232 @@ fn reorg_failed_second_connect_preserves_first_confirmation_and_replays_children
         .unwrap()
         .unwrap()
         .is_failed());
-    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, b1.header.hash());
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, original.hash);
+    assert_eq!(f.cs.best_header().unwrap().unwrap().hash, original.hash);
+    assert!(f.cs.has_block_undo(&original.hash).unwrap());
+    assert!(!f.cs.has_unconnected_block(&b2.header.hash()).unwrap());
+    assert!(!f.activation().run(&|| false).unwrap().disconnected);
     let pool = f.pool.lock().unwrap();
     assert!(!pool.contains(&id(&parent)));
-    assert!(pool.get(&id(&next)).unwrap().parents.is_empty());
+    assert!(!pool.contains(&id(&next)));
+    assert!(pool.get(&id(&child(&next))).unwrap().parents.is_empty());
+    assert!(pool.contains(&id(&resident)));
     assert_eq!(
-        pool.get(&id(&child(&next))).unwrap().parents,
-        vec![id(&next)]
+        pool.get(&id(&child(&resident))).unwrap().parents,
+        vec![id(&resident)]
     );
+}
+
+#[test]
+fn reorg_bad_body_restores_flatfiles_and_can_retry_the_same_header() {
+    let f = Fixture::new();
+    f.old_chain();
+    let original = f.cs.best_block().unwrap().unwrap();
+    let b1 = f.side(f.fork, Vec::new(), true);
+    let b2 = f.side(b1.header.hash(), Vec::new(), false);
+    let b3 = f.side(b2.header.hash(), Vec::new(), true);
+    let mut stripped = b2.clone();
+    stripped.transactions[0].vout[0].value -= 1;
+    let activation = f.activation();
+    let result = activation
+        .stage_and_run(
+            b2.header.hash(),
+            &stripped.consensus_encode().unwrap(),
+            &|| false,
+        )
+        .unwrap();
+    assert!(result.rejection.is_some());
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, original.hash);
+    assert_eq!(f.cs.best_header().unwrap().unwrap().hash, b3.header.hash());
+    assert!(!f.cs.has_unconnected_block(&b2.header.hash()).unwrap());
+    assert!(!f
+        .cs
+        .header_entry(&b2.header.hash())
+        .unwrap()
+        .unwrap()
+        .is_failed());
+    assert!(f.cs.block_location(&b1.header.hash()).unwrap().is_some());
+    assert!(!activation.run(&|| false).unwrap().disconnected);
+    let retry = activation
+        .stage_and_run(b2.header.hash(), &b2.consensus_encode().unwrap(), &|| false)
+        .unwrap();
+    assert!(retry.disconnected && retry.rejection.is_none());
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, b3.header.hash());
+}
+
+#[test]
+fn reorg_failed_header_on_a_known_path_does_not_pin_the_header_tip() {
+    let f = Fixture::new();
+    f.old_chain();
+    let original = f.cs.best_block().unwrap().unwrap();
+    let b1 = f.side(f.fork, Vec::new(), true);
+    let b2 = f.side(b1.header.hash(), Vec::new(), true);
+    f.side(b2.header.hash(), Vec::new(), true);
+    let mut batch = WriteBatch::new();
+    f.cs.mark_header_failed(&mut batch, &b2.header.hash())
+        .unwrap();
+    f.cs.commit_batch(batch).unwrap();
+    assert!(!f.activation().run(&|| false).unwrap().disconnected);
+    assert_eq!(f.cs.best_header().unwrap().unwrap().hash, original.hash);
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, original.hash);
+}
+
+#[test]
+fn reorg_rejected_extension_keeps_a_valid_higher_work_prefix() {
+    let f = Fixture::new();
+    f.old_chain();
+    let b1 = f.side(f.fork, Vec::new(), true);
+    let b2 = f.side(b1.header.hash(), Vec::new(), true);
+    let b3 = f.side(b2.header.hash(), Vec::new(), true);
+    let b4 = f.side(b3.header.hash(), vec![spend([77; 32], 0, 501)], true);
+    f.side(b4.header.hash(), Vec::new(), true);
+    let outcome = f.activation().run(&|| false).unwrap();
+    assert_eq!(outcome.rejection.as_deref(), Some("missing input"));
+    assert_eq!(f.cs.best_header().unwrap().unwrap().hash, b3.header.hash());
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, b3.header.hash());
+}
+
+#[test]
+fn reorg_interrupted_before_a_late_rejection_recovers_even_at_equal_work() {
+    for cancel_during_disconnect in [true, false] {
+        let f = Fixture::new();
+        let (_, _, first_old) = f.old_chain();
+        let original = f.cs.best_block().unwrap().unwrap();
+        let b1 = f.side(f.fork, Vec::new(), true);
+        let b2 = f.side(b1.header.hash(), Vec::new(), true);
+        let bad = f.side(b2.header.hash(), vec![spend([55; 32], 0, 7)], true);
+        f.side(bad.header.hash(), Vec::new(), true);
+        let stop_at = if cancel_during_disconnect {
+            first_old
+        } else {
+            b2.header.hash()
+        };
+        let first = f
+            .activation()
+            .run(&|| f.cs.best_block().unwrap().unwrap().hash == stop_at)
+            .unwrap();
+        assert!(first.disconnected);
+        assert_eq!(f.cs.best_block().unwrap().unwrap().hash, stop_at);
+        assert_eq!(
+            f.cs.store()
+                .get(Column::Meta, REORG_FALLBACK)
+                .unwrap()
+                .unwrap(),
+            original.hash
+        );
+        let retried = f.activation().run(&|| false).unwrap();
+        assert_eq!(retried.rejection.as_deref(), Some("missing input"));
+        assert_eq!(f.cs.best_block().unwrap().unwrap().hash, original.hash);
+        assert_eq!(f.cs.best_header().unwrap().unwrap().hash, original.hash);
+        assert_eq!(
+            f.cs.store().get(Column::Meta, REORG_FALLBACK).unwrap(),
+            None
+        );
+        assert!(!f.pool.lock().unwrap().is_reconciling());
+    }
+}
+
+#[test]
+fn reorg_visible_rejection_error_rewinds_header_atomically_and_resumes() {
+    let f = Fixture::new();
+    f.old_chain();
+    let original = f.cs.best_block().unwrap().unwrap();
+    let b1 = f.side(f.fork, Vec::new(), true);
+    let bad = f.side(b1.header.hash(), vec![spend([12; 32], 0, 83)], true);
+    f.side(bad.header.hash(), Vec::new(), true);
+    // Two disconnects, one valid connect and the rejection itself.
+    *f.cs.store().fail_after.lock().unwrap() = Some(4);
+    let err = f.activation().run(&|| false).err().unwrap();
+    assert_eq!(err, "injected after commit");
+    assert!(f
+        .cs
+        .header_entry(&bad.header.hash())
+        .unwrap()
+        .unwrap()
+        .is_failed());
+    assert_eq!(f.cs.best_header().unwrap().unwrap().hash, original.hash);
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, b1.header.hash());
+    assert!(!f.pool.lock().unwrap().is_reconciling());
+    assert!(f.activation().run(&|| false).unwrap().disconnected);
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, original.hash);
+    assert!(f.pool.lock().unwrap().txids().is_empty());
+}
+
+#[test]
+fn reorg_waits_for_the_last_local_chunk_before_replaying_children() {
+    let f = Fixture::new();
+    // A free parent fails re-admission, but its child is valid when the
+    // replacement confirms the parent beyond the first 256 blocks.
+    let free = spend(f.funding, 0, 100_000);
+    f.mine(101, vec![free.clone()]);
+    f.admit(&child(&free));
+    let mut prev = f
+        .side(f.fork, vec![spend(f.funding, 9, 76_543)], true)
+        .header
+        .hash();
+    let mut side = std::collections::HashSet::from([prev]);
+    for _ in 1..260 {
+        prev = f.side(prev, Vec::new(), true).header.hash();
+        side.insert(prev);
+    }
+    let last = f.side(prev, vec![free.clone()], true).header.hash();
+    side.insert(last);
+    // Use a unique branch so concurrent regtests can share the notifier.
+    let mut announce = crate::BLOCK_ANNOUNCE
+        .get_or_init(|| tokio::sync::broadcast::channel(1024).0)
+        .subscribe();
+    let notify = crate::BLOCK_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new()));
+    let mut waiter = std::pin::pin!(notify.notified());
+    waiter.as_mut().enable();
+    let result = f.activation().run(&|| false).unwrap();
+    assert!(result.disconnected && result.rejection.is_none());
+    assert_eq!(f.cs.best_block().unwrap().unwrap().hash, last);
+    assert!(waiter.as_mut().enable());
+    let mut published = Vec::new();
+    while let Ok(hash) = announce.try_recv() {
+        if side.contains(&hash) {
+            published.push(hash);
+        }
+    }
+    assert_eq!(published, [last]);
+    let pool = f.pool.lock().unwrap();
+    assert!(!pool.contains(&id(&free)));
+    assert!(pool.get(&id(&child(&free))).unwrap().parents.is_empty());
+    assert_eq!(
+        f.cs.store().get(Column::Meta, REORG_FALLBACK).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn reorg_replay_stops_on_shutdown_or_storage_halt_and_releases_the_pool() {
+    let f = Fixture::new();
+    for index in 0..10 {
+        f.admit(&spend(f.funding, index, 90_000));
+    }
+    let finish = |cancelled: &dyn Fn() -> bool| {
+        Replay::begin(&f.pool).unwrap().finish(
+            &f.cs, &f.pool, &f.fees, &f.params, &f.flags, &f.policy, cancelled,
+        )
+    };
+    let before = f.cs.store().reads.load(Ordering::Relaxed);
+    finish(&|| f.cs.store().reads.load(Ordering::Relaxed) > before).unwrap();
+    {
+        let pool = f.pool.lock().unwrap();
+        assert!(!pool.is_reconciling());
+        assert!((1..10).contains(&pool.size()));
+        for entry in pool.entries() {
+            assert_eq!(pool.spender(&entry.tx.vin[0].prevout), Some(entry.txid));
+        }
+    }
+    f.cs.store().halted.store(true, Ordering::Relaxed);
+    let before = f.cs.store().reads.load(Ordering::Relaxed);
+    let err = finish(&|| false).unwrap_err();
+    assert!(err.contains("injected storage halt"), "{err}");
+    assert_eq!(f.cs.store().reads.load(Ordering::Relaxed), before);
+    let pool = f.pool.lock().unwrap();
+    assert!(!pool.is_reconciling());
+    assert_eq!(pool.size(), 0);
 }
 
 #[test]
@@ -494,6 +736,10 @@ fn reorg_scan_keeps_steady_and_header_only_sync_on_the_fast_path() {
     assert_eq!(scan(), Some(Vec::new()));
     let first = f.side(f.fork, Vec::new(), false);
     let second = f.side(first.header.hash(), Vec::new(), false);
+    // A body stored for another branch must not defeat the common path.
+    let mut unrelated = WriteBatch::new();
+    f.cs.store_unconnected_block_bytes(&mut unrelated, &[0xfe; 32], &[1]);
+    f.cs.commit_batch(unrelated).unwrap();
     assert_eq!(
         scan(),
         Some(vec![first.header.hash(), second.header.hash()])
@@ -706,10 +952,12 @@ fn buffered_reorg_with_large_header_lead_preserves_recent_undo() {
         let common = connect_regtest_block(&cs, &params, 1, vec![coinbase(&params, 1, 0)]);
         let mut prev = common;
         let mut winning_hash = [0; 32];
+        let stored_through = if lead == 500 { 270 } else { 4 };
+        let mut delayed = None;
         for height in 2..=3 + lead {
             let parent = cs.header_entry(&prev).unwrap().unwrap();
             let time = parent.time + params.consensus.pow_target_spacing as u32;
-            let txs = if height <= 4 {
+            let txs = if height <= stored_through {
                 vec![coinbase(&params, height, 1)]
             } else {
                 Vec::new()
@@ -737,14 +985,18 @@ fn buffered_reorg_with_large_header_lead_preserves_recent_undo() {
                 false,
             )
             .unwrap();
-            if height <= 4 {
+            if height <= stored_through {
                 let bytes = Block {
                     header,
                     transactions: txs,
                 }
                 .consensus_encode()
                 .unwrap();
-                cs.store_unconnected_block_bytes(&mut batch, &prev, &bytes);
+                if height == 3 {
+                    delayed = Some((prev, bytes));
+                } else {
+                    cs.store_unconnected_block_bytes(&mut batch, &prev, &bytes);
+                }
                 winning_hash = prev;
             }
             cs.commit_batch(batch).unwrap();
@@ -769,7 +1021,20 @@ fn buffered_reorg_with_large_header_lead_preserves_recent_undo() {
             flags: &flags,
             policy: &MempoolPolicy::standard(1000, false),
         };
-        activation.run(&|| false).unwrap();
+        // Even with the first body on disk, a gap at the second body
+        // stops planning before walking hundreds of later headers.
+        let checks = std::cell::Cell::new(0);
+        let waiting = activation
+            .run(&|| {
+                checks.set(checks.get() + 1);
+                false
+            })
+            .unwrap();
+        assert!(!waiting.disconnected);
+        assert!(checks.get() < 64, "walked {} headers", checks.get());
+        let (hash, bytes) = delayed.unwrap();
+        let activated = activation.stage_and_run(hash, &bytes, &|| false).unwrap();
+        assert!(activated.disconnected && activated.rejection.is_none());
         assert_eq!(
             cs.best_block().unwrap().unwrap().hash,
             winning_hash,

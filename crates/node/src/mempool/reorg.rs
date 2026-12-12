@@ -7,6 +7,7 @@ use super::{
 };
 use crate::fee_estimator::{FeeEstimator, MempoolTxInfo};
 use fluxd_storage::KeyValueStore;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -15,6 +16,9 @@ use std::time::Instant;
 // bounded prefix in chain order so a child cannot crowd out its own parent.
 const MAX_DISCONNECTED_BYTES: usize = 20_000_000;
 const MAX_DISCONNECTED_TXS: usize = 50_000;
+// Finish a small group even if cancelled just after a disconnect. Never
+// publish a transaction whose validation did not complete at the new tip.
+const REPLAY_BATCH: usize = 8;
 
 #[derive(Default)]
 struct Candidates {
@@ -57,6 +61,22 @@ impl Candidates {
     }
 }
 
+struct Candidate {
+    txid: Hash256,
+    tx: Transaction,
+    raw: Vec<u8>,
+    received: Option<u64>,
+}
+
+fn conflicts(pool: &Mempool, txid: &Hash256, tx: &Transaction) -> bool {
+    pool.check_pre_verify_conflicts(txid, tx, false).is_err()
+        || fluxnode_tx_collateral(tx).is_some_and(|out| pool.is_spent(out))
+        || tx
+            .vin
+            .iter()
+            .any(|input| pool.fluxnode_by_collateral.contains_key(&input.prevout))
+}
+
 pub(crate) struct Replay {
     pub survivors: Mutex<Mempool>,
     detached: Candidates,
@@ -81,8 +101,13 @@ impl Replay {
         &mut self,
         cs: &ChainState<S>,
         disconnected: &[Hash256],
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        for hash in disconnected.iter().rev() {
+        for (i, hash) in disconnected.iter().rev().enumerate() {
+            if i > 0 && cancelled() {
+                break;
+            }
+            cs.store().check_health().map_err(|err| err.to_string())?;
             let index = cs
                 .block_index_entry(hash)
                 .map_err(|err| err.to_string())?
@@ -96,6 +121,9 @@ impl Replay {
                 return Err("disconnected block hash mismatch".to_string());
             }
             for tx in block.transactions.into_iter().skip(1) {
+                if self.detached.order.len() >= REPLAY_BATCH && cancelled() {
+                    return Ok(());
+                }
                 if !self.detached.push(tx)? {
                     log_warn!(
                         "Reorg transaction recovery limit reached, retaining {} transactions",
@@ -122,6 +150,28 @@ impl Replay {
         }
     }
 
+    /// Without the complete set of confirmations even a previously valid
+    /// resident could be mined or conflicted. Release the admission pause
+    /// without exposing that stale graph or attempting further chain reads.
+    pub fn abort(
+        self,
+        pool: &Mutex<Mempool>,
+        estimator: &Mutex<FeeEstimator>,
+    ) -> Result<(), String> {
+        let old = self
+            .survivors
+            .into_inner()
+            .map_err(|_| "mempool lock poisoned")?;
+        if let Ok(mut estimator) = estimator.lock() {
+            for txid in old.entries.keys() {
+                estimator.remove_transaction(txid);
+            }
+        }
+        let mut empty = Mempool::new(old.max_bytes);
+        empty.prioritisations = old.prioritisations;
+        Self::publish(pool, empty)
+    }
+
     pub fn finish<S: KeyValueStore>(
         self,
         cs: &ChainState<S>,
@@ -130,11 +180,17 @@ impl Replay {
         params: &ChainParams,
         flags: &ValidationFlags,
         policy: &MempoolPolicy,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
+        if let Err(err) = cs.store().check_health() {
+            self.abort(pool, estimator)?;
+            return Err(format!("mempool revalidation failed: {err}"));
+        }
         let mut old = self
             .survivors
             .into_inner()
             .map_err(|_| "mempool lock poisoned")?;
+        let mut internal_error = None;
         let mut detached = self.detached;
         let mut order = detached.order;
         let resident = old.map_topological(|entry| entry.txid);
@@ -156,67 +212,111 @@ impl Replay {
         // constructing their replacements.
         drop(old);
         drop(detached.collaterals);
-        let mut internal_error = None;
-        for txid in order {
-            let (tx, raw, received) = if let Some(entry) = entries.remove(&txid) {
-                (entry.tx, entry.raw, Some(entry.time))
-            } else if let Some(raw) = detached.raw.remove(&txid) {
-                let Ok(tx) = Transaction::consensus_decode(&raw) else {
+        let mut order = order.into_iter().enumerate().peekable();
+        let mut work: Vec<Candidate> = Vec::with_capacity(REPLAY_BATCH);
+        'replay: while order.peek().is_some() {
+            while let Some(&(i, txid)) = order.peek() {
+                if i >= REPLAY_BATCH && cancelled() {
+                    break 'replay;
+                }
+                if let Err(err) = cs.store().check_health() {
+                    internal_error = Some(err.to_string());
+                    break 'replay;
+                }
+                // Validate independent residents together. Stop before a
+                // child so it sees its accepted parent. Keep detached entries
+                // serial so free-relay charges always follow chain order.
+                if !work.is_empty()
+                    && entries.get(&txid).is_none_or(|entry| {
+                        entry
+                            .tx
+                            .vin
+                            .iter()
+                            .any(|input| work.iter().any(|job| job.txid == input.prevout.hash))
+                    })
+                {
+                    break;
+                }
+                order.next();
+                let (tx, raw, received) = if let Some(entry) = entries.remove(&txid) {
+                    (entry.tx, entry.raw, Some(entry.time))
+                } else if let Some(raw) = detached.raw.remove(&txid) {
+                    let Ok(tx) = Transaction::consensus_decode(&raw) else {
+                        continue;
+                    };
+                    (tx, raw, None)
+                } else {
                     continue;
                 };
-                (tx, raw, None)
-            } else {
-                continue;
-            };
-            if (max_bytes > 0 && raw.len() > max_bytes)
-                || next.check_pre_verify_conflicts(&txid, &tx, false).is_err()
-                || fluxnode_tx_collateral(&tx).is_some_and(|out| next.is_spent(out))
-                || tx
-                    .vin
-                    .iter()
-                    .any(|input| next.fluxnode_by_collateral.contains_key(&input.prevout))
-            {
-                continue;
+                if (max_bytes > 0 && raw.len() > max_bytes) || conflicts(&next, &txid, &tx) {
+                    continue;
+                }
+                work.push(Candidate {
+                    txid,
+                    tx,
+                    raw,
+                    received,
+                });
+                if received.is_none() || work.len() == REPLAY_BATCH {
+                    break;
+                }
             }
 
-            // Recompute parents from the final UTXOs and already accepted
-            // prevouts. Never reuse pre-fork edges, including detached children
-            // whose formerly confirmed parent is now a mempool transaction.
-            let prevouts = next.prevouts_for_tx(&tx);
-            let result = build_mempool_entry(
-                cs,
-                &prevouts,
-                params,
-                flags,
-                policy,
-                tx,
-                raw,
-                // Resident entries already paid any applicable relay charge.
-                received.is_none(),
-            );
-            match result {
-                Ok(validated) => {
-                    let mut entry = validated.entry;
-                    if let Some(time) = received {
-                        entry.time = time;
-                    }
-                    // Enforce the same package and conflict limits as normal
-                    // admission. Missing descendants are dropped, never orphaned.
-                    if next.insert_inner(entry, false).is_ok() && received.is_none() {
-                        recovered.push(txid);
-                    }
+            // Recompute all parents from final UTXOs and accepted prevouts.
+            // Indexed parallel collection preserves the topological order.
+            let validate = |job: Candidate| {
+                cs.store().check_health().map_err(|err| err.to_string())?;
+                let prevouts = next.prevouts_for_tx(&job.tx);
+                let result = build_mempool_entry(
+                    cs,
+                    &prevouts,
+                    params,
+                    flags,
+                    policy,
+                    job.tx,
+                    job.raw,
+                    job.received.is_none(),
+                );
+                match result {
+                    Ok(validated) => Ok(Some((validated.entry, job.received))),
+                    Err(err) if err.kind == MempoolErrorKind::Internal => Err(err.message),
+                    Err(_) => Ok(None),
                 }
-                Err(err) if err.kind == MempoolErrorKind::Internal => {
-                    internal_error.get_or_insert(err.message);
+            };
+            let parallel = work.len() > 1;
+            let results: Vec<_> = if parallel {
+                work.par_drain(..).map(validate).collect()
+            } else {
+                work.drain(..).map(validate).collect()
+            };
+            for result in results {
+                let (mut entry, received) = match result {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        internal_error = Some(err);
+                        break 'replay;
+                    }
+                };
+                let txid = entry.txid;
+                if parallel && conflicts(&next, &txid, &entry.tx) {
+                    continue;
                 }
-                Err(_) => {}
+                if let Some(time) = received {
+                    entry.time = time;
+                }
+                // Only the writer inserts entries, enforcing package limits
+                // even when several validated children share one parent.
+                if next.insert_inner(entry, false).is_ok() && received.is_none() {
+                    recovered.push(txid);
+                }
             }
         }
         next.max_bytes = max_bytes;
         if next.max_bytes > 0 && next.bytes() > next.max_bytes {
             next.evict_to_fit();
         }
-        let current_estimate = crate::current_fee_estimate(cs);
+        let current_estimate = internal_error.is_none() && crate::current_fee_estimate(cs);
         if let Ok(mut estimator) = estimator.lock() {
             for txid in &resident {
                 if next.get(txid).is_none_or(|entry| !entry.parents.is_empty()) {
@@ -237,6 +337,14 @@ impl Replay {
                 );
             }
         }
+        Self::publish(pool, next)?;
+        if let Some(err) = internal_error {
+            return Err(format!("mempool revalidation failed: {err}"));
+        }
+        Ok(())
+    }
+
+    fn publish(pool: &Mutex<Mempool>, mut next: Mempool) -> Result<(), String> {
         // Discard stale orphan and reject caches along with the old indexes.
         // Keep priority changes made while the rebuild was in progress.
         let mut live = pool.lock().map_err(|_| "mempool lock poisoned")?;
@@ -246,10 +354,6 @@ impl Replay {
         next.revision = live.revision.saturating_add(1);
         next.last_reorg = Some(Instant::now());
         *live = next;
-        drop(live);
-        if let Some(err) = internal_error {
-            return Err(format!("mempool revalidation failed: {err}"));
-        }
         Ok(())
     }
 }

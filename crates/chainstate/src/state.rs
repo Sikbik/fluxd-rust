@@ -5816,6 +5816,28 @@ impl<S: KeyValueStore> ChainState<S> {
         self.commit_batch(batch)
     }
 
+    /// Stage a known good header with the rejection that invalidated the
+    /// selected path. A restart must never see just the failure flag.
+    pub fn stage_reorg_header(
+        &self,
+        batch: &mut WriteBatch,
+        hash: &Hash256,
+    ) -> Result<(), ChainStateError> {
+        let entry = self
+            .header_entry(hash)?
+            .ok_or(ChainStateError::MissingHeader)?;
+        // A snapshot base can be active without a local block file.
+        if entry.is_failed()
+            || (!entry.has_block() && self.best_block()?.is_none_or(|tip| tip.hash != *hash))
+        {
+            return Err(ChainStateError::CorruptIndex(
+                "invalid reorg fallback header",
+            ));
+        }
+        self.index.set_best_header(batch, hash);
+        Ok(())
+    }
+
     /// Rewinds `best_header` to `stop_at` and deletes unbacked blockless compact header hints
     /// (`is_compact_header() && !has_block()`) along the chain from `from_tip` back to `stop_at`
     /// in a single atomic batch via `commit_batch` so the in-memory header cache is also evicted.

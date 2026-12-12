@@ -4,19 +4,23 @@
 use crate::fee_estimator::FeeEstimator;
 use crate::mempool::{reorg::Replay, Mempool, MempoolPolicy};
 use crate::{
-    collect_missing_blocks, current_fee_estimate, find_common_ancestor, hash256_to_hex,
-    header_descends_from, purge_mempool_for_connected_block, zmq, zmq_publisher,
+    current_fee_estimate, find_common_ancestor, hash256_to_hex, header_descends_from,
+    purge_mempool_for_connected_block, zmq, zmq_publisher,
 };
-use fluxd_chainstate::index::ChainTip;
+use fluxd_chainstate::index::{ChainTip, HeaderEntry};
 use fluxd_chainstate::state::{BlockFailureClass, ChainState, ChainStateError};
-use fluxd_chainstate::validation::{validate_block_with_txids, ValidationFlags};
+use fluxd_chainstate::validation::{validate_block_with_txids_and_size, ValidationFlags};
 use fluxd_consensus::params::ChainParams;
 use fluxd_consensus::Hash256;
 use fluxd_primitives::block::Block;
-use fluxd_storage::{KeyValueStore, WriteBatch};
+use fluxd_storage::{Column, KeyValueStore, WriteBatch};
 use std::sync::{Arc, Mutex};
 
-const MAX_CONNECT_PER_CALL: usize = 256;
+const HEADER_WINDOW: i32 = 256;
+// Committed with the first disconnect, retired with the first superior
+// block (or restoration). Otherwise a restart on a short, valid prefix
+// could lose the identity of the better branch just before a rejection.
+const REORG_FALLBACK: &[u8] = b"reorg_fallback";
 
 pub(super) struct Activation<'a, S> {
     pub chainstate: &'a ChainState<S>,
@@ -38,6 +42,15 @@ struct Fork {
     ancestor_hash: Hash256,
     ancestor_height: i32,
     active: Vec<Hash256>,
+    winner: ChainTip,
+}
+
+enum Connection<'a> {
+    // Defer irreversible pool, estimator and notification effects until a
+    // competing chain has more work. Until then, keep the original as fallback.
+    Trial,
+    Restore,
+    Apply(Option<&'a mut Replay>),
 }
 
 impl<S: KeyValueStore> Activation<'_, S> {
@@ -51,6 +64,9 @@ impl<S: KeyValueStore> Activation<'_, S> {
         // the pipeline returns. Only count blocks actually stored on disk.
         {
             let _writer = self.write_lock.lock().map_err(|_| "write lock poisoned")?;
+            if cancelled() {
+                return Ok(Outcome::default());
+            }
             if !self
                 .chainstate
                 .has_unconnected_block(&hash)
@@ -75,19 +91,81 @@ impl<S: KeyValueStore> Activation<'_, S> {
     pub fn run(&self, cancelled: &dyn Fn() -> bool) -> Result<Outcome, String> {
         let cs = self.chainstate;
         let _writer = self.write_lock.lock().map_err(|_| "write lock poisoned")?;
+        if cancelled() {
+            return Ok(Outcome::default());
+        }
+        cs.store().check_health().map_err(|err| err.to_string())?;
         let Some(tip) = cs.best_block().map_err(|err| err.to_string())? else {
             return Ok(Outcome::default());
         };
         let Some(header) = cs.best_header().map_err(|err| err.to_string())? else {
             return Ok(Outcome::default());
         };
-        if cancelled() || header.chainwork <= tip.chainwork {
+        if header.hash == tip.hash {
+            return Ok(Outcome::default());
+        }
+        let saved = self.saved_tip(&tip)?;
+        let mut outcome = self.activate(&tip, &header, saved.as_ref(), cancelled)?;
+        if let Some(saved) = saved.filter(|saved| saved.hash != header.hash && !cancelled()) {
+            let now = self.active_tip()?;
+            if now.hash != saved.hash && now.chainwork <= saved.chainwork {
+                // The previous attempt stopped between commits and its
+                // replacement is invalid, failed, or missing a body.
+                let restored = self.activate(&now, &saved, Some(&saved), cancelled)?;
+                outcome.disconnected |= restored.disconnected;
+            }
+        }
+        self.publish_tip(&tip, outcome.disconnected)?;
+        Ok(outcome)
+    }
+
+    fn saved_tip(&self, current: &ChainTip) -> Result<Option<ChainTip>, String> {
+        let cs = self.chainstate;
+        let Some(raw) = cs
+            .store()
+            .get(Column::Meta, REORG_FALLBACK)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(None);
+        };
+        let hash = Hash256::try_from(raw).map_err(|_| "invalid reorg fallback")?;
+        let entry = cs
+            .header_entry(&hash)
+            .map_err(|err| err.to_string())?
+            .ok_or("missing reorg fallback header")?;
+        if entry.is_failed() || entry.chainwork < current.chainwork || hash == current.hash {
+            return Ok(None);
+        }
+        Ok(Some(ChainTip {
+            hash,
+            height: entry.height,
+            chainwork: entry.chainwork,
+        }))
+    }
+
+    fn activate(
+        &self,
+        tip: &ChainTip,
+        header: &ChainTip,
+        saved: Option<&ChainTip>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Outcome, String> {
+        let cs = self.chainstate;
+        let fallback = saved.unwrap_or(tip);
+        if header.chainwork <= fallback.chainwork && header.hash != fallback.hash {
             return Ok(Outcome::default());
         }
         if header_descends_from(cs, header.hash, tip.hash, tip.height)? {
-            return self.connect_stored(None, cancelled);
+            return self.connect_stored(
+                tip.hash,
+                tip.height,
+                header,
+                Connection::Apply(None),
+                saved,
+                cancelled,
+            );
         }
-        let Some(fork) = self.plan(&tip, &header, cancelled)? else {
+        let Some(fork) = self.plan(tip, header, fallback, cancelled)? else {
             return Ok(Outcome::default());
         };
         if cancelled() {
@@ -95,7 +173,7 @@ impl<S: KeyValueStore> Activation<'_, S> {
         }
 
         let mut disconnected = 0;
-        let unwind = self.disconnect(&fork, &mut disconnected, cancelled);
+        let unwind = self.disconnect(&fork, fallback, &mut disconnected, cancelled);
         if disconnected == 0 {
             return unwind.map(|()| Outcome::default());
         }
@@ -103,29 +181,87 @@ impl<S: KeyValueStore> Activation<'_, S> {
         let mut replay = Replay::begin(self.mempool)?;
         // From here through publication there must be no early error return.
         // The final tip can be the ancestor, part of either fork, or the winner.
-        let collected = replay.collect(cs, &fork.active[..disconnected]);
-        let result = unwind.and(collected).and_then(|()| {
-            if disconnected == fork.active.len() {
-                self.connect_stored(Some(&mut replay), cancelled)
-            } else {
-                Ok(Outcome::default())
+        let trial = unwind.and_then(|()| {
+            if disconnected != fork.active.len() {
+                return Ok(Outcome::default());
             }
+            let outcome = self.connect_stored(
+                fork.ancestor_hash,
+                fork.ancestor_height,
+                &fork.winner,
+                Connection::Trial,
+                Some(fallback),
+                cancelled,
+            )?;
+            if outcome.rejection.is_some() {
+                self.restore(&fork, tip, fallback, cancelled)?;
+            }
+            Ok(outcome)
         });
-        let reconciled = replay.finish(
-            cs,
-            self.mempool,
-            self.fee_estimator,
-            self.params,
-            self.flags,
-            self.policy,
-        );
-        if let Ok(Some(new_tip)) = cs.best_block() {
+        // Account for visible writes even when the backend returned an error.
+        // Never purge a resident for a trial block that we just rolled back.
+        let prefix = self.reconcile_prefix(&fork, &mut replay, trial.is_ok(), cancelled);
+        let complete = matches!(prefix, Ok(Some(_)));
+        let result = trial.and_then(|outcome| {
+            let Some(now) = prefix? else {
+                return Ok(outcome);
+            };
+            if now.hash != fork.winner.hash || outcome.rejection.is_some() {
+                return Ok(outcome);
+            }
+            self.connect_stored(
+                now.hash,
+                now.height,
+                header,
+                Connection::Apply(Some(&mut replay)),
+                None,
+                cancelled,
+            )
+        });
+        let reconciled = if complete {
+            replay.finish(
+                cs,
+                self.mempool,
+                self.fee_estimator,
+                self.params,
+                self.flags,
+                self.policy,
+                cancelled,
+            )
+        } else {
+            replay.abort(self.mempool, self.fee_estimator)
+        };
+        let mut outcome = result?;
+        reconciled?;
+        outcome.disconnected = true;
+        Ok(outcome)
+    }
+
+    fn active_tip(&self) -> Result<ChainTip, String> {
+        self.chainstate
+            .store()
+            .check_health()
+            .map_err(|err| err.to_string())?;
+        self.chainstate
+            .best_block()
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "missing active tip during reorg".into())
+    }
+
+    fn publish_tip(&self, tip: &ChainTip, disconnected: bool) -> Result<(), String> {
+        let new_tip = self.active_tip()?;
+        if new_tip.hash == tip.hash {
+            return Ok(());
+        }
+        if disconnected {
             if let Some(zmq) = zmq_publisher() {
-                let (hash, height) = if disconnected == fork.active.len() {
-                    (fork.ancestor_hash, fork.ancestor_height)
-                } else {
-                    (new_tip.hash, new_tip.height)
-                };
+                let (hash, height) = find_common_ancestor(
+                    self.chainstate,
+                    tip.hash,
+                    tip.height,
+                    new_tip.hash,
+                    new_tip.height,
+                )?;
                 zmq.notify_chain_reorg(
                     &tip.hash,
                     tip.height,
@@ -136,20 +272,110 @@ impl<S: KeyValueStore> Activation<'_, S> {
                 );
             }
             log_info!(
-                "Reorg disconnected {disconnected} block(s), active tip {} ({})",
+                "Reorg changed active tip from {} to {} ({})",
+                tip.height,
                 new_tip.height,
                 hash256_to_hex(&new_tip.hash)
             );
         }
-        let mut outcome = result?;
-        reconciled?;
-        outcome.disconnected = true;
-        Ok(outcome)
+        crate::notify_new_block();
+        if new_tip.chainwork > tip.chainwork {
+            crate::announce_new_block(new_tip.hash);
+        }
+        Ok(())
+    }
+
+    fn restore(
+        &self,
+        fork: &Fork,
+        original: &ChainTip,
+        fallback: &ChainTip,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let cs = self.chainstate;
+        // Just the validated prefix up to (but excluding) the first winner
+        // can be active here. Its undo records came from ordinary connects.
+        let mut tip = self.active_tip()?;
+        while tip.hash != fork.ancestor_hash {
+            if cancelled() {
+                return Ok(());
+            }
+            if tip.height <= fork.ancestor_height || tip.chainwork > fallback.chainwork {
+                return Err("unexpected active branch during reorg recovery".into());
+            }
+            let batch = cs
+                .disconnect_block(&tip.hash)
+                .map_err(|err| err.to_string())?;
+            cs.commit_batch(batch).map_err(|err| err.to_string())?;
+            tip = self.active_tip()?;
+        }
+        self.connect_stored(
+            tip.hash,
+            tip.height,
+            original,
+            Connection::Restore,
+            Some(fallback),
+            cancelled,
+        )?;
+        Ok(())
+    }
+
+    fn reconcile_prefix(
+        &self,
+        fork: &Fork,
+        replay: &mut Replay,
+        notify: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<ChainTip>, String> {
+        let cs = self.chainstate;
+        let now = self.active_tip()?;
+        let detached = fork
+            .active
+            .iter()
+            .position(|h| *h == now.hash)
+            .unwrap_or(fork.active.len());
+        replay.collect(cs, &fork.active[..detached], cancelled)?;
+        if detached < fork.active.len() {
+            return Ok(Some(now));
+        }
+        // Stream the committed prefix back from disk. Keeping all candidate
+        // bodies in memory could take gigabytes during the extended PoN window.
+        for height in fork.ancestor_height + 1..=now.height {
+            if height > fork.ancestor_height + 1 && cancelled() {
+                return Ok(None);
+            }
+            cs.store().check_health().map_err(|err| err.to_string())?;
+            let hash = cs
+                .height_hash(height)
+                .map_err(|err| err.to_string())?
+                .ok_or("missing applied header during reorg")?;
+            let location = cs
+                .block_location(&hash)
+                .map_err(|err| err.to_string())?
+                .ok_or("missing applied block during reorg")?;
+            let bytes = cs.read_block(location).map_err(|err| err.to_string())?;
+            let block = Block::consensus_decode(&bytes).map_err(|err| err.to_string())?;
+            if block.header.hash() != hash {
+                return Err("applied block hash mismatch during reorg".into());
+            }
+            let txids = block
+                .transactions
+                .iter()
+                .map(|tx| tx.txid())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| err.to_string())?;
+            self.apply_block(Some(replay), height, &block, &txids)?;
+            if notify {
+                Self::notify_block(hash, height, &block, &txids, &bytes);
+            }
+        }
+        Ok(Some(now))
     }
 
     fn disconnect(
         &self,
         fork: &Fork,
+        fallback: &ChainTip,
         disconnected: &mut usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
@@ -158,7 +384,11 @@ impl<S: KeyValueStore> Activation<'_, S> {
             if cancelled() {
                 break;
             }
-            let batch = cs.disconnect_block(hash).map_err(|err| err.to_string())?;
+            cs.store().check_health().map_err(|err| err.to_string())?;
+            let mut batch = cs.disconnect_block(hash).map_err(|err| err.to_string())?;
+            if *disconnected == 0 {
+                batch.put(Column::Meta, REORG_FALLBACK, fallback.hash);
+            }
             let commit = cs.commit_batch(batch);
             // A backend or post-publication prune can report an error after
             // applying the batch. Count that disconnect exactly once.
@@ -178,6 +408,7 @@ impl<S: KeyValueStore> Activation<'_, S> {
         &self,
         best_block: &ChainTip,
         best_header: &ChainTip,
+        fallback: &ChainTip,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Fork>, String> {
         let chainstate = self.chainstate;
@@ -231,6 +462,45 @@ impl<S: KeyValueStore> Activation<'_, S> {
             }
         }
 
+        // Only the prefix ending at the first superior-work block needs
+        // bodies. Check it first, before touching any active undo records.
+        let mut winner = None;
+        self.walk_headers(
+            ancestor_hash,
+            ancestor_height,
+            best_header,
+            cancelled,
+            |hash, entry| {
+                if entry.is_failed() {
+                    self.discard(&hash, true, &fallback.hash)?;
+                    return Ok(false);
+                }
+                if !chainstate
+                    .has_unconnected_block(&hash)
+                    .map_err(|err| err.to_string())?
+                    && (!entry.has_block()
+                        || chainstate
+                            .block_location(&hash)
+                            .map_err(|err| err.to_string())?
+                            .is_none())
+                {
+                    return Ok(false);
+                }
+                if entry.chainwork > fallback.chainwork || hash == fallback.hash {
+                    winner = Some(ChainTip {
+                        hash,
+                        height: entry.height,
+                        chainwork: entry.chainwork,
+                    });
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        let Some(winner) = winner else {
+            return Ok(None);
+        };
+
         // Verify undo data is available for every active block that would be disconnected before mutating tip.
         let mut active = Vec::new();
         let mut hash = best_block.hash;
@@ -254,105 +524,140 @@ impl<S: KeyValueStore> Activation<'_, S> {
             return Err("invalid common ancestor".into());
         }
 
-        // Walk backward with constant auxiliary space. Only the prefix ending
-        // at the first block with superior work must have available bodies.
-        let available = |hash: &Hash256, has_block: bool| -> Result<bool, String> {
-            Ok(chainstate
-                .has_unconnected_block(hash)
+        Ok(Some(Fork {
+            ancestor_hash,
+            ancestor_height,
+            active,
+            winner,
+        }))
+    }
+
+    // Select the next window by skip pointer, then verify every link in
+    // that window. Start with one header so a missing fork root is cheap
+    // even when the advertised tip is millions of headers ahead.
+    fn walk_headers(
+        &self,
+        mut parent: Hash256,
+        mut height: i32,
+        target: &ChainTip,
+        cancelled: &dyn Fn() -> bool,
+        mut visit: impl FnMut(Hash256, HeaderEntry) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let cs = self.chainstate;
+        let mut window = Vec::new();
+        let mut size = 1;
+        while height < target.height && !cancelled() {
+            let end = height.saturating_add(size).min(target.height);
+            let mut hash = cs
+                .header_ancestor_hash(&target.hash, end)
                 .map_err(|err| err.to_string())?
-                || (has_block
-                    && chainstate
-                        .block_location(hash)
-                        .map_err(|err| err.to_string())?
-                        .is_some()))
-        };
-        let mut hash = best_header.hash;
-        let mut first_winning = None;
-        for height in (ancestor_height + 1..=best_header.height).rev() {
-            let entry = chainstate
-                .header_entry(&hash)
-                .map_err(|err| err.to_string())?
-                .filter(|entry| entry.height == height)
-                .ok_or("invalid competing branch")?;
-            if cancelled() || entry.is_failed() {
-                return Ok(None);
+                .ok_or("missing competing header")?;
+            for h in (height + 1..=end).rev() {
+                if cancelled() {
+                    return Ok(());
+                }
+                let entry = cs
+                    .header_entry(&hash)
+                    .map_err(|err| err.to_string())?
+                    .filter(|entry| entry.height == h)
+                    .ok_or("invalid competing branch")?;
+                let prev = entry.prev_hash;
+                window.push((hash, entry));
+                hash = prev;
             }
-            if entry.chainwork > best_block.chainwork {
-                first_winning = Some((hash, entry.has_block()));
-            } else if !available(&hash, entry.has_block())? {
-                return Ok(None);
+            if hash != parent {
+                return Err("competing branch does not link to its ancestor".into());
             }
-            hash = entry.prev_hash;
+            while let Some((hash, entry)) = window.pop() {
+                if cancelled() || !visit(hash, entry)? {
+                    return Ok(());
+                }
+                parent = hash;
+            }
+            height = end;
+            size = (size * 16).min(HEADER_WINDOW);
         }
-        let Some((winner, has_block)) = first_winning else {
-            return Ok(None);
-        };
-        Ok(
-            (hash == ancestor_hash && available(&winner, has_block)?).then_some(Fork {
-                ancestor_hash,
-                ancestor_height,
-                active,
-            }),
-        )
+        Ok(())
     }
 
     fn connect_stored(
         &self,
-        mut replay: Option<&mut Replay>,
+        parent: Hash256,
+        height: i32,
+        target: &ChainTip,
+        mut mode: Connection<'_>,
+        mut saved: Option<&ChainTip>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Outcome, String> {
         let cs = self.chainstate;
         let mut outcome = Outcome::default();
-        for hash in collect_missing_blocks(cs, MAX_CONNECT_PER_CALL)? {
-            if cancelled() {
-                break;
+        self.walk_headers(parent, height, target, cancelled, |hash, entry| {
+            cs.store().check_health().map_err(|err| err.to_string())?;
+            let fallback = saved.map_or(entry.prev_hash, |tip| tip.hash);
+            if entry.is_failed() {
+                if matches!(mode, Connection::Restore) {
+                    return Err("invalid header on original branch".into());
+                }
+                self.discard(&hash, true, &fallback)?;
+                outcome.rejection = Some("header previously marked invalid".into());
+                return Ok(false);
             }
-            let Some(entry) = cs.header_entry(&hash).map_err(|err| err.to_string())? else {
-                break;
+            // Prefer the validated flatfile over any subsequently staged
+            // duplicate, especially when restoring a former active chain.
+            let location = if entry.has_block() {
+                cs.block_location(&hash).map_err(|err| err.to_string())?
+            } else {
+                None
             };
-            let (bytes, location) = if let Some(bytes) = cs
+            let bytes = if let Some(location) = location {
+                cs.read_block(location).map_err(|err| err.to_string())?
+            } else if matches!(mode, Connection::Restore) {
+                return Err("missing original block during reorg recovery".into());
+            } else if let Some(bytes) = cs
                 .unconnected_block_bytes(&hash)
                 .map_err(|err| err.to_string())?
             {
-                (bytes, None)
-            } else if let Some(location) =
-                cs.block_location(&hash).map_err(|err| err.to_string())?
-            {
-                // A previously disconnected branch can win again. Its bodies
-                // are already in the flatfiles, not in UnconnectedBlock.
-                (
-                    cs.read_block(location).map_err(|err| err.to_string())?,
-                    Some(location),
-                )
+                bytes
+            } else if matches!(mode, Connection::Trial) {
+                return Err("missing staged block during reorg".into());
             } else {
-                break;
+                return Ok(false);
             };
+            let staged = location.is_none()
+                || cs
+                    .has_unconnected_block(&hash)
+                    .map_err(|err| err.to_string())?;
             let block = match Block::consensus_decode(&bytes) {
                 Ok(block) if block.header.hash() == hash => block,
                 _ if location.is_some() => return Err("invalid stored flatfile block".into()),
                 _ => {
-                    self.discard(&hash, false)?;
+                    self.discard(&hash, false, &fallback)?;
                     outcome.rejection = Some("Block decode failed".into());
-                    break;
+                    return Ok(false);
                 }
             };
-            let prepared =
-                validate_block_with_txids(&block, entry.height, &self.params.consensus, self.flags)
-                    .map_err(ChainStateError::from)
-                    .and_then(|txids| {
-                        let batch = cs.connect_block(
-                            &block,
-                            entry.height,
-                            self.params,
-                            self.flags,
-                            true,
-                            Some(&txids),
-                            None,
-                            Some(&bytes),
-                            location,
-                        )?;
-                        Ok((batch, txids))
-                    });
+            let prepared = validate_block_with_txids_and_size(
+                &block,
+                entry.height,
+                &self.params.consensus,
+                self.flags,
+                Some(u32::try_from(bytes.len()).unwrap_or(u32::MAX)),
+            )
+            .map_err(ChainStateError::from)
+            .and_then(|txids| {
+                let batch = cs.connect_block(
+                    &block,
+                    entry.height,
+                    self.params,
+                    self.flags,
+                    true,
+                    Some(&txids),
+                    None,
+                    Some(&bytes),
+                    location,
+                )?;
+                Ok((batch, txids))
+            });
             let (mut batch, txids) = match prepared {
                 Ok(prepared) => prepared,
                 Err(err) => {
@@ -360,13 +665,17 @@ impl<S: KeyValueStore> Activation<'_, S> {
                     if class == BlockFailureClass::LocalError || location.is_some() {
                         return Err(err.to_string());
                     }
-                    self.discard(&hash, class.is_poisoning())?;
+                    self.discard(&hash, class.is_poisoning(), &fallback)?;
                     outcome.rejection = Some(err.to_string());
-                    break;
+                    return Ok(false);
                 }
             };
-            if location.is_none() {
+            if staged {
                 cs.delete_unconnected_block(&mut batch, &hash);
+            }
+            if saved.is_some_and(|tip| entry.chainwork > tip.chainwork || hash == tip.hash) {
+                batch.delete(Column::Meta, REORG_FALLBACK);
+                saved = None;
             }
             let commit = cs.commit_batch(batch);
             if let Err(err) = &commit {
@@ -377,50 +686,73 @@ impl<S: KeyValueStore> Activation<'_, S> {
                     return Err(err.to_string());
                 }
             }
-            let pool = if let Some(replay) = replay.as_deref_mut() {
-                replay.connected(&block, &txids);
-                &replay.survivors
+            if let Connection::Apply(replay) = &mut mode {
+                self.apply_block(replay.as_deref_mut(), entry.height, &block, &txids)?;
+                commit.map_err(|err| err.to_string())?;
+                Self::notify_block(hash, entry.height, &block, &txids, &bytes);
             } else {
-                self.mempool
-            };
-            let purge = purge_mempool_for_connected_block(pool, entry.height, &block, &txids)?;
-            if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
-                let current_estimate = current_fee_estimate(cs);
-                if let Ok(mut estimator) = self.fee_estimator.lock() {
-                    for txid in &purge.removed_txids {
-                        estimator.remove_transaction(txid);
-                    }
-                    estimator.process_block(
-                        entry.height.max(0) as u32,
-                        &purge.mined_entries,
-                        current_estimate,
-                    );
-                }
+                commit.map_err(|err| err.to_string())?;
             }
-            commit.map_err(|err| err.to_string())?;
-            if let Some(zmq) = zmq_publisher() {
-                zmq.notify_block_committed(&hash, entry.height, Some(&bytes));
-                if zmq.has_topic(zmq::ZmqTopic::HashTx) || zmq.has_topic(zmq::ZmqTopic::RawTx) {
-                    for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
-                        let raw = if zmq.has_topic(zmq::ZmqTopic::RawTx) {
-                            tx.consensus_encode().ok()
-                        } else {
-                            None
-                        };
-                        zmq.notify_tx(txid, raw.as_deref());
-                    }
-                }
-            }
-        }
+            Ok(true)
+        })?;
         Ok(outcome)
     }
 
-    fn discard(&self, hash: &Hash256, poison: bool) -> Result<(), String> {
+    fn apply_block(
+        &self,
+        replay: Option<&mut Replay>,
+        height: i32,
+        block: &Block,
+        txids: &[Hash256],
+    ) -> Result<(), String> {
+        let pool = if let Some(replay) = replay {
+            replay.connected(block, txids);
+            &replay.survivors
+        } else {
+            self.mempool
+        };
+        let purge = purge_mempool_for_connected_block(pool, height, block, txids)?;
+        if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
+            let current_estimate = current_fee_estimate(self.chainstate);
+            if let Ok(mut estimator) = self.fee_estimator.lock() {
+                for txid in &purge.removed_txids {
+                    estimator.remove_transaction(txid);
+                }
+                estimator.process_block(
+                    height.max(0) as u32,
+                    &purge.mined_entries,
+                    current_estimate,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn notify_block(hash: Hash256, height: i32, block: &Block, txids: &[Hash256], bytes: &[u8]) {
+        if let Some(zmq) = zmq_publisher() {
+            zmq.notify_block_committed(&hash, height, Some(bytes));
+            if zmq.has_topic(zmq::ZmqTopic::HashTx) || zmq.has_topic(zmq::ZmqTopic::RawTx) {
+                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
+                    let raw = if zmq.has_topic(zmq::ZmqTopic::RawTx) {
+                        tx.consensus_encode().ok()
+                    } else {
+                        None
+                    };
+                    zmq.notify_tx(txid, raw.as_deref());
+                }
+            }
+        }
+    }
+
+    fn discard(&self, hash: &Hash256, poison: bool, fallback: &Hash256) -> Result<(), String> {
         let mut batch = WriteBatch::new();
         self.chainstate.delete_unconnected_block(&mut batch, hash);
         if poison {
             self.chainstate
                 .mark_header_failed(&mut batch, hash)
+                .map_err(|err| err.to_string())?;
+            self.chainstate
+                .stage_reorg_header(&mut batch, fallback)
                 .map_err(|err| err.to_string())?;
         }
         self.chainstate

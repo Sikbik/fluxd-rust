@@ -11048,14 +11048,6 @@ fn verify_shielded_block(
     Ok(())
 }
 
-fn collect_missing_blocks<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    max_count: usize,
-) -> Result<Vec<fluxd_consensus::Hash256>, String> {
-    collect_missing_blocks_filtered(chainstate, max_count, false, |_, _| Ok(true))?
-        .ok_or_else(|| "unexpected deferred block scan".to_string())
-}
-
 fn collect_missing_blocks_filtered<S: KeyValueStore, F>(
     chainstate: &ChainState<S>,
     max_count: usize,
@@ -17547,7 +17539,7 @@ mod tests {
         assert_eq!(tip_after.hash, tip_before.hash);
         assert_eq!(tip_after.height, 1);
 
-        // Once competing block bodies exist in UnconnectedBlock, reorg unwinds cleanly.
+        // An unreadable competing body must leave the original valid tip active.
         let mut ubatch = WriteBatch::new();
         chainstate.store_unconnected_block_bytes(&mut ubatch, &fork1.hash(), &[1u8]);
         chainstate.store_unconnected_block_bytes(&mut ubatch, &fork2.hash(), &[2u8]);
@@ -17559,8 +17551,8 @@ mod tests {
             .disconnected;
         assert!(did_reorg);
         let tip_rewound = chainstate.best_block().expect("best").expect("tip");
-        assert_eq!(tip_rewound.hash, genesis_hash);
-        assert_eq!(tip_rewound.height, 0);
+        assert_eq!(tip_rewound.hash, tip_before.hash);
+        assert_eq!(tip_rewound.height, tip_before.height);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
