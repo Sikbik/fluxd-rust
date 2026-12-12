@@ -75,6 +75,7 @@ pub mod ssp;
 pub mod ssp_relay;
 mod stats;
 mod sync_gate;
+mod sync_pacing;
 mod tor_control;
 mod tui;
 mod tui_features;
@@ -8656,7 +8657,14 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 || fetch_gap < effective_header_lead
                 || download_state.has_provisional_compact();
             if !should_fetch_headers {
-                tokio::time::sleep(idle_sleep).await;
+                sync_pacing::wait_for_room(BLOCK_NOTIFY.get().map(Arc::as_ref), idle_sleep, || {
+                    let height = chainstate
+                        .best_block()
+                        .map_err(|err| err.to_string())?
+                        .map_or(-1, |tip| tip.height);
+                    Ok(download_state.tip_height.saturating_sub(height) < effective_header_lead)
+                })
+                .await?;
                 continue;
             }
 
@@ -10210,6 +10218,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         }
     }
     let mut ibd_memory_dirty = !trimmed_at_startup;
+    let mut quiet_tip = sync_pacing::QuietTip::default();
     let recovery = Arc::new(reorg::Settings {
         policy,
         shutdown: shutdown.clone(),
@@ -10257,6 +10266,11 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             consecutive_stalls = 0;
         }
         let (gap, best_header_height) = header_gap(chainstate.as_ref())?;
+        let should_trim = quiet_tip.ready(
+            best_block_height,
+            gap != 0 || in_flight_connect.is_some(),
+            Instant::now(),
+        );
         if gap > 100 {
             if !ibd_memory_dirty {
                 chainstate.restore_ibd_cache_capacities();
@@ -10267,7 +10281,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             // not trip the block-download stall timer the instant the next header arrives.
             last_progress_at = Instant::now();
             consecutive_stalls = 0;
-            if ibd_memory_dirty && in_flight_connect.is_none() {
+            if ibd_memory_dirty && should_trim {
                 ibd_memory_dirty = false;
                 let rss_before = stats::process_rss_bytes();
                 let (utxos, headers, fn_keys) = chainstate.trim_caches_post_ibd();
