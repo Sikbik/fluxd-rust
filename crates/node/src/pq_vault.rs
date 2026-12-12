@@ -1,5 +1,5 @@
-//! Post Quantum Hash Vaults (standard P2SH) compatible with live Flux mainnet
-//! and C++ `fluxd` v9.1.0 without requiring a soft fork or hard fork.
+//! Single-use hash-locked P2SH vaults. The legacy `pq` filenames, derivation
+//! domains, RPCs and command names remain stable for existing wallets.
 //!
 //! ## Construction
 //! ```text
@@ -13,13 +13,12 @@
 //!   <low-S DER ECDSA sig || SIGHASH_ALL> <32-byte secret preimage> <70-byte redeemScript>
 //! ```
 //!
-//! ## Security Properties (No Soft Fork or Hard Fork Required)
-//! - **Quantum resistance at rest**: Only `HASH160(redeemScript)` is exposed on-chain before
-//!   spending; neither the secp256k1 public key nor the 256-bit SHA-256 preimage is public.
-//! - **100% C++ `fluxd` v9.1.0 standardness**: 70-byte redeem script (`<= 520` B), 1 sigop
-//!   (`<= 15`), ~177-byte push-only `scriptSig` (`<= 1,650` B), low-S strict DER signature.
-//! - **Single-use discipline**: Once spent, both the preimage and public key become public;
-//!   vaults MUST NEVER be reused after spending.
+//! ## Disclosure and custody
+//! Before a spend, P2SH publishes a 160-bit script hash. A signed transaction
+//! discloses its redeem script, public key and preimage to every recipient.
+//! Rejection, replacement and reorganization cannot reverse disclosure.
+//! Sweep all outputs together and retire the address. ECDSA remains the
+//! signature algorithm. A hash lock provides no post-quantum guarantee.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,7 +54,7 @@ const OP_CHECKSIG: u8 = 0xac;
 const OP_CHECKMULTISIG: u8 = 0xae;
 const OP_PUSHDATA1: u8 = 0x4c;
 
-/// A newly generated single-use Post Quantum Hash Vault (standard P2SH).
+/// A newly generated single-use Hash Vault (standard P2SH).
 pub struct PqVaultSpec {
     pub address: String,
     pub script_pubkey: Vec<u8>,
@@ -71,7 +70,7 @@ impl Drop for PqVaultSpec {
     }
 }
 
-/// Builds the canonical 70-byte Post Quantum Hash Vault redeem script:
+/// Builds the canonical 70-byte Hash Vault redeem script:
 /// `OP_SHA256 <32-byte commit_hash> OP_EQUALVERIFY <33-byte pubkey> OP_CHECKSIG`.
 pub fn build_pq_vault_redeem_script(commit_hash: &Hash256, pubkey: &[u8; 33]) -> Vec<u8> {
     let mut script = Vec::with_capacity(PQ_VAULT_REDEEM_SCRIPT_LEN);
@@ -86,7 +85,7 @@ pub fn build_pq_vault_redeem_script(commit_hash: &Hash256, pubkey: &[u8; 33]) ->
     script
 }
 
-/// Parses a canonical 70-byte Post Quantum Hash Vault redeem script back into `(commit_hash, pubkey)`.
+/// Parses a canonical 70-byte Hash Vault redeem script back into `(commit_hash, pubkey)`.
 pub fn parse_pq_vault_redeem_script(script: &[u8]) -> Option<(Hash256, [u8; 33])> {
     if script.len() != PQ_VAULT_REDEEM_SCRIPT_LEN {
         return None;
@@ -127,7 +126,7 @@ pub fn pq_vault_address(redeem_script: &[u8], network: Network) -> Result<String
         .ok_or_else(|| "failed to encode PQ vault P2SH address".to_string())
 }
 
-/// Pure-Rust HMAC-SHA256 for quantum-resistant deterministic preimage and key derivation.
+/// HMAC-SHA256 for deterministic preimage and key derivation.
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     const BLOCK_SIZE: usize = 64;
@@ -183,7 +182,7 @@ fn derive_pq_seckey(master_seed: &[u8], domain: &[u8], index: u32) -> Result<Sec
     Err("failed to derive valid secp256k1 secret key from master seed".to_string())
 }
 
-/// Deterministically derives a 1-of-1 Post Quantum Hash Vault (both 256-bit SHA-256 preimage and
+/// Deterministically derives a 1-of-1 Hash Vault (both 256-bit SHA-256 preimage and
 /// secp256k1 signing key) from `master_seed` at `index` using domain-separated HMAC-SHA256.
 pub fn derive_pq_single_vault(
     master_seed: &[u8],
@@ -206,9 +205,9 @@ pub fn derive_pq_single_vault(
     Ok((spec, sk))
 }
 
-/// Deterministically derives a 2-of-2 Quantum Multisig vault (both independent 256-bit
-/// SHA-256 preimages and both secp256k1 signing keys, sorted to match `pubkeys_sorted`)
-/// from `master_seed` at `index` using domain-separated HMAC-SHA256.
+/// Derives two signing keys and two SHA-256 preimages from one master seed.
+/// Domain separation gives distinct values. Anyone holding this seed can
+/// reconstruct all four values without an independent cosigner.
 pub fn derive_pq_multisig_vault(
     master_seed: &[u8],
     index: u32,
@@ -243,7 +242,7 @@ pub fn derive_pq_multisig_vault(
     Ok((spec, sorted_sks))
 }
 
-/// Generates a fresh single-use Post Quantum Hash Vault bound to `pubkey` with a CSPRNG 256-bit preimage.
+/// Generates a fresh single-use Hash Vault bound to `pubkey` with a CSPRNG 256-bit preimage.
 pub fn generate_pq_vault(pubkey: &[u8; 33], network: Network) -> Result<PqVaultSpec, String> {
     let preimage = crate::crypto_rng::random_array::<PQ_VAULT_PREIMAGE_LEN>()?;
     generate_pq_vault_with_preimage(pubkey, *preimage, network)
@@ -284,7 +283,7 @@ fn push_minimal_data(out: &mut Vec<u8>, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Signs input `input_index` of `tx` spending a Post Quantum Hash Vault UTXO and self-verifies
+/// Signs input `input_index` of `tx` spending a Hash Vault UTXO and self-verifies
 /// the resulting `scriptSig` against `STANDARD_SCRIPT_VERIFY_FLAGS`.
 pub fn sign_pq_vault_input(
     tx: &mut Transaction,
@@ -299,7 +298,7 @@ pub fn sign_pq_vault_input(
         return Err("input index out of range".to_string());
     }
     let (expected_commit, expected_pubkey) = parse_pq_vault_redeem_script(redeem_script)
-        .ok_or_else(|| "redeem script is not a canonical Post Quantum Hash Vault".to_string())?;
+        .ok_or_else(|| "redeem script is not a canonical Hash Vault".to_string())?;
 
     let actual_commit = sha256(preimage);
     if actual_commit != expected_commit {
@@ -350,7 +349,7 @@ pub fn sign_pq_vault_input(
     Ok(())
 }
 
-/// 2-of-2 Post Quantum Hash Vault multisig specification.
+/// 2-of-2 Hash Vault multisig specification.
 ///
 /// ## Redeem Script (141 bytes — 100% standard on live Flux mainnet & C++ `fluxd` v9.1.0)
 /// ```text
@@ -359,9 +358,9 @@ pub fn sign_pq_vault_input(
 /// OP_2 <33B sorted_pk1> <33B sorted_pk2> OP_2 OP_CHECKMULTISIG
 /// ```
 ///
-/// Moving funds requires BOTH independent secp256k1 signatures AND BOTH independent
-/// 256-bit SHA-256 secret preimages (one per cosigner). Even a quantum adversary who
-/// compromises ECDSA AND one cosigner device cannot spend without both hash preimages.
+/// Spending requires two ECDSA signatures and both preimages. The standard
+/// deterministic wallet derives both sides from a single seed. SSP uses a
+/// separate mobile cosigner. All provided preimages are visible on broadcast.
 pub struct PqMultisigVaultSpec {
     pub address: String,
     pub script_pubkey: Vec<u8>,
@@ -385,7 +384,7 @@ pub struct ParsedPqMultisig {
     pub pubkeys: [[u8; 33]; 2],
 }
 
-/// Builds the canonical 141-byte 2-of-2 Quantum Multisig redeem script.
+/// Builds the canonical 141-byte 2-of-2 hash-locked multisig redeem script.
 /// Keys and their paired commitments are sorted lexicographically by compressed pubkey.
 pub fn build_pq_multisig_redeem_script(
     pk_a: &[u8; 33],
@@ -461,7 +460,7 @@ pub fn parse_pq_multisig_redeem_script(script: &[u8]) -> Option<ParsedPqMultisig
     })
 }
 
-/// Generates a fresh 2-of-2 Quantum-Resistant Multisig Vault with two CSPRNG 256-bit preimages.
+/// Generates a fresh 2-of-2 hash-locked multisig Vault with two CSPRNG 256-bit preimages.
 pub fn generate_pq_multisig_vault(
     pk_a: &[u8; 33],
     pk_b: &[u8; 33],
@@ -549,7 +548,7 @@ pub fn sign_pq_multisig_partial(
     Ok((signer_pk, sig_bytes))
 }
 
-/// Assembles the final push-only `scriptSig` for a 2-of-2 Quantum Multisig Vault input from
+/// Assembles the final push-only `scriptSig` for a 2-of-2 hash-locked multisig Vault input from
 /// both cosigners' signatures and both 32-byte preimages (in any order), and self-verifies
 /// under `STANDARD_SCRIPT_VERIFY_FLAGS`.
 #[allow(clippy::too_many_arguments)]
@@ -1082,7 +1081,7 @@ pub fn parse_pq_seed_input(input: &str) -> Result<Vec<u8>, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Dedicated Post-Quantum Vault Store (`pq_vault.json`, independent of SSP)
+// Dedicated Hash Vault Store (`pq_vault.json`, independent of SSP)
 // ---------------------------------------------------------------------------
 
 const PQ_VAULT_MAC_DOMAIN: &[u8] = b"fluxd-pq-vault-mac-v1";

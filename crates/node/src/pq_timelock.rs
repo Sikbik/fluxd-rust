@@ -1,6 +1,6 @@
-//! Post-Quantum Inheritance & Anti-Theft Time-Locked Vaults (standard P2SH)
-//! compatible with live Flux mainnet and C++ `fluxd` v9.1.0 without requiring
-//! any soft fork or hard fork.
+//! Single-use P2SH inheritance and clawback vaults. Each spend reveals the
+//! redeem script, public keys and the chosen branch's preimage at broadcast.
+//! A timelock restricts when a branch can spend. It does not hide a spend.
 //!
 //! ## Zero-Fork Flux v9.1.0 Consensus Design (BIP 65 `OP_CHECKLOCKTIMEVERIFY`)
 //! C++ `fluxd` v9.1.0 (Zcash / Bitcoin 0.11.2 lineage) enforces BIP 65
@@ -1505,7 +1505,7 @@ fn default_timelock_store_version() -> u32 {
 
 const PQ_TIMELOCK_MAC_DOMAIN: &[u8] = b"fluxd-pq-timelock-mac-v1";
 
-/// Persistent store for Post-Quantum Inheritance & Clawback Time-Locked Vaults
+/// Persistent store for Inheritance & Clawback Time-Locked Vaults
 /// (`<data-dir>/pq_timelock_vaults.json`).
 ///
 /// Locking invariant: always serialize read-modify-write operations under

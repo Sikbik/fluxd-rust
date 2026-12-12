@@ -4,7 +4,7 @@ This guide covers a clean local run of the Rust daemon and basic sanity checks.
 
 ## Prereqs
 
-- Rust toolchain (stable).
+- Rustup with the toolchain in `rust-toolchain.toml`, C/C++ build tools, make, Perl and CMake for native dependencies.
 - Disk space for chain data.
 - Network access to Flux peers.
 
@@ -23,7 +23,6 @@ cargo build -p fluxd --release --locked --bins
   --network mainnet \
   --backend fjall \
   --data-dir ./data \
-  --fetch-params \
   --dashboard-addr 127.0.0.1:8080
 ```
 
@@ -33,7 +32,7 @@ Optional performance presets:
 
 What this does:
 - Creates `./data/db` (Fjall) and `./data/blocks` (flatfiles).
-- Downloads shielded parameters to `~/.zcash-params` unless overridden.
+- Uses embedded shielded verification keys. Wallet proving needs separate parameter files. `--fetch-params` can fetch them on a direct connection. With Tor or a proxy, preinstall verified files offline.
 - Starts RPC on `127.0.0.1:16124` by default.
 - Starts a local dashboard at `http://127.0.0.1:8080/`.
 

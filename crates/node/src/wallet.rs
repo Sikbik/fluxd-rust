@@ -926,7 +926,7 @@ impl Wallet {
         Ok(())
     }
 
-    /// Derives the domain-separated 32-byte Post Quantum Vault master seed from the active HD
+    /// Derives the domain-separated 32-byte Hash Vault master seed from the active HD
     /// seed when unlocked, returning `Ok(None)` if this wallet has no active HD seed.
     pub fn derive_hd_pq_master_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
         if self.is_encrypted() {
@@ -6172,8 +6172,8 @@ pub struct AddressReuseStatus {
 
 /// Checks whether `script_pubkey` already has on-chain spends via the address delta index.
 ///
-/// Spending from a transparent address exposes its public key on-chain; reusing that address
-/// forfeits hash-based quantum resistance at rest.
+/// Spending a transparent output can reveal its public key. The historical
+/// field name `quantum_pubkey_exposed` indicates observed address reuse only.
 pub fn check_address_reuse<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     script_pubkey: &[u8],

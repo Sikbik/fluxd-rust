@@ -369,11 +369,11 @@ Notes:
 
 ### backupwallet
 
-- Params: `<destination>` (string path).
-- Result: `null`
+`backupwallet <destination>` creates a new, private recovery **directory** on the node host and returns `null`. The destination must not exist. Keep all payloads, `manifest.json` and `COMPLETE` together. See [offline restore and limitations](UPGRADING.md#wallet-backup-and-restore).
 
-Notes:
-- Writes a copy of `wallet.dat` to the destination path.
+### Single-use vault status
+
+`listpqvaults` and `listpqtimelockvaults` report `pendingSpendTxid`, `spentTxid`, `spentHeight`, `spentBlockHash` and `preimageExposed`. Disclosure can be recorded before submission and survives reorgs. Confirmation requires evidence of the actual spender on the active chain. Historical RPC names remain available. The scripts still use ECDSA.
 
 ### dumpwallet
 
@@ -811,6 +811,8 @@ Notes:
 
 ### gettxout
 
+Confirmed outputs are available without a transaction index. The unspendable genesis coinbase returns `null`. The `version` field of an older unspent coin can be `null` when its source block is no longer available. Newly stored coins retain the originating transaction version.
+
 - Params:
   - `txid` (hex string)
   - `vout` (number)
@@ -825,14 +827,15 @@ Notes:
 
 ### gettxoutsetinfo
 
-Returns a summary of the current transparent UTXO set.
+Returns the tip, UTXOs and shielded pool amounts from one database snapshot. The separate disk size estimate is cached and may lag the snapshot.
 
 Fields:
 - `height`, `bestblock`
 - `transactions` - number of transactions with at least one unspent output
 - `txouts` - number of unspent outputs
 - `bytes_serialized` - serialized size of the canonical UTXO stream (see notes)
-- `hash_serialized` - serialized UTXO set hash (fluxd parity; see notes)
+- `hash_serialized` retains the legacy serialization for compatibility.
+- `utxo_commitment_v1` commits to every spendable coin and the active tip. It is a separate digest from the legacy hash and the AssumeUTXO commitment.
 - `total_amount` - sum of all unspent output values (transparent only)
 - `sprout_pool`, `sapling_pool` - shielded pool totals
 - `shielded_amount` - `sprout_pool + sapling_pool`
@@ -845,7 +848,8 @@ Notes:
   legacy C++ `coins` LevelDB value sizes.
 - UTXO stats are maintained incrementally in the chainstate `Meta` column under `utxo_stats_v1`.
 - Shielded value pools are maintained incrementally in the chainstate `Meta` column under `value_pools_v1`.
-- `*_zat` fields are provided for exact integer values.
+- Use `total_amount_zat`, `sprout_pool_zat` and `sapling_pool_zat` for exact integer comparisons.
+- V1 is SHA-256 in normal digest byte order over ASCII `FLUXD-UTXO-COMMIT-V1`, signed 32-bit height, raw tip hash, all coins and an unsigned 64-bit coin count. Sort lexicographically by the raw 36-byte outpoint key. For each coin append the raw txid, unsigned 32-bit output index, signed 64-bit value in zatoshis, CompactSize-prefixed script, unsigned 32-bit creation height and a 0 or 1 coinbase byte. Integers use little-endian order. The optional originating transaction version is excluded.
 
 ### verifychain
 
@@ -928,6 +932,8 @@ Returns the transaction ids for one or more transparent addresses.
 - `getlocalsolps` reports local POW header validation throughput; it returns `0.0` when idle.
 
 ### getmininginfo
+
+`ponminter_halted` and `ponminter_halt_reason` distinguish a persistence failure from waiting for a slot. See [operator recovery](UPGRADING.md#minting-halt).
 
 Returns a summary of mining state (modeled after the legacy C++ daemon).
 

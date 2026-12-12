@@ -294,7 +294,7 @@ pub fn short_usage() -> String {
             col("ssp [subcmd]")
         ),
         format!(
-            "  {}  Post Quantum Hash Vaults (new | multisig | list | balance | seed | recover)",
+            "  {}  Hash Vaults (new | multisig | list | balance | seed | recover)",
             col("pq [subcmd]")
         ),
         format!(
@@ -3241,10 +3241,10 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
         }
         "backup" => {
             let Some(dest) = args.first() else {
-                return Err("expected: fluxd-rust wallet backup <destination-path>".to_string());
+                return Err("expected: fluxd-rust wallet backup <new-directory>".to_string());
             };
             let _ = rpc_call(&endpoint, "backupwallet", Value::Array(vec![json!(dest)]))?;
-            println!("{}", green(&format!("Wallet backup written to {dest}")));
+            println!("{}", green(&format!("Wallet recovery bundle written to {dest}")));
             Ok(())
         }
         "rekey" => {
@@ -3383,12 +3383,13 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 "  fluxd-rust wallet restore --stdin | --seed-file <path> [--passphrase-file <path>] [--birthday <h>] [--gap-limit <n>] [--force]"
             );
             println!("  fluxd-rust wallet encrypt --stdin");
-            println!("  fluxd-rust wallet backup <dest>");
+            println!("  fluxd-rust wallet backup <new-directory>");
+            println!("  fluxd-rust wallet --network <network> --data-dir <new-directory> restore-bundle <bundle>");
             println!("  fluxd-rust wallet rekey --stdin [--rotate-dek]");
             Ok(())
         }
         other => Err(format!(
-            "unknown wallet subcommand '{other}' (expected: info, seed, upgrade-hd, restore, encrypt, backup, rekey)"
+            "unknown wallet subcommand '{other}' (expected: info, seed, upgrade-hd, restore, restore-bundle, encrypt, backup, rekey)"
         )),
     }
 }
@@ -3413,7 +3414,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             }
             if !endpoint.addr.ip().is_loopback() {
                 return Err(format!(
-                    "Refusing to fetch a Post-Quantum master seed over unencrypted HTTP from non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
+                    "Refusing to fetch a Hash Vault master seed over unencrypted HTTP from non-loopback RPC endpoint {}. Run locally on loopback or over an SSH tunnel.",
                     endpoint.addr
                 ));
             }
@@ -3437,9 +3438,9 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                "New Post-Quantum Vault Sub-Seed Generated (BIP-39 24-Word)"
+                "New Hash Vault Sub-Seed Generated (BIP-39 24-Word)"
             } else {
-                "Post-Quantum Vault Sub-Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
+                "Hash Vault Sub-Seed Backup (BIP-39 24-Word · HMAC-SHA256 v1)"
             };
             println!("{}", bold(&cyan(title)));
             if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
@@ -3542,7 +3543,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             if matches!(sub.as_str(), "balance" | "bal") {
-                println!("{}", bold(&cyan("Post Quantum Hash Vaults Balance")));
+                println!("{}", bold(&cyan("Hash Vaults Balance")));
                 println!("  Confirmed:    {} FLUX", green(&format!("{confirmed:.8}")));
                 println!("  Unconfirmed:  {unconfirmed:.8} FLUX");
                 println!("  Vaults:       {active} active · {archived} archived");
@@ -3550,7 +3551,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             }
             println!(
                 "{} ({} active · {} archived · {} FLUX)",
-                bold(&cyan("Post Quantum Hash Vaults")),
+                bold(&cyan("Hash Vaults")),
                 active,
                 archived,
                 green(&format!("{:.8}", confirmed + unconfirmed))
@@ -3741,10 +3742,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .get("scannedMultisig")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            println!(
-                "{}",
-                bold(&cyan("Post-Quantum Seed Vault Recovery Complete"))
-            );
+            println!("{}", bold(&cyan("Hash Vault Seed Vault Recovery Complete")));
             println!(
                 "  Scanned:        {sc1} 1-of-1 indices · {sc2} 2-of-2 indices (gap limit {gap_limit})"
             );
@@ -3852,10 +3850,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 );
                 return Ok(());
             }
-            println!(
-                "{}",
-                bold(&cyan("Post-Quantum Inheritance Vault (BIP 65 OP_CLTV)"))
-            );
+            println!("{}", bold(&cyan("Inheritance Vault (BIP 65 OP_CLTV)")));
             if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
                 println!("  Vault Address:  {}", green(addr));
             }
@@ -3980,9 +3975,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             }
             println!(
                 "{}",
-                bold(&cyan(
-                    "Post-Quantum Anti-Theft Clawback Vault (BIP 65 OP_CLTV)"
-                ))
+                bold(&cyan("Anti-Theft Clawback Vault (BIP 65 OP_CLTV)"))
             );
             if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
                 println!("  Vault Address:  {}", green(addr));
@@ -4072,7 +4065,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .unwrap_or(0.0);
             println!(
                 "{} (tip #{tip} · {active} active · {archived} archived · {} FLUX)",
-                bold(&cyan("Post-Quantum Time-Locked Vaults")),
+                bold(&cyan("Time-Locked Vaults")),
                 green(&format!("{:.8}", confirmed + unconfirmed))
             );
             if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
@@ -4317,7 +4310,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             println!(
                 "{}",
                 green(&format!(
-                    "Post-Quantum Hash Vaults aligned to unified 24-word HD seed (fingerprint {fp})."
+                    "Hash Vaults aligned to unified 24-word HD seed (fingerprint {fp})."
                 ))
             );
             println!("  Archived old PQ vaults: {archived}");
@@ -4349,10 +4342,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
         .get("kind")
         .and_then(|v| v.as_str())
         .unwrap_or("pq_1of1");
-    println!(
-        "{}",
-        bold(&cyan(&format!("Post Quantum Hash Vault ({kind})")))
-    );
+    println!("{}", bold(&cyan(&format!("Hash Vault ({kind})"))));
     if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
         println!("  Vault Address:  {}", green(addr));
     }
@@ -6706,7 +6696,7 @@ _fluxd_rust() {
         'peers:List connected peers'
         'balance:Show wallet balance'
         'ssp:Manage 2-of-2 mobile multisig (SSP-compatible)'
-        'pq:Manage Post Quantum Hash Vaults'
+        'pq:Manage Hash Vaults'
         'nodes:Manage wallet FluxNodes and delegates'
         'fusion:Check and claim Fusion Parallel Asset rewards'
         'tx:Dry-run raw transactions through consensus VM'
@@ -6736,7 +6726,7 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("peers", "List connected peers"),
                 ("balance", "Show wallet balance"),
                 ("ssp", "Manage 2-of-2 mobile multisig (SSP-compatible)"),
-                ("pq", "Manage Post Quantum Hash Vaults"),
+                ("pq", "Manage Hash Vaults"),
                 (
                     "wallet",
                     "Manage HD seed wallet (info, seed, restore, encrypt, backup, rekey)",

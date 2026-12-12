@@ -1,5 +1,5 @@
 //! Modular TUI feature helpers bridging Flux next-gen node capabilities into the terminal UI:
-//! - Post Quantum Time-Locked Vaults (Inheritance & Clawback) status, countdowns, and live mempool alarms
+//! - Time-Locked Vaults (Inheritance & Clawback) status, countdowns, and live mempool alarms
 //! - Lock-free Consensus VM Transaction Dry-Run Simulator (`simulatetransaction`)
 //! - Safe loopback Local PoN Explorer URL resolution and redacted Tor v3 `.onion` display
 
@@ -21,7 +21,7 @@ use crate::tx_sim::{
     SimOptions, SimulationReport,
 };
 
-/// One display row in the TUI Post Quantum Time-Locked Vaults view.
+/// One display row in the TUI Time-Locked Vaults view.
 #[derive(Clone, Debug)]
 pub(crate) struct TimelockVaultRow {
     pub kind: PqTimelockVaultKind,
@@ -39,7 +39,7 @@ pub(crate) struct TimelockVaultRow {
     pub redeem_script_len: usize,
 }
 
-/// Snapshot of all locally tracked Post Quantum Time-Locked Vaults and live mempool alarms.
+/// Snapshot of all locally tracked Time-Locked Vaults and live mempool alarms.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TimelockSnapshot {
     pub rows: Vec<TimelockVaultRow>,

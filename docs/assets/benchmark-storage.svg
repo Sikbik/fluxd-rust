@@ -85,7 +85,7 @@
     <polygon points="17,11.5 22.5,14.7 22.5,20.5 17,23.6 11.5,20.5 11.5,14.7" fill="#2eeaa6" fill-opacity="0.22" stroke="#52f6c6" stroke-width="1.3"/>
     <circle cx="17" cy="17.5" r="2.2" fill="#52f6c6"/>
   </g>
-  <text x="74" y="38" class="title">Storage, Database &amp; Memory Footprint at 3.20M Mainnet Blocks</text>
+  <text x="74" y="38" class="title">Pre-0.5.0 storage and memory at 3.20M blocks</text>
   <text x="74" y="56" class="sub">Measured live side-by-side at block 3,201,557 · 100% raw mainnet blocks preserved verbatim in both nodes</text>
 
   <!-- LEFT PANEL: Storage Breakdown & Modes -->
@@ -95,7 +95,7 @@
 
   <!-- Stacked Bar 1: fluxd-rust -->
   <g transform="translate(46, 126)">
-    <text x="0" y="12" class="row-t">fluxd-rust (Pure Rust · Fjall 3.1)</text>
+    <text x="0" y="12" class="row-t">fluxd-rust (Fjall 3.1)</text>
     <text x="548" y="12" text-anchor="end" class="tag" fill="#52f6c6">35.6 GiB total (-13.7 GiB / -28%)</text>
     <rect x="0" y="20" width="548" height="24" rx="6" fill="#0e1b20" stroke="#1b3235"/>
     <rect x="1" y="21" width="356" height="22" rx="5" fill="url(#rustCyanGrad)"/>
@@ -179,9 +179,9 @@
     <text x="27" y="33" class="tag" fill="#2eeaa6">~160 MiB RSS (0.16 GiB)</text>
   </g>
 
-  <!-- Row 2: default + TUI + Tor v3 + BIP324 + Esplora -->
+  <!-- Row 2: default + TUI + Tor v3 + Flux v2 + Esplora -->
   <g transform="translate(648, 182)">
-    <text x="0" y="12" class="row-t">fluxd-rust LIVE (TUI + Tor v3 + BIP 324 + Esplora)</text>
+    <text x="0" y="12" class="row-t">fluxd-rust LIVE (TUI + Tor v3 + Flux v2 + Esplora)</text>
     <rect x="0" y="20" width="24" height="18" rx="4" fill="url(#rustCyanGrad)" filter="url(#neonGlow)"/>
     <rect x="25" y="20" width="3" height="18" rx="1.5" fill="#f8c042"/>
     <text x="36" y="33" class="tag" fill="#52f6c6">200 MiB RSS + 14 MiB swap (214 MiB · 0.6% RAM)</text>
@@ -210,10 +210,10 @@
 
   <g transform="translate(648, 442)">
     <rect width="506" height="82" rx="10" fill="#0a201b" stroke="#2eeaa6" stroke-opacity="0.5"/>
-    <text x="14" y="22" class="k-lbl" fill="#52f6c6">LIVE CONSENSUS PARITY CHECK · BLOCK 3,201,550</text>
+    <text x="14" y="22" class="k-lbl" fill="#52f6c6">HISTORICAL OBSERVATIONS · BLOCK 3,201,550</text>
     <text x="14" y="41" class="ax" fill="#e8f4f2">Best Hash: c1f2e140711dc80d…04e5780b5f649952   [IDENTICAL]</text>
-    <text x="14" y="57" class="ax" fill="#e8f4f2">UTXO Sum:  433,239,414.08141937 FLUX           [0 ZAT DIFF]</text>
-    <text x="14" y="73" class="ax" fill="#7c9c9a">Shielded:  19,291.18 Sprout · 77,188.76 Sapling FLUX</text>
+    <text x="14" y="57" class="ax" fill="#e8f4f2">UTXO Sum:  433,239,414.08141937 FLUX           [REPORTED]</text>
+    <text x="14" y="73" class="ax" fill="#7c9c9a">Outputs differed by one genesis coinbase</text>
   </g>
 
   <text x="28" y="560" class="foot">C++ fluxd holds 3.2M CBlockIndex structs + LevelDB caches + glibc arenas · fluxd-rust caps arenas (M_ARENA_MAX=4) &amp; trims post-IBD</text>

@@ -102,7 +102,7 @@ const RECENT_BLOCKS_CAP: usize = 48;
 const MEMPOOL_ROWS_CAP: usize = 512;
 /// Gap (in blocks) at or below which the Monitor tab switches from IBD throughput to tip cadence.
 const NEAR_TIP_GAP: i64 = 5;
-/// Fixed network fee used by the built-in 2-of-2 and Post Quantum Hash Vault spend flows.
+/// Fixed network fee used by the built-in 2-of-2 and Hash Vault spend flows.
 const VAULT_SPEND_FEE_ZAT: i64 = 10_000;
 /// Default dashboard port probed by `fluxd-rust tui` / `--tui-attach` when none is given.
 const DEFAULT_ATTACH_PORT: u16 = 18080;
@@ -122,7 +122,7 @@ const NA: &str = "-";
 const SSP_PUBLIC_RELAY_HOST: &str = "relay.sspwallet.io";
 const WALLET_MODE_STANDARD: &str = "Standard (t/z)";
 const WALLET_MODE_SSP: &str = "2-of-2 Mobile Multisig (SSP-Compatible)";
-const WALLET_MODE_PQ: &str = "Post Quantum Hash Vaults";
+const WALLET_MODE_PQ: &str = "Hash Vaults";
 const WALLET_MODE_FLUXNODES: &str = "FluxNodes & PA";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,7 +226,7 @@ impl WalletMode {
         match self {
             WalletMode::Standard => "Standard",
             WalletMode::SspMultisig => "SSP 2-of-2",
-            WalletMode::PqVault => "PQ Vaults",
+            WalletMode::PqVault => "Hash Vaults",
             WalletMode::FluxNodes => "Nodes & PA",
         }
     }
@@ -384,7 +384,7 @@ struct Theme {
     /// Coral rose: danger / destructive.
     danger: Color,
     danger_bg: Color,
-    /// Amethyst violet: post-quantum, shielded, and Tor surfaces.
+    /// Amethyst violet: hash vault, shielded, and Tor surfaces.
     violet: Color,
     violet_bg: Color,
     /// Deep obsidian ink used on saturated luminous emerald backgrounds.
@@ -1002,7 +1002,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/timelock",
         aliases: &["/tl", "/inherit", "/clawback"],
-        description: "Post Quantum Time-Locked Vaults & alarms",
+        description: "Time-Locked Vaults & alarms",
         category: "Wallet",
         quick: false,
         action: CommandAction::WalletTogglePqTimelock,
@@ -2102,7 +2102,7 @@ enum UiButtonAction {
     PqOpenRecover,
     PqToggleArchive,
     PqToggleShowArchived,
-    /// Position inside the currently visible Post Quantum Hash Vault list.
+    /// Position inside the currently visible Hash Vault list.
     PqSelectVault(usize),
     /// Wallet-integrated FluxNode & Fusion PA actions.
     FluxnodeSelect(usize),
@@ -3259,7 +3259,7 @@ fn open_send_modal(state: &mut TuiState) {
     state.wallet_send_form = WalletSendForm::default();
 }
 
-/// Watch-only import belongs to the Standard (t/z) wallet only; the 2-of-2 and Post Quantum
+/// Watch-only import belongs to the Standard (t/z) wallet only; the 2-of-2 and hash-locked
 /// Hash Vault modes never open it.
 fn open_local_explorer_feedback(state: &mut TuiState) {
     let has_candidate = state
@@ -4450,7 +4450,7 @@ fn submit_import_key(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
         };
     if !state.wallet_import_key_form.acknowledged_backup {
         state.wallet_status = Some(
-            "Confirm the wallet.dat backup warning first (press Space or click the checkbox)."
+            "Confirm the wallet backup warning first (press Space or click the checkbox)."
                 .to_string(),
         );
         state.wallet_import_key_form.focus = WalletImportKeyField::ConfirmAck;
@@ -8200,7 +8200,7 @@ enum PqSweepStage {
     Review,
 }
 
-/// Sweep form for one specific Post Quantum Hash Vault.
+/// Sweep form for one specific Hash Vault.
 ///
 /// The source vault identity (`source_address` plus its redeem script) is captured when the
 /// modal opens and is the only thing the spend path trusts. The vault list can refresh, be
@@ -8239,9 +8239,9 @@ impl PqSweepForm {
 
 fn pq_vault_kind_label(kind: &str) -> &'static str {
     if kind == "pq_2of2_multisig" {
-        "2-of-2 Post Quantum Hash Vault"
+        "2-of-2 Hash Vault"
     } else {
-        "1-of-1 Post Quantum Hash Vault"
+        "1-of-1 Hash Vault"
     }
 }
 
@@ -20024,12 +20024,12 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut Tui
     // Canonical names when they fit, abbreviated selector labels otherwise.
     let full_width = pills_width(WalletMode::ALL.iter().map(|mode| mode.label()));
     let short_width = pills_width(WalletMode::ALL.iter().map(|mode| mode.short_label()));
-    let use_full = full_width <= area.width;
+    // Use shorter labels when that keeps both the icons and the keyboard
+    // hint visible. Choose the label width and icon budget together.
+    let reserve = 2 * WalletMode::ALL.len() as u16 + 12;
+    let icons = plots.has_pixels() && area.width >= short_width + reserve;
+    let use_full = full_width + if icons { reserve } else { 0 } <= area.width;
     let compact = short_width > area.width;
-    let label_width = if use_full { full_width } else { short_width };
-    // Give labels and the keyboard hint priority over icons.
-    let icons =
-        plots.has_pixels() && area.width >= label_width + 2 * WalletMode::ALL.len() as u16 + 12;
     let active = state.wallet_mode;
     let mut row = PillRow::new(area);
     for mode in WalletMode::ALL {
@@ -21419,7 +21419,7 @@ fn draw_ssp_qr(
     draw_qr_fitted(frame, qr, &payload, true, style_panel());
 }
 
-// --- Post Quantum Hash Vaults ----------------------------------------------------------------
+// --- Hash Vaults ----------------------------------------------------------------
 
 fn pq_vault_badge(record: &crate::ssp::PqVaultRecord) -> (&'static str, Style) {
     if record.spent_txid.is_some() {
@@ -21737,7 +21737,7 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             inner,
             vec![
                 Line::from(Span::styled(
-                    "No Post Quantum Time-Locked Vaults tracked in this data directory yet.",
+                    "No Time-Locked Vaults tracked in this data directory yet.",
                     style_muted(),
                 )),
                 Line::raw(""),
@@ -21944,7 +21944,7 @@ fn draw_pq_inventory(
     if visible.is_empty() {
         let lines = if vaults.is_empty() {
             vec![
-                muted_line("No Post Quantum Hash Vaults yet."),
+                muted_line("No Hash Vaults yet."),
                 muted_line("n creates a 1-of-1 vault · N creates a 2-of-2 vault"),
             ]
         } else {
@@ -22134,9 +22134,9 @@ fn draw_pq_details(
             vec![Span::styled(
                 shorten(
                     if record.kind == "pq_2of2_multisig" {
-                        "2-of-2 Post Quantum Hash Vault (141-byte P2SH)"
+                        "2-of-2 Hash Vault (141-byte P2SH)"
                     } else {
-                        "1-of-1 Post Quantum Hash Vault (70-byte P2SH)"
+                        "1-of-1 Hash Vault (70-byte P2SH)"
                     },
                     value_w,
                 ),
@@ -22985,7 +22985,7 @@ fn draw_wallet_ssp_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     );
 }
 
-/// Sweep modal for one Post Quantum Hash Vault. The source vault shown here is the identity
+/// Sweep modal for one Hash Vault. The source vault shown here is the identity
 /// captured in `PqSweepForm` when the modal opened, never the live list selection. Editing is
 /// followed by a read-only review step; only an explicit confirmation broadcasts.
 fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
@@ -22997,9 +22997,9 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         frame,
         state,
         if review {
-            "Confirm Post Quantum Hash Vault Sweep"
+            "Confirm Hash Vault Sweep"
         } else {
-            "Sweep Post Quantum Hash Vault"
+            "Sweep Hash Vault"
         },
         if review { theme.danger } else { theme.violet },
         width,
@@ -23280,22 +23280,16 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             theme.warning,
         )
     } else if !revealed {
-        (
-            "⚠ Post Quantum Vault Sub-Seed · Security Warning",
-            theme.danger,
-        )
+        ("⚠ Hash Vault Sub-Seed · Security Warning", theme.danger)
     } else if confirming {
-        ("⚠ Confirm New Post Quantum Sub-Seed", theme.danger)
+        ("⚠ Confirm New Hash Vault Sub-Seed", theme.danger)
     } else if pq_covered && state.wallet_hd_meta.is_some() {
         (
-            "Post Quantum Vault Sub-Seed (Linked to Unified 24-Word HD)",
+            "Hash Vault Sub-Seed (Linked to Unified 24-Word HD)",
             theme.success,
         )
     } else {
-        (
-            "Post Quantum Vault Sub-Seed (24-word BIP-39)",
-            theme.warning,
-        )
+        ("Hash Vault Sub-Seed (24-word BIP-39)", theme.warning)
     };
     let (width, height) = modal_dimensions(frame.area(), 92, 24);
     let inner = begin_modal(frame, state, title, accent, width, height, false);
@@ -23430,7 +23424,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             })
             .unwrap_or(0);
         lines.push(Line::from(Span::styled(
-            "Generate a brand-new, independent 256-bit Post Quantum seed?",
+            "Generate a brand-new, independent 256-bit Hash Vault seed?",
             style_error(),
         )));
         lines.push(Line::raw(""));
@@ -23463,7 +23457,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     } else if let Some(store) = state.pq_vault.as_ref() {
         if store.is_sealed() {
             lines.push(Line::from(Span::styled(
-                "Wallet is locked — Post Quantum seed is sealed on disk.",
+                "Wallet is locked, Hash vault seed is sealed on disk.",
                 style_warn(),
             )));
             lines.push(Line::raw(""));
@@ -23564,7 +23558,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
     } else {
         lines.push(Line::from(Span::styled(
-            "The Post Quantum vault store is not loaded.",
+            "The hash vault store is not loaded.",
             style_warn(),
         )));
         buttons = vec![("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Normal)];
@@ -23882,7 +23876,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             "  - Transparent (t1) BIP-44 receive & change addresses (m/44'/19167'/0')",
             "  - Sapling Shielded (za) ZIP-32 spending keys (m/32'/19167'/0')",
             if pq_covered {
-                "  - Post Quantum Hash Vaults (domain-separated sub-seed)"
+                "  - Hash Vaults (domain-separated sub-seed)"
             } else {
                 "  - Note: existing PQ Hash Vaults use a separate sub-seed (back up separately)"
             },
@@ -24036,7 +24030,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             )));
         } else {
             lines.push(Line::from(Span::styled(
-                "• Imported standalone keys (if any) are stored only in wallet.dat and need a separate backup.",
+                "• Imported standalone keys (if any) are stored in wallet.dat. Keep a wallet recovery bundle.",
                 style_text(),
             )));
         }
@@ -24564,7 +24558,7 @@ fn draw_wallet_pq_recover_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let inner = begin_modal(
         frame,
         state,
-        "Recover Post Quantum Hash Vaults from Seed",
+        "Recover Hash Vaults from Seed",
         th().violet,
         width,
         height,
@@ -24948,7 +24942,7 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         state.register_button(ack_rect, UiButtonAction::WalletImportKeyToggleAck);
         let box_mark = if ack { "[✓] " } else { "[ ] " };
         let ack_text =
-            "I understand this key is NOT in my 24-word seed and requires a wallet.dat backup";
+            "I understand this key is NOT in my 24-word seed and requires a wallet backup";
         let (mark_style, text_style) = if focus == WalletImportKeyField::ConfirmAck {
             (
                 if ack {
@@ -27243,7 +27237,7 @@ mod tests {
         vault
     }
 
-    /// Creates two funded Post Quantum Hash Vaults via the real wallet-guarded path and returns
+    /// Creates two funded Hash Vaults via the real wallet-guarded path and returns
     /// their records.
     fn funded_pq_vaults(h: &mut Harness) -> Vec<crate::ssp::PqVaultRecord> {
         let env = TestWalletEnv::new(&h.data_dir, h.state.network);
@@ -27504,7 +27498,7 @@ mod tests {
             .relay_url
             .starts_with("http://127.0.0.1"));
 
-        // Switch to Post Quantum Hash Vaults via `]`, create a 1-of-1 and a 2-of-2 vault.
+        // Switch to Hash Vaults via `]`, create a 1-of-1 and a 2-of-2 vault.
         h.key(KeyCode::Char(']'));
         assert_eq!(h.state.wallet_mode, WalletMode::PqVault);
         h.action(UiButtonAction::PqNewSingle);
@@ -28870,7 +28864,7 @@ mod tests {
         }
     }
 
-    // --- Post Quantum Hash Vault sweep -----------------------------------------------------------
+    // --- Hash Vault sweep -----------------------------------------------------------
 
     #[test]
     fn pq_sweep_locks_the_source_vault_and_requires_explicit_confirmation() {
@@ -28919,7 +28913,7 @@ mod tests {
         for (width, height) in [(80u16, 24u16), (120, 32)] {
             let text = h.render(width, height);
             for needle in [
-                "Confirm Post Quantum Hash Vault Sweep",
+                "Confirm Hash Vault Sweep",
                 "Nothing has been broadcast yet",
                 "Source vault",
                 first.address.as_str(),
@@ -29616,7 +29610,7 @@ mod tests {
         ] {
             assert!(!all.contains(banned), "wallet copy must not say {banned:?}");
         }
-        assert!(all.contains("Post Quantum Hash Vault"));
+        assert!(all.contains("Hash Vault"));
         assert_eq!(
             ssp_relay_kind_label("https://relay.sspwallet.io"),
             "third-party public relay"

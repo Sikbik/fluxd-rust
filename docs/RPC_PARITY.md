@@ -125,7 +125,7 @@ This file tracks parity targets with the C++ `fluxd` RPC surface. Statuses:
 
 - signrawtransaction - Implemented (supports P2PKH and P2SH (multisig and P2PKH redeem scripts); supports optional `prevtxs[].redeemScript`, optional `branchid`, and optional WIF override list; wallet fallback still applies when `privkeys` is provided)
 - addmultisigaddress - Implemented (adds P2SH redeem script + watch script to the wallet; `account` must be empty string; P2SH outputs are marked spendable when enough keys are present)
-- backupwallet - Implemented
+- backupwallet returns null and writes a [recovery bundle directory](UPGRADING.md#wallet-backup-and-restore). The destination format differs from C++.
 - dumpwallet - Implemented (exports transparent keys; includes `label=` with C++-style percent encoding; refuses to overwrite an existing file)
 - encryptwallet - Implemented (encrypts wallet private keys in wallet.dat; wallet starts locked)
 - walletpassphrase - Implemented (temporarily unlocks an encrypted wallet)

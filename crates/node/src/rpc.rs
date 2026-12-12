@@ -11681,7 +11681,7 @@ fn rpc_validateaddress_with_chainstate<S: fluxd_storage::KeyValueStore>(
                             map.insert(
                                 "quantum_warning".to_string(),
                                 Value::String(
-                                    "Address has prior on-chain spends (public key already revealed). Generate a fresh address or PQ vault for single-use quantum safety.".to_string(),
+                                    "Prior spends revealed this public key. Use a fresh receive address.".to_string(),
                                 ),
                             );
                         }
@@ -12185,7 +12185,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
             zeroize::Zeroize::zeroize(&mut preimage);
             RpcError::new(
                 RPC_INVALID_PARAMETER,
-                "redeem script is not a canonical Post Quantum Hash Vault",
+                "redeem script is not a canonical Hash Vault",
             )
         })?;
     let pubkey = secp256k1::PublicKey::from_slice(&pubkey_bytes).map_err(|_| {
@@ -12220,7 +12220,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
         return Err(RpcError::new(
             RPC_WALLET_ERROR,
             format!(
-                "Refusing partial spend of single-use PQ vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would lose quantum resistance once the preimage and public key are revealed on-chain. Sweep all UTXOs together or pass allow_partial=true to override.",
+                "Refusing partial spend of single-use PQ vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would share the preimage and public key disclosed on broadcast. Sweep all UTXOs together or pass allow_partial=true to override.",
                 crate::format_amount(sibling_value as i128)
             ),
         ));
@@ -13421,7 +13421,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         return Err(RpcError::new(
             RPC_WALLET_ERROR,
             format!(
-                "Refusing partial spend of single-use 2-of-2 PQ vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would lose quantum resistance once preimages and public keys are revealed on-chain. Sweep all UTXOs together or pass allow_partial=true to override.",
+                "Refusing partial spend of single-use 2-of-2 PQ vault address: {sibling_count} sibling confirmed UTXO(s) ({} FLUX) remain at this address and would share the preimages and public keys disclosed on broadcast. Sweep all UTXOs together or pass allow_partial=true to override.",
                 crate::format_amount(sibling_value as i128)
             ),
         ));
@@ -14084,7 +14084,7 @@ fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
         } else if !allow_unencrypted {
             return Err(RpcError::new(
                 RPC_WALLET_WRONG_ENC_STATE,
-                "Refusing to expose Post-Quantum vault sub-seed on an unencrypted wallet. Encrypt the wallet with encryptwallet first, or explicitly pass allow_unencrypted=true as the 3rd parameter.",
+                "Refusing to expose hash vault sub-seed on an unencrypted wallet. Encrypt the wallet with encryptwallet first, or explicitly pass allow_unencrypted=true as the 3rd parameter.",
             ));
         }
     }
@@ -14127,7 +14127,7 @@ fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
         } else if !allow_unencrypted {
             return Err(RpcError::new(
                 RPC_WALLET_WRONG_ENC_STATE,
-                "Refusing to expose Post-Quantum vault sub-seed on an unencrypted wallet. Encrypt the wallet with encryptwallet first, or explicitly pass allow_unencrypted=true as the 3rd parameter.",
+                "Refusing to expose hash vault sub-seed on an unencrypted wallet. Encrypt the wallet with encryptwallet first, or explicitly pass allow_unencrypted=true as the 3rd parameter.",
             ));
         }
         let data_dir = guard.data_dir();
@@ -14159,7 +14159,7 @@ fn rpc_getpqseed<S: fluxd_storage::KeyValueStore>(
         "rotated": generate_new,
         "backupFile": backup_path,
         "vaultFile": crate::pq_vault::PqVaultStore::path_for(&data_dir).display().to_string(),
-        "backupWarning": "This is the Post-Quantum Hash Vault sub-seed (distinct from your unified wallet recovery phrase). Anyone with this seed can reconstruct and spend deterministic Post Quantum Hash Vaults. Never share or screenshot it."
+        "backupWarning": "This is the Hash Vault sub-seed (distinct from your unified wallet recovery phrase). Anyone with this seed can reconstruct and spend deterministic Hash Vaults. Never share or screenshot it."
     }))
 }
 
@@ -44040,7 +44040,7 @@ mod hardening_tests {
         let params = fluxd_consensus::params::chain_params(Network::Mainnet);
         let wallet = Mutex::new(Wallet::load_or_create(&dir, Network::Mainnet).unwrap());
 
-        // 1. Create a 2-of-2 Post Quantum Hash Vault multisig and verify `validateaddress` decodes it.
+        // 1. Create a 2-of-2 Hash Vault multisig and verify `validateaddress` decodes it.
         let pq_ms =
             rpc_createpqmultisigvault(&wallet, vec![], &params).expect("createpqmultisigvault");
         assert_eq!(pq_ms["kind"], json!("pq_2of2_multisig"));

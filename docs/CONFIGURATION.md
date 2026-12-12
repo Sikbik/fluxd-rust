@@ -171,7 +171,7 @@ Defaults (mainnet sync-focused; some values are auto-tuned to safe minima):
 - `--db-memtable-mb N` - per-partition memtable size.
 - `--db-flush-workers N` - flush worker threads.
 - `--db-compaction-workers N` - compaction worker threads.
-- `--db-fsync-ms N` - async fsync interval (0 disables).
+- By default Fjall synchronizes its journal on every published batch. During initial sync, the node combines multiple blocks into a batch. Setting `--db-fsync-ms N` to a positive interval (milliseconds) allows buffered writes between syncs. Passing `0` disables automatic journal sync. Either override can lose recent batches if the machine loses power.
 
 If you see long pauses where blocks stop connecting while the process remains alive, this is often
 Fjall write throttling due to L0 segment buildup. Practical mitigations:
@@ -328,6 +328,12 @@ Endpoints:
 - Privacy note:
   - When `--tor` or `--proxy` privacy mode is enabled, `--electrum-addr`, `--esplora-addr`, and `--dashboard-addr` must bind to loopback (`127.0.0.1` or `[::1]`). Binding to a non-loopback address is refused at startup unless `--allow-non-loopback-in-tor` (`allownonloopbackintor=1`) is explicitly set.
 
+## Verification and index coverage
+
+The default checkpoint policy can skip transparent scripts in authenticated history. Shielded verification remains enabled. Use `--verify-all-scripts` from genesis for a full script replay. Enabling the flag on a previously synced node acts prospectively.
+
+No AssumeUTXO checkpoints are built in. The operator supplies an independently trusted checksum or checkpoint. A snapshot cannot establish coverage of optional indexes. Review [migration, trust and rebuild instructions](UPGRADING.md) before changing settings.
+
 ## Secondary indexes & BIP 157/158 compact block filters
 
 - `--explorer` (alias: `--insightexplorer`) - enable all Insight block-explorer indexes (`txindex`, `spentindex`, `addressindex`, `timestampindex`) and `blockfilterindex`.
@@ -335,8 +341,8 @@ Endpoints:
 - `--blockfilterindex` (also accepts `-blockfilterindex=1` / `-blockfilterindex=basic` or `blockfilterindex=1` in `flux.conf`)
   - Builds and maintains BIP 158 basic compact block filters (`Column::BlockFilter`) and chained BIP 157 filter headers (`Column::BlockFilterHeader`) atomically during block connect/disconnect.
   - Advertises the `NODE_COMPACT_FILTERS` (`1 << 6`) service bit in P2P `version` handshakes, serves `getcfilters`, `getcfheaders`, and `getcfcheckpt` to light clients, and enables the `getblockfilter <blockhash> [filtertype]` RPC.
-  - Off by default with zero DB schema changes for existing nodes.
-- `--reindex-txindex`, `--reindex-spentindex`, `--reindex-addressindex`, `--reindex-blockfilterindex`
+  - Disabled by default. Advertisement and serving require coverage at the active tip.
+- `--reindex-txindex`, `--reindex-spentindex`, `--reindex-addressindex`, `--reindex-timestampindex`, `--reindex-blockfilterindex`
   - Selectively rebuild an individual secondary index from local block flatfiles under `--data-dir/blocks` (requires full mode, not `--lite`).
 
 ## FluxNode Watchtower
@@ -367,12 +373,12 @@ RPC methods:
 
 ## Snapshots and AssumeUTXO
 
-- `snapshot export <file>` - export a consistent `FLUXSNAP` v1 state snapshot and print `file_sha256`.
+- `snapshot export <file>` - export a consistent `FLUXSNAP` v2 state snapshot and print `file_sha256`.
 - `snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>] [--allow-unverified-snapshot]`
   - Imports a snapshot into an empty database while verifying the full-file SHA-256 checksum in a single pass.
   - Requires `--expected-checksum <sha256>` or a matching `--assumeutxo-checkpoint` by default so unauthenticated snapshot files are refused before touching the database.
   - `--allow-unverified-snapshot` explicitly opts out of checksum authentication for trusted local or regtest tooling only (refused when combined with `--background-verify`).
-  - `--background-verify` activates AssumeUTXO mode: records the deterministic V3 UTXO, shielded, and FluxNode state commitment atomically alongside tip publication so the daemon serves tip sync, RPCs, and mempool immediately while validating blocks `0..=snapshot_height` from genesis in an isolated background store.
+  - `--background-verify` activates AssumeUTXO mode: records the deterministic V4 UTXO, shielded, and FluxNode state commitment atomically alongside tip publication so the daemon serves tip sync, RPCs, and mempool immediately while validating blocks `0..=snapshot_height` from genesis in an isolated background store.
 - `--assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]`
   - Repeatable operator-pinned AssumeUTXO checkpoint (also configurable via `assumeutxocheckpoint=` in `flux.conf`).
 - RPCs:

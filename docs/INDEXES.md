@@ -13,7 +13,7 @@ below correspond to `fluxd_storage::Column`.
   - `time` (u32)
   - `bits` (u32)
   - `chainwork` (32 bytes)
-  - `status` (has header / has block)
+  - `status` (header, body, failure and authentication flags)
 
 Used to:
 - Track header chain, timestamps, and difficulty.
@@ -169,14 +169,8 @@ Maintained atomically in `connect_block` / rolled back in `disconnect_block`, se
 
 ## Index lifecycle
 
-Indexes are maintained during block connect.
+Standard full nodes retain historical bodies but do not enable explorer indexes by default. Lite mode prunes history. `--explorer` enables all five optional indexes.
 
-`fluxd` supports a lightweight mode via `--node-mode lite` which disables disk-heavy secondary
-indexes (txindex/spent index/address outpoints+deltas/timestamp index + stored headers) to reduce
-disk usage. In `--node-mode full` (default), all indexes are maintained.
+A single `secondary_index_coverage` metadata record carries the active height and hash, per-index schema versions and completion bits. It is published in the block connect or disconnect batch. A setting alone cannot establish coverage. Queries and compact filter service require current coverage. A snapshot does not import auxiliary index history.
 
-For a full rebuild of indexes, perform a fresh sync by clearing the data dir (or use selective
-`--reindex-*` flags for supported indexes).
-
-Note: `BlockUndo` is also generated during block connect. If undo/reorg support
-was introduced after an existing database was created, a clean resync is required.
+A selective rebuild first invalidates its index and publishes completion only after replay reaches the expected tip. Address and spent rebuilds require complete transaction history via `txindex`. See [upgrade and rebuild instructions](UPGRADING.md#optional-indexes).

@@ -1,5 +1,7 @@
 # Operations Runbook
 
+Read the [upgrade and recovery guide](UPGRADING.md) before changing versions. It covers signing halts, backup bundles and index coverage.
+
 This document covers building, deploying, monitoring, and maintaining `fluxd-rust` in production.
 
 ## Build from source
@@ -74,7 +76,7 @@ fluxd-cli stop
 
 ## Snapshots
 
-Export a verified snapshot from a synced node (prints the file's SHA-256 checksum):
+Export a state snapshot from a synced node. Preserve the printed SHA-256 checksum separately.
 
 ```bash
 fluxd-rust snapshot export /path/to/flux-snapshot.bin
@@ -118,11 +120,7 @@ Selective secondary-index rebuilds:
 fluxd-rust --reindex-txindex --reindex-spentindex --reindex-addressindex
 ```
 
-To wipe chainstate and flatfiles for a clean sync from genesis (**always back up `wallet.dat`, `pq_vault.json`, `ssp_vault.json`, and `flux.conf` first — never delete the entire data directory if it holds keys**):
-
-```bash
-fluxd-rust --resync
-```
+For a fresh sync, prefer a new data directory. `--resync` discards the local chainstate and block files. Before using it, stop the node and keep an offline copy of the complete directory including configuration, wallet history and signing state. See the [wallet bundle procedure](UPGRADING.md#wallet-backup-and-restore).
 
 ## Smoke tests & shielded proof tests
 

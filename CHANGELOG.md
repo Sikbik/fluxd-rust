@@ -4,7 +4,7 @@
 
 Version 0.5.0 updates historical validation and recovery. Keep an independent backup before upgrading.
 
-### Changed
+### Updated
 
 - Encrypted peer connections use the Flux-specific service flag FLUX_V2 and report flux-v2 in peer details. Older peers can still use plaintext when strict mode is off.
 - backupwallet and the terminal now create a recovery directory with a manifest, a completion marker and wallet sidecars. Update backup scripts to copy the entire directory. Use wallet restore-bundle to restore into a new data directory.
@@ -12,6 +12,11 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 - New snapshots use format 2 and state commitment V4. Existing format 1 snapshots and in-progress V3 background checks remain supported.
 
 ### Fixed
+
+- Hash and timelock vaults check which transaction spent the funds before showing a confirmation. A reorganization can reverse a confirmation. It cannot hide a preimage already disclosed.
+- The Sapling prover retries initialization after parameter files are corrected. Proxy startup checks local parameter integrity when parameter fetching is enabled.
+- PoN header requests resume as blocks arrive. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.
+- Rebuild timestamp coverage independently with --reindex-timestampindex. The upgrade guide describes index dependencies, minting recovery and the new backup format.
 
 - After a chain reorganization, the node rechecks transactions and restores eligible parents before their children. Block recovery and peer reads run outside the network event loop.
 - The node only serves optional indexes that cover the active tip. Rebuild older indexes once to establish their coverage.

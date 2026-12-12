@@ -1,0 +1,71 @@
+# Upgrading to 0.5.0
+
+Use a separate staging directory and test recovery first. This release changes the database writer, index coverage, the wallet backup format and peer capability negotiation.
+
+## Before the first start
+
+1. Stop the previous daemon cleanly. Preserve a complete offline copy of the data directory including wallet history, sidecars, configuration, `pon_last_slot.json` and any external FluxNode configuration. Keep the old binary and record its network and version. Protect the copy as private key material.
+2. Test the upgrade on a copy, with the original signing process stopped. Disable automatic minting with `--no-pon-minter`. Never run two signing instances for the same collateral.
+3. Start with the original network and storage mode. A writable open upgrades a supported v2 database to schema 3. Newly written coins and undo records can contain transaction versions. A legacy database may need to reacquire unconnected headers above its applied tip. Watch startup logs for unavailable indexes.
+4. Check `getblockchaininfo`, `gettxoutsetinfo`, and, on snapshot nodes, `getchainstates`. For an independent replay, start a fresh sync in a new directory. Add `--verify-all-scripts` to check historical transparent scripts as well. Starting a newer binary on an old database does not revalidate its history.
+5. To roll back, stop the new process and restore the old binary and a consistent pre-upgrade copy together. Keep any newer wallet material and signing history. A pre-upgrade slot file can be stale if the node has signed since that backup. Keep minting disabled until the latest signing history is accounted for.
+
+## Database and storage
+
+The genesis block remains queryable. Its coinbase is excluded from the spendable set. Migration removes the known legacy genesis coin and corrects the count. A fresh regtest chain at height zero has zero transparent outputs. Existing coins without a recorded transaction version can use the original block if available. After pruning, an unknown version is reported as JSON `null` while the coin remains queryable.
+
+Keep durable writes enabled. During IBD the node coalesces changes into batches. A block seen in memory can be newer than the last durable batch. Block and undo data must reach storage before the batch that references them. A failed flush can halt publication and trigger shutdown. Preserve the log and check disk space, filesystem health, permissions and the data directory before restarting. A process restart test does not measure power-loss guarantees of the underlying storage.
+
+### Optional indexes
+
+Each optional index needs compatible coverage through the active hash and height. A previously enabled index without this metadata is unavailable until rebuilt. Address and spent indexes require complete transaction coverage. An interrupted selective rebuild leaves the affected index unavailable. Restart the rebuild from the beginning.
+
+With all historical bodies present, stop the daemon and run the flags for the indexes you intend to maintain. For the full explorer set, use the following command and then start normally with `--explorer`.
+
+```bash
+fluxd-rust --data-dir /path/to/archive --reindex-txindex --reindex-addressindex \
+  --reindex-spentindex --reindex-timestampindex --reindex-blockfilterindex
+```
+
+An archive with intact block files can also use `--reindex`. A snapshot or pruned database missing history needs a separate full sync. Do not clear a wallet directory to rebuild an index.
+
+### Snapshots
+
+Exports use FLUXSNAP v2. The importer also reads v1. New AssumeUTXO records use a V4 state commitment. The verifier preserves the V3 rules for legacy records, including the old genesis convention, and excludes optional transaction-version metadata from consensus comparisons. Treat the file digest and state commitment as distinct checks.
+
+There are no built-in snapshot checkpoints. Pin an independently trusted file digest using `--expected-checksum` or a checkpoint via `--assumeutxo-checkpoint`. Request `--background-verify` on CLI import to compare the imported state against an independent replay from genesis. RPC `loadtxoutset` enables background verification by default. While verification is active, a serving node is still relying on the imported state. Check `getchainstates` and stop using the imported state if verification reports a mismatch.
+
+## Wallet backup and restore
+
+The RPC `backupwallet` still takes one destination and returns `null`. The destination now names a **new directory** on the daemon's filesystem. A wallet backup from the CLI, setup wizard or terminal UI uses the same bundle format. Update scripts that previously copied a single file.
+
+```bash
+fluxd-cli backupwallet /private/backups/node-01.bundle
+```
+
+Keep the complete directory. It contains `wallet.dat`, available coin control, FluxNode, hash vault, timelock and SSP files, matching backup history, a versioned `manifest.json` with SHA-256 digests, and a final `COMPLETE` marker. A missing marker or unexpected file prevents restore. The digests check integrity only. Trust the source, protect historical plaintext files and keep the passphrase and independent SSP Key backup separately. Back up external operator configuration and the **latest** signing state separately too.
+
+Restore offline into a directory that does not exist, even as an empty directory. The network must match. For example, a **regtest** bundle can be checked as follows.
+
+```bash
+fluxd-rust wallet --network regtest --data-dir /private/recovery/new-node \
+  restore-bundle /private/backups/regtest.bundle
+```
+
+Verify wallet unlock, receive addresses, imported keys, Sapling ownership, vault records and SSP pairing before retiring the original. Unlocking checks encrypted wallet material. A successful file restore alone cannot prove that every signing key or external cosigner is available. Recovering only a seed can omit imported keys and sidecars. Legacy single-file backups are not bundles.
+
+### Single-use vaults
+
+The `pq` RPC names and derivation domains are retained for compatibility. A hash-locked P2SH output commits to its script via HASH160 and spends with ECDSA and the required preimage. Once a signed transaction leaves the wallet, assume disclosure even if the transaction is rejected or reorganized out. Sweep all outputs and retire the address. A deterministic 2-of-2 hash vault derives both keys and both preimages from the same seed. It provides no separation between devices. SSP 2-of-2 uses a separate phone cosigner.
+
+The listing RPCs report `preimageExposed` separately from `pendingSpendTxid`. The wallet can conservatively mark disclosure before submission. An absent UTXO alone cannot establish the spender or its confirmation height. Without active-chain spend evidence the wallet leaves the spend unconfirmed. A reorg can remove a confirmation while disclosure remains recorded.
+
+## Minting halt
+
+`getmininginfo` exposes `ponminter_halted` and `ponminter_halt_reason`. A halted minter cannot sign. The node can continue serving P2P and RPC. Check the terminal status, logs and telemetry. Preserve `pon_last_slot.json` and its containing directory. Do not delete or reset a record to clear an alarm.
+
+Stop all processes signing for that collateral. Check the configured collateral, storage availability, ownership, permissions and the newest durable slot record. A different collateral requires its own state. Restore only a verified current record for the correct collateral. If the latest attempt is uncertain, leave minting disabled and reconcile signing history before restarting. After a restart verify the halt status and the configured identity before enabling production.
+
+## Transport compatibility
+
+The service bit for Flux v2 is now bit 40. Older peers advertising bit 11 alone may connect using plaintext v1 under the default policy. Use `--v2-only` if fallback is unacceptable. See [network settings](CONFIGURATION.md) for the distinction between `--tor` and a generic SOCKS5 proxy.

@@ -1,13 +1,13 @@
 //! Unified BIP-39 / BIP-32 / BIP-44 / ZIP-32 / Domain-Separated PQ & SSP HD Seed Engine.
 //!
-//! Pure-Rust standard-library + existing workspace crypto (`sha2`, `secp256k1`, `sapling-crypto`,
+//! Rust standard library and workspace crypto (`sha2`, `secp256k1`, `sapling-crypto`,
 //! `zip32`, `zeroize`) implementing:
 //! - Standard BIP-39 24-word generation (`256-bit` OS CSPRNG entropy) and 12/15/18/21/24-word
 //!   import with canonical PBKDF2-HMAC-SHA512 (2048 rounds) and optional ASCII 25th-word passphrase.
 //! - Standard Flux BIP-44 transparent derivation (`m/44'/19167'/0'/{0,1}/i`, compressed P2PKH),
 //!   skipping invalid BIP-32 child tweaks per specification.
 //! - Standard Flux ZIP-32 Sapling derivation (`m/32'/19167'/0'`) from the same 64-byte BIP-39 seed.
-//! - One-way domain-separated Post Quantum Hash Vault sub-seed (`HMAC-SHA512("fluxd-rust:hd-v1:pq-vault", seed)[..32]`).
+//! - One-way domain-separated Hash Vault sub-seed (`HMAC-SHA512("fluxd-rust:hd-v1:pq-vault", seed)[..32]`).
 //! - BIP-48 co-signer seed derivation (`m/48'/0'/0'/2'` and `m/48'/19167'/0'/0'`) for 2-of-2 SSP pairing.
 //! - Constant-time HMAC-SHA256 helper for authenticated wallet header & sidecar integrity MACs.
 
@@ -541,7 +541,7 @@ impl HdMasterSeed {
         Ok(Zeroizing::new(derived.to_bytes()))
     }
 
-    /// Derives a one-way domain-separated 32-byte Post Quantum Hash Vault master seed from the
+    /// Derives a one-way domain-separated 32-byte Hash Vault master seed from the
     /// 64-byte BIP-39 seed. Never uses non-hardened derivation and never exposes an xpub.
     pub fn derive_pq_master_seed(&self) -> Zeroizing<[u8; 32]> {
         let full = hmac_sha512(b"fluxd-rust:hd-v1:pq-vault", &self.seed);

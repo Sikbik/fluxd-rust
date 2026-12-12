@@ -396,7 +396,7 @@ fn origin(target: &Target, state: &TuiState) -> &'static str {
         Some(Sapling) if state.wallet_hd_meta.is_some() => "Sapling  /  HD wallet",
         Some(Sapling) => "Sapling  /  Legacy wallet",
         None if target.mode == WalletMode::SspMultisig => "SSP  /  2-of-2 mobile multisig",
-        None => "Post Quantum  /  Hash vault",
+        None => "Single-use P2SH hash vault",
     }
 }
 

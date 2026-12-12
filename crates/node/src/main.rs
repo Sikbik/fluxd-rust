@@ -5436,6 +5436,11 @@ fn open_store(
                 fsync_ms: config.db_fsync_ms,
                 reset_columns,
             };
+            if options.fsync_ms != Some(0) {
+                log_warn!(
+                    "The --db-fsync-ms override buffers database writes. A power failure may lose recent batches. Omit this option for durable publication of every batch."
+                );
+            }
             let total_memtable_budget = options.total_memtable_budget_bytes();
             if let Some(write_buffer) = options.write_buffer_bytes {
                 if write_buffer < total_memtable_budget {
@@ -16951,7 +16956,7 @@ fn usage() -> String {
         "  --tor-password  Tor ControlPort HASHEDPASSWORD credential (prefer --tor-password-file to avoid argv exposure)",
         "  --tor-cookie  Explicit Tor ControlPort SAFECOOKIE file path",
         "  --allow-non-loopback-in-tor  Permit non-loopback --dashboard-addr/--electrum-addr/--esplora-addr under --tor/--proxy",
-        "  --proxy  Explicit SOCKS5 proxy HOST:PORT for outbound P2P (fail-closed)",
+        "  --proxy  SOCKS5 HOST:PORT for outbound P2P (may negotiate no authentication, use --tor for stream isolation)",
         "  --external-ip  Public IPv4/IPv6 to advertise to clearnet P2P peers",
         "  --v2transport / --no-v2transport  Enable/disable Flux v2 encrypted P2P transport (default: enabled)",
         "  --v2-only  Require Flux v2 encrypted transport for all peers (no v1 cleartext fallback)",

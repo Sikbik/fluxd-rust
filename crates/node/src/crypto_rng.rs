@@ -1,6 +1,6 @@
 //! Fail-closed OS CSPRNG helpers, blinded `secp256k1` signing context, and hedged RFC 6979 ECDSA.
 //!
-//! All wallet keys, HD seeds, post-quantum preimages, KDF salts, DEKs, AEAD nonces, and ECDSA
+//! All wallet keys, HD seeds, hash vault preimages, KDF salts, DEKs, AEAD nonces, and ECDSA
 //! signing extra entropy flow through the operating system kernel CSPRNG (`getrandom` via
 //! `rand::rngs::OsRng`) with explicit error propagation and degenerate-output sanity checks.
 

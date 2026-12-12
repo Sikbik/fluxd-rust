@@ -7,7 +7,7 @@
 //! - `encode_fxqr_frames` & `FxqrReassembler` (`FXQR:<idx>/<total>:<crc32>:<b64url>`) with
 //!   arbitrary-order reassembly, duplicate tolerance, CRC-32 & frame-count mismatch rejection,
 //!   and a strict `MAX_FXQR_FRAMES` DoS bound
-//! - Offline signing for standard P2PKH, 1-of-1 Post Quantum Hash Vaults (P2SH), and
+//! - Offline signing for standard P2PKH, 1-of-1 Hash Vaults (P2SH), and
 //!   2-of-2 P2SH multisig (partial + final assembly), self-verified via
 //!   `fluxd_script::interpreter::verify_script(..., STANDARD_SCRIPT_VERIFY_FLAGS)`
 //! - Zeroization of all secret keys and PQ preimages on `Drop`
@@ -165,7 +165,7 @@ impl fmt::Debug for ZeroizingSecretKey {
     }
 }
 
-/// 32-byte Post Quantum Hash Vault secret preimage, zeroized on `Drop`.
+/// 32-byte Hash Vault secret preimage, zeroized on `Drop`.
 pub struct ZeroizingPreimage {
     bytes: [u8; PQ_VAULT_PREIMAGE_LEN],
 }
@@ -986,7 +986,7 @@ pub fn inspect_envelope_with_options(
         if let Some(p2sh_kind) = spent_p2sh_kind {
             if p2sh_kind.starts_with("pq_vault") {
                 warnings.push(format!(
-                    "Single-use vault reuse warning on output #{idx}: output sends funds back to a Post Quantum vault P2SH script ({p2sh_kind}) being spent in this transaction (revealing its preimage and public key on-chain); send change to a fresh address instead"
+                    "Single-use vault reuse warning on output #{idx}: output sends funds back to a hash vault P2SH script ({p2sh_kind}) being spent in this transaction (revealing its preimage and public key on-chain); send change to a fresh address instead"
                 ));
             } else {
                 warnings.push(format!(
@@ -1761,7 +1761,7 @@ fn validate_airgap_envelope_with_options(
 ///
 /// Supported input types:
 /// 1. Standard P2PKH (verified via `verify_script(..., STANDARD_SCRIPT_VERIFY_FLAGS)`)
-/// 2. Post Quantum Hash Vault 1-of-1 P2SH (requires matching WIF key + 32-byte preimage)
+/// 2. Hash Vault 1-of-1 P2SH (requires matching WIF key + 32-byte preimage)
 /// 3. 2-of-2 P2SH Multisig (attaches verified partial signature, and finalizes
 ///    `OP_0 <sig1> <sig2> <redeemScript>` once both distinct cosigner signatures are present)
 pub fn sign_airgap_envelope(
@@ -1888,7 +1888,7 @@ pub fn sign_airgap_envelope_with_height(
                 ));
             }
 
-            // 1. Post Quantum Hash Vault 1-of-1 (70-byte canonical redeemScript).
+            // 1. Hash Vault 1-of-1 (70-byte canonical redeemScript).
             if let Some((expected_commit, expected_pk)) =
                 parse_pq_vault_redeem_script(&redeem_script)
             {
@@ -1902,7 +1902,7 @@ pub fn sign_airgap_envelope_with_height(
                     .find(|p| p.commit_hash() == expected_commit)
                     .ok_or_else(|| {
                         format!(
-                            "input #{idx} is a Post Quantum Hash Vault and requires the matching 32-byte secret preimage (use --pq-preimage-stdin)"
+                            "input #{idx} is a Hash Vault and requires the matching 32-byte secret preimage (use --pq-preimage-stdin)"
                         )
                     })?;
                 let sk = material.keys[*key_idx].secret_key()?;

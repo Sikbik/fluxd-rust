@@ -1,4 +1,4 @@
-//! Pure-Rust 2-of-2 Mobile Multisig (SSP-Compatible) & BIP 32/48 Engine.
+//! 2-of-2 Mobile Multisig (SSP-Compatible) & BIP 32/48 Engine.
 //!
 //! Independent clean-room Rust implementation wire-compatible with the SSP Key / SSP Relay
 //! protocol (not affiliated with or endorsed by InFlux Technologies Limited):
@@ -811,7 +811,7 @@ pub fn assemble_ssp_flux_2of2_input(
 }
 
 // ---------------------------------------------------------------------------
-// Persistent SSP + Quantum Vault State (`<data_dir>/ssp_vault.json`, 0o600)
+// Persistent SSP + Hash Vault State (`<data_dir>/ssp_vault.json`, 0o600)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Serialize, Deserialize)]

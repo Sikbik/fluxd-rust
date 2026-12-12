@@ -1,6 +1,6 @@
 # TUI (Terminal UI)
 
-`fluxd-rust` includes an interactive mouse- and keyboard-driven terminal UI for monitoring sync, FluxNode & PoN state, storage health, peers, mempool, wallet & Post Quantum Hash Vaults, and live logs.
+`fluxd-rust` includes an interactive mouse- and keyboard-driven terminal UI for monitoring sync, FluxNode & PoN state, storage health, peers, mempool, wallet and single-use hash vaults, and live logs.
 
 ## Launch
 
@@ -99,14 +99,14 @@ Export requires an encrypted local wallet with Privacy Mode off and no active in
 Click a wallet mode or use `[` and `]` to switch.
 
 - **Standard** groups Send (`x`), Receive (`Enter`) and Coin Control (`u`) under Balances. Select an address to see its receive code. On a wide terminal, Copy address and Zoom sit above the code. Press `Esc` to leave Coin Control. Create a transparent address with `n` or a shielded address with `N`. Import a key with `K` or a watch-only address with `i`. Press `T` to switch between addresses and recent transactions. The optional Send memo is public on-chain and limited to 80 bytes.
-- **Security & recovery** in Standard shows the wallet lock and backup status. Use `E` to encrypt or unlock, `L` to lock, `B` for the recovery phrase, `W` for a wallet file backup and `R` for recovery.
+- **Security & recovery** in Standard shows the wallet lock and backup status. Use `E` to encrypt or unlock, `L` to lock, `B` for the recovery phrase, `W` for a [wallet recovery bundle](UPGRADING.md#wallet-backup-and-restore) and `R` for recovery.
 - **FluxNodes & PA** lists detected collateral. Select a node to see its status and use its owner address for rewards. Press `e` for setup, `V` for VPS information or `D` for delegates.
 - **Fusion Parallel Assets** lets you check one address at a time, even with no listed nodes. Click the address or press `N` to choose from collateral owners, Standard receive and imported addresses, and paired SSP receive addresses. Use the arrow keys and `Enter`, click a row, or press `n` in the panel to cycle. For an SSP `t3` address, complete pairing and confirm the Flux address in the 2-of-2 Mobile Multisig tab first. Press `s` in the list to jump to the first SSP address. Browsing stays local. Press `F` to check the displayed address, then `C` to review an available claim.
 - **2-of-2 Mobile Multisig (SSP-Compatible)**: BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH compatible with mobile SSP Key apps via the third-party public relay (`https://relay.sspwallet.io`) or the built-in self-hosted relay (`--ssp-relay-server`). Private Step 1 and Step 2 pairing QRs and pairing identifiers (`Wallet ID` and `Paired key`) are hidden by default behind a greyed-out synthetic QR mosaic with a centered `[ Show Pairing QR (v) ]` button; click the button or press `v` to reveal (and `[ Hide (v) ]` or `v` to hide again). Pressing `Enter` while hidden refuses to open the full-size QR popup, and pairing QRs re-hide automatically when switching tabs, switching wallet modes, or enabling Privacy Mode.
-- **Post Quantum Hash Vaults**: Mainnet-compatible P2SH hashlock + ECDSA vaults (1-of-1 and 2-of-2) backed by a 24-word BIP-39 deterministic master seed, single-use auto-archiving after spend, guarded seed rotation/recovery (with zeroized recovery seed input and automatic drop/re-seal of cached unsealed vault state when leaving the Wallet tab or when the wallet locks), and a dedicated **Time-Locked Vaults (`k`)** view tracking Inheritance and Clawback BIP 65 countdowns, expired-vault deposit warnings, live mempool spend alarms, and secret-safe CLI spend hints.
+- **Hash Vaults** use single-use P2SH hash locks and ECDSA. Broadcasting reveals the redeem script, public keys and required preimages even if confirmation never arrives. Retire the address after disclosure. A deterministic 2-of-2 vault derives both keys from one seed. SSP instead uses an independent phone cosigner. See [vault recovery](UPGRADING.md#single-use-vaults).
 - **Consensus VM Dry-Run Simulator (`m` or `/simulate`)**: Available from the Wallet and Pool tabs; paste raw transaction hex to execute read-only script VM, sigop, locktime, fee, and mempool policy checks without mutating chainstate or broadcasting.
 
-Common keys: `n` / `N` new address or vault, `x` send or sweep, `m` VM dry-run simulator, `k` timelock vaults (in PQ mode) or cycle QR (in SSP mode), `Enter` QR popup, `c` copy, `o` open in the explorer.
+Common keys: `n` / `N` new address or vault, `x` send or sweep, `m` VM dry-run simulator, `k` timelock vaults (in Hash Vaults mode) or cycle QR (in SSP mode), `Enter` QR popup, `c` copy, `o` open in the explorer.
 
 - **Vault sweeps** are locked to the vault that was selected when the form opened. `Enter` moves from the form to a review step that shows the source vault, destination, exact amount, fee, and the single-use burn warning; only `y` (or the `Broadcast sweep` pill) broadcasts.
 - **QR codes** keep a 4-module quiet zone and are only drawn when they fit completely. On a short terminal the pane shows the required size instead of a cropped code.
@@ -124,3 +124,8 @@ The setup wizard writes or updates `flux.conf` in the selected data dir (preserv
 - `w`: write `flux.conf`, `b`: back up the wallet
 - `d`: delete a data dir. The wizard only lists and permits deletion of directories that contain a real Flux data-directory marker (`db/`, `flux.conf`, or `.lock`), asks you to type the directory name to confirm, and refuses to delete the data dir of any running node.
 - Changes apply on restart.
+
+
+## Minting status
+
+A halted minter displays its reason. P2P and RPC can remain available. Check `getmininginfo` and follow the [slot recovery procedure](UPGRADING.md#minting-halt) before restarting.
