@@ -376,11 +376,15 @@ Notes:
 
 ### Single-use vault status
 
-`listpqvaults` and `listpqtimelockvaults` report `pendingSpendTxid`, `spentTxid`, `spentHeight`, `spentBlockHash` and `preimageExposed`. Disclosure can be recorded before submission and survives reorgs. Confirmation requires evidence of the actual spender on the active chain. Historical RPC names remain available. The scripts still use ECDSA.
+Use `createpqinheritancevault`, `createpqclawbackvault`, `importpqtimelockvault`, `listpqtimelockvaults` and `spendpqtimelockvault` for timelocks. Running `fluxd-rust pq` lists timelocks.
+
+For existing ordinary Hash Vaults, use `listpqvaults`, `recoverpqvaults`, `spendpqvault` or `spendpqmultisigvault`. The [upgrade guide](UPGRADING.md#single-use-vaults) covers withdrawal and backup. The creation methods `createpqvault` and `createpqmultisigvault`, and the seed replacement method `alignpqtohd`, are retired. `getpqseed` only exports an existing seed. It rejects rotation and forced replacement. On an unencrypted wallet, the explicit export opt-in remains `[false, false, true]`. Keep the response private.
+
+`listpqvaults` and `listpqtimelockvaults` report `pendingSpendTxid`, `spentTxid`, `spentHeight`, `spentBlockHash` and `preimageExposed`. Disclosure can be recorded before submission and survives reorgs. Confirmation requires evidence of the actual spender on the active chain. The scripts still use ECDSA.
 
 Both lists include `attemptHeight`, `reuseWarning` and `spendVerificationPending`. When a previous confirmation cannot be verified locally, the node keeps a locator for a later retry and clears the current confirmation fields. A pending verification does not establish that the funds are still spendable. Each pass schedules up to 4,096 distinct spend heights, including a recent fallback of up to 64 blocks for unanchored records. If the history exceeds this limit, later calls start with deferred records in the same running node. Unconfirmed sweeps without live funding can show pending verification until checked. The scan order resets on restart or when the set of scripts changes. `recoverpqvaults` and `listpqvaults` report `exposureUnknown` when recovery lacks a complete address index or reaches the scan limit. The wallet saves this warning for each recovered address, even when the balance is zero. A known exposure stays recorded. Retire addresses with a reuse warning.
 
-On a clean standard or lite node without a complete address index, recovery can return zero addresses if no live coins are found. Both next indexes then remain zero. Before deriving more addresses, rebuild the address index or pass `pq recover --count N` (RPC `force_count`) to cover all previously derived indexes. A gap limit alone does not retain unused addresses. A saved unknown-history warning can remain after a later scan. `pq balance` flags reuse and incomplete spend verification in the displayed set.
+On a clean standard or lite node without a complete address index, recovery can return zero addresses if no live coins are found. Both next indexes then remain zero. To recover the full known range, rebuild the address index or pass `pq recover --count N` (RPC `force_count`) to cover all previously derived indexes. A gap limit alone does not retain unused addresses. A saved unknown-history warning can remain after a later scan. `pq balance` flags reuse and incomplete spend verification in the displayed set.
 
 `checkpqvaultalarms` reports the count of unavailable blocks in `unreadableHeights`. The scan reserves the last 500 blocks for all tracked timelock vaults. `historyLimited` flags a limit on additional index searches or older candidate heights. Repeat the call to check deferred vaults. A single address with more than 4,096 deltas can still have incomplete history. The text output of `pq alarms` distinguishes confirmed spends, pending spends, unverified openings and incomplete scans. Each alert includes `prevoutVerified`. A script opening can disclose a preimage even when the referenced output cannot be verified. Such an alert alone does not prove that the vault was spent.
 
@@ -886,7 +890,7 @@ Notes:
 
 ### sspstatus
 
-`initialized` describes the mobile multisig wallet. Hash vaults are tracked independently. `pqStorePresent` distinguishes absent storage from an empty store. `pqVaultCount` includes all registered vaults, including the `pqArchivedCount` archived or spent entries. Each public row in `pqVaults` includes its `archived` flag. `walletLocked` reports the wallet lock state. An unreadable store returns an error.
+`initialized` describes the mobile multisig wallet. Legacy Hash Vault records are tracked independently. `pqStorePresent` distinguishes absent storage from an empty store. `pqVaultCount` includes all registered vaults, including the `pqArchivedCount` archived or spent entries. Each public row in `pqVaults` includes its `archived` flag. `walletLocked` reports the wallet lock state. An unreadable store returns an error.
 
 ### getblockdeltas
 
@@ -1168,7 +1172,7 @@ The first two options refuse to overwrite a saved custom key. Blank strings are 
 | Nonempty array | `--delegates Alice,Bob` | Replace the current list with the selected saved keys. |
 | `[]` | `--delegates none` | Revoke every delegate. |
 
-An empty name is invalid. The TUI also lets you keep all current on-chain assignments by unchecking every box, even with saved local keys.
+For a single start, a nonempty array can also include compressed public keys directly. Start All accepts saved names only. An empty name is invalid. The TUI also lets you keep all current on-chain assignments by unchecking every box, even with saved local keys.
 
 ### Fusion claims
 

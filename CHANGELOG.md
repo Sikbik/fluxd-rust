@@ -6,6 +6,8 @@ Version 0.5.1 shows receiving addresses sooner and makes key and delegate choice
 
 ### Updated
 
+- Open Timelocked Vaults to see inheritance and clawback records. New ordinary Hash Vaults are retired. Existing deposits remain available for recovery and withdrawal.
+- Unlock or lock the wallet directly from Timelocked Vaults, Mobile Multisig and FluxNodes.
 - New SSP node setups ask you to choose an operator key. Generate a separate key for a new VPS or keep the compatible identity on a running node. Existing saved keys stay in place.
 - Review the Fusion server and address before signing a claim. Custom servers need explicit approval. Use a separate address for FluxOS login.
 - The node displays an advisory when most outbound peers consistently report a newer protocol or the synced tip uses a newer block version.

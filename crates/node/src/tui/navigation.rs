@@ -233,10 +233,9 @@ fn hints(state: &TuiState) -> &'static [&'static str] {
             WalletMode::Standard => &["T history", "c copy", "o explorer"],
             WalletMode::SspMultisig if state.ssp_vault.is_none() => &["n initialize", "r relay"],
             WalletMode::SspMultisig => &["k switch QR", "v show/hide"],
-            WalletMode::PqVault if state.pq_vault.as_ref().is_none_or(|v| v.vaults.is_empty()) => {
-                &["n single", "N multisig"]
-            }
-            WalletMode::PqVault => &["k timelocks", "c copy"],
+            WalletMode::Timelock if state.showing_legacy_vaults() => &["k timelocks", "x sweep"],
+            WalletMode::Timelock if state.has_legacy_vaults() => &["k legacy sweep"],
+            WalletMode::Timelock => &["m test transaction"],
             WalletMode::FluxNodes if state.managed_nodes_origin.is_some() => {
                 &["Esc back", "N addresses", "F check PA"]
             }

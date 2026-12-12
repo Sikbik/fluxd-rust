@@ -1,3 +1,4 @@
+use super::tests::legacy_vaults::{legacy_hash_vault, recover_different_seed};
 use super::*;
 use crate::pq_vault::PqVaultStore;
 use crate::tests::{build_coinbase_tx, connect_regtest_block};
@@ -25,13 +26,8 @@ fn enabling_explorer_on_standard_history_refuses_incomplete_indexes_and_guards_f
     };
     let wallet = Mutex::new(Wallet::load_or_create(dir.path(), params.network).unwrap());
     let mempool = Mutex::new(Mempool::new(1_000_000));
-    // Use a standalone seed so both rotation and HD alignment need to check funds.
-    PqVaultStore::generate_new()
-        .unwrap()
-        .save_with_wallet(dir.path(), &wallet.lock().unwrap())
-        .unwrap();
-    let vault = rpc_createpqvault(&wallet, vec![], &params).unwrap();
-    let script = bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap();
+    let vault = legacy_hash_vault(&wallet, params.network, false);
+    let script = address_to_script_pubkey(&vault.address, params.network).unwrap();
     let coinbase = build_coinbase_tx(1, &params, script.clone());
     let funded = coinbase.vout[0].value;
     assert!(funded > 0);
@@ -58,7 +54,7 @@ fn enabling_explorer_on_standard_history_refuses_incomplete_indexes_and_guards_f
         assert_eq!(info[index.name()]["synced"], false);
         assert_eq!(info[index.name()]["best_block_height"], -1);
     }
-    let address = vault["address"].clone();
+    let address = json!(vault.address);
     let id = json!(hash256_to_hex(&txid));
     for result in [
         rpc_getaddressutxos(&chain, vec![address.clone()], &params),
@@ -91,15 +87,23 @@ fn enabling_explorer_on_standard_history_refuses_incomplete_indexes_and_guards_f
     );
     let vault_path = PqVaultStore::path_for(dir.path());
     let before = fs::read(&vault_path).unwrap();
-    let rotation = rotate_pq_seed_guarded(&chain, &mempool, &wallet, params.network, false);
-    assert!(rotation.unwrap_err().contains("vaults hold"));
-    let alignment = align_pq_vault_to_hd_guarded(&chain, &mempool, &wallet, params.network, false);
-    assert!(alignment.unwrap_err().contains("vaults hold"));
+    let owned = || {
+        pq_vaults_owned_zat(
+            &chain,
+            &mempool,
+            std::slice::from_ref(&vault),
+            params.network,
+        )
+    };
+    assert_eq!(owned().unwrap(), funded);
+    let replace = || recover_different_seed(&chain, &mempool, &wallet, params.network);
+    assert!(replace().unwrap_err().contains("vaults still hold"));
+    assert!(fs::read(&vault_path).unwrap() == before);
 
     // A failed authoritative scan must not be interpreted as a zero balance.
     store.put(Column::Utxo, &[0x51; 36], &[0]).unwrap();
-    let rotation = rotate_pq_seed_guarded(&chain, &mempool, &wallet, params.network, false);
-    assert!(rotation.unwrap_err().contains("invalid UTXO entry"));
+    assert!(owned().unwrap_err().contains("invalid UTXO entry"));
+    assert!(replace().unwrap_err().contains("invalid UTXO entry"));
     assert!(fs::read(&vault_path).unwrap() == before);
 }
 

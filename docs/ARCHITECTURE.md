@@ -25,7 +25,7 @@ network, storage, reorganization and mempool implementations.
 - `p2p` - Peer messages, Flux v2 transport, service negotiation and SOCKS5.
 - `rpc` - Shared HTTP client and server framing.
 - `wallet` - HD keys and mnemonic handling.
-- `vaults` - Hash vaults, timelocks and SSP script and signing routines.
+- `vaults` - Timelock and SSP scripts, plus legacy vault recovery and signing.
 - `cold` - Offline transaction review, signing and QR framing.
 - `lightserver` - Electrum and Esplora protocol helpers and request limits.
 - `tui` - Terminal graphics and chart rendering.

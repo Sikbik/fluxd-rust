@@ -7,7 +7,7 @@
 //! - BIP 48 Flux chain (`m/48'/19167'/0'/0'`, lexicographically sorted 2-of-2 P2SH `t3...` at `/0/{idx}` and `/1/{idx}`)
 //! - Compatible QR payloads (`btc:<xpub>`, `flux:<xpub>`, `flux:0-0:<partial_tx_hex>`)
 //! - Compatible RA-4 Bitcoin signed-message relay authentication (`\x18Bitcoin Signed Message:\n`)
-//! - Persistent `0o600` vault store (`ssp_vault.json`) for 2-of-2 pairing + PQ 1-of-1 & 2-of-2 vault records.
+//! - Persistent `0o600` pairing store (`ssp_vault.json`) with support for legacy Hash Vault records.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,7 +117,7 @@ pub fn has_populated_state(data_dir: &Path) -> bool {
     }
 }
 
-/// If `ssp_vault.json` exists on disk with no received pairing keys or migrated PQ vaults,
+/// If `ssp_vault.json` exists on disk with no received pairing keys or legacy Hash Vault data,
 /// realigns its seed to the wallet's restored HD seed (preserving `relay_url`). Funded/paired
 /// SSP states are never overwritten.
 pub fn reset_empty_ssp_vault_for_hd_restore(
@@ -905,13 +905,16 @@ impl SspVaultState {
         Err("failed to allocate unique timestamped SSP vault backup filename".to_string())
     }
 
-    /// Returns `true` if any remote co-signer xpub/identity or migrated PQ vault is stored (N6).
+    /// Protect paired keys and legacy Hash Vault data from automatic seed replacement.
+    /// A derivation index can be the only remaining sign that this seed was used.
     pub fn has_any_pairing_data(&self) -> bool {
         self.key_btc_xpub.is_some()
             || self.key_flux_xpub.is_some()
             || self.wk_identity.is_some()
             || self.wk_witness_script_hex.is_some()
             || !self.pq_vaults.is_empty()
+            || self.next_pq_single_index != 0
+            || self.next_pq_multisig_index != 0
     }
 
     pub fn is_paired_identity(&self) -> bool {

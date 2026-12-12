@@ -1,10 +1,16 @@
 use super::*;
+use crate::rpc::tests::legacy_vaults::{legacy_hash_vault, recover_different_seed};
+use crate::ssp::PqVaultRecord;
 use crate::tests::{build_coinbase_tx, connect_regtest_block};
 use fluxd_chainstate::flatfiles::FlatFileStore;
 use fluxd_chainstate::index_readiness::IndexCoverage;
 use fluxd_chainstate::state::ChainStateOptions;
 use fluxd_storage::memory::MemoryStore;
 use fluxd_storage::Column;
+
+fn hash_script(vault: &PqVaultRecord) -> Vec<u8> {
+    crate::pq_vault::pq_vault_script_pubkey(&bytes_from_hex(&vault.redeem_script_hex).unwrap())
+}
 
 pub(super) struct Fixture {
     pub(super) chain: ChainState<MemoryStore>,
@@ -76,22 +82,14 @@ impl Fixture {
         self.chain.commit_batch(batch).unwrap();
     }
 
-    fn fund(&self, vault: &Value) {
-        self.mine(
-            bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap(),
-            vec![],
-        );
+    fn fund(&self, script: Vec<u8>) {
+        self.mine(script, vec![]);
         self.advance(COINBASE_MATURITY - 1);
     }
 
-    fn hash_vault(&self, multisig: bool) -> Value {
-        let vault = if multisig {
-            rpc_createpqmultisigvault(&self.wallet, vec![], &self.params)
-        } else {
-            rpc_createpqvault(&self.wallet, vec![], &self.params)
-        }
-        .unwrap();
-        self.fund(&vault);
+    fn hash_vault(&self, multisig: bool) -> PqVaultRecord {
+        let vault = legacy_hash_vault(&self.wallet, self.params.network, multisig);
+        self.fund(hash_script(&vault));
         vault
     }
 
@@ -100,7 +98,7 @@ impl Fixture {
         self.sweep_record(&store.vaults[0], fee)
     }
 
-    fn sweep_record(&self, record: &crate::ssp::PqVaultRecord, fee: i64) -> Transaction {
+    fn sweep_record(&self, record: &PqVaultRecord, fee: i64) -> Transaction {
         let outcome = sweep_pq_vault_record(
             &self.chain,
             &self.mp,
@@ -157,7 +155,7 @@ impl Fixture {
             &self.params,
         )
         .unwrap();
-        self.fund(&vault);
+        self.fund(bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap());
         vault
     }
 
@@ -243,6 +241,143 @@ fn assert_confirmed(row: &Value, txid: Hash256, height: i32, block: Hash256) {
 }
 
 #[test]
+fn encrypted_ssp_only_deposits_migrate_on_signing_and_retain_disclosure() {
+    use crate::ssp::SspVaultState;
+    for multisig in [false, true] {
+        let f = Fixture::new(ChainStateOptions::standard());
+        let dir = f.dir.path();
+        let seed = [0x45; 32];
+        let mut legacy = PqVaultStore::from_seed(&seed).unwrap();
+        let mut ssp = SspVaultState::from_seed(&seed, None).unwrap();
+        if multisig {
+            legacy
+                .allocate_deterministic_multisig(f.params.network, 1)
+                .unwrap();
+        } else {
+            legacy
+                .allocate_deterministic_single(f.params.network, 1)
+                .unwrap();
+        }
+        legacy.vaults[0].archived = true;
+        let record = &legacy.vaults[0];
+        let script = hash_script(record);
+        f.fund(script.clone());
+        ssp.next_pq_single_index = legacy.next_single_index;
+        ssp.next_pq_multisig_index = legacy.next_multisig_index;
+        ssp.pq_vaults.push(record.clone());
+        ssp.save_with_wallet(dir, &f.wallet.lock().unwrap())
+            .unwrap();
+        rpc_encryptwallet(&f.wallet, vec![json!("legacy-ssp-passphrase")]).unwrap();
+
+        let ssp_path = SspVaultState::path_for(dir);
+        let sealed = fs::read(&ssp_path).unwrap();
+        let view = PqVaultStore::load_readonly(dir).unwrap().unwrap();
+        assert!(view.is_sealed());
+        let row = f.hash_row();
+        assert_eq!(row["address"], record.address);
+        assert_eq!(row["archived"], true);
+        assert_eq!(row["utxos"], 1);
+        assert_eq!(
+            rpc_getpqseed(&f.wallet, vec![]).unwrap_err().code,
+            RPC_WALLET_UNLOCK_NEEDED
+        );
+        f.wallet
+            .lock()
+            .unwrap()
+            .walletpassphrase("legacy-ssp-passphrase", 600)
+            .unwrap();
+        let backup = rpc_getpqseed(&f.wallet, vec![]).unwrap();
+        assert!(backup["masterSeedHex"] == legacy.master_seed_hex);
+        assert_eq!(backup["vaultFile"], ssp_path.display().to_string());
+        assert!(fs::read(&ssp_path).unwrap() == sealed);
+        assert!(!PqVaultStore::path_for(dir).exists());
+
+        let txid = if multisig {
+            let (op, coin) = f
+                .chain
+                .scan_utxos_for_scripts(&[script])
+                .unwrap()
+                .pop()
+                .unwrap();
+            let signed = rpc_spendpqmultisigvault(
+                &f.chain,
+                &f.mp,
+                &MempoolPolicy::standard(1000, true),
+                &MempoolMetrics::default(),
+                &Mutex::new(FeeEstimator::new(1000)),
+                &ValidationFlags::default(),
+                &f.wallet,
+                vec![
+                    json!(hash256_to_hex(&op.hash)),
+                    json!(op.index),
+                    json!(f.dest),
+                    amount_to_value(coin.value - 10_000),
+                    json!(record.preimages_hex[0]),
+                    json!(record.preimages_hex[1]),
+                    json!(record.redeem_script_hex),
+                ],
+                &f.params,
+                &broadcast::channel(8).0,
+            )
+            .unwrap();
+            assert_eq!(signed["broadcast"], false);
+            signed["txid"].as_str().unwrap().to_owned()
+        } else {
+            // The reviewed record still carries SSP ciphertext.
+            let tx = f.sweep_record(&view.vaults[0], 10_000);
+            hash256_to_hex(&tx.txid().unwrap())
+        };
+        let stored = PqVaultStore::load(dir).unwrap().unwrap();
+        assert!(stored.is_sealed() && !stored.has_unsealed_secrets());
+        assert!(stored.spends[&record.address].preimage_exposed);
+        assert_eq!(
+            stored.spends[&record.address].attempted_txid.as_deref(),
+            Some(txid.as_str())
+        );
+        let _pq = crate::pq_vault::pq_vault_lock().lock().unwrap();
+        let _ssp = crate::ssp::ssp_vault_lock().lock().unwrap();
+        let guard = f.wallet.lock().unwrap();
+        let migrated = PqVaultStore::load_for_backup_with_wallet(dir, &guard)
+            .unwrap()
+            .unwrap();
+        assert!(migrated.master_seed_hex == legacy.master_seed_hex);
+        assert!(migrated.vaults[0].preimages_hex == record.preimages_hex);
+        let remaining = SspVaultState::load_unsealed_with_wallet(dir, &guard)
+            .unwrap()
+            .unwrap();
+        assert!(remaining.pq_vaults.is_empty());
+        assert!(remaining.master_seed_hex == ssp.master_seed_hex);
+    }
+}
+
+#[test]
+fn recovery_finds_a_legacy_hd_deposit_without_a_local_sidecar() {
+    let f = Fixture::new(ChainStateOptions::standard());
+    let seed = f
+        .wallet
+        .lock()
+        .unwrap()
+        .derive_hd_pq_master_seed()
+        .unwrap()
+        .unwrap();
+    let (vault, _) =
+        crate::pq_vault::derive_pq_single_vault(seed.as_ref(), 0, f.params.network).unwrap();
+    f.fund(vault.script_pubkey.clone());
+    assert!(!PqVaultStore::path_for(f.dir.path()).exists());
+    let result =
+        recover_pq_vaults_from_seed(&f.chain, &f.mp, &f.wallet, None, 2, 0, f.params.network)
+            .unwrap();
+    assert_eq!(result.funded_count, 1);
+    assert_eq!(result.vaults[0].address, vault.address);
+    let saved = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    assert!(saved.master_seed_hex == hex_bytes(seed.as_ref()));
+    assert_eq!(
+        saved.hd_fingerprint_hex,
+        f.wallet.lock().unwrap().hd_fingerprint_hex()
+    );
+}
+
+#[test]
 fn late_first_reconcile_confirms_sweep_without_indexes() {
     for delay in [0, 40] {
         let f = Fixture::new(ChainStateOptions::standard());
@@ -273,7 +408,7 @@ fn unreadable_anchor_then_65_blocks_reconfirms() {
     assert_confirmed(&f.hash_row(), id, height, block);
     // Remove the new signing hint to exercise pre-upgrade records too.
     let mut sidecar = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
-    let address = vault["address"].as_str().unwrap();
+    let address = vault.address.as_str();
     sidecar.spends.get_mut(address).unwrap().attempt_height = None;
     sidecar.vaults[0].archived = false;
     sidecar.save(f.dir.path()).unwrap();
@@ -404,14 +539,15 @@ fn hash_conflict_disconnect_replacement_and_refunding_without_indexes() {
     assert_eq!(status["pqArchivedCount"], 0);
     assert_eq!(status["pqVaults"][0]["archived"], false);
     assert_unconfirmed(&f.hash_row());
-    assert!(rotate_pq_seed_guarded(&f.chain, &f.mp, &f.wallet, f.params.network, false).is_err());
+    assert!(
+        recover_different_seed(&f.chain, &f.mp, &f.wallet, f.params.network)
+            .unwrap_err()
+            .contains("vaults still hold")
+    );
     let block = f.mine(vec![], vec![b]);
     assert_confirmed(&f.hash_row(), bid, f.height(), block);
     // Even an immature fresh deposit prevents automatic archival.
-    let deposit = f.mine(
-        bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap(),
-        vec![],
-    );
+    let deposit = f.mine(hash_script(&vault), vec![]);
     assert_unconfirmed(&f.hash_row());
     f.disconnect(deposit);
     assert_confirmed(&f.hash_row(), bid, f.height(), block);
@@ -562,8 +698,8 @@ fn legacy_txid_only_requires_exact_match_and_history_lookup_is_bounded() {
 fn partial_export_exposes_preimage_and_split_conflicts_do_not_prove_a_sweep() {
     let f = Fixture::new(ChainStateOptions::full());
     let vault = f.hash_vault(false);
-    f.fund(&vault);
-    let script = bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap();
+    let script = hash_script(&vault);
+    f.fund(script.clone());
     let coins = f.chain.scan_utxos_for_scripts(&[script]).unwrap();
     assert_eq!(coins.len(), 2);
     let mut splits = Vec::new();
@@ -581,8 +717,8 @@ fn partial_export_exposes_preimage_and_split_conflicts_do_not_prove_a_sweep() {
                 json!(op.index),
                 json!(f.dest),
                 amount_to_value(coin.value - 10_000),
-                vault["preimage"].clone(),
-                vault["redeemScript"].clone(),
+                json!(vault.preimages_hex[0]),
+                json!(vault.redeem_script_hex),
                 json!(0.0001),
                 json!(false),
                 json!(true),
@@ -620,11 +756,8 @@ fn partial_export_exposes_preimage_and_split_conflicts_do_not_prove_a_sweep() {
 #[test]
 fn recovery_does_not_archive_an_immature_deposit_or_a_mempool_spend() {
     let f = Fixture::new(ChainStateOptions::full());
-    let vault = rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap();
-    f.mine(
-        bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap(),
-        vec![],
-    );
+    let vault = legacy_hash_vault(&f.wallet, f.params.network, false);
+    f.mine(hash_script(&vault), vec![]);
     let recover = || {
         recover_pq_vaults_from_seed(&f.chain, &f.mp, &f.wallet, None, 2, 0, f.params.network)
             .unwrap();
@@ -640,7 +773,11 @@ fn recovery_does_not_archive_an_immature_deposit_or_a_mempool_spend() {
     let row = f.hash_row();
     assert_unconfirmed(&row);
     assert_eq!(row["pendingSpendTxid"], hash256_to_hex(&tx.txid().unwrap()));
-    assert!(rotate_pq_seed_guarded(&f.chain, &f.mp, &f.wallet, f.params.network, false).is_err());
+    assert!(
+        recover_different_seed(&f.chain, &f.mp, &f.wallet, f.params.network)
+            .unwrap_err()
+            .contains("vaults still hold")
+    );
     let id = tx.txid().unwrap();
     let block = f.mine(vec![], vec![tx]);
     let mut seed_only = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
@@ -792,8 +929,8 @@ fn external_branch_spend_alarms_after_undo_expiry_without_indexes() {
 #[test]
 fn seed_recovery_marks_exposure_when_history_exceeds_scan_bound() {
     let f = Fixture::new(ChainStateOptions::full());
-    let vault = rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap();
-    let script = bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap();
+    let vault = legacy_hash_vault(&f.wallet, f.params.network, false);
+    let script = hash_script(&vault);
     let mut coinbase = build_coinbase_tx(1, &f.params, script);
     let mut output = coinbase.vout.remove(0);
     let deposits = 2 * MAX_SWEEP_INPUTS + 1;
@@ -813,9 +950,7 @@ fn seed_recovery_marks_exposure_when_history_exceeds_scan_bound() {
     assert_unconfirmed(&row);
     assert_eq!(row["exposureUnknown"], false);
     let recovered = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
-    assert!(recovered.spends[vault["address"].as_str().unwrap()]
-        .attempted_txid
-        .is_none());
+    assert!(recovered.spends[&vault.address].attempted_txid.is_none());
 }
 
 fn exceed_address_history_budget(f: &Fixture, script: Vec<u8>) {
@@ -832,15 +967,15 @@ fn exceed_address_history_budget(f: &Fixture, script: Vec<u8>) {
 fn limited_history_rotates_to_a_deferred_spend_and_retains_its_proof_hint() {
     let f = Fixture::new(ChainStateOptions::full());
     let mut vaults = [
-        rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap(),
-        rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap(),
+        legacy_hash_vault(&f.wallet, f.params.network, false),
+        legacy_hash_vault(&f.wallet, f.params.network, false),
     ];
     // The planner visits scripts in byte order. Make the earlier one exceed
     // the budget so the later one must be reached on the second request.
-    vaults.sort_by_key(|v| bytes_from_hex(v["scriptPubKey"].as_str().unwrap()).unwrap());
+    vaults.sort_by_key(hash_script);
     let [busy, later] = vaults;
-    let address = later["address"].as_str().unwrap();
-    f.fund(&later);
+    let address = later.address.as_str();
+    f.fund(hash_script(&later));
     let sidecar = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
     let record = sidecar
         .vaults
@@ -864,15 +999,12 @@ fn limited_history_rotates_to_a_deferred_spend_and_retains_its_proof_hint() {
     };
     assert_confirmed(&read(), txid, height, block);
     f.advance(65);
-    exceed_address_history_budget(
-        &f,
-        bytes_from_hex(busy["scriptPubKey"].as_str().unwrap()).unwrap(),
-    );
+    exceed_address_history_budget(&f, hash_script(&busy));
     let mut sidecar = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
     // A legacy attempt without input details must use address history.
     sidecar
         .spends
-        .entry(busy["address"].as_str().unwrap().into())
+        .entry(busy.address.clone())
         .or_default()
         .attempted_txid = Some(hash256_to_hex(&[19; 32]));
     sidecar.save(f.dir.path()).unwrap();
@@ -917,8 +1049,8 @@ fn limited_history_alarms_still_report_recent_openings() {
 #[test]
 fn seed_recovery_reports_unknown_when_even_the_disclosure_scan_is_exhausted() {
     let f = Fixture::new(ChainStateOptions::full());
-    let vault = rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap();
-    let script = bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap();
+    let vault = legacy_hash_vault(&f.wallet, f.params.network, false);
+    let script = hash_script(&vault);
     exceed_address_history_budget(&f, script);
     let summary = rpc_recoverpqvaults(
         &f.chain,
@@ -1001,9 +1133,7 @@ fn clean_unindexed_recovery_without_a_count_warns_and_retains_no_unused_addresse
         assert_eq!(summary["vaults"], json!([]));
         let warning = summary["warning"].as_str().unwrap();
         assert!(warning.contains("addressindex") && warning.contains("force_count"));
-        let disk = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
-        assert_eq!((disk.next_single_index, disk.next_multisig_index), (0, 0));
-        assert!(disk.vaults.is_empty() && disk.spends.is_empty());
+        assert!(!PqVaultStore::path_for(f.dir.path()).exists());
     }
 }
 

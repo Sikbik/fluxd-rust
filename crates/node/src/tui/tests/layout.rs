@@ -213,9 +213,9 @@ fn node_shortcut_and_empty_wallet_actions_work_in_compact_layout() {
     h.state.set_wallet_mode(WalletMode::SspMultisig);
     let text = h.render(80, 24);
     assert!(text.contains("Initialize (n)") && !text.contains("Sync (N)"));
-    h.state.set_wallet_mode(WalletMode::PqVault);
+    h.state.set_wallet_mode(WalletMode::Timelock);
     let text = h.render(80, 24);
-    assert!(text.contains("Choose a vault") && !text.contains("Sweep (x)"));
+    assert!(text.contains("No timelocked vaults yet.") && !text.contains("Sweep (x)"));
 }
 
 #[test]

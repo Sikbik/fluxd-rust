@@ -8,6 +8,7 @@ mod navigation;
 mod overview;
 mod telemetry;
 mod vault_refresh;
+mod vaults;
 mod wallet_home;
 mod wallet_refresh;
 
@@ -127,7 +128,7 @@ const NA: &str = "-";
 const SSP_PUBLIC_RELAY_HOST: &str = "relay.sspwallet.io";
 const WALLET_MODE_STANDARD: &str = "Standard (t/z)";
 const WALLET_MODE_SSP: &str = "2-of-2 Mobile Multisig (SSP-Compatible)";
-const WALLET_MODE_PQ: &str = "Hash Vaults";
+const WALLET_MODE_TIMELOCK: &str = "Timelocked Vaults";
 const WALLET_MODE_FLUXNODES: &str = "FluxNodes & PA";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,7 +187,7 @@ const HEADER_TABS: &[(Screen, &str, &str)] = &[
 enum WalletMode {
     Standard,
     SspMultisig,
-    PqVault,
+    Timelock,
     FluxNodes,
 }
 
@@ -194,15 +195,15 @@ impl WalletMode {
     const ALL: [WalletMode; 4] = [
         WalletMode::Standard,
         WalletMode::SspMultisig,
-        WalletMode::PqVault,
+        WalletMode::Timelock,
         WalletMode::FluxNodes,
     ];
 
     fn next(self) -> Self {
         match self {
             WalletMode::Standard => WalletMode::SspMultisig,
-            WalletMode::SspMultisig => WalletMode::PqVault,
-            WalletMode::PqVault => WalletMode::FluxNodes,
+            WalletMode::SspMultisig => WalletMode::Timelock,
+            WalletMode::Timelock => WalletMode::FluxNodes,
             WalletMode::FluxNodes => WalletMode::Standard,
         }
     }
@@ -211,8 +212,8 @@ impl WalletMode {
         match self {
             WalletMode::Standard => WalletMode::FluxNodes,
             WalletMode::SspMultisig => WalletMode::Standard,
-            WalletMode::PqVault => WalletMode::SspMultisig,
-            WalletMode::FluxNodes => WalletMode::PqVault,
+            WalletMode::Timelock => WalletMode::SspMultisig,
+            WalletMode::FluxNodes => WalletMode::Timelock,
         }
     }
 
@@ -221,7 +222,7 @@ impl WalletMode {
         match self {
             WalletMode::Standard => WALLET_MODE_STANDARD,
             WalletMode::SspMultisig => WALLET_MODE_SSP,
-            WalletMode::PqVault => WALLET_MODE_PQ,
+            WalletMode::Timelock => WALLET_MODE_TIMELOCK,
             WalletMode::FluxNodes => WALLET_MODE_FLUXNODES,
         }
     }
@@ -231,7 +232,7 @@ impl WalletMode {
         match self {
             WalletMode::Standard => "Standard",
             WalletMode::SspMultisig => "SSP 2-of-2",
-            WalletMode::PqVault => "Hash Vaults",
+            WalletMode::Timelock => "Timelocks",
             WalletMode::FluxNodes => "Nodes & PA",
         }
     }
@@ -895,7 +896,7 @@ enum CommandAction {
     WalletToggleQr,
     WalletToggleCoinControl,
     WalletOpenTxSimulate,
-    WalletTogglePqTimelock,
+    WalletShowTimelocks,
     WalletOpenFluxNodes,
     OpenLocalExplorer,
     LogsClear,
@@ -1007,10 +1008,10 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/timelock",
         aliases: &["/tl", "/inherit", "/clawback"],
-        description: "Time-Locked Vaults & alarms",
+        description: "Timelocked Vaults & alarms",
         category: "Wallet",
         quick: false,
-        action: CommandAction::WalletTogglePqTimelock,
+        action: CommandAction::WalletShowTimelocks,
     },
     CommandSpec {
         command: "/nodes",
@@ -2064,9 +2065,6 @@ enum UiButtonAction {
     WalletHdSeedReveal,
     WalletHdSeedHide,
     WalletHdSeedStartVerify,
-    WalletAlignPqToHd,
-    WalletConfirmAlignPqToHd,
-    WalletCancelAlignPqToHd,
     WalletAlignSspToHd,
     WalletConfirmAlignSspToHd,
     WalletCancelAlignSspToHd,
@@ -2075,7 +2073,7 @@ enum UiButtonAction {
     HdRestoreWordCount(u8),
     HdRestorePickSuggestion(u8),
     WalletOpenBackupFile,
-    PqToggleTimelock,
+    ToggleLegacyVaults,
     PqSelectTimelockVault(usize),
     /// Index into `TuiState::wallet_utxos`.
     WalletSelectUtxo(usize),
@@ -2094,15 +2092,10 @@ enum UiButtonAction {
     SspToggleRelay,
     SspCycleQr,
     SspSelectAddress(usize),
-    PqNewSingle,
-    PqNewMultisig,
     PqOpenSweep,
     PqOpenSeed,
     PqSeedReveal,
     PqSeedHide,
-    PqSeedPromptRotate,
-    PqSeedConfirmRotate,
-    PqSeedCancelRotate,
     PqSeedClose,
     PqOpenRecover,
     PqToggleArchive,
@@ -2812,20 +2805,8 @@ fn execute_ui_click(
                 Some("24-word wallet seed hidden and scrubbed from view.".to_string());
         }
         UiButtonAction::WalletHdSeedStartVerify => tui_hd_start_verify(state),
-        UiButtonAction::WalletAlignPqToHd => {
-            state.pq_align_confirm = true;
-            state.ssp_align_confirm = false;
-            state.pq_seed_confirm_rotate = false;
-            state.wallet_status = None;
-        }
-        UiButtonAction::WalletConfirmAlignPqToHd => tui_align_pq_to_hd(state, wallet_ops),
-        UiButtonAction::WalletCancelAlignPqToHd => {
-            state.pq_align_confirm = false;
-            state.wallet_status = None;
-        }
         UiButtonAction::WalletAlignSspToHd => {
             state.ssp_align_confirm = true;
-            state.pq_align_confirm = false;
             state.wallet_status = None;
         }
         UiButtonAction::WalletConfirmAlignSspToHd => tui_align_ssp_to_hd(state, wallet_ops),
@@ -2856,15 +2837,7 @@ fn execute_ui_click(
             state.wallet_import_key_form.focus = WalletImportKeyField::ConfirmAck;
             state.wallet_status = None;
         }
-        UiButtonAction::PqToggleTimelock => {
-            state.set_screen(Screen::Wallet);
-            state.set_wallet_mode(WalletMode::PqVault);
-            state.pq_timelock_open = !state.pq_timelock_open;
-            state.wallet_force_refresh = true;
-            if state.pq_timelock_open {
-                state.refresh_timelock_snapshot(wallet_ops);
-            }
-        }
+        UiButtonAction::ToggleLegacyVaults => state.toggle_legacy_vaults(),
         UiButtonAction::PqSelectTimelockVault(index) => {
             if let Some(row) = state.pq_timelock_snapshot.rows.get(index) {
                 state.pq_timelock_selected = index;
@@ -2887,7 +2860,12 @@ fn execute_ui_click(
             }
         }
         UiButtonAction::WalletCopyReceiveAddress => {
-            if !state.privacy_mode && !state.is_remote && state.wallet_mode == WalletMode::Standard
+            if !state.privacy_mode
+                && !state.is_remote
+                && matches!(
+                    state.wallet_mode,
+                    WalletMode::Standard | WalletMode::Timelock
+                )
             {
                 if let Some((label, address)) = state.active_wallet_qr_payload() {
                     copy_feedback(state, &address, &label);
@@ -2943,8 +2921,6 @@ fn execute_ui_click(
                 }
             }
         }
-        UiButtonAction::PqNewSingle => tui_pq_create_single(state, wallet_ops),
-        UiButtonAction::PqNewMultisig => tui_pq_create_multisig(state, wallet_ops),
         UiButtonAction::PqOpenSweep => tui_pq_open_sweep_modal(state),
         UiButtonAction::PqOpenSeed => tui_pq_open_seed_modal(state, wallet_ops),
         UiButtonAction::PqSeedReveal => {
@@ -2952,15 +2928,10 @@ fn execute_ui_click(
         }
         UiButtonAction::PqSeedHide => {
             state.pq_seed_revealed = false;
-            state.pq_seed_confirm_rotate = false;
             state.reseal_pq_vault_if_encrypted();
         }
-        UiButtonAction::PqSeedPromptRotate => state.pq_seed_confirm_rotate = true,
-        UiButtonAction::PqSeedConfirmRotate => tui_pq_rotate_seed(state, wallet_ops),
-        UiButtonAction::PqSeedCancelRotate => state.pq_seed_confirm_rotate = false,
         UiButtonAction::PqSeedClose => {
             state.pq_seed_revealed = false;
-            state.pq_seed_confirm_rotate = false;
             state.reseal_pq_vault_if_encrypted();
             state.wallet_modal = None;
         }
@@ -2968,25 +2939,8 @@ fn execute_ui_click(
         UiButtonAction::PqToggleArchive => tui_pq_toggle_archive(state, wallet_ops),
         UiButtonAction::PqToggleShowArchived => toggle_pq_show_archived(state),
         UiButtonAction::PqSelectVault(position) => {
-            let visible = state.visible_pq_vault_indices();
-            if let Some(&real_idx) = visible.get(position) {
+            if state.showing_legacy_vaults() && position < state.visible_pq_vault_indices().len() {
                 state.pq_selected = position;
-                let record = state
-                    .pq_vault
-                    .as_ref()
-                    .and_then(|store| store.vaults.get(real_idx))
-                    .map(|rec| (rec.address.clone(), rec.archived));
-                if let Some((address, archived)) = record {
-                    if archived {
-                        state.wallet_status = Some(
-                            "Archived / spent hash vault: do not reuse this address!".to_string(),
-                        );
-                    } else if link_click {
-                        explorer_feedback(state, &explorer_address_url(&address));
-                    } else {
-                        copy_feedback(state, &address, "Hash vault address");
-                    }
-                }
             }
         }
         UiButtonAction::FluxnodeSelect(index) => {
@@ -3458,7 +3412,7 @@ fn run_command(
             match state.wallet_mode {
                 WalletMode::Standard => open_send_modal(state),
                 WalletMode::SspMultisig => tui_ssp_open_send_modal(state),
-                WalletMode::PqVault => tui_pq_open_sweep_modal(state),
+                WalletMode::Timelock => tui_pq_open_sweep_modal(state),
                 WalletMode::FluxNodes => {
                     state.set_wallet_mode(WalletMode::Standard);
                     open_send_modal(state);
@@ -3494,10 +3448,10 @@ fn run_command(
             state.toggle_wallet_coin_control();
         }
         CommandAction::WalletOpenTxSimulate => open_tx_simulate_modal(state),
-        CommandAction::WalletTogglePqTimelock => {
+        CommandAction::WalletShowTimelocks => {
             state.set_screen(Screen::Wallet);
-            state.set_wallet_mode(WalletMode::PqVault);
-            state.pq_timelock_open = true;
+            state.set_wallet_mode(WalletMode::Timelock);
+            state.legacy_vaults_open = false;
             state.wallet_force_refresh = true;
             state.refresh_timelock_snapshot(wallet_ops);
         }
@@ -3535,12 +3489,8 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
             tui_wallet_confirm_unlock_collateral(state, wallet_ops);
         }
         Some(WalletModal::PqSeed) => {
-            if state.pq_align_confirm {
-                tui_align_pq_to_hd(state, wallet_ops);
-            } else if !state.pq_seed_revealed {
+            if !state.pq_seed_revealed {
                 tui_pq_reveal_seed(state, wallet_ops);
-            } else if state.pq_seed_confirm_rotate {
-                tui_pq_rotate_seed(state, wallet_ops);
             }
         }
         Some(WalletModal::Encrypt) => submit_wallet_encrypt(state, wallet_ops),
@@ -3554,9 +3504,7 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
             let is_encrypted = state.wallet_encrypted == Some(true);
             let is_unlocked =
                 is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
-            if state.pq_align_confirm {
-                tui_align_pq_to_hd(state, wallet_ops);
-            } else if state.ssp_align_confirm {
+            if state.ssp_align_confirm {
                 tui_align_ssp_to_hd(state, wallet_ops);
             } else if state.hd_seed_challenge_indices.is_some() {
                 submit_hd_verify(state, wallet_ops);
@@ -6111,7 +6059,7 @@ fn parse_flux_zatoshis(raw: &str) -> Result<i64, String> {
     Ok(total)
 }
 
-fn tui_ensure_pq_vault(
+fn tui_load_legacy_backup(
     state: &mut TuiState,
     wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) -> Result<(), String> {
@@ -6129,176 +6077,50 @@ fn tui_ensure_pq_vault(
         .lock()
         .map_err(|_| "wallet lock poisoned".to_string())?;
     guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-    let store = crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
+    let store =
+        crate::pq_vault::PqVaultStore::load_for_backup_with_wallet(&state.data_dir, &guard)?
+            .ok_or_else(|| "No legacy Hash Vault backup was found.".to_string())?;
     state.pq_vault = Some(store);
-    // Keep in-memory ssp_vault synced if legacy PQ vaults were migrated out of ssp_vault.json.
-    if let Ok(loaded_ssp) = crate::ssp::SspVaultState::load(&state.data_dir) {
-        state.ssp_vault = loaded_ssp;
-    }
     Ok(())
 }
 
 fn tui_pq_reveal_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if !state.showing_legacy_vaults() {
+        return;
+    }
     if state.privacy_mode {
         state.pq_seed_revealed = false;
-        state.pq_seed_confirm_rotate = false;
         state.wallet_status = Some(
             "Privacy Mode is active: press Shift+P to disable before revealing hash vault seed."
                 .to_string(),
         );
         return;
     }
-    if let Err(err) = tui_ensure_pq_vault(state, wallet_ops) {
+    if let Err(err) = tui_load_legacy_backup(state, wallet_ops) {
         state.pq_seed_revealed = false;
-        state.pq_seed_confirm_rotate = false;
         state.wallet_status = Some(format!("Cannot reveal hash vault seed: {err}"));
         return;
     }
     if state.pq_vault.as_ref().is_none_or(|s| s.is_sealed()) {
         state.pq_seed_revealed = false;
-        state.pq_seed_confirm_rotate = false;
         state.wallet_status = Some(
             "Wallet is locked: unlock wallet before revealing hash vault backup seed.".to_string(),
         );
         return;
     }
     state.pq_seed_revealed = true;
-    state.pq_seed_confirm_rotate = false;
-}
-
-fn tui_pq_create_single(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    if state.is_remote {
-        state.wallet_status = Some(
-            "Remote attach mode: hash vault creation requires an in-process TUI or RPC."
-                .to_string(),
-        );
-        return;
-    }
-    let Some(ops) = wallet_ops else {
-        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
-        return;
-    };
-    let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
-        Ok(lock) => lock,
-        Err(_) => {
-            state.wallet_status = Some("Hash vault lock poisoned.".to_string());
-            return;
-        }
-    };
-    let _ssp_lock = match crate::ssp::ssp_vault_lock().lock() {
-        Ok(lock) => lock,
-        Err(_) => {
-            state.wallet_status = Some("2-of-2 vault lock poisoned.".to_string());
-            return;
-        }
-    };
-    let result = (|| -> Result<(Option<crate::pq_vault::PqVaultStore>, String, u32), String> {
-        let mut guard = ops
-            .wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?;
-        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-        let mut store =
-            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
-        let (vault, rec) = store.allocate_deterministic_single(state.network, unix_seconds())?;
-        store.save_with_wallet(&state.data_dir, &guard)?;
-        let _ = guard.import_redeem_script(vault.redeem_script.clone());
-        let cached = if guard.is_encrypted() {
-            crate::pq_vault::PqVaultStore::load_readonly(&state.data_dir)?.filter(|s| s.is_sealed())
-        } else {
-            Some(store)
-        };
-        Ok((
-            cached,
-            vault.address.clone(),
-            rec.derivation_index.unwrap_or(0),
-        ))
-    })();
-    match result {
-        Ok((store, address, idx)) => {
-            state.pq_vault = store;
-            state.select_pq_vault_by_address(&address);
-            state.wallet_status = Some(format!(
-                "Created Deterministic 1-of-1 Hash Vault (Seed #{idx}): {address}"
-            ));
-            state.wallet_force_refresh = true;
-        }
-        Err(err) => {
-            state.wallet_status = Some(format!("Hash vault failed: {err}"));
-        }
-    }
-}
-
-fn tui_pq_create_multisig(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    if state.is_remote {
-        state.wallet_status = Some(
-            "Remote attach mode: hash vault creation requires an in-process TUI or RPC."
-                .to_string(),
-        );
-        return;
-    }
-    let Some(ops) = wallet_ops else {
-        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
-        return;
-    };
-    let _pq_lock = match crate::pq_vault::pq_vault_lock().lock() {
-        Ok(lock) => lock,
-        Err(_) => {
-            state.wallet_status = Some("Hash vault lock poisoned.".to_string());
-            return;
-        }
-    };
-    let _ssp_lock = match crate::ssp::ssp_vault_lock().lock() {
-        Ok(lock) => lock,
-        Err(_) => {
-            state.wallet_status = Some("2-of-2 vault lock poisoned.".to_string());
-            return;
-        }
-    };
-    let result = (|| -> Result<(Option<crate::pq_vault::PqVaultStore>, String, u32), String> {
-        let mut guard = ops
-            .wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?;
-        guard.require_unlocked_mut().map_err(|e| e.to_string())?;
-        let mut store =
-            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
-        let (vault, rec) = store.allocate_deterministic_multisig(state.network, unix_seconds())?;
-        store.save_with_wallet(&state.data_dir, &guard)?;
-        let _ = guard.import_redeem_script(vault.redeem_script.clone());
-        let cached = if guard.is_encrypted() {
-            crate::pq_vault::PqVaultStore::load_readonly(&state.data_dir)?.filter(|s| s.is_sealed())
-        } else {
-            Some(store)
-        };
-        Ok((
-            cached,
-            vault.address.clone(),
-            rec.derivation_index.unwrap_or(0),
-        ))
-    })();
-    match result {
-        Ok((store, address, idx)) => {
-            state.pq_vault = store;
-            state.select_pq_vault_by_address(&address);
-            state.wallet_status = Some(format!(
-                "Created Deterministic 2-of-2 Hash Vault (Seed #{idx}): {address}"
-            ));
-            state.wallet_force_refresh = true;
-        }
-        Err(err) => {
-            state.wallet_status = Some(format!("2-of-2 hash vault failed: {err}"));
-        }
-    }
 }
 
 fn tui_pq_open_seed_modal(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if !state.showing_legacy_vaults() {
+        return;
+    }
     if state.is_remote {
         state.wallet_status =
             Some("Remote attach mode: hash vault seed backup requires local TUI.".to_string());
         return;
     }
-    if let Err(err) = tui_ensure_pq_vault(state, wallet_ops) {
+    if let Err(err) = tui_load_legacy_backup(state, wallet_ops) {
         state.wallet_status = Some(format!("Failed to open hash vault seed store: {err}"));
         return;
     }
@@ -6306,51 +6128,14 @@ fn tui_pq_open_seed_modal(state: &mut TuiState, wallet_ops: Option<&InProcessWal
     // the unsealed copy is loaded strictly on explicit reveal consent.
     state.reseal_pq_vault_if_encrypted();
     state.pq_seed_revealed = false;
-    state.pq_seed_confirm_rotate = false;
     state.wallet_status = None;
     state.wallet_modal = Some(WalletModal::PqSeed);
 }
 
-fn tui_pq_rotate_seed(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    if state.is_remote {
-        return;
-    }
-    let Some(ops) = wallet_ops else {
-        state.pq_seed_confirm_rotate = false;
-        state.wallet_status = Some(
-            "Hash vault seed rotation requires an active local wallet (use `fluxd-rust pq seed --new`)."
-                .to_string(),
-        );
-        return;
-    };
-    match crate::rpc::rotate_pq_seed_guarded(
-        ops.chainstate,
-        ops.mempool,
-        ops.wallet,
-        ops.chain_params.network,
-        false,
-    ) {
-        Ok((store, bak)) => {
-            state.pq_vault = Some(store);
-            state.pq_seed_confirm_rotate = false;
-            state.pq_seed_revealed = true;
-            state.clamp_pq_selection();
-            state.wallet_force_refresh = true;
-            state.wallet_status = Some(format!(
-                "✓ Generated a new 24-word hash vault seed (backup saved to {}).",
-                bak.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("pq_vault.json.bak")
-            ));
-        }
-        Err(err) => {
-            state.pq_seed_confirm_rotate = false;
-            state.wallet_status = Some(format!("Hash vault seed rotation blocked: {err}"));
-        }
-    }
-}
-
 fn tui_pq_open_recover_modal(state: &mut TuiState) {
+    if !state.showing_legacy_vaults() {
+        return;
+    }
     if state.is_remote {
         state.wallet_status =
             Some("Remote attach mode: hash vault seed recovery requires local TUI.".to_string());
@@ -6745,58 +6530,6 @@ fn step_unlock_timeout_preset(form: &mut WalletUnlockForm, delta: isize) {
     form.timeout_secs = UNLOCK_TIMEOUT_PRESETS[next].0.to_string();
 }
 
-fn tui_align_pq_to_hd(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    let Some(ops) = wallet_ops else {
-        state.pq_align_confirm = false;
-        state.wallet_status = Some(wallet_ops_unavailable(state.is_remote));
-        return;
-    };
-    match crate::rpc::align_pq_vault_to_hd_guarded(
-        ops.chainstate,
-        ops.mempool,
-        ops.wallet,
-        ops.chain_params.network,
-        false,
-    ) {
-        Ok((store, bak, archived_count)) => {
-            state.pq_vault = Some(store);
-            state.pq_align_confirm = false;
-            state.pq_seed_confirm_rotate = false;
-            state.clamp_pq_selection();
-            state.wallet_force_refresh = true;
-            if let Ok(_pq_lock) = crate::pq_vault::pq_vault_lock().lock() {
-                if let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() {
-                    if let Ok(guard) = ops.wallet.lock() {
-                        let active_fp = guard.hd_fingerprint_hex();
-                        state.wallet_sidecar_coverage =
-                            Some(crate::rpc::inspect_sidecar_seed_coverage(
-                                &guard.data_dir(),
-                                active_fp.as_deref(),
-                            ));
-                    }
-                }
-            }
-            let bak_note = bak
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(|n| format!(" (archived to {n})"))
-                .unwrap_or_default();
-            state.wallet_status = None;
-            state.toast(
-                ToastTone::Success,
-                format!(
-                    "Hash Vaults aligned to 24-word HD seed ({archived_count} empty vault(s) cleared{bak_note})."
-                ),
-            );
-        }
-        Err(err) => {
-            state.pq_align_confirm = false;
-            state.wallet_status = Some(format!("Cannot align hash vaults: {err}"));
-        }
-    }
-}
-
 fn open_ssp_seed_modal(state: &mut TuiState) {
     if !state.can_use_ssp() {
         state.wallet_status =
@@ -7090,13 +6823,16 @@ fn submit_wallet_backup(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
 }
 
 fn tui_pq_open_sweep_modal(state: &mut TuiState) {
+    if !state.showing_legacy_vaults() {
+        return;
+    }
     if state.is_remote {
         state.wallet_status =
             Some("Remote attach mode: hash vault sweep requires local TUI.".to_string());
         return;
     }
     let Some(rec) = state.selected_pq_vault().cloned() else {
-        state.wallet_status = Some("Create or select a hash vault first (press n).".to_string());
+        state.wallet_status = Some("Select an existing vault first.".to_string());
         return;
     };
     if rec.spent_txid.is_some() {
@@ -7131,6 +6867,9 @@ fn tui_pq_open_sweep_modal(state: &mut TuiState) {
 }
 
 fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if !state.showing_legacy_vaults() {
+        return;
+    }
     if state.is_remote {
         state.wallet_status = Some(
             "Remote attach mode: archiving hash vaults requires an in-process TUI or RPC."
@@ -7167,7 +6906,8 @@ fn tui_pq_toggle_archive(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             .map_err(|_| "wallet lock poisoned".to_string())?;
         guard.require_unlocked_mut().map_err(|e| e.to_string())?;
         let mut store =
-            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&state.data_dir, &guard)?;
+            crate::pq_vault::PqVaultStore::load_or_migrate_with_wallet(&state.data_dir, &guard)?
+                .ok_or_else(|| "No legacy vaults to archive.".to_string())?;
         let Some(rec) = store.vaults.iter_mut().find(|v| v.address == target_addr) else {
             return Err("selected hash vault no longer present on disk".to_string());
         };
@@ -9279,8 +9019,6 @@ struct TuiState {
     pq_balances: std::collections::HashMap<String, crate::rpc::PqVaultBalance>,
     pq_recover_seed_input: Zeroizing<String>,
     pq_seed_revealed: bool,
-    pq_seed_confirm_rotate: bool,
-    pq_align_confirm: bool,
     ssp_align_confirm: bool,
     wallet_hd_meta: Option<crate::hd_wallet::HdPublicMeta>,
     wallet_imported_keys: Option<usize>,
@@ -9333,8 +9071,8 @@ struct TuiState {
     privacy_mode: bool,
     /// Whether the private SSP 2-of-2 pairing QR & identity are explicitly revealed (`v`).
     ssp_pairing_qr_revealed: bool,
-    /// Sub-view inside `WalletMode::PqVault` showing Inheritance & Clawback timelock vaults.
-    pq_timelock_open: bool,
+    /// Recovery-only view for wallets with old Hash Vault records.
+    legacy_vaults_open: bool,
     pq_timelock_snapshot: crate::tui_features::TimelockSnapshot,
     pq_timelock_selected: usize,
     /// Consensus VM transaction dry-run simulator modal input and latest report.
@@ -9467,8 +9205,6 @@ impl TuiState {
             pq_balances: std::collections::HashMap::new(),
             pq_recover_seed_input: Zeroizing::new(String::new()),
             pq_seed_revealed: false,
-            pq_seed_confirm_rotate: false,
-            pq_align_confirm: false,
             ssp_align_confirm: false,
             wallet_hd_meta: None,
             wallet_imported_keys: None,
@@ -9516,7 +9252,7 @@ impl TuiState {
             onion_revealed: false,
             privacy_mode: false,
             ssp_pairing_qr_revealed: false,
-            pq_timelock_open: false,
+            legacy_vaults_open: false,
             pq_timelock_snapshot: crate::tui_features::TimelockSnapshot::default(),
             pq_timelock_selected: 0,
             tx_sim_hex_input: String::new(),
@@ -9698,8 +9434,6 @@ impl TuiState {
             Layer::Palette => self.close_palette(),
             Layer::Wallet(WalletModal::PqSeed) => {
                 self.pq_seed_revealed = false;
-                self.pq_seed_confirm_rotate = false;
-                self.pq_align_confirm = false;
                 self.reseal_pq_vault_if_encrypted();
                 self.wallet_modal = None;
             }
@@ -9826,7 +9560,6 @@ impl TuiState {
             self.onion_revealed = false;
             self.ssp_pairing_qr_revealed = false;
             self.pq_seed_revealed = false;
-            self.pq_seed_confirm_rotate = false;
             self.fluxnode_info_state.revealed = false;
             self.clear_hd_seed_reveal();
             if let Some(setup) = self.setup.as_mut() {
@@ -10208,7 +9941,6 @@ impl TuiState {
         self.hd_seed_words.zeroize();
         self.hd_seed_challenge_indices = None;
         self.hd_seed_verify_form.clear();
-        self.pq_align_confirm = false;
         self.ssp_align_confirm = false;
     }
 
@@ -10216,8 +9948,6 @@ impl TuiState {
     /// reveal flags when leaving the Wallet tab (L4).
     fn drop_unsealed_pq_vault(&mut self) {
         self.pq_seed_revealed = false;
-        self.pq_seed_confirm_rotate = false;
-        self.pq_align_confirm = false;
         self.ssp_align_confirm = false;
         self.pq_vault = None;
         self.ssp_vault = None;
@@ -10243,7 +9973,6 @@ impl TuiState {
     /// keeps only a sealed on-disk store so plaintext secrets are never retained while locked.
     fn reseal_pq_vault_on_lock(&mut self) {
         self.pq_seed_revealed = false;
-        self.pq_seed_confirm_rotate = false;
         self.pq_vault = None;
         if self.screen == Screen::Wallet && self.can_use_ssp() {
             if let Ok(Some(disk_store)) =
@@ -10309,14 +10038,14 @@ impl TuiState {
 
     fn set_wallet_mode(&mut self, mode: WalletMode) {
         address_details::close(self);
-        let leaving_pq = self.wallet_mode == WalletMode::PqVault && mode != WalletMode::PqVault;
+        let leaving_pq = self.wallet_mode == WalletMode::Timelock && mode != WalletMode::Timelock;
+        self.legacy_vaults_open = false;
         self.wallet_mode = mode;
         if mode != WalletMode::FluxNodes {
             self.managed_nodes_origin = None;
         }
         self.ssp_pairing_qr_revealed = false;
         self.pq_seed_revealed = false;
-        self.pq_seed_confirm_rotate = false;
         self.wallet_import_key_form.clear();
         self.fluxnode_setup_form.clear();
         self.fluxnode_info_state.clear();
@@ -10374,20 +10103,6 @@ impl TuiState {
         self.pq_vault.as_ref()?.vaults.get(idx)
     }
 
-    fn select_pq_vault_by_address(&mut self, address: &str) {
-        let visible = self.visible_pq_vault_indices();
-        if let Some(store) = self.pq_vault.as_ref() {
-            if let Some(pos) = visible
-                .iter()
-                .position(|&real_idx| store.vaults[real_idx].address == address)
-            {
-                self.pq_selected = pos;
-                return;
-            }
-        }
-        self.clamp_pq_selection();
-    }
-
     fn pq_balance_for(&self, address: &str) -> crate::rpc::PqVaultBalance {
         self.pq_balances.get(address).copied().unwrap_or_default()
     }
@@ -10418,7 +10133,7 @@ impl TuiState {
     }
 
     fn recheck_vault_qr(&mut self) {
-        if self.wallet_mode == WalletMode::PqVault
+        if self.wallet_mode == WalletMode::Timelock
             && self.wallet_qr_expanded
             && self.qr_frames.is_empty()
             && self.active_wallet_qr_payload() != self.qr_frozen
@@ -10536,35 +10251,29 @@ impl TuiState {
                     }
                 }
             }
-            WalletMode::PqVault if self.pq_timelock_open => {
+            WalletMode::Timelock if !self.showing_legacy_vaults() => {
                 let row = self
                     .pq_timelock_snapshot
                     .rows
                     .get(self.pq_timelock_selected)?;
-                if row.preimage_exposed || row.pending_spend || row.spent_txid.is_some() {
+                if row.expired
+                    || row.archived
+                    || row.preimage_exposed
+                    || row.pending_spend
+                    || row.verification_pending
+                    || row.active_alert.is_some()
+                    || row.spent_txid.is_some()
+                {
                     return None;
                 }
                 let kind_label = match row.kind {
                     crate::pq_timelock::PqTimelockVaultKind::Inheritance => "Inheritance",
                     crate::pq_timelock::PqTimelockVaultKind::Clawback => "Clawback",
                 };
-                let label = if row.expired {
-                    format!("Timelock {kind_label} (EXPIRED · DO NOT DEPOSIT)")
-                } else {
-                    format!("Timelock {kind_label}")
-                };
+                let label = format!("Timelock {kind_label}");
                 Some((label, row.address.clone()))
             }
-            WalletMode::PqVault => {
-                let rec = self.selected_pq_vault()?;
-                if rec.archived || self.pq_reuse_warning(rec).is_some() {
-                    return None;
-                }
-                Some((
-                    pq_vault_kind_label(&rec.kind).to_string(),
-                    rec.address.clone(),
-                ))
-            }
+            WalletMode::Timelock => None,
             WalletMode::FluxNodes => self
                 .managed_fluxnodes
                 .nodes
@@ -11015,7 +10724,7 @@ impl TuiState {
     }
 
     fn pq_move_selection(&mut self, delta: isize) {
-        if self.pq_timelock_open {
+        if !self.showing_legacy_vaults() {
             let max = self.pq_timelock_snapshot.rows.len().saturating_sub(1) as isize;
             self.pq_timelock_selected = (self.pq_timelock_selected as isize)
                 .saturating_add(delta)
@@ -11039,7 +10748,7 @@ impl TuiState {
                 WalletPane::Transactions => self.wallet_tx_move_selection(delta),
             },
             WalletMode::SspMultisig => self.ssp_move_selection(delta),
-            WalletMode::PqVault => self.pq_move_selection(delta),
+            WalletMode::Timelock => self.pq_move_selection(delta),
             WalletMode::FluxNodes => self.fluxnode_move_selection(delta),
         }
     }
@@ -11842,7 +11551,7 @@ pub fn run_tui(
                             None
                         }
                     });
-                } else if state.wallet_mode == WalletMode::PqVault {
+                } else if state.showing_legacy_vaults() {
                     state.pq_balances = state
                         .pq_vault
                         .as_ref()
@@ -12537,42 +12246,16 @@ fn handle_wallet_modal_key(
     }
 
     if modal == WalletModal::PqSeed {
-        let pq_covered = state
-            .wallet_sidecar_coverage
-            .as_ref()
-            .is_none_or(|c| c.pq_covered);
         match key.code {
             KeyCode::Esc => {
-                if state.pq_align_confirm {
-                    state.pq_align_confirm = false;
-                } else if state.pq_seed_confirm_rotate {
-                    state.pq_seed_confirm_rotate = false;
-                } else {
-                    state.close_top_layer();
-                }
+                state.close_top_layer();
             }
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                 modal_submit(state, wallet_ops);
             }
-            KeyCode::Char('a') | KeyCode::Char('A')
-                if !pq_covered
-                    && state.wallet_hd_meta.is_some()
-                    && !state.pq_align_confirm
-                    && !state.pq_seed_confirm_rotate =>
-            {
-                state.pq_align_confirm = true;
-                state.wallet_status = None;
-            }
             KeyCode::Char('h') | KeyCode::Char('H') => {
                 state.pq_seed_revealed = false;
-                state.pq_seed_confirm_rotate = false;
-                state.pq_align_confirm = false;
                 state.reseal_pq_vault_if_encrypted();
-            }
-            KeyCode::Char('g') | KeyCode::Char('G')
-                if state.pq_seed_revealed && !state.pq_align_confirm =>
-            {
-                state.pq_seed_confirm_rotate = true;
             }
             _ => {}
         }
@@ -12619,19 +12302,13 @@ fn handle_wallet_modal_key(
     if modal == WalletModal::HdSeed && state.hd_seed_challenge_indices.is_none() {
         let is_encrypted = state.wallet_encrypted == Some(true);
         let is_unlocked = is_encrypted && state.wallet_unlocked_until.unwrap_or(0) > unix_seconds();
-        let pq_covered = state
-            .wallet_sidecar_coverage
-            .as_ref()
-            .is_none_or(|c| c.pq_covered);
         let ssp_covered = state
             .wallet_sidecar_coverage
             .as_ref()
             .is_none_or(|c| c.ssp_covered);
         match key.code {
             KeyCode::Esc => {
-                if state.pq_align_confirm {
-                    state.pq_align_confirm = false;
-                } else if state.ssp_align_confirm {
+                if state.ssp_align_confirm {
                     state.ssp_align_confirm = false;
                 } else {
                     state.close_top_layer();
@@ -12645,23 +12322,11 @@ fn handle_wallet_modal_key(
             {
                 open_unlock_modal(state);
             }
-            KeyCode::Char('a') | KeyCode::Char('A')
-                if is_unlocked
-                    && state.wallet_hd_meta.is_some()
-                    && !state.hd_seed_revealed
-                    && !pq_covered
-                    && !state.pq_align_confirm
-                    && !state.ssp_align_confirm =>
-            {
-                state.pq_align_confirm = true;
-                state.wallet_status = None;
-            }
             KeyCode::Char('s') | KeyCode::Char('S')
                 if is_unlocked
                     && state.wallet_hd_meta.is_some()
                     && !state.hd_seed_revealed
                     && !ssp_covered
-                    && !state.pq_align_confirm
                     && !state.ssp_align_confirm =>
             {
                 state.ssp_align_confirm = true;
@@ -12671,9 +12336,6 @@ fn handle_wallet_modal_key(
                 if is_unlocked && state.wallet_hd_meta.is_none() =>
             {
                 open_hd_restore_modal(state);
-            }
-            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') if state.pq_align_confirm => {
-                tui_align_pq_to_hd(state, wallet_ops);
             }
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') if state.ssp_align_confirm => {
                 tui_align_ssp_to_hd(state, wallet_ops);
@@ -13306,7 +12968,7 @@ fn handle_base_key(
                 state.pool_sort_desc = !state.pool_sort_desc;
                 state.sort_mempool_rows();
             }
-            Screen::Wallet if state.wallet_mode == WalletMode::PqVault => {
+            Screen::Wallet if state.showing_legacy_vaults() => {
                 tui_pq_open_seed_modal(state, wallet_ops);
             }
             Screen::Wallet
@@ -13447,12 +13109,8 @@ fn handle_base_key(
         KeyCode::Char('k') => {
             if on_wallet && state.wallet_mode == WalletMode::SspMultisig {
                 tui_ssp_cycle_qr(state);
-            } else if on_wallet && state.wallet_mode == WalletMode::PqVault {
-                state.pq_timelock_open = !state.pq_timelock_open;
-                state.wallet_force_refresh = true;
-                if state.pq_timelock_open {
-                    state.refresh_timelock_snapshot(wallet_ops);
-                }
+            } else if on_wallet && state.wallet_mode == WalletMode::Timelock {
+                state.toggle_legacy_vaults();
             }
         }
         KeyCode::Char('m') if on_wallet || state.screen == Screen::Mempool => {
@@ -13493,13 +13151,13 @@ fn handle_base_key(
                     }
                     WalletMode::Standard => open_send_modal(state),
                     WalletMode::SspMultisig => tui_ssp_open_send_modal(state),
-                    WalletMode::PqVault => tui_pq_open_sweep_modal(state),
+                    WalletMode::Timelock => tui_pq_open_sweep_modal(state),
                     WalletMode::FluxNodes => {}
                 }
             }
         }
         KeyCode::Char('z') | KeyCode::Delete => {
-            if on_wallet && state.wallet_mode == WalletMode::PqVault {
+            if on_wallet && state.showing_legacy_vaults() {
                 tui_pq_toggle_archive(state, wallet_ops);
             } else if on_wallet
                 && state.wallet_mode == WalletMode::FluxNodes
@@ -13512,8 +13170,10 @@ fn handle_base_key(
             if on_wallet {
                 match state.wallet_mode {
                     WalletMode::Standard => state.toggle_wallet_coin_control(),
-                    WalletMode::PqVault => toggle_pq_show_archived(state),
-                    WalletMode::SspMultisig | WalletMode::FluxNodes => {}
+                    WalletMode::Timelock if state.showing_legacy_vaults() => {
+                        toggle_pq_show_archived(state)
+                    }
+                    _ => {}
                 }
             }
         }
@@ -13528,8 +13188,8 @@ fn handle_base_key(
                 match state.wallet_mode {
                     WalletMode::Standard => tui_wallet_new_transparent(state, wallet_ops)?,
                     WalletMode::SspMultisig => tui_ssp_init_or_new_addr(state, wallet_ops),
-                    WalletMode::PqVault => tui_pq_create_single(state, wallet_ops),
                     WalletMode::FluxNodes => tui_fusion_cycle_address(state),
+                    WalletMode::Timelock => {}
                 }
             }
         }
@@ -13538,34 +13198,31 @@ fn handle_base_key(
                 match state.wallet_mode {
                     WalletMode::Standard => tui_wallet_new_sapling(state, wallet_ops)?,
                     WalletMode::SspMultisig => tui_ssp_poll_relay(state, wallet_ops),
-                    WalletMode::PqVault => tui_pq_create_multisig(state, wallet_ops),
                     WalletMode::FluxNodes => state.open_fusion_addresses(),
+                    WalletMode::Timelock => {}
                 }
             }
         }
         KeyCode::Char('R') => {
             if on_wallet {
                 match state.wallet_mode {
-                    WalletMode::PqVault => tui_pq_open_recover_modal(state),
+                    WalletMode::Timelock => tui_pq_open_recover_modal(state),
                     WalletMode::Standard => open_hd_restore_modal(state),
                     WalletMode::SspMultisig | WalletMode::FluxNodes => {}
                 }
             }
         }
         KeyCode::Char('E') => {
-            if on_wallet && state.wallet_mode == WalletMode::Standard {
-                if state.wallet_encrypted == Some(true) {
-                    open_unlock_modal(state);
-                } else {
-                    open_encrypt_modal(state);
+            if on_wallet && !state.is_remote {
+                match state.wallet_encrypted {
+                    Some(true) => open_unlock_modal(state),
+                    Some(false) => open_encrypt_modal(state),
+                    None => {}
                 }
             }
         }
         KeyCode::Char('L') => {
-            if on_wallet
-                && state.wallet_mode == WalletMode::Standard
-                && state.wallet_encrypted == Some(true)
-            {
+            if on_wallet && !state.is_remote && state.wallet_encrypted == Some(true) {
                 tui_wallet_lock(state, wallet_ops);
             }
         }
@@ -13574,7 +13231,7 @@ fn handle_base_key(
                 match state.wallet_mode {
                     WalletMode::Standard => open_hd_seed_modal(state),
                     WalletMode::SspMultisig => open_ssp_seed_modal(state),
-                    WalletMode::PqVault => tui_pq_open_seed_modal(state, wallet_ops),
+                    WalletMode::Timelock => tui_pq_open_seed_modal(state, wallet_ops),
                     WalletMode::FluxNodes => {}
                 }
             }
@@ -19325,7 +18982,7 @@ fn draw_wallet(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut TuiState, ar
     match state.wallet_mode {
         WalletMode::Standard => wallet_home::draw(frame, state, body),
         WalletMode::SspMultisig => draw_wallet_ssp(frame, state, body),
-        WalletMode::PqVault => draw_wallet_pq(frame, state, body),
+        WalletMode::Timelock => vaults::draw(frame, state, body),
         WalletMode::FluxNodes => managed_nodes::draw(frame, state, body),
     }
 }
@@ -19337,10 +18994,24 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut Tui
     let short_width = pills_width(WalletMode::ALL.iter().map(|mode| mode.short_label()));
     // Use shorter labels when that keeps both the icons and the keyboard
     // hint visible. Choose the label width and icon budget together.
+    let security = if state.is_remote || state.wallet_mode == WalletMode::Standard {
+        None
+    } else {
+        match state.wallet_encrypted {
+            Some(true) if state.wallet_unlocked_until.unwrap_or(0) > unix_seconds() => {
+                Some(("L Lock", UiButtonAction::WalletLockNow))
+            }
+            Some(true) => Some(("E Unlock", UiButtonAction::WalletOpenUnlock)),
+            Some(false) => Some(("E Encrypt", UiButtonAction::WalletOpenEncrypt)),
+            None => None,
+        }
+    };
+    let security_width = security.map_or(0, |(label, _)| width_u16(label) + 2);
+    let available = area.width.saturating_sub(security_width);
     let reserve = 2 * WalletMode::ALL.len() as u16 + 12;
-    let icons = plots.has_pixels() && area.width >= short_width + reserve;
-    let use_full = full_width + if icons { reserve } else { 0 } <= area.width;
-    let compact = short_width > area.width;
+    let icons = plots.has_pixels() && available >= short_width + reserve;
+    let use_full = full_width + if icons { reserve } else { 0 } <= available;
+    let compact = short_width > available;
     let active = state.wallet_mode;
     let mut row = PillRow::new(area);
     for mode in WalletMode::ALL {
@@ -19350,7 +19021,7 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut Tui
             match mode {
                 WalletMode::Standard => "Standard",
                 WalletMode::SspMultisig => "SSP",
-                WalletMode::PqVault => "Vaults",
+                WalletMode::Timelock => "Timelocks",
                 WalletMode::FluxNodes => "Nodes & PA",
             }
         } else {
@@ -19358,7 +19029,7 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut Tui
         };
         let tone = match (mode == active, mode) {
             (false, _) => PillTone::Normal,
-            (true, WalletMode::PqVault) => PillTone::Violet,
+            (true, WalletMode::Timelock) => PillTone::Violet,
             (true, _) => PillTone::Active,
         };
         let action = UiButtonAction::WalletSetMode(mode);
@@ -19366,7 +19037,7 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut Tui
             let icon = match mode {
                 WalletMode::Standard => graphics::Icon::Tab(Screen::Wallet),
                 WalletMode::SspMultisig => graphics::Icon::Mobile,
-                WalletMode::PqVault => graphics::Icon::Vault,
+                WalletMode::Timelock => graphics::Icon::Vault,
                 WalletMode::FluxNodes => graphics::Icon::Tab(Screen::Fluxnode),
             };
             plots.icon(Rect::new(row.x, area.y, 3, 1), icon);
@@ -19375,9 +19046,14 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut Tui
             row.pill(state, label, action, tone);
         }
     }
-    if row.remaining() >= 12 {
-        row.pad_to(area.right().saturating_sub(12));
+    let edge = area.right().saturating_sub(security_width);
+    if row.remaining() >= 12 + security_width {
+        row.pad_to(edge.saturating_sub(12));
         row.text("[ ] switch", style_muted());
+    }
+    if let Some((label, action)) = security {
+        row.pad_to(edge);
+        row.pill(state, label, action, PillTone::Active);
     }
     frame.render_widget(Paragraph::new(row.line()).style(style_base()), area);
 }
@@ -20743,7 +20419,7 @@ fn draw_ssp_qr(
     draw_qr_fitted(frame, qr, &payload, true, style_panel());
 }
 
-// --- Hash Vaults ----------------------------------------------------------------
+// Timelocked vaults and recovery for old deposits.
 
 fn pq_vault_badge(state: &TuiState, record: &crate::ssp::PqVaultRecord) -> (&'static str, Style) {
     if record.spent_txid.is_some() {
@@ -20766,7 +20442,7 @@ fn pq_vault_badge(state: &TuiState, record: &crate::ssp::PqVaultRecord) -> (&'st
     }
 }
 
-fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
+fn draw_legacy_vaults(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let theme = th();
     let vaults: Vec<crate::ssp::PqVaultRecord> = state
         .pq_vault
@@ -20795,16 +20471,14 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 
     let pq_unverified = state.wallet_encrypted == Some(true)
         && state.wallet_unlocked_until.unwrap_or(0) <= unix_seconds();
-    let pq_has_any_sidecar =
-        state.pq_vault.is_some() || !state.pq_timelock_snapshot.rows.is_empty();
-    let pq_title = if pq_unverified && pq_has_any_sidecar {
-        format!("{WALLET_MODE_PQ} (unverified while locked)")
+    let pq_title = if pq_unverified {
+        "Legacy Hash Vaults (unverified while locked)"
     } else {
-        WALLET_MODE_PQ.to_string()
+        "Legacy Hash Vaults (withdrawals only)"
     };
     let [summary_area, lower] =
-        Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).areas(area);
-    let block = panel_block_accent(&pq_title, theme.violet);
+        Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).areas(area);
+    let block = panel_block_accent(pq_title, theme.violet);
     let inner = block.inner(summary_area);
     frame.render_widget(block, summary_area);
     if inner.width >= 20 && inner.height > 0 {
@@ -20852,28 +20526,8 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             }
             row.pill(
                 state,
-                "+ 1-of-1 (n)",
-                UiButtonAction::PqNewSingle,
-                PillTone::Violet,
-            );
-            row.pill(
-                state,
-                "+ 2-of-2 (N)",
-                UiButtonAction::PqNewMultisig,
-                PillTone::Violet,
-            );
-            if state.active_wallet_qr_payload().is_some() {
-                row.pill(
-                    state,
-                    "QR (Enter)",
-                    UiButtonAction::WalletExpandQr,
-                    PillTone::Normal,
-                );
-            }
-            row.pill(
-                state,
-                "Dry-Run VM (m)",
-                UiButtonAction::WalletOpenTxSimulate,
+                "k Timelocks",
+                UiButtonAction::ToggleLegacyVaults,
                 PillTone::Normal,
             );
             stack.push(row.line());
@@ -20893,18 +20547,6 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 PillTone::Normal,
             );
             if selected.is_some() {
-                if !state.is_remote
-                    && !state.pq_timelock_open
-                    && !selected_archived
-                    && selected.as_ref().is_some_and(|v| v.spent_txid.is_none())
-                {
-                    row.pill(
-                        state,
-                        "D Details",
-                        UiButtonAction::WalletOpenDetails,
-                        PillTone::Normal,
-                    );
-                }
                 row.pill(
                     state,
                     if selected_archived {
@@ -20933,84 +20575,26 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                     },
                 );
             }
-            let tl_count = state.pq_timelock_snapshot.rows.len();
-            let tl_alerts = state.pq_timelock_snapshot.alerts.len();
-            let tl_label = if tl_alerts > 0 {
-                format!("! {tl_alerts} alarms (k)")
-            } else if tl_count > 0 {
-                format!("Timelock ({tl_count}) (k)")
-            } else {
-                "Timelock (k)".to_string()
-            };
-            row.pill(
-                state,
-                &tl_label,
-                UiButtonAction::PqToggleTimelock,
-                if tl_alerts > 0 {
-                    PillTone::Danger
-                } else if state.pq_timelock_open {
-                    PillTone::Primary
-                } else {
-                    PillTone::Normal
-                },
-            );
             stack.push(row.line());
         }
-        let warning = if state.pq_timelock_open {
-            state
-                .pq_timelock_snapshot
-                .rows
-                .get(state.pq_timelock_selected)
-                .filter(|row| row.preimage_exposed)
-                .map(|_| "Preimage exposed. Do not reuse this vault.")
-        } else {
-            selected
-                .as_ref()
-                .and_then(|record| state.pq_reuse_warning(record))
-        };
-        stack.push(kv_line(
-            "Policy",
-            label_w,
-            vec![Span::styled(
-                shorten(
-                    warning.unwrap_or(
-                        "Use once. A sweep reveals the preimage. Never reuse the address.",
-                    ),
-                    (inner.width as usize).saturating_sub(label_w),
-                ),
-                if warning.is_some() {
-                    style_error()
-                } else {
-                    style_muted()
-                },
-            )],
-        ));
+        stack.push(Line::from(Span::styled(
+            "Withdraw existing balances only. Do not send funds here.",
+            style_warn(),
+        )));
         stack.render(frame, style_panel());
     }
-
     if lower.height < 3 {
-        return;
-    }
-    if state.pq_timelock_open {
-        draw_pq_timelock_view(frame, state, lower);
-        return;
-    }
-    if vaults.is_empty() {
-        draw_pq_details(frame, state, None, lower);
         return;
     }
     if lower.width >= 96 {
         let [left, _gap, right] = Layout::horizontal([
-            Constraint::Percentage(58),
-            Constraint::Length(1),
             Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length((lower.width / 2).max(54)),
         ])
         .areas(lower);
-        let [inventory, details] =
-            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(left);
-        draw_pq_inventory(frame, state, &vaults, &visible, selected_pos, inventory);
-        draw_pq_details(frame, state, selected.as_ref(), details);
-        draw_pq_qr(frame, state, selected.as_ref(), right);
+        draw_pq_inventory(frame, state, &vaults, &visible, selected_pos, left);
+        draw_pq_details(frame, state, selected.as_ref(), right);
     } else {
         let detail_rows: u16 = if lower.height >= 13 { 7 } else { 0 };
         let [inventory, details] =
@@ -21025,24 +20609,30 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let theme = th();
     let snap = state.pq_timelock_snapshot.clone();
-    let title = if !snap.alerts.is_empty() {
+    let mut title = if !snap.alerts.is_empty() {
         format!(
-            "Time-Locked Vaults ({} · ! {} ACTIVE ALARM)",
+            "Timelocked Vaults ({} · ! {} ACTIVE ALARM)",
             snap.rows.len(),
             snap.alerts.len()
         )
     } else if snap.expired_count > 0 {
         format!(
-            "Time-Locked Vaults ({} · {} unlocked/expired)",
+            "Timelocked Vaults ({} · {} unlocked/expired)",
             snap.rows.len(),
             snap.expired_count
         )
     } else {
         format!(
-            "Time-Locked Vaults · Inheritance & Clawback ({})",
+            "Timelocked Vaults · Inheritance & Clawback ({})",
             snap.rows.len()
         )
     };
+    if !snap.rows.is_empty()
+        && state.wallet_encrypted == Some(true)
+        && state.wallet_unlocked_until.unwrap_or(0) <= unix_seconds()
+    {
+        title.push_str(" · unverified while locked");
+    }
     let border_accent = if !snap.alerts.is_empty() {
         theme.danger
     } else if snap.expired_count > 0 {
@@ -21087,15 +20677,19 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             frame,
             inner,
             vec![
-                Line::from(Span::styled(
-                    "No Time-Locked Vaults tracked in this data directory yet.",
-                    style_muted(),
-                )),
+                Line::from(Span::styled("No timelocked vaults yet.", style_value())),
                 Line::raw(""),
-                Line::from(Span::styled(
-                    "Create one via RPC (`createpqinheritancevault` / `createpqclawbackvault`) or import an offline recovery kit (`importpqtimelockvault`).",
-                    style_faint(),
-                )),
+                Line::from(Span::styled("Inheritance", style_violet())),
+                muted_line("The owner can spend now. The heir can spend after the lock expires."),
+                muted_line("fluxd-rust pq inheritance-new --locktime <height-or-unix>"),
+                Line::raw(""),
+                Line::from(Span::styled("Clawback", style_violet())),
+                muted_line("The emergency key can spend now. The hot key must wait."),
+                muted_line(
+                    "fluxd-rust pq clawback-new --delay-blocks <n> --emergency-pubkey <hex>",
+                ),
+                Line::raw(""),
+                muted_line("Use importpqtimelockvault to restore a recovery kit."),
             ],
             style_panel(),
         );
@@ -21306,17 +20900,14 @@ fn draw_pq_inventory(
     }
     if visible.is_empty() {
         let lines = if vaults.is_empty() {
-            vec![
-                muted_line("No Hash Vaults yet."),
-                muted_line("n creates a 1-of-1 vault · N creates a 2-of-2 vault"),
-            ]
+            vec![muted_line("No legacy vault records.")]
         } else {
             vec![
                 muted_line(format!(
                     "All {} vault(s) are archived or spent.",
                     vaults.len()
                 )),
-                muted_line("n creates a fresh single-use vault · u shows archived vaults"),
+                muted_line("Press u to include archived vaults."),
             ]
         };
         panel_message(frame, inner, lines);
@@ -21406,20 +20997,12 @@ fn draw_pq_details(
         return;
     }
     let Some(record) = selected else {
-        let mut lines = vec![
-            Line::from(Span::styled("Choose a vault", style_violet())),
-            muted_line("n  Create a 1-of-1 vault."),
-            muted_line("N  Create a 2-of-2 vault."),
-            Line::raw(""),
-            muted_line("Review the backup under Seed before making a deposit."),
-            muted_line("To spend, select the vault and press x to sweep its full balance."),
-        ];
-        if state.advanced {
-            lines.push(muted_line(
-                "OP_SHA256 <32-byte commit> OP_EQUALVERIFY <pubkey> OP_CHECKSIG",
-            ));
-        }
-        render_wrapped(frame, inner, lines, style_panel());
+        render_wrapped(
+            frame,
+            inner,
+            vec![muted_line("Select a legacy vault to review its balance.")],
+            style_panel(),
+        );
         return;
     };
     let label_w = 10usize;
@@ -21570,120 +21153,6 @@ fn draw_pq_details(
         ));
     }
     render_lines(frame, inner, lines, style_panel());
-}
-
-fn draw_pq_qr(
-    frame: Frame<'_, '_>,
-    state: &mut TuiState,
-    selected: Option<&crate::ssp::PqVaultRecord>,
-    area: Rect,
-) {
-    let block = panel_block_accent("Vault Receive QR", th().violet);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width < 12 || inner.height < 2 {
-        return;
-    }
-    let Some(record) = selected else {
-        panel_message(
-            frame,
-            inner,
-            vec![muted_line(
-                "Create a 1-of-1 or 2-of-2 vault to show its deposit QR.",
-            )],
-        );
-        return;
-    };
-    if let Some(warning) = state.pq_reuse_warning(record) {
-        panel_message(
-            frame,
-            inner,
-            vec![
-                Line::from(Span::styled(warning, style_error())),
-                muted_line("Deposit QR disabled. Use a new vault."),
-            ],
-        );
-        return;
-    }
-    if record.archived {
-        panel_message(
-            frame,
-            inner,
-            vec![
-                Line::from(Span::styled("Archived vault", style_error())),
-                Line::raw(""),
-                Line::from(Span::styled(
-                    "The deposit QR is intentionally disabled.",
-                    style_warn(),
-                )),
-                muted_line(
-                    "Spending reveals the SHA-256 preimage and public key on-chain, so a vault \
-                     must never receive funds again after it was swept.",
-                ),
-                Line::raw(""),
-                muted_line("Press n to create a fresh single-use vault."),
-            ],
-        );
-        return;
-    }
-    let [label, qr] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-    if state.privacy_mode {
-        render_lines(
-            frame,
-            label,
-            vec![centered_line(
-                shorten("Hidden in Privacy Mode (Shift+P)", label.width as usize),
-                style_muted(),
-            )],
-            style_panel(),
-        );
-        draw_dimmed_qr_placeholder(
-            frame,
-            state,
-            qr,
-            "[ Privacy Mode (P) ]",
-            UiButtonAction::TogglePrivacyMode,
-            PillTone::Warning,
-            style_panel(),
-        );
-        return;
-    }
-    state.register_button(area, UiButtonAction::WalletExpandQr);
-    // Keep actions in the title line. Neither action occupies any QR or quiet-zone cells.
-    let copy = if state.wallet_pane == WalletPane::Addresses {
-        "Copy address (c)"
-    } else {
-        "Copy address"
-    };
-    let zoom = "Zoom";
-    let width = pills_width([copy, zoom]);
-    if width + 14 <= area.width {
-        let buttons = Rect::new(area.right() - width - 1, area.y, width, 1);
-        let mut row = PillRow::new(buttons);
-        row.pill(
-            state,
-            copy,
-            UiButtonAction::WalletCopyReceiveAddress,
-            PillTone::Normal,
-        );
-        row.pill(
-            state,
-            zoom,
-            UiButtonAction::WalletExpandQr,
-            PillTone::Active,
-        );
-        frame.render_widget(Paragraph::new(row.line()).style(style_panel()), buttons);
-    }
-    render_lines(
-        frame,
-        label,
-        vec![centered_line(
-            shorten_middle(&record.address, label.width as usize),
-            style_violet(),
-        )],
-        style_panel(),
-    );
-    draw_qr_fitted(frame, qr, &record.address, true, style_panel());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -22650,29 +22119,19 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let theme = th();
     let revealed = state.pq_seed_revealed;
-    let confirming = state.pq_seed_confirm_rotate;
-    let confirming_align = state.pq_align_confirm;
     let pq_covered = state
         .wallet_sidecar_coverage
         .as_ref()
-        .is_none_or(|c| c.pq_covered);
-    let can_align_pq = !pq_covered && state.wallet_hd_meta.is_some();
-    let (title, accent) = if confirming_align {
-        (
-            "Align Hash Vaults to Unified 24-Word HD Seed",
-            theme.warning,
-        )
-    } else if !revealed {
+        .is_some_and(|c| c.pq_covered);
+    let (title, accent) = if !revealed {
         ("⚠ Hash Vault Sub-Seed · Security Warning", theme.danger)
-    } else if confirming {
-        ("⚠ Confirm New Hash Vault Sub-Seed", theme.danger)
     } else if pq_covered && state.wallet_hd_meta.is_some() {
         (
             "Hash Vault Sub-Seed (Linked to Unified 24-Word HD)",
             theme.success,
         )
     } else {
-        ("Hash Vault Sub-Seed (24-word BIP-39)", theme.warning)
+        ("Legacy Hash Vault Seed", theme.warning)
     };
     let (width, height) = modal_dimensions(frame.area(), 92, 24);
     let inner = begin_modal(frame, state, title, accent, width, height, false);
@@ -22681,7 +22140,10 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     }
     let [body, actions] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-    let raw_vault_path = crate::pq_vault::PqVaultStore::path_for(&state.data_dir);
+    let mut raw_vault_path = crate::pq_vault::PqVaultStore::path_for(&state.data_dir);
+    if !raw_vault_path.exists() {
+        raw_vault_path = crate::ssp::SspVaultState::path_for(&state.data_dir);
+    }
     let vault_path = if state.privacy_mode {
         crate::tui_features::abbreviate_home_path(&raw_vault_path)
     } else {
@@ -22690,38 +22152,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut buttons: Vec<(&str, UiButtonAction, PillTone)>;
 
-    if confirming_align {
-        let existing_count = state.pq_vault.as_ref().map(|s| s.vaults.len()).unwrap_or(0);
-        lines.push(Line::from(Span::styled(
-            "Archive existing 0-balance hash vaults and align Hash Vaults to your unified 24-word HD seed?",
-            style_warn(),
-        )));
-        lines.push(Line::raw(""));
-        for text in [
-            format!("• Existing hash vault entries in pq_vault.json: {existing_count}"),
-            "• Refuses automatically if ANY existing hash vault holds funds (confirmed or unconfirmed).".to_string(),
-            "• Saves a timestamped sealed backup (pq_vault.json.bak.<ts>) before resetting.".to_string(),
-            "• Future hash vaults will derive directly from your single unified 24-word wallet phrase.".to_string(),
-        ] {
-            lines.push(Line::from(Span::styled(text, style_text())));
-        }
-        if let Some(status) = state.wallet_status.as_ref() {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(status.clone(), style_error())));
-        }
-        buttons = vec![
-            (
-                "Confirm alignment (Enter)",
-                UiButtonAction::WalletConfirmAlignPqToHd,
-                PillTone::Primary,
-            ),
-            (
-                "Cancel (Esc)",
-                UiButtonAction::WalletCancelAlignPqToHd,
-                PillTone::Normal,
-            ),
-        ];
-    } else if !revealed {
+    if !revealed {
         let hd_fp = state.wallet_hd_meta.as_ref().map(|m| {
             if state.privacy_mode {
                 "••••••••".to_string()
@@ -22733,16 +22164,16 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             let fp = hd_fp.as_deref().unwrap_or("--------");
             lines.push(Line::from(Span::styled(
                 format!(
-                    "✓ Linked to Unified 24-Word Wallet Seed (fp:{fp}) — NO separate backup needed."
+                    "✓ Linked to Unified 24-Word Wallet Seed (fp:{fp}). Keep your recovery bundle."
                 ),
                 style_ok(),
             )));
             lines.push(Line::from(Span::styled(
-                "  These 24 vault seed words differ from your main phrase on purpose (one-way HMAC-SHA512 isolation).",
+                "  The vault seed differs from your main phrase by design.",
                 style_text(),
             )));
             lines.push(Line::from(Span::styled(
-                "  Restoring your single Unified 24-Word Seed (R) automatically rebuilds this exact hash vault sub-seed.",
+                "  Use the original wallet phrase and the legacy recovery scan to restore these records.",
                 style_muted(),
             )));
             lines.push(Line::raw(""));
@@ -22752,7 +22183,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                 style_warn(),
             )));
             lines.push(Line::from(Span::styled(
-                "  Write these 24 words down if funded, or press 'a' (Align vaults to HD) if all hash vaults hold 0 FLUX.",
+                "  Save the recovery bundle as well. Random vaults need their original files.",
                 style_text(),
             )));
             lines.push(Line::raw(""));
@@ -22772,7 +22203,9 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             Span::styled("Vault file  ", style_muted()),
             Span::styled(vault_path, style_text()),
         ]));
-        lines.push(muted_line("(kept separate from ssp_vault.json)"));
+        lines.push(muted_line(
+            "Keep the full recovery bundle for vaults with independent keys.",
+        ));
         if let Some(status) = state.wallet_status.as_ref() {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(status.clone(), style_error())));
@@ -22782,61 +22215,11 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             UiButtonAction::PqSeedReveal,
             PillTone::Danger,
         )];
-        if can_align_pq {
-            buttons.push((
-                "Align vaults to HD (a)",
-                UiButtonAction::WalletAlignPqToHd,
-                PillTone::Warning,
-            ));
-        }
         buttons.push((
             "Cancel (Esc)",
             UiButtonAction::PqSeedClose,
             PillTone::Normal,
         ));
-    } else if confirming {
-        let deterministic = state
-            .pq_vault
-            .as_ref()
-            .map(|store| {
-                store
-                    .vaults
-                    .iter()
-                    .filter(|record| record.derivation_index.is_some())
-                    .count()
-            })
-            .unwrap_or(0);
-        lines.push(Line::from(Span::styled(
-            "Generate a brand-new, independent 256-bit Hash Vault seed?",
-            style_error(),
-        )));
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            format!("• Deterministic vaults on the current seed: {deterministic}"),
-            style_text(),
-        )));
-        for text in [
-            "• Detaches Hash Vaults from your Unified 24-Word Wallet Seed (you must back up the new 24 vault seed words separately).",
-            "• Future vaults start again at seed index #0 on the new seed.",
-            "• If any existing deterministic vault holds FLUX, write down the current 24 words \
-             first. They are the only way to recover it.",
-            "• Legacy random vaults (keys in wallet.dat) and the 2-of-2 multisig vault are not \
-             affected.",
-        ] {
-            lines.push(Line::from(Span::styled(text, style_text())));
-        }
-        buttons = vec![
-            (
-                "Confirm new seed (Enter)",
-                UiButtonAction::PqSeedConfirmRotate,
-                PillTone::Danger,
-            ),
-            (
-                "Keep current seed (Esc)",
-                UiButtonAction::PqSeedCancelRotate,
-                PillTone::Normal,
-            ),
-        ];
     } else if let Some(store) = state.pq_vault.as_ref() {
         if store.is_sealed() {
             lines.push(Line::from(Span::styled(
@@ -22845,10 +22228,16 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             )));
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
-                "Unlock the wallet (`walletpassphrase`) and reopen this screen to view your 24-word recovery phrase.",
+                "Close this screen, press E to unlock the wallet, then reopen the backup.",
                 style_text(),
             )));
             buttons = vec![("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Active)];
+        } else if body.width < 56 || body.height < 14 {
+            lines.push(Line::from(Span::styled(
+                "Enlarge the terminal to see the complete seed.",
+                style_warn(),
+            )));
+            buttons = vec![("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Normal)];
         } else {
             if pq_covered && state.wallet_hd_meta.is_some() {
                 let fp = state
@@ -22864,26 +22253,26 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                     .unwrap_or_else(|| "--------".to_string());
                 lines.push(Line::from(Span::styled(
                     format!(
-                        "✓ Derived one-way from Unified 24-Word Seed (fp:{fp}) · auto-recovered by main phrase (no separate backup needed)"
+                        "✓ Derived one-way from Unified 24-Word Seed (fp:{fp}) · keep your recovery bundle"
                     ),
                     style_ok(),
                 )));
                 lines.push(Line::from(Span::styled(
-                    "⚠ PRIVATE sub-seed words (isolated from root seed via HMAC-SHA512; do not screenshot):",
+                    "Private vault seed. Write it down offline in order. Never take screenshots.",
                     style_warn(),
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    "⚠ PRIVATE separate hash vault seed (NOT covered by your 24-word wallet seed). Write in order:",
+                    "Private vault seed. Back it up separately and keep the full recovery bundle.",
                     style_warn(),
                 )));
             }
             lines.push(Line::raw(""));
-            match store.mnemonic_24() {
-                Ok(words) if words.len() == 24 => {
+            match store.backup_words() {
+                Ok(words) if !words.is_empty() => {
                     // Column-major grid sized to the modal so no word is ever cut off.
                     let columns = ((body.width as usize) / 16).clamp(1, 4);
-                    let rows = 24usize.div_ceil(columns);
+                    let rows = words.len().div_ceil(columns);
                     for row in 0..rows {
                         let mut spans = Vec::with_capacity(columns * 2);
                         for column in 0..columns {
@@ -22899,16 +22288,25 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                         lines.push(Line::from(spans));
                     }
                 }
-                Ok(_) | Err(_) => lines.push(Line::from(Span::styled(
-                    "Custom seed that is not 256 bits: back up the raw hex below.",
-                    style_warn(),
+                Ok(_) => {
+                    lines.push(Line::from(Span::styled(
+                        "Hex only. Join all lines in order without spaces.",
+                        style_warn(),
+                    )));
+                    // Decode succeeded above, so every byte is ASCII hex.
+                    for chunk in store.master_seed_hex.as_bytes().chunks(32) {
+                        lines.push(Line::from(Span::styled(
+                            String::from_utf8_lossy(chunk).into_owned(),
+                            style_key(),
+                        )));
+                    }
+                }
+                Err(_) => lines.push(Line::from(Span::styled(
+                    "Invalid seed. Keep the complete wallet backup.",
+                    style_error(),
                 ))),
             }
             lines.push(Line::raw(""));
-            lines.push(Line::from(vec![
-                Span::styled("Raw hex  ", style_muted()),
-                Span::styled(store.master_seed_hex.clone(), style_text()),
-            ]));
             let deterministic = store
                 .vaults
                 .iter()
@@ -22924,24 +22322,12 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                     style_faint(),
                 ),
             ]));
-            buttons = vec![(
-                "New seed (g)",
-                UiButtonAction::PqSeedPromptRotate,
-                PillTone::Warning,
-            )];
-            if can_align_pq {
-                buttons.push((
-                    "Align vaults to HD (a)",
-                    UiButtonAction::WalletAlignPqToHd,
-                    PillTone::Primary,
-                ));
-            }
-            buttons.push(("Hide (h)", UiButtonAction::PqSeedHide, PillTone::Normal));
+            buttons = vec![("Hide (h)", UiButtonAction::PqSeedHide, PillTone::Normal)];
             buttons.push(("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Active));
         }
     } else {
         lines.push(Line::from(Span::styled(
-            "The hash vault store is not loaded.",
+            "No legacy vault store is available.",
             style_warn(),
         )));
         buttons = vec![("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Normal)];
@@ -22971,7 +22357,7 @@ fn draw_wallet_encrypt_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let confirm_mask = "•".repeat(state.hd_encrypt_form.confirm.chars().count());
     let mut stack = RowStack::new(areas.body);
     stack.push(modal_note(
-        "Encrypts wallet.dat and all sidecars (Hash Vaults, SSP, Time-Locked Vaults) with a fresh DEK and MAC.",
+        "Encrypts wallet.dat and any existing vault files.",
         body_w,
         style_text(),
     ));
@@ -23192,7 +22578,6 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         "BIP-39".to_string()
     };
     let is_legacy_no_hd = is_encrypted && is_unlocked && state.wallet_hd_meta.is_none();
-    let confirming_align_pq = state.pq_align_confirm;
     let confirming_align_ssp = state.ssp_align_confirm;
     let (title, accent) = if !is_encrypted {
         (
@@ -23202,11 +22587,6 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     } else if !is_unlocked {
         (
             "Wallet Locked · Unlock to View Recovery Seed".to_string(),
-            theme.warning,
-        )
-    } else if confirming_align_pq {
-        (
-            "Align Hash Vaults to Unified 24-Word HD Seed".to_string(),
             theme.warning,
         )
     } else if confirming_align_ssp {
@@ -23240,7 +22620,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let pq_covered = state
         .wallet_sidecar_coverage
         .as_ref()
-        .is_none_or(|c| c.pq_covered);
+        .map_or(state.pq_vault.is_none(), |c| c.pq_covered);
     let ssp_covered = state
         .wallet_sidecar_coverage
         .as_ref()
@@ -23258,11 +22638,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             "• Once encrypted and unlocked, this unified BIP-39 phrase covers:",
             "  - Transparent (t1) BIP-44 receive & change addresses (m/44'/19167'/0')",
             "  - Sapling Shielded (za) ZIP-32 spending keys (m/32'/19167'/0')",
-            if pq_covered {
-                "  - Hash Vaults (domain-separated sub-seed)"
-            } else {
-                "  - Note: existing Hash Vaults use a separate sub-seed (back up separately)"
-            },
+ "  - Keep a complete recovery bundle for vaults and imported keys.",
             if ssp_covered {
                 "  - Local co-signer half of 2-of-2 SSP Multisig (domain-separated sub-seed)"
             } else {
@@ -23291,35 +22667,6 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                 PillTone::Primary,
             ),
             ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
-        ]
-    } else if confirming_align_pq {
-        lines.push(Line::from(Span::styled(
-            "Archive existing 0-balance hash vaults and align Hash Vaults to your unified 24-word HD seed?",
-            style_warn(),
-        )));
-        lines.push(Line::raw(""));
-        for text in [
-            "• Verifies all existing hash vaults hold 0 FLUX (refuses automatically if any hold funds).",
-            "• Saves a timestamped sealed backup (pq_vault.json.bak.<ts>) before resetting.",
-            "• Future Hash Vaults will derive directly from this unified 24-word wallet phrase.",
-        ] {
-            lines.push(Line::from(Span::styled(text, style_text())));
-        }
-        if let Some(status) = state.wallet_status.as_ref() {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(status.clone(), style_error())));
-        }
-        vec![
-            (
-                "Confirm alignment (Enter)",
-                UiButtonAction::WalletConfirmAlignPqToHd,
-                PillTone::Primary,
-            ),
-            (
-                "Cancel (Esc)",
-                UiButtonAction::WalletCancelAlignPqToHd,
-                PillTone::Normal,
-            ),
         ]
     } else if confirming_align_ssp {
         lines.push(Line::from(Span::styled(
@@ -23358,7 +22705,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         lines.push(Line::raw(""));
         for text in [
             "• Generates a fresh 24-word BIP-39 recovery phrase for all future t1 and za addresses.",
-            "• Automatically aligns unused Hash Vault and SSP 2-of-2 sidecars to the same seed.",
+ "• Keeps existing legacy vault seeds and aligns an unused SSP co-signer.",
             "• Keeps all existing addresses, balances, and transaction history intact.",
             "• Pre-existing legacy keys stay standalone (keep wallet.dat or sweep to a new HD address).",
             "• Writes an automatic owner-only pre-upgrade backup in backups/ before modifying wallet.dat.",
@@ -23389,8 +22736,8 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         )));
         lines.push(Line::raw(""));
         let mut covers_parts = vec!["Transparent (t1)", "Sapling (za)"];
-        if pq_covered {
-            covers_parts.push("Hash Vaults");
+        if pq_covered && state.has_legacy_vaults() {
+            covers_parts.push("linked legacy Hash Vaults");
         }
         if ssp_covered {
             covers_parts.push("local SSP co-signer half");
@@ -23419,7 +22766,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
         if !pq_covered {
             lines.push(Line::from(Span::styled(
-                "⚠ Hash Vaults currently use a separate sub-seed (press a or click Align vaults to HD if 0-balance).",
+                "Back up the existing Hash Vault seed separately and keep the complete recovery bundle.",
                 style_warn(),
             )));
         }
@@ -23446,13 +22793,6 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             UiButtonAction::WalletHdSeedReveal,
             PillTone::Danger,
         )];
-        if !pq_covered {
-            gate_buttons.push((
-                "Align vaults to HD (a)",
-                UiButtonAction::WalletAlignPqToHd,
-                PillTone::Warning,
-            ));
-        }
         if !ssp_covered {
             gate_buttons.push((
                 "Align SSP to HD (s)",
@@ -25806,6 +25146,7 @@ mod tests {
     mod fusion_addresses;
     mod layout;
     mod managed_delegates;
+    mod vault_access;
     mod wallet_loading;
     use super::*;
     use ratatui::backend::TestBackend;
@@ -26056,11 +25397,6 @@ mod tests {
         fn action(&mut self, action: UiButtonAction) -> bool {
             let ops = self.wallet_env.as_ref().map(TestWalletEnv::ops);
             execute_ui_button(action, &mut self.state, &self.shutdown_tx, ops.as_ref())
-                .expect("execute_ui_button")
-        }
-
-        fn action_without_wallet(&mut self, action: UiButtonAction) -> bool {
-            execute_ui_button(action, &mut self.state, &self.shutdown_tx, None)
                 .expect("execute_ui_button")
         }
 
@@ -26380,27 +25716,40 @@ mod tests {
         vault
     }
 
-    /// Creates two funded Hash Vaults via the real wallet-guarded path and returns
-    /// their records.
-    fn funded_pq_vaults(h: &mut Harness) -> Vec<crate::ssp::PqVaultRecord> {
-        let env = TestWalletEnv::new(&h.data_dir, h.state.network);
-        let ops = env.ops();
+    fn load_legacy_fixture(h: &mut Harness, mixed: bool) {
+        // Keep preview-only harnesses detached after writing the fixture.
+        let temporary;
+        let env = if let Some(env) = h.wallet_env.as_ref() {
+            env
+        } else {
+            temporary = TestWalletEnv::new(&h.data_dir, h.state.network);
+            &temporary
+        };
+        let guard = env.wallet.lock().unwrap();
+        let mut store =
+            crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&h.data_dir, &guard).unwrap();
+        store
+            .allocate_deterministic_single(h.state.network, unix_seconds())
+            .unwrap();
+        if mixed {
+            store
+                .allocate_deterministic_multisig(h.state.network, unix_seconds())
+                .unwrap();
+        } else {
+            store
+                .allocate_deterministic_single(h.state.network, unix_seconds())
+                .unwrap();
+        }
+        store.save_with_wallet(&h.data_dir, &guard).unwrap();
+        drop(guard);
         h.state.set_screen(Screen::Wallet);
-        h.state.wallet_mode = WalletMode::PqVault;
-        execute_ui_button(
-            UiButtonAction::PqNewSingle,
-            &mut h.state,
-            &h.shutdown_tx,
-            Some(&ops),
-        )
-        .expect("create pq 1");
-        execute_ui_button(
-            UiButtonAction::PqNewSingle,
-            &mut h.state,
-            &h.shutdown_tx,
-            Some(&ops),
-        )
-        .expect("create pq 2");
+        h.state.set_wallet_mode(WalletMode::Timelock);
+        h.state.toggle_legacy_vaults();
+        assert!(h.state.showing_legacy_vaults());
+    }
+
+    fn funded_pq_vaults(h: &mut Harness) -> Vec<crate::ssp::PqVaultRecord> {
+        load_legacy_fixture(h, false);
         let vaults = h
             .state
             .pq_vault
@@ -26641,12 +25990,12 @@ mod tests {
             .relay_url
             .starts_with("http://127.0.0.1"));
 
-        // Switch to Hash Vaults via `]`, create a 1-of-1 and a 2-of-2 vault.
+        // Timelocks are primary, with a withdrawal view for pre-existing records.
         h.key(KeyCode::Char(']'));
-        assert_eq!(h.state.wallet_mode, WalletMode::PqVault);
-        h.action(UiButtonAction::PqNewSingle);
-        h.action(UiButtonAction::PqNewMultisig);
-
+        assert_eq!(h.state.wallet_mode, WalletMode::Timelock);
+        assert!(!h.state.has_legacy_vaults());
+        load_legacy_fixture(&mut h, true);
+        h.state.pq_selected = 1;
         let vaults = h.state.pq_vault.as_ref().unwrap().vaults.clone();
         assert_eq!(vaults.len(), 2);
         assert_eq!(vaults[0].kind, "pq_1of1");
@@ -26659,9 +26008,7 @@ mod tests {
             h.state.ssp_vault.as_ref().unwrap().master_seed_hex,
             "Hash vault seed must be independent of the 2-of-2 vault seed"
         );
-        let (label, qr_pq) = h.state.active_wallet_qr_payload().expect("pq qr");
-        assert!(label.contains("2-of-2"));
-        assert_eq!(qr_pq, vaults[1].address);
+        assert!(h.state.active_wallet_qr_payload().is_none());
 
         // Archiving hides the vault from the active list; showing archived keeps its QR disabled.
         h.action(UiButtonAction::PqToggleArchive);
@@ -26676,13 +26023,13 @@ mod tests {
             "archived hash vault must disable deposit QR"
         );
         let text = h.render(160, 48);
-        assert!(text.contains("The deposit QR is intentionally disabled."));
+        assert!(!text.contains("Vault Receive QR"));
         assert!(text.contains("ARCH"), "archived vaults carry a badge");
 
-        // Unarchiving re-enables the QR and active inventory membership.
+        // Unarchiving never restores deposit actions.
         h.action(UiButtonAction::PqToggleArchive);
         assert!(!h.state.pq_vault.as_ref().unwrap().vaults[1].archived);
-        assert!(h.state.active_wallet_qr_payload().is_some());
+        assert!(h.state.active_wallet_qr_payload().is_none());
 
         // Seed modal opens behind a warning gate, reveals on consent, and re-locks on close.
         let orig_seed = h.state.pq_vault.as_ref().unwrap().master_seed_hex.clone();
@@ -26699,21 +26046,13 @@ mod tests {
         assert!(h.state.pq_seed_revealed);
         let text = h.render(120, 32);
         assert!(text.contains(" 1. ") && text.contains("24. "));
-        h.action(UiButtonAction::PqSeedPromptRotate);
-        assert!(h.state.pq_seed_confirm_rotate);
-        h.action_without_wallet(UiButtonAction::PqSeedConfirmRotate);
-        assert!(!h.state.pq_seed_confirm_rotate);
-        // Without an in-process wallet to check balances and lock state, rotation fails closed.
+        assert!(!text.contains("New seed"));
+        h.key(KeyCode::Char('g'));
+        h.key(KeyCode::Char('a'));
         assert_eq!(
             h.state.pq_vault.as_ref().unwrap().master_seed_hex,
             orig_seed
         );
-        assert!(h
-            .state
-            .wallet_status
-            .as_deref()
-            .unwrap_or("")
-            .contains("active local wallet"));
         h.action(UiButtonAction::PqSeedClose);
         assert_eq!(h.state.wallet_modal, None);
         assert!(!h.state.pq_seed_revealed);
@@ -27245,7 +26584,6 @@ mod tests {
                         if modal == WalletModal::PqSeed {
                             h.state.pq_seed_revealed = true;
                             h.render(width, height);
-                            h.state.pq_seed_confirm_rotate = true;
                             h.render(width, height);
                         }
                         h.state.close_top_layer();
@@ -27728,7 +27066,7 @@ mod tests {
     fn watch_only_import_is_scoped_to_the_standard_wallet() {
         let mut h = Harness::new("watch-scope");
         h.state.set_screen(Screen::Wallet);
-        for mode in [WalletMode::SspMultisig, WalletMode::PqVault] {
+        for mode in [WalletMode::SspMultisig, WalletMode::Timelock] {
             h.state.wallet_mode = mode;
             h.key(KeyCode::Char('i'));
             assert_eq!(h.state.wallet_modal, None, "{mode:?}: `i` must do nothing");
@@ -28021,7 +27359,7 @@ mod tests {
         let vaults = funded_pq_vaults(&mut h);
         h.state.pq_selected = 0;
         h.state.open_qr_popup();
-        assert!(h.state.wallet_qr_expanded);
+        assert!(!h.state.wallet_qr_expanded);
         let store = h.state.pq_vault.as_mut().unwrap();
         store
             .spends
@@ -28032,19 +27370,19 @@ mod tests {
         h.state.recheck_vault_qr();
         assert!(!h.state.wallet_qr_expanded);
         let pending = h.render(160, 44);
-        assert!(pending.contains("EXPOSED, do not reuse. Spend pending."));
+        assert!(
+            pending.contains("EXPOSED, do not reuse. Spend pending."),
+            "{pending}"
+        );
         assert!(h.state.active_wallet_qr_payload().is_none());
         h.state.pq_vault.as_mut().unwrap().vaults[0].pending_spend_txid = None;
         let evicted = h.render(160, 44);
         assert!(evicted.contains("EXPOSED, do not reuse."));
-        assert!(evicted.contains("Deposit QR disabled"));
+        assert!(!evicted.contains("Vault Receive QR"));
         assert!(!evicted.contains("Spend pending"));
         assert!(h.render(84, 26).contains("EXPOSED"));
         h.state.pq_selected = 1;
-        assert_eq!(
-            h.state.active_wallet_qr_payload().unwrap().1,
-            vaults[1].address
-        );
+        assert!(h.state.active_wallet_qr_payload().is_none());
     }
 
     #[test]
@@ -28751,7 +28089,7 @@ mod tests {
         let mut all = String::new();
 
         let text = h.render(160, 48);
-        for label in [WALLET_MODE_STANDARD, WALLET_MODE_SSP, WALLET_MODE_PQ] {
+        for label in [WALLET_MODE_STANDARD, WALLET_MODE_SSP, WALLET_MODE_TIMELOCK] {
             assert!(text.contains(label), "mode selector shows {label:?}");
         }
         all.push_str(&text);
@@ -28774,7 +28112,7 @@ mod tests {
         all.push_str(&text);
         h.state.wallet_modal = None;
 
-        h.state.wallet_mode = WalletMode::PqVault;
+        h.state.wallet_mode = WalletMode::Timelock;
         all.push_str(&h.render(160, 48));
         funded_pq_vaults(&mut h);
         all.push_str(&h.render(160, 48));
@@ -30168,8 +29506,8 @@ mod tests {
         let mut h = Harness::new("pq-timelock-view");
         populate(&mut h.state, 0);
         h.state.set_screen(Screen::Wallet);
-        h.state.set_wallet_mode(WalletMode::PqVault);
-        h.state.pq_timelock_open = true;
+        h.state.set_wallet_mode(WalletMode::Timelock);
+        h.state.legacy_vaults_open = false;
         let sample_alert = crate::pq_timelock::PqVaultSpendAlert {
             vault_address: "t3ClawbackVaultExample2222222222222".to_string(),
             label: Some("hot-guarded".to_string()),
@@ -30256,14 +29594,17 @@ mod tests {
         assert!(frame_second.contains("EXPOSED, do not reuse."));
         h.state.pq_timelock_snapshot.rows[1].active_alert = None;
         assert!(h.render(140, 34).contains("EXPOSED"));
-        // An expired vault with no known disclosure retains its warning.
+        // The warning stays visible, but even a clean expired vault must
+        // never be offered as a fresh deposit address.
         h.state.pq_timelock_snapshot.rows[1].preimage_exposed = false;
-        let (qr_label, qr_addr) = h
-            .state
-            .active_wallet_qr_payload()
-            .expect("selected timelock qr payload");
-        assert!(qr_label.contains("EXPIRED"));
-        assert_eq!(qr_addr, "t3ClawbackVaultExample2222222222222");
+        assert!(h.state.active_wallet_qr_payload().is_none());
+        assert!(h.render(140, 34).contains("do NOT deposit"));
+        h.state.pq_timelock_selected = 0;
+        h.state.pq_timelock_snapshot.rows[0].archived = true;
+        assert!(h.state.active_wallet_qr_payload().is_none());
+        h.state.pq_timelock_snapshot.rows[0].archived = false;
+        h.state.pq_timelock_snapshot.rows[0].verification_pending = true;
+        assert!(h.state.active_wallet_qr_payload().is_none());
     }
 
     #[test]
@@ -30557,19 +29898,19 @@ mod tests {
         assert!(!ssp_frame.contains(&ssp_addr[4..14]));
 
         // 3. PQ Vaults & Timelocks under Privacy Mode.
-        h.state.set_wallet_mode(WalletMode::PqVault);
+        h.state.set_wallet_mode(WalletMode::Timelock);
         funded_pq_vaults(&mut h);
         let pq_addr = h.state.pq_vault.as_ref().unwrap().vaults[0].address.clone();
         let pq_commit = h.state.pq_vault.as_ref().unwrap().vaults[0].commits_hex[0].clone();
         let pq_frame = h.render(160, 44);
         assert!(pq_frame.contains("•••• FLUX"));
         assert!(pq_frame.contains("t3••••…••••"));
-        assert!(pq_frame.contains("[ Privacy Mode (P) ]"));
+        assert!(!pq_frame.contains("Vault Receive QR"));
         assert!(!pq_frame.contains(&pq_addr[4..14]));
         assert!(!pq_frame.contains(&pq_commit[..10]));
 
         // Timelock subview under Privacy Mode.
-        h.state.pq_timelock_open = true;
+        h.state.legacy_vaults_open = false;
         h.state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
             rows: vec![crate::tui_features::TimelockVaultRow {
                 kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
@@ -30597,7 +29938,7 @@ mod tests {
         assert!(tl_frame.contains("t3••••…••••"));
         assert!(!tl_frame.contains("SecretTimelockVault"));
         assert!(!tl_frame.contains("estate-vault"));
-        h.state.pq_timelock_open = false;
+        h.state.legacy_vaults_open = true;
 
         // 4. FluxNode Watchtower under Privacy Mode.
         h.state.set_screen(Screen::Fluxnode);
@@ -30760,7 +30101,7 @@ mod tests {
     fn tui_pq_secret_retention_drops_on_tab_leave_lock_and_zeroizes_seed_input_d_l14() {
         let mut h = Harness::new("pq-secret-retention-d-l14");
         h.state.set_screen(Screen::Wallet);
-        h.state.set_wallet_mode(WalletMode::PqVault);
+        h.state.set_wallet_mode(WalletMode::Timelock);
 
         // 1. Leaving Wallet tab drops the cached unsealed PQ vault store and resets reveal flags.
         h.state.pq_vault = Some(crate::pq_vault::PqVaultStore::generate_new().unwrap());
@@ -30794,6 +30135,9 @@ mod tests {
         // 3. When a sealed pq_vault.json exists on disk, locking replaces unsealed memory copy
         //    with the sealed on-disk store only.
         let mut sealed_disk = crate::pq_vault::PqVaultStore::generate_new().unwrap();
+        sealed_disk
+            .allocate_deterministic_single(h.state.network, unix_seconds())
+            .unwrap();
         sealed_disk.master_seed_hex = "enc:v1:sealedciphertext".to_string();
         sealed_disk.save(&h.data_dir).unwrap();
         h.state.pq_vault = Some(crate::pq_vault::PqVaultStore::generate_new().unwrap());
@@ -30814,6 +30158,8 @@ mod tests {
         assert!(!h.state.pq_seed_revealed);
 
         // 4. PQ recovery seed input buffer is Zeroizing<String> and clears on submit/close.
+        h.state.toggle_legacy_vaults();
+        assert!(h.state.showing_legacy_vaults());
         tui_pq_open_recover_modal(&mut h.state);
         h.paste("abandon abandon abandon about");
         assert_eq!(
@@ -31033,11 +30379,11 @@ mod tests {
         h.state.pq_seed_revealed = false;
         let pre_reveal = h.render(100, 30);
         assert!(pre_reveal.contains("Linked to Unified 24-Word Wallet Seed"));
-        assert!(pre_reveal.contains("NO separate backup needed"));
+        assert!(pre_reveal.contains("legacy recovery scan"));
         h.state.pq_seed_revealed = true;
         let post_reveal = h.render(100, 30);
         assert!(post_reveal.contains("Derived one-way from Unified 24-Word Seed"));
-        assert!(post_reveal.contains("no separate backup needed"));
+        assert!(post_reveal.contains("recovery bundle"));
         h.state.close_top_layer();
 
         // 2. SSP 2-of-2 screen shows Seed coverage row + Seed (B) button, and 'B' opens SspSeed modal.

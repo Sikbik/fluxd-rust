@@ -309,7 +309,7 @@ fn switching_away_does_not_publish_or_launch_hidden_wallet_scans() {
     h.state.set_screen(Screen::Wallet);
     for mode in [
         WalletMode::FluxNodes,
-        WalletMode::PqVault,
+        WalletMode::Timelock,
         WalletMode::SspMultisig,
     ] {
         h.state.wallet_force_refresh = false;

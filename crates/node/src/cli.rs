@@ -296,7 +296,7 @@ pub fn short_usage() -> String {
             col("ssp [subcmd]")
         ),
         format!(
-            "  {}  Hash Vaults (new | multisig | list | balance | seed | recover)",
+            "  {}  Timelocked vaults (inheritance-new | clawback-new | timelock-list | timelock-spend | alarms)",
             col("pq [subcmd]")
         ),
         format!(
@@ -970,7 +970,18 @@ pub fn try_parse_simple_command(args: &[String]) -> Result<Option<SimpleCommand>
             let subcommand = positional
                 .first()
                 .cloned()
-                .unwrap_or_else(|| "new".to_string());
+                .unwrap_or_else(|| "timelock-list".to_string());
+            match subcommand.to_ascii_lowercase().as_str() {
+                "inheritance-new" | "clawback-new" | "timelock-list" | "timelock-spend"
+                | "timelock-alarms" | "alarms" | "list" | "ls" | "balance" | "bal" | "recover"
+                | "restore" => {}
+                "seed" | "backup" => {
+                    if positional[1..].iter().any(|v| v != "--allow-unencrypted") {
+                        return Err("Legacy seed export accepts only --allow-unencrypted. Rotation is retired.".into());
+                    }
+                }
+                _ => return Err(PQ_USAGE.into()),
+            }
             let rest = if positional.len() > 1 {
                 positional[1..].to_vec()
             } else {
@@ -2812,19 +2823,19 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 }
             );
             if hd_enabled {
-                let pq_desc = match pq_status {
-                    "covered" => green("Covered by HD seed"),
-                    "derived_on_first_use" => dim("Derives from HD seed on first use"),
-                    "separate_seed" => yellow("Separate hash vault sub-seed (back up pq_vault.json / pq seed)"),
-                    _ => dim(pq_status),
-                };
+let pq_desc = match pq_status {
+                "covered" => Some(green("Linked to the original HD seed. Keep the recovery bundle.")),
+                "absent" | "derived_on_first_use" => None,
+                "separate_seed" => Some(yellow("Separate seed. Keep the complete recovery bundle.")),
+                _ => Some(yellow("Check your vault backup.")),
+            };
                 let ssp_desc = match ssp_status {
                     "covered" => green("Covered by HD seed"),
                     "derived_on_first_use" => dim("Derives from HD seed on first use"),
                     "separate_seed" => yellow("Separate SSP seed (back up ssp_vault.json)"),
                     _ => dim(ssp_status),
                 };
-                println!("  Hash Vaults:    {pq_desc}");
+if let Some(pq_desc) = pq_desc { println!("  Legacy vaults:  {pq_desc}"); }
                 println!("  SSP 2-of-2:     {ssp_desc}");
             }
             if retired_seeds > 0 {
@@ -2928,11 +2939,11 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 "Sapling (m/32'/19167'/0')",
             ];
             let mut separate = Vec::new();
-            if pq_covered {
-                covers.push("Hash Vaults");
-            } else {
-                separate.push("Hash Vaults (separate sub-seed)");
-            }
+if !pq_covered {
+    separate.push("Legacy Hash Vaults (keep the recovery bundle)");
+} else if val.get("pq_vault_seed_status").and_then(Value::as_str) == Some("covered") {
+    covers.push("linked legacy Hash Vaults");
+}
             if ssp_covered {
                 covers.push("local SSP co-signer half");
             } else {
@@ -3287,7 +3298,7 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 "  Preserved keys: {legacy_t} transparent, {legacy_z} Sapling"
             );
             println!(
-                "  Sidecar coverage: hash vaults={}, SSP 2-of-2={}",
+                "  Sidecar coverage: legacy vaults={}, SSP 2-of-2={}",
                 if pq_cov { "covered" } else { "separate" },
                 if ssp_cov { "covered" } else { "separate" }
             );
@@ -3334,20 +3345,20 @@ fn run_wallet_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
     }
 }
 
+const PQ_USAGE: &str = "Use pq inheritance-new, clawback-new, timelock-list, timelock-spend or alarms. For legacy Hash Vaults use pq list, balance, seed or recover.";
+
 fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<(), String> {
     let endpoint = resolve_rpc_endpoint(opts)?;
     let sub = subcommand.to_ascii_lowercase();
     match sub.as_str() {
         "seed" | "backup" => {
-            let mut generate_new = false;
             let mut allow_unencrypted = false;
             for arg in args {
                 match arg.as_str() {
-                    "--new" | "--rotate" | "new" => generate_new = true,
                     "--allow-unencrypted" => allow_unencrypted = true,
                     other => {
                         return Err(format!(
-                            "unknown option '{other}' (expected: fluxd-rust pq seed [--new] [--allow-unencrypted])"
+                            "unknown option '{other}' (expected fluxd-rust pq seed [--allow-unencrypted])"
                         ));
                     }
                 }
@@ -3359,9 +3370,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 ));
             }
             let params = if allow_unencrypted {
-                vec![json!(generate_new), json!(false), json!(true)]
-            } else if generate_new {
-                vec![json!(true)]
+                vec![json!(false), json!(false), json!(true)]
             } else {
                 Vec::new()
             };
@@ -3373,29 +3382,25 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 );
                 return Ok(());
             }
-            let title = if val
-                .get("rotated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                "New Hash Vault Sub-Seed Generated (BIP-39 24-Word)"
-            } else {
-                "Hash Vault Backup (24-word seed)"
-            };
-            println!("{}", bold(&cyan(title)));
+            println!("{}", bold(&cyan("Legacy Hash Vault backup")));
             if let Some(words) = val.get("words").and_then(|v| v.as_array()) {
                 let list: Vec<&str> = words.iter().filter_map(|w| w.as_str()).collect();
-                if list.len() == 24 {
+                if !list.is_empty() {
                     println!(
                         "\n  {}",
-                        bold("24-Word Recovery Phrase (write down offline):")
+                        bold(&format!(
+                            "Write down all {} recovery words offline",
+                            list.len()
+                        ))
                     );
-                    for row in 0..6 {
-                        let mut cols = Vec::with_capacity(4);
-                        for col in 0..4 {
-                            let idx = col * 6 + row;
-                            cols.push(format!("{:>2}. {:<12}", idx + 1, yellow(list[idx])));
-                        }
+                    for (row, words) in list.chunks(4).enumerate() {
+                        let cols: Vec<_> = words
+                            .iter()
+                            .enumerate()
+                            .map(|(index, word)| {
+                                format!("{:>2}. {:<12}", row * 4 + index + 1, yellow(word))
+                            })
+                            .collect();
                         println!("    {}", cols.join("  "));
                     }
                     println!();
@@ -3425,7 +3430,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             );
             if leg > 0 {
                 println!(
-                    "  Legacy Random:  {} vault(s) (back up wallet.dat + pq_vault.json separately)",
+                    "  Independent keys: {} vault(s) (keep the complete recovery bundle)",
                     yellow(&leg.to_string())
                 );
             }
@@ -3435,15 +3440,8 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             if let Some(w) = val.get("backupWarning").and_then(|v| v.as_str()) {
                 println!("\n  {} {w}", yellow("WARNING:"));
             }
-            println!(
-                "  {} fluxd-rust pq recover \"<24-word phrase or 64-hex>\"",
-                dim("Recover on a fresh machine:")
-            );
-            println!(
-                "  {} fluxd-rust pq seed --new",
-                dim("Generate a brand-new hash vault seed:")
-            );
-            return Ok(());
+            println!("  Recover with fluxd-rust pq recover --seed-file <path> or --stdin.");
+            Ok(())
         }
         "list" | "ls" | "balance" | "bal" => {
             let mut include_archived = false;
@@ -3483,7 +3481,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             if matches!(sub.as_str(), "balance" | "bal") {
-                println!("{}", bold(&cyan("Hash Vaults Balance")));
+                println!("{}", bold(&cyan("Legacy Hash Vaults balance")));
                 println!("  Confirmed:    {} FLUX", green(&format!("{confirmed:.8}")));
                 println!("  Unconfirmed:  {unconfirmed:.8} FLUX");
                 println!("  Vaults:       {active} active · {archived} archived");
@@ -3494,14 +3492,14 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             }
             println!(
                 "{} ({} active · {} archived · {} FLUX)",
-                bold(&cyan("Hash Vaults")),
+                bold(&cyan("Legacy Hash Vaults (withdrawals only)")),
                 active,
                 archived,
                 green(&format!("{:.8}", confirmed + unconfirmed))
             );
             if let Some(arr) = val.get("vaults").and_then(|v| v.as_array()) {
                 if arr.is_empty() {
-                    println!("  No hash vaults yet. To create one, run fluxd-rust pq new");
+                    println!("  No legacy Hash Vault records found.");
                 }
                 for row in arr {
                     let kind = row
@@ -3545,7 +3543,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     vault_status::print_warnings(row);
                 }
             }
-            return Ok(());
+            Ok(())
         }
         "recover" | "restore" => {
             let mut seed_tokens: Vec<String> = Vec::new();
@@ -3634,7 +3632,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 raw.zeroize();
                 if trimmed.is_empty() {
                     return Err(
-                        "stdin was empty; expected 24-word BIP-39 phrase or hex seed".to_string(),
+                        "Expected an existing BIP-39 phrase or hex seed on stdin".to_string()
                     );
                 }
                 Some(trimmed)
@@ -3729,7 +3727,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     vault_status::print_warnings(row);
                 }
             }
-            return Ok(());
+            Ok(())
         }
         "inheritance-new" => {
             let mut locktime: Option<u32> = None;
@@ -3846,7 +3844,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             if let Some(w) = val.get("singleUseWarning").and_then(|v| v.as_str()) {
                 println!("\n  {} {w}", yellow("NOTE:"));
             }
-            return Ok(());
+            Ok(())
         }
         "clawback-new" => {
             let mut delay_blocks: Option<u32> = None;
@@ -3964,7 +3962,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
             if let Some(note) = val.get("securityNote").and_then(|v| v.as_str()) {
                 println!("\n  {} {note}", yellow("NOTE:"));
             }
-            return Ok(());
+            Ok(())
         }
         "timelock-list" => {
             let mut include_archived = true;
@@ -4069,7 +4067,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     }
                 }
             }
-            return Ok(());
+            Ok(())
         }
         "timelock-spend" => {
             let parsed = parse_pq_timelock_spend_args(args)?;
@@ -4124,7 +4122,7 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 let fee = val.get("fee").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 println!("  Amount:         {amt:.8} FLUX (fee {fee:.8} FLUX)");
             }
-            return Ok(());
+            Ok(())
         }
         "timelock-alarms" | "alarms" => {
             if !args.is_empty() {
@@ -4199,125 +4197,10 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                     println!("    {msg}");
                 }
             }
-            return Ok(());
+            Ok(())
         }
-        _ => {}
+        _ => Err(PQ_USAGE.to_string()),
     }
-
-    let (method, params): (&str, Vec<Value>) = match sub.as_str() {
-        "new" | "single" | "1of1" => (
-            "createpqvault",
-            args.iter().take(1).map(|s| json!(s)).collect(),
-        ),
-        "multisig" | "2of2" => (
-            "createpqmultisigvault",
-            args.iter().take(2).map(|s| json!(s)).collect(),
-        ),
-        "align-hd" => {
-            let mut force_if_funded = false;
-            for arg in args {
-                match arg.as_str() {
-                    "--force-if-funded" => force_if_funded = true,
-                    other => {
-                        return Err(format!(
-                            "unknown option '{other}' (expected: fluxd-rust pq align-hd [--force-if-funded])"
-                        ));
-                    }
-                }
-            }
-            let val = rpc_call(
-                &endpoint,
-                "alignpqtohd",
-                Value::Array(vec![json!(force_if_funded)]),
-            )?;
-            if opts.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
-                );
-                return Ok(());
-            }
-            let fp = val
-                .get("hdFingerprint")
-                .and_then(|v| v.as_str())
-                .unwrap_or("-");
-            let archived = val
-                .get("archivedVaultCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            println!(
-                "{}",
-                green(&format!(
-                    "Hash Vaults aligned to unified 24-word HD seed (fingerprint {fp})."
-                ))
-            );
-            println!("  Archived old hash vaults: {archived}");
-            if let Some(bak) = val.get("backupFile").and_then(|v| v.as_str()) {
-                println!(
-                    "  Previous store backup:  {}",
-                    crate::p2p::sanitize_terminal_text(bak)
-                );
-            }
-            return Ok(());
-        }
-        other => {
-            return Err(format!(
-                "unknown pq subcommand '{other}' (expected: new [pubkey] | multisig [pubkey_a pubkey_b] | list [--all] | balance | seed [--new] | align-hd | recover [seed | --stdin] | inheritance-new --locktime <n> | clawback-new --delay-blocks <n> | timelock-list | timelock-spend <addr> <branch> <dest> | alarms)"
-            ));
-        }
-    };
-
-    let val = rpc_call(&endpoint, method, Value::Array(params))?;
-    if opts.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
-        );
-        return Ok(());
-    }
-
-    let kind = val
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("pq_1of1");
-    println!("{}", bold(&cyan(&format!("Hash Vault ({kind})"))));
-    if let Some(addr) = val.get("address").and_then(|v| v.as_str()) {
-        println!("  Vault Address:  {}", green(addr));
-    }
-    if val
-        .get("deterministic")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        let idx = val
-            .get("derivationIndex")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        println!(
-            "  Derivation:     {} (single-seed recoverable via `fluxd-rust pq recover`)",
-            green(&format!("Deterministic Seed #{idx}"))
-        );
-    }
-    if let Some(sz) = val.get("scriptSize").and_then(|v| v.as_u64()) {
-        println!("  Redeem Size:    {sz} bytes (standard mainnet P2SH)");
-    }
-    if let Some(rs) = val.get("redeemScript").and_then(|v| v.as_str()) {
-        println!("  Redeem Script:  {rs}");
-    }
-    if let Some(p) = val.get("preimage").and_then(|v| v.as_str()) {
-        println!("  Secret Preimg:  {}", yellow(p));
-    }
-    if let Some(arr) = val.get("preimages").and_then(|v| v.as_array()) {
-        for (i, p) in arr.iter().enumerate() {
-            if let Some(s) = p.as_str() {
-                println!("  Preimage [{}]:   {}", i, yellow(s));
-            }
-        }
-    }
-    if let Some(w) = val.get("singleUseWarning").and_then(|v| v.as_str()) {
-        println!("\n  {} {w}", yellow("NOTE:"));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -6618,7 +6501,7 @@ _fluxd_rust() {
         'peers:List connected peers'
         'balance:Show wallet balance'
         'ssp:Manage 2-of-2 mobile multisig (SSP-compatible)'
-        'pq:Manage Hash Vaults'
+        'pq:Manage timelocked vaults'
         'nodes:Manage wallet FluxNodes and delegates'
         'fusion:Check and claim Fusion Parallel Asset rewards'
         'tx:Dry-run raw transactions through consensus VM'
@@ -6648,7 +6531,7 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ("peers", "List connected peers"),
                 ("balance", "Show wallet balance"),
                 ("ssp", "Manage 2-of-2 mobile multisig (SSP-compatible)"),
-                ("pq", "Manage Hash Vaults"),
+                ("pq", "Manage timelocked vaults"),
                 (
                     "wallet",
                     "Manage HD seed wallet (info, seed, restore, encrypt, backup, rekey)",
@@ -6917,12 +6800,27 @@ mod tests {
             _ => panic!("expected SimpleCommand::Ssp"),
         }
 
-        let pq_cmd = try_parse_simple_command(&["pq".to_string(), "multisig".to_string()])
-            .expect("parse pq")
-            .expect("should match pq");
-        match pq_cmd {
-            SimpleCommand::Pq { subcommand, .. } => assert_eq!(subcommand, "multisig"),
-            _ => panic!("expected SimpleCommand::Pq"),
+        let pq_cmd = try_parse_simple_command(&["pq".into()]).unwrap().unwrap();
+        assert!(matches!(pq_cmd,SimpleCommand::Pq{subcommand,..} if subcommand=="timelock-list"));
+        for retired in ["new", "single", "1of1", "multisig", "2of2", "align-hd"] {
+            assert!(
+                try_parse_simple_command(&["pq".into(), retired.into()]).is_err(),
+                "{retired}"
+            );
+        }
+        for cmd in ["seed", "backup"] {
+            for retired in ["--new", "--rotate", "new"] {
+                assert!(
+                    try_parse_simple_command(&["pq".into(), cmd.into(), retired.into()]).is_err()
+                );
+            }
+            assert!(try_parse_simple_command(&[
+                "pq".into(),
+                cmd.into(),
+                "--allow-unencrypted".into()
+            ])
+            .unwrap()
+            .is_some());
         }
 
         let inh_cmd = try_parse_simple_command(&[

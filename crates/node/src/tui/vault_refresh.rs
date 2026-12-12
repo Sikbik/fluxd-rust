@@ -80,10 +80,10 @@ impl VaultRefresh {
 
     pub(super) fn refresh(&mut self, state: &mut TuiState, rt: &TuiInit, height: i32) {
         let network = state.network;
-        if state.wallet_mode == WalletMode::PqVault {
+        if state.wallet_mode == WalletMode::Timelock {
             // Serialize with any hidden check before reloading the visible store.
             self.finish(state);
-            if state.pq_timelock_open {
+            if !state.showing_legacy_vaults() {
                 state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
                     &rt.chainstate,
                     &rt.mempool,
@@ -100,7 +100,7 @@ impl VaultRefresh {
                 &rt.mempool,
                 &rt.wallet,
                 network,
-                state.pq_timelock_open,
+                !state.showing_legacy_vaults(),
             )
             .apply(state);
             return;

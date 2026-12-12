@@ -62,13 +62,6 @@ impl Target {
                     None,
                 )
             }
-            WalletMode::PqVault if !state.pq_timelock_open => {
-                let vault = state.selected_pq_vault()?;
-                if vault.archived || vault.spent_txid.is_some() {
-                    return None;
-                }
-                (vault.address.clone(), None)
-            }
             _ => return None,
         };
         Some(Self {
@@ -181,8 +174,8 @@ pub(super) fn open(state: &mut TuiState) {
             "Address details require a local wallet."
         } else if state.privacy_mode {
             "Turn off Privacy Mode to view address details."
-        } else if state.wallet_mode == WalletMode::PqVault {
-            "Select an active vault. Never reuse a spent vault address."
+        } else if state.wallet_mode == WalletMode::Timelock {
+            "Address details are available for Standard and SSP wallets."
         } else if state.wallet_mode == WalletMode::SspMultisig {
             "Check SSP pairing and select a verified receive address."
         } else {
@@ -395,8 +388,7 @@ fn origin(target: &Target, state: &TuiState) -> &'static str {
         Some(TransparentReceive) => "Transparent  /  Legacy wallet",
         Some(Sapling) if state.wallet_hd_meta.is_some() => "Sapling  /  HD wallet",
         Some(Sapling) => "Sapling  /  Legacy wallet",
-        None if target.mode == WalletMode::SspMultisig => "SSP  /  2-of-2 mobile multisig",
-        None => "Single-use P2SH hash vault",
+        None => "SSP  /  2-of-2 mobile multisig",
     }
 }
 
@@ -464,7 +456,6 @@ pub(super) fn draw(frame: Frame<'_, '_>, state: &mut TuiState) {
             let note = if !target.exportable() {
                 match target.mode {
                     WalletMode::SspMultisig => "Both signers are required. Back up the wallet and the mobile key separately. No single private key controls this address.",
-                    WalletMode::PqVault => "Spending requires the vault script, signing keys and secret preimages. Keep a current wallet backup and the matching vault recovery phrase.",
                     _ => "Watch only. This wallet has no private spending key for this address.",
                 }
             } else if state.wallet_integrity_alert.is_some() {

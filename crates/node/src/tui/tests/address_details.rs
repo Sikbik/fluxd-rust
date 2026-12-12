@@ -326,7 +326,8 @@ fn script_addresses_explain_their_own_recovery_without_a_single_key() {
     let _ = funded_pq_vaults(&mut h);
     h.key(KeyCode::Char('D'));
     let details = h.render(80, 24);
-    assert!(details.contains("preimages") && !details.contains("Export private key"));
+    assert!(h.state.address_details.is_none());
+    assert!(!details.contains("Export private key"));
     h.state.pq_show_archived = true;
     h.state.pq_vault.as_mut().unwrap().vaults[h.state.pq_selected].archived = true;
     h.render(80, 24);

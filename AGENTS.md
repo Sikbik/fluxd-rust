@@ -22,7 +22,7 @@
 | `crates/p2p` | Peer messages, Flux v2 transport, service negotiation and SOCKS5 |
 | `crates/rpc` | Shared HTTP client and server framing |
 | `crates/wallet` | HD keys and mnemonic handling |
-| `crates/vaults` | Hash vaults, timelocks and SSP script and signing routines |
+| `crates/vaults` | Timelock and SSP scripts, plus legacy vault recovery and signing |
 | `crates/cold` | Offline transaction review, signing and QR framing |
 | `crates/lightserver` | Electrum and Esplora protocol helpers and request limits |
 | `crates/tui` | Terminal graphics and chart rendering |
