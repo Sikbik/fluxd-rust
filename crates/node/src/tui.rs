@@ -1226,10 +1226,10 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/profile",
         aliases: &[],
-        description: "Tuning preset (low|default|high)",
+        description: "Tuning preset (auto|low-ram|balanced|fast)",
         category: "Configuration",
         quick: false,
-        action: CommandAction::Hint("Restart required: fluxd --profile <low|default|high>"),
+        action: CommandAction::Hint("Restart with fluxd --profile <auto|low-ram|balanced|fast>"),
     },
     CommandSpec {
         command: "/network",
@@ -27955,6 +27955,12 @@ mod tests {
             ("127.0.0.1".to_string(), 18080)
         );
         assert_eq!(DEFAULT_ATTACH_PORT, 18080);
+        let help = crate::usage();
+        let flag = help
+            .lines()
+            .find(|line| line.trim_start().starts_with("--tui-attach "))
+            .unwrap();
+        assert!(flag.contains(&format!("(default port: {DEFAULT_ATTACH_PORT})")));
         assert_eq!(
             parse_remote_host_port("127.0.0.1").unwrap(),
             ("127.0.0.1".to_string(), DEFAULT_ATTACH_PORT)

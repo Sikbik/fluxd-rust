@@ -9,7 +9,7 @@ on:
         type: string
         default: ""
       draft:
-        description: "Keep the target GitHub Release in draft state while uploading assets"
+        description: "Set to true with a release tag to verify and upload archives to an existing draft"
         required: false
         type: boolean
         default: false

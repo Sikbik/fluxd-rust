@@ -23,7 +23,7 @@ COPY crates/ ./crates/
 # Propagate Cargo failures even if the curve build script already succeeded.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG CARGO_BUILD_JOBS=2
-RUN cargo build -p fluxd --release --locked --jobs "$CARGO_BUILD_JOBS" --bins --message-format=json-render-diagnostics | \
+RUN cargo build -p fluxd --release --locked --jobs "${CARGO_BUILD_JOBS:-2}" --bins --message-format=json-render-diagnostics | \
     python3 -B scripts/check_release_backend.py
 RUN test "$(target/release/fluxd-rust --version)" = "fluxd-rust $(cat VERSION)"
 

@@ -62,6 +62,6 @@ services:
 
 ## Build pins
 
-The Dockerfile pins the official Rust and Debian multi-platform indexes. Refresh the pins with the top-level digests reported by `docker buildx imagetools inspect rust:1.99.1-bookworm` and `docker buildx imagetools inspect debian:bookworm-slim`. Verify each index contains both `linux/amd64` and `linux/arm64`. Keep the Rust tag and [release job](../.github/workflows/release.yml) aligned with [rust-toolchain.toml](../rust-toolchain.toml).
+The Dockerfile pins the official Rust and Debian multi-platform indexes. Refresh the pins with the top-level digests reported by `docker buildx imagetools inspect rust:1.99.1-bookworm` and `docker buildx imagetools inspect debian:bookworm-slim`. Verify each index contains both `linux/amd64` and `linux/arm64`. Keep the Rust tag and compiler versions in [release](../.github/workflows/release.yml), [CI](../.github/workflows/ci.yml) and [parity](../.github/workflows/parity.yml) aligned with [rust-toolchain.toml](../rust-toolchain.toml).
 
 The build uses the locked dependencies, checks the compiler and active serial curve backend, then compares the daemon version with `VERSION`. The final stage runs all three binaries with `--version` as the service user. Debian package repositories and hosted runner images can still change. These checks do not guarantee byte-identical artifacts.

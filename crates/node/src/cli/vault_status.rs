@@ -149,6 +149,10 @@ mod tests {
         assert!(scan_status(&limited)
             .unwrap()
             .contains("History limit reached"));
+        let unknown = json!({"historyLimited":true,"alerts":[]});
+        assert!(scan_status(&unknown)
+            .unwrap()
+            .contains("Block scan coverage unknown."));
         let both = json!({"historyLimited":true,"unreadableHeights":17,"alerts":[]});
         let warning = scan_status(&both).unwrap();
         assert!(warning.contains("History limit reached"));

@@ -125,7 +125,8 @@ jobs:
           ./target/release/fluxd-cli --help
       - name: Exercise daemon startup, snapshots, diagnostics and shutdown on regtest
         run: python3 -B scripts/test_daemon.py
-      - name: Check offline wallet recovery and C++ UTXO commitment vectors
+      - name: Check offline wallet recovery, UTXO commitments and dashboard metrics
         run: |
           python3 -B scripts/test_wallet_recovery.py
           python3 -B scripts/test_cpp_utxo_commitment.py
+          python3 -B scripts/test_stats_delta.py

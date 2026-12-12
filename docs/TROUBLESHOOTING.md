@@ -175,8 +175,10 @@ Fix:
 - Prefer running with no explicit `--db-*` flags first (the daemon auto-tunes/clamps the most dangerous
   combinations), then only override if needed.
 - If you do override:
-  - `--db-write-buffer-mb` should be at least `partitions × --db-memtable-mb`.
-  - `--db-journal-mb` should be at least `2 × partitions × --db-memtable-mb`.
+  - Use the [memtable budgets](CONFIGURATION.md#fjall-tuning) for the selected profile. The
+    minimum write buffer is the sum across seven full-sized, seven capped at 8 MiB
+    and nine capped at 2 MiB memtables.
+  - The minimum journal is twice that budget or 64 MiB, whichever is larger.
   - If you see sustained journal pressure, increase `--db-journal-mb`, reduce `--db-memtable-mb`, and/or
     increase `--db-flush-workers`.
 
@@ -221,7 +223,7 @@ Mitigations:
 ## Dashboard not reachable
 
 Symptoms:
-- Cannot load `http://host:8080/`.
+- Cannot load `http://host:18080/`.
 
 Fix:
 - Ensure `--dashboard-addr` is set and bound to an accessible interface.

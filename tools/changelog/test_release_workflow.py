@@ -14,6 +14,11 @@ def jobs(name):
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
+    def test_container_build_jobs_keep_a_default_for_empty_overrides(self):
+        dockerfile = (WORKFLOWS.parents[1] / "Dockerfile").read_text(encoding="utf-8")
+        self.assertLess(dockerfile.index("ARG CARGO_BUILD_JOBS=2"),
+                        dockerfile.index('--jobs "${CARGO_BUILD_JOBS:-2}"'))
+
     def test_only_drafts_build_and_publish(self):
         tag = jobs("release-tag.yml")
         attach = tag["attach-binaries"]
@@ -26,6 +31,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_attestation_and_upload_wait_for_the_packaged_linux_check(self):
         release = jobs("release.yml")
         self.assertIn("needs: build", release["parity"])
+        self.assertIn("inputs.draft", release["parity"].split("uses:")[0])
         self.assertIn("uses: ./.github/workflows/parity.yml", release["parity"])
         self.assertIn("use_release_artifact: true", release["parity"])
         publish = release["publish"]
@@ -38,5 +44,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         parity = jobs("parity.yml")["parity"]
         self.assertNotIn("cache-directories:", parity)
         self.assertIn("uses: actions/cache@", parity)
+        self.assertNotIn("restore-keys:", parity)
         self.assertIn("hashFiles('scripts/parity_inputs.sh')", parity)
         self.assertLess(parity.index("uses: actions/cache@"), parity.index("scripts/parity_inputs.sh --fetch"))
