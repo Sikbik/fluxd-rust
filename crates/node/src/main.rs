@@ -10237,12 +10237,14 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             }
         }
         if in_flight_connect.is_none() {
-            cap_header_gap(
-                chainstate.as_ref(),
-                header_lead,
-                write_lock.as_ref(),
-                &header_cursor,
-            )?;
+            run_blocking_inline(|| {
+                cap_header_gap(
+                    chainstate.as_ref(),
+                    header_lead,
+                    write_lock.as_ref(),
+                    &header_cursor,
+                )
+            })?;
         }
         let best_block_height = chainstate
             .best_block()
@@ -10395,15 +10397,17 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             if gap > 0 && last_progress_at.elapsed() > Duration::from_secs(BLOCK_STALL_SECS) {
                 consecutive_stalls = consecutive_stalls.saturating_add(1);
                 if consecutive_stalls >= 2
-                    && recover_stalled_header_tip(
-                        chainstate.as_ref(),
-                        params.as_ref(),
-                        write_lock.as_ref(),
-                        &header_cursor,
-                        header_notify.as_ref(),
-                        missing[0],
-                        gap,
-                    )?
+                    && run_blocking_inline(|| {
+                        recover_stalled_header_tip(
+                            chainstate.as_ref(),
+                            params.as_ref(),
+                            write_lock.as_ref(),
+                            &header_cursor,
+                            header_notify.as_ref(),
+                            missing[0],
+                            gap,
+                        )
+                    })?
                 {
                     consecutive_stalls = 0;
                     last_progress_at = Instant::now();
@@ -11065,9 +11069,9 @@ where
         return Ok(Some(Vec::new()));
     }
 
-    if defer_recovery && chainstate.has_unconnected_blocks() {
-        return Ok(None);
-    }
+    // Only stored bodies on the selected path require activation. Retained
+    // bodies on an unrelated fork must not force every sync tick off the fast path.
+    let check_staged = defer_recovery && chainstate.has_unconnected_blocks();
 
     let (anchor_hash, anchor_height) = if header_descends_from(
         chainstate,
@@ -11117,7 +11121,14 @@ where
                 .header_entry(&hash)
                 .map_err(|err| err.to_string())?
                 .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
-            if defer_recovery && entry.has_block() {
+            if defer_recovery
+                && (entry.has_block()
+                    || entry.is_failed()
+                    || (check_staged
+                        && chainstate
+                            .has_unconnected_block(&hash)
+                            .map_err(|e| e.to_string())?))
+            {
                 return Ok(None);
             }
             window_hashes.push((hash, entry.is_failed(), entry.has_block()));

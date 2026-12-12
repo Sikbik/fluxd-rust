@@ -22900,6 +22900,10 @@ pub(crate) fn submit_raw_transaction<S: fluxd_storage::KeyValueStore>(
                 }
             }
         }
+        Err(err) if err.kind == MempoolErrorKind::Internal => {
+            // A generation change during validation is retryable.
+            return Err(RpcError::new(RPC_INTERNAL_ERROR, err.message));
+        }
         Err(err) => {
             if err.kind != MempoolErrorKind::AlreadyInMempool {
                 let message = match err.kind {

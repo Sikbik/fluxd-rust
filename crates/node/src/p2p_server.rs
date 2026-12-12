@@ -738,6 +738,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
     let verify_limiter = Arc::new(TxVerifyLimiter::default());
     let verify_semaphore = Arc::new(Semaphore::new(default_tx_verify_concurrency()));
     let cfcheckpt_cache = Arc::new(CfCheckptCache::default());
+    let announcements = Arc::new(getdata::Announcements::default());
 
     loop {
         let (stream, remote_addr) = tokio::select! {
@@ -830,6 +831,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
         let tx_announce = tx_announce.clone();
         let block_announce = block_announce.clone();
         let cfcheckpt_cache = Arc::clone(&cfcheckpt_cache);
+        let announcements = Arc::clone(&announcements);
         let verify_limiter = Arc::clone(&verify_limiter);
         let verify_semaphore = Arc::clone(&verify_semaphore);
         let slot_manager_peer = Arc::clone(&slot_manager);
@@ -860,6 +862,7 @@ pub async fn serve_inbound_p2p<S: KeyValueStore + Send + Sync + 'static>(
                 tx_announce,
                 block_announce,
                 cfcheckpt_cache,
+                announcements,
                 verify_limiter,
                 verify_semaphore,
                 peer_shutdown,
@@ -908,6 +911,7 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     tx_announce: broadcast::Sender<Hash256>,
     block_announce: broadcast::Sender<Hash256>,
     cfcheckpt_cache: Arc<CfCheckptCache>,
+    announcements: Arc<getdata::Announcements>,
     verify_limiter: Arc<TxVerifyLimiter>,
     verify_semaphore: Arc<Semaphore>,
     mut shutdown: watch::Receiver<bool>,
@@ -1015,18 +1019,25 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
                 limiter.note_recv(wire_len.max(payload.len().saturating_add(24)))?;
 
-                if command == "getdata" {
+                if matches!(command.as_str(), "getdata" | "getblocktxn") {
                     // A request can entail many sequential reads. Stop queuing them
                     // as soon as the connection is evicted or the node shuts down.
                     tokio::select! {
                         biased;
                         _ = shutdown.wait_for(|stop| *stop) => break,
                         _ = &mut evict_rx => return Err("evicted to make room for inbound peer".into()),
-                        _ = tokio::time::sleep_until(read_deadline) => return Err("getdata timed out".into()),
-                        result = handle_getdata(
-                            &mut peer, &mut limiter, &mut misbehavior, &chainstate, &mempool, &payload,
-                        ) => result?,
+                        _ = tokio::time::sleep_until(read_deadline) => return Err(format!("{command} timed out")),
+                        result = async {
+                            if command == "getdata" {
+                                handle_getdata(&mut peer, &mut limiter, &mut misbehavior, &chainstate, &mempool, &payload).await
+                            } else {
+                                handle_getblocktxn(&mut peer, &mut limiter, &mut misbehavior, &chainstate, &payload).await
+                            }
+                        } => result?,
                     }
+                    // A healthy peer deserves the full next-message interval
+                    // after we finish streaming a response.
+                    read_deadline = tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
                     continue;
                 }
 
@@ -1084,7 +1095,8 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                         announce_block_limited(
                             &mut peer,
                             &mut limiter,
-                            chainstate.as_ref(),
+                            &chainstate,
+                            &announcements,
                             block_hash,
                             peer_prefers_headers,
                             peer_wants_cmpct_hb,
@@ -1101,32 +1113,22 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn announce_block_limited<S: KeyValueStore>(
+async fn announce_block_limited<S: KeyValueStore + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
-    chainstate: &ChainState<S>,
+    chainstate: &Arc<ChainState<S>>,
+    announcements: &getdata::Announcements,
     block_hash: Hash256,
     peer_prefers_headers: bool,
     peer_wants_cmpct_hb: bool,
 ) -> Result<(), String> {
     if peer_wants_cmpct_hb {
-        if let Ok(Some(location)) = chainstate.block_location(&block_hash) {
-            if let Ok(block_bytes) = chainstate.read_block(location) {
-                if let Ok(block) = Block::consensus_decode(&block_bytes) {
-                    let nonce: u64 = rand::random();
-                    if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
-                        if let Ok(payload) = build_cmpctblock_payload(&cmpct) {
-                            return send_message_limited(peer, limiter, "cmpctblock", &payload)
-                                .await;
-                        }
-                    }
-                }
-            }
+        if let Some(payload) = announcements.compact(chainstate, block_hash).await {
+            return send_message_limited(peer, limiter, "cmpctblock", &payload).await;
         }
     }
     if peer_prefers_headers {
-        if let Ok(Some(header_bytes)) = chainstate.block_header_bytes(&block_hash) {
-            let payload = build_headers_payload(&[header_bytes]);
+        if let Some(payload) = announcements.headers(chainstate, block_hash).await {
             return send_message_limited(peer, limiter, "headers", &payload).await;
         }
     }
@@ -1303,9 +1305,6 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 misbehavior.record(20, "malformed sendcmpct payload")?;
             }
         },
-        "getblocktxn" => {
-            handle_getblocktxn(peer, limiter, misbehavior, chainstate.as_ref(), payload).await?
-        }
         "getcfilters" => {
             handle_getcfilters(peer, limiter, misbehavior, chainstate, payload).await?
         }
@@ -1976,14 +1975,13 @@ async fn handle_getdata<S: KeyValueStore + 'static>(
     Ok(())
 }
 
-async fn handle_getblocktxn<S: KeyValueStore>(
+async fn handle_getblocktxn<S: KeyValueStore + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
     misbehavior: &mut InboundMisbehavior,
-    chainstate: &ChainState<S>,
+    chainstate: &Arc<ChainState<S>>,
     payload: &[u8],
 ) -> Result<(), String> {
-    const MAX_GETBLOCKTXN_DEPTH: i32 = 15;
     let req = match parse_getblocktxn(payload) {
         Ok(req) => req,
         Err(_) => {
@@ -1991,46 +1989,13 @@ async fn handle_getblocktxn<S: KeyValueStore>(
             return Ok(());
         }
     };
-    let Some(entry) = chainstate
-        .header_entry(&req.block_hash)
-        .map_err(|err| err.to_string())?
-    else {
-        return Ok(());
-    };
-    let tip_height = chainstate
-        .best_block()
-        .map_err(|err| err.to_string())?
-        .map(|t| t.height)
-        .unwrap_or(-1);
-    if tip_height.saturating_sub(entry.height) > MAX_GETBLOCKTXN_DEPTH {
-        return Ok(());
+    match getdata::transactions(chainstate, req).await? {
+        getdata::TxResponse::Missing => Ok(()),
+        getdata::TxResponse::BadIndex => misbehavior.record(50, "getblocktxn index out of bounds"),
+        getdata::TxResponse::Found(payload) => {
+            send_message_limited(peer, limiter, "blocktxn", &payload).await
+        }
     }
-    let Some(loc) = chainstate
-        .block_location(&req.block_hash)
-        .map_err(|err| err.to_string())?
-    else {
-        return Ok(());
-    };
-    let Ok(block_bytes) = chainstate.read_block(loc) else {
-        return Ok(());
-    };
-    let Ok(block) = Block::consensus_decode(&block_bytes) else {
-        return Ok(());
-    };
-    let mut txn = Vec::with_capacity(req.indexes.len());
-    for &idx in &req.indexes {
-        let Some(tx) = block.transactions.get(idx as usize) else {
-            misbehavior.record(50, "getblocktxn index out of bounds")?;
-            return Ok(());
-        };
-        txn.push(tx.clone());
-    }
-    let resp = BlockTransactions {
-        block_hash: req.block_hash,
-        txn,
-    };
-    let payload = build_blocktxn_payload(&resp)?;
-    send_message_limited(peer, limiter, "blocktxn", &payload).await
 }
 
 enum Bip157Lookup<T> {

@@ -1,9 +1,11 @@
 //! Read and prepare one response at a time. Never buffer a whole getdata batch.
 
+use super::{build_blocktxn_payload, build_headers_payload, BlockTransactions};
 use super::{build_cmpctblock_payload, Block, ChainState, CompactBlock, Hash256, KeyValueStore};
 use fluxd_chainstate::flatfiles::FlatFileError;
 use fluxd_chainstate::state::ChainStateError;
 use fluxd_consensus::constants::MAX_CMPCTBLOCK_DEPTH;
+use fluxd_primitives::compact_block::BlockTransactionsRequest;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -78,6 +80,118 @@ fn read<S: KeyValueStore>(
     Ok(Some(("block", bytes)))
 }
 
+pub(super) enum TxResponse {
+    Missing,
+    BadIndex,
+    Found(Vec<u8>),
+}
+
+pub(super) async fn transactions<S: KeyValueStore + 'static>(
+    chainstate: &Arc<ChainState<S>>,
+    req: BlockTransactionsRequest,
+) -> Result<TxResponse, String> {
+    let chainstate = Arc::clone(chainstate);
+    blocking_read(&BLOCK_READS, move || {
+        const MAX_GETBLOCKTXN_DEPTH: i32 = 15;
+        let Some(entry) = chainstate
+            .header_entry(&req.block_hash)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(TxResponse::Missing);
+        };
+        let tip_height = chainstate
+            .best_block()
+            .map_err(|err| err.to_string())?
+            .map(|t| t.height)
+            .unwrap_or(-1);
+        if tip_height.saturating_sub(entry.height) > MAX_GETBLOCKTXN_DEPTH {
+            return Ok(TxResponse::Missing);
+        }
+        let Some(loc) = chainstate
+            .block_location(&req.block_hash)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(TxResponse::Missing);
+        };
+        let Ok(block_bytes) = chainstate.read_block(loc) else {
+            return Ok(TxResponse::Missing);
+        };
+        let Ok(block) = Block::consensus_decode(&block_bytes) else {
+            return Ok(TxResponse::Missing);
+        };
+        let mut txn = Vec::with_capacity(req.indexes.len());
+        for &idx in &req.indexes {
+            let Some(tx) = block.transactions.get(idx as usize) else {
+                return Ok(TxResponse::BadIndex);
+            };
+            txn.push(tx.clone());
+        }
+        let resp = BlockTransactions {
+            block_hash: req.block_hash,
+            txn,
+        };
+        let payload = build_blocktxn_payload(&resp)?;
+        Ok(TxResponse::Found(payload))
+    })
+    .await
+}
+
+// Share one encoded announcement of each type per listener. A slow socket
+// holds an Arc only. Neither the creation lock nor a read permit spans a send.
+type LastAnnouncement = tokio::sync::Mutex<Option<(Hash256, Arc<[u8]>)>>;
+
+#[derive(Default)]
+pub(super) struct Announcements {
+    compact: LastAnnouncement,
+    headers: LastAnnouncement,
+}
+
+impl Announcements {
+    async fn prepare(
+        slot: &LastAnnouncement,
+        hash: Hash256,
+        build: impl FnOnce() -> Result<Option<Vec<u8>>, String> + Send + 'static,
+    ) -> Option<Arc<[u8]>> {
+        let mut last = slot.lock().await;
+        if let Some((_, payload)) = last.as_ref().filter(|(key, _)| *key == hash) {
+            return Some(Arc::clone(payload));
+        }
+        let payload: Arc<[u8]> = blocking_read(&BLOCK_READS, build).await.ok()??.into();
+        *last = Some((hash, Arc::clone(&payload)));
+        Some(payload)
+    }
+
+    pub(super) async fn compact<S: KeyValueStore + 'static>(
+        &self,
+        cs: &Arc<ChainState<S>>,
+        hash: Hash256,
+    ) -> Option<Arc<[u8]>> {
+        let cs = Arc::clone(cs);
+        Self::prepare(&self.compact, hash, move || {
+            Ok(match read(&cs, hash, true)? {
+                Some(("cmpctblock", payload)) => Some(payload),
+                _ => None,
+            })
+        })
+        .await
+    }
+
+    pub(super) async fn headers<S: KeyValueStore + 'static>(
+        &self,
+        cs: &Arc<ChainState<S>>,
+        hash: Hash256,
+    ) -> Option<Arc<[u8]>> {
+        let cs = Arc::clone(cs);
+        Self::prepare(&self.headers, hash, move || {
+            Ok(cs
+                .block_header_bytes(&hash)
+                .map_err(|e| e.to_string())?
+                .map(|header| build_headers_payload(&[header])))
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,7 +239,26 @@ mod tests {
                 .hash(),
             hash
         );
-        for height in 1..=MAX_CMPCTBLOCK_DEPTH + 1 {
+        let cache = Announcements::default();
+        let (left, right) = tokio::join!(cache.compact(&cs, hash), cache.compact(&cs, hash));
+        assert!(Arc::ptr_eq(&left.unwrap(), &right.unwrap()));
+        let headers = cache.headers(&cs, hash).await.unwrap();
+        assert_eq!(crate::p2p::parse_headers(&headers).unwrap()[0].hash(), hash);
+        let request = |idx| BlockTransactionsRequest {
+            block_hash: hash,
+            indexes: vec![idx],
+        };
+        let TxResponse::Found(bytes) = transactions(&cs, request(0)).await.unwrap() else {
+            panic!("missing coinbase")
+        };
+        let txns = crate::p2p::parse_blocktxn(&bytes).unwrap();
+        assert_eq!(txns.block_hash, hash);
+        assert_eq!(txns.txn.len(), 1);
+        assert!(matches!(
+            transactions(&cs, request(1)).await.unwrap(),
+            TxResponse::BadIndex
+        ));
+        for height in 1..=MAX_CMPCTBLOCK_DEPTH.max(15) + 1 {
             connect_regtest_block(
                 &cs,
                 &params,
@@ -133,6 +266,20 @@ mod tests {
                 vec![build_coinbase_tx(height, &params, Vec::new())],
             );
         }
+        assert!(matches!(
+            transactions(&cs, request(0)).await.unwrap(),
+            TxResponse::Missing
+        ));
+        let tip = cs.best_block().unwrap().unwrap();
+        let payload = cache.compact(&cs, tip.hash).await.unwrap();
+        assert_eq!(
+            crate::p2p::parse_cmpctblock(&payload)
+                .unwrap()
+                .header
+                .hash(),
+            tip.hash
+        );
+        assert!(cache.compact(&cs, hash).await.is_none());
         assert_eq!(
             block_response(&cs, hash, true).await.unwrap().unwrap(),
             full

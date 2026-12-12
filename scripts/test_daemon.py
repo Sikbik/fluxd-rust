@@ -14,8 +14,6 @@ import unittest
 BIN = Path(os.environ.get("FLUXD_BIN_DIR", "target/release")).resolve()
 HOST = "127.0.0.1"
 REGTEST_GENESIS = "01998760a88dc2b5715f69d2f18c1d90e0b604612242d9099eaff3048dd1e0ce"
-
-
 GENESIS_COINBASE = "94c7aed6b2c67f1718006684bfc3b92081a2f19d59075691b189160d6f3aa13a"
 
 
@@ -80,7 +78,13 @@ class DaemonTests(unittest.TestCase):
             self.assertFalse((self.root / name / cookie).exists())
 
     def test_health_and_shutdown(self):
-        for name, flags in (("standard", []), ("lite", ["--lite"]), ("index", ["--explorer"])):
+        # Public test vector for scalar one, with nonexistent collateral.
+        # Regtest disables external benchmarks. Never enable the minter here.
+        fluxnode = ["--txindex", "--fluxnode", "--no-pon-minter",
+                    "--fluxnodeoutpoint", "11" * 32, "--fluxnodeindex", "0",
+                    "--fluxnodeprivkey", "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA"]
+        for name, flags in (("standard", []), ("lite", ["--lite"]),
+                            ("fluxnode", fluxnode), ("index", ["--explorer"])):
             with self.subTest(name=name):
                 proc = self.start(name, *flags)
                 info = json.loads(self.cli(name, "getblockchaininfo"))
@@ -99,7 +103,7 @@ class DaemonTests(unittest.TestCase):
                 raw = self.cli(name, "getblockheader", info["bestblockhash"], "false")
                 self.assertTrue(bytes.fromhex(raw.decode()))
                 self.assertEqual(self.cli(name, "verifychain"), b"true")
-                if name != "index":
+                if name in ("standard", "lite"):
                     with self.assertRaises(subprocess.CalledProcessError) as error:
                         self.cli(name, "verifychain", "3")
                     self.assertIn(b"txindex", error.exception.stderr)
@@ -108,8 +112,9 @@ class DaemonTests(unittest.TestCase):
                                         timeout=15, check=True, capture_output=True)
                 report = json.loads(output.stdout)["verifychain"]
                 self.assertEqual(report["checked_blocks"], 1)
-                self.assertEqual(report["skipped_indexes"], [] if name == "index" else
-                                 ["txindex", "spentindex", "addressindex"])
+                expected = {"index": [], "fluxnode": ["spentindex", "addressindex"]}
+                self.assertEqual(report["skipped_indexes"], expected.get(
+                    name, ["txindex", "spentindex", "addressindex"]))
 
     def test_shutdown_with_regtest_peer(self):
         addr = f"{HOST}:{self.free_port()}"

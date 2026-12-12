@@ -961,7 +961,31 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
                 Ok(mut batch) => {
                     chainstate.delete_unconnected_block(&mut batch, &block_hash);
                     match chainstate.commit_batch(batch) {
-                        Ok(()) => ConnectAttempt::Committed,
+                        Ok(()) => {
+                            // A competing writer can disconnect this block and replay its
+                            // transactions as soon as we release the chain writer lock.
+                            // Purge mined, conflicting and expired entries exactly once.
+                            let purge = crate::purge_mempool_for_connected_block(
+                                mempool,
+                                next_height,
+                                &block,
+                                txids.as_slice(),
+                            )?;
+                            if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
+                                let current_estimate = crate::current_fee_estimate(chainstate);
+                                if let Ok(mut estimator) = fee_estimator.lock() {
+                                    for txid in &purge.removed_txids {
+                                        estimator.remove_transaction(txid);
+                                    }
+                                    estimator.process_block(
+                                        u32::try_from(next_height.max(0)).unwrap_or(0),
+                                        purge.mined_entries.as_slice(),
+                                        current_estimate,
+                                    );
+                                }
+                            }
+                            ConnectAttempt::Committed
+                        }
                         Err(err) => {
                             ConnectAttempt::Fatal(format!("pon commit_batch failed: {err}"))
                         }
@@ -1012,41 +1036,6 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
             }
         }
     };
-
-    // Purge mined txs from mempool and feed fee estimator.
-    if let Ok(purge) =
-        crate::purge_mempool_for_connected_block(mempool, next_height, &block, txids.as_slice())
-    {
-        if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
-            let current_estimate = crate::current_fee_estimate(chainstate);
-            if let Ok(mut estimator) = fee_estimator.lock() {
-                for txid in &purge.removed_txids {
-                    estimator.remove_transaction(txid);
-                }
-                estimator.process_block(
-                    u32::try_from(next_height.max(0)).unwrap_or(0),
-                    purge.mined_entries.as_slice(),
-                    current_estimate,
-                );
-            }
-        }
-    }
-    // Also purge any remaining nullifier / FluxNode collateral conflicts and transactions expired
-    // at `next_height + 1`.
-    if let Ok(mut guard) = mempool.lock() {
-        let extra = guard.purge_for_block(
-            &block,
-            Some(txids.as_slice()),
-            next_height.saturating_add(1),
-        );
-        if !extra.conflicted.is_empty() || !extra.expired.is_empty() {
-            if let Ok(mut estimator) = fee_estimator.lock() {
-                for entry in extra.conflicted.iter().chain(extra.expired.iter()) {
-                    estimator.remove_transaction(&entry.txid);
-                }
-            }
-        }
-    }
 
     // Emit ZMQ notifications, wake ActiveFluxnode/sync loops, and push to all P2P peers immediately.
     if let Some(zmq_pub) = crate::zmq_publisher() {
