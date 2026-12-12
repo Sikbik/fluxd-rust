@@ -54,3 +54,20 @@ final state after reopening the temporary Fjall database.
 FLUXD_TEST_PUBLICATION_ROUNDS=4096 python3 -B scripts/test_isolated.py \
   cargo test --locked -p fluxd --lib fjall_readers_see_complete_tips
 ```
+
+## Upgrade from 0.4.0
+
+With both releases available locally, run the following on Linux. Each binary
+directory must contain `fluxd-rust` and `fluxd-cli`. The test creates its own
+temporary regtest data and uses loopback only.
+
+```bash
+FLUXD_OLD_BIN_DIR=/path/to/0.4.0 FLUXD_BIN_DIR="$PWD/target/release" \
+  unshare -Urn bash -ec 'ip link set lo up; exec python3 -B scripts/test_upgrade.py'
+```
+
+The drill checks that old indexes stay unavailable until a rebuild and that
+coverage survives a restart. It resumes a pending V3 state verification and
+imports the same legacy snapshot with both the file checksum and the old
+state commitment pinned. These checks use regtest genesis. A historical
+database also needs a separate replay.
