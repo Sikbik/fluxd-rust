@@ -12,10 +12,8 @@ use base64::Engine;
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32, Hrp};
 use rand::RngCore;
+use rand_10::{rand_core::UnwrapErr, rngs::SysRng};
 use sapling_crypto::keys::{FullViewingKey as SaplingFullViewingKey, PreparedIncomingViewingKey};
-use sapling_crypto::note_encryption::{
-    try_sapling_note_decryption, SaplingDomain, Zip212Enforcement,
-};
 use sapling_crypto::{
     IncrementalWitness as SaplingIncrementalWitness, MerklePath as SaplingMerklePath,
     PaymentAddress,
@@ -26,8 +24,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, Semaphore};
 use tokio::time::{timeout, Instant as TokioInstant};
 use transparent::address::TransparentAddress;
-use zcash_note_encryption::{EphemeralKeyBytes, ShieldedOutput, ENC_CIPHERTEXT_SIZE};
-use zcash_primitives::transaction::builder::{BuildConfig, Builder as ZcashTxBuilder};
+use zcash_primitives::transaction::builder::{
+    BuildConfig, Builder as ZcashTxBuilder, BundlePadding,
+};
 use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 use zcash_protocol::memo::MemoBytes;
 use zcash_protocol::value::Zatoshis;
@@ -88,7 +87,7 @@ use crate::mempool::{build_mempool_entry, Mempool, MempoolErrorKind, MempoolPoli
 use crate::p2p::{NetTotals, PeerKind, PeerRegistry};
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, HeaderMetrics, MempoolMetrics};
-use crate::wallet::{Wallet, WalletError, WALLET_FILE_VERSION};
+use crate::wallet::{decrypt_sapling_note, Wallet, WalletError, WALLET_FILE_VERSION};
 use crate::AddrBook;
 use crate::{db_info, Backend, Store};
 
@@ -9591,26 +9590,6 @@ impl Parameters for FluxZcashParams {
     }
 }
 
-struct SaplingOutputRef<'a> {
-    output: &'a fluxd_primitives::transaction::OutputDescription,
-}
-
-impl ShieldedOutput<SaplingDomain, ENC_CIPHERTEXT_SIZE> for SaplingOutputRef<'_> {
-    fn ephemeral_key(&self) -> EphemeralKeyBytes {
-        EphemeralKeyBytes(self.output.ephemeral_key)
-    }
-
-    fn cmstar_bytes(
-        &self,
-    ) -> <SaplingDomain as zcash_note_encryption::Domain>::ExtractedCommitmentBytes {
-        self.output.cm
-    }
-
-    fn enc_ciphertext(&self) -> &[u8; ENC_CIPHERTEXT_SIZE] {
-        &self.output.enc_ciphertext
-    }
-}
-
 fn transparent_address_from_flux_address(
     address: &str,
     network: Network,
@@ -9963,8 +9942,14 @@ fn zsendmany_execute<S: fluxd_storage::KeyValueStore>(
     let build_config = BuildConfig::Standard {
         sapling_anchor: Some(anchor),
         orchard_anchor: None,
+        ironwood_anchor: None,
+        orchard_padding: BundlePadding::DEFAULT,
+        ironwood_padding: BundlePadding::DEFAULT,
     };
-    let mut builder = ZcashTxBuilder::new(params, target_height, build_config);
+    // Preserve the Flux wallet's historical expiry even if the upstream
+    // builder changes its network-dependent default.
+    let mut builder = ZcashTxBuilder::new(params, target_height, build_config)
+        .with_expiry_height(target_height + 40);
 
     for candidate in &selected {
         let cached_note = candidate
@@ -9982,12 +9967,8 @@ fn zsendmany_execute<S: fluxd_storage::KeyValueStore>(
             (note, None)
         } else {
             let output = read_sapling_output_by_key(chainstate, &candidate.key.0, candidate.key.1)?;
-            let output_ref = SaplingOutputRef { output: &output };
-            let (note, recipient, _memo) =
-                try_sapling_note_decryption(&ivk, &output_ref, Zip212Enforcement::GracePeriod)
-                    .ok_or_else(|| {
-                        RpcError::new(RPC_WALLET_ERROR, "failed to decrypt sapling note")
-                    })?;
+            let (note, recipient, _memo) = decrypt_sapling_note(&ivk, &output)
+                .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "failed to decrypt sapling note"))?;
             if recipient.to_bytes() != candidate.note.address {
                 return Err(RpcError::new(
                     RPC_WALLET_ERROR,
@@ -10017,7 +9998,7 @@ fn zsendmany_execute<S: fluxd_storage::KeyValueStore>(
 
     let extsk = sapling_crypto::zip32::ExtendedSpendingKey::from_bytes(&extsk_bytes)
         .map_err(|_| RpcError::new(RPC_WALLET_ERROR, "invalid sapling spending key"))?;
-    let ovk = Some(extsk.expsk.ovk);
+    let ovk = Some(*extsk.expsk().ovk());
 
     for recipient in recipients {
         let amount_u64 = u64::try_from(recipient.amount)
@@ -10069,7 +10050,7 @@ fn zsendmany_execute<S: fluxd_storage::KeyValueStore>(
             &transparent_signing_set,
             &sapling_extsks,
             &[],
-            rand::rngs::OsRng,
+            UnwrapErr(SysRng),
             &prover.spend,
             &prover.output,
             &fee_rule,
@@ -10662,7 +10643,7 @@ fn rpc_zlistunspent<S: fluxd_storage::KeyValueStore>(
                     .map_err(|_| RpcError::new(RPC_WALLET_ERROR, "invalid Sapling viewing key"))?;
             ivk_by_address.insert(
                 *address,
-                PreparedIncomingViewingKey::new(&extfvk.fvk.vk.ivk()),
+                PreparedIncomingViewingKey::new(&extfvk.fvk().vk.ivk()),
             );
         }
 
@@ -10754,10 +10735,8 @@ fn rpc_zlistunspent<S: fluxd_storage::KeyValueStore>(
             .shielded_outputs
             .get(idx)
             .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "sapling output not found"))?;
-        let output_ref = SaplingOutputRef { output };
-        let (_note, recipient, memo) =
-            try_sapling_note_decryption(ivk, &output_ref, Zip212Enforcement::GracePeriod)
-                .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "failed to decrypt Sapling note"))?;
+        let (_note, recipient, memo) = decrypt_sapling_note(ivk, output)
+            .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "failed to decrypt Sapling note"))?;
         if recipient.to_bytes() != row.note.address {
             return Err(RpcError::new(
                 RPC_INTERNAL_ERROR,
@@ -10862,7 +10841,7 @@ fn rpc_zlistreceivedbyaddress<S: fluxd_storage::KeyValueStore>(
             .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "missing Sapling viewing key"))?;
         let extfvk = sapling_crypto::zip32::ExtendedFullViewingKey::read(extfvk_bytes.as_slice())
             .map_err(|_| RpcError::new(RPC_WALLET_ERROR, "invalid Sapling viewing key"))?;
-        let ivk = PreparedIncomingViewingKey::new(&extfvk.fvk.vk.ivk());
+        let ivk = PreparedIncomingViewingKey::new(&extfvk.fvk().vk.ivk());
 
         let notes = guard
             .sapling_note_map()
@@ -10939,10 +10918,8 @@ fn rpc_zlistreceivedbyaddress<S: fluxd_storage::KeyValueStore>(
             .shielded_outputs
             .get(idx)
             .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "sapling output not found"))?;
-        let output_ref = SaplingOutputRef { output };
-        let (_note, recipient, memo) =
-            try_sapling_note_decryption(&ivk, &output_ref, Zip212Enforcement::GracePeriod)
-                .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "failed to decrypt Sapling note"))?;
+        let (_note, recipient, memo) = decrypt_sapling_note(&ivk, output)
+            .ok_or_else(|| RpcError::new(RPC_WALLET_ERROR, "failed to decrypt Sapling note"))?;
         if recipient.to_bytes() != row.note.address {
             return Err(RpcError::new(
                 RPC_INTERNAL_ERROR,
@@ -29431,7 +29408,7 @@ mod tests {
     use fluxd_primitives::block::BlockHeader;
     use fluxd_storage::memory::MemoryStore;
     use fluxd_storage::{Column, WriteBatch};
-    use rand::RngCore;
+    use rand_10::Rng;
     use sapling_crypto::note::Rseed;
     use sapling_crypto::note_encryption::{sapling_note_encryption, SaplingDomain};
     use sapling_crypto::value::NoteValue;
@@ -32513,7 +32490,7 @@ mod tests {
 
         let value = block_subsidy(1, &params.consensus);
         let note_value = NoteValue::from_raw(u64::try_from(value).expect("note value"));
-        let mut rng = rand::rngs::OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let mut rseed = [0u8; 32];
         rng.fill_bytes(&mut rseed);
         let note = to.create_note(note_value, Rseed::AfterZip212(rseed));
@@ -32525,7 +32502,7 @@ mod tests {
             cv: [0u8; 32],
             cm: note.cmu().to_bytes(),
             ephemeral_key: epk_bytes,
-            enc_ciphertext: enc.encrypt_note_plaintext(),
+            enc_ciphertext: enc.encrypt_note_plaintext().0,
             out_ciphertext: [0u8; fluxd_primitives::transaction::SAPLING_OUT_CIPHERTEXT_SIZE],
             zkproof: [0u8; fluxd_primitives::transaction::GROTH_PROOF_SIZE],
         };
@@ -32792,7 +32769,8 @@ mod tests {
 
         let (zaddr2, addr2_bytes) = {
             let seed = [42u8; 32];
-            let extsk = sapling_crypto::zip32::ExtendedSpendingKey::master(&seed);
+            let extsk = sapling_crypto::zip32::ExtendedSpendingKey::master(&seed)
+                .expect("valid Sapling test seed");
             let extsk_bytes = extsk.to_bytes();
             {
                 let mut guard = wallet.lock().expect("wallet lock");
@@ -32828,7 +32806,7 @@ mod tests {
 
         let value = block_subsidy(1, &params.consensus);
         let note_value = NoteValue::from_raw(u64::try_from(value).expect("note value"));
-        let mut rng = rand::rngs::OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let mut rseed = [0u8; 32];
         rng.fill_bytes(&mut rseed);
         let note = to1.create_note(note_value, Rseed::AfterZip212(rseed));
@@ -32840,7 +32818,7 @@ mod tests {
             cv: [0u8; 32],
             cm: note.cmu().to_bytes(),
             ephemeral_key: epk_bytes,
-            enc_ciphertext: enc.encrypt_note_plaintext(),
+            enc_ciphertext: enc.encrypt_note_plaintext().0,
             out_ciphertext: [0u8; fluxd_primitives::transaction::SAPLING_OUT_CIPHERTEXT_SIZE],
             zkproof: [0u8; fluxd_primitives::transaction::GROTH_PROOF_SIZE],
         };
@@ -33030,7 +33008,7 @@ mod tests {
             cv: [0u8; 32],
             cm: send_note.cmu().to_bytes(),
             ephemeral_key: send_epk_bytes,
-            enc_ciphertext: send_enc.encrypt_note_plaintext(),
+            enc_ciphertext: send_enc.encrypt_note_plaintext().0,
             out_ciphertext: [0u8; fluxd_primitives::transaction::SAPLING_OUT_CIPHERTEXT_SIZE],
             zkproof: [0u8; fluxd_primitives::transaction::GROTH_PROOF_SIZE],
         };
@@ -33044,7 +33022,7 @@ mod tests {
             cv: [0u8; 32],
             cm: change_note.cmu().to_bytes(),
             ephemeral_key: change_epk_bytes,
-            enc_ciphertext: change_enc.encrypt_note_plaintext(),
+            enc_ciphertext: change_enc.encrypt_note_plaintext().0,
             out_ciphertext: [0u8; fluxd_primitives::transaction::SAPLING_OUT_CIPHERTEXT_SIZE],
             zkproof: [0u8; fluxd_primitives::transaction::GROTH_PROOF_SIZE],
         };
@@ -33482,7 +33460,7 @@ mod tests {
 
         let value = block_subsidy(1, &params.consensus);
         let note_value = NoteValue::from_raw(u64::try_from(value).expect("note value"));
-        let mut rng = rand::rngs::OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let mut rseed = [0u8; 32];
         rng.fill_bytes(&mut rseed);
         let note = to.create_note(note_value, Rseed::AfterZip212(rseed));
@@ -33494,7 +33472,7 @@ mod tests {
             cv: [0u8; 32],
             cm: note.cmu().to_bytes(),
             ephemeral_key: epk_bytes,
-            enc_ciphertext: enc.encrypt_note_plaintext(),
+            enc_ciphertext: enc.encrypt_note_plaintext().0,
             out_ciphertext: [0u8; fluxd_primitives::transaction::SAPLING_OUT_CIPHERTEXT_SIZE],
             zkproof: [0u8; fluxd_primitives::transaction::GROTH_PROOF_SIZE],
         };
@@ -33673,9 +33651,11 @@ mod tests {
             .expect("transparent addr");
 
         let fee = 10_000;
+        // Leave nonzero change so the same proof also exercises Flux note encoding.
+        let change = 123_456;
         let recipients = vec![ZSendRecipient {
             dest: ZSendDest::Transparent(dest),
-            amount: value - fee,
+            amount: value - fee - change,
         }];
 
         let txid = zsendmany_execute(
@@ -33696,7 +33676,33 @@ mod tests {
         )
         .expect("zsendmany execute");
 
-        assert!(mempool.lock().expect("mempool lock").contains(&txid));
+        let tx = mempool
+            .lock()
+            .expect("mempool lock")
+            .get(&txid)
+            .expect("verified wallet spend")
+            .tx
+            .clone();
+        assert_eq!(tx.expiry_height, (height + 1 + 40) as u32);
+        let key = wallet
+            .lock()
+            .unwrap()
+            .sapling_extsk_for_address(&from_bytes)
+            .unwrap()
+            .unwrap();
+        let sk = sapling_crypto::zip32::ExtendedSpendingKey::from_bytes(&key)
+            .ok()
+            .unwrap();
+        let fvk = sk.to_diversifiable_full_viewing_key();
+        let ivk = PreparedIncomingViewingKey::new(&fvk.fvk().vk.ivk());
+        let (note, address, _) = tx
+            .shielded_outputs
+            .iter()
+            .find_map(|output| decrypt_sapling_note(&ivk, output))
+            .expect("recover change");
+        assert_eq!(address.to_bytes(), from_bytes);
+        assert_eq!(note.value().inner(), change as u64);
+        assert!(matches!(note.rseed(), Rseed::BeforeZip212(_)));
         assert!(chainstate
             .tx_location(&shield_txid)
             .expect("tx index read")

@@ -1,14 +1,13 @@
 use std::path::{Path, PathBuf};
 
+use chacha20::{rand_core::SeedableRng, ChaCha20Rng};
 use fluxd_consensus::params::Network as FluxNetwork;
 use fluxd_primitives::transaction::Transaction as FluxTransaction;
 use fluxd_shielded::{default_params_dir, load_params, verify_transaction};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
-use rand_chacha::ChaCha20Rng;
-use rand_core::SeedableRng;
 use sapling_crypto::{value::NoteValue, Node, Rseed};
 use transparent::builder::TransparentSigningSet;
-use zcash_primitives::transaction::builder::{BuildConfig, Builder};
+use zcash_primitives::transaction::builder::{BuildConfig, Builder, BundlePadding};
 use zcash_primitives::transaction::fees::transparent::InputSize;
 use zcash_primitives::transaction::fees::FeeRule;
 use zcash_proofs::prover::LocalTxProver;
@@ -50,6 +49,7 @@ impl FeeRule for ZeroFeeRule {
         _sapling_input_count: usize,
         _sapling_output_count: usize,
         _orchard_action_count: usize,
+        _ironwood_action_count: usize,
     ) -> Result<Zatoshis, Self::Error> {
         Ok(Zatoshis::ZERO)
     }
@@ -76,7 +76,8 @@ fn generate_valid_sapling_tx_vector() {
     let tx_prover = LocalTxProver::new(&spend_path, &output_path);
     let rng = ChaCha20Rng::from_seed([0u8; 32]);
 
-    let extsk = sapling_crypto::zip32::ExtendedSpendingKey::master(&[0u8; 32]);
+    let extsk = sapling_crypto::zip32::ExtendedSpendingKey::master(&[0u8; 32])
+        .expect("valid Sapling test seed");
     let dfvk = extsk.to_diversifiable_full_viewing_key();
     let to = dfvk.default_address().1;
 
@@ -95,6 +96,9 @@ fn generate_valid_sapling_tx_vector() {
     let build_config = BuildConfig::Standard {
         sapling_anchor: Some(witness.root().into()),
         orchard_anchor: None,
+        ironwood_anchor: None,
+        orchard_padding: BundlePadding::DEFAULT,
+        ironwood_padding: BundlePadding::DEFAULT,
     };
 
     let mut builder = Builder::new(TEST_NETWORK, tx_height, build_config);

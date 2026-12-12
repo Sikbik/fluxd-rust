@@ -6,6 +6,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use fluxd_consensus::money::MAX_MONEY;
 use fluxd_consensus::Hash256;
 use fluxd_primitives::transaction::{JoinSplit, SproutProof, ZC_NOTE_CIPHERTEXT_SIZE};
+use rand_10::{rand_core::UnwrapErr, rngs::SysRng};
 use rand_core::{OsRng, RngCore};
 use sha2::compress256;
 use sha2::digest::generic_array::GenericArray;
@@ -45,7 +46,7 @@ impl std::error::Error for SproutError {}
 
 pub fn sprout_proving_key(
     params_path: &Path,
-) -> Result<Arc<bellman::groth16::Parameters<Bls12>>, SproutError> {
+) -> Result<Arc<groth16::Parameters<Bls12>>, SproutError> {
     crate::params::sprout_prover(params_path)
         .map_err(|err| SproutError::Parameters(err.to_string()))
 }
@@ -468,7 +469,7 @@ pub fn joinsplit_hsig(
 }
 
 pub fn prove_joinsplit(
-    proving_key: &bellman::groth16::Parameters<Bls12>,
+    proving_key: &groth16::Parameters<Bls12>,
     rt: Hash256,
     join_split_pub_key: [u8; 32],
     inputs: [SproutJoinSplitInput; 2],
@@ -569,6 +570,7 @@ pub fn prove_joinsplit(
     }
 
     let proof = zcash_proofs::sprout::create_proof(
+        UnwrapErr(SysRng),
         phi,
         rt,
         h_sig,

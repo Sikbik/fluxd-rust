@@ -187,7 +187,7 @@ still be spent out of the pool (z→t) and moved within the pool (z→z).
 - `zgetnewaddress` / `z_getnewaddress` (Sapling only)
 - `zlistaddresses` / `z_listaddresses` (Sapling only)
 - `zlistunspent` / `z_listunspent`
-- `zsendmany` / `z_sendmany`
+- `zsendmany` / `z_sendmany` (shielded sends target the next block and expire 40 blocks after that height)
 - `zshieldcoinbase` / `z_shieldcoinbase`
 - `zexportkey` / `z_exportkey` (Sapling only)
 - `zexportviewingkey` / `z_exportviewingkey`

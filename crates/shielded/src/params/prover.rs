@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use bellman::groth16::Parameters;
 use bls12_381::Bls12;
+use groth16::Parameters;
 
 use super::{ProvingFile, ShieldedError, SPROUT_GROTH16};
 

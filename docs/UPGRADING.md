@@ -56,6 +56,14 @@ fluxd-rust wallet --network regtest --data-dir /private/recovery/new-node \
 
 Verify wallet unlock, receive addresses, imported keys, Sapling ownership, vault records and SSP pairing before retiring the original. Unlocking checks encrypted wallet material. A successful file restore alone cannot prove that every signing key or external cosigner is available. Recovering only a seed can omit imported keys and sidecars. Legacy single-file backups are not bundles.
 
+### Sapling compatibility
+
+The wallet keeps the same key derivation and note encodings. The updated Sapling
+library rejects a key with a zero incoming viewing key, including on the internal
+branch. If a ZIP-32 child cannot be derived, the wallet reports the error and
+leaves the selected index unchanged. Keep the original wallet backup if a key
+fails to load. Shielded sends still expire 40 blocks after the target height.
+
 ### Single-use vaults
 
 The `pq` RPC names and derivation domains are retained for compatibility. A hash-locked P2SH output commits to its script via HASH160 and spends with ECDSA and the required preimage. Once a signed transaction leaves the wallet, assume disclosure even if the transaction is rejected or reorganized out. Sweep all outputs and retire the address. A deterministic 2-of-2 hash vault derives both keys and both preimages from the same seed. It provides no separation between devices. SSP 2-of-2 uses a separate phone cosigner.

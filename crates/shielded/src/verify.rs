@@ -1,5 +1,4 @@
 use bellman::gadgets::multipack;
-use bellman::groth16::{verify_proof, PreparedVerifyingKey, Proof};
 use bls12_381::Bls12;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fluxd_consensus::Hash256;
@@ -7,6 +6,7 @@ use fluxd_primitives::transaction::{
     JoinSplit, OutputDescription, SpendDescription, SproutProof, Transaction,
 };
 use fluxd_script::sighash::{signature_hash, SighashType, SIGHASH_ALL};
+use groth16::{verify_proof, PreparedVerifyingKey, Proof};
 use group::{ff::Field, ff::PrimeField, Curve, GroupEncoding};
 use rayon::prelude::*;
 use sapling_crypto::{
@@ -537,8 +537,8 @@ fn parse_epk(bytes: &[u8; 32]) -> Result<jubjub::ExtendedPoint, ShieldedError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chacha20::{rand_core::SeedableRng, ChaCha20Rng};
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 
     #[test]
     fn joinsplit_ed25519_matches_libsodium_1_0_15() {
