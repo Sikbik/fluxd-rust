@@ -7,6 +7,15 @@ Flux v9.1.0, run Clippy and tests without default features, sync a
 validator and spend a Sapling note. Manual **Release parity** runs and independent `v*` tag pushes
 exercise the same checks with a locally built operator.
 
+The regtest comparison follows both daemons through a competing branch,
+a split coinbase before deterministic payments start at height 100 and
+a transparent payment signed in Rust using its local UTXO. The C++ wallet
+must confirm the exact transaction and amount. Both ledgers must agree at
+height 106, including an independent read of the stopped C++ database.
+The Sapling spend runs separately with real proving parameters. The stock
+v9.1.0 regtest network keeps the Acadia upgrade disabled, so this test
+cannot demonstrate cross-wallet Sapling receipt.
+
 The draft workflow waits for this check before attesting or attaching the archives.
 Rerunning it for an already published version skips the builds and uploads. The public
 inputs use a separate cache keyed on the input script. Each run verifies the checksums

@@ -1,10 +1,12 @@
 """Cross-check release daemons on isolated regtest with pre-provisioned public parameters."""
 
 from decimal import Decimal
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
+import struct
 import subprocess
 import sys
 import time
@@ -13,6 +15,10 @@ import unittest
 from shadow_sync_compare import total_amount_zat
 from test_daemon import HOST, REGTEST_GENESIS, RegtestCase
 from test_validator import sync_validator
+
+
+def sha256d(data):
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
 
 
 class Differential(RegtestCase):
@@ -79,6 +85,61 @@ class Differential(RegtestCase):
         self.assertEqual(total_amount_zat(left), total_amount_zat(right))
         return cpp_info, rust_info
 
+    def split_reward(self, cpp, parent, timestamp):
+        # C++ generate always pays the development address on PoN. Before
+        # height 100, regtest permits sharing the 14 FLUX with another payee.
+        source = self.cli("rust", "getnewaddress").decode()
+        script = bytes.fromhex(json.loads(cpp("validateaddress", source))["scriptPubKey"])
+        template = json.loads(self.cli("rust", "getblocktemplate"))
+        self.assertEqual(template["previousblockhash"], parent)
+        self.assertEqual(template["height"], 5)
+        self.assertFalse(template["transactions"])
+        cb = bytes.fromhex(template["coinbasetxn"]["data"])
+        self.assertEqual(cb[:5], bytes.fromhex("0100000001"))
+        self.assertLess(cb[41], 253)  # One v1 input with a short scriptSig.
+        pos = 42 + cb[41] + 4
+        coin = 100_000_000
+        self.assertEqual(struct.unpack_from("<Bq", cb, pos), (1, 14 * coin))
+        self.assertEqual(len(cb), pos + 10 + cb[pos + 9] + 4)
+        self.assertEqual(len(script), 25)
+        reward = (cb[:pos] + struct.pack("<Bq", 2, 12 * coin) + cb[pos + 9:-4]
+                  + struct.pack("<qB", 2 * coin, len(script)) + script + cb[-4:])
+        # Use the same on-demand regtest PoN fields as the C++ parent.
+        previous = bytes.fromhex(cpp("getblock", parent, "0").decode())
+        self.assertEqual(previous[144], 64)
+        self.assertEqual(previous[209], 1)
+        root = sha256d(reward)
+        header = (struct.pack("<I", template["version"]) + bytes.fromhex(parent)[::-1] + root
+                  + bytes.fromhex(template["finalsaplingroothash"])[::-1]
+                  + struct.pack("<II", timestamp, int(template["bits"], 16)) + previous[108:209])
+        block = (header + b"\x01" + reward).hex()
+        self.assertIn(cpp("submitblock", block), (b"", b"null"))
+        self.assertEqual(cpp("getblockcount"), b"5")
+        self.assertIn(self.cli("rust", "submitblock", block), (b"", b"null"))
+        self.assert_snapshot(cpp)
+        return source, {"txid": root[::-1].hex(), "vout": 1}
+
+    def pay_cpp_wallet(self, cpp, source, point):
+        destination = cpp("getnewaddress").decode()
+        unsigned = self.cli("rust", "createrawtransaction", json.dumps([point]),
+                            json.dumps({destination: 0.75, source: 1.2499}))
+        # Sign against the local UTXO, without supplying an external prevout.
+        signed = json.loads(self.cli("rust", "signrawtransaction", unsigned.decode()))
+        self.assertTrue(signed["complete"])
+        raw = signed["hex"]
+        txid = sha256d(bytes.fromhex(raw))[::-1].hex()
+        self.assertEqual(cpp("sendrawtransaction", raw).decode(), txid)
+        tip, = json.loads(cpp("generate", "1"))
+        receipt = json.loads(cpp("gettransaction", txid), parse_float=Decimal)
+        self.assertEqual(receipt["blockhash"], tip)
+        self.assertEqual(receipt["confirmations"], 1)
+        self.assertEqual(receipt["amount"], Decimal("0.75"))
+        self.assertEqual(receipt["hex"], raw)
+        block = cpp("getblock", tip, "0").decode()
+        self.assertIn(self.cli("rust", "submitblock", block), (b"", b"null"))
+        self.assertEqual(self.cli("rust", "getbestblockhash").decode(), tip)
+        return tip
+
     def test_chain_and_reorg(self):
         rust = self.start("rust", "--no-v2transport", "--tx-peers", "0", "--verify-all-scripts", "--regtest-pon")
         reference, cpp = self.start_cpp("reference")
@@ -117,13 +178,15 @@ class Differential(RegtestCase):
             self.cli("rust", "submitblock", cpp("getblock", block_hash, "0").decode())
         self.assertEqual(self.cli("rust", "getbestblockhash").decode(), replacement[-1])
         self.assert_snapshot(cpp)
-        # Cross the first difficulty window and subsidy reduction.
-        extension = json.loads(cpp("generate", "97"))
-        self.assertEqual(len(extension), 97)
-        for height, block_hash in enumerate(extension, 5):
+        source, point = self.split_reward(cpp, replacement[-1], base + 40)
+        # Cross the first difficulty window, payment boundary and maturity.
+        extension = json.loads(cpp("generate", "100"))
+        self.assertEqual(len(extension), 100)
+        for height, block_hash in enumerate(extension, 6):
             raw = cpp("getblock", block_hash, "0").decode()
             self.assertIn(self.cli("rust", "submitblock", raw), (b"", b"null"), height)
         self.assertEqual(self.cli("rust", "getbestblockhash").decode(), extension[-1])
+        tip = self.pay_cpp_wallet(cpp, source, point)
         cpp_info, rust_info = self.assert_snapshot(cpp)
         cpp("stop")
         self.assertEqual(reference.wait(timeout=45), 0)
@@ -138,7 +201,7 @@ class Differential(RegtestCase):
         listen = ["--p2p-addr", peer] if peer else []
         reopened = self.start("rust", *listen, "--regtest-pon", "--verify-all-scripts",
                               "--no-v2transport", "--tx-peers", "0")
-        self.assertEqual(self.cli("rust", "getbestblockhash").decode(), extension[-1])
+        self.assertEqual(self.cli("rust", "getbestblockhash").decode(), tip)
         # Keyspace compaction changes allocation at shutdown. Every logical
         # field, including both commitments and the pool balances, must match.
         before = json.loads(rust_info, parse_float=Decimal)
@@ -147,7 +210,7 @@ class Differential(RegtestCase):
             snapshot.pop("disk_size")
         self.assertEqual(after, before)
         if peer:
-            sync_validator(self, 101, extension[-1], after["txouts"], peer, after["total_amount_zat"])
+            sync_validator(self, 106, tip, after["txouts"], peer, after["total_amount_zat"])
         self.stop(reopened, "rust")
         (self.root / "cpp.json").write_bytes(cpp_info)
         (self.root / "rust.json").write_bytes(rust_info)

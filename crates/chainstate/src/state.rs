@@ -3989,6 +3989,12 @@ impl<S: KeyValueStore> ChainState<S> {
         height: i32,
         params: &ChainParams,
     ) -> Result<Vec<OutPoint>, ChainStateError> {
+        // C++ ConnectBlock gates the entire deterministic payout check,
+        // including the PoN remainder. On --regtest-pon, PoN blocks start
+        // at height 1 and deterministic payments start at height 100.
+        if i64::from(height) < params.fluxnode.start_payments_height {
+            return Ok(Vec::new());
+        }
         let payouts = self.expected_fluxnode_payouts(height, params)?;
         let mut tiers_present = [false; 3];
         for payout in &payouts {
@@ -8689,6 +8695,57 @@ mod tests {
             pre_pon_recent,
             &params.consensus
         ));
+    }
+
+    #[test]
+    fn deterministic_pon_remainder_starts_at_the_later_payment_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = ChainState::new(
+            Arc::new(MemoryStore::new()),
+            FlatFileStore::new(dir.path(), 10_000_000).unwrap(),
+            FlatFileStore::new_with_prefix(dir.path(), "undo", 10_000_000).unwrap(),
+        );
+        for (network, boundary) in [
+            (Network::Regtest, 100),
+            (Network::Testnet, 800),
+            (Network::Mainnet, 2_020_000),
+        ] {
+            let mut params = chain_params(network);
+            params.consensus.regtest_pon = network == Network::Regtest;
+            let check = |height, shared: bool| {
+                let mut outputs = vec![TxOut {
+                    value: block_subsidy(height, &params.consensus),
+                    script_pubkey: address_to_script_pubkey(
+                        params.funding.dev_fund_address,
+                        network,
+                    )
+                    .unwrap(),
+                }];
+                if shared {
+                    outputs[0].value -= 1;
+                    outputs.push(TxOut {
+                        value: 1,
+                        script_pubkey: vec![0x51],
+                    });
+                }
+                chain.check_deterministic_fluxnode_payouts(
+                    &make_tx(vec![], outputs),
+                    height,
+                    &params,
+                )
+            };
+            check(boundary - 1, true).unwrap();
+            assert!(
+                matches!(
+                    check(boundary, true),
+                    Err(ChainStateError::Validation(
+                        ValidationError::InvalidTransaction("coinbase missing dev fund remainder")
+                    ))
+                ),
+                "{network:?}"
+            );
+            check(boundary, false).unwrap();
+        }
     }
 
     #[test]
