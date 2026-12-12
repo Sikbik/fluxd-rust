@@ -1,4 +1,5 @@
 mod address_details;
+mod fluxnode_start;
 mod fusion_addresses;
 mod graphics;
 mod managed_nodes;
@@ -8,6 +9,7 @@ mod telemetry;
 mod wallet_home;
 mod wallet_refresh;
 
+use fluxnode_start::FluxnodeStartForm;
 use graphics::{row as plot_row, Plots};
 use std::cell::Cell as StdCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -2115,6 +2117,8 @@ enum UiButtonAction {
     FluxnodeOpenInfo,
     FluxnodeDelete,
     FluxnodeToggleDelegate(usize),
+    FluxnodeRequestClear,
+    FluxnodeConfirmStart,
     FluxnodeRemoveDelegate(usize),
     FluxnodeInfoToggleReveal,
     FluxnodeInfoCopyKey,
@@ -3001,17 +3005,14 @@ fn execute_ui_click(
             state.toast(ToastTone::Info, "Refreshed managed FluxNodes");
         }
         UiButtonAction::FluxnodeOpenSetup => open_fluxnode_setup_modal(state),
-        UiButtonAction::FluxnodeOpenStart => open_fluxnode_start_modal(state, false),
-        UiButtonAction::FluxnodeOpenStartAll => open_fluxnode_start_modal(state, true),
+        UiButtonAction::FluxnodeOpenStart => fluxnode_start::open(state, false),
+        UiButtonAction::FluxnodeOpenStartAll => fluxnode_start::open(state, true),
         UiButtonAction::FluxnodeOpenDelegates => open_fluxnode_delegates_modal(state),
         UiButtonAction::FluxnodeOpenInfo => open_fluxnode_info_modal(state, wallet_ops),
         UiButtonAction::FluxnodeDelete => open_fluxnode_delete_confirm(state),
-        UiButtonAction::FluxnodeToggleDelegate(idx) => {
-            if let Some(flag) = state.fluxnode_start_form.selected_delegates.get_mut(idx) {
-                *flag = !*flag;
-                state.fluxnode_start_form.cursor = idx;
-            }
-        }
+        UiButtonAction::FluxnodeToggleDelegate(idx) => state.fluxnode_start_form.toggle(idx),
+        UiButtonAction::FluxnodeRequestClear => state.fluxnode_start_form.request_clear(),
+        UiButtonAction::FluxnodeConfirmStart => fluxnode_start::submit(state, wallet_ops, true),
         UiButtonAction::FluxnodeRemoveDelegate(idx) => {
             if state.fluxnode_delegates_form.confirm_remove_idx == Some(idx) {
                 state.fluxnode_delegates_form.confirm_remove_idx = None;
@@ -3566,7 +3567,7 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         Some(WalletModal::HdRestore) => submit_hd_restore(state, wallet_ops),
         Some(WalletModal::BackupFile) => submit_wallet_backup(state, wallet_ops),
         Some(WalletModal::FluxnodeSetup) => submit_fluxnode_setup(state, wallet_ops),
-        Some(WalletModal::FluxnodeStart) => submit_fluxnode_start(state, wallet_ops),
+        Some(WalletModal::FluxnodeStart) => fluxnode_start::submit(state, wallet_ops, false),
         Some(WalletModal::FluxnodeDelegates) => submit_fluxnode_delegate_add(state, wallet_ops),
         Some(WalletModal::FluxnodeInfo) => tui_fluxnode_info_toggle_reveal(state),
         Some(WalletModal::FluxnodeDeleteConfirm) => confirm_fluxnode_delete(state, wallet_ops),
@@ -5415,152 +5416,6 @@ fn submit_fluxnode_setup(state: &mut TuiState, wallet_ops: Option<&InProcessWall
         Err(err) => {
             state.toast(ToastTone::Error, err);
         }
-    }
-}
-
-fn open_fluxnode_start_modal(state: &mut TuiState, start_all: bool) {
-    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
-        return;
-    }
-    let delegates_len = state.managed_fluxnodes.delegates.len();
-    if start_all {
-        let ready = state
-            .managed_fluxnodes
-            .nodes
-            .iter()
-            .filter(|n| n.can_start && n.name.is_some())
-            .count();
-        if ready == 0 {
-            state.toast(
-                ToastTone::Warning,
-                "No configured offline FluxNodes are ready to start.",
-            );
-            return;
-        }
-        state.fluxnode_start_form = FluxnodeStartForm {
-            start_all: true,
-            target_txid: String::new(),
-            target_vout: 0,
-            target_name: format!("All Offline Nodes ({ready})"),
-            selected_delegates: vec![true; delegates_len],
-            cursor: 0,
-        };
-        state.wallet_modal = Some(WalletModal::FluxnodeStart);
-        return;
-    }
-
-    let Some(node) = state.selected_managed_fluxnode().cloned() else {
-        state.toast(ToastTone::Warning, "No FluxNode selected.");
-        return;
-    };
-    if let Some(reason) = node.start_blocked_reason.as_ref() {
-        state.toast(ToastTone::Warning, reason.clone());
-        return;
-    }
-    state.fluxnode_start_form = FluxnodeStartForm {
-        start_all: false,
-        target_txid: node.txid.clone(),
-        target_vout: node.vout,
-        target_name: node.display_name().to_string(),
-        selected_delegates: vec![true; delegates_len],
-        cursor: 0,
-    };
-    state.wallet_modal = Some(WalletModal::FluxnodeStart);
-}
-
-fn submit_fluxnode_start(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    let Some(ops) = wallet_ops else {
-        state.toast(ToastTone::Warning, wallet_ops_unavailable(state.is_remote));
-        return;
-    };
-    let selected_names: Vec<String> = state
-        .managed_fluxnodes
-        .delegates
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| {
-            state
-                .fluxnode_start_form
-                .selected_delegates
-                .get(*i)
-                .copied()
-                .unwrap_or(false)
-        })
-        .map(|(_, d)| d.name.clone())
-        .collect();
-
-    if state.fluxnode_start_form.start_all {
-        match crate::fluxnode_manager::start_all_managed_fluxnodes(
-            ops.chainstate,
-            ops.wallet.as_ref(),
-            ops.mempool,
-            ops.mempool_policy,
-            ops.mempool_metrics,
-            ops.fee_estimator,
-            ops.mempool_flags,
-            ops.chain_params,
-            ops.tx_announce,
-            &state.data_dir,
-            Some(&selected_names),
-            false,
-        ) {
-            Ok(outcomes) => {
-                let ok_count = outcomes.iter().filter(|o| o.started).count();
-                let fail_count = outcomes.len().saturating_sub(ok_count);
-                state.wallet_modal = None;
-                tui_fluxnode_refresh(state, wallet_ops);
-                if fail_count == 0 {
-                    state.toast(
-                        ToastTone::Success,
-                        format!("✓ Broadcast START for {ok_count} FluxNode(s)"),
-                    );
-                } else {
-                    state.toast(
-                        ToastTone::Warning,
-                        format!("Started {ok_count} FluxNode(s), {fail_count} failed"),
-                    );
-                }
-            }
-            Err(err) => state.toast(ToastTone::Error, err),
-        }
-        return;
-    }
-
-    let target = format!(
-        "{}:{}",
-        state.fluxnode_start_form.target_txid, state.fluxnode_start_form.target_vout
-    );
-    match crate::fluxnode_manager::start_managed_fluxnode(
-        ops.chainstate,
-        ops.wallet.as_ref(),
-        ops.mempool,
-        ops.mempool_policy,
-        ops.mempool_metrics,
-        ops.fee_estimator,
-        ops.mempool_flags,
-        ops.chain_params,
-        ops.tx_announce,
-        &state.data_dir,
-        &target,
-        Some(&selected_names),
-        false,
-    ) {
-        Ok(outcome) if outcome.started => {
-            let txid = outcome.start_txid.unwrap_or_default();
-            state.wallet_modal = None;
-            tui_fluxnode_refresh(state, wallet_ops);
-            state.toast(
-                ToastTone::Success,
-                format!("✓ Started '{}' -> {txid}", outcome.name),
-            );
-        }
-        Ok(outcome) => {
-            let msg = outcome
-                .error
-                .unwrap_or_else(|| "FluxNode START failed".to_string());
-            state.toast(ToastTone::Error, msg);
-        }
-        Err(err) => state.toast(ToastTone::Error, err),
     }
 }
 
@@ -7728,16 +7583,6 @@ impl FluxnodeSetupForm {
 }
 
 #[derive(Clone, Debug, Default)]
-struct FluxnodeStartForm {
-    start_all: bool,
-    target_txid: String,
-    target_vout: u32,
-    target_name: String,
-    selected_delegates: Vec<bool>,
-    cursor: usize,
-}
-
-#[derive(Clone, Debug, Default)]
 struct FluxnodeDelegatesForm {
     name: String,
     pubkey: String,
@@ -9877,6 +9722,10 @@ impl TuiState {
             }
             Layer::Wallet(WalletModal::FluxnodeSetup) => {
                 self.fluxnode_setup_form.clear();
+                self.wallet_modal = None;
+            }
+            Layer::Wallet(WalletModal::FluxnodeStart) => {
+                self.fluxnode_start_form = FluxnodeStartForm::default();
                 self.wallet_modal = None;
             }
             Layer::Wallet(WalletModal::FluxnodeInfo) => {
@@ -12933,25 +12782,7 @@ fn handle_wallet_modal_key(
     }
 
     if modal == WalletModal::FluxnodeStart {
-        let len = state.fluxnode_start_form.selected_delegates.len();
-        match key.code {
-            KeyCode::Esc => state.close_top_layer(),
-            KeyCode::Up if len > 0 => {
-                state.fluxnode_start_form.cursor =
-                    state.fluxnode_start_form.cursor.saturating_sub(1);
-            }
-            KeyCode::Down if len > 0 => {
-                state.fluxnode_start_form.cursor =
-                    (state.fluxnode_start_form.cursor + 1).min(len - 1);
-            }
-            KeyCode::Char(' ') if len > 0 => {
-                let idx = state.fluxnode_start_form.cursor.min(len - 1);
-                state.fluxnode_start_form.selected_delegates[idx] =
-                    !state.fluxnode_start_form.selected_delegates[idx];
-            }
-            KeyCode::Enter => submit_fluxnode_start(state, wallet_ops),
-            _ => {}
-        }
+        fluxnode_start::key(state, key.code, wallet_ops);
         return;
     }
 
@@ -13467,7 +13298,7 @@ fn handle_base_key(
                 open_send_modal(state);
             }
             Screen::Wallet if state.wallet_mode == WalletMode::FluxNodes => {
-                open_fluxnode_start_modal(state, false);
+                fluxnode_start::open(state, false);
             }
             _ => {}
         },
@@ -13478,7 +13309,7 @@ fn handle_base_key(
             {
                 tui_wallet_toggle_auto_lock(state, wallet_ops);
             } else if on_wallet && state.wallet_mode == WalletMode::FluxNodes {
-                open_fluxnode_start_modal(state, true);
+                fluxnode_start::open(state, true);
             }
         }
         KeyCode::Char('C') => {
@@ -14323,7 +14154,7 @@ fn draw_frame(
         Layer::Wallet(WalletModal::HdRestore) => draw_wallet_hd_restore_modal(frame, state),
         Layer::Wallet(WalletModal::BackupFile) => draw_wallet_backup_file_modal(frame, state),
         Layer::Wallet(WalletModal::FluxnodeSetup) => draw_wallet_fluxnode_setup_modal(frame, state),
-        Layer::Wallet(WalletModal::FluxnodeStart) => draw_wallet_fluxnode_start_modal(frame, state),
+        Layer::Wallet(WalletModal::FluxnodeStart) => fluxnode_start::draw(frame, state),
         Layer::Wallet(WalletModal::FluxnodeDelegates) => {
             draw_wallet_fluxnode_delegates_modal(frame, state)
         }
@@ -24686,121 +24517,6 @@ fn draw_wallet_fluxnode_setup_modal(frame: Frame<'_, '_>, state: &mut TuiState) 
     );
 }
 
-fn draw_wallet_fluxnode_start_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let (width, height) = modal_dimensions(frame.area(), 84, 18);
-    let title = if state.fluxnode_start_form.start_all {
-        "Start All Offline FluxNodes"
-    } else {
-        "Start Managed FluxNode"
-    };
-    let inner = begin_modal(frame, state, title, th().success, width, height, false);
-    if inner.width < 24 || inner.height < 4 {
-        return;
-    }
-    let areas = modal_areas(inner);
-    let body_w = areas.body.width as usize;
-    let target_name = state.fluxnode_start_form.target_name.clone();
-    let start_all = state.fluxnode_start_form.start_all;
-    let delegates = state.managed_fluxnodes.delegates.clone();
-    let selected_flags = state.fluxnode_start_form.selected_delegates.clone();
-    let cursor = state.fluxnode_start_form.cursor;
-    let pon_active = state.managed_fluxnodes.pon_active;
-
-    let mut stack = RowStack::new(areas.body);
-    stack.push(kv_line(
-        "Target",
-        10,
-        vec![Span::styled(
-            shorten(&target_name, body_w.saturating_sub(10)),
-            fg_bold(th().success),
-        )],
-    ));
-    if !start_all {
-        let op = if state.privacy_mode {
-            format!("••••••••••••:{}", state.fluxnode_start_form.target_vout)
-        } else {
-            format!(
-                "{}:{}",
-                state.fluxnode_start_form.target_txid, state.fluxnode_start_form.target_vout
-            )
-        };
-        stack.push(kv_line(
-            "OutPoint",
-            10,
-            vec![Span::styled(
-                shorten(&op, body_w.saturating_sub(10)),
-                style_muted(),
-            )],
-        ));
-    }
-    stack.push(modal_note(
-        "Broadcasts a zero-fee v6 FluxNode START transaction directly from this node (t1, P2SH multisig, and SSP 2-of-2 collaterals sign locally).",
-        body_w,
-        style_muted(),
-    ));
-    stack.blank();
-    stack.push(Line::from(Span::styled(
-        if pon_active {
-            "Starting Delegates to authorize (Space / click to toggle; uncheck all to revoke):"
-        } else {
-            "Saved Delegates (will activate once PoN upgrade is active):"
-        },
-        style_text(),
-    )));
-    if delegates.is_empty() {
-        stack.push(modal_note(
-            "No saved delegates configured. Starting without delegates (press 'D' on Nodes screen to add up to 4).",
-            body_w,
-            style_faint(),
-        ));
-    } else {
-        for (idx, del) in delegates.iter().enumerate() {
-            let checked = selected_flags.get(idx).copied().unwrap_or(false);
-            let focused = idx == cursor;
-            let mark = if checked { "[✓] " } else { "[ ] " };
-            let pk_short = if del.pubkey_hex.is_ascii() && del.pubkey_hex.len() >= 16 {
-                format!(
-                    "{}..{}",
-                    &del.pubkey_hex[..10],
-                    &del.pubkey_hex[del.pubkey_hex.len() - 6..]
-                )
-            } else {
-                del.pubkey_hex.clone()
-            };
-            if let Some(rect) = stack.next_row() {
-                state.register_button(rect, UiButtonAction::FluxnodeToggleDelegate(idx));
-                let st = if focused {
-                    field_style(true)
-                } else if checked {
-                    style_ok()
-                } else {
-                    style_muted()
-                };
-                stack.push(Line::from(Span::styled(
-                    shorten(&format!("{mark}{} ({pk_short})", del.name), body_w),
-                    st,
-                )));
-            }
-        }
-    }
-    stack.render(frame, style_surface());
-    draw_modal_status(frame, state, areas.status);
-    draw_modal_actions(
-        frame,
-        state,
-        areas.actions,
-        &[
-            (
-                "Broadcast START (Enter)",
-                UiButtonAction::ModalSubmit,
-                PillTone::Success,
-            ),
-            ("Cancel (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
-        ],
-        "Up/Down select · Space toggle delegate",
-    );
-}
-
 fn draw_wallet_fluxnode_delegates_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let (width, height) = modal_dimensions(frame.area(), 90, 21);
     let inner = begin_modal(
@@ -26198,6 +25914,7 @@ mod tests {
     mod address_details;
     mod fusion_addresses;
     mod layout;
+    mod managed_delegates;
     mod wallet_loading;
     use super::*;
     use ratatui::backend::TestBackend;

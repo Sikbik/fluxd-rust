@@ -18162,12 +18162,15 @@ fn parse_optional_delegate_selection(val: Option<&Value>) -> Result<Option<Vec<S
     })?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let s = item.as_str().ok_or_else(|| {
-            RpcError::new(
-                RPC_INVALID_PARAMETER,
-                "each delegates entry must be a string",
-            )
-        })?;
+        let s = item
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    "each delegate must be a non-empty name or compressed public key",
+                )
+            })?;
         out.push(s.to_string());
     }
     Ok(Some(out))
@@ -29395,6 +29398,7 @@ mod index_readiness;
 
 #[cfg(test)]
 mod tests {
+    mod managed_delegates;
     mod schema;
 
     use fluxd_primitives::transaction::OVERWINTER_VERSION_GROUP_ID;
@@ -50234,6 +50238,9 @@ mod hardening_tests {
         assert_eq!(start_all["total"].as_u64(), Some(2));
         assert_eq!(start_all["started"].as_u64(), Some(2));
         assert_eq!(start_all["failed"].as_u64(), Some(0));
+        for result in start_all["results"].as_array().unwrap() {
+            assert_eq!(result["delegates_used"], json!(["OpsBot"]));
+        }
 
         // 8. After broadcast, all 3 nodes show `starting` and cannot be double-started.
         let list2 = rpc_listmanagedfluxnodes(&chainstate, &mempool, &wallet, vec![], &params)

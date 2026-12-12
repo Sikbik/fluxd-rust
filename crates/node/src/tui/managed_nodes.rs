@@ -206,19 +206,14 @@ fn inventory(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         return;
     }
 
-    let startable = state
-        .managed_fluxnodes
-        .nodes
-        .iter()
-        .filter(|node| node.can_start && node.name.is_some())
-        .count();
+    let startable = state.managed_fluxnodes.startable_nodes().count();
     let start_all = if startable > 0 {
         format!("Start All ({startable}) (A)")
     } else {
         "Start All (A)".to_owned()
     };
     let delegates = format!(
-        "Delegates {}/{} (D)",
+        "Saved delegates {}/{} (D)",
         state.managed_fluxnodes.delegates.len(),
         crate::fluxnode_manager::MAX_NAMED_DELEGATES
     );
@@ -419,7 +414,8 @@ fn selected(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             "Press e to name this node and configure its key.".to_string()
         }
         crate::fluxnode_manager::ManagedFluxnodeStatus::Offline if node.can_start => {
-            "Press S to start this node or A to start all eligible nodes.".to_string()
+            let count = node.on_chain_delegates_count.unwrap_or(0);
+            format!("On-chain delegates {count} · S Start · A Start All")
         }
         crate::fluxnode_manager::ManagedFluxnodeStatus::Immature { confirmations } => {
             format!(

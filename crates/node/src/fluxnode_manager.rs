@@ -993,6 +993,18 @@ pub struct ManagedFluxnodesSnapshot {
     pub claimable_addresses: Vec<ClaimableAddressCandidate>,
 }
 
+impl ManagedFluxnodesSnapshot {
+    pub(crate) fn delegates_active(&self) -> bool {
+        self.pon_active && self.p2sh_nodes_active
+    }
+
+    pub(crate) fn startable_nodes(&self) -> impl Iterator<Item = &DiscoveredFluxnode> {
+        self.nodes
+            .iter()
+            .filter(|n| n.can_start && n.name.is_some())
+    }
+}
+
 /// A wallet-owned address eligible for Fusion Parallel Asset check/claim.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClaimableAddressCandidate {
@@ -1245,28 +1257,19 @@ pub fn discover_managed_fluxnodes<S: KeyValueStore>(
         let has_custom_node_key = saved.is_some_and(|s| s.custom_node_wif.is_some());
         let saved_ip = saved.map(|s| s.ip.clone()).unwrap_or_default();
 
-        let (
-            status,
-            ip,
-            start_height,
-            confirmed_height,
-            last_confirmed_height,
-            last_paid_height,
-            on_chain_delegates_count,
-        ) = if let Some(rec) = on_chain.as_ref() {
+        // Authorizations survive expiry of the node record. An unreadable delegate
+        // index must not be mistaken for an empty list when reviewing a START.
+        let on_chain_delegates_count = chainstate
+            .fluxnode_delegates(&utxo.outpoint)
+            .map_err(|e| e.to_string())?
+            .map(|d| d.delegate_starting_keys.len());
+        let (status, ip) = if let Some(rec) = on_chain.as_ref() {
             let live_ip = sanitize_terminal_text(&rec.ip);
             let display_ip = if !live_ip.is_empty() {
                 live_ip
             } else {
                 saved_ip
             };
-            let delegates_count = rec.delegates.and_then(|_| {
-                chainstate
-                    .fluxnode_delegates(&utxo.outpoint)
-                    .ok()
-                    .flatten()
-                    .map(|d| d.delegate_starting_keys.len())
-            });
             let st = match rec.status {
                 FluxnodeStatus::Confirmed => ManagedFluxnodeStatus::Confirmed,
                 FluxnodeStatus::Started => ManagedFluxnodeStatus::Started,
@@ -1274,57 +1277,20 @@ pub fn discover_managed_fluxnodes<S: KeyValueStore>(
                     blocks_remaining: compute_dos_blocks_remaining(best_height, rec, dos_remove),
                 },
             };
-            (
-                st,
-                display_ip,
-                Some(rec.start_height),
-                (rec.confirmed_height > 0).then_some(rec.confirmed_height),
-                (rec.last_confirmed_height > 0).then_some(rec.last_confirmed_height),
-                (rec.last_paid_height > 0).then_some(rec.last_paid_height),
-                delegates_count,
-            )
+            (st, display_ip)
         } else if in_mempool_start || recent_start {
-            (
-                ManagedFluxnodeStatus::Starting,
-                saved_ip,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            (ManagedFluxnodeStatus::Starting, saved_ip)
         } else if name.is_none() {
-            (
-                ManagedFluxnodeStatus::Unassigned,
-                saved_ip,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            (ManagedFluxnodeStatus::Unassigned, saved_ip)
         } else if utxo.confirmations < COLLATERAL_MIN_CONFIRMATIONS {
             (
                 ManagedFluxnodeStatus::Immature {
                     confirmations: utxo.confirmations.max(0),
                 },
                 saved_ip,
-                None,
-                None,
-                None,
-                None,
-                None,
             )
         } else {
-            (
-                ManagedFluxnodeStatus::Offline,
-                saved_ip,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            (ManagedFluxnodeStatus::Offline, saved_ip)
         };
 
         let start_blocked_reason = if let Some(rec) = on_chain.as_ref() {
@@ -1372,10 +1338,19 @@ pub fn discover_managed_fluxnodes<S: KeyValueStore>(
                 start_blocked_reason,
                 has_custom_node_key,
                 deterministic_key_supported,
-                start_height,
-                confirmed_height,
-                last_confirmed_height,
-                last_paid_height,
+                start_height: on_chain.as_ref().map(|r| r.start_height),
+                confirmed_height: on_chain
+                    .as_ref()
+                    .map(|r| r.confirmed_height)
+                    .filter(|h| *h > 0),
+                last_confirmed_height: on_chain
+                    .as_ref()
+                    .map(|r| r.last_confirmed_height)
+                    .filter(|h| *h > 0),
+                last_paid_height: on_chain
+                    .as_ref()
+                    .map(|r| r.last_paid_height)
+                    .filter(|h| *h > 0),
                 on_chain_delegates_count,
                 last_start_ts: saved.and_then(|s| s.last_start_ts),
             },
@@ -1820,10 +1795,8 @@ pub fn export_managed_fluxnode_setup_info<S: KeyValueStore>(
     })
 }
 
-/// Resolves optional delegate selection (`None` = use all saved delegates when PoN is active,
-/// `Some(vec)` = filter saved delegates by name; when `allow_raw_pubkey_hex` is `true`, also
-/// accepts explicit 66-char compressed pubkey hex strings for direct RPC calls; `Some(empty)` =
-/// explicitly start with NO delegates, revoking any existing on-chain delegates).
+/// Resolve saved defaults (`None`) or an explicit list of names or public keys.
+/// Only direct single-node RPC calls may supply keys outside the verified store.
 pub fn resolve_delegate_pubkeys(
     saved: &[NamedDelegate],
     selection: Option<&[String]>,
@@ -1855,7 +1828,7 @@ pub fn resolve_delegate_pubkeys(
             for raw_item in items {
                 let item = raw_item.trim();
                 if item.is_empty() {
-                    continue;
+                    return Err("invalid blank delegate name or public key".to_string());
                 }
                 if let Some(found) = saved.iter().find(|d| {
                     d.name.eq_ignore_ascii_case(item) || d.pubkey_hex.eq_ignore_ascii_case(item)
@@ -1892,8 +1865,48 @@ pub fn resolve_delegate_pubkeys(
     Ok((keys, labels))
 }
 
+/// Omitting the managed RPC argument selects saved defaults. A TUI user who
+/// unchecked those same defaults wants to keep the current on-chain list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartDelegates<'a> {
+    Saved,
+    Keep,
+    Replace(&'a [String]),
+    Clear,
+}
+
+impl<'a> StartDelegates<'a> {
+    fn from_selection(selection: Option<&'a [String]>) -> Self {
+        match selection {
+            None => Self::Saved,
+            Some([]) => Self::Clear,
+            Some(items) => Self::Replace(items),
+        }
+    }
+
+    fn resolve_update(
+        self,
+        saved: &[NamedDelegate],
+        active: bool,
+        allow_raw_pubkey_hex: bool,
+    ) -> Result<(Option<Vec<Vec<u8>>>, Vec<String>), String> {
+        let selection = match self {
+            Self::Keep => return Ok((None, Vec::new())),
+            Self::Clear => return Ok((active.then(Vec::new), Vec::new())),
+            Self::Saved => None,
+            Self::Replace([]) => return Err("invalid empty delegate replacement".to_string()),
+            Self::Replace(items) => Some(items),
+        };
+        let (keys, labels) = resolve_delegate_pubkeys(saved, selection, allow_raw_pubkey_hex)?;
+        if !active || keys.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        Ok((Some(keys), labels))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn start_discovered_fluxnode_with_snapshot<S: KeyValueStore>(
+pub(crate) fn start_discovered_fluxnode_with_snapshot<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     wallet: &Mutex<Wallet>,
     mempool: &Mutex<Mempool>,
@@ -1905,9 +1918,8 @@ fn start_discovered_fluxnode_with_snapshot<S: KeyValueStore>(
     tx_announce: &broadcast::Sender<Hash256>,
     data_dir: &Path,
     node: &DiscoveredFluxnode,
-    pon_active: bool,
-    p2sh_nodes_active: bool,
-    delegate_selection: Option<&[String]>,
+    delegates_active: bool,
+    delegate_selection: StartDelegates<'_>,
     allow_raw_pubkey_hex: bool,
 ) -> Result<ManagedStartOutcome, String> {
     let display_name = node.name.clone().unwrap_or_else(|| node.outpoint_str());
@@ -1952,24 +1964,11 @@ fn start_discovered_fluxnode_with_snapshot<S: KeyValueStore>(
         let store = FluxnodeManagerStore::load_unsealed_with_wallet(data_dir, &wallet_guard)?;
         let ssp_vault = SspVaultState::load_unsealed_with_wallet(data_dir, &wallet_guard)?;
 
-        let (delegate_keys, delegate_labels) =
-            resolve_delegate_pubkeys(&store.delegates, delegate_selection, allow_raw_pubkey_hex)?;
-        // M1: Consensus preserves existing on-chain delegates when no FluxnodeDelegates payload
-        // is included, and only revokes them on `FluxnodeDelegates::UPDATE` with an empty list.
-        // Emit `Some(vec![])` when PoN + P2SH are active and either the caller explicitly passed
-        // an empty list OR the saved delegate list is empty while on-chain delegates exist.
-        let delegates_opt = if pon_active && p2sh_nodes_active {
-            if !delegate_keys.is_empty() {
-                Some(delegate_keys)
-            } else if delegate_selection.is_some() || node.on_chain_delegates_count.unwrap_or(0) > 0
-            {
-                Some(Vec::new())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let (delegates_update, delegate_labels) = delegate_selection.resolve_update(
+            &store.delegates,
+            delegates_active,
+            allow_raw_pubkey_hex,
+        )?;
 
         let (node_privkey_wif, _node_pubkey_hex, _key_source, _flux_id, redeem_script, ownership) =
             resolve_node_identity_unlocked(
@@ -2002,7 +2001,7 @@ fn start_discovered_fluxnode_with_snapshot<S: KeyValueStore>(
             chain_params,
             &collateral_secret,
             redeem_script,
-            delegates_opt.clone(),
+            delegates_update,
         );
         collateral_secret.non_secure_erase();
         let tx = tx_res.map_err(|e| e.message().to_string())?;
@@ -2010,12 +2009,7 @@ fn start_discovered_fluxnode_with_snapshot<S: KeyValueStore>(
         let raw = tx
             .consensus_encode()
             .map_err(|e| format!("failed to encode FluxNode START transaction: {e:?}"))?;
-        let used_labels = if delegates_opt.as_ref().is_some_and(|k| !k.is_empty()) {
-            delegate_labels
-        } else {
-            Vec::new()
-        };
-        (hex_encode(&raw), used_labels)
+        (hex_encode(&raw), delegate_labels)
     };
 
     match rpc_sendrawtransaction(
@@ -2086,8 +2080,7 @@ pub fn start_managed_fluxnode<S: KeyValueStore>(
 ) -> Result<ManagedStartOutcome, String> {
     let snapshot = discover_managed_fluxnodes(chainstate, mempool, wallet, chain_params, data_dir)?;
     let node = find_discovered_node(&snapshot, target)
-        .ok_or_else(|| format!("managed FluxNode '{target}' not found"))?
-        .clone();
+        .ok_or_else(|| format!("managed FluxNode '{target}' not found"))?;
     start_discovered_fluxnode_with_snapshot(
         chainstate,
         wallet,
@@ -2099,10 +2092,9 @@ pub fn start_managed_fluxnode<S: KeyValueStore>(
         chain_params,
         tx_announce,
         data_dir,
-        &node,
-        snapshot.pon_active,
-        snapshot.p2sh_nodes_active,
-        delegate_selection,
+        node,
+        snapshot.delegates_active(),
+        StartDelegates::from_selection(delegate_selection),
         allow_raw_pubkey_hex,
     )
 }
@@ -2126,18 +2118,41 @@ pub fn start_all_managed_fluxnodes<S: KeyValueStore>(
     allow_raw_pubkey_hex: bool,
 ) -> Result<Vec<ManagedStartOutcome>, String> {
     let snapshot = discover_managed_fluxnodes(chainstate, mempool, wallet, chain_params, data_dir)?;
-    let pon_active = snapshot.pon_active;
-    let p2sh_nodes_active = snapshot.p2sh_nodes_active;
-    let startable: Vec<DiscoveredFluxnode> = snapshot
-        .nodes
-        .into_iter()
-        .filter(|n| n.can_start && n.name.is_some())
-        .collect();
-    if startable.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut outcomes = Vec::with_capacity(startable.len());
-    for node in &startable {
+    Ok(start_all_discovered_fluxnodes(
+        chainstate,
+        wallet,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        mempool_flags,
+        chain_params,
+        tx_announce,
+        data_dir,
+        &snapshot,
+        StartDelegates::from_selection(delegate_selection),
+        allow_raw_pubkey_hex,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_all_discovered_fluxnodes<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    wallet: &Mutex<Wallet>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+    data_dir: &Path,
+    snapshot: &ManagedFluxnodesSnapshot,
+    delegate_selection: StartDelegates<'_>,
+    allow_raw_pubkey_hex: bool,
+) -> Vec<ManagedStartOutcome> {
+    let mut outcomes = Vec::new();
+    for node in snapshot.startable_nodes() {
         let outcome = match start_discovered_fluxnode_with_snapshot(
             chainstate,
             wallet,
@@ -2150,8 +2165,7 @@ pub fn start_all_managed_fluxnodes<S: KeyValueStore>(
             tx_announce,
             data_dir,
             node,
-            pon_active,
-            p2sh_nodes_active,
+            snapshot.delegates_active(),
             delegate_selection,
             allow_raw_pubkey_hex,
         ) {
@@ -2169,7 +2183,7 @@ pub fn start_all_managed_fluxnodes<S: KeyValueStore>(
         };
         outcomes.push(outcome);
     }
-    Ok(outcomes)
+    outcomes
 }
 
 /// Checks if a wallet's `data_dir` currently holds a live `FluxnodeRecord` for `outpoint`.
@@ -2180,6 +2194,9 @@ pub fn active_fluxnode_summary<S: KeyValueStore>(
 ) -> Result<Option<crate::coin_control::ActiveFluxNodeInfo>, String> {
     lookup_active_fluxnode(chainstate, outpoint).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+pub(crate) mod start_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -2208,6 +2225,41 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn start_delegates_only_clear_for_an_explicit_empty_selection() {
+        let key = sample_compressed_pubkey(0x61);
+        let saved = [validate_named_delegate("OpsBot", &key).unwrap()];
+        let defaults = StartDelegates::from_selection(None);
+        let clear = StartDelegates::from_selection(Some(&[]));
+        assert_eq!(defaults.resolve_update(&[], true, false).unwrap().0, None);
+        assert_eq!(
+            defaults.resolve_update(&saved, true, false).unwrap(),
+            (Some(vec![hex_decode(&key).unwrap()]), vec!["OpsBot".into()])
+        );
+        assert_eq!(
+            StartDelegates::Keep
+                .resolve_update(&saved, true, false)
+                .unwrap(),
+            (None, vec![])
+        );
+        assert_eq!(
+            clear.resolve_update(&saved, true, false).unwrap(),
+            (Some(vec![]), vec![])
+        );
+        for choice in [defaults, clear, StartDelegates::Keep] {
+            assert_eq!(
+                choice.resolve_update(&saved, false, false).unwrap(),
+                (None, vec![])
+            );
+        }
+        assert!(StartDelegates::Replace(&[])
+            .resolve_update(&saved, true, false)
+            .is_err());
+        assert!(StartDelegates::Replace(&[" ".into()])
+            .resolve_update(&saved, true, false)
+            .is_err());
     }
 
     #[test]
